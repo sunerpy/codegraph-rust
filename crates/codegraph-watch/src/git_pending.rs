@@ -589,6 +589,7 @@ pub(crate) fn git_fast_pending(
         // before the first probe, so `..` or a rooted git path never reaches
         // the filesystem.
         if !codegraph_core::project_path::is_stored_form(&relative) {
+            tracing::debug!(path = ?relative, "git reports a name the index cannot store exactly");
             continue;
         }
         let full = root.join(&relative);

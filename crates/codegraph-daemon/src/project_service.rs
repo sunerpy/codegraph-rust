@@ -96,12 +96,15 @@ pub fn retain_project_daemon(project_root: &Path, no_watch: bool) -> Result<Proj
     }
 
     let lease = connect_project_daemon_bounded(project_root.clone())?;
-    codegraph_watch::sync_project_once(&project_root).with_context(|| {
+    let outcome = codegraph_watch::sync_project_once(&project_root).with_context(|| {
         format!(
             "catching up explicit projectPath {} before its first result",
             project_root.display()
         )
     })?;
+    if let Some(notice) = outcome.unstorable_notice() {
+        tracing::warn!("catch-up sync {notice}");
+    }
     Ok(lease)
 }
 

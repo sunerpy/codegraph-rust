@@ -2043,6 +2043,9 @@ fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> 
         for warning in &sync_warnings {
             eprintln!("warning: {warning}");
         }
+        if let Some(notice) = outcome.unstorable_notice() {
+            eprintln!("warning: {notice}");
+        }
     }
     diagnostic_run.finish_success(json!({
         "durationMs": outcome.duration_ms,
@@ -4211,6 +4214,9 @@ fn spawn_catch_up(project_root: &Path) -> Arc<AtomicBool> {
     std::thread::spawn(move || {
         match codegraph_watch::sync_project_once(&root) {
             Ok(outcome) => {
+                if let Some(notice) = outcome.unstorable_notice() {
+                    tracing::warn!("catch-up sync {notice}");
+                }
                 let changed = outcome.files_reindexed + outcome.files_removed;
                 if changed > 0 {
                     tracing::info!(
@@ -6233,6 +6239,9 @@ fn index_project_inner(
     // writes is race-safe (#1878).
     let git_capture = codegraph_watch::GitIndexCapture::begin(project, &options);
     let scan = codegraph_extract::engine::scan_project_with_stats(project, &options)?;
+    if !quiet && let Some(notice) = codegraph_extract::unstorable_notice(&scan.unstorable) {
+        eprintln!("warning: {notice}");
+    }
     let files_skipped_unsupported = scan
         .unsupported_by_extension
         .values()

@@ -71,6 +71,7 @@ impl Sandbox {
     }
 
     /// The tree whose database is swapped into `repo`.
+    #[cfg(unix)]
     fn other(&self) -> PathBuf {
         self.base.join("other")
     }
@@ -244,6 +245,7 @@ fn run(sandbox: &Sandbox, args: &[&str]) -> Run {
 }
 
 /// Runs the lifecycle command `codegraph <verb> <project>`.
+#[cfg(unix)]
 fn lifecycle(sandbox: &Sandbox, verb: &str, project: &Path) -> Run {
     let mut command = codegraph(sandbox);
     command.arg(verb).arg(project);
@@ -525,12 +527,14 @@ fn serve_mcp_serves_no_text_of_a_stored_file_outside_the_root() {
 // ---- A swapped-in database and links into the process environment ---------
 
 /// The value [`SECRET_VAR`] carries in a cleared child environment.
+#[cfg(target_os = "linux")]
 fn secret_value() -> String {
     format!("cgprobe-sentinel-{}-4417", std::process::id())
 }
 
 /// One report line per text cell, in any table of `repo`'s database, that
 /// holds `needle`. Opened with `immutable=1`, so the probe leaves no sidecar.
+#[cfg(target_os = "linux")]
 fn db_hits(repo: &Path, needle: &str) -> Vec<String> {
     use rusqlite::{Connection, OpenFlags};
 

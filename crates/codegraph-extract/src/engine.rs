@@ -732,6 +732,33 @@ pub struct ScanProjectResult {
     pub unstorable: Vec<PathBuf>,
 }
 
+/// How many skipped names [`unstorable_notice`] lists before it elides the rest.
+const UNSTORABLE_NOTICE_LIMIT: usize = 5;
+
+/// The one-line hint for the entries a scan skipped because the index cannot
+/// store their names exactly ([`ScanProjectResult::unstorable`]), or `None`
+/// when it skipped none. It lists at most five names, each Debug-escaped, so a
+/// newline, ESC or other control character never reaches a terminal raw. The
+/// CLI prints it after `warning: `; the daemon and catch-up sync log it.
+pub fn unstorable_notice(unstorable: &[PathBuf]) -> Option<String> {
+    if unstorable.is_empty() {
+        return None;
+    }
+    let mut listed = unstorable
+        .iter()
+        .take(UNSTORABLE_NOTICE_LIMIT)
+        .map(|path| format!("{path:?}"))
+        .collect::<Vec<_>>();
+    if unstorable.len() > UNSTORABLE_NOTICE_LIMIT {
+        listed.push("…".to_string());
+    }
+    Some(format!(
+        "skipped {} path(s) whose names CodeGraph cannot store exactly (a backslash, or not valid UTF-8): {}",
+        unstorable.len(),
+        listed.join(", ")
+    ))
+}
+
 /// A symlink the scan followed: its logical path, the canonical path it
 /// resolved to, and whether it named a file or a directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1689,6 +1716,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_unstorable_notice_escapes_and_caps_the_names_it_lists() {
+        assert_eq!(unstorable_notice(&[]), None);
+        let one = unstorable_notice(&[PathBuf::from("src/a\\b.cs")]).unwrap();
+        assert_eq!(
+            one,
+            "skipped 1 path(s) whose names CodeGraph cannot store exactly \
+             (a backslash, or not valid UTF-8): \"src/a\\\\b.cs\""
+        );
+        let raw = (0..7)
+            .map(|n| PathBuf::from(format!("d/n{n}\n\u{1b}[31m")))
+            .collect::<Vec<_>>();
+        let many = unstorable_notice(&raw).unwrap();
+        assert!(many.starts_with("skipped 7 path(s) "), "{many}");
+        assert!(many.ends_with("\"d/n4\\n\\u{1b}[31m\", …"), "{many}");
+        assert!(!many.contains("n5"), "{many}");
+        assert!(!many.contains('\n') && !many.contains('\u{1b}'), "{many}");
+    }
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::SystemTime;
 

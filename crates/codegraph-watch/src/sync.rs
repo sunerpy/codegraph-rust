@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -128,6 +126,25 @@ pub struct SyncOutcome {
     /// What the synthesis stage did, when this sync ran it: which steps ran
     /// and how many kept their recorded output (W9-00 row 27).
     pub synthesis: Option<Box<codegraph_resolve::synthesis::StageStats>>,
+    /// Root-relative entries this sync's scan skipped because the index cannot
+    /// store their names exactly, sorted (S1b-8). Empty for a sync that did not
+    /// scan. Only reported, by the caller: the CLI on stderr, the daemon and a
+    /// catch-up sync as a warning, the watcher at debug level. Boxed, and
+    /// `None` when there are none, so the outcome stays small.
+    pub unstorable: Option<Box<Vec<PathBuf>>>,
+}
+
+impl SyncOutcome {
+    /// Records the entries the scan skipped ([`Self::unstorable`]).
+    pub(crate) fn set_unstorable(&mut self, unstorable: Vec<PathBuf>) {
+        self.unstorable = (!unstorable.is_empty()).then(|| Box::new(unstorable));
+    }
+
+    /// The one-line hint for [`Self::unstorable`], or `None` when the scan
+    /// skipped no name ([`codegraph_extract::unstorable_notice`]).
+    pub fn unstorable_notice(&self) -> Option<String> {
+        codegraph_extract::unstorable_notice(self.unstorable.as_deref().map_or(&[], Vec::as_slice))
+    }
 }
 
 /// The largest change log a sync keeps (W9-00 row 27): past it the sync
@@ -312,6 +329,10 @@ fn full_inventory(
     scope: &ProjectScope,
 ) -> Result<PendingChanges> {
     let scan = codegraph_extract::engine::scan_project_with_stats(project_root, &scope.options)?;
+    // A status read only notes the skipped names; init and sync report them.
+    if let Some(notice) = codegraph_extract::unstorable_notice(&scan.unstorable) {
+        tracing::debug!("{notice}");
+    }
     // A path reached through a new, retargeted or unrecorded link is re-read:
     // its stored stat may describe a different file (#935).
     let rehash = RehashUnder::for_scan(store, &scan.links)?;
@@ -461,7 +482,7 @@ fn sync_project_once_with_scope(
             candidates.extend(absent);
             timings.scan = started.elapsed();
 
-            let outcome = sync_paths_with_store(
+            let mut outcome = sync_paths_with_store(
                 &mut store,
                 project_root,
                 candidates,
@@ -474,6 +495,7 @@ fn sync_project_once_with_scope(
                 on_progress,
                 &mut timings,
             )?;
+            outcome.set_unstorable(scan.unstorable);
             let mut tail = Lap::now();
             record_followed_links(&store, &scan.links)?;
             if let Some(capture) = git_capture {

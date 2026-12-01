@@ -173,10 +173,18 @@ fn touch(root: &Path, relative: &str, contents: &str) {
 /// Runs the CLI with no daemon and no watcher, requires it to succeed, and
 /// returns its stdout.
 fn codegraph(args: &[&str]) -> String {
+    run(args).0
+}
+
+/// [`codegraph`], returning stdout and stderr.
+fn run(args: &[&str]) -> (String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_codegraph"))
         .args(args)
         .env("CODEGRAPH_NO_DAEMON", "1")
         .env("CODEGRAPH_NO_WATCH", "1")
+        // The log level stays the default, so a debug line never reaches stderr.
+        .env_remove("RUST_LOG")
+        .env_remove("CODEGRAPH_DEBUG")
         .output()
         .expect("run the codegraph binary");
     assert!(
@@ -185,7 +193,22 @@ fn codegraph(args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The start of the one line `init`, `index` and `sync` print on stderr for
+/// the names they skipped.
+const SKIPPED: &str = "warning: skipped ";
+
+/// The lines of `stderr` that report skipped names.
+fn skipped_lines(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|line| line.contains("cannot store exactly"))
+        .collect()
 }
 
 /// The indexed file paths and the names of the indexed nodes, sorted.
@@ -295,7 +318,15 @@ fn init_succeeds_beside_names_that_are_not_utf8() {
     let directory = tree.repo.join(OsStr::from_bytes(b"d\xfe"));
     fs::create_dir(&directory).unwrap();
     fs::write(directory.join("z.cs"), "public class DecoyBelow {}\n").unwrap();
-    codegraph(&["init", tree.project()]);
+    let (_, stderr) = run(&["init", tree.project()]);
+    assert_eq!(
+        skipped_lines(&stderr),
+        [concat!(
+            "warning: skipped 2 path(s) whose names CodeGraph cannot store exactly ",
+            r#"(a backslash, or not valid UTF-8): "b\xFF.cs", "d\xFE""#
+        )],
+        "init names the skipped paths, escaped, on stderr:\n{stderr}"
+    );
     assert_eq!(indexed(&tree).0, ["inside.cs"]);
     assert_nothing_pending(&tree, "after init");
 }
@@ -396,4 +427,53 @@ fn erase_volatile(stdout: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `init`, `index` and `sync` name the skipped paths in one line on stderr,
+/// each escaped, so a newline or an escape sequence in a name never reaches
+/// the terminal raw; `status` reads the same tree without a word about them.
+#[test]
+fn init_index_and_sync_name_the_skipped_paths_on_stderr() {
+    let tree = Tree::empty();
+    touch(&tree.repo, "inside.cs", "public class RealInside {}\n");
+    touch(&tree.repo, "a\\b.cs", "public class DecoyLone {}\n");
+    touch(&tree.repo, "d\\/y.cs", "public class DecoyDirectory {}\n");
+    touch(
+        &tree.repo,
+        "e\\\n\u{1b}[31m.cs",
+        "public class DecoyControl {}\n",
+    );
+    let expected = concat!(
+        "warning: skipped 3 path(s) whose names CodeGraph cannot store exactly ",
+        r#"(a backslash, or not valid UTF-8): "a\\b.cs", "d\\", "e\\\n\u{1b}[31m.cs""#
+    );
+    let project = tree.project();
+    for args in [
+        vec!["init", project],
+        vec!["sync", project],
+        vec!["index", "--force", project],
+    ] {
+        let (stdout, stderr) = run(&args);
+        assert_eq!(
+            skipped_lines(&stderr),
+            [expected],
+            "`codegraph {args:?}` names the skipped paths once on stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains('\u{1b}') && !stdout.contains('\u{1b}'),
+            "`codegraph {args:?}` printed a raw escape sequence"
+        );
+        assert!(
+            !stdout.contains(SKIPPED),
+            "`codegraph {args:?}` reported the skipped paths on stdout"
+        );
+    }
+    for args in [vec!["status", project], vec!["status", project, "--json"]] {
+        let (stdout, stderr) = run(&args);
+        assert!(
+            skipped_lines(&stderr).is_empty() && skipped_lines(&stdout).is_empty(),
+            "`codegraph {args:?}` reports the skipped paths only at debug level:\n{stderr}"
+        );
+    }
+    assert_eq!(indexed(&tree).0, ["inside.cs"]);
 }
