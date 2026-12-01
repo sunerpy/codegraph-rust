@@ -805,6 +805,34 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// A handle whose `fstat` was small when checked but that holds more by
+    /// the time it is read (a file growing between the check and the read)
+    /// is still read only to the byte past the limit, then refused. The
+    /// handle's own metadata stands in for the earlier `fstat`: here it comes
+    /// from a small file while the bytes come from a large one.
+    #[test]
+    fn a_handle_holding_more_than_its_metadata_reads_one_byte_past_the_limit() {
+        use std::io::{Seek as _, SeekFrom};
+
+        const MAX: u64 = 64;
+        let dir = temp_dir("bounded-handle");
+        let small = dir.join("small");
+        let large = dir.join("large");
+        fs::write(&small, "a".repeat(16)).unwrap();
+        fs::write(&large, "a".repeat(1 << 20)).unwrap();
+        let small_metadata = fs::metadata(&small).unwrap();
+        assert!(small_metadata.len() <= MAX);
+
+        let file = File::open(&large).unwrap();
+        // A duplicate shares the file offset, so after the read it tells how
+        // far the read went.
+        let mut position = file.try_clone().unwrap();
+        let result = read_bounded(file, &small_metadata, MAX);
+        assert_fails("read_bounded", result.map(drop), io::ErrorKind::FileTooLarge);
+        assert_eq!(position.seek(SeekFrom::Current(0)).unwrap(), MAX + 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     /// The unlimited reader reads a file past every limit to its end.
     #[test]
     fn the_unlimited_reader_reads_past_every_limit() {
