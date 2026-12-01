@@ -1529,6 +1529,32 @@ fn normalize_path(path: impl AsRef<Path>) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A root `.gitignore` that is a FIFO reads as absent, without waiting for
+    /// a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_root_gitignore_is_absent_without_blocking() {
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-engine-gitignore-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fifo = root.join(".gitignore");
+        crate::test_fifo::make_fifo(&fifo);
+
+        let worker_root = root.clone();
+        let gitignore =
+            crate::test_fifo::returns_without_blocking("RootGitignore::load", &fifo, move || {
+                super::RootGitignore::load(&worker_root)
+            });
+        assert_eq!(gitignore.verdict("a.ts", false), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// One project's options carry its Lua loader settings, `config.toml`'s
     /// keys replacing `codegraph.json`'s whole (#1617); a project naming
     /// none has the empty settings.

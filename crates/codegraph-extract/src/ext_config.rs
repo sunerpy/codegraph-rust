@@ -283,4 +283,34 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&project);
     }
+
+    /// A `codegraph.json` that is a FIFO reads as absent, without waiting for a
+    /// writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_config_yields_empty_overrides_without_blocking() {
+        let project = std::env::temp_dir().join(format!(
+            "codegraph-ext-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = IndexPaths::resolve(&project, None).expect("resolve paths");
+        std::fs::create_dir_all(paths.current_root()).unwrap();
+        let fifo = paths.extension_config();
+        crate::test_fifo::make_fifo(&fifo);
+
+        let loaded = crate::test_fifo::returns_without_blocking(
+            "ExtensionOverrides::load_for_paths",
+            &fifo,
+            move || ExtensionOverrides::load_for_paths(&paths),
+        );
+        assert!(loaded.is_empty());
+        assert_eq!(loaded.lua_block(), None);
+
+        let _ = std::fs::remove_dir_all(&project);
+    }
 }

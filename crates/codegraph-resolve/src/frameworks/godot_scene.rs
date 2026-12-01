@@ -770,6 +770,50 @@ mod tests {
         assert!(scene_uid_map("").is_empty());
     }
 
+    /// A `.tscn` that is a FIFO contributes nothing, without waiting for a
+    /// writer that never comes; the other scenes are still mapped.
+    #[cfg(unix)]
+    #[test]
+    fn scene_uid_map_skips_a_fifo_scene_without_blocking() {
+        let dir = temp_dir("fifo");
+        std::fs::write(
+            dir.join("menu.tscn"),
+            "[gd_scene format=3 uid=\"uid://menu\"]\n",
+        )
+        .unwrap();
+        let fifo = dir.join("pipe.tscn");
+        crate::test_fifo::make_fifo(&fifo);
+        let root = dir.to_string_lossy().into_owned();
+        let map = crate::test_fifo::returns_without_blocking("scene_uid_map", &fifo, move || {
+            scene_uid_map(&root)
+        });
+        assert_eq!(
+            map.into_iter().collect::<Vec<_>>(),
+            [("uid://menu".to_string(), "menu.tscn".to_string())]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The same for a `.gd.uid` sidecar.
+    #[cfg(unix)]
+    #[test]
+    fn gd_uid_sidecar_map_skips_a_fifo_sidecar_without_blocking() {
+        let dir = temp_dir("sidecar-fifo");
+        std::fs::write(dir.join("a.gd.uid"), "uid://a\n").unwrap();
+        let fifo = dir.join("b.gd.uid");
+        crate::test_fifo::make_fifo(&fifo);
+        let root = dir.to_string_lossy().into_owned();
+        let map =
+            crate::test_fifo::returns_without_blocking("gd_uid_sidecar_map", &fifo, move || {
+                gd_uid_sidecar_map(&root)
+            });
+        assert_eq!(
+            map.into_iter().collect::<Vec<_>>(),
+            [("uid://a".to_string(), "a.gd".to_string())]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn gd_uid_sidecar_map_reads_uid_and_maps_to_gd() {
         let dir = temp_dir("sidecar-basic");

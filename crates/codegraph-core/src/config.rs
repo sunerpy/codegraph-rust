@@ -779,6 +779,36 @@ max_file_size = 2097152
         let _ = std::fs::remove_dir_all(project);
     }
 
+    /// A project `config.toml` that is a FIFO is an error, reported without
+    /// waiting for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn load_for_paths_reports_a_fifo_current_config_without_blocking() {
+        let _env = AppConfigEnvGuard::unset();
+        let (project, paths) = project_paths("scoped-fifo");
+        let config_path = paths.config_toml();
+        std::fs::create_dir_all(config_path.parent().expect("config has parent")).unwrap();
+        crate::test_fifo::make_fifo(&config_path);
+
+        let worker_paths = paths.clone();
+        let loaded = crate::test_fifo::returns_without_blocking(
+            "Config::load_for_paths",
+            &config_path,
+            move || Config::load_for_paths(None, &worker_paths).map_err(|e| format!("{e:#}")),
+        );
+        let message = loaded.expect_err("a FIFO project config is an error");
+        assert!(
+            message.contains("not a regular file") && message.contains("fifo"),
+            "the error must say the config is not a regular file: {message}"
+        );
+        assert!(
+            message.contains(&config_path.display().to_string()),
+            "error must name the project config: {message}"
+        );
+
+        let _ = std::fs::remove_dir_all(project);
+    }
+
     #[test]
     fn load_for_paths_keeps_two_projects_isolated_without_app_config() {
         let _env = AppConfigEnvGuard::unset();

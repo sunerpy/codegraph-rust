@@ -471,6 +471,27 @@ fn index_state_non_regular_and_unreadable_slots_are_corrupt() {
     });
 }
 
+/// A slot is read up to 64 KiB, far more than any record the publisher
+/// writes. A larger one is unreadable, whatever it holds: here a valid record
+/// padded with whitespace past the limit.
+#[test]
+fn index_state_an_oversized_slot_is_unreadable() {
+    let tree = TempTree::new("slot-oversized");
+    let mut bytes = wire_bytes(
+        1,
+        CURRENT_STORAGE_PROTOCOL,
+        CURRENT_EXTRACTION_VERSION,
+        "current",
+        OWNER,
+    );
+    bytes.resize(64 * 1024 + 1, b' ');
+    write_bytes(&tree.slots()[0], &bytes);
+    let result = classify_unchanged(tree.path(), || classify_slots(&tree.slots(), OWNER));
+    assert_corrupt(&result, |reason| {
+        matches!(reason, CorruptReason::UnreadableSlot { slot: 0, .. })
+    });
+}
+
 #[test]
 fn index_state_future_protocol_dominates_current_in_both_sequence_directions() {
     for (future_sequence, current_sequence) in [(1, 100), (100, 1)] {

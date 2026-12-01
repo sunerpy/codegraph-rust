@@ -380,4 +380,40 @@ mod tests {
             Err(SchemaVersionReadError::Sqlite(_))
         ));
     }
+
+    /// A database file that is a FIFO is a read error, reported without
+    /// waiting for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_database_is_an_error_without_blocking() {
+        let dir = Dir::new("fifo-db");
+        let db = dir.0.join("codegraph.db");
+        crate::test_fifo::make_fifo(&db);
+        let probed = db.clone();
+        let result = crate::test_fifo::returns_without_blocking(
+            "probe_schema_version (database)",
+            &db,
+            move || probe_schema_version(&probed).map_err(|error| error.to_string()),
+        );
+        assert!(
+            result.is_err(),
+            "a FIFO database must not probe: {result:?}"
+        );
+    }
+
+    /// The same for the write-ahead log beside a database file.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_write_ahead_log_is_an_error_without_blocking() {
+        let dir = Dir::new("fifo-wal");
+        let db = plant(&dir.0, "codegraph.db", &[7u8; 4096], None);
+        let wal = database_sidecar_path(&db, "-wal");
+        crate::test_fifo::make_fifo(&wal);
+        let result = crate::test_fifo::returns_without_blocking(
+            "probe_schema_version (write-ahead log)",
+            &wal,
+            move || probe_schema_version(&db).map_err(|error| error.to_string()),
+        );
+        assert!(result.is_err(), "a FIFO log must not probe: {result:?}");
+    }
 }

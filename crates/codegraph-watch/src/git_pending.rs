@@ -830,4 +830,30 @@ mod tests {
             "git reads $(prefix)/etc/gitattributes too"
         );
     }
+
+    /// A root `.gitignore` that is a FIFO reads as absent for the scope
+    /// fingerprint, without waiting for a writer that never comes.
+    #[test]
+    fn scope_fingerprint_reads_a_fifo_gitignore_as_absent_without_blocking() {
+        let root = std::env::temp_dir().join(format!(
+            "cg-scope-fingerprint-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let absent = scope_fingerprint(&root, &ExtractOptions::default());
+        let fifo = root.join(".gitignore");
+        crate::test_fifo::make_fifo(&fifo);
+
+        let worker_root = root.clone();
+        let fingerprint =
+            crate::test_fifo::returns_without_blocking("scope_fingerprint", &fifo, move || {
+                scope_fingerprint(&worker_root, &ExtractOptions::default())
+            });
+        assert_eq!(fingerprint, absent);
+        fs::remove_dir_all(&root).ok();
+    }
 }

@@ -1611,6 +1611,56 @@ mod tests {
         );
     }
 
+    /// A root `go.mod` that is a FIFO reads as absent, without waiting for a
+    /// writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_root_go_mod_is_absent_without_blocking() {
+        let root = temp_root("gomod-fifo");
+        let fifo = root.join("go.mod");
+        crate::test_fifo::make_fifo(&fifo);
+        let project = root.to_string_lossy().into_owned();
+        let module = crate::test_fifo::returns_without_blocking(
+            "load_go_module (go.mod)",
+            &fifo,
+            move || load_go_module(&project),
+        );
+        assert!(module.is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The same for a nested module's `go.mod`: the other modules are still
+    /// found.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_nested_go_mod_is_absent_without_blocking() {
+        let root = temp_root("gomod-nested-fifo");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a/go.mod"), "module ex/a\n\ngo 1.21\n").unwrap();
+        std::fs::create_dir_all(root.join("svc")).unwrap();
+        let fifo = root.join("svc/go.mod");
+        crate::test_fifo::make_fifo(&fifo);
+        let project = root.to_string_lossy().into_owned();
+        let modules = crate::test_fifo::returns_without_blocking(
+            "load_go_modules (svc/go.mod)",
+            &fifo,
+            move || {
+                load_go_modules(
+                    &project,
+                    &["a/helper.go".to_string(), "svc/main.go".to_string()],
+                )
+            },
+        );
+        assert_eq!(
+            modules
+                .iter()
+                .map(|m| (m.dir.as_str(), m.module_path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("a", "ex/a")]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn load_go_modules_without_go_files_probes_the_root_only() {
         let root = temp_root("gomodnogo");

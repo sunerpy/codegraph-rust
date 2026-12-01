@@ -82,6 +82,9 @@ pub mod strip_comments;
 mod swift_scope;
 pub mod swift_type_visibility;
 pub mod synthesis;
+#[cfg(all(test, unix))]
+#[path = "../../codegraph-core/src/test_fifo.rs"]
+mod test_fifo;
 mod type_parameters;
 pub mod types;
 pub mod workspace_packages;

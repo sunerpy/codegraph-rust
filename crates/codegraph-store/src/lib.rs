@@ -9,6 +9,9 @@ pub mod queries;
 pub mod rebuild;
 pub mod schema;
 mod schema_probe;
+#[cfg(all(test, unix))]
+#[path = "../../codegraph-core/src/test_fifo.rs"]
+mod test_fifo;
 #[cfg(feature = "test-hooks")]
 pub mod test_support;
 pub mod uninit;
