@@ -2542,6 +2542,8 @@ fn binding_lane_sites(
     for (importer, sites) in bindings {
         if reindexed.contains(importer)
             || dependent_fallbacks.contains(importer)
+            // A stored row outside the root is never probed (S1f).
+            || !is_stored_form(importer)
             || !project_root.join(importer).exists()
         {
             continue;
@@ -2643,7 +2645,8 @@ fn refresh_dependent_refs(
     let dependents = dependents
         .into_iter()
         .filter(|relative| !already_reindexed.contains(relative))
-        .filter(|relative| project_root.join(relative).exists())
+        // A stored row outside the root is never probed (S1f).
+        .filter(|relative| is_stored_form(relative) && project_root.join(relative).exists())
         .collect::<Vec<_>>();
     // An unchanged dependent's stored references are its last extraction's
     // while the marker holds (W5-09e), unless a framework's extraction of it
