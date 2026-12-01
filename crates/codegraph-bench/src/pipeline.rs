@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::corpus::{CORPORA, Corpus, corpus_benchmark_path};
 use crate::metrics::{LatencyStats, db_file_size_bytes, stats};
-use crate::runner::cold_mode_supported;
+use crate::runner::{USERSPACE_EVICTION_SUPPORTED, cold_mode_supported};
 
 /// Implementations compared by the pipeline.
 pub const RUST_IMPL: &str = "rust";
@@ -142,6 +142,12 @@ pub struct PipelineConfig {
     pub workspace_root: PathBuf,
 }
 
+/// Whether cold runs evict the page cache from userspace: only when the kernel
+/// cache could not be dropped and `posix_fadvise` exists on this platform.
+fn evicts_userspace(cold_cache_dropped: bool, eviction_supported: bool) -> bool {
+    !cold_cache_dropped && eviction_supported
+}
+
 /// Run the full pipeline across the selected corpora.
 pub fn run_pipeline(config: &PipelineConfig) -> Result<(PipelineMeta, Vec<CorpusBenchmark>)> {
     if config.runs < 2 {
@@ -162,7 +168,10 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<(PipelineMeta, Vec<Corpus
         runs: config.runs,
         discard_first: true,
         cold_cache_dropped,
-        cold_cache_evicted_userspace: !cold_cache_dropped,
+        cold_cache_evicted_userspace: evicts_userspace(
+            cold_cache_dropped,
+            USERSPACE_EVICTION_SUPPORTED,
+        ),
         query_per_corpus: config
             .corpora
             .iter()
@@ -719,6 +728,18 @@ pub fn select_corpora(names: &[String]) -> Result<Vec<Corpus>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn userspace_eviction_is_reported_only_where_it_runs() {
+        assert!(evicts_userspace(false, true));
+        assert!(!evicts_userspace(true, true));
+        assert!(!evicts_userspace(false, false));
+        assert!(!evicts_userspace(true, false));
+        assert_eq!(
+            USERSPACE_EVICTION_SUPPORTED,
+            cfg!(any(target_os = "linux", target_os = "android"))
+        );
+    }
 
     #[test]
     fn normalize_schema_strips_if_not_exists_and_blanks() {
