@@ -133,18 +133,28 @@ fn from_credentials(
             return PeerCheck::Unknown(format!("reading the peer's credentials: {error}"));
         }
     };
-    let Some(peer) = credentials.euid() else {
+    from_ids(
+        credentials.euid(),
+        credentials.pid(),
+        rustix::process::geteuid().as_raw(),
+    )
+}
+
+/// The comparison behind [`from_credentials`]: a peer whose effective uid
+/// `peer_uid` the kernel reported is this user when it is `own_uid`; `peer_pid`
+/// is kept only then, and only when it names a process.
+#[cfg(unix)]
+fn from_ids(peer_uid: Option<u32>, peer_pid: Option<i32>, own_uid: u32) -> PeerCheck {
+    let Some(peer) = peer_uid else {
         return PeerCheck::Unknown("the peer's credentials carry no user id".to_string());
     };
-    let own = rustix::process::geteuid().as_raw();
-    if peer != own {
+    if peer != own_uid {
         return PeerCheck::OtherUser(format!(
-            "the peer runs as uid {peer}, this process as uid {own}"
+            "the peer runs as uid {peer}, this process as uid {own_uid}"
         ));
     }
     PeerCheck::ThisUser {
-        pid: credentials
-            .pid()
+        pid: peer_pid
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|&pid| pid != 0),
     }
@@ -343,7 +353,7 @@ mod windows {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
         // SAFETY: both SIDs stay valid while `descriptor` and `me` live.
-        let same = !owner.is_null() && unsafe { EqualSid(owner, me.sid()) } != FALSE;
+        let same = unsafe { sids_match(owner, me.sid()) };
         // SAFETY: `descriptor` came from `GetSecurityInfo` and is freed once.
         unsafe { LocalFree(descriptor) };
         Ok(same)
@@ -378,7 +388,18 @@ mod windows {
         let process = unsafe { OwnedHandle::from_raw_handle(raw) };
         let peer = token_user(process.as_raw_handle())?;
         // SAFETY: both SIDs stay valid while `peer` and `me` live.
-        Ok(unsafe { EqualSid(peer.sid(), me.sid()) } != FALSE)
+        Ok(unsafe { sids_match(peer.sid(), me.sid()) })
+    }
+
+    /// The comparison behind both checks: whether `peer` is the SID `own`. A
+    /// null `peer`, an object without an owner, matches nothing.
+    ///
+    /// # Safety
+    ///
+    /// `own`, and `peer` unless null, point to valid SIDs for the call.
+    pub(super) unsafe fn sids_match(peer: PSID, own: PSID) -> bool {
+        // SAFETY: the caller vouches for both SIDs.
+        !peer.is_null() && unsafe { EqualSid(peer, own) } != FALSE
     }
 }
 
@@ -545,6 +566,98 @@ mod tests {
             ),
             "a listener-side override leaves the client check alone"
         );
+    }
+
+    /// The uid comparison itself, on uids one user's test run cannot get from a
+    /// real connection.
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_uid_other_than_this_process_is_another_user() {
+        for (peer, own) in [
+            (1001, 1000),
+            (1000, 1001),
+            (0, 1000),
+            (1000, 0),
+            (u32::MAX, 0),
+        ] {
+            let check = from_ids(Some(peer), Some(42), own);
+            assert!(
+                matches!(&check, PeerCheck::OtherUser(reason)
+                    if reason.contains(&format!("uid {peer}")) && reason.contains(&format!("uid {own}"))),
+                "peer uid {peer}, own uid {own}: {check:?}"
+            );
+        }
+        assert!(
+            matches!(from_ids(None, Some(42), 1000), PeerCheck::Unknown(_)),
+            "credentials without a uid prove nothing"
+        );
+        assert_eq!(
+            from_ids(Some(1000), Some(42), 1000),
+            PeerCheck::ThisUser { pid: Some(42) }
+        );
+        for pid in [None, Some(0), Some(-1)] {
+            assert_eq!(
+                from_ids(Some(0), pid, 0),
+                PeerCheck::ThisUser { pid: None },
+                "pid {pid:?} names no process"
+            );
+        }
+    }
+
+    /// The SID comparison both Windows checks use, on SIDs one user's test run
+    /// cannot get from a real connection.
+    #[cfg(windows)]
+    #[test]
+    fn a_sid_other_than_this_user_is_another_user() {
+        use windows_sys::Win32::Foundation::{FALSE, LocalFree};
+        use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+        use windows_sys::Win32::Security::PSID;
+
+        /// A SID parsed from its string form, freed on drop.
+        struct Sid(PSID);
+
+        impl Sid {
+            fn parse(text: &str) -> Self {
+                let wide = widestring::U16CString::from_str(text).unwrap();
+                let mut sid: PSID = std::ptr::null_mut();
+                // SAFETY: `wide` is NUL-terminated; on success `sid` is a
+                // LocalAlloc block, freed on drop.
+                let parsed = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+                assert_ne!(parsed, FALSE, "parse the SID {text}");
+                Self(sid)
+            }
+        }
+
+        impl Drop for Sid {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` came from `ConvertStringSidToSidW`, freed once.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+
+        let me = this_user_sid().expect("this user's SID");
+        let own = Sid::parse(&me);
+        let copy = Sid::parse(&me);
+        // SAFETY: every SID here lives until the end of the test.
+        unsafe {
+            assert!(
+                windows::sids_match(copy.0, own.0),
+                "a copy of this user's SID {me} is this user"
+            );
+            assert!(
+                !windows::sids_match(std::ptr::null_mut(), own.0),
+                "an object without an owner is nobody"
+            );
+        }
+        // The account next to this user's in the same domain or machine.
+        let (domain, rid) = me.rsplit_once('-').unwrap();
+        let neighbour = format!("{domain}-{}", rid.parse::<u32>().unwrap().wrapping_add(1));
+        for other in ["S-1-5-32-544", "S-1-5-18", "S-1-1-0", neighbour.as_str()] {
+            let other = Sid::parse(other);
+            // SAFETY: both SIDs live until the end of this iteration.
+            let same = unsafe { windows::sids_match(other.0, own.0) };
+            assert!(!same, "{other:?} is not this user {me}", other = other.0);
+        }
     }
 
     #[test]
