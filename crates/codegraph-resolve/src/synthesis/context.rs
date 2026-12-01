@@ -734,4 +734,23 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// The view's context answers `max_file_size` with the limit the view
+    /// reads under, not the trait's 1 MiB default. No synthesis stage hands
+    /// this context to a framework resolver today, so no end-to-end run
+    /// reaches the answer; this pins the forwarding for the first that does.
+    #[test]
+    fn the_view_context_reports_the_view_read_limit() {
+        let dir = temp_dir("max-file-size");
+        let store = Store::open(&dir.join("index.db")).unwrap();
+        let view = View::new(&store, &dir, 8 * 1024);
+        assert_eq!(view.context().max_file_size(), 8 * 1024);
+        assert_eq!(
+            view.context().indexed_files_only().max_file_size(),
+            8 * 1024
+        );
+        drop(view);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
