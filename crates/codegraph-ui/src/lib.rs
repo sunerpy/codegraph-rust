@@ -17,6 +17,10 @@ pub mod security;
 pub mod server;
 pub mod session;
 
+#[cfg(all(test, unix))]
+#[path = "../../codegraph-core/src/test_fifo.rs"]
+mod test_fifo;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};

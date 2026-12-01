@@ -3,9 +3,9 @@
 //! A read that blocks on a FIFO with no writer never returns, so it would hang
 //! the whole test binary. These helpers run the read on a worker thread and fail
 //! the one test instead. The unit tests of `codegraph-daemon`,
-//! `codegraph-extract`, `codegraph-resolve`, `codegraph-store` and
-//! `codegraph-watch` include this file through `#[path]`, so every crate's FIFO
-//! tests share one harness.
+//! `codegraph-extract`, `codegraph-resolve`, `codegraph-store`,
+//! `codegraph-ui` and `codegraph-watch` include this file through `#[path]`,
+//! so every crate's FIFO tests share one harness.
 
 use std::fs::OpenOptions;
 use std::path::Path;

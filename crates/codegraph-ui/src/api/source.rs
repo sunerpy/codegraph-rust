@@ -111,8 +111,11 @@ fn mtime_ms(meta: &std::fs::Metadata) -> Option<i64> {
     Some(since.as_millis() as i64)
 }
 
-fn read_lossy(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
+/// The text of the regular file at `path`, read without blocking and never
+/// past `max_bytes` plus one byte (FileTooLarge): each caller passes the limit
+/// its `stat` already checked, so the read cannot outgrow it.
+fn read_lossy(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = codegraph_core::source_file::read_regular_file(path, max_bytes)?;
     Ok(String::from_utf8(bytes)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
@@ -139,7 +142,7 @@ pub fn has_drifted_on_disk(
     if meta.len() > max_bytes {
         return indexed_hash(meta.len(), "", max_bytes) != record.content_hash;
     }
-    match read_lossy(&absolute) {
+    match read_lossy(&absolute, max_bytes) {
         Ok(text) => indexed_hash(meta.len(), &text, max_bytes) != record.content_hash,
         Err(_) => false,
     }
@@ -175,7 +178,7 @@ pub fn read_file_shape(
                 reason: Some("The file is too large to read here.".to_string()),
             });
         }
-        let text = read_lossy(&absolute)?;
+        let text = read_lossy(&absolute, MAX_SOURCE_BYTES)?;
         let drift = indexed_hash(meta.len(), &text, max_bytes) != record.content_hash;
         Ok(FileShape {
             drift,
@@ -204,7 +207,7 @@ pub fn read_indexed_file_text(ctx: &Ctx<'_>, requested: &str, max_bytes: u64) ->
     if !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
-    read_lossy(&absolute).ok()
+    read_lossy(&absolute, max_bytes).ok()
 }
 
 const DRIFT_CURRENT_REASON: &str = "This file changed on disk after the last index sync. These are its current \
@@ -263,7 +266,7 @@ pub fn build(ctx: &Ctx<'_>, query: &Query) -> ApiResult<Value> {
             (meta.len() as f64 / 1024.0 / 1024.0).round()
         )));
     }
-    let content = read_lossy(&absolute)
+    let content = read_lossy(&absolute, MAX_SOURCE_BYTES)
         .map_err(|e| ApiError::internal(format!("Could not read {file}: {e}")))?;
     let hash = indexed_hash(meta.len(), &content, max_file_size(ctx));
     let drift = hash != record.content_hash;
@@ -334,6 +337,30 @@ mod tests {
         assert_eq!(split_lines("a\n\n"), vec!["a", ""]);
         assert_eq!(split_lines(""), vec![""]);
         assert_eq!(split_lines("a"), vec!["a"]);
+    }
+
+    /// An indexed path that became a FIFO is a read error, without waiting
+    /// for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_a_read_error_without_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "cg-ui-source-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("a.ts");
+        crate::test_fifo::make_fifo(&fifo);
+        let read = fifo.clone();
+        let result = crate::test_fifo::returns_without_blocking("read_lossy", &fifo, move || {
+            read_lossy(&read, MAX_SOURCE_BYTES).map_err(|error| error.kind())
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(result, Err(std::io::ErrorKind::InvalidInput));
     }
 
     #[test]
