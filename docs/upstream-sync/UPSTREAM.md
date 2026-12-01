@@ -14,8 +14,8 @@
   as the 2026-10-22 CLOSEOUT entry below lists. The official codegraph-rs
   `v0.55.0` binaries passed the black-box acceptance in the 2026-10-22 release
   entry, and the `v0.56.0` binaries in the 2026-11-26 release entry. The
-  `main` commits after `b635dd46` are audited but open, as the next bullet
-  says.
+  `main` commits after `b635dd46` are audited but open, as the next two
+  bullets say.
 - **Last discovery audit:** colby `v1.6.4` at
   `461a5d87a873a4932997cd9a49042ab30e45a675` (2026-11-20), audited on
   2026-11-28 in [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md):
@@ -371,9 +371,10 @@ changes the graph, and the extraction version does not move.
   is [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md).
 - **Method:** six groups by area, each classified and then verified by a pass
   that re-ran every `ALREADY-HAVE`, `KEEP-RUST` and `N/A` row with the commit's
-  own upstream test fixture; the verification changed 13 dispositions. An
-  `ALREADY-HAVE` row stands only on that fixture, not on a probe of the shapes
-  it names.
+  own upstream test fixture where one exists; a row with none, as most `N/A`
+  rows are, was checked against the commit's file list and the Rust source.
+  The verification changed 13 dispositions. An `ALREADY-HAVE` row stands only
+  on its commit's own fixture, not on a probe of the shapes it names.
 - **Findings:** 174 `PORT`, 66 `PARTIAL`, 8 `DEFER`, 9 `ALREADY-HAVE`, 63 `N/A`
   and 4 `KEEP-RUST`. Most of the range continues upstream's per-language
   precision work: Rust module paths and receiver chains, C and C++ member type
@@ -396,8 +397,10 @@ changes the graph, and the extraction version does not move.
   are missing here (GAP-JAVA-FIELD-INIT, for B).
 - **KNOWN_DIFFS.md:** the entries whose colby side changed say so and name
   their audit rows, among them C# extension methods (colby resolves them now)
-  and nested receivers (colby keeps the whole chain for Kotlin and Python). No
-  new behavior is assumed to follow.
+  and nested receivers (colby keeps a Kotlin receiver chain of up to four
+  segments whole, and a Python chain whole since #1926). 'Sync lanes' records
+  row 78's framework-change difference, where the port is the side a fresh
+  index agrees with. No new behavior is assumed to follow.
 - **Not changed:** the tracked release stays `v1.6.2`; the discovery boundary
   moves to `461a5d87`.
 

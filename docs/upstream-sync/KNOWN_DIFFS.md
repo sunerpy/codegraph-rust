@@ -381,7 +381,10 @@ regex engine), is not listed.
 Where colby's side of an entry changed in upstream's `v1.6.4` range, the entry
 says so and names the rows of
 [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md) that found it
-("v1.6.4 audit row N"); the port's side stays as described.
+("v1.6.4 audit row N"). The port's side is described as at `v0.56.0`; where
+the audit found an entry's account of it out of date, as for
+`codegraph_status`'s worktree warning under Task 22, the entry was rewritten
+to match.
 
 ### Resolution
 
@@ -394,26 +397,30 @@ says so and names the rows of
   receiver names the owner, in Python, Scala and Java as in Go, Rust, Kotlin,
   C#, VB.NET and Dart; for other names it still guesses (v1.6.4 audit row 77).
 - **Nested receivers (#1496, G14, OD-8).** A call down a longer chain
-  (`a.b.c()`, and TS/JS `this.a.b.m()`) keeps its last receiver segment (`b.c`)
-  where colby records the bare `c`. Scala, Swift and Go read colby's link back
-  from the source and hold the result to colby's chain rule (`scala_scope.rs`,
-  `swift_scope.rs`, `go_packages.rs`). The v1.6.4 audit found colby's side
-  different from this in three places: colby keeps the whole chain for Kotlin
-  since `01e0ac3a` (v1.6.4 audit row 88) and for Python (`206449b2`,
-  `9191ab66`; rows 191 and 200), so there the port's kept `b.c` is the side
-  that guesses; and for a TS/JS chain rooted at a name both engines keep the
-  whole chain (row 53). A TS/JS chain rooted at `this` still gets colby's bare
-  name.
+  (`a.b.c()` outside TS/JS, and TS/JS `this.a.b.m()`) keeps its last receiver
+  segment (`b.c`, `b.m`) where colby records the bare method name. A TS/JS
+  chain rooted at a name (`holder.values.get()`) is no difference: both engines
+  keep it whole (v1.6.4 audit row 53). Scala, Swift and Go read colby's link
+  back from the source and hold the result to colby's chain rule
+  (`scala_scope.rs`, `swift_scope.rs`, `go_packages.rs`). For Kotlin and Python
+  colby's side has changed: since `01e0ac3a` (v1.6.4 audit row 88) colby keeps
+  a Kotlin receiver chain of up to four segments whole (`KOTLIN_RECEIVER_CHAIN`
+  in `tree-sitter.ts`), and since #1926 (`642c7bb3`, before the v1.6.4 range;
+  B 72 of the 2026-10-22 audit) it keeps a Python chain whole, as rows 191 and
+  200 found. For those chains the port's kept `b.c` is the side that guesses.
+  A TS/JS chain rooted at `this` still gets colby's bare name.
 - **Rust calls that lost their receiver (P15, the Rust half of #2167, OD-8).** A
   call the extractor recorded under a bare name binds only a same-named method,
   never through a `use`, a fuzzy guess or a std method's name; a bare `Ok`,
   `Err`, `Some` or `None` is the prelude's unless a `use` in scope imports a
   project variant (`name_matcher.rs`, `rust_lexical.rs`). Since `v1.6.4` the
-  difference runs both ways: colby reads more Rust receivers from the chain
-  (`9c4794d6`, `2b5adb3a`; v1.6.4 audit rows 38 and 231), and it refuses two
-  guesses the port still makes, a self-less associated function reached through
-  method syntax and a by-name guess into an `impl` of an outside trait unless
-  the receiver is named after the type (`be3a0e08`, row 273).
+  difference runs both ways: colby reads more Rust receivers, from the source
+  text at a bare-named call's column (`8fdc8a1e`, v1.6.4 audit row 26) and
+  from the chain a reference keeps (`9c4794d6`, `2b5adb3a`; rows 38 and 231),
+  and it refuses two guesses the port still makes, a self-less associated
+  function reached through method syntax and a by-name guess into an `impl` of
+  an outside trait unless the receiver is named after the type (`be3a0e08`,
+  row 273).
 - **Untyped Python method values (#2218, OD-8).** `self.store.fetch` stays
   unresolved even when one project method bears the name (`member_value.rs`).
 - **C# extension methods (W3-05c, owner 2026-10-11, OD-8).** A call on an
@@ -885,9 +892,10 @@ says so and names the rows of
   sole one" counts distinct nodes, so two entries that reach one method are
   one candidate, and a `0.6` answer names the module of that node's first
   entry. The platform preference (Objective-C, then Swift, then any) is no
-  ambiguity and is colby's. colby's order of the candidates (`localeCompare`,
-  and by UTF-16 code unit since `7ff2841e`, v1.6.4 audit row 65) plays no part
-  (`frameworks/swift_objc.rs`, `frameworks/react_native.rs`,
+  ambiguity and is colby's. colby's order of the candidates (`localeCompare`;
+  `7ff2841e` changed only the React Native bridge's, which now sorts an
+  `RCT_EXTERN` class's Swift methods by UTF-16 code unit, v1.6.4 audit row 65)
+  plays no part (`frameworks/swift_objc.rs`, `frameworks/react_native.rs`,
   `frameworks/expo_modules.rs`, `synthesis/react_native.rs`). Two answers
   colby gives are withheld besides (OD-B28). The Swift–Objective-C and React
   Native bridges' answers below `0.9` only fill in: one gives way to any
@@ -1465,6 +1473,17 @@ both. ASP.NET's route names (W7-19f) need none either: every sync recomputes
 a constant route's and an endpoint group's names from their qualified
 names, and a route whose constant or group head went away gets its file's
 name back (`frameworks/aspnet.rs`), where colby's sync keeps the old name.
+
+A framework that arrives or goes needs no lane either: a sync whose detection
+finds another framework set than the index's re-extracts and re-resolves every
+file, so it ends where a fresh index does (`sync.rs`, `control_inputs.rs`).
+colby's sync detects again when what detection read has changed (`31ec9082`,
+#2941), but leaves the files indexed before the change as they were and
+records `frameworksChangedSinceIndex`, so that `status` recommends
+`codegraph index`; in its manifest case `src/server.js` keeps no route until
+then. The port keeps no such record because it leaves no file behind. Here
+the port is the stronger side, the one a fresh index agrees with (v1.6.4
+audit row 78).
 
 Outside import resolution, a few readers still probe or read a file the
 index does not hold, so a file that comes or goes without changing the index
