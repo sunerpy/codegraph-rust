@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.56.2](https://github.com/sunerpy/codegraph-rust/compare/v0.56.1...v0.56.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **index:** keep indexed paths and served source inside the project root ([#363](https://github.com/sunerpy/codegraph-rust/issues/363)) ([e3417d7](https://github.com/sunerpy/codegraph-rust/commit/e3417d75b7d1474d4c865e07446a4686053b2ae4))
+* **index:** never write through a link inside the index directory ([#362](https://github.com/sunerpy/codegraph-rust/issues/362)) ([82c74a2](https://github.com/sunerpy/codegraph-rust/commit/82c74a20871ad93eda83809614d8650244460dca))
+* **index:** read project configuration and index state only from regular files ([#360](https://github.com/sunerpy/codegraph-rust/issues/360)) ([97fa800](https://github.com/sunerpy/codegraph-rust/commit/97fa800d8e0a180348a01eb3b54c9a8b3e0d2f70))
+
 ## [0.56.1](https://github.com/sunerpy/codegraph-rust/compare/v0.56.0...v0.56.1) (2026-11-27)
 
 
