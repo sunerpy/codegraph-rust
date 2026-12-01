@@ -10,7 +10,10 @@
 //!   this process's effective uid. Linux also reports the peer's pid.
 //! - Windows: a client reads the owner SID of the connected pipe; a daemon
 //!   opens the connecting process's token. Either is compared with the user SID
-//!   of this process's token.
+//!   of this process's token. A pipe another account owns is still this user's
+//!   when the token of its server process is: a daemon of v0.56.2 or earlier
+//!   sets no descriptor, so an elevated one leaves its pipe to the
+//!   Administrators group.
 //!
 //! Anything short of a proven match is unproven: callers treat
 //! [`PeerCheck::OtherUser`] and [`PeerCheck::Unknown`] alike and fail closed.
@@ -160,8 +163,34 @@ fn listener_identity(stream: &Stream) -> PeerCheck {
                 .ok()
                 .and_then(|credentials| credentials.pid()),
         },
-        Ok(false) => PeerCheck::OtherUser("the pipe is owned by another account".to_string()),
+        Ok(false) => server_identity(pipe.as_handle()),
         Err(error) => PeerCheck::Unknown(format!("reading the pipe's owner: {error}")),
+    }
+}
+
+/// Who serves a pipe another account owns, from the token of its server
+/// process, the check a daemon runs on its clients. A daemon of v0.56.2 or
+/// earlier creates its pipe with the default descriptor, whose owner is the
+/// Administrators group when the daemon runs elevated.
+#[cfg(windows)]
+fn server_identity(pipe: std::os::windows::io::BorrowedHandle<'_>) -> PeerCheck {
+    let pid = match windows::pipe_server_process_id(pipe) {
+        Ok(pid) => pid,
+        Err(error) => {
+            return PeerCheck::Unknown(format!(
+                "the pipe is owned by another account, and its server process is unknown: {error}"
+            ));
+        }
+    };
+    match windows::process_is_this_user(pid) {
+        Ok(true) => PeerCheck::ThisUser { pid: Some(pid) },
+        Ok(false) => PeerCheck::OtherUser(format!(
+            "the pipe and its server process {pid} run as another account"
+        )),
+        Err(error) => PeerCheck::Unknown(format!(
+            "the pipe is owned by another account, and the user of its server process {pid} is \
+             unknown: {error}"
+        )),
     }
 }
 
@@ -206,6 +235,7 @@ mod windows {
         EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
         TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -319,6 +349,22 @@ mod windows {
         Ok(same)
     }
 
+    /// The id of the process serving the pipe behind the client handle `pipe`.
+    pub(super) fn pipe_server_process_id(pipe: BorrowedHandle<'_>) -> io::Result<u32> {
+        let mut pid = 0u32;
+        // SAFETY: an FFI call on a live pipe handle that writes one `u32`.
+        if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        if pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the pipe reports no server process",
+            ));
+        }
+        Ok(pid)
+    }
+
     /// Whether process `pid` runs as this process's user. A process of another
     /// user usually cannot be opened at all, which is an error, not a match.
     pub(super) fn process_is_this_user(pid: u32) -> io::Result<bool> {
@@ -420,6 +466,58 @@ mod tests {
                 "the client's pid is this process"
             );
         }
+    }
+
+    /// A daemon of v0.56.2 or earlier creates its pipe without a descriptor.
+    /// Elevated, as on GitHub's Windows runners, it leaves the pipe to the
+    /// Administrators group; the client still proves the listener through the
+    /// token of the pipe's server process.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pipe_of_this_user_without_a_descriptor_runs_as_this_user() {
+        use std::os::windows::io::AsHandle as _;
+
+        use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName as _};
+
+        let (rendezvous, _) = scratch_rendezvous("no-descriptor");
+        let name = rendezvous
+            .socket_path
+            .to_str()
+            .unwrap()
+            .to_ns_name::<GenericNamespaced>()
+            .unwrap();
+        let listener = ListenerOptions::new()
+            .name(name)
+            .create_tokio()
+            .expect("bind a pipe with the default descriptor");
+        let client = {
+            let rendezvous = rendezvous.clone();
+            tokio::task::spawn_blocking(move || connect_unchecked(&rendezvous))
+        };
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+            .await
+            .expect("the pipe accepts within 10 s")
+            .expect("accept the connection");
+        let client = client
+            .await
+            .expect("the connecting task finishes")
+            .expect("connect to the pipe");
+
+        let Stream::NamedPipe(pipe) = &client;
+        // Not asserted: a process that is not elevated owns the pipe itself,
+        // and the check then never needs the server process.
+        eprintln!(
+            "the default pipe's owner is this user: {:?}",
+            windows::pipe_owner_is_this_user(pipe.as_handle())
+        );
+        assert_eq!(
+            check_listener_with(&client, PeerOverride::Actual),
+            PeerCheck::ThisUser {
+                pid: Some(std::process::id())
+            },
+            "a pipe this user serves runs as this user, whoever owns it"
+        );
+        drop(accepted);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

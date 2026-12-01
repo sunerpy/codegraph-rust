@@ -1290,7 +1290,10 @@ before any byte moves, in `codegraph-daemon`'s `peer` module. A client checks
 the listener: on Unix the effective uid of the peer credentials must equal its
 own (Linux also reports the peer pid; macOS reports only the uid), and on
 Windows the owner SID of the connected pipe must equal the user SID of the
-client's token. A daemon checks each accepted client the same way, on Windows
+client's token. A pipe another account owns still passes when the token of the
+process serving it (`GetNamedPipeServerProcessId`) has the client's user SID: a
+daemon of v0.56.2 or earlier creates its pipe with the default descriptor, and
+run elevated it leaves the pipe to the Administrators group. A daemon checks each accepted client the same way, on Windows
 through the token of the client's process, and closes a connection it cannot
 prove without sending its hello; such a connection does not count as the
 daemon's first client. Credentials that cannot be read count as unproven, the
@@ -1314,7 +1317,10 @@ bound fails the attach. The hello carries the
 project's `projectIdentity`. A hello of the client's own version and protocol
 attaches only when that identity equals the one the client computes for its
 project; a hello of another version goes to the replacement rules above
-unchanged. A rendezvous that fails either check is unproven. The client sends it
+unchanged. So does a hello of the client's own version and protocol without
+`projectIdentity`: its daemon predates the field (v0.56.2 and earlier, or an
+unreleased build that still reports their version) and is replaced as an older
+release. A rendezvous that fails either check is unproven. The client sends it
 nothing more, never removes it or its record, and does not retry the attach. A
 session then serves in-process: with the writer slot free it takes the slot and
 runs the watcher and catch-up itself; with the slot taken, most likely by this

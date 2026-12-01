@@ -603,8 +603,11 @@ other request, and the daemon's handler answers it with
 `resultType: "complete"`.
 
 A session attaches only to a daemon it can prove: one that runs as the same
-operating-system user, read from the connection's peer credentials (the pipe's
-owner on Windows), and whose hello names this project's identity. A daemon in
+operating-system user, read from the connection's peer credentials (on Windows
+the pipe's owner, or the user of the process serving a pipe another account
+owns), and whose hello names this project's identity. A daemon of the session's
+own version whose hello names no project predates that check and is replaced
+like an older release. A daemon in
 turn serves only clients of its own user. When the process at the project's
 rendezvous is not proven, the session sends it nothing, leaves the rendezvous
 and its record in place, neither polls it nor starts a daemon to compete for

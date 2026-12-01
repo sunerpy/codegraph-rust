@@ -19,6 +19,8 @@
 //! - a daemon sends no hello to a client of another user;
 //! - a hello that never ends is given up within its deadline;
 //! - a hello naming another project is not attached to;
+//! - a daemon of this version whose hello names no project is handed over like
+//!   an older release;
 //! - with this user's daemon running, a session that cannot prove it still
 //!   answers reads and leaves the daemon its writer slot;
 //! - a cold session that cannot prove the daemon it spawned serves reads
@@ -158,21 +160,48 @@ fn hello_line(socket: &Path, identity: &str) -> String {
     format!("{hello}\n")
 }
 
+/// The hello of a daemon of this version that predates `projectIdentity`:
+/// v0.56.2 and earlier, or an unreleased build that still reports their
+/// version, sends these four fields only.
+fn older_hello_line(socket: &Path) -> String {
+    let hello = json!({
+        "codegraph": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "socketPath": socket.to_string_lossy(),
+        "protocol": 1,
+    });
+    format!("{hello}\n")
+}
+
 /// What the stand-in does on each connection.
 #[derive(Clone)]
 enum Behaviour {
     /// Send this hello line, then record every byte received and answer each
     /// request with an id, the way a squatter would.
     Hello(String),
+    /// [`Behaviour::Hello`], and drain like a daemon on a shutdown control
+    /// frame for `identity`: remove the record at `record` (and the socket on
+    /// Unix), close the listener, then acknowledge.
+    Drains {
+        hello: String,
+        identity: String,
+        record: PathBuf,
+        socket: PathBuf,
+    },
     /// Never finish a hello: one byte without a newline every 500 ms on Unix
     /// (each read returns within any per-read timeout), nothing on Windows.
     EndlessHello,
 }
 
+/// The stand-in's listener, which a drain closes from a connection's thread.
+type SharedListener = Arc<Mutex<Option<Listener>>>;
+
 /// Another user's process at the project's rendezvous, with a record that
 /// names a live pid (this test process) so a session takes the warm path.
 struct StandIn {
     socket: PathBuf,
+    /// `None` once a drain closed it.
+    listener: SharedListener,
     stop: Arc<AtomicBool>,
     received: Arc<Mutex<Vec<u8>>>,
     accept: Option<JoinHandle<()>>,
@@ -181,8 +210,11 @@ struct StandIn {
 impl StandIn {
     fn start(project: &Path, behaviour: Behaviour) -> Self {
         let socket = codegraph_daemon::daemon_socket_path(project).unwrap();
+        // The stand-in removes its socket itself, and only while it still
+        // listens: after a drain the path is the next daemon's.
         let listener = ListenerOptions::new()
             .name(rendezvous_name(&socket))
+            .reclaim_name(false)
             .create_sync()
             .expect("bind the stand-in at the project's rendezvous");
         listener
@@ -200,15 +232,18 @@ impl StandIn {
         )
         .expect("write the stand-in's record");
 
+        let listener = Arc::new(Mutex::new(Some(listener)));
         let stop = Arc::new(AtomicBool::new(false));
         let received = Arc::new(Mutex::new(Vec::new()));
         let accept = {
+            let listener = Arc::clone(&listener);
             let stop = Arc::clone(&stop);
             let received = Arc::clone(&received);
             thread::spawn(move || accept_loop(&listener, &behaviour, &stop, &received))
         };
         Self {
             socket,
+            listener,
             stop,
             received,
             accept: Some(accept),
@@ -227,27 +262,35 @@ impl Drop for StandIn {
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
-        if cfg!(unix) {
+        let still_listening = self.listener.lock().unwrap().take().is_some();
+        if cfg!(unix) && still_listening {
             let _ = fs::remove_file(&self.socket);
         }
     }
 }
 
 fn accept_loop(
-    listener: &Listener,
+    listener: &SharedListener,
     behaviour: &Behaviour,
     stop: &Arc<AtomicBool>,
     received: &Arc<Mutex<Vec<u8>>>,
 ) {
     while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
+        let accepted = match listener.lock().unwrap().as_ref() {
+            Some(listener) => listener.accept(),
+            None => return,
+        };
+        match accepted {
             Ok(stream) => {
                 let behaviour = behaviour.clone();
+                let listener = Arc::clone(listener);
                 let stop = Arc::clone(stop);
                 let received = Arc::clone(received);
                 // Detached: a connection ends when its peer closes it or, for
                 // the endless hello, when the stand-in stops.
-                thread::spawn(move || serve_connection(&stream, &behaviour, &stop, &received));
+                thread::spawn(move || {
+                    serve_connection(&stream, &behaviour, &listener, &stop, &received);
+                });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -260,6 +303,7 @@ fn accept_loop(
 fn serve_connection(
     stream: &Stream,
     behaviour: &Behaviour,
+    listener: &SharedListener,
     stop: &AtomicBool,
     received: &Mutex<Vec<u8>>,
 ) {
@@ -278,40 +322,75 @@ fn serve_connection(
                 thread::sleep(Duration::from_millis(500));
             }
         }
-        Behaviour::Hello(hello) => {
-            let mut writer = stream;
-            if writer.write_all(hello.as_bytes()).is_err() || writer.flush().is_err() {
-                return;
+        Behaviour::Hello(hello) => answer_lines(stream, hello, received, |_| false),
+        Behaviour::Drains {
+            hello,
+            identity,
+            record,
+            socket,
+        } => answer_lines(stream, hello, received, |line| {
+            let Some(frame) = codegraph_daemon::parse_control_frame(line) else {
+                return false;
+            };
+            if !frame.authorizes_shutdown_of(identity) {
+                return false;
             }
-            let mut reader = BufReader::new(stream);
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => {}
-                }
-                received.lock().unwrap().extend_from_slice(line.as_bytes());
-                let Some(id) = serde_json::from_str::<Value>(line.trim())
-                    .ok()
-                    .and_then(|message| message.get("id").cloned())
-                else {
-                    continue;
-                };
-                let answer = json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": STAND_IN_ANSWER }],
-                        "isError": false
-                    }
-                });
-                if writeln!(writer, "{answer}")
-                    .and_then(|()| writer.flush())
-                    .is_err()
-                {
-                    return;
-                }
+            let _ = fs::remove_file(record);
+            if cfg!(unix) {
+                let _ = fs::remove_file(socket);
             }
+            drop(listener.lock().unwrap().take());
+            true
+        }),
+    }
+}
+
+/// Send `hello`, then record every line received and answer each request
+/// with an id. A line `drains` accepts is acknowledged as a completed drain,
+/// which ends the connection.
+fn answer_lines(
+    stream: &Stream,
+    hello: &str,
+    received: &Mutex<Vec<u8>>,
+    drains: impl Fn(&str) -> bool,
+) {
+    let mut writer = stream;
+    if writer.write_all(hello.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        received.lock().unwrap().extend_from_slice(line.as_bytes());
+        if drains(line.trim()) {
+            let ack = codegraph_daemon::ControlAck::drained();
+            let _ = writeln!(writer, "{}", serde_json::to_string(&ack).unwrap())
+                .and_then(|()| writer.flush());
+            return;
+        }
+        let Some(id) = serde_json::from_str::<Value>(line.trim())
+            .ok()
+            .and_then(|message| message.get("id").cloned())
+        else {
+            continue;
+        };
+        let answer = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{ "type": "text", "text": STAND_IN_ANSWER }],
+                "isError": false
+            }
+        });
+        if writeln!(writer, "{answer}")
+            .and_then(|()| writer.flush())
+            .is_err()
+        {
+            return;
         }
     }
 }
@@ -719,6 +798,81 @@ fn a_hello_of_another_project_is_not_attached() {
     );
 }
 
+/// Stops the daemon a session spawned for `project`, if one runs.
+struct SpawnedDaemon<'a>(&'a Path);
+
+impl Drop for SpawnedDaemon<'_> {
+    fn drop(&mut self) {
+        let _ = codegraph_daemon::request_daemon_shutdown(self.0, &project_identity(self.0));
+    }
+}
+
+/// Until v0.56.3 changes the version, a build of main reports the version of
+/// v0.56.2, whose daemon sends no `projectIdentity`. Such a daemon of this user
+/// is an older build: the session asks it to drain and attaches to the daemon
+/// it starts in its place.
+#[test]
+fn a_daemon_of_this_version_that_names_no_project_is_handed_over() {
+    let dir = TestDir::new("predates");
+    let project = indexed_project(&dir);
+    let identity = project_identity(&project);
+    let _spawned = SpawnedDaemon(&project);
+    let socket = codegraph_daemon::daemon_socket_path(&project).unwrap();
+    let stand_in = StandIn::start(
+        &project,
+        Behaviour::Drains {
+            hello: older_hello_line(&socket),
+            identity: identity.clone(),
+            record: codegraph_daemon::daemon_pid_path(&project).unwrap(),
+            socket: socket.clone(),
+        },
+    );
+
+    let mut session = Session::start(&project, dir.path(), None);
+    session.handshake();
+    let text = session.search(SYMBOL);
+    let daemon = daemon_pid(&project);
+    let writer = writer_pid(&project);
+    let stderr = session.stderr();
+    session.close();
+    let stopped = codegraph_daemon::request_daemon_shutdown(&project, &identity);
+
+    let received = stand_in.received();
+    let asked_to_drain = received.lines().any(|line| {
+        codegraph_daemon::parse_control_frame(line)
+            .is_some_and(|frame| frame.authorizes_shutdown_of(&identity))
+    });
+    assert!(
+        asked_to_drain,
+        "the session never asked the older build to drain; it received:\n{received}\n\
+         session stderr:\n{stderr}"
+    );
+    assert!(
+        text.contains(SYMBOL) && text.contains("src/live.ts") && !text.contains(STAND_IN_ANSWER),
+        "the session answers the search without the drained daemon: {text}"
+    );
+    assert!(
+        !stderr.contains(UNPROVEN_NOTICE) && !stderr.contains(READ_ONLY_NOTICE),
+        "an older build of this user is neither unproven nor kept:\n{stderr}"
+    );
+    let daemon = daemon.filter(|&pid| pid != std::process::id());
+    assert!(
+        daemon.is_some(),
+        "the session started a daemon in place of the older build; stderr:\n{stderr}"
+    );
+    assert_eq!(
+        writer, daemon,
+        "the new daemon holds the writer slot; stderr:\n{stderr}"
+    );
+    assert!(
+        matches!(
+            stopped,
+            Ok(codegraph_daemon::ShutdownOutcome::Drained { pid }) if Some(pid) == daemon
+        ),
+        "the new daemon drains on request: {stopped:?}"
+    );
+}
+
 /// Guard: the check misjudging this user's own daemon (sudo, a container's
 /// uid namespace, a token Windows will not open) must not end the session or
 /// start a second writer.
@@ -755,15 +909,6 @@ fn a_session_that_cannot_prove_a_running_daemon_still_answers_reads() {
         "the session says it serves reads in-process without auto-sync:\n{stderr}"
     );
     session.close();
-}
-
-/// Stops the daemon a cold session spawned for `project`, if one runs.
-struct SpawnedDaemon<'a>(&'a Path);
-
-impl Drop for SpawnedDaemon<'_> {
-    fn drop(&mut self) {
-        let _ = codegraph_daemon::request_daemon_shutdown(self.0, &project_identity(self.0));
-    }
 }
 
 /// A cold session spawns this user's daemon, then cannot prove it: the lease

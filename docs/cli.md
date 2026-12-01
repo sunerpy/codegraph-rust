@@ -1206,9 +1206,11 @@ logging the reason to `.codegraph/daemon.log`.
 
 A daemon keeps running the code it started with, so after an upgrade the
 project's daemon can be an older build than the session that finds it. A
-session that meets a daemon of another version reads the version from the
-daemon's hello and replaces it only when it is an older plain `X.Y.Z` release:
-it asks the daemon to drain over its control channel, which is bound to this
+session that meets a daemon of another build reads the version from the
+daemon's hello and replaces it only when it is an older plain `X.Y.Z` release,
+or of the session's own version with a hello that names no project (it predates
+the project check: v0.56.2 and earlier, or an unreleased build that still
+reports their version): it asks the daemon to drain over its control channel, which is bound to this
 project's identity, so no process is ever signalled by pid, then starts a daemon
 from its own install and attaches to it. Sessions attached to the old daemon end
 when it drains, and their clients reconnect. A daemon of a newer release, a

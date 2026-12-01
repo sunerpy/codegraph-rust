@@ -319,7 +319,7 @@ pub enum ConnectError {
     /// Something accepted it, but is not proven to be this user's daemon for
     /// this project: the operating system does not show it running as this
     /// user (the connection was closed without reading or writing a byte), or
-    /// its hello names no project or another one (nothing was written to it).
+    /// its hello names another project (nothing was written to it).
     Unproven(String),
 }
 
