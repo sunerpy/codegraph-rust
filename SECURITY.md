@@ -55,8 +55,10 @@ An MCP session attaches only to a project daemon that runs as the same
 operating-system user and names the same project in its hello, and a daemon
 serves only clients that run as its own user. The daemon's Unix socket is
 private to its owner (mode `0600`), and its Windows named pipe admits only its
-owner. A session that cannot prove who listens at its project's rendezvous sends
-it nothing and serves the project in-process
+owner. On Windows a session opens the pipe at the identification level, so
+whoever listens at the name can learn which user connected but cannot act as
+that user. A session that cannot prove who listens at its project's rendezvous
+sends it nothing and serves the project in-process
 ([`docs/mcp.md`](docs/mcp.md#daemon--live-watch)). Processes of the same user
 are one trust domain: the check does not separate them.
 

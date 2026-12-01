@@ -1299,7 +1299,13 @@ after binding it and gives up that candidate when it cannot. On Windows it
 creates the pipe with a security descriptor whose owner is the daemon's user
 and whose protected DACL allows only that user. The first pipe instance is
 created exclusively (`FILE_FLAG_FIRST_PIPE_INSTANCE`), so a name another process
-holds makes the daemon's bind fail instead of sharing the name.
+holds makes the daemon's bind fail instead of sharing the name. A Windows client
+opens the pipe itself (`CreateFileW` with `SECURITY_SQOS_PRESENT |
+SECURITY_IDENTIFICATION`) rather than through interprocess, whose open sets no
+impersonation level. The listener's token for the client is therefore an
+identification token: before the owner check runs, a listener that took the name
+first can read which user connected but cannot act as that user, even with
+`SeImpersonatePrivilege`.
 
 The client reads the daemon's hello with bounds: at most `MAX_HELLO_LINE_BYTES`
 (4096) bytes plus one, within `DAEMON_HELLO_TIMEOUT_MS` (2 s) in total, and one

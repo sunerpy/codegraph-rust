@@ -47,13 +47,15 @@ tokio = { version = "1", features = [
 rustix = { workspace = true, features = ["net"] }
 
 # Windows process introspection (OpenProcess + GetExitCodeProcess liveness),
-# the user behind a pipe peer (pipe owner, process token) and the daemon pipe's
-# security descriptor (SDDL strings are UTF-16, hence widestring).
+# the user behind a pipe peer (pipe owner, process token), the daemon pipe's
+# security descriptor (SDDL strings are UTF-16, hence widestring) and the
+# client's identification-level open of the pipe (CreateFileW).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }

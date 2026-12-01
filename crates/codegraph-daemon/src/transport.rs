@@ -4,6 +4,8 @@
 //! Both arms are wired: unix binds a `.sock` filesystem path via
 //! `GenericFilePath`; windows binds a bare `codegraph-<hash16>` namespaced
 //! name via `GenericNamespaced` (interprocess prepends `\\.\pipe\` itself).
+//! A Windows client opens the pipe itself, at the identification level (see
+//! [`connect_unchecked`]).
 
 use std::io;
 #[cfg(unix)]
@@ -18,6 +20,7 @@ use interprocess::local_socket::ListenerNonblockingMode;
 use interprocess::local_socket::ListenerOptions;
 #[cfg(test)]
 use interprocess::local_socket::traits::Listener as _;
+#[cfg(unix)]
 use interprocess::local_socket::traits::Stream as _;
 #[cfg(unix)]
 use interprocess::local_socket::{GenericFilePath, ToFsName};
@@ -179,13 +182,24 @@ impl Rendezvous {
     // name avoids double-prefixing (plan decision #8/#9).
     #[cfg(windows)]
     fn name(&self) -> io::Result<interprocess::local_socket::Name<'_>> {
-        let bare = self.socket_path.to_str().ok_or_else(|| {
+        self.bare_pipe_name()?.to_ns_name::<GenericNamespaced>()
+    }
+
+    /// The full path of the Windows pipe, `\\.\pipe\<bare name>`: the path
+    /// interprocess derives from [`Self::name`], for the client's own open.
+    #[cfg(windows)]
+    fn pipe_path(&self) -> io::Result<String> {
+        Ok(format!(r"\\.\pipe\{}", self.bare_pipe_name()?))
+    }
+
+    #[cfg(windows)]
+    fn bare_pipe_name(&self) -> io::Result<&str> {
+        self.socket_path.to_str().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "daemon pipe name is not valid UTF-8",
             )
-        })?;
-        bare.to_ns_name::<GenericNamespaced>()
+        })
     }
 
     #[cfg(unix)]
@@ -361,8 +375,84 @@ pub fn connect(rendezvous: &Rendezvous) -> Result<Stream, ConnectError> {
 }
 
 /// Connect without asking who listens. Only [`connect`] and tests use it.
+#[cfg(unix)]
 pub(crate) fn connect_unchecked(rendezvous: &Rendezvous) -> io::Result<Stream> {
     Stream::connect(rendezvous.name()?)
+}
+
+/// Connect without asking who listens. Only [`connect`] and tests use it.
+///
+/// The pipe is opened here rather than by interprocess, whose open asks for no
+/// impersonation level and so lets whoever listens at the name act as this
+/// user (`SecurityImpersonation`) before [`connect`] can check who it is. This
+/// open allows identification only: a listener may learn which user connected
+/// but cannot act as that user. Everything else follows interprocess's
+/// `Stream::connect`: read and write access, a byte-mode overlapped handle,
+/// blocking, and on a busy pipe a wait with no time limit for a free instance.
+#[cfg(windows)]
+pub(crate) fn connect_unchecked(rendezvous: &Rendezvous) -> io::Result<Stream> {
+    let path = widestring::U16CString::from_str(rendezvous.pipe_path()?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let handle = pipe_client::open(&path)?;
+    let pipe = interprocess::os::windows::named_pipe::local_socket::Stream::try_from(handle)
+        .map_err(io::Error::from)?;
+    // Nothing was written, so dropping the stream need not wait for the
+    // listener to read; interprocess's own client starts in the same state.
+    pipe.inner().assume_flushed();
+    Ok(Stream::from(pipe))
+}
+
+/// The client open of a daemon pipe, at the identification level.
+#[cfg(windows)]
+mod pipe_client {
+    use std::io;
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use std::ptr::null_mut;
+
+    use widestring::U16CStr;
+    use windows_sys::Win32::Foundation::{
+        ERROR_PIPE_BUSY, FALSE, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    };
+    use windows_sys::Win32::System::Pipes::{NMPWAIT_WAIT_FOREVER, WaitNamedPipeW};
+
+    /// Overlapped, as interprocess's streams expect, and naming the
+    /// impersonation level a listener may use: identification.
+    const FLAGS: u32 = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+
+    /// Open the client end of the pipe at `path`. While every instance is
+    /// busy, wait for one to be free and try again, as interprocess does.
+    pub(super) fn open(path: &U16CStr) -> io::Result<OwnedHandle> {
+        loop {
+            // SAFETY: an FFI call; `path` is NUL-terminated and outlives it.
+            let raw = unsafe {
+                CreateFileW(
+                    path.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    null_mut(),
+                    OPEN_EXISTING,
+                    FLAGS,
+                    null_mut(),
+                )
+            };
+            if raw != INVALID_HANDLE_VALUE {
+                // SAFETY: `CreateFileW` succeeded, so `raw` is a handle nobody else owns.
+                return Ok(unsafe { OwnedHandle::from_raw_handle(raw) });
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
+                return Err(error);
+            }
+            // SAFETY: an FFI call; `path` is NUL-terminated and outlives it.
+            if unsafe { WaitNamedPipeW(path.as_ptr(), NMPWAIT_WAIT_FOREVER) } == FALSE {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
 }
 
 /// Bind the async (tokio) daemon listener at `rendezvous`, admitting only this
@@ -445,10 +535,10 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use std::ptr::null_mut;
 
-    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FALSE, LocalFree};
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FALSE, HANDLE, LocalFree, TRUE};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
         SE_KERNEL_OBJECT,
@@ -456,8 +546,12 @@ mod windows_tests {
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSecurityDescriptorControl,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf,
+        SE_DACL_PROTECTED, SECURITY_IMPERSONATION_LEVEL, SecurityIdentification, TOKEN_QUERY,
+        TokenImpersonationLevel,
     };
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
     use super::*;
 
@@ -616,6 +710,98 @@ mod windows_tests {
         assert!(
             second.is_err(),
             "a second listener bound a pipe name already in use"
+        );
+    }
+
+    /// The level at which the listener behind `server` may act as its client:
+    /// the listener impersonates the client on this thread, reads the level
+    /// of the token it was given, and reverts before returning.
+    fn impersonation_level_of_client(server: &AsyncStream) -> SECURITY_IMPERSONATION_LEVEL {
+        let AsyncStream::NamedPipe(pipe) = server;
+        let handle = pipe.as_handle().as_raw_handle();
+        // SAFETY: an FFI call on the live server end of a connected pipe.
+        let impersonating = unsafe { ImpersonateNamedPipeClient(handle) };
+        assert_ne!(
+            impersonating,
+            FALSE,
+            "the listener impersonates its client: {}",
+            io::Error::last_os_error()
+        );
+        let mut raw: HANDLE = null_mut();
+        // SAFETY: an FFI call that writes a token handle on success. Opening
+        // as self works at every level, Identification included.
+        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &mut raw) };
+        let open_error = io::Error::last_os_error();
+        // SAFETY: undoes the impersonation above, on the same thread.
+        let reverted = unsafe { RevertToSelf() };
+        assert_ne!(reverted, FALSE, "the listener reverts to itself");
+        assert_ne!(opened, FALSE, "open the impersonation token: {open_error}");
+        // SAFETY: `OpenThreadToken` succeeded, so `raw` is a handle nobody else owns.
+        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut level: SECURITY_IMPERSONATION_LEVEL = -1;
+        let mut length = 0u32;
+        // SAFETY: `level` is a writable cell of the size passed.
+        let read = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenImpersonationLevel,
+                (&raw mut level).cast(),
+                std::mem::size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
+                &mut length,
+            )
+        };
+        assert_ne!(
+            read,
+            FALSE,
+            "read the token's impersonation level: {}",
+            io::Error::last_os_error()
+        );
+        level
+    }
+
+    /// A client opens the daemon pipe at the identification level: whoever
+    /// listens at the name, a squatter included, may learn which user
+    /// connected but cannot act as that user. Without the client's quality
+    /// of service the level is `SecurityImpersonation`. The listener reads a
+    /// byte first, so the check does not depend on whether a listener may
+    /// impersonate before it has read anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listener_can_identify_but_not_impersonate_a_client() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        use interprocess::local_socket::traits::tokio::Listener as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let rendezvous = scratch_pipe("sqos");
+        let listener = bind_tokio(&rendezvous).expect("bind the daemon pipe");
+        let client = {
+            let rendezvous = rendezvous.clone();
+            tokio::task::spawn_blocking(move || connect(&rendezvous))
+        };
+        let mut server = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("the daemon pipe accepts within 10 s")
+            .expect("accept the client");
+        let client = client
+            .await
+            .expect("the connecting task finishes")
+            .expect("this user connects to the daemon pipe");
+        (&client).write_all(b"?").expect("the client writes a byte");
+        let mut byte = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(10), server.read_exact(&mut byte))
+            .await
+            .expect("the listener reads within 10 s")
+            .expect("the listener reads the client's byte");
+
+        let level = impersonation_level_of_client(&server);
+        drop(client);
+        drop(server);
+        drop(listener);
+        assert_eq!(
+            level, SecurityIdentification,
+            "the listener got the client's token at level {level} \
+             (1 = SecurityIdentification, 2 = SecurityImpersonation)"
         );
     }
 }
