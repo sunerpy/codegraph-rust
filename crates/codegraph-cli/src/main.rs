@@ -4603,6 +4603,75 @@ fn daemon_already_running(project_root: &Path) -> bool {
         .is_some_and(|info| codegraph_daemon::is_process_alive(info.pid))
 }
 
+#[cfg(all(test, unix))]
+mod daemon_record_tests {
+    use super::{daemon_already_running, previous_daemon_owner_may_be_live};
+    use crate::test_env::env_guard;
+    use std::path::{Path, PathBuf};
+
+    fn temp_project(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-cli-daemon-record-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    /// Project A's `daemon.pid` is a relative link to project B's record of a
+    /// live daemon (this process). A link is no daemon's record: A has no
+    /// running daemon. The startup gate still treats an entry it cannot read
+    /// as a record as possibly live, so it never folds a live daemon's log.
+    #[test]
+    fn a_link_to_another_projects_live_record_is_no_running_daemon() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let a = temp_project("link-a");
+        let b = temp_project("link-b");
+        let a_pid = codegraph_daemon::daemon_pid_path(&a).unwrap();
+        let b_pid = codegraph_daemon::daemon_pid_path(&b).unwrap();
+        std::fs::create_dir_all(a_pid.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(b_pid.parent().unwrap()).unwrap();
+        let record = codegraph_daemon::DaemonLockInfo {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: codegraph_daemon::daemon_socket_path(&b).unwrap(),
+            started_at: 1,
+        };
+        std::fs::write(&b_pid, codegraph_daemon::encode_lock_info(&record).unwrap()).unwrap();
+        assert_eq!(
+            a_pid.strip_prefix(&a).unwrap().components().count(),
+            2,
+            "precondition: A's record sits two levels below A"
+        );
+        let b_from_a = Path::new("..")
+            .join("..")
+            .join(b.file_name().unwrap())
+            .join(b_pid.strip_prefix(&b).unwrap());
+        std::os::unix::fs::symlink(&b_from_a, &a_pid).unwrap();
+        assert_eq!(
+            std::fs::read(&a_pid).unwrap(),
+            std::fs::read(&b_pid).unwrap(),
+            "precondition: the link resolves to B's record"
+        );
+
+        assert!(
+            previous_daemon_owner_may_be_live(&a),
+            "the startup gate fails closed"
+        );
+        assert!(
+            !daemon_already_running(&a),
+            "B's daemon must not count as A's"
+        );
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+}
+
 fn poll_for_daemon_socket(project_root: &Path) {
     let deadline = std::time::Instant::now() + DAEMON_SOCKET_POLL_TIMEOUT;
     while std::time::Instant::now() < deadline {
