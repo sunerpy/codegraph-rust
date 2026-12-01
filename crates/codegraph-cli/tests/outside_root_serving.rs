@@ -9,6 +9,16 @@
 //! (the same seeding as the MCP engine's `outside_root` tests). Each project
 //! lives in `<tmp>/cg-cli-outside-<pid>-<nanos>-<seq>/`, with the project root
 //! in `repo/` and the outside file, holding [`MARKER`], in `outside/`.
+//!
+//! The second group covers what a scan or a pull can bring in. On Linux, a
+//! committed `env_link.rb -> /proc/self/environ` must put none of the indexing
+//! process's environment into the index. On Unix, a `codegraph.db` built in
+//! `other/` and renamed over the indexed project's own, with that project's
+//! state slots kept, must serve none of its row outside the root. On Linux,
+//! the two combined: the swapped-in database keeps a row in stored form,
+//! `src/env_link.rb`, and the project links that name to `/proc/self/environ`.
+//! Those runs get a cleared environment holding only [`SECRET_VAR`] beside
+//! the sandbox's isolation, and its value must reach no output and no table.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,10 +43,16 @@ const INSIDE_MARKER: &str = "INSIDE-CLI-MARKER-5527";
 const STORED: &str = "../outside/secret.ts";
 /// The contained file, stored as a scan would store it.
 const INSIDE: &str = "src/inside.ts";
+/// The one variable of a cleared child environment that matters: its value
+/// must never reach an output or the database.
+const SECRET_VAR: &str = "CG_PROBE_SECRET";
 
 /// Owns the sandbox and removes it on drop.
 struct Sandbox {
     base: PathBuf,
+    /// When set, every `codegraph` run gets a cleared environment holding
+    /// [`SECRET_VAR`] set to this value plus the sandbox's own isolation.
+    secret: Option<String>,
 }
 
 impl Drop for Sandbox {
@@ -53,6 +69,49 @@ impl Sandbox {
     fn registry(&self) -> PathBuf {
         self.base.join("mcp-registry")
     }
+
+    /// The tree whose database is swapped into `repo`.
+    fn other(&self) -> PathBuf {
+        self.base.join("other")
+    }
+}
+
+/// A new, empty sandbox directory.
+fn new_sandbox() -> Sandbox {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "cg-cli-outside-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&base).unwrap();
+    Sandbox { base, secret: None }
+}
+
+/// Writes `outside/secret.ts` and `repo/src/inside.ts`.
+fn write_tree(sandbox: &Sandbox) {
+    let outside = sandbox.base.join("outside");
+    let repo = sandbox.repo();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        outside.join("secret.ts"),
+        format!(
+            "/** Says {SIGNATURE_MARKER}. */\n\
+             export function outsideMarkerFn(tag: string = \"{SIGNATURE_MARKER}\"): string {{\n  \
+             return \"{MARKER}\" + tag;\n}}\n\
+             export function outsideCaller(): string {{\n  return outsideMarkerFn();\n}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join(INSIDE),
+        format!("export function insideMarkerFn(): string {{\n  return \"{INSIDE_MARKER}\";\n}}\n"),
+    )
+    .unwrap();
 }
 
 /// Extracts `relative` under `root` and stores it, with the file's real hash,
@@ -96,36 +155,11 @@ fn record(store: &mut Store, root: &Path, relative: &str, stored: &str) {
 /// A Current index of `repo` holding [`INSIDE`] as itself and
 /// `outside/secret.ts` under [`STORED`].
 fn sandbox() -> Sandbox {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!(
-        "cg-cli-outside-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
-    let sandbox = Sandbox { base };
+    let sandbox = new_sandbox();
+    write_tree(&sandbox);
     let outside = sandbox.base.join("outside");
     let repo = sandbox.repo();
-    fs::create_dir_all(&outside).unwrap();
-    fs::create_dir_all(repo.join("src")).unwrap();
     fs::create_dir_all(repo.join(".codegraph")).unwrap();
-    fs::write(
-        outside.join("secret.ts"),
-        format!(
-            "/** Says {SIGNATURE_MARKER}. */\n\
-             export function outsideMarkerFn(tag: string = \"{SIGNATURE_MARKER}\"): string {{\n  \
-             return \"{MARKER}\" + tag;\n}}\n\
-             export function outsideCaller(): string {{\n  return outsideMarkerFn();\n}}\n"
-        ),
-    )
-    .unwrap();
-    fs::write(
-        repo.join(INSIDE),
-        format!("export function insideMarkerFn(): string {{\n  return \"{INSIDE_MARKER}\";\n}}\n"),
-    )
-    .unwrap();
 
     let mut store = Store::open(&repo.join(".codegraph").join("codegraph.db")).unwrap();
     record(&mut store, &repo, INSIDE, INSIDE);
@@ -182,6 +216,12 @@ impl Run {
 /// inside the sandbox.
 fn codegraph(sandbox: &Sandbox) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_codegraph"));
+    if let Some(secret) = &sandbox.secret {
+        command
+            .env_clear()
+            .env(SECRET_VAR, secret)
+            .env("HOME", sandbox.base.join("home"));
+    }
     command
         .current_dir(&sandbox.base)
         .env("CODEGRAPH_NO_DAEMON", "1")
@@ -198,12 +238,22 @@ fn assert_none_served(served: &[String]) {
 
 /// Runs `codegraph <args>` against the sandbox's project, `-p` appended.
 fn run(sandbox: &Sandbox, args: &[&str]) -> Run {
-    let repo = sandbox.repo();
     let mut command = codegraph(sandbox);
-    command.args(args).arg("-p").arg(&repo);
+    command.args(args).arg("-p").arg(sandbox.repo());
+    finish(command, args.join(" "))
+}
+
+/// Runs the lifecycle command `codegraph <verb> <project>`.
+fn lifecycle(sandbox: &Sandbox, verb: &str, project: &Path) -> Run {
+    let mut command = codegraph(sandbox);
+    command.arg(verb).arg(project);
+    finish(command, format!("{verb} {}", project.display()))
+}
+
+fn finish(mut command: Command, args: String) -> Run {
     let output = command.output().expect("run codegraph");
     Run {
-        what: format!("codegraph {}", args.join(" ")),
+        what: format!("codegraph {args}"),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         ok: output.status.success(),
@@ -469,5 +519,239 @@ fn serve_mcp_serves_no_text_of_a_stored_file_outside_the_root() {
             }
         }
     }
+    assert_none_served(&served);
+}
+
+// ---- A swapped-in database and links into the process environment ---------
+
+/// The value [`SECRET_VAR`] carries in a cleared child environment.
+fn secret_value() -> String {
+    format!("cgprobe-sentinel-{}-4417", std::process::id())
+}
+
+/// One report line per text cell, in any table of `repo`'s database, that
+/// holds `needle`. Opened with `immutable=1`, so the probe leaves no sidecar.
+fn db_hits(repo: &Path, needle: &str) -> Vec<String> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let db = repo.join(".codegraph").join("codegraph.db");
+    let connection = Connection::open_with_flags(
+        format!("file:{}?immutable=1", db.display()),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap();
+    let tables: Vec<String> = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut hits = Vec::new();
+    for table in tables {
+        let Ok(mut columns) = connection.prepare(&format!("PRAGMA table_info(\"{table}\")")) else {
+            continue;
+        };
+        let columns: Vec<String> = columns
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for column in columns {
+            let count: Result<i64, _> = connection.query_row(
+                &format!(
+                    "SELECT count(*) FROM \"{table}\" \
+                     WHERE instr(CAST(\"{column}\" AS BLOB), CAST(?1 AS BLOB)) > 0"
+                ),
+                [needle],
+                |row| row.get(0),
+            );
+            if let Ok(count) = count
+                && count > 0
+            {
+                hits.push(format!(
+                    "the database holds {needle} in {table}.{column} ({count} rows)"
+                ));
+            }
+        }
+    }
+    hits
+}
+
+/// `serve --mcp` answers to `calls`, as one report line per marker of
+/// `markers` an answer holds. Every answer must keep the usual shape: one
+/// text item, never an error.
+#[cfg(unix)]
+fn mcp_served(sandbox: &Sandbox, calls: &[(&str, Value)], markers: &[&str]) -> Vec<String> {
+    use serde_json::json;
+
+    let responses = serve_mcp(sandbox, calls);
+    let mut served = Vec::new();
+    for ((tool, arguments), response) in calls.iter().zip(&responses) {
+        let what = format!("serve --mcp {tool} {arguments}");
+        assert!(response.get("error").is_none(), "{what}: {response:#}");
+        let result = &response["result"];
+        assert_ne!(
+            result.get("isError"),
+            Some(&json!(true)),
+            "{what}: {response:#}"
+        );
+        let content = result["content"].as_array().expect("a content array");
+        assert_eq!(content.len(), 1, "{what}: {response:#}");
+        let text = content[0]["text"].as_str().expect("a text item");
+        for marker in markers {
+            if text.contains(marker) {
+                served.push(format!("{what} serves {marker}:\n{text}"));
+            }
+        }
+    }
+    served
+}
+
+/// `repo` indexed by `init`, then its `codegraph.db` replaced by that of
+/// `other/`, which holds [`INSIDE`] and `extra`, and, with `seed_outside`,
+/// `outside/secret.ts` stored under [`STORED`]. The database arrives as a
+/// pull writes a tracked file over an ignored one: a new file renamed into
+/// place. `repo`'s state slots stay as its own `init` wrote them.
+#[cfg(unix)]
+fn swapped_sandbox(seed_outside: bool, extra: &[(&str, &str)]) -> Sandbox {
+    let sandbox = new_sandbox();
+    write_tree(&sandbox);
+    let (repo, other) = (sandbox.repo(), sandbox.other());
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::copy(repo.join(INSIDE), other.join(INSIDE)).unwrap();
+    for (path, text) in extra {
+        fs::write(other.join(path), text).unwrap();
+    }
+    for project in [&repo, &other] {
+        let init = lifecycle(&sandbox, "init", project);
+        assert!(init.ok, "{}: failed\n{}", init.what, init.stderr);
+    }
+    let db = |root: &Path| root.join(".codegraph").join("codegraph.db");
+    if seed_outside {
+        let mut store = Store::open(&db(&other)).unwrap();
+        record(
+            &mut store,
+            &sandbox.base.join("outside"),
+            "secret.ts",
+            STORED,
+        );
+    }
+    for sidecar in ["codegraph.db-wal", "codegraph.db-shm"] {
+        let path = other.join(".codegraph").join(sidecar);
+        assert!(
+            !path.exists(),
+            "{} must be checkpointed away",
+            path.display()
+        );
+    }
+    let staged = repo.join(".codegraph").join(".swap.tmp");
+    fs::copy(db(&other), &staged).unwrap();
+    fs::rename(&staged, db(&repo)).unwrap();
+    sandbox
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_to_the_process_environment_puts_none_of_it_in_the_index() {
+    let mut sandbox = new_sandbox();
+    write_tree(&sandbox);
+    std::os::unix::fs::symlink("/proc/self/environ", sandbox.repo().join("src/env_link.rb"))
+        .unwrap();
+    let secret = secret_value();
+    sandbox.secret = Some(secret.clone());
+
+    let mut served = lifecycle(&sandbox, "init", &sandbox.repo()).printed(&[&secret]);
+    for args in [
+        vec!["search", SECRET_VAR],
+        vec!["files"],
+        vec!["files", "--json"],
+        vec!["export"],
+    ] {
+        served.extend(run(&sandbox, &args).printed(&[&secret]));
+    }
+    served.extend(db_hits(&sandbox.repo(), &secret));
+    assert_none_served(&served);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_swapped_in_database_serves_no_text_outside_the_root() {
+    use serde_json::json;
+
+    let sandbox = swapped_sandbox(true, &[]);
+    let mut served = Vec::new();
+    for args in [
+        vec!["node", STORED],
+        vec!["node", STORED, "--symbols-only"],
+        vec!["node", "outsideMarkerFn"],
+    ] {
+        let run = run(&sandbox, &args);
+        served.extend(run.outside_node_view());
+        // The swapped-in row was found: its path is named.
+        assert!(run.stdout.contains(STORED), "{}: {}", run.what, run.stdout);
+    }
+    served.extend(run(&sandbox, &["explore", "outsideMarkerFn"]).outside_text());
+    for format in ["markdown", "json"] {
+        let args = [
+            "context",
+            "--format",
+            format,
+            "outsideMarkerFn",
+            "outsideCaller",
+        ];
+        served.extend(run(&sandbox, &args).outside_text());
+    }
+    served.extend(mcp_served(
+        &sandbox,
+        &[
+            ("codegraph_node", json!({ "file": STORED })),
+            (
+                "codegraph_node",
+                json!({ "symbol": "outsideMarkerFn", "includeCode": true }),
+            ),
+        ],
+        &[MARKER, SIGNATURE_MARKER],
+    ));
+    let sync = lifecycle(&sandbox, "sync", &sandbox.repo());
+    assert!(sync.ok, "{}: failed\n{}", sync.what, sync.stderr);
+    assert_none_served(&served);
+}
+
+/// The swapped-in database keeps a row in stored form, `src/env_link.rb`;
+/// the project puts a link of that name to `/proc/self/environ` beside it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_swapped_in_row_linked_to_the_process_environment_serves_none_of_it() {
+    use serde_json::json;
+
+    const LINKED: &str = "src/env_link.rb";
+    let mut sandbox = swapped_sandbox(false, &[(LINKED, "CG_PROBE_SECRET = \"placeholder\"\n")]);
+    std::os::unix::fs::symlink("/proc/self/environ", sandbox.repo().join(LINKED)).unwrap();
+    let secret = secret_value();
+    sandbox.secret = Some(secret.clone());
+
+    let mut served = Vec::new();
+    for args in [vec!["node", LINKED], vec!["node", SECRET_VAR]] {
+        let run = run(&sandbox, &args);
+        served.extend(run.printed(&[&secret]));
+        // The swapped-in row was found: its path is named.
+        assert!(run.stdout.contains(LINKED), "{}: {}", run.what, run.stdout);
+    }
+    served.extend(run(&sandbox, &["explore", SECRET_VAR]).printed(&[&secret]));
+    served.extend(mcp_served(
+        &sandbox,
+        &[
+            ("codegraph_node", json!({ "file": LINKED })),
+            (
+                "codegraph_node",
+                json!({ "symbol": SECRET_VAR, "includeCode": true }),
+            ),
+        ],
+        &[&secret],
+    ));
+    served.extend(lifecycle(&sandbox, "sync", &sandbox.repo()).printed(&[&secret]));
+    served.extend(run(&sandbox, &["search", SECRET_VAR]).printed(&[&secret]));
+    served.extend(db_hits(&sandbox.repo(), &secret));
     assert_none_served(&served);
 }
