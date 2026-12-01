@@ -195,10 +195,13 @@ impl Rendezvous {
 /// Whether the entry at `path` is provably a socket nobody listens on: the
 /// entry itself (not what a link names) is a socket, and a non-blocking
 /// connect to it is refused. Anything else — a successful connect, a full
-/// backlog, a permission error, a path too long for an address, any other
-/// error — may be a live listener, so the answer is `false` and the caller
-/// leaves the entry alone. A probe that reaches a live daemon only opens a
-/// session it closes at once.
+/// backlog on Linux (`EAGAIN`), a permission error, a path too long for an
+/// address, any other error — may be a live listener, so the answer is
+/// `false` and the caller leaves the entry alone. A probe that reaches a live
+/// daemon only opens a session it closes at once.
+///
+/// On macOS a listener whose accept backlog is full also refuses the connect
+/// (`ECONNREFUSED`), so there such a live socket reads as dead.
 #[cfg(unix)]
 pub(crate) fn dead_socket_entry(path: &Path) -> bool {
     use std::os::unix::fs::FileTypeExt as _;

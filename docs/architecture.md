@@ -1304,8 +1304,11 @@ Socket removal follows one rule. A daemon removes the socket it bound itself
 when it exits. Any other cleanup removes the entry at a socket path only after
 proving that nothing listens there: the entry is itself a socket (not a link to
 one) and a non-blocking connect to it is refused. Any other connect result,
-including success, a full backlog or a permission error, leaves the entry. On
-Windows no cleanup removes a rendezvous; a named pipe goes with its owner. A
+including success, a full backlog on Linux or a permission error, leaves the
+entry. On macOS a listener whose accept backlog is full also refuses a
+connect, so there the socket of a daemon with that many connections waiting
+counts as dead. On Windows no cleanup removes a rendezvous; a named pipe goes
+with its owner. A
 daemon that finds the writer lock held never bound a socket, so it withdraws
 only its own record. When it binds, a daemon removes a link, a regular file or
 another non-socket entry at a candidate path, skips a directory, and removes a
