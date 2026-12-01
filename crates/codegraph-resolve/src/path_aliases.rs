@@ -284,7 +284,11 @@ fn resolve_extends_target(spec: &str, from_dir: &Path) -> Option<PathBuf> {
 
 fn read_tsconfig_like(path: &Path) -> Option<Value> {
     note_probe(path);
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = codegraph_core::source_file::read_regular_to_string(
+        path,
+        codegraph_core::source_file::CONFIG_READ_LIMIT,
+    )
+    .ok()?;
     let parsed = serde_json::from_str::<Value>(&strip_jsonc(&text)).ok()?;
     parsed.is_object().then_some(parsed)
 }

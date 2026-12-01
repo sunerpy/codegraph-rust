@@ -1303,7 +1303,11 @@ fn load_go_module_in(project_root: &str, dir: &str) -> Option<GoModule> {
     } else {
         format!("{dir}/go.mod")
     };
-    let text = std::fs::read_to_string(pathutil::resolve(project_root, &relative)).ok()?;
+    let text = codegraph_core::source_file::read_regular_to_string(
+        std::path::Path::new(&pathutil::resolve(project_root, &relative)),
+        codegraph_core::source_file::CONFIG_READ_LIMIT,
+    )
+    .ok()?;
     for line in text.lines() {
         let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("module") {

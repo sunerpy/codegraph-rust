@@ -267,7 +267,11 @@ fn read_ohpm_manifest(path: &Path) -> Option<Value> {
     if !meta.file_type().is_file() || meta.len() > codegraph_core::config::DEFAULT_MAX_FILE_SIZE {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = codegraph_core::source_file::read_regular_to_string(
+        path,
+        codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
+    )
+    .ok()?;
     serde_json::from_str(&crate::path_aliases::strip_jsonc(&text)).ok()
 }
 
@@ -357,7 +361,10 @@ fn read_workspace_globs(project_root: &str) -> Vec<String> {
     note_read(WorkspaceInput::File(
         Path::new(project_root).join("package.json"),
     ));
-    if let Ok(text) = std::fs::read_to_string(Path::new(project_root).join("package.json")) {
+    if let Ok(text) = codegraph_core::source_file::read_regular_to_string(
+        &Path::new(project_root).join("package.json"),
+        codegraph_core::source_file::CONFIG_READ_LIMIT,
+    ) {
         if let Ok(pkg) = serde_json::from_str::<Value>(&text) {
             match pkg.get("workspaces") {
                 Some(Value::Array(ws)) => {
@@ -376,7 +383,10 @@ fn read_workspace_globs(project_root: &str) -> Vec<String> {
     note_read(WorkspaceInput::File(
         Path::new(project_root).join("pnpm-workspace.yaml"),
     ));
-    if let Ok(yaml) = std::fs::read_to_string(Path::new(project_root).join("pnpm-workspace.yaml")) {
+    if let Ok(yaml) = codegraph_core::source_file::read_regular_to_string(
+        &Path::new(project_root).join("pnpm-workspace.yaml"),
+        codegraph_core::source_file::CONFIG_READ_LIMIT,
+    ) {
         out.extend(parse_pnpm_packages(&yaml));
     }
 
@@ -449,7 +459,11 @@ fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
 /// (`readPackageName`, `workspace-packages.ts:173-180`).
 fn read_package_name(dir_abs: &Path) -> Option<String> {
     note_read(WorkspaceInput::File(dir_abs.join("package.json")));
-    let text = std::fs::read_to_string(dir_abs.join("package.json")).ok()?;
+    let text = codegraph_core::source_file::read_regular_to_string(
+        &dir_abs.join("package.json"),
+        codegraph_core::source_file::CONFIG_READ_LIMIT,
+    )
+    .ok()?;
     let pkg: Value = serde_json::from_str(&text).ok()?;
     pkg.get("name")
         .and_then(Value::as_str)

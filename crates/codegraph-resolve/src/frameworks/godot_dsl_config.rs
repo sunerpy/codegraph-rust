@@ -112,7 +112,10 @@ impl GodotDslConfig {
     /// [`Self::load_for_paths`].
     #[must_use]
     pub fn load_from_file(config_path: &Path) -> Arc<Self> {
-        let Ok(contents) = std::fs::read_to_string(config_path) else {
+        let Ok(contents) = codegraph_core::source_file::read_regular_to_string(
+            config_path,
+            codegraph_core::source_file::CONFIG_READ_LIMIT,
+        ) else {
             return Self::empty();
         };
         Arc::new(Self::parse(&contents))
