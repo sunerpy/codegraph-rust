@@ -679,6 +679,15 @@ mod ab {
             &|config| config.candidates.clear(),
             "at least one --candidate",
         );
+        // A sync edit labels each attempt in four digits.
+        rejected(&|config| config.runs = 10_000, "four digits");
+        rejected(
+            &|config| {
+                config.runs = 5_000;
+                config.load_guard = Some(LoadGuard::standard(1));
+            },
+            "four digits",
+        );
     }
 
     fn bench(args: &[OsString]) -> Output {
@@ -1276,12 +1285,12 @@ mod ab {
             [
                 line("baseline", "warm-up"),
                 line("candidate", "warm-up"),
-                line("baseline", "1"),
-                line("candidate", "1"),
-                line("candidate", "2"),
-                line("baseline", "2"),
-                line("baseline", "3"),
-                line("candidate", "3"),
+                line("baseline", "0001"),
+                line("candidate", "0001"),
+                line("candidate", "0002"),
+                line("baseline", "0002"),
+                line("baseline", "0003"),
+                line("candidate", "0003"),
                 line("baseline", "final"),
                 line("candidate", "final"),
             ]
