@@ -300,7 +300,11 @@ intake rule. It is on the branch and unreleased.
 The rule is stricter than upstream's: a path that cannot be stored exactly never
 enters the index, so no later reader has to translate it. #935's link following
 is unchanged. Files behind an in-project link to an outside directory stay
-indexed, and only their source bodies and file views are not served.
+indexed, and only their source bodies and file views are not served. The same
+change reads Godot scenes and `.gd.uid` sidecars under the clamped
+`indexing.max_file_size` rather than without a limit, as the entry below
+records them, and every reader in `source_file` refuses a file on a pseudo
+filesystem once opened.
 
 ### 2026-12-01 — `329dd12f` (#3215) and `3ee59947` (#3180) PARTIAL: project files read only from regular files
 

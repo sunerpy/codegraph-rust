@@ -244,6 +244,10 @@ impl ResolutionContext for ViewContext<'_, '_> {
         self.store.get_project_root()
     }
 
+    fn max_file_size(&self) -> u64 {
+        self.store.max_file_size()
+    }
+
     fn get_all_files(&self) -> Vec<String> {
         self.key(keys::files());
         self.store.get_all_files()

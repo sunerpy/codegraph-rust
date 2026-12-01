@@ -33,8 +33,8 @@ use codegraph_core::types::{Language, Node, NodeKind};
 use std::sync::Arc;
 
 /// The per-project inputs a [`FrameworkResolver::extract`] pass may need beyond
-/// the file itself: the absolute project root, and the project's explicitly
-/// loaded framework configuration.
+/// the file itself: the absolute project root, the project's explicitly
+/// loaded framework configuration, and its `indexing.max_file_size`.
 ///
 /// Project configuration is PASSED IN, never discovered: the pipeline loads it
 /// once from the addressed project's resolved current index root
@@ -46,6 +46,7 @@ use std::sync::Arc;
 pub struct FrameworkExtractionContext {
     project_root: String,
     godot_dsl: Arc<GodotDslConfig>,
+    max_file_size: u64,
 }
 
 impl FrameworkExtractionContext {
@@ -55,7 +56,16 @@ impl FrameworkExtractionContext {
         Self {
             project_root: project_root.into(),
             godot_dsl,
+            max_file_size: codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
         }
+    }
+
+    /// Read the project's other files under its configured read limit
+    /// (`indexing.max_file_size`) instead of the default one.
+    #[must_use]
+    pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
+        self.max_file_size = max_file_size;
+        self
     }
 
     /// Build a context for `project_root` with NO project configuration — the
@@ -76,6 +86,14 @@ impl FrameworkExtractionContext {
     #[must_use]
     pub fn godot_dsl(&self) -> &GodotDslConfig {
         &self.godot_dsl
+    }
+
+    /// The project's `indexing.max_file_size`: a Godot scene or `.gd.uid`
+    /// sidecar larger than it stays out of the uid maps, as its extraction as
+    /// a source file records it by size alone.
+    #[must_use]
+    pub fn max_file_size(&self) -> u64 {
+        self.max_file_size
     }
 }
 

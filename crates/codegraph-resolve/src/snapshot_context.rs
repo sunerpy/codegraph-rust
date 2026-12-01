@@ -653,6 +653,10 @@ impl ResolutionContext for SnapshotResolutionContext {
         &self.snapshot.project_root
     }
 
+    fn max_file_size(&self) -> u64 {
+        self.max_file_size
+    }
+
     fn get_all_files(&self) -> Vec<String> {
         self.snapshot.all_file_paths.as_ref().clone()
     }

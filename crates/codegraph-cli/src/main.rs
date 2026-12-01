@@ -6230,7 +6230,8 @@ fn index_project_inner(
     let framework_context = codegraph_resolve::framework::FrameworkExtractionContext::new(
         project.to_string_lossy().into_owned(),
         codegraph_resolve::frameworks::godot_dsl_config::GodotDslConfig::load_for_paths(&paths),
-    );
+    )
+    .with_max_file_size(config.indexing.max_file_size);
     if !quiet {
         eprintln!("Scanning files…");
     }

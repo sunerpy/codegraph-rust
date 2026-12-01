@@ -188,7 +188,9 @@ instead. No reader returns more than its limit, whatever size the file reports:
 reaching the limit plus one byte is an error. A reader that already had a limit
 keeps it; one that had none uses `CONFIG_READ_LIMIT` (4 MiB) for a project input
 or configuration file and `STATE_READ_LIMIT` (64 KiB) for a state file. Godot
-scenes and their `.gd.uid` sidecars are still read without a limit. Each caller
+scenes and their `.gd.uid` sidecars are read under the project's
+`indexing.max_file_size`, the limit they are extracted under as source files,
+so one larger than that stays out of the uid maps. Each caller
 keeps its decoding: strict UTF-8 stays strict, and lossy stays lossy.
 
 A project input that cannot be read this way counts as absent, as a missing one

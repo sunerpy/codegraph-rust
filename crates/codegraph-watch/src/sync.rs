@@ -626,7 +626,8 @@ impl ProjectScope {
         let framework = FrameworkExtractionContext::new(
             project_root.to_string_lossy().into_owned(),
             GodotDslConfig::load_for_paths(paths),
-        );
+        )
+        .with_max_file_size(config.indexing.max_file_size);
         Ok(Self {
             options: ExtractOptions::for_project(&config, extensions),
             framework,

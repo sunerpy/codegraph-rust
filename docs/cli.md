@@ -1634,7 +1634,9 @@ place of its content hash, so a same-size rewrite is not a change while crossing
 the limit in either direction is. The setting has a ceiling of 16 MiB
 (16777216 bytes). A larger value in the project's `config.toml`, a `--config`
 file or `APP_CONFIG` is clamped to the ceiling, and a warning names the file and
-the configured value. On Linux, a file that resolves into a pseudo filesystem
+the configured value. A Godot scene or `.gd.uid` sidecar over the limit is not
+read for its `uid://` handle either, so a `uid://` reference to it resolves as
+an unknown uid. On Linux, a file that resolves into a pseudo filesystem
 such as procfs or sysfs is treated as unreadable: none of its content is read
 or stored. A `.ts` file whose head is an MPEG transport
 stream is video rather than TypeScript: it is neither indexed nor counted, and a

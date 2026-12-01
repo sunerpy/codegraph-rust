@@ -6,9 +6,10 @@
 //! 16 MiB ceiling the value is clamped: a bigger file is recorded as oversize
 //! and contributes no nodes, an index the previous extraction version built
 //! with the raised limit is rebuilt rather than kept, and an incremental sync
-//! agrees with a fresh `init`. On Linux, a link to `/proc/self/pagemap`, a
-//! regular file whose reported size is 0 and whose content never ends, does
-//! not make `init` read until memory runs out.
+//! agrees with a fresh `init`. A Godot scene over the limit leaves the uid
+//! map, as its extraction leaves it unread. On Linux, a link to
+//! `/proc/self/pagemap`, a regular file whose reported size is 0 and whose
+//! content never ends, does not make `init` read until memory runs out.
 //!
 //! Each project lives in its own temporary directory; the 17 MiB source file
 //! is written at run time, never committed.
@@ -292,6 +293,82 @@ fn sync_of_a_small_change_agrees_with_a_fresh_init() {
     );
     assert_equals_fresh_init(&project, "sync", small);
     assert_big_is_oversize(&project, "after sync");
+}
+
+/// The project `max_file_size` of the Godot case, 8 KiB.
+const GODOT_LIMIT: u64 = 8 * 1024;
+
+/// A Godot project whose configuration sets `max_file_size` to `limit` and
+/// whose `run/main_scene` is `uid://big_scene_0`, held by `big.tscn`, a
+/// 12 KiB scene whose own uid is `scene_uid` (the same length either way).
+fn godot_project(dir: &TestDir, limit: u64, scene_uid: &str) -> PathBuf {
+    let project = dir.path().join("project");
+    write_config(&project, limit);
+    write(
+        &project,
+        "project.godot",
+        "config_version=5\n\n[application]\nrun/main_scene=\"uid://big_scene_0\"\n",
+    );
+    let mut scene = format!("[gd_scene format=3 uid=\"uid://{scene_uid}\"]\n\n");
+    while scene.len() < 12 * 1024 {
+        scene.push_str("[node name=\"Root\" type=\"Node\"]\n");
+    }
+    write(&project, "big.tscn", &scene);
+    project
+}
+
+/// A scene larger than `max_file_size` leaves the uid map, as its extraction
+/// as a source file records it by size alone: the main scene it holds
+/// resolves as an unknown uid would, with no `main_scene` node, and the index
+/// equals that of a project whose scene carries another uid. Under a limit
+/// that fits the scene the main scene resolves. A `sync` that re-extracts
+/// `project.godot` applies the same limit.
+#[test]
+fn a_scene_over_max_file_size_leaves_the_uid_map() {
+    let dir = TestDir::new("ceiling-godot");
+    let project = godot_project(&dir, GODOT_LIMIT, "big_scene_0");
+    init(&project);
+    assert!(
+        !node_named(&project, "main_scene"),
+        "a scene over max_file_size must not resolve a uid"
+    );
+    let other_dir = TestDir::new("ceiling-godot-other");
+    let other = godot_project(&other_dir, GODOT_LIMIT, "big_scene_1");
+    init(&other);
+    let subject = canonicalize_db(&db(&project)).expect("canonicalize the subject");
+    let control = canonicalize_db(&db(&other)).expect("canonicalize the control");
+    if let Err(report) = diff_canonical(&control, &subject, None) {
+        panic!("the over-limit scene still changes the graph:\n{report}");
+    }
+    edit_project_godot(&project);
+    sync(&project);
+    assert!(
+        !node_named(&project, "main_scene"),
+        "sync must not resolve the uid of a scene over max_file_size"
+    );
+
+    let fits_dir = TestDir::new("ceiling-godot-fits");
+    let fits = godot_project(&fits_dir, 64 * 1024, "big_scene_0");
+    init(&fits);
+    assert!(
+        node_named(&fits, "main_scene"),
+        "a scene within max_file_size resolves its uid"
+    );
+    edit_project_godot(&fits);
+    sync(&fits);
+    assert!(
+        node_named(&fits, "main_scene"),
+        "sync resolves the uid of a scene within max_file_size"
+    );
+}
+
+/// Change `project.godot` so the next `sync` extracts it again.
+fn edit_project_godot(project: &Path) {
+    write(
+        project,
+        "project.godot",
+        "; edited\nconfig_version=5\n\n[application]\nrun/main_scene=\"uid://big_scene_0\"\n",
+    );
 }
 
 /// The address-space limit of the `init` under test. It bounds what an

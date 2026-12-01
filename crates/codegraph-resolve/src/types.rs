@@ -539,6 +539,11 @@ pub trait ResolutionContext {
     }
     /// Get project root (`getProjectRoot`).
     fn get_project_root(&self) -> &str;
+    /// The project's `indexing.max_file_size`, the read limit of its source
+    /// files. The default is the default limit.
+    fn max_file_size(&self) -> u64 {
+        codegraph_core::config::DEFAULT_MAX_FILE_SIZE
+    }
     /// Get all files (`getAllFiles`).
     fn get_all_files(&self) -> Vec<String>;
     /// Shared-file-list variant of [`Self::get_all_files`].

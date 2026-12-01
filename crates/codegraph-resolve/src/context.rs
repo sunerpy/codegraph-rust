@@ -635,6 +635,10 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         &self.project_root
     }
 
+    fn max_file_size(&self) -> u64 {
+        self.max_file_size
+    }
+
     fn get_all_files(&self) -> Vec<String> {
         self.cached_all_files().as_ref().clone()
     }

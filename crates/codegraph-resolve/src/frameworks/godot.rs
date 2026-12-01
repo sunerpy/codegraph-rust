@@ -251,6 +251,7 @@ impl FrameworkResolver for GodotResolver {
                 file_path,
                 content,
                 project_root,
+                context.max_file_size(),
             ));
         }
         if godot_scene::is_tscn(file_path) {
@@ -470,9 +471,11 @@ fn autoload_script_bindings(
         let Some(content) = context.read_file(&file) else {
             continue;
         };
-        for (name, path) in
-            godot_project::autoload_script_paths(&content, context.get_project_root())
-        {
+        for (name, path) in godot_project::autoload_script_paths(
+            &content,
+            context.get_project_root(),
+            context.max_file_size(),
+        ) {
             out.entry(name).or_insert(path);
         }
     }
