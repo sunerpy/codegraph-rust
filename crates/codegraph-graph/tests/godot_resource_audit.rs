@@ -882,3 +882,77 @@ fn resource_referenced_only_by_res_prefix_gdscript_ref_is_not_orphan() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Godot reference whose target leads outside the project root is never
+/// probed on disk: it is reported as dangling whether or not something
+/// exists there. On Linux and macOS a backslash in the reference reads as a
+/// separator too, so the same holds for the backslash spellings.
+#[test]
+fn a_reference_outside_the_root_is_dangling_without_a_probe() {
+    let sandbox = unique_dir("dangling-outside");
+    let dir = sandbox.join("a/repo");
+    let outside = sandbox.join("a/outside/secret.tres");
+    write(&sandbox, "a/outside/secret.tres", PLAIN_RESOURCE);
+    write(&sandbox, "x.tres", PLAIN_RESOURCE);
+    write(&dir, "project.godot", PROJECT_GODOT);
+    write(
+        &dir,
+        "data.tres",
+        &referencing_resource("../outside/secret.tres"),
+    );
+    let mut files = vec!["project.godot", "data.tres"];
+    let mut expected = vec!["../outside/secret.tres".to_string()];
+    if cfg!(unix) {
+        let absolute = outside.to_string_lossy().into_owned();
+        write(&dir, "back.tres", &referencing_resource("..\\..\\x.tres"));
+        write(
+            &dir,
+            "rooted.tres",
+            &referencing_resource(&absolute.replace('/', "\\")),
+        );
+        write(
+            &dir,
+            "abs.gd",
+            &format!("extends Node\n\nconst S = preload(\"res://{absolute}\")\n"),
+        );
+        files.extend(["back.tres", "rooted.tres", "abs.gd"]);
+        expected.extend(["../../x.tres".to_string(), absolute.clone(), absolute]);
+    }
+    let store = run_pipeline("dangling-outside", &dir, &files);
+    let dangling = GraphTraverser::new(&store)
+        .find_dangling_references(&dir)
+        .expect("dangling");
+    let _ = std::fs::remove_dir_all(&sandbox);
+    // Each reference is in the index as an unresolved path reference, so the
+    // case cannot pass by indexing none of them.
+    let unresolved = store
+        .all_unresolved_refs()
+        .expect("unresolved refs")
+        .into_iter()
+        .map(|r| {
+            let name = r.reference_name.replace('\\', "/");
+            let name = name.strip_prefix("res://").unwrap_or(&name).to_string();
+            (r.file_path, name)
+        })
+        .collect::<Vec<_>>();
+    for (file, target) in files.iter().skip(1).zip(&expected) {
+        assert!(
+            unresolved.contains(&(file.to_string(), target.clone())),
+            "{file} holds no unresolved reference to {target}: {unresolved:?}"
+        );
+    }
+    let reported = dangling
+        .iter()
+        .map(|d| (d.from_file.as_str(), d.target_path.as_str()))
+        .collect::<Vec<_>>();
+    let missing = files
+        .iter()
+        .skip(1)
+        .zip(&expected)
+        .filter(|(file, target)| !reported.contains(&(**file, target.as_str())))
+        .collect::<Vec<_>>();
+    assert!(
+        missing.is_empty(),
+        "references leading outside the root that are not dangling: {missing:?}; reported: {reported:?}"
+    );
+}
