@@ -123,6 +123,34 @@ File parsing can run in parallel because each input is independent. Persistence
 and later resolution restore stable order before output; scheduler completion
 order is never a graph contract.
 
+Every path the index stores is in **stored form**: a project-relative path whose
+segments are joined by `/`, each a stored name. A stored name is valid Unicode,
+is not empty, `.` or `..`, and contains no `/`, NUL or backslash, and on Windows
+no `:` ([`data-model.md`](data-model.md#files)). The rule lives in
+`codegraph_core::project_path`, beside the lexical `check_within_root` and
+`join_within_root`, which refuse a path with a parent, root or prefix
+component. The scan, scope membership, the watcher's path normalization,
+the git fast path of `status`, the extraction entry point and the Godot uid
+walks accept stored names only. A directory entry whose name is not one is
+skipped before any other decision: it is not stored, followed or descended
+into, and the CLI names it in a warning
+([`cli.md`](cli.md#live-file-watch)). The spelling of an ordinary path is
+unchanged. On Linux and macOS the scan also does not follow a link into
+`/proc`, `/sys` or `/dev`, unless the project root itself lies under one.
+
+A reader that opens a file named by a stored row checks the row first, since a
+database is not proof of its own contents. The watch lanes read through
+`read_stored_source`, which refuses a path that is not in stored form without
+touching the filesystem. Resolution readers fold the path lexically inside the
+root and read nothing outside it. Godot's dangling-reference probe and the
+dead-code source reader prove lexical containment before any probe, so a
+reference that leads outside the root is reported dangling rather than probed.
+A row that fails is read as unreadable. On Linux, the read primitive also
+refuses an opened file on a pseudo filesystem (procfs, sysfs, debugfs, cgroup
+and similar) before reading a byte. Serving source to a client adds a check
+through the links on disk
+([`mcp.md`](mcp.md#source-outside-the-project-root)).
+
 ### Storage
 
 `codegraph-store` owns a project-local SQLite database with FTS5. Fresh databases

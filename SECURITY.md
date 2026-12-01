@@ -40,5 +40,16 @@ and fail closed on unsafe stale source or inconsistent state. These properties d
 not make untrusted repositories safe to execute: do not run project scripts,
 build hooks, or generated binaries merely to index source.
 
+Source that CodeGraph returns to MCP, HTTP and CLI clients is limited to files
+inside the project root. A stored path must stay inside the root lexically, and
+the file it names must resolve inside the root through the links on disk; a file
+that fails either check is reported as not served
+([`docs/mcp.md`](docs/mcp.md#source-outside-the-project-root)). On Linux and
+macOS, a file whose name contains a backslash is not indexed. A link inside the
+project to a directory outside it is still followed when indexing: the files
+behind it are indexed under the link's path, and their names, signatures
+(including a variable's initial value) and docstrings appear in search and other
+list results. Their source bodies are not returned.
+
 For ordinary bugs and hardening ideas with no confidential exploit details, use
 the public issue templates.
