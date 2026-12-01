@@ -246,7 +246,10 @@ pub(crate) enum StaleHealCheckpoint {
 /// Self-heal a project's stale daemon artifacts after a failed attach (Fix A):
 /// clears the pid lock AND removes the leftover `daemon.sock` at the RECORDED
 /// (fallback-aware) socket path, so the next `serve --mcp` spawns a fresh daemon
-/// instead of re-attaching to a dead socket that never answers.
+/// instead of re-attaching to a dead socket that never answers. The recorded
+/// path counts only when it is one of this project's own candidates, and the
+/// socket goes only when nobody listens on it: a record naming a dead pid may
+/// have replaced the record of a daemon that still serves on that socket.
 ///
 /// Gated on liveness: returns `false` and touches nothing when the lock is held
 /// by a LIVE pid (`clear_stale_daemon_lock` refuses to remove a live lock).
@@ -267,15 +270,17 @@ pub(crate) enum StaleHealCheckpoint {
 /// conditional on WINNING the claim:
 ///
 /// 1. read the RECORDED socket (the record is the only place a fallback path is
-///    written down), then remove the stale record — liveness-gated, so a live
-///    owner's namespace is never entered;
+///    written down; a path that is not one of the project's candidates names
+///    no socket to remove), then remove the stale record — liveness-gated, so
+///    a live owner's namespace is never entered;
 /// 2. re-claim the pid record via [`try_acquire_daemon_lock`], i.e. with the very
 ///    same `create_new` token a starter uses. LOSING this claim means a
 ///    replacement (or a competing cleaner) now owns the namespace, so this cleaner
 ///    returns `false` and touches NOTHING — that is what closes the window rather
 ///    than narrowing it;
 /// 3. unlink the stale socket while the claim excludes every starter, so no
-///    process can have bound that path in the meantime;
+///    process can have bound that path in the meantime, and only if it is a
+///    socket that refuses a connection ([`crate::transport::dead_socket_entry`]);
 /// 4. release the claim last, re-corroborated against our own pid
 ///    ([`cleanup_owned_lock`]).
 ///
@@ -286,9 +291,9 @@ pub(crate) enum StaleHealCheckpoint {
 /// heal clears.
 ///
 /// On Windows the recorded "socket path" is a bare namespaced pipe name rather
-/// than a filesystem entry, so step 3's `remove_file` simply fails and is ignored
-/// (a pipe disappears with its owning process); steps 1, 2 and 4 operate on the
-/// real pid file and are what carry the exclusion there.
+/// than a filesystem entry, so step 3 removes nothing (a pipe disappears with
+/// its owning process); steps 1, 2 and 4 operate on the real pid file and are
+/// what carry the exclusion there.
 pub fn clear_stale_daemon_socket(project_root: &Path) -> bool {
     clear_stale_daemon_socket_with(project_root, |_| {})
 }
@@ -302,7 +307,8 @@ fn clear_stale_daemon_socket_with(
     };
     // Read the recorded socket BEFORE the stale record goes away: the record is
     // the only place a bind-fallback path is written down.
-    let Ok(socket_path) = recorded_socket_path(project_root) else {
+    let Ok(socket_path) = stale_socket_target(project_root, &read_pid_record_tolerant(&pid_path))
+    else {
         return false;
     };
     // Liveness gate: only proceed once the owning pid is proven dead/absent.
@@ -332,13 +338,35 @@ fn clear_stale_daemon_socket_with(
     };
     checkpoint(StaleHealCheckpoint::HealClaimHeld);
 
-    // Under the claim no starter can have bound this path, so the socket we see
-    // is provably the stale one.
-    let _ = fs::remove_file(&socket_path);
+    // Under the claim no starter can have bound this path. That alone does not
+    // make it stale: a record replaced under a live daemon names a dead pid while
+    // that daemon still serves on the socket. So only a socket that refuses a
+    // connection goes. Windows has no socket file to remove.
+    #[cfg(unix)]
+    if let Some(socket_path) = &socket_path
+        && crate::transport::dead_socket_entry(socket_path)
+    {
+        let _ = fs::remove_file(socket_path);
+    }
+    #[cfg(not(unix))]
+    let _ = socket_path;
     checkpoint(StaleHealCheckpoint::SocketRemoved);
 
     // Release the claim last, re-corroborated against our pid.
     cleanup_owned_lock(&pid_path, claim_pid)
+}
+
+/// The socket the heal may remove for `record`: the recorded socket when it is
+/// one of this project's own candidates, nothing when the record names any
+/// other path, and the default socket when there is no decoded record or it
+/// records no socket (a legacy plain-pid lock).
+fn stale_socket_target(project_root: &Path, record: &PidRecord) -> Result<Option<PathBuf>> {
+    match record.info() {
+        Some(info) if !info.socket_path.as_os_str().is_empty() => {
+            recorded_own_rendezvous(project_root, Some(info))
+        }
+        _ => daemon_socket_path(project_root).map(Some),
+    }
 }
 
 /// Whether the published pid record currently names `pid`.

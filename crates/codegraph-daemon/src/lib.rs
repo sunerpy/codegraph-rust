@@ -72,7 +72,7 @@ pub use writer_lock::{
     writer_pid_path,
 };
 
-use crate::lock::{cleanup_owned_rendezvous, rewrite_lock_socket_path};
+use crate::lock::{cleanup_owned_lock, cleanup_owned_rendezvous, rewrite_lock_socket_path};
 use crate::session::{ControlHandle, ShutdownRequest, serve_session_async};
 use crate::transport::{AsyncListener, Rendezvous, bind_tokio, connect};
 
@@ -468,7 +468,9 @@ fn start_with_lock(
             pid_path: writer_path,
             existing,
         } => {
-            cleanup_owned_rendezvous(&pid_path, &socket_path, std::process::id());
+            // A live writer holds the project. This start bound no socket, so the
+            // one at the candidate path is that writer's: withdraw only our claim.
+            cleanup_owned_lock(&pid_path, std::process::id());
             bail!(
                 "{}",
                 writer_lock_held_message(existing.as_ref(), &writer_path)
@@ -487,7 +489,17 @@ fn start_with_lock(
         .build()
         .context("building daemon tokio runtime")?;
     let (listener, socket_path) =
-        runtime.block_on(async { bind_with_fallback(&project_root, socket_path) })?;
+        match runtime.block_on(async { bind_with_fallback(&project_root, socket_path) }) {
+            Ok(bound) => bound,
+            Err(err) => {
+                // Another daemon serves this project; leave it its rendezvous so
+                // the project never has two, and withdraw our claim.
+                if err.downcast_ref::<AlreadyListening>().is_some() {
+                    cleanup_owned_lock(&pid_path, std::process::id());
+                }
+                return Err(err);
+            }
+        };
     // The bind-fallback may have selected a candidate other than the one
     // recorded at acquire time; persist the CHOSEN socket so a client reading
     // the lock attaches to the socket actually bound (f83a1ec / D-Daemon).
@@ -550,20 +562,20 @@ fn socket_candidate_chain(_project_root: &Path, preferred: PathBuf) -> Result<Ve
 /// chain on bind failure (`f83a1ec`). `preferred` is the socket the lock
 /// recorded; it is tried first, then any remaining
 /// [`daemon_socket_candidates`] in order. Returns the async listener plus the
-/// socket that actually bound. Errors only when EVERY candidate fails. Must be
+/// socket that actually bound. Errors when EVERY candidate fails, and at once,
+/// with [`AlreadyListening`], when a candidate is a socket that still accepts
+/// connections: that is another daemon's rendezvous, never replaced. Must be
 /// called inside a tokio runtime context (the async listener requires it).
 fn bind_with_fallback(project_root: &Path, preferred: PathBuf) -> Result<(AsyncListener, PathBuf)> {
     let candidates = socket_candidate_chain(project_root, preferred)?;
 
     let mut last_err = None;
     for socket_path in candidates {
-        let rendezvous = Rendezvous::from_socket_path(&socket_path);
         #[cfg(unix)]
-        if let Some(stale) = rendezvous.cleanup_path()
-            && stale.exists()
-        {
-            let _ = fs::remove_file(stale);
+        if !clear_bind_candidate(&socket_path) {
+            return Err(AlreadyListening(socket_path).into());
         }
+        let rendezvous = Rendezvous::from_socket_path(&socket_path);
         match bind_tokio(&rendezvous) {
             Ok(listener) => return Ok((listener, socket_path)),
             Err(err) => {
@@ -575,6 +587,47 @@ fn bind_with_fallback(project_root: &Path, preferred: PathBuf) -> Result<(AsyncL
     let (socket_path, err) = last_err.expect("candidate list is never empty");
     Err(err).with_context(|| format!("binding daemon socket {}", socket_path.display()))
 }
+
+/// Make room to bind the candidate `socket_path`, or report (`false`) that a
+/// socket there still accepts connections. A link (dangling or not) is never a
+/// live daemon's socket and goes itself; a socket goes only when nobody listens
+/// on it; any other entry but a directory cannot be a listener and goes; a
+/// directory is left for the bind to fail on.
+#[cfg(unix)]
+fn clear_bind_candidate(socket_path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let Ok(entry) = fs::symlink_metadata(socket_path) else {
+        return true;
+    };
+    let file_type = entry.file_type();
+    if file_type.is_socket() {
+        if !transport::dead_socket_entry(socket_path) {
+            return false;
+        }
+    } else if file_type.is_dir() {
+        return true;
+    }
+    let _ = fs::remove_file(socket_path);
+    true
+}
+
+/// A candidate socket that still accepts connections: another daemon serves
+/// there, and this one neither replaces it nor tries another candidate.
+#[derive(Debug)]
+struct AlreadyListening(PathBuf);
+
+impl std::fmt::Display for AlreadyListening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a codegraph daemon is already listening at {}; not replacing it",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for AlreadyListening {}
 
 /// Async accept loop (the fully-async session model). A `tokio::select!` races
 /// `listener.accept()` against a lifecycle-check interval; each accepted
