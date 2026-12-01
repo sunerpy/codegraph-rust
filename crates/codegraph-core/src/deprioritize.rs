@@ -69,7 +69,9 @@ impl DeprioritizeMatcher {
 }
 
 fn load_json_patterns(path: &Path) -> Vec<String> {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let Ok(contents) =
+        crate::source_file::read_regular_to_string(path, crate::source_file::CONFIG_READ_LIMIT)
+    else {
         return Vec::new();
     };
     let parsed: serde_json::Value = match serde_json::from_str(&contents) {
