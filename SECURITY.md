@@ -51,5 +51,14 @@ behind it are indexed under the link's path, and their names, signatures
 (including a variable's initial value) and docstrings appear in search and other
 list results. Their source bodies are not returned.
 
+An MCP session attaches only to a project daemon that runs as the same
+operating-system user and names the same project in its hello, and a daemon
+serves only clients that run as its own user. The daemon's Unix socket is
+private to its owner (mode `0600`), and its Windows named pipe admits only its
+owner. A session that cannot prove who listens at its project's rendezvous sends
+it nothing and serves the project in-process
+([`docs/mcp.md`](docs/mcp.md#daemon--live-watch)). Processes of the same user
+are one trust domain: the check does not separate them.
+
 For ordinary bugs and hardening ideas with no confidential exploit details, use
 the public issue templates.

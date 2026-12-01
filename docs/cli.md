@@ -1163,6 +1163,18 @@ When the daemon starts, it detaches from the parent process group (Unix:
 Its stdout and stderr are appended to `.codegraph/daemon.log`. The Unix socket
 is at `.codegraph/daemon.sock`; the pid/lock file lives alongside it.
 
+Sessions and daemons check each other's operating-system user. A session
+attaches only to a daemon that runs as its own user and whose hello names the
+same project; a daemon closes a connection from another user without
+answering. The Unix socket has mode `0600`, and the Windows named pipe admits
+only the daemon's user. A session that cannot prove the process at its
+project's rendezvous sends it nothing, leaves the socket and `daemon.pid` in
+place, and serves in-process after
+`[CodeGraph MCP] The process at this project's daemon rendezvous is not proven to run as this user for this project; serving in-process.`
+on stderr: it takes the writer slot and syncs itself when the slot is free, and
+otherwise serves reads without auto-sync
+([`mcp.md`](mcp.md#daemon--live-watch)). Such a daemon is never asked to drain.
+
 The daemon also takes an OS kernel exclusive lock on `.codegraph/writer.pid`
 before it publishes the rendezvous. That stable file is never unlink/recreated as
 part of ordinary ownership: the lock follows the open handle and is released by
