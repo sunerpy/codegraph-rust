@@ -1235,9 +1235,9 @@ daemon that finds the writer lock held never bound a socket, so it withdraws
 only its own record. When it binds, a daemon removes a link, a regular file or
 another non-socket entry at a candidate path, skips a directory, and removes a
 socket only when that socket is proven dead. A socket that a daemon still
-listens on stops the start with `a codegraph daemon is already listening at
-<path>; not replacing it`, after the new daemon withdraws its own record, so one
-project never has two daemons.
+listens on stops the start with
+`a codegraph daemon is already listening at <path>; not replacing it`, after the
+new daemon withdraws its own record, so one project never has two daemons.
 
 A live daemon checks its record on every lifecycle tick (250 ms). It publishes
 its own record again when the record is missing, is not a record, or names a
