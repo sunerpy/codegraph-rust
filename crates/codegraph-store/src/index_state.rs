@@ -105,11 +105,14 @@
 //! `Display` renderings exist for operator messages only and are never parsed.
 
 use std::fmt;
-use std::fs::{File, Metadata};
+#[cfg(windows)]
+use std::fs::File;
+use std::fs::Metadata;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use codegraph_core::IndexPaths;
+use codegraph_core::source_file::{STATE_READ_LIMIT, open_regular_file};
 use serde::Deserialize;
 
 /// The on-disk storage-protocol version this binary defines. A slot above this
@@ -671,8 +674,14 @@ fn read_slot_with(index: u8, path: &Path, mut checkpoint: impl FnMut(ReadCheckpo
     }
     checkpoint(ReadCheckpoint::InitialMetadataValidated);
 
-    let mut file = match File::open(path) {
-        Ok(file) => file,
+    // The shared reader opens without blocking and checks the opened handle:
+    // an entry that stopped being a regular file since the `lstat` above is
+    // refused (InvalidInput) instead of waited on.
+    let (file, opened) = match open_regular_file(path) {
+        Ok(opened) => opened,
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+            return slot_changed(index, path, "opened handle is not a regular file");
+        }
         Err(err) => {
             return RawSlot::Invalid(CorruptReason::UnreadableSlot {
                 slot: index,
@@ -681,30 +690,24 @@ fn read_slot_with(index: u8, path: &Path, mut checkpoint: impl FnMut(ReadCheckpo
             });
         }
     };
-    let opened = match file.metadata() {
-        Ok(meta) => meta,
-        Err(err) => {
-            return RawSlot::Invalid(CorruptReason::UnreadableSlot {
-                slot: index,
-                path: path.to_path_buf(),
-                detail: format!("opened-handle metadata failed: {err}"),
-            });
-        }
-    };
-    if !opened.is_file() {
-        return slot_changed(index, path, "opened handle is not a regular file");
-    }
     if !same_file_identity(&initial, &opened) {
         return slot_changed(index, path, "entry identity changed before open");
     }
     checkpoint(ReadCheckpoint::HandleOpened);
 
     let mut bytes = Vec::new();
-    if let Err(err) = file.read_to_end(&mut bytes) {
+    if let Err(err) = (&file).take(STATE_READ_LIMIT + 1).read_to_end(&mut bytes) {
         return RawSlot::Invalid(CorruptReason::UnreadableSlot {
             slot: index,
             path: path.to_path_buf(),
             detail: err.to_string(),
+        });
+    }
+    if bytes.len() as u64 > STATE_READ_LIMIT {
+        return RawSlot::Invalid(CorruptReason::UnreadableSlot {
+            slot: index,
+            path: path.to_path_buf(),
+            detail: format!("larger than the read limit of {STATE_READ_LIMIT} bytes"),
         });
     }
     checkpoint(ReadCheckpoint::BytesRead);

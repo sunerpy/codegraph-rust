@@ -40,6 +40,9 @@ pub mod solidity_heads;
 pub mod swift_heads;
 mod sync;
 pub mod terraform_wiring;
+#[cfg(all(test, unix, feature = "test-hooks"))]
+#[path = "../../codegraph-core/src/test_fifo.rs"]
+mod test_fifo;
 pub mod vapor_routes;
 mod watcher;
 mod worktree;

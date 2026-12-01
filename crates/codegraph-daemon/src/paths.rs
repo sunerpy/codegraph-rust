@@ -97,6 +97,21 @@ pub fn daemon_socket_path(project_root: &Path) -> Result<PathBuf> {
     )))
 }
 
+/// `recorded`, if it is one of the rendezvous this project's daemon could
+/// have bound, byte for byte: on Unix one of [`daemon_socket_candidates`], on
+/// Windows [`daemon_socket_path`]. Any other path a record names belongs to
+/// no daemon of this project, so it is neither connected to nor removed.
+/// The candidates are computed in this process, with its own `TMPDIR`.
+pub(crate) fn own_rendezvous(project_root: &Path, recorded: &Path) -> Result<Option<PathBuf>> {
+    #[cfg(unix)]
+    let candidates = daemon_socket_candidates(project_root)?;
+    #[cfg(not(unix))]
+    let candidates = vec![daemon_socket_path(project_root)?];
+    Ok(candidates
+        .into_iter()
+        .find(|candidate| candidate.as_os_str() == recorded.as_os_str()))
+}
+
 /// The 16-hex-character discriminated name used by the OUT-OF-ROOT rendezvous
 /// identities (the POSIX tmpdir fallback and the Windows namespaced pipe).
 ///

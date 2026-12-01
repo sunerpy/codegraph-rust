@@ -336,6 +336,7 @@ impl Store {
             })?;
         }
 
+        refuse_non_regular_database(db_path)?;
         let mut conn = Connection::open(db_path).map_err(|source| StoreError::Open {
             path: db_path.to_path_buf(),
             source,
@@ -548,6 +549,7 @@ impl Store {
                 )?;
                 drop(corroboration);
                 drop(source_conn);
+                refuse_non_regular_database(&paths.current_db())?;
                 before_write_open();
                 // The fixed lock path may be replaced after classification and
                 // read-only corroboration. Revalidate the exact held handle at
@@ -664,6 +666,7 @@ impl Store {
         before_open: impl FnOnce(),
     ) -> Result<Self> {
         let db_path = paths.current_db();
+        refuse_non_regular_database(&db_path)?;
         // `IndexLease::create_exclusive` created the root for an initial
         // namespace, while existing acquisition proved it already existed. Do
         // not insert filesystem work between this immediate capability check and
@@ -1091,6 +1094,7 @@ fn open_read_only_without_sidecars(db_path: &Path) -> Result<(Connection, Connec
     // file-open contract without executing a pager query that could create WAL
     // sidecars; that source connection is retained unchanged for the Store's
     // lifetime.
+    refuse_non_regular_database(db_path)?;
     let source_conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|source| StoreError::Open {
             path: db_path.to_path_buf(),
@@ -1145,12 +1149,30 @@ impl Drop for SqliteImage {
     }
 }
 
+/// Refuse a database path that names a FIFO, device or socket, links
+/// followed, before SQLite opens it: SQLite would wait for a FIFO's writer in
+/// its read-only open. A missing path or a directory is left to SQLite, which
+/// creates the one and refuses the other itself. Only a `stat`: opening and
+/// closing the file here would drop the POSIX locks SQLite holds on it in this
+/// process.
+fn refuse_non_regular_database(db_path: &Path) -> Result<()> {
+    match std::fs::metadata(db_path) {
+        Ok(metadata) if !metadata.is_file() && !metadata.is_dir() => {
+            Err(StoreError::InspectArtifact {
+                path: db_path.to_path_buf(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Read the main database file into a SQLite-owned buffer of its length, in
 /// one copy. A file that grows or shrinks while it is read fails the read, so
 /// no torn image reaches SQLite.
 fn read_database_image(db_path: &Path) -> std::io::Result<SqliteImage> {
-    let mut file = std::fs::File::open(db_path)?;
-    let len = usize::try_from(file.metadata()?.len())
+    let (mut file, metadata) = codegraph_core::source_file::open_regular_file(db_path)?;
+    let len = usize::try_from(metadata.len())
         .map_err(|_| std::io::Error::other("database larger than memory"))?;
     read_image_of_len(&mut file, len)
 }
@@ -1561,6 +1583,46 @@ mod tests {
         let mut out = std::collections::BTreeMap::new();
         walk(root, root, &mut out);
         out
+    }
+
+    /// A database path that is a FIFO is refused before SQLite opens it,
+    /// without waiting for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_database_is_refused_before_sqlite_opens_it() {
+        let db = temp_db_path("fifo-open");
+        crate::test_fifo::make_fifo(&db);
+        let opened = db.clone();
+        let result = crate::test_fifo::returns_without_blocking("Store::open", &db, move || {
+            Store::open(&opened)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        });
+        let _ = std::fs::remove_file(&db);
+        let error = result.expect_err("a FIFO database must not open");
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    /// The same for the read-only open a `Current` namespace is read through,
+    /// whose SQLite open would wait in `open` itself for a FIFO's writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_database_is_refused_before_a_read_only_open() {
+        let db = temp_db_path("fifo-read-only");
+        crate::test_fifo::make_fifo(&db);
+        let opened = db.clone();
+        let result = crate::test_fifo::returns_without_blocking(
+            "open_read_only_without_sidecars",
+            &db,
+            move || {
+                open_read_only_without_sidecars(&opened)
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            },
+        );
+        let _ = std::fs::remove_file(&db);
+        let error = result.expect_err("a FIFO database must not open");
+        assert!(error.contains("not a regular file"), "{error}");
     }
 
     fn temp_db_path(label: &str) -> PathBuf {

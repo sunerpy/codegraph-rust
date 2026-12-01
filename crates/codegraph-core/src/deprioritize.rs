@@ -69,7 +69,9 @@ impl DeprioritizeMatcher {
 }
 
 fn load_json_patterns(path: &Path) -> Vec<String> {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let Ok(contents) =
+        crate::source_file::read_regular_to_string(path, crate::source_file::CONFIG_READ_LIMIT)
+    else {
         return Vec::new();
     };
     let parsed: serde_json::Value = match serde_json::from_str(&contents) {
@@ -252,6 +254,37 @@ mod tests {
             matcher.is_match("vendor/keep/a.rs"),
             "later TOML rule must override JSON negation"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A `codegraph.json` that is a FIFO reads as absent, without waiting for a
+    /// writer: the TOML rules still apply.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_codegraph_json_is_absent_without_blocking() {
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-deprioritize-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = IndexPaths::resolve(&root, None).unwrap();
+        std::fs::create_dir_all(paths.current_root()).unwrap();
+        let fifo = paths.extension_config();
+        crate::test_fifo::make_fifo(&fifo);
+        let mut config = Config::default();
+        config.indexing.deprioritize = vec!["vendor/**".to_string()];
+
+        let matcher = crate::test_fifo::returns_without_blocking(
+            "DeprioritizeMatcher::load_for_paths",
+            &fifo,
+            move || DeprioritizeMatcher::load_for_paths(&paths, &config),
+        );
+        assert!(matcher.is_match("vendor/sdk/a.rs"));
+        assert!(!matcher.is_match("src/a.rs"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -192,6 +192,58 @@ impl Rendezvous {
     }
 }
 
+/// Whether the entry at `path` is provably a socket nobody listens on: the
+/// entry itself (not what a link names) is a socket, and a non-blocking
+/// connect to it is refused. Anything else — a successful connect, a full
+/// backlog, a permission error, a path too long for an address, any other
+/// error — may be a live listener, so the answer is `false` and the caller
+/// leaves the entry alone. A probe that reaches a live daemon only opens a
+/// session it closes at once.
+#[cfg(unix)]
+pub(crate) fn dead_socket_entry(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let is_socket =
+        std::fs::symlink_metadata(path).is_ok_and(|entry| entry.file_type().is_socket());
+    if !is_socket {
+        return false;
+    }
+    let Ok(address) = rustix::net::SocketAddrUnix::new(path) else {
+        return false;
+    };
+    let Ok(probe) = nonblocking_stream_socket() else {
+        return false;
+    };
+    matches!(
+        rustix::net::connect(&probe, &address),
+        Err(rustix::io::Errno::CONNREFUSED)
+    )
+}
+
+/// A close-on-exec, non-blocking AF_UNIX stream socket for one probe.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn nonblocking_stream_socket() -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+
+    Ok(rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?)
+}
+
+/// Apple has no socket-creation flags; set them on the new descriptor.
+#[cfg(target_vendor = "apple")]
+fn nonblocking_stream_socket() -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::net::{AddressFamily, SocketType};
+
+    let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    rustix::io::ioctl_fioclex(&socket)?;
+    rustix::io::ioctl_fionbio(&socket, true)?;
+    Ok(socket)
+}
+
 #[cfg(all(test, unix))]
 pub fn bind(rendezvous: &Rendezvous) -> io::Result<Listener> {
     let listener = ListenerOptions::new()
@@ -212,4 +264,51 @@ pub fn bind_tokio(rendezvous: &Rendezvous) -> io::Result<AsyncListener> {
     ListenerOptions::new()
         .name(rendezvous.name()?)
         .create_tokio()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cg-transport-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Only a socket entry that refuses a connection is dead: a listening
+    /// socket, a link to a dead socket, a regular file and a missing path are
+    /// all left alone.
+    #[test]
+    fn only_a_socket_that_refuses_a_connection_is_dead() {
+        let dir = scratch("dead-socket");
+        let dead = dir.join("dead.sock");
+        drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+        assert!(
+            dead_socket_entry(&dead),
+            "a socket nobody listens on is dead"
+        );
+
+        let live = dir.join("live.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
+        assert!(!dead_socket_entry(&live), "a listening socket is not dead");
+        drop(listener);
+
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&dead, &link).unwrap();
+        assert!(!dead_socket_entry(&link), "a link is not a socket entry");
+
+        let file = dir.join("file.sock");
+        std::fs::write(&file, b"not a socket").unwrap();
+        assert!(!dead_socket_entry(&file), "a regular file is not a socket");
+        assert!(!dead_socket_entry(&dir.join("missing.sock")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

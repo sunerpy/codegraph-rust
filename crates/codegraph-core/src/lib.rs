@@ -10,6 +10,8 @@ pub mod index_paths;
 pub mod logger;
 pub mod node_id;
 pub mod source_file;
+#[cfg(all(test, unix))]
+mod test_fifo;
 pub mod traits;
 pub mod types;
 pub mod wsl;

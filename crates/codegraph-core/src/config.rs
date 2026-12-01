@@ -22,6 +22,7 @@
 //! [`Config::load_env_or_default`], whose result may only configure the logger.
 
 use crate::IndexPaths;
+use crate::source_file::{CONFIG_READ_LIMIT, read_regular_to_string};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -311,8 +312,10 @@ impl Config {
     /// 2. the process-wide `APP_CONFIG` override;
     /// 3. [`IndexPaths::config_toml`] for this project.
     ///
-    /// A missing current-root config returns defaults. An explicitly selected
-    /// CLI or environment path must exist and parse successfully. This API never
+    /// A missing current-root config returns defaults; one that is not a
+    /// regular file, or is larger than [`CONFIG_READ_LIMIT`], is an error. An
+    /// explicitly selected CLI or environment path must exist and parse
+    /// successfully, and may be any readable file. This API never
     /// consults the process working directory or another project's paths, and it
     /// does not cache across calls.
     pub fn load_for_paths(cli_path: Option<&Path>, paths: &IndexPaths) -> Result<Arc<Self>> {
@@ -323,15 +326,22 @@ impl Config {
             return Self::from_path(PathBuf::from(path)).map(Arc::new);
         }
 
+        // The project's own config comes with the checkout, so it is read only
+        // as a regular file and within a limit: a FIFO or a device there is an
+        // error, never a read that waits or grows without end.
         let project_config = paths.config_toml();
-        let config = if project_config
-            .try_exists()
-            .with_context(|| format!("checking config file: {}", project_config.display()))?
-        {
-            Self::from_path(project_config)?
-        } else {
-            Self::default()
+        let raw = match read_regular_to_string(&project_config, CONFIG_READ_LIMIT) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Arc::new(Self::default()));
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("reading config file: {}", project_config.display()));
+            }
         };
+        let config: Config = toml::from_str(&raw)
+            .with_context(|| format!("parsing TOML: {}", project_config.display()))?;
         Ok(Arc::new(config))
     }
 
@@ -773,6 +783,36 @@ max_file_size = 2097152
         );
         assert!(
             message.contains(&paths.config_toml().display().to_string()),
+            "error must name the project config: {message}"
+        );
+
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// A project `config.toml` that is a FIFO is an error, reported without
+    /// waiting for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn load_for_paths_reports_a_fifo_current_config_without_blocking() {
+        let _env = AppConfigEnvGuard::unset();
+        let (project, paths) = project_paths("scoped-fifo");
+        let config_path = paths.config_toml();
+        std::fs::create_dir_all(config_path.parent().expect("config has parent")).unwrap();
+        crate::test_fifo::make_fifo(&config_path);
+
+        let worker_paths = paths.clone();
+        let loaded = crate::test_fifo::returns_without_blocking(
+            "Config::load_for_paths",
+            &config_path,
+            move || Config::load_for_paths(None, &worker_paths).map_err(|e| format!("{e:#}")),
+        );
+        let message = loaded.expect_err("a FIFO project config is an error");
+        assert!(
+            message.contains("not a regular file") && message.contains("fifo"),
+            "the error must say the config is not a regular file: {message}"
+        );
+        assert!(
+            message.contains(&config_path.display().to_string()),
             "error must name the project config: {message}"
         );
 

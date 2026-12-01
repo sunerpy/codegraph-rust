@@ -17,6 +17,9 @@ mod project_service;
 pub mod proxy;
 mod session;
 pub mod spawn;
+#[cfg(all(test, unix))]
+#[path = "../../codegraph-core/src/test_fifo.rs"]
+mod test_fifo;
 mod transport;
 mod writer_lock;
 
@@ -38,10 +41,15 @@ pub use lease_keeper::{
     SessionLeaseKeeper, keep_session_attached,
 };
 pub use lock::{
-    AcquireResult, DaemonLockInfo, clear_stale_daemon_lock, clear_stale_daemon_socket,
-    decode_lock_info, encode_lock_info, recorded_socket_path, try_acquire_daemon_lock,
-    unlock_project,
+    AcquireResult, DaemonLockInfo, PidRecord, clear_stale_daemon_lock, clear_stale_daemon_socket,
+    decode_lock_info, encode_lock_info, live_daemon_owner, read_pid_record, recorded_socket_path,
+    try_acquire_daemon_lock, unlock_project,
 };
+/// The ordered socket candidates of a project, exported for tests that place
+/// a record or a socket at one of them.
+#[cfg(unix)]
+#[doc(hidden)]
+pub use paths::daemon_socket_candidates;
 pub use paths::{daemon_log_path, daemon_pid_path, daemon_socket_path};
 pub use process::{
     SupervisionState, current_ppid, is_process_alive, is_session_leader, supervision_lost_reason,
@@ -64,7 +72,7 @@ pub use writer_lock::{
     writer_pid_path,
 };
 
-use crate::lock::{cleanup_owned_rendezvous, rewrite_lock_socket_path};
+use crate::lock::{cleanup_owned_lock, cleanup_owned_rendezvous, rewrite_lock_socket_path};
 use crate::session::{ControlHandle, ShutdownRequest, serve_session_async};
 use crate::transport::{AsyncListener, Rendezvous, bind_tokio, connect};
 
@@ -326,33 +334,67 @@ pub fn start_or_attach_gated(
     gate: Option<StartupGate<'_>>,
 ) -> Result<StartOrAttach> {
     let project_root = project_root.as_ref().to_path_buf();
+    let mut retries = 0;
+    loop {
+        match start_or_attach_once(&project_root, &options, gate)? {
+            Attempt::Done(outcome) => return Ok(outcome),
+            // A stale record was cleared; claim again, a bounded number of times.
+            Attempt::Cleared { .. } if retries < START_RETRY_LIMIT => retries += 1,
+            Attempt::Cleared { pid_path } => bail!(
+                "could not claim the daemon record {} after clearing it {START_RETRY_LIMIT} \
+                 times; another process keeps replacing it",
+                pid_path.display()
+            ),
+        }
+    }
+}
+
+/// How often [`start_or_attach_gated`] clears a stale record and claims again
+/// before it gives up.
+const START_RETRY_LIMIT: usize = 3;
+
+/// One claim of [`start_or_attach_gated`].
+enum Attempt {
+    Done(StartOrAttach),
+    /// The record was stale and is gone; the claim may be tried again.
+    Cleared {
+        pid_path: PathBuf,
+    },
+}
+
+fn start_or_attach_once(
+    project_root: &Path,
+    options: &DaemonOptions,
+    gate: Option<StartupGate<'_>>,
+) -> Result<Attempt> {
     let authorization = match gate {
-        Some(gate) => Some(gate(&project_root)?),
+        Some(gate) => Some(gate(project_root)?),
         None => None,
     };
-    match try_acquire_daemon_lock(&project_root)? {
+    match try_acquire_daemon_lock(project_root)? {
         AcquireResult::Acquired { pid_path, info } => {
             let handle = start_with_lock(
-                project_root,
+                project_root.to_path_buf(),
                 pid_path,
                 info.socket_path,
-                options,
+                options.clone(),
                 authorization,
             )?;
-            Ok(StartOrAttach::Started(handle))
+            Ok(Attempt::Done(StartOrAttach::Started(handle)))
         }
         AcquireResult::Taken { existing, pid_path } => {
             // Nothing will be published on this path, so release the startup
-            // capability before any recursion re-acquires it.
+            // capability before any retry re-acquires it.
             drop(authorization);
             if let Some(info) = existing {
-                if let Ok(client) = attach_to_daemon(&info.socket_path) {
-                    return Ok(StartOrAttach::Attached(client));
+                let socket_path = lock::socket_for_record(project_root, Some(&info))?;
+                if let Ok(client) = attach_to_daemon(&socket_path) {
+                    return Ok(Attempt::Done(StartOrAttach::Attached(client)));
                 }
                 if !clear_stale_daemon_lock(&pid_path, Some(info.pid)) {
                     bail!("daemon already running for this project (pid {})", info.pid);
                 }
-                return start_or_attach_gated(project_root, options, gate);
+                return Ok(Attempt::Cleared { pid_path });
             }
             if !clear_stale_daemon_lock(&pid_path, None) {
                 bail!(
@@ -360,7 +402,7 @@ pub fn start_or_attach_gated(
                     pid_path.display()
                 );
             }
-            start_or_attach_gated(project_root, options, gate)
+            Ok(Attempt::Cleared { pid_path })
         }
     }
 }
@@ -426,16 +468,18 @@ fn start_with_lock(
             pid_path: writer_path,
             existing,
         } => {
-            cleanup_owned_rendezvous(&pid_path, &socket_path, std::process::id());
+            // A live writer holds the project. This start bound no socket, so the
+            // one at the candidate path is that writer's: withdraw only our claim.
+            cleanup_owned_lock(&pid_path, std::process::id());
             bail!(
                 "{}",
                 writer_lock_held_message(existing.as_ref(), &writer_path)
             );
         }
     };
-    let project_identity = paths::index_paths(&project_root)?
-        .project_identity()
-        .to_string();
+    let index_paths = paths::index_paths(&project_root)?;
+    let project_identity = index_paths.project_identity().to_string();
+    let tombstone = index_paths.tombstone();
 
     // The async interprocess Listener must be created inside a tokio runtime
     // context, so build the runtime here and bind within it. The runtime is
@@ -445,13 +489,27 @@ fn start_with_lock(
         .build()
         .context("building daemon tokio runtime")?;
     let (listener, socket_path) =
-        runtime.block_on(async { bind_with_fallback(&project_root, socket_path) })?;
+        match runtime.block_on(async { bind_with_fallback(&project_root, socket_path) }) {
+            Ok(bound) => bound,
+            Err(err) => {
+                // Another daemon serves this project; leave it its rendezvous so
+                // the project never has two, and withdraw our claim.
+                if err.downcast_ref::<AlreadyListening>().is_some() {
+                    cleanup_owned_lock(&pid_path, std::process::id());
+                }
+                return Err(err);
+            }
+        };
     // The bind-fallback may have selected a candidate other than the one
     // recorded at acquire time; persist the CHOSEN socket so a client reading
     // the lock attaches to the socket actually bound (f83a1ec / D-Daemon).
-    if let Err(err) = rewrite_lock_socket_path(&pid_path, &socket_path) {
-        debug!(error = %err, "could not persist chosen daemon socket into lock");
-    }
+    let own_record = match rewrite_lock_socket_path(&pid_path, &socket_path) {
+        Ok(record) => record,
+        Err(err) => {
+            debug!(error = %err, "could not persist chosen daemon socket into lock");
+            lock::this_daemon_record(&socket_path)
+        }
+    };
     // The rendezvous is published; the startup capability is released here, and
     // every later data request takes its own shared lease.
     drop(authorization);
@@ -462,6 +520,11 @@ fn start_with_lock(
     let thread_project = project_root.clone();
     let thread_socket = socket_path.clone();
     let thread_pid_path = pid_path.clone();
+    let rendezvous_record = OwnRendezvous {
+        pid_path: thread_pid_path,
+        record: own_record,
+        tombstone,
+    };
 
     let thread = thread::spawn(move || {
         runtime.block_on(run_accept_loop_async(
@@ -469,7 +532,7 @@ fn start_with_lock(
             thread_project,
             project_identity,
             thread_socket,
-            thread_pid_path,
+            rendezvous_record,
             thread_registry,
             thread_shutdown,
             options,
@@ -508,20 +571,20 @@ fn socket_candidate_chain(_project_root: &Path, preferred: PathBuf) -> Result<Ve
 /// chain on bind failure (`f83a1ec`). `preferred` is the socket the lock
 /// recorded; it is tried first, then any remaining
 /// [`daemon_socket_candidates`] in order. Returns the async listener plus the
-/// socket that actually bound. Errors only when EVERY candidate fails. Must be
+/// socket that actually bound. Errors when EVERY candidate fails, and at once,
+/// with [`AlreadyListening`], when a candidate is a socket that still accepts
+/// connections: that is another daemon's rendezvous, never replaced. Must be
 /// called inside a tokio runtime context (the async listener requires it).
 fn bind_with_fallback(project_root: &Path, preferred: PathBuf) -> Result<(AsyncListener, PathBuf)> {
     let candidates = socket_candidate_chain(project_root, preferred)?;
 
     let mut last_err = None;
     for socket_path in candidates {
-        let rendezvous = Rendezvous::from_socket_path(&socket_path);
         #[cfg(unix)]
-        if let Some(stale) = rendezvous.cleanup_path()
-            && stale.exists()
-        {
-            let _ = fs::remove_file(stale);
+        if !clear_bind_candidate(&socket_path) {
+            return Err(AlreadyListening(socket_path).into());
         }
+        let rendezvous = Rendezvous::from_socket_path(&socket_path);
         match bind_tokio(&rendezvous) {
             Ok(listener) => return Ok((listener, socket_path)),
             Err(err) => {
@@ -532,6 +595,55 @@ fn bind_with_fallback(project_root: &Path, preferred: PathBuf) -> Result<(AsyncL
     }
     let (socket_path, err) = last_err.expect("candidate list is never empty");
     Err(err).with_context(|| format!("binding daemon socket {}", socket_path.display()))
+}
+
+/// Make room to bind the candidate `socket_path`, or report (`false`) that a
+/// socket there still accepts connections. A link (dangling or not) is never a
+/// live daemon's socket and goes itself; a socket goes only when nobody listens
+/// on it; any other entry but a directory cannot be a listener and goes; a
+/// directory is left for the bind to fail on.
+#[cfg(unix)]
+fn clear_bind_candidate(socket_path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let Ok(entry) = fs::symlink_metadata(socket_path) else {
+        return true;
+    };
+    let file_type = entry.file_type();
+    if file_type.is_socket() {
+        if !transport::dead_socket_entry(socket_path) {
+            return false;
+        }
+    } else if file_type.is_dir() {
+        return true;
+    }
+    let _ = fs::remove_file(socket_path);
+    true
+}
+
+/// A candidate socket that still accepts connections: another daemon serves
+/// there, and this one neither replaces it nor tries another candidate.
+#[derive(Debug)]
+struct AlreadyListening(PathBuf);
+
+impl std::fmt::Display for AlreadyListening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a codegraph daemon is already listening at {}; not replacing it",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for AlreadyListening {}
+
+/// What a running daemon needs to keep its pid record published: the record
+/// path, the record it published, and the index's `uninit` tombstone.
+struct OwnRendezvous {
+    pid_path: PathBuf,
+    record: DaemonLockInfo,
+    tombstone: PathBuf,
 }
 
 /// Async accept loop (the fully-async session model). A `tokio::select!` races
@@ -548,12 +660,13 @@ async fn run_accept_loop_async(
     project_root: PathBuf,
     project_identity: String,
     socket_path: PathBuf,
-    pid_path: PathBuf,
+    own: OwnRendezvous,
     registry: SessionRegistry,
     shutdown: Arc<AtomicBool>,
     options: DaemonOptions,
     _writer_guard: WriterLockGuard,
 ) -> Result<()> {
+    let pid_path = own.pid_path.clone();
     use interprocess::local_socket::traits::tokio::Listener as _;
 
     let original_ppid = options.parent_pid.unwrap_or_else(current_ppid);
@@ -693,6 +806,12 @@ async fn run_accept_loop_async(
                 if registry.active_count() == 0 && idle_ms > idle_timeout_ms {
                     info!(idle_ms, idle_timeout_ms, "daemon idle-exit: no clients");
                     break None;
+                }
+                // A record replaced under this live daemon (a pull over the
+                // ignored file, a heal of a forged record) points clients and
+                // starters elsewhere; publish ours again.
+                if lock::reassert_own_record(&own.pid_path, &own.record, &own.tombstone) {
+                    info!(pid_path = %own.pid_path.display(), "daemon republished its replaced record");
                 }
             }
         }
@@ -1361,6 +1480,189 @@ mod tests {
         assert!(
             err.to_string().contains("connecting to daemon socket"),
             "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn socket_inode(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|metadata| metadata.file_type().is_socket())
+            .map(|metadata| metadata.ino())
+    }
+
+    /// The in-root and tmp socket candidates; the test project's path is short
+    /// enough for both.
+    #[cfg(unix)]
+    fn in_root_and_tmp_candidates(root: &Path) -> (PathBuf, PathBuf) {
+        let candidates = paths::daemon_socket_candidates(root).expect("resolve candidates");
+        let [in_root, tmp] = candidates.as_slice() else {
+            panic!("precondition: an in-root and a tmp candidate: {candidates:?}");
+        };
+        (in_root.clone(), tmp.clone())
+    }
+
+    /// A start that wins the pid claim but finds the writer lock held never
+    /// bound a socket, so it must not remove the one the live daemon serves on.
+    /// In-process the writer lock refuses a second handle just as it refuses
+    /// another process, and the record names this pid, as a claim would.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_lock_loser_leaves_the_live_socket_alone() {
+        let root = temp_root("writer-loser");
+        let StartOrAttach::Started(handle) =
+            start_or_attach(&root, quiet_options()).expect("start daemon A")
+        else {
+            panic!("a fresh project must start a daemon");
+        };
+        let socket = handle.socket_path().to_path_buf();
+        let inode = socket_inode(&socket).expect("daemon A's socket is bound");
+
+        let err = start_with_lock(
+            root.clone(),
+            pid_path_of(&root),
+            socket.clone(),
+            quiet_options(),
+            None,
+        )
+        .expect_err("a start that finds the writer lock held must fail");
+        assert!(
+            err.to_string().contains("writer lock held"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            socket_inode(&socket),
+            Some(inode),
+            "the writer-lock loser removed daemon A's socket"
+        );
+        attach_to_daemon(&socket).expect("daemon A still accepts connections");
+
+        handle.stop().expect("stop daemon A");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A socket that still accepts connections is never replaced: the bind
+    /// reports the listener and tries no other candidate.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_with_fallback_never_replaces_a_live_listener() {
+        let root = temp_root("bind-live");
+        create_rendezvous_dir(&root);
+        let (in_root, tmp) = in_root_and_tmp_candidates(&root);
+        let live = std::os::unix::net::UnixListener::bind(&in_root).expect("bind a live socket");
+        let inode = socket_inode(&in_root).expect("the live socket is bound");
+
+        let result = bind_with_fallback(&root, in_root.clone());
+        let bound = result.as_ref().map(|(_, bound)| bound.clone());
+        assert!(
+            matches!(&result, Err(err) if err.to_string().contains("already listening")),
+            "binding over a live listener must fail, got {bound:?}"
+        );
+        assert_eq!(
+            socket_inode(&in_root),
+            Some(inode),
+            "the live listener's socket was replaced"
+        );
+        std::os::unix::net::UnixStream::connect(&in_root)
+            .expect("the live listener still accepts connections");
+        assert!(
+            fs::symlink_metadata(&tmp).is_err(),
+            "no other candidate is bound"
+        );
+        drop(result);
+        drop(live);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A socket file nobody listens on is stale: it is replaced and the in-root
+    /// candidate bound.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_with_fallback_replaces_a_dead_socket() {
+        let root = temp_root("bind-dead");
+        create_rendezvous_dir(&root);
+        let (in_root, _) = in_root_and_tmp_candidates(&root);
+        drop(std::os::unix::net::UnixListener::bind(&in_root).expect("bind a socket"));
+        assert!(
+            socket_inode(&in_root).is_some(),
+            "precondition: a dead socket"
+        );
+
+        let (_listener, bound) =
+            bind_with_fallback(&root, in_root.clone()).expect("a dead socket is replaced");
+        assert_eq!(bound, in_root);
+        let _ = fs::remove_file(&bound);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A link at the in-root socket path, dangling here, is never a live
+    /// daemon's socket: the link itself is removed and the daemon binds and
+    /// records the in-root candidate, not the tmp one.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_in_root_socket_path_is_replaced() {
+        let root = temp_root("bind-link");
+        create_rendezvous_dir(&root);
+        let (in_root, _) = in_root_and_tmp_candidates(&root);
+        std::os::unix::fs::symlink(root.join("nowhere.sock"), &in_root).unwrap();
+
+        let StartOrAttach::Started(handle) =
+            start_or_attach(&root, quiet_options()).expect("start a daemon")
+        else {
+            panic!("a fresh project must start a daemon");
+        };
+        let bound = handle.socket_path().to_path_buf();
+        let recorded = decode_lock_info(&fs::read_to_string(pid_path_of(&root)).unwrap())
+            .expect("the daemon's record")
+            .socket_path;
+        handle.stop().expect("stop the daemon");
+        assert_eq!(bound, in_root, "the daemon must bind the in-root candidate");
+        assert_eq!(recorded, in_root, "the record must name the in-root socket");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A running daemon whose record is replaced by a forged one (a dead pid,
+    /// the default socket) publishes its own record again within a few ticks,
+    /// and its socket keeps accepting connections.
+    #[test]
+    fn a_running_daemon_republishes_a_replaced_record() {
+        let root = temp_root("republish");
+        let StartOrAttach::Started(handle) =
+            start_or_attach(&root, quiet_options()).expect("start a daemon")
+        else {
+            panic!("a fresh project must start a daemon");
+        };
+        let pid_path = pid_path_of(&root);
+        let own = fs::read(&pid_path).expect("the daemon's record");
+        let mut dead_pid = 999_999u32;
+        while is_process_alive(dead_pid) {
+            dead_pid -= 1;
+        }
+        let forged = DaemonLockInfo {
+            pid: dead_pid,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: socket_path_of(&root),
+            started_at: 1,
+        };
+        let tmp = pid_path.with_extension("forged");
+        fs::write(&tmp, encode_lock_info(&forged).unwrap()).unwrap();
+        fs::rename(&tmp, &pid_path).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fs::read(&pid_path).ok().as_ref() != Some(&own)
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(25));
+        }
+        let republished = fs::read(&pid_path).ok();
+        attach_to_daemon(handle.socket_path()).expect("the daemon still accepts connections");
+        handle.stop().expect("stop the daemon");
+        assert_eq!(
+            republished,
+            Some(own),
+            "the daemon must publish its own record again"
         );
         let _ = fs::remove_dir_all(&root);
     }

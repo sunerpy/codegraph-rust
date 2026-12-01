@@ -21,7 +21,9 @@ use crate::lang::{cpp_code_mask, spec_for_language};
 use crate::links::LinkWalk;
 use crate::lua_loaders::LuaLoaders;
 use crate::walker::TreeSitterWalker;
-use codegraph_core::source_file::{SourceText, read_source_file};
+use codegraph_core::source_file::{
+    CONFIG_READ_LIMIT, SourceText, read_regular_file, read_source_file,
+};
 
 /// Stable diagnostic fragment used when a supported grammar reports parse
 /// errors and extraction collapses to only the synthetic file node.
@@ -1228,6 +1230,15 @@ pub fn read_repository_exclude(root: &Path) -> Option<String> {
     }
 }
 
+/// The bytes of the project-root `.gitignore`: a regular file (a link is
+/// followed) of at most [`CONFIG_READ_LIMIT`] bytes, opened without blocking.
+/// `None` when it is absent, not a regular file, unreadable or over the
+/// limit. [`RootGitignore::load`] and the watcher's scope fingerprint both
+/// read it here, so they judge the same file the same way.
+pub fn read_root_gitignore(root: &Path) -> Option<Vec<u8>> {
+    read_regular_file(&root.join(".gitignore"), CONFIG_READ_LIMIT).ok()
+}
+
 /// The project-root `.gitignore`, together with the repository's own
 /// [`REPOSITORY_EXCLUDE`], read with git's own rules through the `ignore`
 /// crate, as upstream reads them with the `ignore` package: a leading or inner
@@ -1245,8 +1256,8 @@ pub struct RootGitignore {
 
 impl RootGitignore {
     pub fn load(root: &Path) -> Self {
-        let gitignore = fs::read_to_string(root.join(".gitignore"))
-            .ok()
+        let gitignore = read_root_gitignore(root)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .filter(|text| !text.contains('\0'));
         // Rooted at `.` so a root-relative candidate is never prefix-stripped.
         let mut builder = ignore::gitignore::GitignoreBuilder::new(".");
@@ -1529,6 +1540,32 @@ fn normalize_path(path: impl AsRef<Path>) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A root `.gitignore` that is a FIFO reads as absent, without waiting for
+    /// a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_root_gitignore_is_absent_without_blocking() {
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-engine-gitignore-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fifo = root.join(".gitignore");
+        crate::test_fifo::make_fifo(&fifo);
+
+        let worker_root = root.clone();
+        let gitignore =
+            crate::test_fifo::returns_without_blocking("RootGitignore::load", &fifo, move || {
+                super::RootGitignore::load(&worker_root)
+            });
+        assert_eq!(gitignore.verdict("a.ts", false), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// One project's options carry its Lua loader settings, `config.toml`'s
     /// keys replacing `codegraph.json`'s whole (#1617); a project naming
     /// none has the empty settings.

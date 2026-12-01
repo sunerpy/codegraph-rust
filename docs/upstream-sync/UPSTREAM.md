@@ -35,7 +35,8 @@
   [`V1_6_2_AUDIT_2026-10-10.md`](V1_6_2_AUDIT_2026-10-10.md)).
 - **Next discovery starts here:**
   `e8ddc4e2be02578d735c350df55f1769b7d6978a..origin/main`. Do not re-triage the
-  audited range.
+  audited range. Two commits in it already have rows: `329dd12f` (#3215) and
+  `3ee59947` (#3180), both PARTIAL, in the 2026-12-01 entry below.
 - **Shipped in codegraph-rs `v0.55.0`, 2026-10-22:** #322, the 2026-10-10
   audit's rows under waves W0 to W6 and W10 of its program, with extraction
   version 22. The audit's `LANDED` rows name the commits and #322. See the
@@ -282,6 +283,51 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-01 — `329dd12f` (#3215) and `3ee59947` (#3180) PARTIAL: project files read only from regular files
+
+Both commits are on colby `main` after the last discovery boundary
+(`e8ddc4e2`). Their regular-file halves land in the `v0.56.2` patch, ahead of
+the audit of that range, which takes these rows as recorded here. Neither half
+changes the graph, and the extraction version does not move.
+
+- **`329dd12f` (#3215), "what a walk answers doesn't depend on who asked
+  first": PARTIAL.**
+  - Regular-file half, PORT. Upstream counts a config name that is not a
+    regular file as absent and never reads it. In Rust, every project input
+    without a reader of its own goes through
+    `codegraph_core::source_file::read_regular_to_string` or `read_regular_file`
+    with `CONFIG_READ_LIMIT`. That covers the root and member `package.json`,
+    `pnpm-workspace.yaml`, `go.mod`, the `tsconfig.json` chain, the root
+    `.gitignore` (one reader for the scan and the pending-status fingerprint),
+    `codegraph.json`, and the watcher's control-file digests. Godot scenes and
+    `.gd.uid` sidecars use `read_regular_to_string_unlimited`, since a limit
+    would change which scenes enter the uid map. A non-regular input reads as
+    absent, as a missing one does. The readers also check the opened handle
+    and read at most the limit plus one byte. Acceptance: the FIFO, device and
+    `/dev/stdin` cases of
+    `crates/codegraph-cli/tests/cli_non_regular_inputs.rs` (for example
+    `init_reads_a_fifo_package_json_as_absent` and
+    `init_reads_a_fifo_nested_go_mod_as_absent`) and the per-crate FIFO unit
+    tests.
+  - Alias-walk half, out of this patch. Order independence is already present:
+    upstream's order-independence cases give identical answers in both ask
+    orders at 1 and 16 threads on `v0.56.0`. The remaining gaps (TypeScript
+    receivers typed through a type alias, Lua re-export chains past three hops,
+    Pascal field chains, C macro renames) move the graph and wait for that
+    range's audit.
+- **`3ee59947` (#3180), "read node rows as arrays, and a source file through one
+  open": PARTIAL.**
+  - Source-read half, PORT. Upstream's resolver opens a source file with
+    `O_NONBLOCK`, checks the handle with `fstat`, then reads it. Rust's
+    `read_source_file` and `is_source_file` open the same way and check the
+    handle, so an entry replaced between the path `stat` and the open is
+    refused instead of waited on. The path `stat` stays: it stamps a file
+    already over the size limit without opening it, as before. Acceptance:
+    `source_file::tests::a_fifo_is_refused_without_blocking` and
+    `an_oversize_file_is_stamped_without_being_opened` in `codegraph-core`.
+  - Row-shape half, N/A. Reading `node:sqlite` rows as arrays is a
+    TypeScript-only mechanism with no Rust counterpart.
 
 ### 2026-11-26 — `v0.56.0` RELEASED: #338 shipped
 

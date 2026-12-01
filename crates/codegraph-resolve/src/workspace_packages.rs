@@ -267,7 +267,11 @@ fn read_ohpm_manifest(path: &Path) -> Option<Value> {
     if !meta.file_type().is_file() || meta.len() > codegraph_core::config::DEFAULT_MAX_FILE_SIZE {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = codegraph_core::source_file::read_regular_to_string(
+        path,
+        codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
+    )
+    .ok()?;
     serde_json::from_str(&crate::path_aliases::strip_jsonc(&text)).ok()
 }
 
@@ -357,7 +361,10 @@ fn read_workspace_globs(project_root: &str) -> Vec<String> {
     note_read(WorkspaceInput::File(
         Path::new(project_root).join("package.json"),
     ));
-    if let Ok(text) = std::fs::read_to_string(Path::new(project_root).join("package.json")) {
+    if let Ok(text) = codegraph_core::source_file::read_regular_to_string(
+        &Path::new(project_root).join("package.json"),
+        codegraph_core::source_file::CONFIG_READ_LIMIT,
+    ) {
         if let Ok(pkg) = serde_json::from_str::<Value>(&text) {
             match pkg.get("workspaces") {
                 Some(Value::Array(ws)) => {
@@ -376,7 +383,10 @@ fn read_workspace_globs(project_root: &str) -> Vec<String> {
     note_read(WorkspaceInput::File(
         Path::new(project_root).join("pnpm-workspace.yaml"),
     ));
-    if let Ok(yaml) = std::fs::read_to_string(Path::new(project_root).join("pnpm-workspace.yaml")) {
+    if let Ok(yaml) = codegraph_core::source_file::read_regular_to_string(
+        &Path::new(project_root).join("pnpm-workspace.yaml"),
+        codegraph_core::source_file::CONFIG_READ_LIMIT,
+    ) {
         out.extend(parse_pnpm_packages(&yaml));
     }
 
@@ -449,7 +459,11 @@ fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
 /// (`readPackageName`, `workspace-packages.ts:173-180`).
 fn read_package_name(dir_abs: &Path) -> Option<String> {
     note_read(WorkspaceInput::File(dir_abs.join("package.json")));
-    let text = std::fs::read_to_string(dir_abs.join("package.json")).ok()?;
+    let text = codegraph_core::source_file::read_regular_to_string(
+        &dir_abs.join("package.json"),
+        codegraph_core::source_file::CONFIG_READ_LIMIT,
+    )
+    .ok()?;
     let pkg: Value = serde_json::from_str(&text).ok()?;
     pkg.get("name")
         .and_then(Value::as_str)
@@ -663,6 +677,71 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(root.join("packages/nada")).unwrap();
         assert!(load_workspace_packages(root.to_str().unwrap()).is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A root `package.json` that is a FIFO reads as absent, without waiting
+    /// for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_root_package_json_is_absent_without_blocking() {
+        let root = temp_dir("fifo-root-pkg");
+        let fifo = root.join("package.json");
+        crate::test_fifo::make_fifo(&fifo);
+        let project = root.to_string_lossy().into_owned();
+        let ws = crate::test_fifo::returns_without_blocking(
+            "load_workspace_packages (root package.json)",
+            &fifo,
+            move || load_workspace_packages(&project),
+        );
+        assert!(ws.is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The same for `pnpm-workspace.yaml`.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_pnpm_workspace_yaml_is_absent_without_blocking() {
+        let root = temp_dir("fifo-pnpm");
+        let fifo = root.join("pnpm-workspace.yaml");
+        crate::test_fifo::make_fifo(&fifo);
+        write_pkg(&root.join("apps/web"), "web");
+        let project = root.to_string_lossy().into_owned();
+        let ws = crate::test_fifo::returns_without_blocking(
+            "load_workspace_packages (pnpm-workspace.yaml)",
+            &fifo,
+            move || load_workspace_packages(&project),
+        );
+        assert!(ws.is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The same for a member's `package.json`: that member has no name, and
+    /// the others are still found.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_member_package_json_is_absent_without_blocking() {
+        let root = temp_dir("fifo-member");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{ "workspaces": ["packages/*"] }"#,
+        )
+        .unwrap();
+        write_pkg(&root.join("packages/core"), "@app/core");
+        std::fs::create_dir_all(root.join("packages/ui")).unwrap();
+        let fifo = root.join("packages/ui/package.json");
+        crate::test_fifo::make_fifo(&fifo);
+        let project = root.to_string_lossy().into_owned();
+        let ws = crate::test_fifo::returns_without_blocking(
+            "load_workspace_packages (member package.json)",
+            &fifo,
+            move || load_workspace_packages(&project),
+        )
+        .expect("the readable member still forms a workspace");
+        assert_eq!(
+            ws.by_name.into_iter().collect::<Vec<_>>(),
+            [("@app/core".to_string(), "packages/core".to_string())]
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

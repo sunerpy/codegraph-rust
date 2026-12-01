@@ -112,7 +112,10 @@ impl GodotDslConfig {
     /// [`Self::load_for_paths`].
     #[must_use]
     pub fn load_from_file(config_path: &Path) -> Arc<Self> {
-        let Ok(contents) = std::fs::read_to_string(config_path) else {
+        let Ok(contents) = codegraph_core::source_file::read_regular_to_string(
+            config_path,
+            codegraph_core::source_file::CONFIG_READ_LIMIT,
+        ) else {
             return Self::empty();
         };
         Arc::new(Self::parse(&contents))
@@ -225,6 +228,35 @@ mod tests {
 
         let config = GodotDslConfig::load_for_paths(&paths);
         assert_eq!(config.resource_fields(), ["current_field"]);
+
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    /// A `codegraph.json` that is a FIFO reads as the empty config, without
+    /// waiting for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_config_is_empty_without_blocking() {
+        let project = std::env::temp_dir().join(format!(
+            "codegraph-godot-dsl-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = IndexPaths::resolve(&project, None).expect("resolve paths");
+        std::fs::create_dir_all(paths.current_root()).unwrap();
+        let fifo = paths.extension_config();
+        crate::test_fifo::make_fifo(&fifo);
+
+        let config = crate::test_fifo::returns_without_blocking(
+            "GodotDslConfig::load_for_paths",
+            &fifo,
+            move || GodotDslConfig::load_for_paths(&paths),
+        );
+        assert!(config.is_empty());
 
         let _ = std::fs::remove_dir_all(&project);
     }

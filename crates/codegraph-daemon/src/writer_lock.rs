@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use codegraph_core::IndexPaths;
+use codegraph_core::source_file::{STATE_READ_LIMIT, read_regular_file_nofollow};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -226,12 +227,12 @@ pub fn clear_stale_writer_lock(project_root: &Path) -> bool {
     removed || cleared
 }
 
+/// The diagnostic record, read only from the regular file a writer renamed
+/// into place: a link or another kind of entry, or one larger than
+/// [`STATE_READ_LIMIT`], is no record.
 fn read_record(path: &Path) -> Option<WriterLockInfo> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    decode_writer_lock_info(&fs::read_to_string(path).ok()?)
+    let bytes = read_regular_file_nofollow(path, STATE_READ_LIMIT).ok()?;
+    decode_writer_lock_info(std::str::from_utf8(&bytes).ok()?)
 }
 
 /// Publish the record atomically: write a fresh sibling, then rename it over
@@ -356,6 +357,31 @@ mod tests {
         assert_eq!(guard.info().pid, process::id());
         assert_eq!(guard.info().mode, "daemon");
         drop(guard);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// `writer.json` is read up to 64 KiB, far more than any record a writer
+    /// publishes. A larger one is no record: here the live owner's record
+    /// padded with whitespace past the limit.
+    #[test]
+    fn an_oversized_record_is_no_record() {
+        let root = project("oversized");
+        let first = match try_acquire_writer_lock(&root, "daemon").unwrap() {
+            WriterAcquireResult::Acquired(guard) => guard,
+            other => panic!("unexpected acquisition result: {other:?}"),
+        };
+        let record_path = writer_record_path(first.path());
+        let mut oversized = fs::read(&record_path).unwrap();
+        oversized.resize(64 * 1024 + 1, b' ');
+        fs::write(&record_path, &oversized).unwrap();
+        match try_acquire_writer_lock(&root, "direct").unwrap() {
+            WriterAcquireResult::Taken { existing, .. } => assert_eq!(
+                existing, None,
+                "a record longer than 64 KiB is not one a writer published"
+            ),
+            other => panic!("a second writer must be rejected: {other:?}"),
+        }
+        drop(first);
         let _ = fs::remove_dir_all(root);
     }
 

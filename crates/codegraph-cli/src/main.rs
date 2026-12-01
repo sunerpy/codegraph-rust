@@ -1621,20 +1621,22 @@ const STALE_SIDECAR_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration:
 /// the record is the single-instance exclusion `try_acquire_daemon_lock` claims
 /// moments later, so removing it here would open a double-start window.
 ///
-/// Fail-closed: an unreadable or empty pid record is reported as LIVE. An empty
-/// record is an in-flight `create_new` placeholder whose rename has not landed,
-/// exactly as the daemon lock layer already treats it.
+/// Fail-closed: any entry that is not a decoded record (an unreadable, empty
+/// or invalid file, a link, a FIFO) is reported as LIVE. An empty record is an
+/// in-flight `create_new` placeholder whose rename has not landed, exactly as
+/// the daemon lock layer already treats it; the start path removes the other
+/// kinds as stale and runs this gate again.
 fn previous_daemon_owner_may_be_live(project_root: &Path) -> bool {
     let Ok(pid_path) = codegraph_daemon::daemon_pid_path(project_root) else {
         return true;
     };
-    match std::fs::read_to_string(&pid_path) {
-        Ok(raw) => match codegraph_daemon::decode_lock_info(&raw) {
-            Some(info) => info.pid > 0 && codegraph_daemon::is_process_alive(info.pid),
-            None => true,
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
+    match codegraph_daemon::read_pid_record(&pid_path) {
+        codegraph_daemon::PidRecord::Missing => false,
+        record @ codegraph_daemon::PidRecord::Record { .. } => record.live_owner().is_some(),
+        codegraph_daemon::PidRecord::NotRegular
+        | codegraph_daemon::PidRecord::Unreadable
+        | codegraph_daemon::PidRecord::Empty
+        | codegraph_daemon::PidRecord::Invalid => true,
     }
 }
 
@@ -4591,16 +4593,79 @@ fn heal_stale_daemon_if_dead(project_root: &Path) {
     }
 }
 
+/// Whether this project's own `daemon.pid` names a live daemon. A link, even
+/// to another project's live record, names no daemon of this project.
 fn daemon_already_running(project_root: &Path) -> bool {
-    let Ok(pid_path) = codegraph_daemon::daemon_pid_path(project_root) else {
-        return false;
-    };
-    let Ok(raw) = fs::read_to_string(&pid_path) else {
-        return false;
-    };
-    codegraph_daemon::decode_lock_info(&raw)
-        .filter(|info| info.pid > 0)
-        .is_some_and(|info| codegraph_daemon::is_process_alive(info.pid))
+    codegraph_daemon::live_daemon_owner(project_root).is_some()
+}
+
+#[cfg(all(test, unix))]
+mod daemon_record_tests {
+    use super::{daemon_already_running, previous_daemon_owner_may_be_live};
+    use crate::test_env::env_guard;
+    use std::path::{Path, PathBuf};
+
+    fn temp_project(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-cli-daemon-record-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    /// Project A's `daemon.pid` is a relative link to project B's record of a
+    /// live daemon (this process). A link is no daemon's record: A has no
+    /// running daemon. The startup gate still treats an entry it cannot read
+    /// as a record as possibly live, so it never folds a live daemon's log.
+    #[test]
+    fn a_link_to_another_projects_live_record_is_no_running_daemon() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let a = temp_project("link-a");
+        let b = temp_project("link-b");
+        let a_pid = codegraph_daemon::daemon_pid_path(&a).unwrap();
+        let b_pid = codegraph_daemon::daemon_pid_path(&b).unwrap();
+        std::fs::create_dir_all(a_pid.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(b_pid.parent().unwrap()).unwrap();
+        let record = codegraph_daemon::DaemonLockInfo {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: codegraph_daemon::daemon_socket_path(&b).unwrap(),
+            started_at: 1,
+        };
+        std::fs::write(&b_pid, codegraph_daemon::encode_lock_info(&record).unwrap()).unwrap();
+        assert_eq!(
+            a_pid.strip_prefix(&a).unwrap().components().count(),
+            2,
+            "precondition: A's record sits two levels below A"
+        );
+        let b_from_a = Path::new("..")
+            .join("..")
+            .join(b.file_name().unwrap())
+            .join(b_pid.strip_prefix(&b).unwrap());
+        std::os::unix::fs::symlink(&b_from_a, &a_pid).unwrap();
+        assert_eq!(
+            std::fs::read(&a_pid).unwrap(),
+            std::fs::read(&b_pid).unwrap(),
+            "precondition: the link resolves to B's record"
+        );
+
+        assert!(
+            previous_daemon_owner_may_be_live(&a),
+            "the startup gate fails closed"
+        );
+        assert!(
+            !daemon_already_running(&a),
+            "B's daemon must not count as A's"
+        );
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
 }
 
 fn poll_for_daemon_socket(project_root: &Path) {
@@ -4911,7 +4976,10 @@ fn cmd_unlock(path: Option<PathBuf>) -> Result<()> {
     warn_ancestor_index_retarget(&start, &project);
     let paths = index_paths(&project)?;
     let daemon_lock = codegraph_daemon::daemon_pid_path(&project)?;
-    let daemon_removed = daemon_lock.exists() && codegraph_daemon::unlock_project(&project);
+    // `symlink_metadata`, not `exists`: a dangling link is an entry too, and
+    // unlock removes it.
+    let daemon_removed =
+        fs::symlink_metadata(&daemon_lock).is_ok() && codegraph_daemon::unlock_project(&project);
     let lock = paths.current_root().join("codegraph.lock");
     let mut lock_removed = false;
     if lock.exists() {
@@ -8311,7 +8379,9 @@ fn journal_mode(store: &Store) -> Result<String> {
     // legacy/non-WAL stores where the header cannot distinguish every rollback
     // journal variant.
     let mut header = [0_u8; 20];
-    fs::File::open(store.path())?.read_exact(&mut header)?;
+    codegraph_core::source_file::open_regular_file(store.path())?
+        .0
+        .read_exact(&mut header)?;
     if header.starts_with(b"SQLite format 3\0") && header[18] == 2 && header[19] == 2 {
         return Ok("wal".to_string());
     }

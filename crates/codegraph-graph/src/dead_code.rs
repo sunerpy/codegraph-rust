@@ -537,7 +537,8 @@ pub fn default_source_reader(project_root: &Path) -> impl Fn(&str) -> Option<Str
         if !meta.is_file() || meta.len() > MAX_CORROBORATION_BYTES {
             return None;
         }
-        std::fs::read_to_string(&canonical).ok()
+        codegraph_core::source_file::read_regular_to_string(&canonical, MAX_CORROBORATION_BYTES)
+            .ok()
     }
 }
 

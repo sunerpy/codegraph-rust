@@ -64,6 +64,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use codegraph_core::node_id::generate_node_id;
+use codegraph_core::source_file::read_regular_to_string_unlimited;
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind, ReferenceSubkind};
 
 use super::framework_node;
@@ -226,7 +227,9 @@ pub(crate) fn scene_uid_map(project_root: &str) -> BTreeMap<String, String> {
             continue;
         };
         let rel = rel.to_string_lossy().replace('\\', "/");
-        let Ok(content) = std::fs::read_to_string(&full) else {
+        // Only a regular file is read, and never waited on. A scene has no read
+        // limit: one would drop larger scenes out of the map.
+        let Ok(content) = read_regular_to_string_unlimited(&full) else {
             continue;
         };
         if let Some(uid) = parse_scene_uid(&content) {
@@ -273,7 +276,8 @@ pub(crate) fn gd_uid_sidecar_map(project_root: &str) -> BTreeMap<String, String>
         let Some(gd_path) = rel.strip_suffix(".uid") else {
             continue;
         };
-        let Ok(content) = std::fs::read_to_string(&full) else {
+        // Read as a scene is read, above.
+        let Ok(content) = read_regular_to_string_unlimited(&full) else {
             continue;
         };
         if let Some(uid) = parse_uid_sidecar(&content) {
@@ -768,6 +772,70 @@ mod tests {
     #[test]
     fn scene_uid_map_empty_root_is_empty() {
         assert!(scene_uid_map("").is_empty());
+    }
+
+    /// A `.tscn` that is a FIFO contributes nothing, without waiting for a
+    /// writer that never comes; the other scenes are still mapped.
+    #[cfg(unix)]
+    #[test]
+    fn scene_uid_map_skips_a_fifo_scene_without_blocking() {
+        let dir = temp_dir("fifo");
+        std::fs::write(
+            dir.join("menu.tscn"),
+            "[gd_scene format=3 uid=\"uid://menu\"]\n",
+        )
+        .unwrap();
+        let fifo = dir.join("pipe.tscn");
+        crate::test_fifo::make_fifo(&fifo);
+        let root = dir.to_string_lossy().into_owned();
+        let map = crate::test_fifo::returns_without_blocking("scene_uid_map", &fifo, move || {
+            scene_uid_map(&root)
+        });
+        assert_eq!(
+            map.into_iter().collect::<Vec<_>>(),
+            [("uid://menu".to_string(), "menu.tscn".to_string())]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A scene has no read limit: one past the default `max_file_size`
+    /// (1 MiB) is still mapped.
+    #[test]
+    fn scene_uid_map_maps_a_scene_past_one_mebibyte() {
+        let dir = temp_dir("large-scene");
+        let mut scene = String::from("[gd_scene format=3 uid=\"uid://large\"]\n\n");
+        let node = "[node name=\"Root\" type=\"Node\"]\n";
+        while scene.len() < 1536 * 1024 {
+            scene.push_str(node);
+        }
+        std::fs::write(dir.join("large.tscn"), &scene).unwrap();
+        assert!(std::fs::metadata(dir.join("large.tscn")).unwrap().len() > 1024 * 1024);
+        let map = scene_uid_map(&dir.to_string_lossy());
+        assert_eq!(
+            map.into_iter().collect::<Vec<_>>(),
+            [("uid://large".to_string(), "large.tscn".to_string())]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The same for a `.gd.uid` sidecar.
+    #[cfg(unix)]
+    #[test]
+    fn gd_uid_sidecar_map_skips_a_fifo_sidecar_without_blocking() {
+        let dir = temp_dir("sidecar-fifo");
+        std::fs::write(dir.join("a.gd.uid"), "uid://a\n").unwrap();
+        let fifo = dir.join("b.gd.uid");
+        crate::test_fifo::make_fifo(&fifo);
+        let root = dir.to_string_lossy().into_owned();
+        let map =
+            crate::test_fifo::returns_without_blocking("gd_uid_sidecar_map", &fifo, move || {
+                gd_uid_sidecar_map(&root)
+            });
+        assert_eq!(
+            map.into_iter().collect::<Vec<_>>(),
+            [("uid://a".to_string(), "a.gd".to_string())]
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

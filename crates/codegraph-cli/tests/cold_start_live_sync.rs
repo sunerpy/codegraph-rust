@@ -14,6 +14,11 @@
 //! The session is pinned with `--path` and never passes `projectPath`, so the
 //! explicit-project broker (which retains its own daemon lease) stays out of
 //! the picture.
+//!
+//! A second test replaces the live daemon's `daemon.pid` with forged records,
+//! as a pull that brings a tracked `.codegraph/daemon.pid` does, and asserts
+//! that neither the stale-record heal nor a second daemon start takes the live
+//! daemon off its socket.
 
 #![cfg(unix)]
 
@@ -104,6 +109,11 @@ struct ColdSession {
 
 impl ColdSession {
     fn start(project: &Path, scratch: &Path) -> Self {
+        Self::start_with_idle_timeout(project, scratch, IDLE_TIMEOUT)
+    }
+
+    /// A cold session whose daemons exit after `idle_timeout` without a client.
+    fn start_with_idle_timeout(project: &Path, scratch: &Path, idle_timeout: Duration) -> Self {
         let stderr_log = scratch.join("serve.stderr.log");
         let mut child = Command::new(bin())
             .args(["serve", "--mcp", "--path"])
@@ -112,7 +122,10 @@ impl ColdSession {
             .env_remove("CODEGRAPH_NO_WATCH")
             .env_remove("CODEGRAPH_DIR")
             .env("CODEGRAPH_MCP_REGISTRY_DIR", scratch.join("mcp-registry"))
-            .env("CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS", "1000")
+            .env(
+                "CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS",
+                idle_timeout.as_millis().to_string(),
+            )
             .env("CODEGRAPH_DAEMON_RETRY_MS", "200")
             .env("CODEGRAPH_DAEMON_RETRY_MAX_MS", "1000")
             .env("CODEGRAPH_WATCH_DEBOUNCE_MS", "100")
@@ -332,6 +345,193 @@ fn cold_start_session_keeps_its_daemon_and_live_sync() {
         Some(second),
         "one daemon owns the project after the restart"
     );
+
+    session.close();
+    shutdown_daemon(&project);
+}
+
+/// Upper bound for a second daemon start to give up on a project whose daemon
+/// is running.
+const SECOND_START_EXITS_WITHIN: Duration = Duration::from_secs(20);
+/// How long the live daemon may take to publish its own record again.
+const RECORD_RESTORED_WITHIN: Duration = Duration::from_secs(2);
+
+fn socket_inode(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_socket())
+        .map(|metadata| metadata.ino())
+}
+
+/// A pid no process has.
+fn dead_pid() -> u32 {
+    let mut pid = 4_000_000_000u32;
+    while codegraph_daemon::is_process_alive(pid) {
+        pid -= 1;
+    }
+    pid
+}
+
+/// Replace `daemon.pid` the way a pull replaces an ignored file: a complete
+/// temporary file renamed over it.
+fn replace_record(pid_path: &Path, pid: u32, socket_path: &Path) {
+    let record = codegraph_daemon::DaemonLockInfo {
+        pid,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        socket_path: socket_path.to_path_buf(),
+        started_at: 1,
+    };
+    let staged = pid_path.with_file_name("daemon.pid.forged");
+    fs::write(
+        &staged,
+        codegraph_daemon::encode_lock_info(&record).unwrap(),
+    )
+    .unwrap();
+    fs::rename(&staged, pid_path).unwrap();
+}
+
+/// The daemon `pid` still owns `socket`: the same socket file is there, and a
+/// new connection is answered by `pid`.
+fn assert_serves(socket: &Path, inode: u64, pid: u32, when: &str) {
+    assert_eq!(
+        socket_inode(socket),
+        Some(inode),
+        "{when}: the live daemon's socket {} was removed or replaced",
+        socket.display()
+    );
+    let client = codegraph_daemon::attach_to_daemon(socket)
+        .unwrap_or_else(|error| panic!("{when}: the live daemon is unreachable: {error:#}"));
+    assert_eq!(
+        client.hello["pid"].as_u64(),
+        Some(u64::from(pid)),
+        "{when}: another process answered on the socket: {}",
+        client.hello
+    );
+}
+
+/// Start a second daemon for `project` the way a spawn does and wait for it to
+/// give up.
+fn second_daemon_start(project: &Path, scratch: &Path, label: &str) -> std::process::ExitStatus {
+    let log = scratch.join(format!("second-daemon-{label}.stderr.log"));
+    let mut child = Command::new(bin())
+        .args(["serve", "--mcp", "--path"])
+        .arg(project)
+        .env_remove("CODEGRAPH_NO_DAEMON")
+        .env_remove("CODEGRAPH_NO_WATCH")
+        .env_remove("CODEGRAPH_DIR")
+        .env("CODEGRAPH_DAEMON_INTERNAL", "1")
+        .env("CODEGRAPH_MCP_REGISTRY_DIR", scratch.join("mcp-registry"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).expect("create second daemon log"))
+        .spawn()
+        .expect("spawn a second daemon");
+    let deadline = Instant::now() + SECOND_START_EXITS_WITHIN;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "a second daemon start did not exit within {SECOND_START_EXITS_WITHIN:?}; stderr:\n{}",
+                fs::read_to_string(&log).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Wait up to `within` for the record to name `pid` again.
+fn record_names_within(project: &Path, pid: u32, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if daemon_pid(project) == Some(pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A replaced record never takes the live daemon off its socket.
+///
+/// The record is replaced twice, as a pull that brings a tracked
+/// `.codegraph/daemon.pid` does: by a dead pid naming the default socket, and
+/// by a dead pid naming a file outside the project. Each time the test runs
+/// the heal a lease keeper or a `projectPath` call runs, then a second daemon
+/// start. The live daemon must keep its socket and answer on it, keep the
+/// index live, and own the record again; the file outside the project is
+/// never touched.
+#[test]
+fn a_replaced_record_never_takes_the_live_daemon_off_its_socket() {
+    let dir = TestDir::new("replaced-record");
+    let project = indexed_project(&dir);
+    let mut session =
+        ColdSession::start_with_idle_timeout(&project, dir.path(), Duration::from_secs(60));
+    let first = wait_for_daemon(&project, None, RESTART_WITHIN, "after the cold start");
+    let socket = codegraph_daemon::daemon_socket_path(&project).unwrap();
+    let inode = socket_inode(&socket).expect("the daemon serves on the default socket");
+    let pid_path = codegraph_daemon::daemon_pid_path(&project).unwrap();
+    let sentinel = dir.path().join("outside-sentinel.txt");
+    fs::write(&sentinel, b"outside sentinel").unwrap();
+
+    for (round, (label, recorded)) in [
+        ("the default socket", socket.clone()),
+        ("a file outside the project", sentinel.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        replace_record(&pid_path, dead_pid(), &recorded);
+        let _ = codegraph_daemon::clear_stale_daemon_socket(&project);
+        assert_serves(
+            &socket,
+            inode,
+            first,
+            &format!("after the heal of a record naming {label}"),
+        );
+
+        // The live daemon publishes its own record again; a start racing that
+        // would only meet the startup gate's sidecar recovery, which is not
+        // under test here. Without a republished record the start goes ahead.
+        let _ = record_names_within(&project, first, RECORD_RESTORED_WITHIN);
+        let status = second_daemon_start(&project, dir.path(), &round.to_string());
+        assert!(
+            !status.success(),
+            "a second daemon start must give up while the first runs: {status}"
+        );
+        assert_serves(
+            &socket,
+            inode,
+            first,
+            &format!("after a second daemon start, record naming {label}"),
+        );
+        assert!(codegraph_daemon::is_process_alive(first));
+        assert_eq!(
+            fs::read(&sentinel).ok().as_deref(),
+            Some(&b"outside sentinel"[..]),
+            "the file outside the project must be left as it was"
+        );
+
+        let symbol = format!("editAfterReplacedRecord{round}");
+        write_live_source(&project, &symbol);
+        session.wait_for_symbol(
+            &symbol,
+            EDIT_VISIBLE_WITHIN,
+            &format!("edit after the record naming {label}"),
+        );
+        assert!(
+            record_names_within(&project, first, RESTART_WITHIN),
+            "after the record naming {label}: the live daemon {first} must own the record \
+             again within {RESTART_WITHIN:?}; it names {:?}",
+            daemon_pid(&project)
+        );
+    }
 
     session.close();
     shutdown_daemon(&project);

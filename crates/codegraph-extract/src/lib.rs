@@ -19,6 +19,9 @@ pub mod lua_loaders;
 mod pascal_include;
 pub mod spec;
 pub mod syntax_tokens;
+#[cfg(all(test, unix))]
+#[path = "../../codegraph-core/src/test_fifo.rs"]
+mod test_fifo;
 mod value_refs;
 pub mod walker;
 

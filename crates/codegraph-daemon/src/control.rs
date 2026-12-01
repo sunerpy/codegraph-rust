@@ -170,21 +170,11 @@ pub fn request_daemon_shutdown_of(
     is_target: impl Fn(&serde_json::Value) -> bool + Send + 'static,
 ) -> Result<ShutdownOutcome> {
     let pid_path = crate::paths::daemon_pid_path(project_root)?;
-    let Some(info) = std::fs::read_to_string(&pid_path)
-        .ok()
-        .and_then(|raw| crate::lock::decode_lock_info(&raw))
-        .filter(|info| info.pid > 0)
-    else {
+    let record = crate::lock::read_pid_record_tolerant(&pid_path);
+    let Some(info) = record.live_owner() else {
         return Ok(ShutdownOutcome::NoDaemon);
     };
-    if !crate::process::is_process_alive(info.pid) {
-        return Ok(ShutdownOutcome::NoDaemon);
-    }
-    let socket_path = if info.socket_path.as_os_str().is_empty() {
-        crate::paths::daemon_socket_path(project_root)?
-    } else {
-        info.socket_path.clone()
-    };
+    let socket_path = crate::lock::socket_for_record(project_root, Some(info))?;
 
     match bounded_exchange_shutdown(socket_path, project_identity.to_string(), is_target) {
         Ok(Exchange::Drained) => Ok(ShutdownOutcome::Drained { pid: info.pid }),
