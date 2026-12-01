@@ -21,7 +21,9 @@ use crate::lang::{cpp_code_mask, spec_for_language};
 use crate::links::LinkWalk;
 use crate::lua_loaders::LuaLoaders;
 use crate::walker::TreeSitterWalker;
-use codegraph_core::source_file::{SourceText, read_source_file};
+use codegraph_core::source_file::{
+    CONFIG_READ_LIMIT, SourceText, read_regular_file, read_source_file,
+};
 
 /// Stable diagnostic fragment used when a supported grammar reports parse
 /// errors and extraction collapses to only the synthetic file node.
@@ -1228,6 +1230,15 @@ pub fn read_repository_exclude(root: &Path) -> Option<String> {
     }
 }
 
+/// The bytes of the project-root `.gitignore`: a regular file (a link is
+/// followed) of at most [`CONFIG_READ_LIMIT`] bytes, opened without blocking.
+/// `None` when it is absent, not a regular file, unreadable or over the
+/// limit. [`RootGitignore::load`] and the watcher's scope fingerprint both
+/// read it here, so they judge the same file the same way.
+pub fn read_root_gitignore(root: &Path) -> Option<Vec<u8>> {
+    read_regular_file(&root.join(".gitignore"), CONFIG_READ_LIMIT).ok()
+}
+
 /// The project-root `.gitignore`, together with the repository's own
 /// [`REPOSITORY_EXCLUDE`], read with git's own rules through the `ignore`
 /// crate, as upstream reads them with the `ignore` package: a leading or inner
@@ -1245,8 +1256,8 @@ pub struct RootGitignore {
 
 impl RootGitignore {
     pub fn load(root: &Path) -> Self {
-        let gitignore = fs::read_to_string(root.join(".gitignore"))
-            .ok()
+        let gitignore = read_root_gitignore(root)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .filter(|text| !text.contains('\0'));
         // Rooted at `.` so a root-relative candidate is never prefix-stripped.
         let mut builder = ignore::gitignore::GitignoreBuilder::new(".");
