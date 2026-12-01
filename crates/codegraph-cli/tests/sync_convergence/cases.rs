@@ -7762,6 +7762,84 @@ pub fn rust_cargo_drive_letter_directory_source_leaves() -> Case {
         .edge_throughout("function drain", "references", "trait Stream")
 }
 
+// ----- names the index cannot store (PR-S1, OD-C12) -----------------------
+//
+// On Unix a `\` is an ordinary byte of a name. Taken for a separator, such a
+// name leads outside the root, aliases a project file, or names no file. Each
+// case below writes one under a literal name (or, on Linux, a link into a
+// pseudo filesystem); `run_case` also requires every index of the case to
+// list exactly the other files of its tree.
+
+/// The caller of the literal-name cases.
+#[cfg(unix)]
+const LITERAL_RUNNER: &str = "namespace App\n{\n    public class Runner\n    {\n        public void Run()\n        {\n            Util.Help();\n        }\n    }\n}\n";
+
+/// The callee of the literal-name cases.
+#[cfg(unix)]
+const LITERAL_UTIL: &str = "namespace App\n{\n    public static class Util\n    {\n        public static void Help()\n        {\n        }\n    }\n}\n";
+
+/// What a file under a literal name, or the file outside the root it leads
+/// to, declares.
+#[cfg(unix)]
+const LITERAL_DECOY: &str = "namespace App\n{\n    public class Decoy\n    {\n    }\n}\n";
+
+/// The two files every literal-name case holds, and the call between them.
+#[cfg(unix)]
+fn literal_name_case(change: Change) -> Case {
+    Case::new(change, &[Language::CSharp])
+        .file("src/Runner.cs", LITERAL_RUNNER)
+        .file("src/Util.cs", LITERAL_UTIL)
+        .edge_throughout("method App::Runner::Run", "calls", "method App::Util::Help")
+}
+
+/// A directory whose name holds a `\` appears, holding a source file; the
+/// name it would translate to names no file.
+#[cfg(unix)]
+pub fn unstorable_dir_appears() -> Case {
+    literal_name_case(Change::AddImportTarget).write_literal("gen\\out/Extra.cs", LITERAL_DECOY)
+}
+
+/// Such a directory's file, there when the project was indexed, leaves.
+#[cfg(unix)]
+pub fn unstorable_dir_leaves() -> Case {
+    literal_name_case(Change::DeleteImportedModule)
+        .literal_file("gen\\out/Extra.cs", LITERAL_DECOY)
+        .remove_literal("gen\\out/Extra.cs")
+}
+
+/// A directory named `..\outdir` appears; translated, its file is the one
+/// beside the root.
+#[cfg(unix)]
+pub fn unstorable_dir_leading_outside_appears() -> Case {
+    literal_name_case(Change::AddImportTarget)
+        .beside("outdir/Extra.cs", LITERAL_DECOY)
+        .write_literal("..\\outdir/Extra.cs", LITERAL_DECOY)
+}
+
+/// A file named `..\outside\Secret.cs` appears; translated, it is the file
+/// beside the root.
+#[cfg(unix)]
+pub fn escaping_name_appears() -> Case {
+    literal_name_case(Change::AddImportTarget)
+        .beside("outside/Secret.cs", LITERAL_DECOY)
+        .write_literal("..\\outside\\Secret.cs", LITERAL_DECOY)
+}
+
+/// Files named `.\src\Util.cs` and `src\\Util.cs` appear; translated, each
+/// names the project's own `src/Util.cs` under another spelling.
+#[cfg(unix)]
+pub fn alias_name_appears() -> Case {
+    literal_name_case(Change::AddCompetitor)
+        .write_literal(".\\src\\Util.cs", LITERAL_DECOY)
+        .write_literal("src\\\\Util.cs", LITERAL_DECOY)
+}
+
+/// A link to the process's environment appears under a Ruby name.
+#[cfg(target_os = "linux")]
+pub fn proc_link_appears() -> Case {
+    literal_name_case(Change::AddImportTarget).link("env_link.rb", "/proc/self/environ")
+}
+
 pub fn dart_delete_an_imported_library() -> Case {
     Case::new(Change::DeleteImportedModule, &[Language::Dart])
         .file(
