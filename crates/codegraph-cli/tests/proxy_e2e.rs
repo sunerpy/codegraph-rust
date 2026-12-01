@@ -172,6 +172,7 @@ impl Write for SharedSink {
 /// by a hard timeout so a hang fails the test instead of wedging CI.
 fn run_proxy_oneshot(
     socket: &Path,
+    project: &Path,
     requests: &str,
     timeout: Duration,
 ) -> (ProxyOutcome, Vec<String>) {
@@ -179,11 +180,15 @@ fn run_proxy_oneshot(
     let sink = SharedSink(Arc::clone(&buf));
     let host_in = Cursor::new(requests.to_string().into_bytes());
     let socket = socket.to_path_buf();
+    let identity = codegraph_core::IndexPaths::resolve(project, None)
+        .expect("resolve the project's identity")
+        .project_identity()
+        .to_string();
     let ppid = current_ppid();
 
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let outcome = run_proxy(&socket, Some(ppid), host_in, sink);
+        let outcome = run_proxy(&socket, &identity, Some(ppid), host_in, sink);
         let _ = tx.send(outcome);
     });
 
@@ -222,7 +227,7 @@ fn proxy_local_handshake_and_forwarded_tool_call() {
                "params":{"name":"codegraph_search","arguments":{"query":"add"}}}),
     );
 
-    let (outcome, lines) = run_proxy_oneshot(&socket, &requests, Duration::from_secs(20));
+    let (outcome, lines) = run_proxy_oneshot(&socket, &project, &requests, Duration::from_secs(20));
     assert_eq!(
         outcome,
         ProxyOutcome::Proxied,

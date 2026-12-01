@@ -9,6 +9,9 @@
 use codegraph_daemon::{ProxyOutcome, verify_daemon_hello};
 use serde_json::json;
 
+/// The identity the client computed for its project.
+const IDENTITY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 #[test]
 fn matching_hello_proceeds() {
     let hello = json!({
@@ -16,11 +19,12 @@ fn matching_hello_proceeds() {
         "pid": 1234,
         "socketPath": "/tmp/x.sock",
         "protocol": 1,
+        "projectIdentity": IDENTITY,
     });
     assert_eq!(
-        verify_daemon_hello(&hello),
-        None,
-        "same version+protocol proceeds"
+        verify_daemon_hello(&hello, IDENTITY).ok(),
+        Some(None),
+        "same version+protocol+project proceeds"
     );
 }
 
@@ -31,10 +35,11 @@ fn wrong_version_is_mismatch() {
         "pid": 1234,
         "socketPath": "/tmp/x.sock",
         "protocol": 1,
+        "projectIdentity": IDENTITY,
     });
     assert_eq!(
-        verify_daemon_hello(&hello),
-        Some(ProxyOutcome::VersionMismatch),
+        verify_daemon_hello(&hello, IDENTITY).ok(),
+        Some(Some(ProxyOutcome::VersionMismatch)),
         "a wrong codegraph version must force VersionMismatch (direct fallback)"
     );
 }
@@ -48,8 +53,8 @@ fn wrong_protocol_is_mismatch() {
         "protocol": 2,
     });
     assert_eq!(
-        verify_daemon_hello(&hello),
-        Some(ProxyOutcome::VersionMismatch),
+        verify_daemon_hello(&hello, IDENTITY).ok(),
+        Some(Some(ProxyOutcome::VersionMismatch)),
         "a wrong protocol must force VersionMismatch"
     );
 }
@@ -58,8 +63,8 @@ fn wrong_protocol_is_mismatch() {
 fn missing_fields_are_mismatch() {
     let hello = json!({ "pid": 1234 });
     assert_eq!(
-        verify_daemon_hello(&hello),
-        Some(ProxyOutcome::VersionMismatch),
+        verify_daemon_hello(&hello, IDENTITY).ok(),
+        Some(Some(ProxyOutcome::VersionMismatch)),
         "a hello missing version/protocol must not be treated as a match"
     );
 }

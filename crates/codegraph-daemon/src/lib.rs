@@ -737,6 +737,7 @@ async fn run_accept_loop_async(
     // data-request shared lease.
     let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<ShutdownRequest>();
     let control = ControlHandle::new(&project_identity, control_tx);
+    let hello_identity: Arc<str> = Arc::from(project_identity.as_str());
     let mut pending_shutdown: Option<ShutdownRequest> = None;
 
     // Tick cadence for lifecycle checks: the client-sweep interval clamped to a
@@ -757,6 +758,7 @@ async fn run_accept_loop_async(
                 Ok(stream) => {
                     first_connection_seen = true;
                     let session_project = project_root.clone();
+                    let session_identity = Arc::clone(&hello_identity);
                     let session_socket = socket_display.clone();
                     let session_registry = registry.clone();
                     let run_mcp = options.run_mcp;
@@ -768,6 +770,7 @@ async fn run_accept_loop_async(
                         if let Err(err) = serve_session_async(
                             stream,
                             session_project,
+                            session_identity,
                             session_socket,
                             session_registry,
                             run_mcp,

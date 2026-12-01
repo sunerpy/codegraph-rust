@@ -799,10 +799,12 @@ fn reader_lease_spans_stamp_check_through_last_row() {
         let socket = codegraph_daemon::recorded_socket_path(project.path())
             .expect("resolve the recorded v2 rendezvous socket");
         let frames = mcp_frames(project.path());
+        let identity = project.paths().project_identity().to_string();
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = codegraph_daemon::run_proxy(
                 &socket,
+                &identity,
                 Some(codegraph_daemon::current_ppid()),
                 Cursor::new(frames),
                 sink,

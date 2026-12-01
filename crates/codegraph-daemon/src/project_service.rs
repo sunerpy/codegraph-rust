@@ -215,12 +215,23 @@ fn connect_project_daemon_until(
                 let hello = read_daemon_hello(&mut stream).with_context(|| {
                     format!("reading shared daemon hello at {}", socket_path.display())
                 })?;
-                if verify_daemon_hello(&hello).is_some() {
-                    bail!(
+                let project_identity = crate::paths::index_paths(project_root)?
+                    .project_identity()
+                    .to_string();
+                match verify_daemon_hello(&hello, &project_identity) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => bail!(
                         "shared daemon at {} has an incompatible version/protocol: {}",
                         socket_path.display(),
                         hello
-                    );
+                    ),
+                    // Like an unproven connect: give up at once, with the typed error.
+                    Err(error) => {
+                        return Err(anyhow::Error::new(error).context(format!(
+                            "reading shared daemon hello at {}",
+                            socket_path.display()
+                        )));
+                    }
                 }
                 let client_hello = json!({ "hostPid": std::process::id() }).to_string();
                 writeln!(&mut stream, "{client_hello}")

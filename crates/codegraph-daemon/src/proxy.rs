@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 
 use crate::process::{SupervisionState, current_ppid, is_process_alive, supervision_lost_reason};
 use crate::session::read_daemon_hello;
-use crate::transport::{Rendezvous, Shared, Stream, connect};
+use crate::transport::{ConnectError, Rendezvous, Shared, Stream, connect};
 
 /// The wire protocol version the daemon advertises in its hello
 /// (`session.rs` `DaemonHello.protocol`). Proxy and daemon must agree.
@@ -125,19 +125,35 @@ fn plain_release(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(release)
 }
 
-/// Verify the daemon hello matches THIS build: `codegraph` version equals
-/// `CARGO_PKG_VERSION` and `protocol` equals [`EXPECTED_PROTOCOL`].
+/// Verify the daemon hello matches THIS build and THIS project: `codegraph`
+/// version equals `CARGO_PKG_VERSION`, `protocol` equals [`EXPECTED_PROTOCOL`],
+/// and `projectIdentity` equals `project_identity`, the identity the client
+/// computed for its own project (`IndexPaths::project_identity`).
 ///
-/// Returns `None` on a match (proceed) or `Some(VersionMismatch)` on any
-/// divergence. Exposed (`pub`) so the daemon-crate integration test can assert
-/// the mismatch branch without standing up a real daemon.
-pub fn verify_daemon_hello(hello: &Value) -> Option<ProxyOutcome> {
+/// Returns `Ok(None)` on a match (proceed) and `Ok(Some(VersionMismatch))` when
+/// the version or protocol differs, which [`classify_daemon_hello`] then sorts
+/// for the handover. A hello of this version and protocol whose
+/// `projectIdentity` is missing or names another project is
+/// [`ConnectError::Unproven`]: no daemon of this build serves another project
+/// at this project's rendezvous. Exposed (`pub`) so the daemon-crate
+/// integration test can assert each branch without standing up a real daemon.
+pub fn verify_daemon_hello(
+    hello: &Value,
+    project_identity: &str,
+) -> Result<Option<ProxyOutcome>, ConnectError> {
     let version = hello.get("codegraph").and_then(Value::as_str);
     let protocol = hello.get("protocol").and_then(Value::as_u64);
-    if version == Some(env!("CARGO_PKG_VERSION")) && protocol == Some(EXPECTED_PROTOCOL) {
-        None
-    } else {
-        Some(ProxyOutcome::VersionMismatch)
+    if version != Some(env!("CARGO_PKG_VERSION")) || protocol != Some(EXPECTED_PROTOCOL) {
+        return Ok(Some(ProxyOutcome::VersionMismatch));
+    }
+    match hello.get("projectIdentity").and_then(Value::as_str) {
+        Some(identity) if identity == project_identity => Ok(None),
+        Some(identity) => Err(ConnectError::Unproven(format!(
+            "its hello names project {identity}, not {project_identity}"
+        ))),
+        None => Err(ConnectError::Unproven(
+            "its hello names no project".to_string(),
+        )),
     }
 }
 
@@ -149,9 +165,13 @@ pub fn verify_daemon_hello(hello: &Value) -> Option<ProxyOutcome> {
 /// proxy if the host dies without closing stdin. Returns
 /// [`ProxyOutcome::Proxied`] once either stream closes, or
 /// [`ProxyOutcome::VersionMismatch`] if the daemon is the wrong version (caller
-/// falls back to direct).
+/// falls back to direct). `project_identity` is the identity the caller
+/// computed for the project; a listener that is not proven to be this user's
+/// daemon for it, by the operating system or by its hello, is an error that
+/// downcasts to [`ConnectError::Unproven`], and nothing was written to it.
 pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     socket_path: &Path,
+    project_identity: &str,
     host_ppid: Option<u32>,
     host_in: R,
     host_out: W,
@@ -161,13 +181,10 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
         .with_context(|| format!("connecting to daemon socket {}", socket_path.display()))?;
 
     // Consume + DISCARD the daemon hello line. It is NOT JSON-RPC; it must never
-    // reach the host. `read_daemon_hello` builds a throwaway BufReader, reads ONE
-    // line, and drops it — safe here because the daemon sends the hello alone and
-    // only begins forwarding JSON-RPC after the proxy starts writing (T9 will
-    // refactor the daemon side to a single long-lived reader for the client
-    // hello; the proxy does not send one yet).
+    // reach the host. `read_daemon_hello` reads exactly ONE bounded line, byte by
+    // byte, so nothing after it is taken off the stream.
     let hello = read_daemon_hello(&mut stream).context("reading daemon hello")?;
-    if let Some(mismatch) = verify_daemon_hello(&hello) {
+    if let Some(mismatch) = verify_daemon_hello(&hello, project_identity)? {
         return Ok(mismatch);
     }
 
@@ -805,35 +822,85 @@ mod tests {
         );
     }
 
+    const IDENTITY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     #[test]
     fn verify_daemon_hello_accepts_matching_build() {
         let hello = json!({
             "codegraph": env!("CARGO_PKG_VERSION"),
             "protocol": EXPECTED_PROTOCOL,
+            "projectIdentity": IDENTITY,
         });
-        assert_eq!(verify_daemon_hello(&hello), None);
+        assert_eq!(verify_daemon_hello(&hello, IDENTITY).ok(), Some(None));
     }
 
     #[test]
     fn verify_daemon_hello_rejects_version_or_protocol_divergence() {
-        let wrong_version = json!({ "codegraph": "0.0.0-nope", "protocol": EXPECTED_PROTOCOL });
+        let wrong_version = json!({
+            "codegraph": "0.0.0-nope",
+            "protocol": EXPECTED_PROTOCOL,
+            "projectIdentity": IDENTITY,
+        });
         assert_eq!(
-            verify_daemon_hello(&wrong_version),
-            Some(ProxyOutcome::VersionMismatch)
+            verify_daemon_hello(&wrong_version, IDENTITY).ok(),
+            Some(Some(ProxyOutcome::VersionMismatch))
         );
         let wrong_protocol = json!({
             "codegraph": env!("CARGO_PKG_VERSION"),
             "protocol": EXPECTED_PROTOCOL + 1,
+            "projectIdentity": IDENTITY,
         });
         assert_eq!(
-            verify_daemon_hello(&wrong_protocol),
-            Some(ProxyOutcome::VersionMismatch)
+            verify_daemon_hello(&wrong_protocol, IDENTITY).ok(),
+            Some(Some(ProxyOutcome::VersionMismatch))
         );
         let missing_fields = json!({ "unrelated": true });
         assert_eq!(
-            verify_daemon_hello(&missing_fields),
-            Some(ProxyOutcome::VersionMismatch)
+            verify_daemon_hello(&missing_fields, IDENTITY).ok(),
+            Some(Some(ProxyOutcome::VersionMismatch))
         );
+    }
+
+    #[test]
+    fn verify_daemon_hello_leaves_another_version_to_the_handover_whatever_its_project() {
+        // A daemon of another build may predate `projectIdentity`, or name any
+        // project: `classify_daemon_hello` sorts it, as before.
+        for identity in [None, Some("another-project")] {
+            let mut hello = json!({ "codegraph": "0.0.1", "protocol": EXPECTED_PROTOCOL });
+            if let Some(identity) = identity {
+                hello["projectIdentity"] = json!(identity);
+            }
+            assert_eq!(
+                verify_daemon_hello(&hello, IDENTITY).ok(),
+                Some(Some(ProxyOutcome::VersionMismatch)),
+                "{hello}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_daemon_hello_of_this_build_without_this_project_is_unproven() {
+        let other = "f".repeat(64);
+        for identity in [
+            None,
+            Some(Value::from(other.as_str())),
+            Some(Value::from(7)),
+        ] {
+            let mut hello = json!({
+                "codegraph": env!("CARGO_PKG_VERSION"),
+                "protocol": EXPECTED_PROTOCOL,
+            });
+            if let Some(identity) = identity {
+                hello["projectIdentity"] = identity;
+            }
+            assert!(
+                matches!(
+                    verify_daemon_hello(&hello, IDENTITY),
+                    Err(ConnectError::Unproven(_))
+                ),
+                "a hello of this build that does not name this project is unproven: {hello}"
+            );
+        }
     }
 
     #[test]
@@ -1243,8 +1310,14 @@ mod tests {
 
         let host_in = std::io::Cursor::new(Vec::<u8>::new());
         let host_out = Vec::<u8>::new();
-        let outcome = run_proxy(&socket_path, Some(std::process::id()), host_in, host_out)
-            .expect("proxy connects and reads the hello");
+        let outcome = run_proxy(
+            &socket_path,
+            "any",
+            Some(std::process::id()),
+            host_in,
+            host_out,
+        )
+        .expect("proxy connects and reads the hello");
         assert_eq!(outcome, ProxyOutcome::VersionMismatch);
 
         let _ = acceptor.join();

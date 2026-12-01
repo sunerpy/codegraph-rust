@@ -4100,10 +4100,22 @@ where
         .context("running rmcp MCP stdio server for adopted project");
     };
 
+    // The hello must name the project this session computed; without an
+    // identity to compare, the session serves direct as for any mismatch.
+    let project_identity = index_paths(&project_root)
+        .map(|paths| paths.project_identity().to_string())
+        .unwrap_or_default();
     match codegraph_daemon::attach_to_daemon(&socket_path) {
-        Ok(client) if codegraph_daemon::verify_daemon_hello(&client.hello).is_none() => {}
+        Ok(client)
+            if !project_identity.is_empty()
+                && matches!(
+                    codegraph_daemon::verify_daemon_hello(&client.hello, &project_identity),
+                    Ok(None)
+                ) => {}
         Ok(_) => {
-            tracing::debug!("serve_adopted: daemon version mismatch; serving direct");
+            tracing::debug!(
+                "serve_adopted: daemon version mismatch or another project's hello; serving direct"
+            );
             return codegraph_mcp::rmcp_session::serve_session_rmcp_with_project_services(
                 reader,
                 writer,
@@ -4127,6 +4139,7 @@ where
 
     match codegraph_daemon::run_proxy(
         &socket_path,
+        &project_identity,
         Some(codegraph_daemon::current_ppid()),
         reader,
         writer,
@@ -4452,10 +4465,19 @@ fn proxy_to_running_daemon(project_root: &Path) -> WarmAttach {
         return WarmAttach::Unavailable;
     }
 
+    // A daemon's hello must name the project this session computed.
+    let project_identity = match index_paths(project_root) {
+        Ok(paths) => paths.project_identity().to_string(),
+        Err(error) => {
+            tracing::debug!(%error, "proxy_to_running_daemon: no project identity; falling back to direct");
+            return WarmAttach::Unavailable;
+        }
+    };
     let host_ppid = Some(codegraph_daemon::current_ppid());
     let stdin = io::stdin();
     match codegraph_daemon::run_proxy(
         &socket_path,
+        &project_identity,
         host_ppid,
         BufReader::new(stdin.lock()),
         io::stdout(),

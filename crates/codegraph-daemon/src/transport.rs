@@ -13,10 +13,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use interprocess::local_socket::ListenerNonblockingMode;
 use interprocess::local_socket::ListenerOptions;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use interprocess::local_socket::traits::Listener as _;
 use interprocess::local_socket::traits::Stream as _;
 #[cfg(unix)]
@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::peer::{self, PeerCheck};
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub use interprocess::local_socket::Listener;
 pub use interprocess::local_socket::Stream;
 
@@ -246,7 +246,7 @@ fn nonblocking_stream_socket() -> io::Result<rustix::fd::OwnedFd> {
     Ok(socket)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub fn bind(rendezvous: &Rendezvous) -> io::Result<Listener> {
     let listener = ListenerOptions::new()
         .name(rendezvous.name()?)
@@ -260,8 +260,10 @@ pub fn bind(rendezvous: &Rendezvous) -> io::Result<Listener> {
 pub enum ConnectError {
     /// Nothing accepted a connection at the rendezvous.
     Io(io::Error),
-    /// Something accepted it, but is not proven to run as this user. The
-    /// connection was closed without reading or writing a byte.
+    /// Something accepted it, but is not proven to be this user's daemon for
+    /// this project: the operating system does not show it running as this
+    /// user (the connection was closed without reading or writing a byte), or
+    /// its hello names no project or another one (nothing was written to it).
     Unproven(String),
 }
 
@@ -271,7 +273,8 @@ impl std::fmt::Display for ConnectError {
             Self::Io(error) => error.fmt(f),
             Self::Unproven(reason) => write!(
                 f,
-                "the process at the daemon rendezvous is not proven to run as this user: {reason}"
+                "the process at the daemon rendezvous is not proven to be this user's daemon for \
+                 this project: {reason}"
             ),
         }
     }
