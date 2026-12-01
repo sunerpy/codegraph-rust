@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
+use codegraph_core::managed_file::open_append_regular;
 
 use crate::CODEGRAPH_DAEMON_INTERNAL;
 use crate::paths::daemon_log_path;
@@ -96,16 +97,25 @@ fn spawn_detached_daemon_inner(
 
 /// Open a project-local append target only when its parent is already a directory.
 /// Falling back to the null sink keeps a failed background start from creating a
-/// lockless index root merely to hold diagnostics.
+/// lockless index root merely to hold diagnostics. The log lives in the index
+/// directory, which a repository can populate, so it is appended to only as a
+/// regular file: a link, FIFO or anything else there is left alone and the
+/// daemon's output goes to the null sink instead.
 fn log_target(path: &Path) -> Stdio {
     if !path.parent().is_some_and(Path::is_dir) {
         return Stdio::null();
     }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_or_else(|_| Stdio::null(), Stdio::from)
+    match open_append_regular(path) {
+        Ok(file) => Stdio::from(file),
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "cannot append to the daemon log; discarding the daemon's output"
+            );
+            Stdio::null()
+        }
+    }
 }
 
 /// Spawn a detached background HTTP MCP server by re-invoking `exe serve --http

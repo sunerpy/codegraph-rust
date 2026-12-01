@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -9,10 +9,18 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+use codegraph_core::managed_file::create_fresh;
 use codegraph_core::source_file::{STATE_READ_LIMIT, read_regular_file_nofollow};
 
 use crate::paths::{daemon_pid_path, daemon_socket_path, own_rendezvous, rendezvous_dir};
 use crate::process::is_process_alive;
+
+/// Write a temp record that is about to be renamed over `daemon.pid`. Its name
+/// is predictable, so whatever already holds it (a link a repository planted,
+/// dangling or not) is replaced by a fresh file rather than written through.
+fn write_temp_record(tmp: &Path, payload: impl AsRef<[u8]>) -> io::Result<()> {
+    create_fresh(tmp)?.write_all(payload.as_ref())
+}
 
 const EMPTY_RETRY_DELAY: Duration = Duration::from_millis(20);
 
@@ -81,7 +89,7 @@ pub fn try_acquire_daemon_lock(project_root: &Path) -> Result<AcquireResult> {
     // means a concurrent reader never observes an empty or partial lock record.
     let payload = encode_lock_info(&info)?;
     let tmp = pid_path.with_extension(format!("pid.{}.tmp", process::id()));
-    fs::write(&tmp, &payload)
+    write_temp_record(&tmp, &payload)
         .with_context(|| format!("writing temp daemon lock {}", tmp.display()))?;
 
     let acquired = match fs::OpenOptions::new()
@@ -136,7 +144,7 @@ pub fn rewrite_lock_socket_path(pid_path: &Path, socket_path: &Path) -> Result<D
     // A complete temp record renamed over the lock, so a reader never sees a
     // truncated one, and only while the lock still holds the record read above.
     let tmp = pid_path.with_extension(format!("pid.{}.bound", process::id()));
-    fs::write(&tmp, encode_lock_info(&info)?)
+    write_temp_record(&tmp, &encode_lock_info(&info)?)
         .with_context(|| format!("writing temp daemon lock {}", tmp.display()))?;
     replace_owned_lock(
         pid_path,
@@ -186,7 +194,7 @@ pub(crate) fn reassert_own_record(pid_path: &Path, own: &DaemonLockInfo, tombsto
         return false;
     };
     let tmp = pid_path.with_extension(format!("pid.{}.reassert", process::id()));
-    let published = fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, pid_path).is_ok();
+    let published = write_temp_record(&tmp, &payload).is_ok() && fs::rename(&tmp, pid_path).is_ok();
     if !published {
         let _ = fs::remove_file(&tmp);
     }
