@@ -1559,8 +1559,31 @@ mod tests {
             .map(|metadata| metadata.ino())
     }
 
-    /// The in-root and tmp socket candidates; the test project's path is short
-    /// enough for both.
+    /// A project under `/tmp/cgl-<pid>-<seq>`, short enough on every Unix for
+    /// the in-root socket candidate to fit whatever `TMPDIR` is (macOS runners
+    /// have a long one, and canonicalize `/tmp` to `/private/tmp`). Fails with
+    /// the path when the in-root socket is still not the chosen identity.
+    #[cfg(unix)]
+    fn short_root() -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = Path::new("/tmp").join(format!("cgl-{}-{seq}", std::process::id()));
+        // A directory left by an earlier process that had the same pid.
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let in_root = paths::index_paths(&root).unwrap().daemon_socket();
+        assert_eq!(
+            socket_path_of(&root),
+            in_root,
+            "precondition: the in-root socket fits the POSIX limit: {}",
+            in_root.display()
+        );
+        root
+    }
+
+    /// The in-root and tmp socket candidates; the test project comes from
+    /// [`short_root`], so its path is short enough for both.
     #[cfg(unix)]
     fn in_root_and_tmp_candidates(root: &Path) -> (PathBuf, PathBuf) {
         let candidates = paths::daemon_socket_candidates(root).expect("resolve candidates");
@@ -1614,7 +1637,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bind_with_fallback_never_replaces_a_live_listener() {
-        let root = temp_root("bind-live");
+        let root = short_root();
         create_rendezvous_dir(&root);
         let (in_root, tmp) = in_root_and_tmp_candidates(&root);
         let live = std::os::unix::net::UnixListener::bind(&in_root).expect("bind a live socket");
@@ -1647,7 +1670,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bind_with_fallback_replaces_a_dead_socket() {
-        let root = temp_root("bind-dead");
+        let root = short_root();
         create_rendezvous_dir(&root);
         let (in_root, _) = in_root_and_tmp_candidates(&root);
         drop(std::os::unix::net::UnixListener::bind(&in_root).expect("bind a socket"));
@@ -1669,7 +1692,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_at_the_in_root_socket_path_is_replaced() {
-        let root = temp_root("bind-link");
+        let root = short_root();
         create_rendezvous_dir(&root);
         let (in_root, _) = in_root_and_tmp_candidates(&root);
         std::os::unix::fs::symlink(root.join("nowhere.sock"), &in_root).unwrap();

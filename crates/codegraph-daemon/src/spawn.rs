@@ -200,7 +200,9 @@ fn detach(command: &mut Command) {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
     use super::spawn_detached_daemon;
@@ -218,11 +220,46 @@ mod tests {
         path
     }
 
+    /// `spawn::tests` count this process's zombie children, so they run one at
+    /// a time: a sibling test's short-lived child would otherwise be counted.
+    fn serial() -> MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A `true` executable: `/bin/true` (Linux), `/usr/bin/true` (macOS has no
+    /// `/bin/true`), else the first one on `PATH`.
+    fn true_exe() -> PathBuf {
+        let on_path = std::env::var_os("PATH")
+            .map(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join("true"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        [PathBuf::from("/bin/true"), PathBuf::from("/usr/bin/true")]
+            .into_iter()
+            .chain(on_path)
+            .find(|candidate| candidate.is_file())
+            .expect("a `true` executable is required for these Unix lifecycle tests")
+    }
+
+    #[cfg(target_os = "linux")]
     fn zombie_children_of_current_process() -> usize {
+        zombie_children_from_proc()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn zombie_children_of_current_process() -> usize {
+        zombie_children_from_ps()
+    }
+
+    /// Zombie children of this process from `/proc`. An unreadable `/proc` is a
+    /// failure: counting nothing would make every reap assertion vacuous.
+    #[cfg(target_os = "linux")]
+    fn zombie_children_from_proc() -> usize {
         let parent_pid = std::process::id();
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return 0;
-        };
+        let entries = fs::read_dir("/proc").expect("read /proc to count zombie children");
 
         entries
             .flatten()
@@ -240,24 +277,49 @@ mod tests {
             .count()
     }
 
+    /// Zombie children of this process from `ps` (Unix without `/proc`): a
+    /// line whose ppid is this process and whose state starts with `Z`. A `ps`
+    /// that cannot run is a failure, for the same reason as above.
+    fn zombie_children_from_ps() -> usize {
+        let parent_pid = std::process::id();
+        let output = Command::new("ps")
+            .args(["-A", "-o", "ppid=,stat="])
+            .output()
+            .expect("run `ps` to count zombie children");
+        assert!(
+            output.status.success(),
+            "`ps -A -o ppid=,stat=` failed: {output:?}"
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| {
+                let mut fields = line.split_whitespace();
+                let ppid = fields.next().and_then(|raw| raw.parse::<u32>().ok());
+                let state = fields.next();
+                ppid == Some(parent_pid) && state.is_some_and(|state| state.starts_with('Z'))
+            })
+            .count()
+    }
+
     fn eventually_no_zombie_children(timeout: Duration) -> bool {
+        eventually_zero(zombie_children_of_current_process, timeout)
+    }
+
+    fn eventually_zero(count: fn() -> usize, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if zombie_children_of_current_process() == 0 {
+            if count() == 0 {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        zombie_children_of_current_process() == 0
+        count() == 0
     }
 
     #[test]
     fn spawn_detached_daemon_reaps_exited_child() {
-        let exe = Path::new("/bin/true");
-        assert!(
-            exe.exists(),
-            "/bin/true is required for this Unix lifecycle test"
-        );
+        let _serial = serial();
+        let exe = &true_exe();
         let root = temp_root("reap-exited-child");
 
         spawn_detached_daemon(exe, &root, false).expect("spawn short-lived daemon command");
@@ -272,8 +334,8 @@ mod tests {
 
     #[test]
     fn lockless_root_recovery_spawn_does_not_create_absent_index_root() {
-        let exe = Path::new("/bin/true");
-        assert!(exe.exists(), "/bin/true is required for this Unix test");
+        let _serial = serial();
+        let exe = &true_exe();
         let project = temp_root("lockless-absent-root");
         let log = crate::paths::daemon_log_path(&project).expect("resolve daemon log");
         let index_root = log.parent().expect("daemon log has an index root");
@@ -293,8 +355,8 @@ mod tests {
 
     #[test]
     fn lockless_root_recovery_spawn_keeps_existing_index_root_log() {
-        let exe = Path::new("/bin/true");
-        assert!(exe.exists(), "/bin/true is required for this Unix test");
+        let _serial = serial();
+        let exe = &true_exe();
         let project = temp_root("lockless-existing-root");
         let log = crate::paths::daemon_log_path(&project).expect("resolve daemon log");
         let index_root = log.parent().expect("daemon log has an index root");
@@ -312,8 +374,8 @@ mod tests {
 
     #[test]
     fn spawn_detached_http_returns_pid_and_reaps_child() {
-        let exe = Path::new("/bin/true");
-        assert!(exe.exists(), "/bin/true is required for this test");
+        let _serial = serial();
+        let exe = &true_exe();
         let root = temp_root("http-reap");
         let log = root.join("http.log");
 
@@ -327,5 +389,39 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// The zombie counter the reap assertions rely on sees a real zombie: an
+    /// exited, unreaped `true` child is counted, and once it is reaped the count
+    /// returns to zero. On Linux the `ps` counter used off Linux is checked
+    /// against the same child.
+    #[test]
+    fn the_zombie_counter_sees_an_unreaped_child_until_it_is_reaped() {
+        let _serial = serial();
+        let mut child = Command::new(true_exe()).spawn().expect("spawn `true`");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while zombie_children_of_current_process() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "an exited, unreaped child must be counted as a zombie"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        #[cfg(target_os = "linux")]
+        assert!(
+            zombie_children_from_ps() >= 1,
+            "the `ps` counter must see the zombie child as well"
+        );
+
+        child.wait().expect("reap `true`");
+        assert!(
+            eventually_no_zombie_children(Duration::from_secs(1)),
+            "a reaped child is no longer counted"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            eventually_zero(zombie_children_from_ps, Duration::from_secs(1)),
+            "nor by the `ps` counter"
+        );
     }
 }
