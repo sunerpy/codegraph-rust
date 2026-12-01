@@ -449,6 +449,39 @@ mod tests {
         assert!(resolve_project_file(dir.path(), "link/secret.txt").is_err());
     }
 
+    /// A path that does not exist yet passes only when its nearest existing
+    /// ancestor is inside the real root: below a link out of the root, or
+    /// below a dangling link, creating it would make directories outside the
+    /// project.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_path_below_a_link_out_of_the_root_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".codegraph")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join(".codegraph/ui")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("missing"),
+            root.join(".codegraph/dangling"),
+        )
+        .unwrap();
+        let accepted: Vec<&str> = [
+            ".codegraph/ui/trails",
+            ".codegraph/ui/trails/tour.json",
+            ".codegraph/dangling",
+            ".codegraph/dangling/trails/tour.json",
+        ]
+        .into_iter()
+        .filter(|relative| resolve_project_file(root, relative).is_ok())
+        .collect();
+        assert_eq!(accepted, Vec::<&str>::new(), "these must be refused");
+        assert!(
+            resolve_project_file(root, ".codegraph/other/trails/tour.json").is_ok(),
+            "a missing path below real directories still passes"
+        );
+    }
+
     // POSIX only, as upstream gates it: on Windows `/` resolves to the root of
     // the current drive and `/etc` to `<drive>:\etc`, neither of which is on the
     // list. The Windows entries have their own test below.

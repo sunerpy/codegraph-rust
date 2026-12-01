@@ -543,3 +543,114 @@ export function load(key: string): string {
     assert_eq!(encoded.split(',').count(), 3);
     assert!(encoded.starts_with('s'));
 }
+
+/* ------------------------------------------- links in the trails directory -- */
+
+/// The entries of `dir`, sorted, for an "outside the project is untouched"
+/// check.
+#[cfg(unix)]
+fn entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `.codegraph/ui` linked to a directory outside the project that has no
+/// `trails` yet: the save is refused and creates nothing out there.
+#[cfg(unix)]
+#[tokio::test]
+async fn never_creates_the_trails_directory_through_a_link_out_of_the_project() {
+    let project = project();
+    let outside = tempfile::tempdir().unwrap();
+    let ui = project.root().join(".codegraph/ui");
+    let _ = std::fs::remove_dir_all(&ui);
+    std::os::unix::fs::symlink(outside.path(), &ui).unwrap();
+    let viewer = project.viewer();
+    let hops = walk(&viewer).await;
+    let reply = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
+    assert_eq!(
+        entries(outside.path()),
+        Vec::<String>::new(),
+        "the save created entries outside the project (status {}: {})",
+        reply.status,
+        reply.text()
+    );
+    assert_ne!(reply.status, StatusCode::OK, "{}", reply.text());
+}
+
+/// A link planted at the save's temp file name (`<id>.json.<pid>.tmp`) is
+/// neither written through nor renamed into place as the trail.
+#[cfg(unix)]
+async fn assert_save_never_follows_its_temp_file(dangling: bool) {
+    let project = project();
+    let outside = tempfile::tempdir().unwrap();
+    let sentinel = outside.path().join("sentinel");
+    std::fs::write(&sentinel, "SENTINEL\n").unwrap();
+    let missing = outside.path().join("missing");
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let temp = dir.join(format!("tour.json.{}.tmp", std::process::id()));
+    let target = if dangling { &missing } else { &sentinel };
+    std::os::unix::fs::symlink(target, &temp).unwrap();
+    let viewer = project.viewer();
+    let hops = walk(&viewer).await;
+    let reply = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
+    let what = format!("a link to {} at the temp file", target.display());
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap(),
+        "SENTINEL\n",
+        "{what}: the file outside the project changed"
+    );
+    assert_eq!(
+        entries(outside.path()),
+        ["sentinel"],
+        "{what}: new entries outside the project"
+    );
+    assert_eq!(reply.status, StatusCode::OK, "{what}: {}", reply.text());
+    let saved = dir.join("tour.json");
+    assert!(
+        std::fs::symlink_metadata(&saved).unwrap().is_file(),
+        "{what}: the saved trail is not a regular file"
+    );
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    assert_eq!(raw["name"], "Tour", "{what}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn never_writes_a_trail_through_a_link_at_its_temp_file() {
+    assert_save_never_follows_its_temp_file(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn never_creates_the_target_of_a_dangling_link_at_its_temp_file() {
+    assert_save_never_follows_its_temp_file(true).await;
+}
+
+/// A `<id>.json` in the trails directory that links to a file outside the
+/// project is not listed and not read, even when that file parses as a trail.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_trail_file_linked_out_of_the_project_is_neither_listed_nor_read() {
+    let project = project();
+    let outside = tempfile::tempdir().unwrap();
+    let foreign = outside.path().join("foreign.json");
+    std::fs::write(
+        &foreign,
+        r#"{"version":1,"name":"Foreign","note":"a note from outside","hops":[{"dir":"start","name":"read","qualifiedName":"read"}],"createdAt":"2026-01-01T00:00:00.000Z"}"#,
+    )
+    .unwrap();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&foreign, dir.join("foreign.json")).unwrap();
+    let body = project.viewer().json("/api/trails").await;
+    assert_eq!(body["trails"], json!([]), "listed through the link: {body}");
+    assert!(
+        !body.to_string().contains("a note from outside"),
+        "the linked file was read: {body}"
+    );
+}
