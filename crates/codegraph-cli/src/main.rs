@@ -8379,7 +8379,9 @@ fn journal_mode(store: &Store) -> Result<String> {
     // legacy/non-WAL stores where the header cannot distinguish every rollback
     // journal variant.
     let mut header = [0_u8; 20];
-    fs::File::open(store.path())?.read_exact(&mut header)?;
+    codegraph_core::source_file::open_regular_file(store.path())?
+        .0
+        .read_exact(&mut header)?;
     if header.starts_with(b"SQLite format 3\0") && header[18] == 2 && header[19] == 2 {
         return Ok("wal".to_string());
     }
