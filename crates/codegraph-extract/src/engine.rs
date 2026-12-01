@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use codegraph_core::config::{Config, IndexingConfig};
+use codegraph_core::project_path::{is_stored_name, stored_name, stored_relative};
 use codegraph_core::types::{ExtractionResult, Language};
 use rayon::prelude::*;
 use regex::Regex;
@@ -642,7 +643,14 @@ pub fn extract_file_with_options_observer(
     observer: impl FnMut(ExtractionStage),
 ) -> Result<ExtractionResult> {
     let root = root.as_ref();
-    let relative_path = normalize_path(relative_path.as_ref());
+    let relative_path = relative_path.as_ref();
+    // Only a path in the form the index stores is read: nothing that leads
+    // outside the root, and no name the index could not hold as it is.
+    let relative_path = stored_relative(relative_path).map_err(|why| {
+        anyhow::anyhow!(
+            "refusing to extract {relative_path:?}: not a stored project path ({why:?})"
+        )
+    })?;
     let full_path = root.join(&relative_path);
     let (_, source) = read_source_file(&full_path, &relative_path, options.max_file_size)
         .with_context(|| format!("read source file {}", full_path.display()))?;
@@ -685,6 +693,10 @@ pub fn extract_project(
     let root = root.as_ref();
     let files = scan_project(root, options)?;
     let parse = |relative: &String| -> Result<ExtractionResult> {
+        debug_assert!(
+            codegraph_core::project_path::is_stored_form(relative),
+            "the scan yields stored paths only: {relative:?}"
+        );
         let full = root.join(relative);
         let (_, source) = read_source_file(&full, relative, options.max_file_size)
             .with_context(|| format!("read source file {}", full.display()))?;
@@ -714,6 +726,10 @@ pub struct ScanProjectResult {
     /// For each file link whose target sits in a scanned directory: the
     /// target's logical path → the link paths that alias it, sorted.
     pub file_aliases: BTreeMap<String, Vec<String>>,
+    /// Root-relative path of every entry skipped because its name cannot be
+    /// stored exactly (a backslash, or not valid Unicode), sorted. Nothing
+    /// at or below such an entry is scanned; the list is only reported.
+    pub unstorable: Vec<PathBuf>,
 }
 
 /// A symlink the scan followed: its logical path, the canonical path it
@@ -828,7 +844,12 @@ fn membership_by(
         .split('/')
         .filter(|component| !component.is_empty())
         .collect::<Vec<_>>();
-    if components.is_empty() || components.iter().any(|c| *c == "." || *c == "..") {
+    // A name the walk cannot store (one holding a backslash) is one it skips.
+    if components.is_empty()
+        || components
+            .iter()
+            .any(|c| *c == "." || *c == ".." || !is_stored_name(c))
+    {
         return Membership::Rejected;
     }
     let mut parent = root.to_path_buf();
@@ -898,7 +919,11 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
         std::env::var("CODEGRAPH_DIR").ok().as_deref(),
     );
     // No symlink may lead into the project's `.git` or a reserved index root.
-    let blocked = std::iter::once(root.join(".git")).chain(reserved_roots.iter().cloned());
+    // Nor into a pseudo filesystem (`/proc`, `/sys`, `/dev`), whose files are
+    // process or kernel state rather than source.
+    let blocked = std::iter::once(root.join(".git"))
+        .chain(reserved_roots.iter().cloned())
+        .chain(crate::links::pseudo_filesystems_beside(root));
     let mut walk = ScanWalk {
         rules: ScanRules {
             root,
@@ -915,6 +940,7 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
         followed: Vec::new(),
         linked_dirs: Vec::new(),
         file_links: Vec::new(),
+        unstorable: Vec::new(),
     };
     let canonical_root = walk
         .links
@@ -1024,6 +1050,8 @@ struct ScanWalk<'a> {
     linked_dirs: Vec<String>,
     /// Indexed file links: logical path → canonical target.
     file_links: Vec<(String, PathBuf)>,
+    /// Entries skipped because their names cannot be stored exactly.
+    unstorable: Vec<PathBuf>,
 }
 
 impl ScanWalk<'_> {
@@ -1042,9 +1070,18 @@ impl ScanWalk<'_> {
             let entry = entry?;
             let path = entry.path();
             let file_name = entry.file_name();
-            let name = file_name.to_string_lossy();
-            let relative = normalize_path(path.strip_prefix(self.rules.root).unwrap_or(&path));
-            if self.rules.prunes_by_name(dir, &path, &name, &relative, || {
+            let Ok(below_root) = path.strip_prefix(self.rules.root) else {
+                continue;
+            };
+            // First of all: a name the index cannot store exactly is skipped
+            // whole — not pruned, followed, descended into, or counted.
+            let stored = stored_name(&file_name)
+                .and_then(|name| stored_relative(below_root).map(|relative| (name, relative)));
+            let Ok((name, relative)) = stored else {
+                self.unstorable.push(below_root.to_path_buf());
+                continue;
+            };
+            if self.rules.prunes_by_name(dir, &path, name, &relative, || {
                 resolves_to_dir(&entry, &path)
             }) {
                 continue;
@@ -1115,6 +1152,7 @@ impl ScanWalk<'_> {
         self.followed
             .sort_by(|left, right| left.relative.cmp(&right.relative));
         self.linked_dirs.sort();
+        self.unstorable.sort();
         // A file link aliases its target's logical path when the target sits
         // in a scanned directory, so an edit there can re-index the link too.
         let mut file_aliases = BTreeMap::<String, Vec<String>>::new();
@@ -1125,9 +1163,12 @@ impl ScanWalk<'_> {
             let Some(dir) = self.links.logical_dir(parent) else {
                 continue;
             };
-            let name = name.to_string_lossy();
+            // A target whose name the index cannot store was never scanned.
+            let Ok(name) = stored_name(name) else {
+                continue;
+            };
             let primary = if dir.is_empty() {
-                name.into_owned()
+                name.to_string()
             } else {
                 format!("{dir}/{name}")
             };
@@ -1142,6 +1183,7 @@ impl ScanWalk<'_> {
             links: self.followed,
             linked_dirs: self.linked_dirs,
             file_aliases,
+            unstorable: self.unstorable,
         }
     }
 }
@@ -2785,6 +2827,22 @@ mod tests {
             ["a/b.cs", "a/ina.cs", "d/y.cs", "inside.cs", "x.cs"],
             "only the names the index can store are scanned"
         );
+        // Each skipped entry is listed once, at its own name: nothing below
+        // the directories `d\` and `..\..\outdir` is reached.
+        let mut skipped = vec![
+            "..\\outside\\secret.cs".to_string(),
+            rooted.clone(),
+            "a\\..\\..\\outside\\secret.cs".to_string(),
+            ".\\x.cs".to_string(),
+            "a\\\\b.cs".to_string(),
+            "d\\".to_string(),
+            "..\\..\\outdir".to_string(),
+        ];
+        skipped.sort();
+        assert_eq!(
+            scanned.unstorable,
+            skipped.into_iter().map(PathBuf::from).collect::<Vec<_>>()
+        );
     }
 
     /// A name that is not valid UTF-8 cannot be stored as it is either (Linux;
@@ -2806,6 +2864,10 @@ mod tests {
 
         let scanned = scan_project_with_stats(repo, &ExtractOptions::default()).expect("scan");
         assert_eq!(scanned.files, ["inside.cs"]);
+        assert_eq!(
+            scanned.unstorable,
+            [PathBuf::from(std::ffi::OsStr::from_bytes(b"b\xff.cs"))]
+        );
         let extracted = extract_project(repo, &ExtractOptions::default());
         assert!(
             extracted.is_ok(),
@@ -2840,5 +2902,31 @@ mod tests {
             extracted.is_empty(),
             "extracted files outside the root: {extracted:?}"
         );
+        // The refusal names the path, escaped, and touches no file: it is the
+        // same under a root that does not exist.
+        let missing = project.sandbox.join("no-such-root");
+        for path in &paths {
+            let error = extract_file(&missing, path)
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                error.contains(&format!("{path:?}")) && error.contains("not a stored project path"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A stored path is extracted exactly as it was; `./x`, `""` and `.` are
+    /// refused, the first because it would store an alias of `x`.
+    #[test]
+    fn extract_file_reads_stored_paths_only() {
+        let project = Contained::new("stored_only");
+        touch(&project.repo, "a/b.cs", "public class Inside {}\n");
+        let result = extract_file(&project.repo, "a/b.cs").expect("a stored path");
+        assert!(result.nodes.iter().any(|node| node.name == "Inside"));
+        assert!(result.nodes.iter().all(|node| node.file_path == "a/b.cs"));
+        for alias in ["./a/b.cs", "", "."] {
+            assert!(extract_file(&project.repo, alias).is_err(), "{alias:?}");
+        }
     }
 }

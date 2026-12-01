@@ -341,6 +341,7 @@ fn an_unreadable_link_target_is_skipped_without_failing_the_scan() {
 }
 
 /// Links whose names and targets the scan reports, for a failure message.
+#[cfg(unix)]
 fn followed(result: &ScanProjectResult) -> Vec<String> {
     result
         .links
@@ -388,6 +389,11 @@ fn scan_skips_links_into_pseudo_filesystems() {
         followed(&result),
         result.linked_dirs
     );
+    assert!(
+        result.unstorable.is_empty(),
+        "a refused link is not an unstorable name: {:?}",
+        result.unstorable
+    );
 }
 
 /// A directory link to `/sys/kernel` is not followed either.
@@ -427,4 +433,84 @@ fn a_link_to_a_device_is_not_scanned() {
     fs::remove_dir_all(&root).ok();
     assert_eq!(result.files, strings(&["src/app.ts"]));
     assert!(result.links.is_empty(), "{:?}", followed(&result));
+}
+
+/// A link whose own name the index cannot store is skipped before it is
+/// followed, like any such name; a file link to a target whose name the index
+/// cannot store still indexes under its own name, but aliases no path.
+#[cfg(unix)]
+#[test]
+fn links_and_link_targets_with_unstorable_names() {
+    let root = sandbox("unstorable");
+    let project = root.join("proj");
+    let outside = root.join("outside");
+    touch(&project, "src/app.ts", "export const app = 1;");
+    touch(&project, "odd\\name.ts", "export const odd = 1;");
+    touch(&outside, "lib/far.ts", "export const far = 1;");
+    assert!(link_file(
+        &project.join("odd\\name.ts"),
+        &project.join("alias.ts")
+    ));
+    assert!(link_file(
+        &project.join("src/app.ts"),
+        &project.join("bad\\link.ts")
+    ));
+    assert!(link_dir(&outside.join("lib"), &project.join("bad\\dir")));
+
+    let result = scan(&project);
+    fs::remove_dir_all(&root).ok();
+    assert_eq!(result.files, strings(&["alias.ts", "src/app.ts"]));
+    assert_eq!(followed(&result).len(), 1, "{:?}", followed(&result));
+    assert_eq!(result.links[0].relative, "alias.ts");
+    assert!(result.linked_dirs.is_empty(), "{:?}", result.linked_dirs);
+    assert!(
+        result.file_aliases.is_empty(),
+        "no alias names a path the index cannot store: {:?}",
+        result.file_aliases
+    );
+    assert_eq!(
+        result.unstorable,
+        ["bad\\dir", "bad\\link.ts", "odd\\name.ts"]
+            .map(PathBuf::from)
+            .to_vec()
+    );
+}
+
+/// A project that itself lives in a pseudo filesystem's tree (`/dev/shm` is a
+/// tmpfs under `/dev`) is scanned as before: only links leading into the
+/// pseudo filesystems from elsewhere are refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_project_under_dev_shm_is_still_scanned() {
+    let shm = Path::new("/dev/shm");
+    let Ok(probe) = tempfile_in(shm) else {
+        // No writable /dev/shm on this host: nothing to prove.
+        return;
+    };
+    let project = probe.join("proj");
+    touch(&project, "src/app.ts", "export const app = 1;");
+    touch(&project, "src/deep/more.ts", "export const more = 1;");
+    assert!(link_dir(&project.join("src/deep"), &project.join("deep")));
+    assert!(link_file(
+        Path::new("/proc/self/environ"),
+        &project.join("env.rb")
+    ));
+
+    let result = scan(&project);
+    fs::remove_dir_all(&probe).ok();
+    assert_eq!(result.files, strings(&["src/app.ts", "src/deep/more.ts"]));
+}
+
+#[cfg(target_os = "linux")]
+fn tempfile_in(parent: &Path) -> std::io::Result<PathBuf> {
+    let dir = parent.join(format!(
+        "cg_scan_links_shm_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir)?;
+    Ok(dir)
 }
