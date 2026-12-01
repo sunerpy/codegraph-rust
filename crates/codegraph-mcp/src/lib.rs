@@ -21,6 +21,7 @@ pub mod explore_budget;
 pub(crate) mod explore_gather;
 pub(crate) mod explore_rank;
 pub mod instructions;
+pub mod outside_root;
 pub mod project_services;
 pub mod protocol;
 pub(crate) mod query_paths;

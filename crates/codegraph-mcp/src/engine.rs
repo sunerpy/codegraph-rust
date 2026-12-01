@@ -36,6 +36,7 @@ use crate::dynamic_boundaries::scan_dynamic_dispatch;
 use crate::explore_budget::{ExploreOutputBudget, get_explore_output_budget};
 use crate::explore_gather::{self, HIGH_VALUE_KINDS};
 use crate::explore_rank;
+use crate::outside_root::{CONTEXT_NOTICE_PREFIX, Containment, OutsideReason, containment};
 use crate::protocol::ToolResult;
 use crate::query_paths::{
     QueryLineAnchor, extract_query_paths_with_probes, query_might_contain_paths,
@@ -141,6 +142,9 @@ const GLUE_NODE_CAP: usize = 60;
 pub struct CodeGraphEngine {
     store: Store,
     project_root: PathBuf,
+    /// [`Self::project_root`] canonicalized once when the engine opens; a
+    /// stored file is served only when its real path lies under it.
+    canonical_root: PathBuf,
     /// The ADDRESSED project's own immutable config, loaded per request from its
     /// resolved current index root. A server that answers for many projects (a
     /// global HTTP process) therefore honors each project's own settings without
@@ -153,6 +157,9 @@ pub struct CodeGraphEngine {
     /// Request-local source/freshness memo. `execute` clears it before every tool
     /// call so repeated render passes stat and read each referenced file once.
     source_probes: RefCell<HashMap<String, SourceProbe>>,
+    /// Request-local memo of where each stored path leads
+    /// ([`Self::containment`]). `execute` clears it before every tool call.
+    containments: RefCell<HashMap<String, Containment>>,
     /// Request-local set of files whose current bytes actually reached the result.
     source_citations: RefCell<HashSet<String>>,
     /// Request-local set of indexed files a graph answer (search, callers,
@@ -186,9 +193,11 @@ impl CodeGraphEngine {
         Ok(Self {
             store,
             project_root: project_root.to_path_buf(),
+            canonical_root: canonical_root(project_root),
             config,
             deprioritize,
             source_probes: RefCell::new(HashMap::new()),
+            containments: RefCell::new(HashMap::new()),
             source_citations: RefCell::new(HashSet::new()),
             answer_files: RefCell::new(BTreeSet::new()),
             symbol_memo: RefCell::new(HashMap::new()),
@@ -217,13 +226,52 @@ impl CodeGraphEngine {
     /// which is compared without being read, exactly as indexing hashed it. A
     /// missing/unreadable record or a read failure remains possibly drifted. The
     /// full probe is memoized for the current handler.
+    ///
+    /// A stored path that leads outside the project root, lexically or through
+    /// a link, is never read: its probe carries the reason and no content
+    /// ([`SourceProbe::outside_root`]).
     fn project_source(&self, file_path: &str) -> SourceProbe {
         if let Some(cached) = self.source_probes.borrow().get(file_path).cloned() {
             return cached;
         }
 
+        let probe = match self.containment(file_path) {
+            Containment::Inside => self.read_contained_source(file_path),
+            Containment::Outside(reason) => SourceProbe::outside_root(reason),
+            // Missing or unreadable on disk: read as it is today, unreadable.
+            Containment::Unresolved => SourceProbe::default(),
+        };
+        self.source_probes
+            .borrow_mut()
+            .insert(file_path.to_string(), probe.clone());
+        probe
+    }
+
+    /// Where `file_path` leads from the project root, memoized for the
+    /// current handler ([`crate::outside_root::containment`]).
+    fn containment(&self, file_path: &str) -> Containment {
+        if let Some(cached) = self.containments.borrow().get(file_path) {
+            return *cached;
+        }
+        let found = containment(&self.project_root, &self.canonical_root, file_path);
+        self.containments
+            .borrow_mut()
+            .insert(file_path.to_string(), found);
+        found
+    }
+
+    /// Why `file_path`'s source is not served, or `None` when it may be.
+    fn outside_root(&self, file_path: &str) -> Option<OutsideReason> {
+        match self.containment(file_path) {
+            Containment::Outside(reason) => Some(reason),
+            Containment::Inside | Containment::Unresolved => None,
+        }
+    }
+
+    /// [`Self::project_source`] of a file proven inside the project root.
+    fn read_contained_source(&self, file_path: &str) -> SourceProbe {
         let abs = self.project_root.join(file_path);
-        let probe = match fs::metadata(&abs) {
+        match fs::metadata(&abs) {
             Ok(metadata) if metadata.is_file() => {
                 let stored = match self.store.file_by_path(file_path) {
                     Ok(Some(file)) => Some(file),
@@ -256,17 +304,17 @@ impl CodeGraphEngine {
                             }
                             _ => None,
                         };
-                        SourceProbe { content, freshness }
+                        SourceProbe {
+                            content,
+                            freshness,
+                            outside_root: None,
+                        }
                     }
                     Err(_) => SourceProbe::default(),
                 }
             }
             _ => SourceProbe::default(),
-        };
-        self.source_probes
-            .borrow_mut()
-            .insert(file_path.to_string(), probe.clone());
-        probe
+        }
     }
 
     fn mark_source_cited(&self, file_path: &str) {
@@ -375,6 +423,7 @@ impl CodeGraphEngine {
     /// JSON-RPC `-32602` (`session.ts:217-225`), so this branch is a backstop.
     pub fn execute(&self, tool_name: &str, args: &Value) -> ToolResult {
         self.source_probes.borrow_mut().clear();
+        self.containments.borrow_mut().clear();
         self.source_citations.borrow_mut().clear();
         self.answer_files.borrow_mut().clear();
         self.symbol_memo.borrow_mut().clear();
@@ -416,7 +465,9 @@ impl CodeGraphEngine {
     /// that names a file changed (or gone) since its last sync would present
     /// stale edges as current, so the drifted files are named instead of the
     /// answer (upstream #1959). `codegraph_node` and explore keep their own
-    /// per-file drift gates, which serve or omit current bytes.
+    /// per-file drift gates, which serve or omit current bytes. A file outside
+    /// the project root is never read, so it is not counted: its stored rows
+    /// are listed as they are.
     fn refuse_drifted_answer(&self, result: ToolResult) -> ToolResult {
         if result.is_error == Some(true) {
             return result;
@@ -424,7 +475,10 @@ impl CodeGraphEngine {
         let files = std::mem::take(&mut *self.answer_files.borrow_mut());
         let stale = files
             .into_iter()
-            .filter(|file| self.project_source(file).is_possibly_drifted())
+            .filter(|file| {
+                let probe = self.project_source(file);
+                probe.outside_root.is_none() && probe.is_possibly_drifted()
+            })
             .collect::<Vec<_>>();
         if stale.is_empty() {
             return result;
@@ -883,9 +937,13 @@ impl CodeGraphEngine {
     }
 
     /// `renderNodeSection` (`tools.ts:2802-2819`): container outline OR full
-    /// body, then the trail.
+    /// body, then the trail. A node in a file outside the project root gets
+    /// its location and trail only.
     fn render_node_section(&self, node: &Node, include_code: bool) -> anyhow::Result<String> {
         let source = self.project_source(&node.file_path);
+        if let Some(reason) = source.outside_root {
+            return self.render_outside_node_section(node, reason);
+        }
         if source.is_possibly_drifted() {
             if include_code
                 && source.content.as_deref().is_some_and(|content| {
@@ -911,6 +969,29 @@ impl CodeGraphEngine {
             format_node_details(node, code.as_deref(), outline.as_deref()),
             self.format_trail(node)?
         ))
+    }
+
+    /// A node whose file lies outside the project root: its name, kind,
+    /// location and trail, and why nothing else is served. No code, outline,
+    /// signature or docstring, and no pointer to read the file.
+    fn render_outside_node_section(
+        &self,
+        node: &Node,
+        reason: OutsideReason,
+    ) -> anyhow::Result<String> {
+        let location = if node.start_line != 0 {
+            format!(":{}", node.start_line)
+        } else {
+            String::new()
+        };
+        let lines = [
+            format!("## {} ({})", node.name, node.kind.as_str()),
+            String::new(),
+            format!("**Location:** {}{}", node.file_path, location),
+            String::new(),
+            format!("> Source {}", reason.note()),
+        ];
+        Ok(format!("{}{}", lines.join("\n"), self.format_trail(node)?))
     }
 
     /// Render a node whose indexed line range no longer matches its file. Current
@@ -1125,6 +1206,14 @@ impl CodeGraphEngine {
                 return Ok(ToolResult::text(out.join("\n")));
             }
         };
+        // Before either mode: a file outside the project root gets neither its
+        // source nor its symbol map.
+        if let Some(reason) = self.outside_root(&file_path) {
+            return Ok(ToolResult::text(format!(
+                "**{file_path}** — {}",
+                reason.note()
+            )));
+        }
 
         // Explicit MCP pagination fields independently win over the suffix.
         // A single-line pointer supplies only the offset; a closed range also
@@ -4713,13 +4802,16 @@ impl CodeGraphEngine {
     /// (OD-B80). Code comes through the drift-safe reader
     /// ([`Self::get_code`]): a file whose freshness cannot be proven gives no
     /// block, never one cut at stale lines, and a notice names it; a YAML or
-    /// properties key gives its key alone (#383).
+    /// properties key gives its key alone (#383). A file outside the project
+    /// root gives no block, its config keys included, and its own notice
+    /// names it.
     pub fn build_context(
         &self,
         task: &str,
         options: &ContextOptions,
     ) -> anyhow::Result<BuiltContext> {
         self.source_probes.borrow_mut().clear();
+        self.containments.borrow_mut().clear();
         self.source_citations.borrow_mut().clear();
         self.answer_files.borrow_mut().clear();
         self.symbol_memo.borrow_mut().clear();
@@ -4748,10 +4840,17 @@ impl CodeGraphEngine {
 
         let mut code_blocks: Vec<CodeBlock> = Vec::new();
         let mut drifted: BTreeSet<String> = BTreeSet::new();
+        let mut outside: BTreeSet<String> = BTreeSet::new();
         if options.include_code {
             for node in context::code_block_candidates(&gathered.nodes, &roots) {
                 if code_blocks.len() >= options.max_code_blocks {
                     break;
+                }
+                // First, as a config leaf's block is its stored signature,
+                // which never passes through the source probe.
+                if self.outside_root(&node.file_path).is_some() {
+                    outside.insert(node.file_path.clone());
+                    continue;
                 }
                 let code = if explore_rank::is_config_leaf(node) {
                     Some(context::config_leaf_code(node).to_string())
@@ -4819,6 +4918,12 @@ impl CodeGraphEngine {
                 drifted.into_iter().collect::<Vec<_>>().join(", ")
             ));
         }
+        if !outside.is_empty() {
+            notices.push(format!(
+                "{CONTEXT_NOTICE_PREFIX}{}",
+                outside.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
         Ok(BuiltContext { output, notices })
     }
 }
@@ -4829,8 +4934,9 @@ impl CodeGraphEngine {
 pub struct BuiltContext {
     /// The Markdown or JSON answer, without the newline the CLI ends it with.
     pub output: String,
-    /// Auto-sync recovering or disabled, and the files whose code was left
-    /// out because they changed since the last index sync.
+    /// Auto-sync recovering or disabled, the files whose code was left out
+    /// because they changed since the last index sync, and those left out
+    /// because they lie outside the project root.
     pub notices: Vec<String>,
 }
 
@@ -4853,6 +4959,10 @@ enum SourceFreshness {
 struct SourceProbe {
     content: Option<Arc<str>>,
     freshness: SourceFreshness,
+    /// Set when the file lies outside the project root: it was not read, and
+    /// no view serves its source. Such a probe is never proven fresh, so a
+    /// view that does not check this still serves nothing from it.
+    outside_root: Option<OutsideReason>,
 }
 
 struct ExploreFileRender {
@@ -4868,9 +4978,22 @@ struct ExploreFileRender {
 }
 
 impl SourceProbe {
+    fn outside_root(reason: OutsideReason) -> Self {
+        Self {
+            outside_root: Some(reason),
+            ..Self::default()
+        }
+    }
+
     fn is_possibly_drifted(&self) -> bool {
         self.freshness == SourceFreshness::PossiblyDrifted
     }
+}
+
+/// `root` canonicalized, or `root` itself when that fails: a root that does
+/// not resolve holds no file that does, so nothing is compared with it.
+fn canonical_root(root: &Path) -> PathBuf {
+    fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
 fn metadata_modified_millis(metadata: &fs::Metadata) -> Option<i64> {
@@ -7338,9 +7461,13 @@ mod tests {
             engine: Some(CodeGraphEngine {
                 store,
                 project_root: base.clone(),
+                // As `open` does, or a root under a link (`/var` on macOS)
+                // would leave every file outside its own real path.
+                canonical_root: canonical_root(&base),
                 config: Arc::new(Config::default()),
                 deprioritize: Arc::new(DeprioritizeMatcher::default()),
                 source_probes: RefCell::new(HashMap::new()),
+                containments: RefCell::new(HashMap::new()),
                 source_citations: RefCell::new(HashSet::new()),
                 answer_files: RefCell::new(BTreeSet::new()),
                 symbol_memo: RefCell::new(HashMap::new()),
@@ -9398,6 +9525,7 @@ mod tests {
             SourceProbe {
                 content: Some(Arc::<str>::from("fn truncated() {}\n")),
                 freshness: SourceFreshness::PossiblyDrifted,
+                outside_root: None,
             },
         );
         let lines = vec![
@@ -16224,6 +16352,7 @@ mod tests {
     // a database swapped into a project would hold it.
     mod outside_root {
         use super::*;
+        use crate::outside_root::NOT_SERVED_LEXICAL;
 
         static ESCAPE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -16400,6 +16529,10 @@ mod tests {
             ] {
                 let text = assert_node_serves_nothing_outside(&sandbox.engine, args);
                 assert!(!text.contains("Read `../outside/secret.rs`"), "{text}");
+                assert_eq!(
+                    text,
+                    format!("**../outside/secret.rs** — not served: {NOT_SERVED_LEXICAL}")
+                );
             }
         }
 
@@ -16420,6 +16553,16 @@ mod tests {
             ] {
                 let text = assert_node_serves_nothing_outside(&sandbox.engine, args);
                 assert!(!text.contains("Read `../outside/secret.rs`"), "{text}");
+                assert!(
+                    text.contains("**Location:** ../outside/secret.rs:"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(&format!("> Source not served: {NOT_SERVED_LEXICAL}")),
+                    "{text}"
+                );
+                assert!(!text.contains("**Signature:**"), "{text}");
+                assert!(!text.contains("**Members"), "{text}");
             }
         }
 
@@ -16534,6 +16677,13 @@ mod tests {
                         .all(|notice| !notice.contains(SOURCE_MARKER)),
                     "{:?}",
                     built.notices
+                );
+                assert_eq!(
+                    built.notices,
+                    [format!(
+                        "{}../outside/secret.rs",
+                        crate::outside_root::CONTEXT_NOTICE_PREFIX
+                    )]
                 );
             }
         }
@@ -16651,7 +16801,11 @@ mod tests {
                 serde_json::json!({ "symbol": "leak", "includeCode": true }),
                 serde_json::json!({ "symbol": "Holder" }),
             ] {
-                assert_node_serves_nothing_outside(&sandbox.engine, args);
+                let text = assert_node_serves_nothing_outside(&sandbox.engine, args);
+                assert!(
+                    text.contains(crate::outside_root::NOT_SERVED_LINK),
+                    "{text}"
+                );
             }
             let explore = text_of(
                 &sandbox
@@ -16659,6 +16813,26 @@ mod tests {
                     .execute("codegraph_explore", &serde_json::json!({ "query": "leak" })),
             );
             assert!(!explore.contains(SOURCE_MARKER), "{explore}");
+        }
+
+        /// A project root reached through a link, as `/var` is on macOS: its
+        /// own files are inside it, through the real path of the root.
+        #[cfg(unix)]
+        #[test]
+        fn a_root_reached_through_a_link_serves_its_files() {
+            let mut sandbox = Sandbox::new();
+            plant_inside(&mut sandbox.engine, "serve");
+            let alias = sandbox.base.join("alias");
+            std::os::unix::fs::symlink("repo", &alias).unwrap();
+            sandbox.engine.project_root = alias.clone();
+            sandbox.engine.canonical_root = canonical_root(&alias);
+            for args in [
+                serde_json::json!({ "file": "src/inside.rs" }),
+                serde_json::json!({ "symbol": "serve", "includeCode": true }),
+            ] {
+                let text = text_of(&sandbox.engine.execute("codegraph_node", &args));
+                assert!(text.contains(INSIDE_MARKER), "{args}: {text}");
+            }
         }
     }
 }
