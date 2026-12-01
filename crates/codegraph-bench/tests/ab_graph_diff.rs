@@ -289,7 +289,8 @@ mod ab {
     use std::time::{Duration, Instant};
 
     use codegraph_bench::ab::{
-        AbConfig, AbCorpus, AbOp, AbReport, Threads, render_ab_markdown, run_ab, run_ab_with_probe,
+        AbConfig, AbCorpus, AbOp, AbReport, RunSample, Threads, render_ab_markdown, run_ab,
+        run_ab_with_probe,
     };
     use codegraph_bench::load_guard::{CpuTimes, LoadGuard, LoadProbe};
     use codegraph_bench::oracle::load_golden;
@@ -1130,13 +1131,6 @@ mod ab {
         edited: &[&str],
         reindexed: usize,
     ) -> PathBuf {
-        let path = dir.join(name);
-        let install = sync_db.map_or_else(String::new, |sync_db| {
-            format!(
-                "cp {} \"$project/.codegraph/codegraph.db\"\n",
-                quoted(sync_db)
-            )
-        });
         let tails: String = edited
             .iter()
             .map(|file| {
@@ -1146,6 +1140,49 @@ mod ab {
                 )
             })
             .collect();
+        sync_script(dir, name, db, sync_db, log, &tails, reindexed)
+    }
+
+    /// [`syncing_codegraph`] that also logs each edited file's size: every
+    /// file adds `<bytes> <last line>|` to the sync's log line.
+    fn sizing_codegraph(
+        dir: &Path,
+        name: &str,
+        db: &Path,
+        log: &Path,
+        edited: &[&str],
+        reindexed: usize,
+    ) -> PathBuf {
+        let tails: String = edited
+            .iter()
+            .map(|file| {
+                format!(
+                    "printf '%s %s|' \"$(($(wc -c < \"$project/{file}\")))\" \
+                     \"$(tail -n 1 \"$project/{file}\")\" >> {}\n",
+                    quoted(log)
+                )
+            })
+            .collect();
+        sync_script(dir, name, db, None, log, &tails, reindexed)
+    }
+
+    /// The stand-in both sync scripts share; `tails` logs the edited files.
+    fn sync_script(
+        dir: &Path,
+        name: &str,
+        db: &Path,
+        sync_db: Option<&Path>,
+        log: &Path,
+        tails: &str,
+        reindexed: usize,
+    ) -> PathBuf {
+        let path = dir.join(name);
+        let install = sync_db.map_or_else(String::new, |sync_db| {
+            format!(
+                "cp {} \"$project/.codegraph/codegraph.db\"\n",
+                quoted(sync_db)
+            )
+        });
         fs::write(
             &path,
             format!(
@@ -1252,6 +1289,83 @@ mod ab {
         // The corpus itself is never edited.
         let source = fs::read_to_string(go_corpus().join("config.go")).unwrap();
         assert!(!source.contains("codegraph-bench"));
+    }
+
+    /// A void sync-edit run is run again on a file of the size the void run
+    /// synced, with a different last line, so the edit it times does not
+    /// grow by the void run's comment; and both binaries sync files of the
+    /// same size in every run, whichever of them was voided.
+    #[test]
+    fn ab_retries_a_void_sync_edit_on_a_file_of_the_same_size() {
+        let dir = TestDir::new("sync-edit-void");
+        let log = dir.path().join("syncs.log");
+        let golden = golden_db("go");
+        let edited = ["api.pb.go"];
+        let baseline = sizing_codegraph(dir.path(), "baseline", &golden, &log, &edited, 1);
+        let candidate = sizing_codegraph(dir.path(), "candidate", &golden, &log, &edited, 1);
+        let mut config = sync_config(baseline, candidate, AbOp::SyncEdit { files: 1 });
+        config.load_guard = Some(LoadGuard {
+            start_checks: 0,
+            ..LoadGuard::standard(1)
+        });
+        // The third window is the candidate's first measured run.
+        let mut probe = ScriptedProbe::loading([3]);
+
+        let report = run_ab_with_probe(&config, Some(&mut probe)).expect("the A/B succeeds");
+
+        let corpus_report = &report.corpora[0];
+        assert_eq!(corpus_report.edited_files, edited);
+        let cell = &corpus_report.cells[0];
+        let voids = |runs: &[RunSample]| -> Vec<usize> {
+            runs.iter()
+                .filter(|run| run.void.is_some())
+                .map(|run| run.run)
+                .collect()
+        };
+        assert_eq!(voids(&cell.candidate.runs), [2]);
+        assert!(voids(&cell.baseline.runs).is_empty());
+        // Every sync's line: `<binary> <bytes> <last line>|`; per binary, the
+        // warm-up sync, one per attempt, and the final sync.
+        let text = fs::read_to_string(&log).unwrap();
+        let syncs = |binary: &str| -> Vec<(u64, String)> {
+            text.lines()
+                .filter_map(|line| line.strip_prefix(&format!("{binary} ")))
+                .map(|rest| {
+                    let entry = rest.strip_suffix('|').expect("one edited file");
+                    let (bytes, last) = entry.split_once(' ').expect("bytes, then the line");
+                    (bytes.parse().expect("a byte count"), last.to_string())
+                })
+                .collect()
+        };
+        let timed = |binary: &str, runs: usize| -> Vec<(u64, String)> {
+            let all = syncs(binary);
+            assert_eq!(all.len(), runs + 2, "{binary}: {all:?}");
+            all[1..=runs].to_vec()
+        };
+        let candidate_syncs = timed("candidate", cell.candidate.runs.len());
+        let baseline_syncs = timed("baseline", cell.baseline.runs.len());
+        let (void, rerun) = (&candidate_syncs[1], &candidate_syncs[2]);
+        assert_eq!(
+            void.0, rerun.0,
+            "the run after the void one syncs a file of the same size: {candidate_syncs:?}"
+        );
+        assert_ne!(
+            void.1, rerun.1,
+            "and of different text: {candidate_syncs:?}"
+        );
+        let kept = |runs: &[RunSample], syncs: &[(u64, String)]| {
+            runs.iter()
+                .zip(syncs)
+                .filter(|(run, _)| run.void.is_none())
+                .map(|(_, sync)| sync.0)
+                .collect::<Vec<u64>>()
+        };
+        assert_eq!(
+            kept(&cell.baseline.runs, &baseline_syncs),
+            kept(&cell.candidate.runs, &candidate_syncs),
+            "both binaries sync files of the same size in every run: \
+             baseline {baseline_syncs:?}, candidate {candidate_syncs:?}"
+        );
     }
 
     #[test]
