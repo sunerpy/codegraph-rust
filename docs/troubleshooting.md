@@ -22,7 +22,9 @@ The default path is:
 The CLI prints the selected path once, including with `--quiet --debug`.
 `init` does not create `.codegraph` early: it starts the log in a temporary
 project-root file, then moves it into `diagnostics/` after the rebuild owns a
-valid index root.
+valid index root. When `diagnostics` is not a real directory, every command
+keeps its log in such a project-root file instead
+([`cli.md`](cli.md#files-codegraph-writes-in-the-index-directory)).
 
 The log records phase timings, ordered parse/persist progress, one-second
 heartbeats, files that remain in one stage for more than five seconds, and

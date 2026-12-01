@@ -52,7 +52,14 @@ The one thing it writes is a **saved trail**: a walk through the graph that a
 reader named and kept. Trails are JSON files under the index root it resolved,
 `<index root>/ui/trails/<slug>.json` — `.codegraph/ui/trails/` by default, and
 under the override when `CODEGRAPH_DIR` selects another index directory. A save
-writes a temp file beside the target and renames it. A hop is stored by what it
+writes a temp file beside the target and renames it. The trail directory must
+lie in the real project root even before it exists: the nearest part of its path
+that does exist has to resolve inside the root, and a dangling link there is
+refused, so a save never creates `trails/` outside the project. The temp file is
+created fresh and never written through a link. Listing reads each `<slug>.json`
+only as a regular file of at most 64 KiB, opened without following a link; a
+link, a larger file or any other entry is skipped and counted in the
+response's `skipped`. A hop is stored by what it
 is (qualified name, kind, file) with its node id only as a fast path, and every
 hop is re-resolved when the list is read: `ok`, `moved`, `ambiguous` (a labelled
 best guess) or `missing`. `--read-only` refuses saving and deleting with HTTP 403

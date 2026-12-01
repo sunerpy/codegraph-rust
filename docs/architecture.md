@@ -169,6 +169,43 @@ not a regular file, is larger than that, or cannot be read makes the index
 `corrupt`. A database path that is a FIFO, device or socket is refused before
 SQLite opens it.
 
+### Writing index-directory files
+
+A repository can commit entries under `.codegraph/`, and a pull can replace
+them, so any name codegraph writes there may hold a link to a file or directory
+outside the project, a dangling link, or a FIFO. `codegraph-core`'s
+`managed_file` module writes the entry itself and never what a link names:
+
+- `create_fresh` removes whatever holds the name (a file, a FIFO, or a link,
+  dangling or not, removed itself) and then creates the file exclusively, for
+  reading and writing. A directory is refused rather than removed. An entry
+  that appears in between makes the create fail instead of being followed.
+- `open_append_regular` appends to an existing regular file or creates one when
+  no entry has the name. A link (dangling or not), FIFO, device, socket or
+  directory is refused without being opened.
+- `ensure_real_dir` creates a missing directory one level deep and accepts an
+  existing one only when it is a real directory, not a link.
+
+The two file helpers open without following a link and without waiting (on
+Unix with `O_NOFOLLOW` and `O_NONBLOCK`) and check the opened handle again. On
+Windows all three count a reparse point as a link, which covers a junction, and
+the file helpers open with `FILE_FLAG_OPEN_REPARSE_POINT`; a directory link or
+junction cannot be removed as a file, so `create_fresh` refuses it.
+
+The callers are the index spill files, which are read back through the handle
+that wrote them instead of being opened again by path; `daemon.log`, which
+falls back to discarding the daemon's output; the default `diagnostics/`
+directory and the debug logs moved into it, which fall back to a temporary name
+in the project root; the daemon's temporary records `daemon.pid.<pid>.tmp`,
+`.bound` and `.reassert`; and the viewer's trail temp files. Every one is
+renamed or removed as the entry itself. The database and its sidecars,
+`index.lock`, the state slots, `.gitignore`, the uninit tombstone and
+`writer.pid` keep their own no-follow handling. When `.codegraph` itself is a
+link, `IndexPaths::resolve` refuses it before any of these writes, including
+the debug log and `daemon.log`, which are opened before the index lease is
+taken. [`cli.md`](cli.md#files-codegraph-writes-in-the-index-directory) lists
+what each case looks like to a user.
+
 ### Resolution
 
 `ReferenceResolver` reads the complete extracted snapshot (or the bounded

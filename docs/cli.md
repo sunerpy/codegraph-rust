@@ -1693,6 +1693,49 @@ the readers.
   refused before SQLite opens it, and the command reports it as not a regular
   file.
 
+### Files codegraph writes in the index directory
+
+CodeGraph writes each file in the index directory itself and never through a
+link it finds there. It creates new files exclusively and opens existing ones
+without following a link, so an entry that appears at the name in between is not
+followed either. When `.codegraph` itself is a link, every command refuses the
+index directory before writing anything.
+[`architecture.md`](architecture.md#writing-index-directory-files) describes
+the helpers.
+
+- **Index spill files.** A full index first removes whatever holds
+  `.index-edges.spill` and `.index-refs.spill`: a file, a FIFO, or a link
+  (dangling or not), which is removed itself, never what it names. It then
+  creates both files, reads them back through the handles it wrote, and removes
+  them when it ends. A directory at either name fails the index; remove it and
+  run the command again.
+- **`daemon.log`.** The daemon's output is appended only to a regular file,
+  created when no entry has the name. When `daemon.log` is a link (dangling or
+  not), a FIFO, a device, a socket or a directory, the daemon still starts, its
+  output is discarded, and the process that starts it logs
+  `cannot append to the daemon log; discarding the daemon's output`. Remove the
+  entry to get the log back.
+- **Debug logs.** The default `--debug` log goes into `diagnostics/` only when
+  that is a real directory, which is created one level deep when missing. When
+  `diagnostics` is anything else, such as a link (dangling or not) or a file,
+  the command warns
+  `Warning: could not write the debug log in the index directory` and writes the
+  log to `.codegraph-debug-<command>-<stamp>-<pid>` in the project root. `init`
+  moves its log into `diagnostics/` under the same check. When the move fails,
+  the warning ends with `it stays at <path>` and the log stays in the project
+  root. A path given with `--debug-log` is written as before.
+- **Temporary daemon records.** The daemon writes `daemon.pid.<pid>.tmp`,
+  `daemon.pid.<pid>.bound` and `daemon.pid.<pid>.reassert` the same way as the
+  spill files, then renames them over `daemon.pid`. A directory at one of
+  these names makes that write fail: at `.tmp` the daemon does not start, and
+  at the other two it keeps running without updating its record. Remove it.
+- **Saved trails.** The viewer writes trails the same way; see
+  [`ui.md`](ui.md#what-it-reads-and-what-it-writes).
+
+The database and its `-wal` and `-shm` files, `index.lock`, the state slots,
+`.gitignore`, the `uninitialized` tombstone and `writer.pid` were already
+written without following a link.
+
 ### Index diagnostics
 
 `init`, `index`, and `sync` share `--debug` and `--debug-log <FILE>`.
