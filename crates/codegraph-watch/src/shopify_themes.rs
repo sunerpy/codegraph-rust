@@ -379,4 +379,38 @@ mod tests {
         assert!(!is_under("shopping/sections/a.liquid", "shop"));
         assert!(is_under("sections/a.liquid", ""));
     }
+
+    /// S1f: a theme root a swapped-in database's row names outside the
+    /// project leads the theme lane to list no folder outside it.
+    #[test]
+    fn a_recorded_theme_root_outside_the_root_lists_nothing() {
+        let base = std::env::temp_dir().join(format!(
+            "codegraph-theme-outside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("repo");
+        std::fs::create_dir_all(root.join("shop/templates")).unwrap();
+        std::fs::create_dir_all(base.join("outside/templates")).unwrap();
+        std::fs::create_dir_all(base.join("outside/layout")).unwrap();
+        std::fs::write(base.join("outside/templates/page.json"), "{}").unwrap();
+        std::fs::write(base.join("outside/layout/theme.liquid"), "").unwrap();
+        let absolute = base.join("outside").to_string_lossy().replace('\\', "/");
+        let store = Store::open(&base.join("index.db")).unwrap();
+        let recorded = BTreeSet::from(["../outside".to_string(), absolute.clone()]);
+        write_row_of(&store, &recorded).unwrap();
+        let refresh = theme_refresh(&store, &root, [], false).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(refresh.moved, recorded);
+        let outside: Vec<&String> = refresh
+            .json_paths
+            .iter()
+            .filter(|path| codegraph_core::project_path::check_within_root(path).is_err())
+            .collect();
+        assert!(outside.is_empty(), "{outside:?}");
+    }
 }
