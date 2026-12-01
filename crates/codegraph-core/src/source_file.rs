@@ -812,7 +812,7 @@ mod tests {
     /// from a small file while the bytes come from a large one.
     #[test]
     fn a_handle_holding_more_than_its_metadata_reads_one_byte_past_the_limit() {
-        use std::io::{Seek as _, SeekFrom};
+        use std::io::Seek as _;
 
         const MAX: u64 = 64;
         let dir = temp_dir("bounded-handle");
@@ -828,8 +828,12 @@ mod tests {
         // far the read went.
         let mut position = file.try_clone().unwrap();
         let result = read_bounded(file, &small_metadata, MAX);
-        assert_fails("read_bounded", result.map(drop), io::ErrorKind::FileTooLarge);
-        assert_eq!(position.seek(SeekFrom::Current(0)).unwrap(), MAX + 1);
+        assert_fails(
+            "read_bounded",
+            result.map(drop),
+            io::ErrorKind::FileTooLarge,
+        );
+        assert_eq!(position.stream_position().unwrap(), MAX + 1);
         fs::remove_dir_all(&dir).ok();
     }
 
