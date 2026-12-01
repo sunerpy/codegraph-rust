@@ -477,9 +477,9 @@ fn start_with_lock(
             );
         }
     };
-    let project_identity = paths::index_paths(&project_root)?
-        .project_identity()
-        .to_string();
+    let index_paths = paths::index_paths(&project_root)?;
+    let project_identity = index_paths.project_identity().to_string();
+    let tombstone = index_paths.tombstone();
 
     // The async interprocess Listener must be created inside a tokio runtime
     // context, so build the runtime here and bind within it. The runtime is
@@ -503,9 +503,13 @@ fn start_with_lock(
     // The bind-fallback may have selected a candidate other than the one
     // recorded at acquire time; persist the CHOSEN socket so a client reading
     // the lock attaches to the socket actually bound (f83a1ec / D-Daemon).
-    if let Err(err) = rewrite_lock_socket_path(&pid_path, &socket_path) {
-        debug!(error = %err, "could not persist chosen daemon socket into lock");
-    }
+    let own_record = match rewrite_lock_socket_path(&pid_path, &socket_path) {
+        Ok(record) => record,
+        Err(err) => {
+            debug!(error = %err, "could not persist chosen daemon socket into lock");
+            lock::this_daemon_record(&socket_path)
+        }
+    };
     // The rendezvous is published; the startup capability is released here, and
     // every later data request takes its own shared lease.
     drop(authorization);
@@ -516,6 +520,11 @@ fn start_with_lock(
     let thread_project = project_root.clone();
     let thread_socket = socket_path.clone();
     let thread_pid_path = pid_path.clone();
+    let rendezvous_record = OwnRendezvous {
+        pid_path: thread_pid_path,
+        record: own_record,
+        tombstone,
+    };
 
     let thread = thread::spawn(move || {
         runtime.block_on(run_accept_loop_async(
@@ -523,7 +532,7 @@ fn start_with_lock(
             thread_project,
             project_identity,
             thread_socket,
-            thread_pid_path,
+            rendezvous_record,
             thread_registry,
             thread_shutdown,
             options,
@@ -629,6 +638,14 @@ impl std::fmt::Display for AlreadyListening {
 
 impl std::error::Error for AlreadyListening {}
 
+/// What a running daemon needs to keep its pid record published: the record
+/// path, the record it published, and the index's `uninit` tombstone.
+struct OwnRendezvous {
+    pid_path: PathBuf,
+    record: DaemonLockInfo,
+    tombstone: PathBuf,
+}
+
 /// Async accept loop (the fully-async session model). A `tokio::select!` races
 /// `listener.accept()` against a lifecycle-check interval; each accepted
 /// connection is served on a `tokio::spawn`ed [`serve_session_async`] task
@@ -643,12 +660,13 @@ async fn run_accept_loop_async(
     project_root: PathBuf,
     project_identity: String,
     socket_path: PathBuf,
-    pid_path: PathBuf,
+    own: OwnRendezvous,
     registry: SessionRegistry,
     shutdown: Arc<AtomicBool>,
     options: DaemonOptions,
     _writer_guard: WriterLockGuard,
 ) -> Result<()> {
+    let pid_path = own.pid_path.clone();
     use interprocess::local_socket::traits::tokio::Listener as _;
 
     let original_ppid = options.parent_pid.unwrap_or_else(current_ppid);
@@ -788,6 +806,12 @@ async fn run_accept_loop_async(
                 if registry.active_count() == 0 && idle_ms > idle_timeout_ms {
                     info!(idle_ms, idle_timeout_ms, "daemon idle-exit: no clients");
                     break None;
+                }
+                // A record replaced under this live daemon (a pull over the
+                // ignored file, a heal of a forged record) points clients and
+                // starters elsewhere; publish ours again.
+                if lock::reassert_own_record(&own.pid_path, &own.record, &own.tombstone) {
+                    info!(pid_path = %own.pid_path.display(), "daemon republished its replaced record");
                 }
             }
         }
@@ -1596,6 +1620,50 @@ mod tests {
         handle.stop().expect("stop the daemon");
         assert_eq!(bound, in_root, "the daemon must bind the in-root candidate");
         assert_eq!(recorded, in_root, "the record must name the in-root socket");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A running daemon whose record is replaced by a forged one (a dead pid,
+    /// the default socket) publishes its own record again within a few ticks,
+    /// and its socket keeps accepting connections.
+    #[test]
+    fn a_running_daemon_republishes_a_replaced_record() {
+        let root = temp_root("republish");
+        let StartOrAttach::Started(handle) =
+            start_or_attach(&root, quiet_options()).expect("start a daemon")
+        else {
+            panic!("a fresh project must start a daemon");
+        };
+        let pid_path = pid_path_of(&root);
+        let own = fs::read(&pid_path).expect("the daemon's record");
+        let mut dead_pid = 999_999u32;
+        while is_process_alive(dead_pid) {
+            dead_pid -= 1;
+        }
+        let forged = DaemonLockInfo {
+            pid: dead_pid,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: socket_path_of(&root),
+            started_at: 1,
+        };
+        let tmp = pid_path.with_extension("forged");
+        fs::write(&tmp, encode_lock_info(&forged).unwrap()).unwrap();
+        fs::rename(&tmp, &pid_path).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fs::read(&pid_path).ok().as_ref() != Some(&own)
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(25));
+        }
+        let republished = fs::read(&pid_path).ok();
+        attach_to_daemon(handle.socket_path()).expect("the daemon still accepts connections");
+        handle.stop().expect("stop the daemon");
+        assert_eq!(
+            republished,
+            Some(own),
+            "the daemon must publish its own record again"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

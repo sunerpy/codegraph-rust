@@ -73,12 +73,7 @@ pub fn try_acquire_daemon_lock(project_root: &Path) -> Result<AcquireResult> {
     let dir = rendezvous_dir(project_root)?;
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
 
-    let info = DaemonLockInfo {
-        pid: process::id(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        socket_path: daemon_socket_path(project_root)?,
-        started_at: now_millis(),
-    };
+    let info = this_daemon_record(&daemon_socket_path(project_root)?);
 
     // Port of upstream mcp/daemon.ts:393-412: write a complete private temp
     // pidfile, then atomically claim the final path by renaming the temp over a
@@ -129,7 +124,7 @@ pub fn try_acquire_daemon_lock(project_root: &Path) -> Result<AcquireResult> {
 /// preserving pid/version/started_at. The daemon calls this after bind-fallback
 /// selects a socket other than the one recorded at acquire time, so the client
 /// reading the lock attaches to the socket the daemon actually bound.
-pub fn rewrite_lock_socket_path(pid_path: &Path, socket_path: &Path) -> Result<()> {
+pub fn rewrite_lock_socket_path(pid_path: &Path, socket_path: &Path) -> Result<DaemonLockInfo> {
     let (raw, mut info) = match read_pid_record(pid_path) {
         PidRecord::Record { raw, info } if info.pid == process::id() => (raw, info),
         other => anyhow::bail!(
@@ -151,7 +146,51 @@ pub fn rewrite_lock_socket_path(pid_path: &Path, socket_path: &Path) -> Result<(
         |from, to| fs::rename(from, to),
         thread::sleep,
     )
-    .with_context(|| format!("rewriting daemon lock {}", pid_path.display()))
+    .with_context(|| format!("rewriting daemon lock {}", pid_path.display()))?;
+    Ok(info)
+}
+
+/// The record this process publishes as a daemon bound at `socket_path`,
+/// started now.
+pub(crate) fn this_daemon_record(socket_path: &Path) -> DaemonLockInfo {
+    DaemonLockInfo {
+        pid: process::id(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        socket_path: socket_path.to_path_buf(),
+        started_at: now_millis(),
+    }
+}
+
+/// Publish `own`, the record of this live daemon, again when `pid_path` no
+/// longer holds a record of a live daemon: the entry is missing, is no record
+/// (a link, another kind of entry, or invalid bytes), or names a dead pid —
+/// what [`clear_stale_daemon_lock`] would remove. A complete temp record is
+/// renamed over the entry, so a link or FIFO there is replaced, not followed.
+///
+/// Nothing is written while the record names this process or another live
+/// pid, while a claim's placeholder is in flight or the entry cannot be read,
+/// or once `tombstone` (an interrupted `uninit`) exists. Returns whether the
+/// record was published.
+pub(crate) fn reassert_own_record(pid_path: &Path, own: &DaemonLockInfo, tombstone: &Path) -> bool {
+    let stale = match read_pid_record(pid_path) {
+        PidRecord::Missing | PidRecord::NotRegular | PidRecord::Invalid => true,
+        PidRecord::Record { info, .. } => {
+            info.pid != own.pid && !(info.pid > 0 && is_process_alive(info.pid))
+        }
+        PidRecord::Empty | PidRecord::Unreadable => false,
+    };
+    if !stale || fs::symlink_metadata(tombstone).is_ok() {
+        return false;
+    }
+    let Ok(payload) = encode_lock_info(own) else {
+        return false;
+    };
+    let tmp = pid_path.with_extension(format!("pid.{}.reassert", process::id()));
+    let published = fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, pid_path).is_ok();
+    if !published {
+        let _ = fs::remove_file(&tmp);
+    }
+    published
 }
 
 /// Replace `pid_path` with the fully written `tmp` while `pid_path` still holds
@@ -1709,6 +1748,95 @@ mod tests {
             "bytes that are not UTF-8 are not a record"
         );
         assert_entry_absent(&pid_path, "a non-UTF-8 record is removed");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A live daemon publishes its own record again where a record of a live
+    /// daemon is gone: a missing entry, a link, invalid bytes, a dead pid.
+    #[test]
+    fn a_live_daemon_republishes_a_record_that_no_longer_names_a_live_daemon() {
+        let base = temp_base("reassert");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let tombstone = pid_path.with_file_name("uninitialized");
+        let own = this_daemon_record(&socket_path_of(&base));
+        let republished = |what: &str| {
+            assert!(
+                reassert_own_record(&pid_path, &own, &tombstone),
+                "{what}: the record must be published again"
+            );
+            assert_eq!(
+                read_pid_record(&pid_path).info(),
+                Some(&own),
+                "{what}: the entry is this daemon's regular record"
+            );
+        };
+
+        republished("a missing entry");
+        fs::remove_file(&pid_path).unwrap();
+        fs::write(&pid_path, b"not-a-record").unwrap();
+        republished("invalid bytes");
+        publish_record(&pid_path, dead_pid(), &socket_path_of(&base));
+        republished("a dead pid");
+        #[cfg(unix)]
+        {
+            fs::remove_file(&pid_path).unwrap();
+            std::os::unix::fs::symlink(base.join("nowhere.pid"), &pid_path).unwrap();
+            republished("a dangling link");
+            assert!(
+                !base.join("nowhere.pid").exists(),
+                "the link target is not created"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Nothing is written over this daemon's own record, a claim's
+    /// placeholder, or while an interrupted uninit's tombstone exists.
+    #[test]
+    fn a_live_daemon_leaves_its_own_record_a_placeholder_and_a_tombstoned_index() {
+        let base = temp_base("reassert-leave");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let tombstone = pid_path.with_file_name("uninitialized");
+        let own = this_daemon_record(&socket_path_of(&base));
+
+        fs::write(&pid_path, encode_lock_info(&own).unwrap()).unwrap();
+        let mut other_socket = own.clone();
+        other_socket.socket_path = PathBuf::from("elsewhere.sock");
+        assert!(!reassert_own_record(&pid_path, &other_socket, &tombstone));
+        assert_eq!(read_pid_record(&pid_path).info(), Some(&own));
+
+        fs::write(&pid_path, b"").unwrap();
+        assert!(!reassert_own_record(&pid_path, &own, &tombstone));
+        assert_eq!(read_pid_record(&pid_path), PidRecord::Empty);
+
+        fs::remove_file(&pid_path).unwrap();
+        fs::write(&tombstone, b"").unwrap();
+        assert!(!reassert_own_record(&pid_path, &own, &tombstone));
+        assert_eq!(read_pid_record(&pid_path), PidRecord::Missing);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Nor over the record of another live daemon: the owner question is not
+    /// this daemon's to settle.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_daemon_leaves_another_live_daemons_record() {
+        let base = temp_base("reassert-other");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let tombstone = pid_path.with_file_name("uninitialized");
+        let own = this_daemon_record(&socket_path_of(&base));
+        let other = std::os::unix::process::parent_id();
+        assert!(is_process_alive(other), "precondition: the parent is alive");
+        publish_record(&pid_path, other, &socket_path_of(&base));
+
+        assert!(!reassert_own_record(&pid_path, &own, &tombstone));
+        assert_eq!(
+            read_pid_record(&pid_path).info().map(|info| info.pid),
+            Some(other)
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }
