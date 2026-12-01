@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use codegraph_core::node_id::hash_content;
+use codegraph_core::project_path::{is_stored_form, join_within_root};
 use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_file};
 use codegraph_core::types::{FileRecord, Language};
 use codegraph_resolve::module_surface::has_module_surface;
@@ -263,6 +264,13 @@ fn file_digest(path: &Path) -> Option<String> {
     Some(hash_content(&String::from_utf8_lossy(&bytes)))
 }
 
+/// The digest of `relative`, a project path, under `project_root`: `None`,
+/// with nothing read or probed, for one that does not stay inside the root
+/// lexically ([`join_within_root`]), as for a missing file.
+fn digest_within(project_root: &Path, relative: &str) -> Option<String> {
+    file_digest(&join_within_root(project_root, relative).ok()?)
+}
+
 /// A listing's digest: the names, one per line; `None` for no directory.
 fn listing_digest(dir: &Path, names: &[String]) -> Option<String> {
     dir.is_dir().then(|| hash_content(&names.join("\n")))
@@ -270,7 +278,14 @@ fn listing_digest(dir: &Path, names: &[String]) -> Option<String> {
 
 /// What `kind`'s readers read for the project at `project_root` whose
 /// indexed files are `files`, with each input's digest, read now.
+///
+/// Only `files` rows in stored form ([`is_stored_form`]) count: a row a
+/// swapped-in database holds outside the root leads no reader out of it.
 pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) -> Digests {
+    let files: Vec<&FileRecord> = files
+        .iter()
+        .filter(|file| is_stored_form(&file.path))
+        .collect();
     let root = project_root.to_string_lossy().to_string();
     let mut out = Digests::new();
     match kind {
@@ -294,7 +309,7 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             }
             // The Tauri markers a framework is detected by.
             for marker in TAURI_MARKERS {
-                out.insert(marker.to_string(), file_digest(&project_root.join(marker)));
+                out.insert(marker.to_string(), digest_within(project_root, marker));
             }
             // React Native's view components are detected by a workspace
             // package's `package.json` one level below `packages/`, `apps/`,
@@ -307,7 +322,7 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
                     .into_iter()
                     .filter_map(|name| {
                         let relative = format!("{dir}/{name}/package.json");
-                        let digest = file_digest(&project_root.join(&relative))?;
+                        let digest = digest_within(project_root, &relative)?;
                         Some((name, digest))
                     })
                     .collect();
@@ -331,7 +346,7 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
                 out.insert(key_of(project_root, &path), file_digest(&path));
             }
             for relative in codegraph_resolve::package_manifests::manifest_inputs(&js) {
-                let digest = file_digest(&project_root.join(&relative));
+                let digest = digest_within(project_root, &relative);
                 out.insert(relative, digest);
             }
             // The Angular workspace markers an app root is found by
@@ -341,7 +356,7 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // file, so a file that comes or goes moves them only where it
             // moves the manifests too.
             for relative in codegraph_resolve::frameworks::angular_router::app_marker_inputs(&js) {
-                let digest = file_digest(&project_root.join(&relative));
+                let digest = digest_within(project_root, &relative);
                 out.insert(relative, digest);
             }
             // The manifests framework detection reads (upstream #2395): the
@@ -350,7 +365,7 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
             for relative in codegraph_resolve::frameworks::package_deps::manifest_candidates(&paths)
             {
-                let digest = file_digest(&project_root.join(&relative));
+                let digest = digest_within(project_root, &relative);
                 out.insert(relative, digest);
             }
         }
@@ -364,77 +379,60 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
                 codegraph_resolve::csharp_types::csharp_project_inputs(project_root, &cs);
             for (dir, names) in listings {
                 let full = if dir == "." {
-                    project_root.to_path_buf()
+                    Ok(project_root.to_path_buf())
                 } else {
-                    project_root.join(&dir)
+                    join_within_root(project_root, &dir)
                 };
-                out.insert(format!("dir:{dir}"), listing_digest(&full, &names));
+                let digest = full.ok().and_then(|full| listing_digest(&full, &names));
+                out.insert(format!("dir:{dir}"), digest);
             }
             for relative in project_files {
-                let digest = file_digest(&project_root.join(&relative));
+                let digest = digest_within(project_root, &relative);
                 out.insert(relative, digest);
             }
         }
         ControlKind::Rust => {
             let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
             for relative in codegraph_resolve::rust_scope::rust_manifest_inputs(&paths) {
-                let digest = file_digest(&project_root.join(&relative));
+                let digest = digest_within(project_root, &relative);
                 out.insert(relative, digest);
             }
         }
         ControlKind::Go => {
             let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
             for relative in codegraph_resolve::context::go_module_inputs(&paths) {
-                let digest = file_digest(&project_root.join(&relative));
+                let digest = digest_within(project_root, &relative);
                 out.insert(relative, digest);
             }
         }
         ControlKind::Python => {
             for relative in codegraph_resolve::frameworks::python::ROOT_DETECTION_FILES {
-                out.insert(
-                    relative.to_string(),
-                    file_digest(&project_root.join(relative)),
-                );
+                out.insert(relative.to_string(), digest_within(project_root, relative));
             }
         }
         ControlKind::Jvm => {
             for relative in jvm_root_files() {
-                out.insert(
-                    relative.to_string(),
-                    file_digest(&project_root.join(relative)),
-                );
+                out.insert(relative.to_string(), digest_within(project_root, relative));
             }
         }
         ControlKind::Php => {
             for relative in php_root_files() {
-                out.insert(
-                    relative.to_string(),
-                    file_digest(&project_root.join(relative)),
-                );
+                out.insert(relative.to_string(), digest_within(project_root, relative));
             }
         }
         ControlKind::Ruby => {
             for relative in codegraph_resolve::frameworks::rails::ROOT_DETECTION_FILES {
-                out.insert(
-                    relative.to_string(),
-                    file_digest(&project_root.join(relative)),
-                );
+                out.insert(relative.to_string(), digest_within(project_root, relative));
             }
         }
         ControlKind::Dotnet => {
             for relative in codegraph_resolve::frameworks::aspnet::ROOT_DETECTION_FILES {
-                out.insert(
-                    relative.to_string(),
-                    file_digest(&project_root.join(relative)),
-                );
+                out.insert(relative.to_string(), digest_within(project_root, relative));
             }
         }
         ControlKind::Swift => {
             for relative in codegraph_resolve::frameworks::swift::ROOT_DETECTION_FILES {
-                out.insert(
-                    relative.to_string(),
-                    file_digest(&project_root.join(relative)),
-                );
+                out.insert(relative.to_string(), digest_within(project_root, relative));
             }
         }
     }
@@ -682,7 +680,8 @@ pub(crate) fn write_marker(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// The indexed files of the kinds in `changed`: what re-resolves whole.
+/// The indexed files of the kinds in `changed`, in stored form: what
+/// re-resolves whole.
 pub(crate) fn files_of(store: &Store, changed: &BTreeSet<ControlKind>) -> Result<Vec<String>> {
     if changed.is_empty() {
         return Ok(Vec::new());
@@ -691,9 +690,10 @@ pub(crate) fn files_of(store: &Store, changed: &BTreeSet<ControlKind>) -> Result
         .all_files()?
         .into_iter()
         .filter(|file| {
-            changed
-                .iter()
-                .any(|kind| kind.reads_from(&file.path, file.language))
+            is_stored_form(&file.path)
+                && changed
+                    .iter()
+                    .any(|kind| kind.reads_from(&file.path, file.language))
         })
         .map(|file| file.path)
         .collect())
@@ -1326,5 +1326,23 @@ mod tests {
         }
         assert!(escapes.is_empty(), "{}", escapes.join("\n"));
         drop(store);
+    }
+
+    /// S1f's second check: a project path a reader builds that leaves the
+    /// root lexically is read as a missing file, though one is there.
+    #[test]
+    fn a_project_path_outside_the_root_is_read_as_missing() {
+        let tree = OutsideTree::new("outside-digest");
+        let root = tree.root();
+        assert!(digest_within(&root, "src/a.ts").is_some());
+        let absolute = tree.base.join("package.json");
+        for relative in [
+            "../package.json",
+            "src/../../package.json",
+            "../outside/package.json",
+            absolute.to_str().unwrap(),
+        ] {
+            assert_eq!(digest_within(&root, relative), None, "{relative}");
+        }
     }
 }
