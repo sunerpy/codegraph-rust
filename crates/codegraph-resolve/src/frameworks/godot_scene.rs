@@ -874,6 +874,78 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A project path as the index stores it: `/`-separated names, none
+    /// empty, `.` or `..`, and no backslash.
+    #[cfg(unix)]
+    fn is_plain_project_path(path: &str) -> bool {
+        !path.is_empty()
+            && path
+                .split('/')
+                .all(|name| !name.is_empty() && name != "." && name != ".." && !name.contains('\\'))
+    }
+
+    /// On Linux and macOS a backslash is an ordinary byte of a name. The
+    /// scene and uid-sidecar walks map every uid to a project path the index
+    /// can store: a name holding a backslash is skipped, never read as a
+    /// path that leaves the root, names it absolutely or aliases another.
+    #[cfg(unix)]
+    #[test]
+    fn uid_walks_map_only_to_paths_the_index_can_store() {
+        let dir = temp_dir("unstorable");
+        let rooted = format!("{}\\x", dir.to_string_lossy().replace('/', "\\"));
+        std::fs::create_dir_all(dir.join("Scenes")).unwrap();
+        std::fs::write(
+            dir.join("Scenes/menu.tscn"),
+            "[gd_scene format=3 uid=\"uid://menu\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("player.gd.uid"), "uid://player\n").unwrap();
+        for (index, decoy) in [
+            "..\\outside\\main".to_string(),
+            "a\\..\\..\\outside\\main".to_string(),
+            rooted,
+            ".\\alias".to_string(),
+            "d\\/inner".to_string(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let scene = dir.join(format!("{decoy}.tscn"));
+            std::fs::create_dir_all(scene.parent().unwrap()).unwrap();
+            std::fs::write(
+                &scene,
+                format!("[gd_scene format=3 uid=\"uid://scene{index}\"]\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(format!("{decoy}.gd.uid")),
+                format!("uid://script{index}\n"),
+            )
+            .unwrap();
+        }
+
+        let scenes = scene_uid_map(&dir.to_string_lossy());
+        let scripts = gd_uid_sidecar_map(&dir.to_string_lossy());
+        std::fs::remove_dir_all(&dir).ok();
+        let unstorable = scenes
+            .iter()
+            .chain(&scripts)
+            .filter(|(_, path)| !is_plain_project_path(path))
+            .collect::<Vec<_>>();
+        assert!(
+            unstorable.is_empty(),
+            "uids mapped to paths the index cannot store: {unstorable:?}"
+        );
+        assert_eq!(
+            scenes.get("uid://menu").map(String::as_str),
+            Some("Scenes/menu.tscn")
+        );
+        assert_eq!(
+            scripts.get("uid://player").map(String::as_str),
+            Some("player.gd")
+        );
+    }
+
     #[test]
     fn gd_uid_sidecar_map_unknown_uid_absent() {
         let dir = temp_dir("sidecar-empty");
