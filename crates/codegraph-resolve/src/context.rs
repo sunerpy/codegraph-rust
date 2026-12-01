@@ -551,9 +551,12 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         if c.file_cache.has(&file_path.to_string()) {
             return c.file_cache.get(file_path).flatten();
         }
-        let full_path = Path::new(&self.project_root).join(file_path);
+        // A stored row or a candidate that leaves the root lexically is not
+        // read (S1f): a swapped-in index names any path it likes.
         let content: Option<Arc<str>> =
-            read_source_file(&full_path, file_path, self.max_file_size).map(Arc::from);
+            pathutil::lexical_path_within_root(&self.project_root, file_path)
+                .and_then(|full_path| read_source_file(&full_path, file_path, self.max_file_size))
+                .map(Arc::from);
         c.file_cache.set(file_path.to_string(), content.clone());
         content
     }
@@ -566,7 +569,7 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     /// as it caches it, in `files`' order, and a file that does not match is
     /// not kept, so a batch is all the text held at once.
     fn files_containing(&self, files: &[String], needles: &[&str]) -> Vec<String> {
-        let root = Path::new(&self.project_root);
+        let root = self.project_root.as_str();
         let max_file_size = self.max_file_size;
         let mut matches = Vec::new();
         for batch in files.chunks(FILES_CONTAINING_BATCH) {
@@ -587,7 +590,9 @@ impl ResolutionContext for StoreResolutionContext<'_> {
                 .map(|(file, cached)| match cached {
                     Some(content) => (content, true),
                     None => (
-                        read_source_file(&root.join(file), file, max_file_size).map(Arc::from),
+                        pathutil::lexical_path_within_root(root, file)
+                            .and_then(|full| read_source_file(&full, file, max_file_size))
+                            .map(Arc::from),
                         false,
                     ),
                 })
@@ -628,6 +633,10 @@ impl ResolutionContext for StoreResolutionContext<'_> {
 
     fn get_project_root(&self) -> &str {
         &self.project_root
+    }
+
+    fn max_file_size(&self) -> u64 {
+        self.max_file_size
     }
 
     fn get_all_files(&self) -> Vec<String> {
@@ -1304,7 +1313,7 @@ fn load_go_module_in(project_root: &str, dir: &str) -> Option<GoModule> {
         format!("{dir}/go.mod")
     };
     let text = codegraph_core::source_file::read_regular_to_string(
-        std::path::Path::new(&pathutil::resolve(project_root, &relative)),
+        &pathutil::lexical_path_within_root(project_root, &relative)?,
         codegraph_core::source_file::CONFIG_READ_LIMIT,
     )
     .ok()?;
@@ -1846,6 +1855,60 @@ mod tests {
         assert!(ctx.get_all_files().contains(&"known.ts".to_string()));
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&outside).ok();
+    }
+
+    /// The paths a read can be asked for that leave `root` lexically, each
+    /// naming a readable `secret.ts` beside the project.
+    fn escaping_paths(root: &std::path::Path, outside: &std::path::Path) -> Vec<String> {
+        let name = outside.file_name().unwrap().to_string_lossy();
+        vec![
+            format!("../{name}/secret.ts"),
+            format!("a/../../{name}/secret.ts"),
+            outside.join("secret.ts").to_string_lossy().into_owned(),
+            format!(
+                "../{}/../{name}/secret.ts",
+                root.file_name().unwrap().to_string_lossy()
+            ),
+        ]
+    }
+
+    /// S1f: a stored row or a resolution candidate that leaves the project
+    /// root lexically is never read, through `read_file_shared` or through
+    /// `files_containing`, though a readable file sits at that path; a file
+    /// inside the root is read as before.
+    #[test]
+    fn reads_never_leave_the_project_root() {
+        let root = temp_root("outside-read");
+        let outside = root.parent().unwrap().join(format!(
+            "outside-{}",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("secret.ts"),
+            "export const s = 'S1F_SENTINEL';\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("inside.ts"), "export const i = 'S1F_SENTINEL';\n").unwrap();
+        let store = open_store(&root);
+        let escapes = escaping_paths(&root, &outside);
+
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        let read: Vec<&String> = escapes
+            .iter()
+            .filter(|path| ctx.read_file_shared(path).is_some() || ctx.read_file(path).is_some())
+            .collect();
+        let fresh = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        let mut files = escapes.clone();
+        files.push("inside.ts".to_string());
+        let matched = fresh.files_containing(&files, &["S1F_SENTINEL"]);
+        let inside = fresh.read_file("inside.ts");
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+
+        assert!(read.is_empty(), "read outside the root: {read:?}");
+        assert_eq!(matched, ["inside.ts"]);
+        assert!(inside.is_some_and(|text| text.contains("S1F_SENTINEL")));
     }
 
     /// W7-19a: `files_containing` keeps `files`' order across batches,

@@ -75,7 +75,7 @@ index from the states it accepts (current, building, outdated, uninitialized).
 | `kind`                                                | TEXT not null     | serialized `NodeKind`                        |
 | `name`                                                | TEXT not null     | display/local name                           |
 | `qualified_name`                                      | TEXT not null     | language/container-qualified name            |
-| `file_path`                                           | TEXT not null     | project-relative `/` path                    |
+| `file_path`                                           | TEXT not null     | stored-form project-relative path            |
 | `language`                                            | TEXT not null     | serialized `Language`                        |
 | `start_line`, `end_line`                              | INTEGER not null  | 1-based source lines                         |
 | `start_column`, `end_column`                          | INTEGER not null  | extractor columns                            |
@@ -211,7 +211,7 @@ removes repeat-pass duplicates, including coordinate-less edges.
 
 | Column                      | Type                       | Contract                                        |
 | --------------------------- | -------------------------- | ----------------------------------------------- |
-| `path`                      | TEXT primary key           | project-relative path                           |
+| `path`                      | TEXT primary key           | stored-form project-relative path               |
 | `content_hash`              | TEXT not null              | full SHA-256 content digest                     |
 | `language`                  | TEXT not null              | serialized language ID                          |
 | `size`                      | INTEGER not null           | bytes                                           |
@@ -219,6 +219,15 @@ removes repeat-pass duplicates, including coordinate-less edges.
 | `node_count`                | INTEGER default 0          | extracted nodes for the file                    |
 | `errors`                    | TEXT nullable              | JSON array of extraction errors                 |
 | `generated`                 | INTEGER not null default 0 | path/header generated-file signal (migration 8) |
+
+`files.path` and `nodes.file_path` hold a path in **stored form**: the segments
+of a project-relative path joined by `/`, each a stored name. A stored name is
+valid Unicode, is not empty, `.` or `..`, and contains no `/`, NUL or backslash,
+and on Windows no `:`. A stored-form path is never absolute, never has a leading
+`./`, an empty segment or a `..` segment, and so never leaves the project root
+lexically. Indexing skips a file or directory whose name is not a stored name
+instead of translating it, and readers treat a row that is not in stored form as
+unreadable ([`architecture.md`](architecture.md#discovery-and-extraction)).
 
 Migration 8 deliberately does not read source to backfill `generated`; older rows
 remain zero until re-extraction. Readers combine the stored flag with compatible

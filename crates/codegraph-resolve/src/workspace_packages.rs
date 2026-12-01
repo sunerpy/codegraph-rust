@@ -64,7 +64,8 @@ pub fn workspace_inputs(project_root: &str) -> Vec<WorkspaceInput> {
 }
 
 /// The member directory names a glob's base `dir` lists: its directories,
-/// but no dot directory and no `node_modules`, sorted.
+/// but no dot directory, no `node_modules` and no name the index cannot
+/// store (S1b-6), sorted.
 pub fn member_listing(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -72,7 +73,11 @@ pub fn member_listing(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = entries
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter_map(|entry| {
+            codegraph_core::project_path::stored_name(&entry.file_name())
+                .ok()
+                .map(str::to_string)
+        })
         .filter(|name| !name.starts_with('.') && name != "node_modules")
         .collect();
     names.sort();
@@ -193,7 +198,11 @@ fn collect_ohpm_file_deps_within(project_root: &Path, budget: usize) -> BTreeMap
         let mut entries: Vec<(String, std::fs::FileType)> = entries
             .flatten()
             .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
+                // A name the index cannot store is skipped, as the scan
+                // skips it (S1b-6).
+                let name = codegraph_core::project_path::stored_name(&entry.file_name())
+                    .ok()?
+                    .to_string();
                 Some((name, entry.file_type().ok()?))
             })
             .collect();
@@ -1013,5 +1022,39 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// On Linux and macOS a backslash is an ordinary byte of a name. The
+    /// member listing and the ohpm walk skip a directory whose name the index
+    /// cannot store, as the scan does, rather than read it as a path.
+    #[cfg(unix)]
+    #[test]
+    fn walks_skip_names_the_index_cannot_store() {
+        let root = temp_dir("unstorable");
+        std::fs::create_dir_all(root.join("packages/ui")).unwrap();
+        std::fs::create_dir_all(root.join("packages/a\\b")).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let lossy = std::ffi::OsStr::from_bytes(b"bad\xff");
+            std::fs::create_dir_all(root.join("packages").join(lossy)).unwrap();
+        }
+        write(
+            &root,
+            "app/oh-package.json5",
+            "{ \"dependencies\": { \"kept\": \"file:./kept\" } }",
+        );
+        write(
+            &root,
+            "x\\..\\app/oh-package.json5",
+            "{ \"dependencies\": { \"aliased\": \"file:./lib\" } }",
+        );
+        let listing = member_listing(&root.join("packages"));
+        let ws = load_workspace_packages(root.to_str().unwrap());
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(listing, ["ui"]);
+        let ws = ws.expect("one member");
+        assert_eq!(ws.by_name.get("kept"), Some(&"app/kept".to_string()));
+        assert_eq!(ws.by_name.get("aliased"), None, "{ws:?}");
     }
 }

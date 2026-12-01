@@ -28,9 +28,10 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use codegraph_core::project_path::join_within_root;
 use codegraph_core::types::Language;
 use codegraph_extract::embedded::shopify::{
     SHOPIFY_THEME_FOLDERS, is_shopify_json_folder, is_shopify_marker_folder, is_shopify_theme,
@@ -96,6 +97,23 @@ fn read_roots(store: &Store, key: &str) -> Result<Option<BTreeSet<String>>> {
         .and_then(|value| serde_json::from_str(&value).ok()))
 }
 
+/// Whether the project path `relative` exists under `project_root`; `false`,
+/// with nothing probed, for one that leaves the root lexically (S1f): the
+/// paths come from stored rows and the theme row.
+fn exists_within(project_root: &Path, relative: &str) -> bool {
+    join_within_root(project_root, relative).is_ok_and(|path| path.exists())
+}
+
+/// The directory `dir` (project-relative, `""` for the root) under
+/// `project_root`; `None` for one that leaves the root lexically (S1f).
+fn dir_within(project_root: &Path, dir: &str) -> Option<PathBuf> {
+    if dir.is_empty() {
+        Some(project_root.to_path_buf())
+    } else {
+        join_within_root(project_root, dir).ok()
+    }
+}
+
 /// The theme roots `paths` sit in, read from disk under `project_root`
 /// (each path probed once). A marker sits in a theme folder of the theme it
 /// marks, so its own path names that theme while it is there.
@@ -108,7 +126,7 @@ fn theme_roots_of<'p>(
         if let Some(&hit) = probed.borrow().get(relative) {
             return hit;
         }
-        let found = project_root.join(relative).exists();
+        let found = exists_within(project_root, relative);
         probed.borrow_mut().insert(relative.to_string(), found);
         found
     };
@@ -170,7 +188,7 @@ fn is_under(path: &str, theme: &str) -> bool {
 /// The `templates/` and `sections/` folders (in any case) the directory
 /// `theme` holds on disk, project-relative, never through a symlink.
 pub(crate) fn json_folders_of(project_root: &Path, theme: &str) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(project_root.join(theme)) else {
+    let Some(Ok(entries)) = dir_within(project_root, theme).map(std::fs::read_dir) else {
         return Vec::new();
     };
     let mut folders: Vec<String> = entries
@@ -199,7 +217,7 @@ pub(crate) fn a_recorded_theme_lost_its_marker(store: &Store, project_root: &Pat
     };
     Ok(roots
         .iter()
-        .any(|theme| !is_shopify_theme(theme, &|path| project_root.join(path).exists())))
+        .any(|theme| !is_shopify_theme(theme, &|path| exists_within(project_root, path))))
 }
 
 /// Whether git ignoring `entry` (project-relative, a directory written with
@@ -240,7 +258,7 @@ fn is_json_of_theme(path: &str, theme: &str) -> bool {
 /// The JSON files on disk under `dir` (project-relative), its subdirectories
 /// included, never through a symlink.
 fn json_files_under(project_root: &Path, dir: &str, out: &mut BTreeSet<String>) {
-    let Ok(entries) = std::fs::read_dir(project_root.join(dir)) else {
+    let Some(Ok(entries)) = dir_within(project_root, dir).map(std::fs::read_dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -378,5 +396,39 @@ mod tests {
         assert!(is_under("shop/sections/a.liquid", "shop"));
         assert!(!is_under("shopping/sections/a.liquid", "shop"));
         assert!(is_under("sections/a.liquid", ""));
+    }
+
+    /// S1f: a theme root a swapped-in database's row names outside the
+    /// project leads the theme lane to list no folder outside it.
+    #[test]
+    fn a_recorded_theme_root_outside_the_root_lists_nothing() {
+        let base = std::env::temp_dir().join(format!(
+            "codegraph-theme-outside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("repo");
+        std::fs::create_dir_all(root.join("shop/templates")).unwrap();
+        std::fs::create_dir_all(base.join("outside/templates")).unwrap();
+        std::fs::create_dir_all(base.join("outside/layout")).unwrap();
+        std::fs::write(base.join("outside/templates/page.json"), "{}").unwrap();
+        std::fs::write(base.join("outside/layout/theme.liquid"), "").unwrap();
+        let absolute = base.join("outside").to_string_lossy().replace('\\', "/");
+        let store = Store::open(&base.join("index.db")).unwrap();
+        let recorded = BTreeSet::from(["../outside".to_string(), absolute.clone()]);
+        write_row_of(&store, &recorded).unwrap();
+        let refresh = theme_refresh(&store, &root, [], false).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(refresh.moved, recorded);
+        let outside: Vec<&String> = refresh
+            .json_paths
+            .iter()
+            .filter(|path| codegraph_core::project_path::check_within_root(path).is_err())
+            .collect();
+        assert!(outside.is_empty(), "{outside:?}");
     }
 }

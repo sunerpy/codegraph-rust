@@ -11,7 +11,8 @@
 //!
 //! A link is never followed to the project root or one of its ancestors (that
 //! would rescan the project, or the tree above it, under an alias), nor into
-//! the canonical `.git` or a reserved index root. A target that cannot be
+//! the canonical `.git` or a reserved index root, nor (on Unix) into the
+//! pseudo filesystems `/proc`, `/sys` and `/dev`. A target that cannot be
 //! canonicalized or read is skipped like a broken link, so a stray link never
 //! fails an index.
 
@@ -19,6 +20,28 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// The pseudo filesystems no link may lead into: their files are process and
+/// kernel state (`/proc/self/environ`), not source. One that holds the project
+/// root itself is left out, or nothing under the root could be scanned. Those
+/// that do not exist (`/proc` and `/sys` on macOS) are dropped by
+/// [`LinkWalk::new`].
+pub(crate) fn pseudo_filesystems_beside(root: &Path) -> Vec<PathBuf> {
+    if !cfg!(unix) {
+        return Vec::new();
+    }
+    let canonical_root = fs::canonicalize(root).ok();
+    ["/proc", "/sys", "/dev"]
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|prefix| {
+            let prefix = fs::canonicalize(prefix).unwrap_or_else(|_| prefix.clone());
+            !canonical_root
+                .as_ref()
+                .is_some_and(|root| root.starts_with(&prefix))
+        })
+        .collect()
+}
 
 /// A symlinked directory to scan next, already recorded as scanned.
 pub(crate) struct LinkedDir<T> {

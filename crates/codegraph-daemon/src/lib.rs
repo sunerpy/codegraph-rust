@@ -1031,6 +1031,9 @@ fn spawn_catch_up(
     thread::spawn(move || {
         match codegraph_watch::sync_project_once_cancellable(&root, &cancel) {
             Ok(outcome) => {
+                if let Some(notice) = outcome.unstorable_notice() {
+                    warn!("daemon catch-up sync {notice}");
+                }
                 let changed = outcome.files_reindexed + outcome.files_removed;
                 if changed > 0 {
                     info!(

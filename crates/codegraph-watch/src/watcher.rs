@@ -1872,6 +1872,11 @@ fn event_loop(ctx: EventLoopCtx) {
                     if let Some(relative) = runtime_scope.policy.normalize_relative(&path) {
                         let is_control = control_files.classify(&relative, &mut control_changes);
                         normalized.push((path, relative, is_control));
+                    } else if path.starts_with(&project_root) && path != project_root {
+                        tracing::debug!(
+                            path = ?path,
+                            "watcher skipped a path whose name the index cannot store exactly"
+                        );
                     }
                 }
 
@@ -2268,6 +2273,9 @@ fn event_loop(ctx: EventLoopCtx) {
                         }
                         if let Some(paths) = &outcome.control_paths {
                             control_paths.clone_from(paths);
+                        }
+                        if let Some(notice) = outcome.unstorable_notice() {
+                            tracing::debug!("watcher sync {notice}");
                         }
                         // Preserve the event batch independently of actual DB
                         // mutations. Startup catch-up can win the writer lease and

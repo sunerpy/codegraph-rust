@@ -123,6 +123,39 @@ File parsing can run in parallel because each input is independent. Persistence
 and later resolution restore stable order before output; scheduler completion
 order is never a graph contract.
 
+Every path the index stores is in **stored form**: a project-relative path whose
+segments are joined by `/`, each a stored name. A stored name is valid Unicode,
+is not empty, `.` or `..`, and contains no `/`, NUL or backslash, and on Windows
+no `:` ([`data-model.md`](data-model.md#files)). The rule lives in
+`codegraph_core::project_path`, beside the lexical `check_within_root` and
+`join_within_root`, which refuse a path with a parent, root or prefix
+component. The scan, scope membership, the watcher's path normalization,
+the git fast path of `status`, the extraction entry point and the Godot uid
+walks accept stored names only. A directory entry whose name is not one is
+skipped before any other decision: it is not stored, followed or descended
+into, and the CLI names it in a warning
+([`cli.md`](cli.md#live-file-watch)). The spelling of an ordinary path is
+unchanged. On Linux and macOS the scan also does not follow a link into
+`/proc`, `/sys` or `/dev`, unless the project root itself lies under one.
+
+A reader that opens a file named by a stored row checks the row first, since a
+database is not proof of its own contents. The watch lanes read through
+`read_stored_source`, which refuses a path that is not in stored form without
+touching the filesystem. Resolution readers fold the path lexically inside the
+root and read nothing outside it. Godot's dangling-reference probe and the
+dead-code source reader prove lexical containment before any probe, so a
+reference that leads outside the root is reported dangling rather than probed.
+The control-input rows a sync compares are computed from the stored rows in
+stored form only, and each project path they digest or list passes
+`join_within_root` first. The git fast path's record, the dependent and
+binding lanes of a sync, and the Shopify theme lane check a stored row or a
+recorded theme root the same way before they stat or list it. A row that fails
+is read as unreadable. On Linux, the handle check every
+reader shares also refuses an opened file on a pseudo filesystem (procfs,
+sysfs, debugfs, cgroup and similar) before reading a byte. Serving source to a client adds a check
+through the links on disk
+([`mcp.md`](mcp.md#source-outside-the-project-root)).
+
 ### Storage
 
 `codegraph-store` owns a project-local SQLite database with FTS5. Fresh databases
@@ -151,13 +184,18 @@ project or its index directory supplies. Source files go through
 Both families refuse a FIFO, device, socket or directory from its `stat`
 without opening it, open without waiting (on Unix with `O_NONBLOCK` and
 `O_NOCTTY`, plus `O_NOFOLLOW` for the second family), and check the opened
-handle again, so an entry replaced in between is refused as well. On Windows the
-no-follow reader also refuses a reparse point. A read that would wait fails
+handle again, so an entry replaced in between is refused as well. On Linux
+that handle check, which `read_source_file` shares, also refuses a file on a
+pseudo filesystem (`fstatfs`), so no reader returns content from procfs or
+sysfs, links followed or not. On Windows the no-follow reader also refuses a
+reparse point. A read that would wait fails
 instead. No reader returns more than its limit, whatever size the file reports:
 reaching the limit plus one byte is an error. A reader that already had a limit
 keeps it; one that had none uses `CONFIG_READ_LIMIT` (4 MiB) for a project input
 or configuration file and `STATE_READ_LIMIT` (64 KiB) for a state file. Godot
-scenes and their `.gd.uid` sidecars are still read without a limit. Each caller
+scenes and their `.gd.uid` sidecars are read under the project's
+`indexing.max_file_size`, the limit they are extracted under as source files,
+so one larger than that stays out of the uid maps. Each caller
 keeps its decoding: strict UTF-8 stays strict, and lossy stays lossy.
 
 A project input that cannot be read this way counts as absent, as a missing one

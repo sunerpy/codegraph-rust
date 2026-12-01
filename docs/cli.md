@@ -142,6 +142,12 @@ also remain literal, while `C:\repo\src\main.rs:42` is unambiguous. CLI file mod
 uses the selector directly; MCP callers can override its offset and limit as
 described in [`mcp.md`](mcp.md).
 
+`node` serves no source of a stored file that lies outside the project root,
+lexically or through a link: the file view is one `not served` line and the
+symbol view keeps the location and trail but gives no code, signature or
+docstring. `explore` leaves such a file out. See
+[Source outside the project root](mcp.md#source-outside-the-project-root).
+
 Case-insensitive exact-name search probes seek through `idx_nodes_lower_name`
 rather than scanning `nodes`. Explore separately supplements its context seeds
 with camelCase/snake-case segments, including Variable and Constant definitions.
@@ -493,7 +499,9 @@ How the answer is built:
   freshness check `codegraph node` uses: a file changed since the last sync
   gives no block, never one cut at the indexed lines, and a `warning:` line on
   stderr names it. A YAML or properties key gives its key alone, never the
-  value on its line.
+  value on its line. A symbol in a file outside the project root gives no
+  block, not even a key, and a `warning:` line on stderr names it
+  ([Source outside the project root](mcp.md#source-outside-the-project-root)).
 - **Call paths:** chains of three to six symbols along the `calls` edges
   between kept nodes that pass through at least two entry points, three at
   most. A hop a synthesis pass bridged reads
@@ -1274,7 +1282,9 @@ indexed once, under the path that reaches it through the fewest symlinks; a tie
 goes to the alphabetically first path. So a real directory always wins over a
 link to it, and of two links to one target the first path wins. A link is not
 followed to the project root or a directory above it, into the project's `.git`
-or index root, or to a target that is missing or unreadable. Ignore rules judge
+or index root, or to a target that is missing or unreadable. On Linux and macOS
+it is not followed into `/proc`, `/sys` or `/dev` either, unless the project
+itself lies under that directory. Ignore rules judge
 a link at its own path, so a link named `node_modules` is skipped like the
 directory. Each full index records the links it followed. A later `sync` re-reads
 every file behind a link that is new or now points elsewhere, even when the size
@@ -1285,6 +1295,17 @@ schedules one full reconcile. An edit to a file that a file symlink points at
 also re-indexes the symlink. One exception is not watched: a file symlink whose
 target lies outside every indexed directory. Edits to that target are picked
 up by the next full `sync`.
+
+A file or directory whose name the index cannot store exactly is skipped: a
+name with a backslash, a name that is not valid UTF-8, or on Windows a name with
+`:`. Indexing does not store it, follow it as a link or descend into it, the
+watcher ignores its events, and `status` does not report it as pending. `init`,
+`index` and `sync` print one line on stderr,
+`warning: skipped N path(s) whose names CodeGraph cannot store exactly (a backslash, or not valid UTF-8): …`,
+listing at most five of the paths with control characters escaped. `--quiet`
+leaves it out, and stdout, `--json` included, does not change. A catch-up sync
+in the daemon or in `serve` logs the same text as a warning; the watcher and
+`status` log it at debug level.
 
 This keeps the total watch count well inside the OS inotify limit on large trees
 and makes daemon startup fast. A directory that arrives whole, created, moved or
@@ -1610,7 +1631,14 @@ symbols stay quiet even when the grammar tree contains recoverable error nodes.
 A file over `indexing.max_file_size` (1 MiB by default) is recorded without
 being read: no symbols, a `File exceeds max size` error, and a size stamp in
 place of its content hash, so a same-size rewrite is not a change while crossing
-the limit in either direction is. A `.ts` file whose head is an MPEG transport
+the limit in either direction is. The setting has a ceiling of 16 MiB
+(16777216 bytes). A larger value in the project's `config.toml`, a `--config`
+file or `APP_CONFIG` is clamped to the ceiling, and a warning names the file and
+the configured value. A Godot scene or `.gd.uid` sidecar over the limit is not
+read for its `uid://` handle either, so a `uid://` reference to it resolves as
+an unknown uid. On Linux, a file that resolves into a pseudo filesystem
+such as procfs or sysfs is treated as unreadable: none of its content is read
+or stored. A `.ts` file whose head is an MPEG transport
 stream is video rather than TypeScript: it is neither indexed nor counted, and a
 tracked file that turns into one leaves the index. Bytes that are not valid
 UTF-8 are decoded with U+FFFD replacements, so a Latin-1 or binary source file

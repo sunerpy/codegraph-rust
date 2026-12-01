@@ -284,6 +284,28 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-01 — #527 PORTED: served source stays inside the project root; stored-form paths KEEP-RUST
+
+Upstream issue [#527](https://github.com/colbymchenry/codegraph/issues/527) was
+fixed by `7fd8b4c1` (#724): path validation resolves symlinks, so a read outside
+the project root is refused. This change ports both halves and adds a stricter
+intake rule. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| #527 lexical half | **PORT** | `7fd8b4c1` refuses a path that leaves the root before it is read | `codegraph_core::project_path::{check_within_root, join_within_root}`, called first by the one source probe `CodeGraphEngine::project_source` | no graph or schema change; a refused file's view is an `isError: false` result with a `not served` note ([`mcp.md`](../mcp.md#source-outside-the-project-root)) | `codegraph-mcp` lib `outside_root` tests; `crates/codegraph-mcp/tests/outside_root_mcp.rs`; `crates/codegraph-cli/tests/outside_root_serving.rs` |
+| #527 realpath half | **PORT** | `7fd8b4c1` compares the symlink-resolved path with the root | `crates/codegraph-mcp/src/outside_root.rs`: the canonical path is compared component by component with the root canonicalized when the engine opens | same as above; a file reached through a link out of the root keeps its stored rows and list results, and its source is not served | the same tests, including a root reached through a link |
+| stored-form intake | **KEEP-RUST** | upstream stores a name as found and blocks the read later | the scan, scope membership, watcher, git fast path, extraction entry and Godot uid walks accept stored names only; a name with a backslash or one that is not valid UTF-8 is skipped with a CLI warning, not translated | extraction version 23 → 24 ([`equivalence.md`](../equivalence.md#v0562-regeneration-log)); `files.path` and `nodes.file_path` are stored form ([`data-model.md`](../data-model.md#files)) | `crates/codegraph-cli/tests/intake_containment.rs`; `crates/codegraph-cli/tests/upgrade_from_v056.rs`; the literal-name cases of `crates/codegraph-cli/tests/sync_convergence` |
+
+The rule is stricter than upstream's: a path that cannot be stored exactly never
+enters the index, so no later reader has to translate it. #935's link following
+is unchanged. Files behind an in-project link to an outside directory stay
+indexed, and only their source bodies and file views are not served. The same
+change reads Godot scenes and `.gd.uid` sidecars under the clamped
+`indexing.max_file_size` rather than without a limit, as the entry below
+records them, and every reader in `source_file` refuses a file on a pseudo
+filesystem once opened.
+
 ### 2026-12-01 — `329dd12f` (#3215) and `3ee59947` (#3180) PARTIAL: project files read only from regular files
 
 Both commits are on colby `main` after the last discovery boundary

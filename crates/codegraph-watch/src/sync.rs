@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,7 +9,8 @@ use codegraph_core::IndexPaths;
 use codegraph_core::config::Config;
 use codegraph_core::generated_header::{detect_generated_file, is_minifiable_script};
 use codegraph_core::node_id::hash_content;
-use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_to_string};
+use codegraph_core::project_path::is_stored_form;
+use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_to_string, read_stored_source};
 use codegraph_core::types::{FileRecord, Language, Node, NodeKind};
 use codegraph_extract::{
     ExtensionOverrides, ExtractOptions, SourceText, detect_language_of, extract_file_with_options,
@@ -127,6 +126,25 @@ pub struct SyncOutcome {
     /// What the synthesis stage did, when this sync ran it: which steps ran
     /// and how many kept their recorded output (W9-00 row 27).
     pub synthesis: Option<Box<codegraph_resolve::synthesis::StageStats>>,
+    /// Root-relative entries this sync's scan skipped because the index cannot
+    /// store their names exactly, sorted (S1b-8). Empty for a sync that did not
+    /// scan. Only reported, by the caller: the CLI on stderr, the daemon and a
+    /// catch-up sync as a warning, the watcher at debug level. Boxed, and
+    /// `None` when there are none, so the outcome stays small.
+    pub unstorable: Option<Box<Vec<PathBuf>>>,
+}
+
+impl SyncOutcome {
+    /// Records the entries the scan skipped ([`Self::unstorable`]).
+    pub(crate) fn set_unstorable(&mut self, unstorable: Vec<PathBuf>) {
+        self.unstorable = (!unstorable.is_empty()).then(|| Box::new(unstorable));
+    }
+
+    /// The one-line hint for [`Self::unstorable`], or `None` when the scan
+    /// skipped no name ([`codegraph_extract::unstorable_notice`]).
+    pub fn unstorable_notice(&self) -> Option<String> {
+        codegraph_extract::unstorable_notice(self.unstorable.as_deref().map_or(&[], Vec::as_slice))
+    }
 }
 
 /// The largest change log a sync keeps (W9-00 row 27): past it the sync
@@ -311,6 +329,10 @@ fn full_inventory(
     scope: &ProjectScope,
 ) -> Result<PendingChanges> {
     let scan = codegraph_extract::engine::scan_project_with_stats(project_root, &scope.options)?;
+    // A status read only notes the skipped names; init and sync report them.
+    if let Some(notice) = codegraph_extract::unstorable_notice(&scan.unstorable) {
+        tracing::debug!("{notice}");
+    }
     // A path reached through a new, retargeted or unrecorded link is re-read:
     // its stored stat may describe a different file (#935).
     let rehash = RehashUnder::for_scan(store, &scan.links)?;
@@ -325,6 +347,11 @@ fn full_inventory(
     let max_file_size = scope.options.max_file_size;
     let mut pending = PendingChanges::default();
     for relative in on_disk {
+        // The scan yields stored forms only (S1b-1).
+        debug_assert!(
+            codegraph_core::project_path::is_stored_form(&relative),
+            "scan produced {relative:?}"
+        );
         let full = project_root.join(&relative);
         let Some(stored) = tracked.get(&relative) else {
             // An untracked video clip named `.ts` is not source sync would add.
@@ -455,7 +482,7 @@ fn sync_project_once_with_scope(
             candidates.extend(absent);
             timings.scan = started.elapsed();
 
-            let outcome = sync_paths_with_store(
+            let mut outcome = sync_paths_with_store(
                 &mut store,
                 project_root,
                 candidates,
@@ -468,6 +495,7 @@ fn sync_project_once_with_scope(
                 on_progress,
                 &mut timings,
             )?;
+            outcome.set_unstorable(scan.unstorable);
             let mut tail = Lap::now();
             record_followed_links(&store, &scan.links)?;
             if let Some(capture) = git_capture {
@@ -598,7 +626,8 @@ impl ProjectScope {
         let framework = FrameworkExtractionContext::new(
             project_root.to_string_lossy().into_owned(),
             GodotDslConfig::load_for_paths(paths),
-        );
+        )
+        .with_max_file_size(config.indexing.max_file_size);
         Ok(Self {
             options: ExtractOptions::for_project(&config, extensions),
             framework,
@@ -2513,6 +2542,8 @@ fn binding_lane_sites(
     for (importer, sites) in bindings {
         if reindexed.contains(importer)
             || dependent_fallbacks.contains(importer)
+            // A stored row outside the root is never probed (S1f).
+            || !is_stored_form(importer)
             || !project_root.join(importer).exists()
         {
             continue;
@@ -2614,7 +2645,8 @@ fn refresh_dependent_refs(
     let dependents = dependents
         .into_iter()
         .filter(|relative| !already_reindexed.contains(relative))
-        .filter(|relative| project_root.join(relative).exists())
+        // A stored row outside the root is never probed (S1f).
+        .filter(|relative| is_stored_form(relative) && project_root.join(relative).exists())
         .collect::<Vec<_>>();
     // An unchanged dependent's stored references are its last extraction's
     // while the marker holds (W5-09e), unless a framework's extraction of it
@@ -2871,8 +2903,27 @@ fn sync_one(
         return Ok(false);
     }
 
-    let (metadata, source) = read_source_file(&full, relative, scope.options.max_file_size)
-        .with_context(|| format!("read {}", full.display()))?;
+    let (metadata, source) =
+        match read_stored_source(project_root, relative, scope.options.max_file_size) {
+            Ok(read) => read,
+            // Not a regular file once opened, or one on a kernel pseudo
+            // filesystem a link leads into: not source, like a path that is
+            // no regular file at all above. The scan never admits such a link,
+            // so a fresh index holds no row for it either.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                return remove_tracked_file(
+                    store,
+                    relative,
+                    outcome,
+                    dependent_sites,
+                    dependent_fallbacks,
+                    changed_names,
+                );
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("read {}", full.display()));
+            }
+        };
     // A file that became a video clip named `.ts` is no longer source: it leaves
     // the index like a deletion, and an untracked one is ignored (#1910).
     let Some(hash_input) = source.hash_input() else {
@@ -3225,7 +3276,11 @@ fn note_python_fixture_readers(
             for value in &change.old_plugins {
                 plugged.extend(quoted_module_files(value));
             }
-            if let Ok(text) = read_regular_to_string(&project_root.join(file), CONFIG_READ_LIMIT) {
+            // A stored row outside the root is never read (S1f).
+            if is_stored_form(file)
+                && let Ok(text) =
+                    read_regular_to_string(&project_root.join(file), CONFIG_READ_LIMIT)
+            {
                 plugged.extend(conftest_plugged_modules(&text));
             }
             if !plugged.is_empty() {
@@ -3274,10 +3329,15 @@ fn note_python_fixture_readers(
                     .iter()
                     .filter(|path| is_conftest(path))
                     .map(|path| {
-                        let plugged =
-                            read_regular_to_string(&project_root.join(path), CONFIG_READ_LIMIT)
-                                .map(|text| conftest_plugged_modules(&text))
-                                .unwrap_or_default();
+                        // A stored row outside the root is never read (S1f).
+                        let plugged = is_stored_form(path)
+                            .then(|| {
+                                read_regular_to_string(&project_root.join(path), CONFIG_READ_LIMIT)
+                                    .ok()
+                            })
+                            .flatten()
+                            .map(|text| conftest_plugged_modules(&text))
+                            .unwrap_or_default();
                         (path.clone(), plugged)
                     })
                     .collect();
@@ -3390,8 +3450,15 @@ fn note_python_global_readers(
                     continue;
                 };
                 let source = sources.entry(found.file_path.clone()).or_insert_with(|| {
-                    read_regular_to_string(&project_root.join(&found.file_path), CONFIG_READ_LIMIT)
-                        .ok()
+                    is_stored_form(&found.file_path)
+                        .then(|| {
+                            read_regular_to_string(
+                                &project_root.join(&found.file_path),
+                                CONFIG_READ_LIMIT,
+                            )
+                            .ok()
+                        })
+                        .flatten()
                 });
                 let before = source.as_deref().and_then(|source| {
                     let line = source

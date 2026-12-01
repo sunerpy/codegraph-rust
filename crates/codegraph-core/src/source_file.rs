@@ -2,7 +2,9 @@
 //! (upstream v1.6.1 `file-limits.ts` and `grammars.ts`, #1910): never more than
 //! the size limit plus one byte, with a size stamp standing in for a file over
 //! it, and an MPEG transport stream named `.ts` recognised as video rather than
-//! TypeScript before anything parses it.
+//! TypeScript before anything parses it. The limit never exceeds
+//! [`MAX_FILE_SIZE_CEILING`], and a file that turns out, once opened, to live
+//! on a kernel pseudo filesystem is refused before a byte of it is read.
 //!
 //! Also the readers for the other files a project or its index directory
 //! supplies (configuration, manifests, index state): they read only a regular
@@ -11,6 +13,8 @@
 //! not block, and the opened handle is checked again, so an entry swapped for
 //! something else in between is refused too.
 
+use crate::config::MAX_FILE_SIZE_CEILING;
+use crate::project_path::is_stored_form;
 use std::borrow::Cow;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
@@ -72,7 +76,9 @@ pub fn oversize_stamp(size: u64) -> String {
 /// `stat` before the file is opened, again on the open handle, and once more
 /// after a read that itself stops one byte past the limit, so a file growing
 /// meanwhile is still stamped rather than decoded. Returns the metadata the
-/// file's record is built from. A path that is not a regular file is an error.
+/// file's record is built from. A path that is not a regular file is an error,
+/// and so is one on a pseudo filesystem ([`reject_pseudo_filesystem`]).
+/// `max_bytes` is clamped to [`MAX_FILE_SIZE_CEILING`].
 ///
 /// The file is opened the way [`open_regular_file`] opens one, so a FIFO or a
 /// device swapped in after the `stat` is refused instead of waited on; a file
@@ -82,6 +88,7 @@ pub fn read_source_file(
     relative: &str,
     max_bytes: u64,
 ) -> io::Result<(fs::Metadata, SourceText)> {
+    let max_bytes = max_bytes.min(MAX_FILE_SIZE_CEILING);
     let initial = regular_entry(path)?;
     if initial.len() > max_bytes {
         let size = initial.len();
@@ -111,6 +118,24 @@ pub fn read_source_file(
     Ok((read, SourceText::Text(text)))
 }
 
+/// [`read_source_file`] for a path read back from the index: `stored` must be
+/// in stored form ([`is_stored_form`]), or the read fails with `InvalidInput`
+/// before touching the filesystem. For a stored-form path it reads exactly the
+/// file `read_source_file(&root.join(stored), stored, max_bytes)` reads.
+pub fn read_stored_source(
+    root: &Path,
+    stored: &str,
+    max_bytes: u64,
+) -> io::Result<(fs::Metadata, SourceText)> {
+    if !is_stored_form(stored) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("stored path {stored:?} is not a path under the project root"),
+        ));
+    }
+    read_source_file(&root.join(stored), stored, max_bytes)
+}
+
 /// Whether [`read_source_file`] would see source at `path`: everything except
 /// an MPEG transport stream named `.ts` within the limit (a file over it is
 /// still recorded, by its size stamp). Reads at most the head the check needs,
@@ -119,12 +144,16 @@ pub fn is_source_file(path: &Path, relative: &str, max_bytes: u64) -> io::Result
     if !has_mpeg_ts_extension(relative) {
         return Ok(true);
     }
+    let max_bytes = max_bytes.min(MAX_FILE_SIZE_CEILING);
     let metadata = regular_entry(path)?;
     if metadata.len() > max_bytes {
         return Ok(true);
     }
     let file = open_following(path, OpenOptions::new().read(true))?;
-    check_opened_regular(&file)?;
+    let opened = check_opened_regular(&file)?;
+    if opened.len() > max_bytes {
+        return Ok(true);
+    }
     let mut head = Vec::with_capacity(MPEG_TS_SNIFF_BYTES);
     file.take(MPEG_TS_SNIFF_BYTES as u64)
         .read_to_end(&mut head)?;
@@ -216,14 +245,16 @@ fn regular_entry(path: &Path) -> io::Result<Metadata> {
 }
 
 /// The check every opened handle passes before it is read or handed out,
-/// however it was opened: its own `fstat` must show a regular file.
+/// however it was opened, links followed or not: its own `fstat` must show a
+/// regular file, and that file must not live on a pseudo filesystem
+/// ([`reject_pseudo_filesystem`]).
 pub(crate) fn check_opened_regular(file: &File) -> io::Result<Metadata> {
     let metadata = file.metadata()?;
-    if metadata.is_file() {
-        Ok(metadata)
-    } else {
-        Err(not_regular(&metadata))
+    if !metadata.is_file() {
+        return Err(not_regular(&metadata));
     }
+    reject_pseudo_filesystem(file)?;
+    Ok(metadata)
 }
 
 /// Open `path`, which its `stat` showed to be a regular file, without waiting
@@ -372,6 +403,57 @@ fn file_kind(metadata: &Metadata) -> &'static str {
     } else {
         "special file"
     }
+}
+
+/// Kernel pseudo filesystems whose files a source read refuses: their content
+/// is process or kernel state (environment, page maps, tunables), never
+/// project source, and can be unbounded. `f_type` magic numbers from Linux
+/// `include/uapi/linux/magic.h` (mainline, checked value by value 2026-12-01;
+/// `CONFIGFS_MAGIC` moved there from `fs/configfs` after 6.8).
+#[cfg(target_os = "linux")]
+const PSEUDO_FILESYSTEMS: [(u32, &str); 13] = [
+    (0x9fa0, "proc"),             // PROC_SUPER_MAGIC
+    (0x6265_6572, "sysfs"),       // SYSFS_MAGIC
+    (0x6462_6720, "debugfs"),     // DEBUGFS_MAGIC
+    (0x7472_6163, "tracefs"),     // TRACEFS_MAGIC
+    (0x7363_6673, "securityfs"),  // SECURITYFS_MAGIC
+    (0x0027_e0eb, "cgroup"),      // CGROUP_SUPER_MAGIC
+    (0x6367_7270, "cgroup2"),     // CGROUP2_SUPER_MAGIC
+    (0xcafe_4a11, "bpf"),         // BPF_FS_MAGIC
+    (0x6265_6570, "configfs"),    // CONFIGFS_MAGIC
+    (0xde5e_81e4, "efivarfs"),    // EFIVARFS_MAGIC
+    (0x6165_676c, "pstore"),      // PSTOREFS_MAGIC
+    (0xf97c_ff8c, "selinuxfs"),   // SELINUX_MAGIC
+    (0x4249_4e4d, "binfmt_misc"), // BINFMTFS_MAGIC
+];
+
+/// Refuse an opened file that lives on a kernel pseudo filesystem (procfs,
+/// sysfs and the rest of [`PSEUDO_FILESYSTEMS`]) with `InvalidInput`. A stored
+/// name can be a link into one even when the scan never admitted it (a
+/// swapped-in index), so the check runs on the handle every read opens, in
+/// [`check_opened_regular`]: no path is resolved again. A failing `fstatfs` refuses nothing, as before. Always
+/// `Ok` on hosts other than Linux, which have no such filesystem to reach
+/// through a regular-file read.
+pub fn reject_pseudo_filesystem(file: &fs::File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    match rustix::fs::fstatfs(file) {
+        Ok(stat) => {
+            // `f_type` is a signed word whose width varies by architecture;
+            // every magic number fits its low 32 bits.
+            #[allow(clippy::unnecessary_cast)]
+            let magic = stat.f_type as u32;
+            if let Some((_, name)) = PSEUDO_FILESYSTEMS.iter().find(|(m, _)| *m == magic) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("file is on a pseudo filesystem ({name})"),
+                ));
+            }
+        }
+        Err(error) => tracing::debug!(%error, "fstatfs failed; not checking the filesystem"),
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+    Ok(())
 }
 
 /// Whether `relative` carries the one extension MPEG-TS shares with a language.
@@ -723,6 +805,38 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// A handle whose `fstat` was small when checked but that holds more by
+    /// the time it is read (a file growing between the check and the read)
+    /// is still read only to the byte past the limit, then refused. The
+    /// handle's own metadata stands in for the earlier `fstat`: here it comes
+    /// from a small file while the bytes come from a large one.
+    #[test]
+    fn a_handle_holding_more_than_its_metadata_reads_one_byte_past_the_limit() {
+        use std::io::Seek as _;
+
+        const MAX: u64 = 64;
+        let dir = temp_dir("bounded-handle");
+        let small = dir.join("small");
+        let large = dir.join("large");
+        fs::write(&small, "a".repeat(16)).unwrap();
+        fs::write(&large, "a".repeat(1 << 20)).unwrap();
+        let small_metadata = fs::metadata(&small).unwrap();
+        assert!(small_metadata.len() <= MAX);
+
+        let file = File::open(&large).unwrap();
+        // A duplicate shares the file offset, so after the read it tells how
+        // far the read went.
+        let mut position = file.try_clone().unwrap();
+        let result = read_bounded(file, &small_metadata, MAX);
+        assert_fails(
+            "read_bounded",
+            result.map(drop),
+            io::ErrorKind::FileTooLarge,
+        );
+        assert_eq!(position.stream_position().unwrap(), MAX + 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     /// The unlimited reader reads a file past every limit to its end.
     #[test]
     fn the_unlimited_reader_reads_past_every_limit() {
@@ -897,41 +1011,27 @@ mod tests {
     }
 
     /// `/proc/self/pagemap` is a regular file that reports size 0 and yields
-    /// data far past any limit: the read stops at the byte past the limit.
+    /// data far past any limit. It lives on procfs, so every reader refuses it
+    /// once opened, before a byte is read: under PR-S2 alone it was read to the
+    /// byte past the limit and then refused as FileTooLarge (S1h, step 2).
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_file_reporting_size_zero_is_read_only_to_the_limit() {
+    fn a_pseudo_file_reporting_size_zero_is_refused_before_a_read() {
         const MEASURING_SLACK: u64 = 64;
         let pagemap = Path::new("/proc/self/pagemap");
         assert_eq!(fs::metadata(pagemap).unwrap().len(), 0);
         // pagemap hands out 8-byte entries, so a limit one short of a multiple
-        // of 8 lets the read reach the byte past it, and stop there.
+        // of 8 would let a read reach the byte past it.
         let max = 4095;
-        let (result, read) = bytes_read_by(|| read_regular_file(pagemap, max).map(drop));
-        assert_fails("read_regular_file", result, io::ErrorKind::FileTooLarge);
-        assert!(
-            read.abs_diff(max + 1) <= MEASURING_SLACK,
-            "read {read} bytes"
-        );
-        let (result, read) = bytes_read_by(|| read_regular_file_nofollow(pagemap, max).map(drop));
-        assert_fails(
-            "read_regular_file_nofollow",
-            result,
-            io::ErrorKind::FileTooLarge,
-        );
-        assert!(
-            read.abs_diff(max + 1) <= MEASURING_SLACK,
-            "read {read} bytes"
-        );
-        // At a limit that is a multiple of 8 pagemap refuses the one-byte read
-        // past it (EINVAL): an error all the same, after as bounded a read.
-        let (result, read) =
-            bytes_read_by(|| read_regular_to_string(pagemap, CONFIG_READ_LIMIT).map(drop));
-        assert!(result.is_err());
-        assert!(
-            read <= CONFIG_READ_LIMIT + 1 + MEASURING_SLACK,
-            "read {read} bytes"
-        );
+        let (result, read) = bytes_read_by(|| read_regular_file(pagemap, max));
+        assert_pseudo(result, "proc");
+        assert!(read <= MEASURING_SLACK, "read {read} bytes");
+        let (result, read) = bytes_read_by(|| read_regular_file_nofollow(pagemap, max));
+        assert_pseudo(result, "proc");
+        assert!(read <= MEASURING_SLACK, "read {read} bytes");
+        let (result, read) = bytes_read_by(|| read_regular_to_string(pagemap, CONFIG_READ_LIMIT));
+        assert_pseudo(result, "proc");
+        assert!(read <= MEASURING_SLACK, "read {read} bytes");
     }
 
     /// A file over the limit is stamped from its `stat` before it is opened,
@@ -950,5 +1050,181 @@ mod tests {
         assert_eq!(read.unwrap(), SourceText::Oversize(65));
         assert!(is_source.unwrap());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    const CEILING: u64 = MAX_FILE_SIZE_CEILING;
+
+    /// No caller can lift the read limit past the ceiling: a file one byte
+    /// over it is stamped even when the caller passes no limit at all.
+    #[test]
+    fn the_read_limit_is_clamped_to_the_ceiling() {
+        let dir = temp_dir("ceiling");
+        let over = dir.join("over.ts");
+        fs::File::create(&over)
+            .unwrap()
+            .set_len(CEILING + 1)
+            .unwrap();
+        let at = dir.join("at.ts");
+        fs::File::create(&at).unwrap().set_len(CEILING).unwrap();
+
+        // Only the variant and a length, never 16 MiB of text, in a failure.
+        let shape = |text: SourceText| match text {
+            SourceText::Text(text) => format!("Text({} bytes)", text.len()),
+            other => format!("{other:?}"),
+        };
+        let (_, text) = read_source_file(&over, "over.ts", u64::MAX).unwrap();
+        assert_eq!(shape(text), format!("Oversize({})", CEILING + 1));
+        let (_, text) = read_source_file(&at, "at.ts", u64::MAX).unwrap();
+        assert_eq!(shape(text), format!("Text({CEILING} bytes)"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_pseudo(result: io::Result<impl std::fmt::Debug>, filesystem: &str) {
+        let error = result.expect_err("a pseudo filesystem file is refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("pseudo filesystem ({filesystem})")),
+            "{error}"
+        );
+    }
+
+    /// A stored name linked into procfs or sysfs is refused once opened,
+    /// whatever the limit, while regular files on tmpfs and disk still read.
+    /// Every reader refuses it, links followed or not: the check is part of
+    /// the handle check both kinds of open share.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pseudo_filesystem_files_are_refused_once_opened() {
+        let samples = [
+            ("/proc/self/status", "proc"),
+            ("/proc/self/pagemap", "proc"),
+            ("/sys/kernel/mm/transparent_hugepage/enabled", "sysfs"),
+        ];
+        for (path, filesystem) in samples {
+            let path = Path::new(path);
+            if !path.exists() {
+                continue;
+            }
+            // A limit under the file's stat size stamps it unopened, as for
+            // any file; nothing is read either way.
+            for max in [1024 * 1024, u64::MAX] {
+                assert_pseudo(read_source_file(path, "a.rb", max), filesystem);
+                assert_pseudo(is_source_file(path, "a.ts", max), filesystem);
+            }
+            assert_pseudo(open_regular_file(path), filesystem);
+            assert_pseudo(read_regular_to_string(path, CONFIG_READ_LIMIT), filesystem);
+            // The entry itself, not a link to it: a link is refused before it
+            // is opened (`the_nofollow_reader_never_follows_a_link`).
+            assert_pseudo(
+                read_regular_file_nofollow(path, STATE_READ_LIMIT),
+                filesystem,
+            );
+        }
+
+        let shm = Path::new("/dev/shm");
+        let mut dirs = vec![temp_dir("pseudo-disk")];
+        if shm.is_dir() {
+            let dir = shm.join(format!("codegraph-source-file-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            dirs.push(dir);
+        }
+        for dir in &dirs {
+            let path = dir.join("app.ts");
+            fs::write(&path, "export const a = 1;\n").unwrap();
+            let (_, text) = read_source_file(&path, "app.ts", 64).unwrap();
+            assert_eq!(text, SourceText::Text("export const a = 1;\n".to_string()));
+            assert!(is_source_file(&path, "app.ts", 64).unwrap());
+            assert!(open_regular_file(&path).unwrap().1.is_file());
+            assert_eq!(
+                read_regular_to_string(&path, 64).unwrap(),
+                "export const a = 1;\n"
+            );
+            assert_eq!(
+                read_regular_file_nofollow(&path, 64).unwrap(),
+                b"export const a = 1;\n"
+            );
+            fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// The check reads nothing: the refused handle is still at offset 0.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pseudo_filesystem_check_runs_on_the_handle_before_any_read() {
+        use std::io::Seek as _;
+        for (path, filesystem) in [
+            ("/proc/self/status", "proc"),
+            ("/proc/self/pagemap", "proc"),
+            ("/sys/kernel/mm/transparent_hugepage/enabled", "sysfs"),
+        ] {
+            let Ok(mut file) = fs::File::open(path) else {
+                continue;
+            };
+            assert_pseudo(reject_pseudo_filesystem(&file), filesystem);
+            assert_eq!(file.stream_position().unwrap(), 0, "{path}");
+        }
+        let dir = temp_dir("pseudo-handle");
+        fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+        let file = fs::File::open(dir.join("a.rs")).unwrap();
+        reject_pseudo_filesystem(&file).expect("a regular file on disk is not refused");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_stored_read_refuses_what_is_not_in_stored_form_without_touching_disk() {
+        let missing = Path::new("/codegraph-source-file-test/does/not/exist");
+        for stored in [
+            "../outside/x.ts",
+            "/etc/passwd",
+            "a/../b.ts",
+            "./a.ts",
+            "a//b.ts",
+            "",
+        ] {
+            let error = read_stored_source(missing, stored, 1024).expect_err(stored);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{stored:?}");
+        }
+        #[cfg(unix)]
+        for stored in ["..\\outside\\x.ts", "a\\b.cs"] {
+            let error = read_stored_source(missing, stored, 1024).expect_err(stored);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{stored:?}");
+        }
+        // A stored-form path does reach the filesystem, as `read_source_file`.
+        let error = read_stored_source(missing, "src/a.ts", 1024).expect_err("missing");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_stored_read_of_a_stored_form_reads_what_read_source_file_reads() {
+        let root = temp_dir("stored");
+        let outside = temp_dir("stored-outside");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(outside.join("secret.ts"), "export const secret = 1;\n").unwrap();
+        let relative = format!(
+            "../{}/secret.ts",
+            outside.file_name().unwrap().to_str().unwrap()
+        );
+        assert!(root.join(&relative).exists(), "the sentinel is readable");
+
+        let stored = read_stored_source(&root, "src/a.ts", 1024).unwrap();
+        let direct = read_source_file(&root.join("src/a.ts"), "src/a.ts", 1024).unwrap();
+        assert_eq!(stored.1, direct.1);
+        assert_eq!(stored.0.len(), direct.0.len());
+        let error = read_stored_source(&root, &relative, 1024).expect_err("outside");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        // The ceiling applies to stored reads too.
+        fs::File::create(root.join("big.ts"))
+            .unwrap()
+            .set_len(CEILING + 1)
+            .unwrap();
+        let (_, text) = read_stored_source(&root, "big.ts", u64::MAX).unwrap();
+        assert_eq!(text, SourceText::Oversize(CEILING + 1));
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
     }
 }

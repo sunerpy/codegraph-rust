@@ -38,7 +38,6 @@ use crate::workspace_packages::{WorkspacePackages, load_workspace_packages};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -475,7 +474,9 @@ impl SnapshotResolutionContext {
                 .counters
                 .file_loads
                 .fetch_add(1, Ordering::Relaxed);
-            let full_path = Path::new(&self.snapshot.project_root).join(file_path);
+            // Nothing outside the root lexically is read (S1f).
+            let full_path =
+                crate::pathutil::lexical_path_within_root(&self.snapshot.project_root, file_path)?;
             crate::context::read_source_file(&full_path, file_path, self.max_file_size)
                 .map(Arc::from)
         })
@@ -650,6 +651,10 @@ impl ResolutionContext for SnapshotResolutionContext {
 
     fn get_project_root(&self) -> &str {
         &self.snapshot.project_root
+    }
+
+    fn max_file_size(&self) -> u64 {
+        self.max_file_size
     }
 
     fn get_all_files(&self) -> Vec<String> {
@@ -1299,6 +1304,50 @@ mod tests {
         assert!(ctx.get_nodes_in_file("nope.ts").is_empty());
         assert!(ctx.get_nodes_by_name("Nope").is_empty());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// S1f: the snapshot context reads no path that leaves the project root
+    /// lexically, through any of its readers, though a readable file sits
+    /// there; a file inside the root is read as before.
+    #[test]
+    fn reads_never_leave_the_project_root() {
+        let root = temp_root("outside-read");
+        let outside = root.parent().unwrap().join(format!(
+            "outside-{}",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        let name = outside.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("secret.ts"),
+            "export const s = 'S1F_SENTINEL';\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("inside.ts"), "export const i = 'S1F_SENTINEL';\n").unwrap();
+        let store = populated_store(&root);
+        let ctx = SnapshotResolutionContext::from_store(&store, root.to_str().unwrap()).unwrap();
+        let escapes = [
+            format!("../{name}/secret.ts"),
+            format!("a/../../{name}/secret.ts"),
+            outside.join("secret.ts").to_string_lossy().into_owned(),
+        ];
+        let read: Vec<&String> = escapes
+            .iter()
+            .filter(|path| {
+                ctx.read_file_shared(path).is_some()
+                    || ctx.read_file(path).is_some()
+                    || ctx.is_file_readable(path)
+                    || ctx.source_facts(path).is_some()
+            })
+            .collect();
+        let mut files = escapes.to_vec();
+        files.push("inside.ts".to_string());
+        let matched = ctx.files_containing(&files, &["S1F_SENTINEL"]);
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+
+        assert!(read.is_empty(), "read outside the root: {read:?}");
+        assert_eq!(matched, ["inside.ts"]);
     }
 
     #[test]

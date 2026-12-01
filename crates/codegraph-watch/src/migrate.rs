@@ -77,6 +77,7 @@ pub(crate) fn migrate_project(
     let git_capture = crate::git_pending::GitIndexCapture::begin(project_root, options);
     let scan = codegraph_extract::engine::scan_project_with_stats(project_root, options)?;
     let candidates = scan.files;
+    let unstorable = scan.unstorable;
     let total = candidates.len();
 
     // Publishes `phase=building` BEFORE deleting a database byte, removes only
@@ -114,8 +115,14 @@ pub(crate) fn migrate_project(
         files_checked: total,
         ..SyncOutcome::default()
     };
+    outcome.set_unstorable(unstorable);
 
     for (done, relative) in candidates.iter().enumerate() {
+        // The candidates are the scan's files, stored forms only (S1b-1).
+        debug_assert!(
+            codegraph_core::project_path::is_stored_form(relative),
+            "scan produced {relative:?}"
+        );
         let full = project_root.join(relative);
         // One bounded read per file through the reader the CLI producer uses, so
         // the oversized-file skip message and the size stamp are byte-identical.

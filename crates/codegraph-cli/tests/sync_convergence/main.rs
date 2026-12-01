@@ -30,6 +30,8 @@
 mod support;
 
 mod cases;
+#[cfg(unix)]
+mod literal;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -98,7 +100,21 @@ pub enum Op {
     Replace(&'static str, &'static str),
     Remove(&'static str),
     Rename(&'static str, &'static str),
+    /// Write a file under a literal name, whose components may hold a `\`
+    /// ([`literal::relative`]).
+    #[cfg(unix)]
+    Literal(&'static str, &'static str),
+    /// Remove a file written under a literal name.
+    #[cfg(unix)]
+    RemoveLiteral(&'static str),
+    /// Create a symbolic link at a plain path to a target taken as written.
+    #[cfg(unix)]
+    Link(&'static str, &'static str),
 }
+
+/// How the final tree records a symbolic link: this prefix, then its target.
+/// No fixture file starts with a NUL.
+const LINK_MARKER: &str = "\0symlink -> ";
 
 impl Op {
     /// The paths a watcher event batch for this operation names.
@@ -106,6 +122,10 @@ impl Op {
         match *self {
             Self::Write(path, _) | Self::Replace(path, _) | Self::Remove(path) => vec![path],
             Self::Rename(from, to) => vec![from, to],
+            #[cfg(unix)]
+            Self::Literal(path, _) | Self::RemoveLiteral(path) | Self::Link(path, _) => {
+                vec![path]
+            }
         }
     }
 }
@@ -140,6 +160,11 @@ pub struct Case {
     keeps: Vec<&'static str>,
     /// Whether the last sync must run the synthesis stage whole.
     whole: bool,
+    /// The paths written under a literal name, `before` or by an edit.
+    literal: Vec<&'static str>,
+    /// Files written beside the project root, in its parent directory, for
+    /// every tree a case builds: what a literal name can lead to.
+    beside: Vec<(&'static str, &'static str)>,
 }
 
 impl Case {
@@ -166,6 +191,8 @@ impl Case {
             reruns: Vec::new(),
             keeps: Vec::new(),
             whole: false,
+            literal: Vec::new(),
+            beside: Vec::new(),
         }
     }
 
@@ -271,6 +298,85 @@ impl Case {
     pub fn rename(mut self, from: &'static str, to: &'static str) -> Self {
         self.current().push(Op::Rename(from, to));
         self
+    }
+
+    /// A file of the `before` tree under a literal name (see [`Op::Literal`]).
+    #[cfg(unix)]
+    pub fn literal_file(mut self, path: &'static str, contents: &'static str) -> Self {
+        self.mark_literal(path);
+        self.before.push((path, contents));
+        self
+    }
+
+    /// Edit: add a file under a literal name (see [`Op::Literal`]).
+    #[cfg(unix)]
+    pub fn write_literal(mut self, path: &'static str, contents: &'static str) -> Self {
+        self.mark_literal(path);
+        self.current().push(Op::Literal(path, contents));
+        self
+    }
+
+    /// Edit: delete a file of a literal name.
+    #[cfg(unix)]
+    pub fn remove_literal(mut self, path: &'static str) -> Self {
+        assert!(
+            self.is_literal(path),
+            "{path} was not written under a literal name"
+        );
+        self.current().push(Op::RemoveLiteral(path));
+        self
+    }
+
+    /// Edit: add a symbolic link at `path` to `target`.
+    #[cfg(unix)]
+    pub fn link(mut self, path: &'static str, target: &'static str) -> Self {
+        self.current().push(Op::Link(path, target));
+        self
+    }
+
+    /// A file every tree of this case holds beside its project root, at
+    /// `path` under the root's parent directory.
+    #[cfg(unix)]
+    pub fn beside(mut self, path: &'static str, contents: &'static str) -> Self {
+        self.beside.push((path, contents));
+        self
+    }
+
+    #[cfg(unix)]
+    #[track_caller]
+    fn mark_literal(&mut self, path: &'static str) {
+        assert!(
+            path.contains('\\'),
+            "literal path `{path}` holds no backslash; use the plain builders"
+        );
+        literal::relative(path);
+        if !self.is_literal(path) {
+            self.literal.push(path);
+        }
+    }
+
+    /// Whether `path` names a file written under a literal name.
+    fn is_literal(&self, path: &str) -> bool {
+        self.literal.contains(&path)
+    }
+
+    /// Whether this case writes a name the index cannot store: a literal
+    /// name, or a link (each such case points its links into a pseudo
+    /// filesystem, which the scan must not follow).
+    fn writes_unstorable(&self, tree: &BTreeMap<String, String>) -> bool {
+        !self.literal.is_empty()
+            || tree
+                .values()
+                .any(|contents| contents.starts_with(LINK_MARKER))
+    }
+
+    /// The paths of `tree` the index can store: neither a literal name nor a
+    /// link.
+    fn storable(&self, tree: &BTreeMap<String, String>) -> BTreeSet<String> {
+        tree.iter()
+            .filter(|(path, contents)| !self.is_literal(path) && !contents.starts_with(LINK_MARKER))
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     /// An edge the `before` index must hold, in the probe selector notation.
@@ -427,18 +533,63 @@ impl Case {
                         "renames {from} over the existing {to}"
                     );
                 }
+                #[cfg(unix)]
+                Op::Literal(path, contents) => {
+                    tree.insert(path.to_string(), contents.to_string());
+                }
+                #[cfg(unix)]
+                Op::RemoveLiteral(path) => {
+                    assert!(
+                        tree.remove(path).is_some(),
+                        "removes {path}, which does not exist"
+                    );
+                }
+                #[cfg(unix)]
+                Op::Link(path, target) => {
+                    tree.insert(path.to_string(), format!("{LINK_MARKER}{target}"));
+                }
             }
         }
         tree
     }
 
     fn index_before(&self, label: &str) -> Indexed {
-        self.before
-            .iter()
-            .fold(Project::named(label), |project, (path, contents)| {
-                project.file(path, contents)
-            })
-            .index()
+        self.index_tree(label, self.before.iter().copied())
+    }
+
+    /// Writes `entries`, each under a literal name where this case wrote it
+    /// so and as a link where the final tree records one, beside this case's
+    /// [`Self::beside`] files, and runs `codegraph init` on the tree.
+    #[track_caller]
+    fn index_tree<'a>(
+        &self,
+        label: &str,
+        entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Indexed {
+        let mut project = Project::named(label);
+        let parent = project
+            .root()
+            .parent()
+            .expect("a project root has a parent")
+            .to_path_buf();
+        for &(path, contents) in &self.beside {
+            support::write_file(&parent, path, contents, support::base_mtime());
+        }
+        for (path, contents) in entries {
+            #[cfg(unix)]
+            {
+                if let Some(target) = contents.strip_prefix(LINK_MARKER) {
+                    literal::link(project.root(), path, target);
+                    continue;
+                }
+                if self.is_literal(path) {
+                    literal::write(project.root(), path, contents, support::base_mtime());
+                    continue;
+                }
+            }
+            project = project.file(path, contents);
+        }
+        project.index()
     }
 
     /// Every edit, in the order they are applied and synced.
@@ -466,6 +617,19 @@ impl Case {
                 Op::Rename(from, to) => {
                     project.rename(from, to);
                 }
+                #[cfg(unix)]
+                Op::Literal(path, contents) => {
+                    // A later time than any generation a case's plain writes reach.
+                    literal::write(project.root(), path, contents, support::edit_mtime(1_000));
+                }
+                #[cfg(unix)]
+                Op::RemoveLiteral(path) => {
+                    literal::remove(project.root(), path);
+                }
+                #[cfg(unix)]
+                Op::Link(path, target) => {
+                    literal::link(project.root(), path, target);
+                }
             }
             for path in op.paths() {
                 if !changed.contains(&path) {
@@ -482,6 +646,14 @@ fn run_case(name: &str, case: &Case) {
     let final_tree = case.final_tree();
 
     let mut cli = case.index_before("cli");
+    let before_tree = case
+        .before
+        .iter()
+        .map(|&(path, contents)| (path.to_string(), contents.to_string()))
+        .collect::<BTreeMap<_, _>>();
+    if case.writes_unstorable(&before_tree) {
+        expect_stored_files(name, "before", cli.graph(), &case.storable(&before_tree));
+    }
     expect_edges(name, "before", cli.graph(), &case.edges_before);
     expect_edge_metadata(name, "before", cli.graph(), &case.metadata_before);
     expect_names(name, "before", cli.graph(), &case.names_before);
@@ -501,12 +673,21 @@ fn run_case(name: &str, case: &Case) {
     }
     watch.reload();
 
-    let fresh = final_tree
-        .iter()
-        .fold(Project::named("fresh"), |project, (path, contents)| {
-            project.file(path, contents)
-        })
-        .index();
+    let fresh = case.index_tree(
+        "fresh",
+        final_tree
+            .iter()
+            .map(|(path, contents)| (path.as_str(), contents.as_str())),
+    );
+    // A name the index cannot store, or a link into a pseudo filesystem, is
+    // in no index: each lists exactly the other files of its tree. Checked
+    // before anything prints a graph, so a failure shows paths alone.
+    if case.writes_unstorable(&final_tree) {
+        let storable = case.storable(&final_tree);
+        for (label, project) in [("fresh", &fresh), ("cli", &cli), ("watch", &watch)] {
+            expect_stored_files(name, label, project.graph(), &storable);
+        }
+    }
     expect_edges(name, "fresh", fresh.graph(), &case.edges_after);
     expect_no_edges(name, "fresh", fresh.graph(), &case.absent_after);
     expect_edge_metadata(name, "fresh", fresh.graph(), &case.metadata_after);
@@ -845,14 +1026,37 @@ fn watcher_sync(project: &Indexed, changed: &[&str]) -> StageRun {
         codegraph_watch::sync_changed_paths(
             root,
             paths.current_db(),
-            changed
-                .iter()
-                .map(|path| root.join(support::checked_relative(path))),
+            changed.iter().map(|path| event_path(root, path)),
         )
     };
     let outcome =
         outcome.unwrap_or_else(|err| panic!("watcher-path sync of {}: {err:#}", root.display()));
     StageRun::of_stats(outcome.synthesis.as_deref().copied(), &project.db())
+}
+
+/// The absolute path a watcher event names for a case's changed `path`. A
+/// `\` reaches here only from a literal operation, whose builder checked it.
+fn event_path(root: &Path, path: &str) -> PathBuf {
+    #[cfg(unix)]
+    if path.contains('\\') {
+        return root.join(literal::relative(path));
+    }
+    root.join(support::checked_relative(path))
+}
+
+/// The paths of `graph`'s file rows must be exactly `expected`.
+#[track_caller]
+fn expect_stored_files(name: &str, label: &str, graph: &Graph, expected: &BTreeSet<String>) {
+    let files = graph
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<BTreeSet<_>>();
+    assert!(
+        files == *expected,
+        "[{name}] the {label} index's files are not exactly the names of its tree the index \
+         can store\nindexed: {files:?}\nexpected: {expected:?}"
+    );
 }
 
 /// The bystander a [`Case::bystander_edit`] edits: a YAML file, which has no
@@ -1118,10 +1322,19 @@ fn assert_tree(name: &str, root: &Path, expected: &BTreeMap<String, String>) {
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(&dir).expect("read a project directory") {
             let path: PathBuf = entry.expect("read a directory entry").path();
-            let relative = relative_slash(paths.project(), &path);
+            let relative = tree_key(paths.project(), &path);
             let in_index =
                 relative == index_root || relative.starts_with(&format!("{index_root}/"));
-            if path.is_dir() {
+            let link = fs::symlink_metadata(&path)
+                .expect("stat a project entry")
+                .file_type()
+                .is_symlink();
+            if link {
+                // A case's link points outside the project: it is recorded,
+                // never followed.
+                let target = fs::read_link(&path).expect("read a project link");
+                actual.insert(relative, format!("{LINK_MARKER}{}", target.display()));
+            } else if path.is_dir() {
                 if !in_index || relative == index_root {
                     pending.push(path);
                 }
@@ -1139,6 +1352,21 @@ fn assert_tree(name: &str, root: &Path, expected: &BTreeMap<String, String>) {
         actual.keys().collect::<Vec<_>>(),
         expected.keys().collect::<Vec<_>>()
     );
+}
+
+/// The final-tree key of `path` under `root`: its names joined by `/`. On
+/// Unix a `\` is a byte of a name and is kept as written (a literal name).
+fn tree_key(root: &Path, path: &Path) -> String {
+    if cfg!(unix) {
+        path.strip_prefix(root)
+            .unwrap_or_else(|_| panic!("{} is outside {}", path.display(), root.display()))
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    } else {
+        relative_slash(root, path)
+    }
 }
 
 /// The rows each graph holds that the other lacks, in selector notation.
@@ -1202,6 +1430,12 @@ fn describe_edit(edit: &[Op]) -> String {
             Op::Replace(path, _) => format!("replace {path}, its mtime kept"),
             Op::Remove(path) => format!("remove {path}"),
             Op::Rename(from, to) => format!("rename {from} -> {to}"),
+            #[cfg(unix)]
+            Op::Literal(path, _) => format!("write the literal name {path:?}"),
+            #[cfg(unix)]
+            Op::RemoveLiteral(path) => format!("remove the literal name {path:?}"),
+            #[cfg(unix)]
+            Op::Link(path, target) => format!("link {path} -> {target}"),
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -2626,6 +2860,36 @@ fn rust_cargo_drive_letter_directory_source_leaves() {
         "rust_cargo_drive_letter_directory_source_leaves",
         &cases::rust_cargo_drive_letter_directory_source_leaves(),
     );
+}
+
+// PR-S1 (OD-C12): Unix-only cases outside the matrix, since only there can
+// a name hold a `\`; the `/proc` link is Linux's. Each sync must equal a fresh
+// index, and no index may hold the name.
+macro_rules! literal_cases {
+    ($($(#[$attr:meta])* $name:ident,)*) => {
+        $(
+            $(#[$attr])*
+            #[test]
+            fn $name() {
+                run_case(stringify!($name), &cases::$name());
+            }
+        )*
+    };
+}
+
+literal_cases! {
+    #[cfg(unix)]
+    unstorable_dir_appears,
+    #[cfg(unix)]
+    unstorable_dir_leaves,
+    #[cfg(unix)]
+    unstorable_dir_leading_outside_appears,
+    #[cfg(unix)]
+    escaping_name_appears,
+    #[cfg(unix)]
+    alias_name_appears,
+    #[cfg(target_os = "linux")]
+    proc_link_appears,
 }
 
 /// An index built before the module-surface rows existed (W4a-F3) can hold

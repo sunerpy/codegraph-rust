@@ -2060,7 +2060,7 @@ impl ReferenceResolver {
             extensions,
             |relative| {
                 crate::context::read_source_file(
-                    &std::path::Path::new(&self.project_root).join(relative),
+                    &crate::pathutil::lexical_path_within_root(&self.project_root, relative)?,
                     relative,
                     self.max_file_size,
                 )

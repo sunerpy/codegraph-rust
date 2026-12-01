@@ -619,7 +619,7 @@ fn read_project_file(context: &dyn ResolutionContext, relative: &str) -> Option<
 /// [`read_project_file`] under the project root `project_root`.
 fn read_file_under(project_root: &str, relative: &str) -> Option<String> {
     crate::context::read_source_file(
-        &std::path::Path::new(project_root).join(relative),
+        &crate::pathutil::lexical_path_within_root(project_root, relative)?,
         relative,
         codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
     )
@@ -2085,5 +2085,36 @@ mod tests {
             Some("kit_2")
         );
         assert_eq!(pubspec_package_name("  name: nested\n"), None);
+    }
+
+    /// S1f: a pubspec path built from a stored directory that leaves the
+    /// project root lexically is never read, though a readable file sits
+    /// there.
+    #[test]
+    fn a_pubspec_outside_the_root_is_never_read() {
+        let root = std::env::temp_dir().join(format!(
+            "cg-dart-outside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = root.join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(root.join("outside/pubspec.yaml"), "name: secret\n").unwrap();
+        let project_root = project.to_string_lossy().into_owned();
+        let outside = root.join("outside/pubspec.yaml");
+        let read: Vec<String> = [
+            "../outside/pubspec.yaml".to_string(),
+            "lib/../../outside/pubspec.yaml".to_string(),
+            outside.to_string_lossy().into_owned(),
+        ]
+        .into_iter()
+        .filter(|path| read_file_under(&project_root, path).is_some())
+        .collect();
+        std::fs::remove_dir_all(&root).ok();
+        assert!(read.is_empty(), "read outside the root: {read:?}");
     }
 }

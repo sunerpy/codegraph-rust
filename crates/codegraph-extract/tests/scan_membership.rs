@@ -294,3 +294,73 @@ fn a_scan_scope_admits_a_file_of_any_extension_the_walk_reaches() {
     }
     fs::remove_dir_all(&root).ok();
 }
+
+/// On Linux and macOS a backslash is an ordinary byte of a file name. A name
+/// the walk cannot store as it is (one that holds a backslash) is skipped by
+/// the walk, so membership rejects it as git or the watcher spell it, and as
+/// it reads once a backslash is taken for a separator.
+#[cfg(unix)]
+#[test]
+fn membership_rejects_every_name_the_walk_skips() {
+    struct Removed(PathBuf);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard = Removed(sandbox("unstorable"));
+    let root = &guard.0;
+    touch(root, "inside.cs");
+    let rooted = format!("{}\\x.cs", root.to_string_lossy().replace('/', "\\"));
+    let decoys: [(&str, String, String); 7] = [
+        (
+            "file",
+            "..\\outside\\secret.cs".to_string(),
+            "../outside/secret.cs".to_string(),
+        ),
+        ("file", rooted.clone(), rooted.replace('\\', "/")),
+        (
+            "file",
+            "a\\..\\..\\outside\\secret.cs".to_string(),
+            "a/../../outside/secret.cs".to_string(),
+        ),
+        ("file", ".\\x.cs".to_string(), "./x.cs".to_string()),
+        ("file", "a\\\\b.cs".to_string(), "a//b.cs".to_string()),
+        ("dir", "d\\/y.cs".to_string(), "d//y.cs".to_string()),
+        (
+            "dir",
+            "..\\..\\outdir/z.cs".to_string(),
+            "../../outdir/z.cs".to_string(),
+        ),
+    ];
+    for (_, raw, _) in &decoys {
+        touch(root, raw);
+    }
+
+    let options = ExtractOptions::default();
+    let mut admitted = Vec::new();
+    for (kind, raw, translated) in &decoys {
+        for form in [raw, translated] {
+            let membership = scan_membership(root, &options, form, false);
+            if membership != Membership::Rejected {
+                admitted.push(format!("{kind} {form:?}: {membership:?}"));
+            }
+        }
+        if *kind == "dir" {
+            let dir = raw.split('/').next().unwrap();
+            let membership = scan_membership(root, &options, dir, true);
+            if membership != Membership::Rejected {
+                admitted.push(format!("dir {dir:?} as a directory: {membership:?}"));
+            }
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "membership admits names the walk skips: {admitted:#?}"
+    );
+    assert_eq!(
+        scan_project(root, &options).expect("scan"),
+        ["inside.cs"],
+        "the walk yields only the name it can store"
+    );
+}

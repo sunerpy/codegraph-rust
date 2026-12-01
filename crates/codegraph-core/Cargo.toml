@@ -27,6 +27,7 @@ sha2 = { workspace = true }
 globset = { workspace = true }
 
 # Opening project inputs and index state without blocking or following a link
-# (O_NONBLOCK, O_NOCTTY, O_NOFOLLOW): the rustix the store already uses.
+# (O_NONBLOCK, O_NOCTTY, O_NOFOLLOW), and the pseudo filesystem check on an
+# opened handle (fstatfs): the rustix the store already uses.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }

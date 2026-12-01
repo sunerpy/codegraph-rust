@@ -27,6 +27,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use codegraph_core::project_path::join_within_root;
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 
@@ -527,7 +528,7 @@ pub fn build_dead_code_report(
 pub fn default_source_reader(project_root: &Path) -> impl Fn(&str) -> Option<String> + use<> {
     let root: PathBuf = project_root.to_path_buf();
     move |file_path: &str| {
-        let absolute = root.join(file_path);
+        let absolute = join_within_root(&root, file_path).ok()?;
         let canonical = absolute.canonicalize().ok()?;
         let canonical_root = root.canonicalize().ok()?;
         if !canonical.starts_with(&canonical_root) {
@@ -1162,5 +1163,22 @@ mod tests {
             normalize_kinds(Some(&[NodeKind::Import])),
             DEAD_CODE_KINDS.to_vec()
         );
+    }
+
+    #[test]
+    fn the_source_reader_proves_lexical_containment_before_any_probe() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(sandbox.path().join("outside")).unwrap();
+        std::fs::write(root.join("src/inside.ts"), "inside").unwrap();
+        std::fs::write(sandbox.path().join("outside/secret.ts"), "secret").unwrap();
+        let read = default_source_reader(&root);
+        assert_eq!(read("src/inside.ts").as_deref(), Some("inside"));
+        // A `..` segment is refused even when the path would land back inside.
+        assert_eq!(read("src/../src/inside.ts"), None);
+        assert_eq!(read("../outside/secret.ts"), None);
+        let absolute = sandbox.path().join("outside/secret.ts");
+        assert_eq!(read(absolute.to_str().unwrap()), None);
     }
 }

@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use codegraph_core::node_id::hash_content;
+use codegraph_core::project_path::is_stored_form;
 use codegraph_core::{IndexPaths, source_file::is_source_file, source_file::read_source_file};
 use codegraph_extract::ExtractOptions;
 use codegraph_extract::engine::{Membership, scan_membership, scan_project};
@@ -466,9 +467,13 @@ impl GitIndexCapture {
         let stored = store.all_files()?;
         let mut stored_paths = BTreeSet::new();
         for file in stored {
-            let unchanged = fs::metadata(root.join(&file.path)).is_ok_and(|metadata| {
-                file.size == metadata.len() as i64 && file.modified_at == modified_millis(&metadata)
-            });
+            // A stored row outside the root is never probed (S1f): it counts
+            // as changed, as a missing file does.
+            let unchanged = is_stored_form(&file.path)
+                && fs::metadata(root.join(&file.path)).is_ok_and(|metadata| {
+                    file.size == metadata.len() as i64
+                        && file.modified_at == modified_millis(&metadata)
+                });
             if !unchanged {
                 dirty.insert(file.path.clone());
             }
@@ -585,6 +590,13 @@ pub(crate) fn git_fast_pending(
     }
     let mut pending = PendingChanges::default();
     for relative in candidates {
+        // A name the scan cannot store is pending nowhere (S1b-4); refuse it
+        // before the first probe, so `..` or a rooted git path never reaches
+        // the filesystem.
+        if !is_stored_form(&relative) {
+            tracing::debug!(path = ?relative, "git reports a name the index cannot store exactly");
+            continue;
+        }
         let full = root.join(&relative);
         if fs::symlink_metadata(&full)
             .is_ok_and(|metadata| metadata.file_type().is_symlink() || metadata.is_dir())

@@ -72,11 +72,14 @@ pub(crate) fn is_project_godot(file_path: &str) -> bool {
 ///
 /// Deterministic: nodes are emitted in source order; ids follow the upstream
 /// `{kind}:{sha256("{filePath}:{kind}:{name}:{line}").hex[:32]}` formula via
-/// [`generate_node_id`]. Lines are 1-based.
+/// [`generate_node_id`]. Lines are 1-based. Scenes and `.gd.uid` sidecars
+/// larger than `max_file_size` stay out of the uid maps (see
+/// [`super::godot_scene::scene_uid_map`]).
 pub(crate) fn parse_project_godot(
     file_path: &str,
     content: &str,
     project_root: &str,
+    max_file_size: u64,
 ) -> FrameworkResolverExtractionResult {
     let mut nodes: Vec<Node> = Vec::new();
     let mut references: Vec<RefView> = Vec::new();
@@ -131,6 +134,7 @@ pub(crate) fn parse_project_godot(
                 key,
                 value,
                 project_root,
+                max_file_size,
                 &mut scene_uids,
                 &mut script_uids,
                 &mut nodes,
@@ -143,6 +147,7 @@ pub(crate) fn parse_project_godot(
                         line_no,
                         value,
                         project_root,
+                        max_file_size,
                         &mut scene_uids,
                         &mut nodes,
                         &mut references,
@@ -173,7 +178,11 @@ pub(crate) fn parse_project_godot(
 /// [`parse_project_godot`] uses, but yields only `(name, path)` pairs (no nodes
 /// / no clock), so it is pure and deterministic. An entry whose value is not a
 /// `res://` path is skipped. First-write-wins on a duplicate name.
-pub(crate) fn autoload_script_paths(content: &str, project_root: &str) -> Vec<(String, String)> {
+pub(crate) fn autoload_script_paths(
+    content: &str,
+    project_root: &str,
+    max_file_size: u64,
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut section: Option<Section> = None;
     let mut brace_depth: i32 = 0;
@@ -201,7 +210,8 @@ pub(crate) fn autoload_script_paths(content: &str, project_root: &str) -> Vec<(S
         match section {
             Section::Autoload => {
                 if !key.is_empty() {
-                    if let Some(path) = autoload_script_path(value, project_root, &mut script_uids)
+                    if let Some(path) =
+                        autoload_script_path(value, project_root, max_file_size, &mut script_uids)
                     {
                         if !out.iter().any(|(n, _)| n == key) {
                             out.push((key.to_string(), path));
@@ -224,6 +234,7 @@ pub(crate) fn autoload_script_paths(content: &str, project_root: &str) -> Vec<(S
 fn autoload_script_path(
     value: &str,
     project_root: &str,
+    max_file_size: u64,
     script_uids: &mut Option<BTreeMap<String, String>>,
 ) -> Option<String> {
     if let Some(path) = map_res_path(value) {
@@ -234,8 +245,8 @@ fn autoload_script_path(
     if !uid.starts_with("uid://") {
         return None;
     }
-    let scripts =
-        script_uids.get_or_insert_with(|| super::godot_scene::gd_uid_sidecar_map(project_root));
+    let scripts = script_uids
+        .get_or_insert_with(|| super::godot_scene::gd_uid_sidecar_map(project_root, max_file_size));
     scripts.get(uid).cloned()
 }
 
@@ -277,6 +288,7 @@ fn emit_autoload(
     name: &str,
     value: &str,
     project_root: &str,
+    max_file_size: u64,
     scene_uids: &mut Option<BTreeMap<String, String>>,
     script_uids: &mut Option<BTreeMap<String, String>>,
     nodes: &mut Vec<Node>,
@@ -289,7 +301,9 @@ fn emit_autoload(
     let node_id = node.id.clone();
     nodes.push(node);
 
-    if let Some(target) = resolve_autoload_target(value, project_root, scene_uids, script_uids) {
+    if let Some(target) =
+        resolve_autoload_target(value, project_root, max_file_size, scene_uids, script_uids)
+    {
         references.push(autoload_reference(node_id, target, line_no, file_path));
     }
 }
@@ -301,6 +315,7 @@ fn emit_autoload(
 fn resolve_autoload_target(
     value: &str,
     project_root: &str,
+    max_file_size: u64,
     scene_uids: &mut Option<BTreeMap<String, String>>,
     script_uids: &mut Option<BTreeMap<String, String>>,
 ) -> Option<String> {
@@ -312,12 +327,13 @@ fn resolve_autoload_target(
     if !uid.starts_with("uid://") {
         return None;
     }
-    let scripts =
-        script_uids.get_or_insert_with(|| super::godot_scene::gd_uid_sidecar_map(project_root));
+    let scripts = script_uids
+        .get_or_insert_with(|| super::godot_scene::gd_uid_sidecar_map(project_root, max_file_size));
     if let Some(path) = scripts.get(uid) {
         return Some(path.clone());
     }
-    let scenes = scene_uids.get_or_insert_with(|| super::godot_scene::scene_uid_map(project_root));
+    let scenes = scene_uids
+        .get_or_insert_with(|| super::godot_scene::scene_uid_map(project_root, max_file_size));
     scenes.get(uid).cloned()
 }
 
@@ -331,16 +347,18 @@ fn resolve_autoload_target(
 /// lane (`resource_impact`) already surfaces untagged Godot `References` refs by
 /// path. A `uid://…` with no mapped scene yields NO edge (unknown-uid → no
 /// panic, no guess).
+#[allow(clippy::too_many_arguments)]
 fn emit_main_scene(
     file_path: &str,
     line_no: i64,
     value: &str,
     project_root: &str,
+    max_file_size: u64,
     scene_uids: &mut Option<std::collections::BTreeMap<String, String>>,
     nodes: &mut Vec<Node>,
     references: &mut Vec<RefView>,
 ) {
-    let Some(target) = resolve_main_scene(value, project_root, scene_uids) else {
+    let Some(target) = resolve_main_scene(value, project_root, max_file_size, scene_uids) else {
         return;
     };
     let node = constant_node(file_path, line_no, "main_scene");
@@ -355,6 +373,7 @@ fn emit_main_scene(
 fn resolve_main_scene(
     value: &str,
     project_root: &str,
+    max_file_size: u64,
     scene_uids: &mut Option<std::collections::BTreeMap<String, String>>,
 ) -> Option<String> {
     if let Some(target) = map_res_path(value) {
@@ -364,7 +383,8 @@ fn resolve_main_scene(
     if !uid.starts_with("uid://") {
         return None;
     }
-    let map = scene_uids.get_or_insert_with(|| super::godot_scene::scene_uid_map(project_root));
+    let map = scene_uids
+        .get_or_insert_with(|| super::godot_scene::scene_uid_map(project_root, max_file_size));
     map.get(uid).cloned()
 }
 
@@ -506,11 +526,14 @@ fn brace_delta(line: &str) -> i32 {
 mod tests {
     use super::*;
 
+    /// The default `indexing.max_file_size`.
+    const LIMIT: u64 = codegraph_core::config::DEFAULT_MAX_FILE_SIZE;
+
     #[test]
     fn autoload_script_paths_maps_name_to_repo_relative() {
         let content =
             "[autoload]\nGameState=\"*res://globals/state.gd\"\nMusic=\"res://audio/m.gd\"\n";
-        let got = autoload_script_paths(content, "");
+        let got = autoload_script_paths(content, "", LIMIT);
         assert_eq!(
             got,
             vec![
@@ -523,14 +546,14 @@ mod tests {
     #[test]
     fn autoload_script_paths_first_write_wins_on_dup_name() {
         let content = "[autoload]\nX=\"res://a.gd\"\nX=\"res://b.gd\"\n";
-        let got = autoload_script_paths(content, "");
+        let got = autoload_script_paths(content, "", LIMIT);
         assert_eq!(got, vec![("X".to_string(), "a.gd".to_string())]);
     }
 
     #[test]
     fn autoload_script_paths_skips_non_res_value() {
         let content = "[autoload]\nX=\"user://a.gd\"\n";
-        assert!(autoload_script_paths(content, "").is_empty());
+        assert!(autoload_script_paths(content, "", LIMIT).is_empty());
     }
 
     #[test]
@@ -548,20 +571,20 @@ run/main_scene=\"res://main.tscn\"
 X=\"res://x.gd\"
 ";
         assert_eq!(
-            autoload_script_paths(content, ""),
+            autoload_script_paths(content, "", LIMIT),
             vec![("X".to_string(), "x.gd".to_string())]
         );
     }
 
     #[test]
     fn autoload_script_paths_empty_when_no_autoload() {
-        assert!(autoload_script_paths("; comment\nconfig_version=5\n", "").is_empty());
+        assert!(autoload_script_paths("; comment\nconfig_version=5\n", "", LIMIT).is_empty());
     }
 
     #[test]
     fn resolve_main_scene_maps_res_path_without_uid_map() {
         let mut uids: Option<std::collections::BTreeMap<String, String>> = None;
-        let got = resolve_main_scene("\"res://main.tscn\"", "", &mut uids);
+        let got = resolve_main_scene("\"res://main.tscn\"", "", LIMIT, &mut uids);
         assert_eq!(got.as_deref(), Some("main.tscn"));
         assert!(uids.is_none(), "res:// path must not build the uid map");
     }
@@ -569,7 +592,7 @@ X=\"res://x.gd\"
     #[test]
     fn resolve_main_scene_non_res_non_uid_is_none() {
         let mut uids: Option<std::collections::BTreeMap<String, String>> = None;
-        assert!(resolve_main_scene("\"user://x.tscn\"", "", &mut uids).is_none());
+        assert!(resolve_main_scene("\"user://x.tscn\"", "", LIMIT, &mut uids).is_none());
         assert!(uids.is_none());
     }
 
@@ -592,7 +615,7 @@ X=\"res://x.gd\"
         let root = dir.to_string_lossy().to_string();
 
         let content = "config_version=5\n\n[application]\nrun/main_scene=\"uid://abc123\"\n";
-        let result = parse_project_godot("project.godot", content, &root);
+        let result = parse_project_godot("project.godot", content, &root, LIMIT);
 
         assert_eq!(result.references.len(), 1, "one main_scene ref emitted");
         let r = &result.references[0];
@@ -602,6 +625,37 @@ X=\"res://x.gd\"
             r.reference_subkind, None,
             "uid main_scene ref must be untagged, like the res:// path"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A `uid://` main scene whose `.tscn` is larger than `max_file_size`
+    /// resolves as an unknown uid: no reference, the scene being recorded by
+    /// its size alone when it is extracted.
+    #[test]
+    fn emit_main_scene_uid_of_a_scene_over_max_file_size_yields_no_ref() {
+        let dir = std::env::temp_dir().join(format!(
+            "cg-mainscene-uid-over-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut scene = String::from("[gd_scene format=3 uid=\"uid://big\"]\n\n");
+        while scene.len() <= 4096 {
+            scene.push_str("[node name=\"Root\" type=\"Node\"]\n");
+        }
+        std::fs::write(dir.join("big.tscn"), &scene).expect("write tscn");
+        let root = dir.to_string_lossy().to_string();
+        let content = "config_version=5\n\n[application]\nrun/main_scene=\"uid://big\"\n";
+
+        let under = parse_project_godot("project.godot", content, &root, 4096);
+        assert!(under.references.is_empty(), "{:?}", under.references);
+        assert!(under.nodes.is_empty(), "{:?}", under.nodes);
+        let within = parse_project_godot("project.godot", content, &root, 64 * 1024);
+        assert_eq!(within.references.len(), 1);
+        assert_eq!(within.references[0].reference_name, "big.tscn");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -619,7 +673,7 @@ X=\"res://x.gd\"
         let root = dir.to_string_lossy().to_string();
 
         let content = "config_version=5\n\n[application]\nrun/main_scene=\"uid://missing\"\n";
-        let result = parse_project_godot("project.godot", content, &root);
+        let result = parse_project_godot("project.godot", content, &root, LIMIT);
         assert!(
             result.references.is_empty(),
             "unknown uid must emit no ref, got: {:?}",
@@ -658,7 +712,7 @@ X=\"res://x.gd\"
         let root = dir.to_string_lossy().to_string();
 
         let content = "[autoload]\nEffectManager=\"*uid://bb1ewunp0bc47\"\n";
-        let result = parse_project_godot("project.godot", content, &root);
+        let result = parse_project_godot("project.godot", content, &root, LIMIT);
 
         assert_eq!(result.references.len(), 1, "one autoload ref emitted");
         let r = &result.references[0];
@@ -679,7 +733,7 @@ X=\"res://x.gd\"
         let root = dir.to_string_lossy().to_string();
 
         let content = "[autoload]\nComboUi=\"*uid://bddoi8q2q2olp\"\n";
-        let result = parse_project_godot("project.godot", content, &root);
+        let result = parse_project_godot("project.godot", content, &root, LIMIT);
 
         assert_eq!(result.references.len(), 1, "one autoload ref emitted");
         let r = &result.references[0];
@@ -702,7 +756,7 @@ X=\"res://x.gd\"
         let root = dir.to_string_lossy().to_string();
 
         let content = "[autoload]\nShared=\"*uid://collide\"\n";
-        let result = parse_project_godot("project.godot", content, &root);
+        let result = parse_project_godot("project.godot", content, &root, LIMIT);
 
         assert_eq!(result.references.len(), 1, "one autoload ref emitted");
         assert_eq!(
@@ -718,7 +772,7 @@ X=\"res://x.gd\"
         let root = dir.to_string_lossy().to_string();
 
         let content = "[autoload]\nGhost=\"*uid://nope\"\n";
-        let result = parse_project_godot("project.godot", content, &root);
+        let result = parse_project_godot("project.godot", content, &root, LIMIT);
 
         assert_eq!(result.nodes.len(), 1, "singleton node still emitted");
         assert!(
@@ -742,7 +796,7 @@ X=\"res://x.gd\"
         let root = dir.to_string_lossy().to_string();
 
         let content = "[autoload]\nEffectManager=\"*uid://bb1ewunp0bc47\"\n";
-        let got = autoload_script_paths(content, &root);
+        let got = autoload_script_paths(content, &root, LIMIT);
         assert_eq!(
             got,
             vec![(
@@ -766,7 +820,7 @@ X=\"res://x.gd\"
 
         let content = "[autoload]\nComboUi=\"*uid://bddoi8q2q2olp\"\n";
         assert!(
-            autoload_script_paths(content, &root).is_empty(),
+            autoload_script_paths(content, &root, LIMIT).is_empty(),
             "scene-backed uid autoload has no F1 script binding"
         );
         std::fs::remove_dir_all(&dir).ok();

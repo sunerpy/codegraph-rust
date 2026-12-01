@@ -119,11 +119,13 @@ impl WatchPolicy {
         } else {
             path
         };
-        let normalized = normalize_path(relative);
-        if normalized.is_empty() || normalized == "." || normalized.starts_with("../") {
-            return None;
-        }
-        Some(normalized)
+        // Only the exact form the scan stores (S1b-3): every component a plain
+        // name, joined by `/`. A parent component anywhere, a root, and on
+        // Linux and macOS a name holding a backslash are refused here, so
+        // events, watch registration, new-directory walks and every sync
+        // candidate stay inside the root. Stored rows pass unchanged, so a
+        // removal still reaches them.
+        codegraph_core::project_path::stored_relative(relative).ok()
     }
 
     pub fn should_handle_file(&self, relative: &str) -> bool {
@@ -433,14 +435,6 @@ fn is_filesystem_root(path: &Path) -> bool {
         }
         _ => false,
     }
-}
-
-pub fn normalize_path(path: impl AsRef<Path>) -> String {
-    path.as_ref()
-        .components()
-        .collect::<PathBuf>()
-        .to_string_lossy()
-        .replace('\\', "/")
 }
 
 /// The `build/` structural rule, segment by segment: a `build` directory on the
@@ -812,10 +806,47 @@ mod tests {
         );
     }
 
+    /// An event path whose name the index cannot store as it is gives no
+    /// project path, whether it names the file under the root or relative to
+    /// it: a parent component anywhere, and on Linux and macOS a backslash,
+    /// which is an ordinary byte of a name there.
     #[test]
-    fn normalize_path_converts_separators_and_collapses_dots() {
-        assert_eq!(normalize_path("a/./b"), "a/b");
-        assert_eq!(normalize_path("a/b/c"), "a/b/c");
+    fn normalize_relative_refuses_paths_the_index_cannot_store() {
+        let dir = crate::sync::tests::TestDir::new("watch-policy-unstorable");
+        let policy = WatchPolicy::new(dir.path());
+        let mut decoys = vec!["/etc/passwd".to_string(), "a/../../x".to_string()];
+        if cfg!(unix) {
+            decoys.extend(
+                ["..\\x", "a\\..\\..\\x", ".\\x", "\\abs\\x"]
+                    .into_iter()
+                    .map(str::to_string),
+            );
+        }
+        let mut accepted = Vec::new();
+        for decoy in &decoys {
+            let joined = dir.path().join(decoy);
+            for path in [Path::new(decoy), joined.as_path()] {
+                if let Some(relative) = policy.normalize_relative(path) {
+                    accepted.push(format!("{} -> {relative}", path.display()));
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "event paths the index cannot store: {accepted:#?}"
+        );
+        assert_eq!(
+            policy.normalize_relative("src/app.ts").as_deref(),
+            Some("src/app.ts")
+        );
+    }
+
+    #[test]
+    fn normalize_relative_collapses_inner_dots() {
+        let dir = crate::sync::tests::TestDir::new("watch-policy-inner-dots");
+        let policy = WatchPolicy::new(dir.path());
+        assert_eq!(policy.normalize_relative("a/./b").as_deref(), Some("a/b"));
+        assert_eq!(policy.normalize_relative("a/b/c").as_deref(), Some("a/b/c"));
     }
 
     #[test]

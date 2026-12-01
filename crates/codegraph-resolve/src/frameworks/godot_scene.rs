@@ -63,8 +63,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use codegraph_core::config::MAX_FILE_SIZE_CEILING;
 use codegraph_core::node_id::generate_node_id;
-use codegraph_core::source_file::read_regular_to_string_unlimited;
+use codegraph_core::project_path::stored_relative;
+use codegraph_core::source_file::read_regular_to_string;
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind, ReferenceSubkind};
 
 use super::framework_node;
@@ -211,9 +213,11 @@ pub(crate) fn parse_scene_uid(content: &str) -> Option<String> {
 /// parsing, and the map is FIRST-WRITE-WINS on a duplicate uid (mirroring the
 /// `[autoload]` dup rule in `godot_project::autoload_script_paths`), so the
 /// result is independent of directory-iteration order. A file with no
-/// `gd_scene`/`uid` header contributes nothing. An empty or unreadable
+/// `gd_scene`/`uid` header contributes nothing, and neither does one larger
+/// than `max_file_size` (clamped to [`MAX_FILE_SIZE_CEILING`]), the limit the
+/// scene is extracted under as a source file. An empty or unreadable
 /// `project_root` yields an empty map.
-pub(crate) fn scene_uid_map(project_root: &str) -> BTreeMap<String, String> {
+pub(crate) fn scene_uid_map(project_root: &str, max_file_size: u64) -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     if project_root.is_empty() {
         return out;
@@ -226,10 +230,14 @@ pub(crate) fn scene_uid_map(project_root: &str) -> BTreeMap<String, String> {
         let Ok(rel) = full.strip_prefix(root) else {
             continue;
         };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        // Only a regular file is read, and never waited on. A scene has no read
-        // limit: one would drop larger scenes out of the map.
-        let Ok(content) = read_regular_to_string_unlimited(&full) else {
+        // Only a path the index can store exactly is a target (S1b-6): a
+        // backslash is a name's own byte off Windows, never a separator.
+        let Ok(rel) = stored_relative(rel) else {
+            continue;
+        };
+        // Only a regular file is read, never waited on, and never past the
+        // limit its extraction as a source file has.
+        let Ok(content) = read_scene_text(&full, max_file_size) else {
             continue;
         };
         if let Some(uid) = parse_scene_uid(&content) {
@@ -237,6 +245,13 @@ pub(crate) fn scene_uid_map(project_root: &str) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+/// The text of the scene or sidecar at `full`: a regular file, read without
+/// waiting and only up to `max_file_size` clamped to [`MAX_FILE_SIZE_CEILING`];
+/// a larger one is an error, so it leaves the uid map.
+fn read_scene_text(full: &Path, max_file_size: u64) -> std::io::Result<String> {
+    read_regular_to_string(full, max_file_size.min(MAX_FILE_SIZE_CEILING))
 }
 
 /// Recursively collect `.tscn` files under `dir`, skipping the engine-managed
@@ -257,9 +272,13 @@ fn collect_tscn_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// result is independent of directory-iteration order. Each entry maps the uid
 /// to the sidecar's own path with the trailing `.uid` stripped (the `.gd`),
 /// repo-relative with `/`. An unreadable sidecar, or one whose content is not a
-/// `uid://…` line, contributes nothing. An empty or unreadable `project_root`
-/// yields an empty map.
-pub(crate) fn gd_uid_sidecar_map(project_root: &str) -> BTreeMap<String, String> {
+/// `uid://…` line, contributes nothing, and so does one larger than
+/// `max_file_size`, as in [`scene_uid_map`]. An empty or unreadable
+/// `project_root` yields an empty map.
+pub(crate) fn gd_uid_sidecar_map(
+    project_root: &str,
+    max_file_size: u64,
+) -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     if project_root.is_empty() {
         return out;
@@ -272,12 +291,15 @@ pub(crate) fn gd_uid_sidecar_map(project_root: &str) -> BTreeMap<String, String>
         let Ok(rel) = full.strip_prefix(root) else {
             continue;
         };
-        let rel = rel.to_string_lossy().replace('\\', "/");
+        // As in `scene_uid_map`: only a path the index can store (S1b-6).
+        let Ok(rel) = stored_relative(rel) else {
+            continue;
+        };
         let Some(gd_path) = rel.strip_suffix(".uid") else {
             continue;
         };
         // Read as a scene is read, above.
-        let Ok(content) = read_regular_to_string_unlimited(&full) else {
+        let Ok(content) = read_scene_text(&full, max_file_size) else {
             continue;
         };
         if let Some(uid) = parse_uid_sidecar(&content) {
@@ -696,6 +718,10 @@ fn quote(unquoted: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The default `indexing.max_file_size`, which every map test reads under
+    /// unless it is about the limit.
+    const LIMIT: u64 = codegraph_core::config::DEFAULT_MAX_FILE_SIZE;
+
     #[test]
     fn parse_scene_uid_reads_gd_scene_header() {
         let content = "[gd_scene load_steps=2 format=3 uid=\"uid://dr6r06q24gfti\"]\n\n[node name=\"Root\" type=\"Node\"]\n";
@@ -739,7 +765,7 @@ mod tests {
             "[gd_scene format=3 uid=\"uid://xyz\"]\n",
         )
         .unwrap();
-        let map = scene_uid_map(&dir.to_string_lossy());
+        let map = scene_uid_map(&dir.to_string_lossy(), LIMIT);
         assert_eq!(
             map.get("uid://xyz").map(String::as_str),
             Some("Scenes/menu.tscn")
@@ -760,7 +786,7 @@ mod tests {
             "[gd_scene format=3 uid=\"uid://same\"]\n",
         )
         .unwrap();
-        let map = scene_uid_map(&dir.to_string_lossy());
+        let map = scene_uid_map(&dir.to_string_lossy(), LIMIT);
         assert_eq!(
             map.get("uid://same").map(String::as_str),
             Some("a.tscn"),
@@ -771,7 +797,7 @@ mod tests {
 
     #[test]
     fn scene_uid_map_empty_root_is_empty() {
-        assert!(scene_uid_map("").is_empty());
+        assert!(scene_uid_map("", LIMIT).is_empty());
     }
 
     /// A `.tscn` that is a FIFO contributes nothing, without waiting for a
@@ -789,7 +815,7 @@ mod tests {
         crate::test_fifo::make_fifo(&fifo);
         let root = dir.to_string_lossy().into_owned();
         let map = crate::test_fifo::returns_without_blocking("scene_uid_map", &fifo, move || {
-            scene_uid_map(&root)
+            scene_uid_map(&root, LIMIT)
         });
         assert_eq!(
             map.into_iter().collect::<Vec<_>>(),
@@ -798,8 +824,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A scene has no read limit: one past the default `max_file_size`
-    /// (1 MiB) is still mapped.
+    /// A scene is read up to the project's `max_file_size`, not a fixed
+    /// configuration limit: one past 1 MiB is still mapped when the project
+    /// raises the limit to 2 MiB.
     #[test]
     fn scene_uid_map_maps_a_scene_past_one_mebibyte() {
         let dir = temp_dir("large-scene");
@@ -810,11 +837,50 @@ mod tests {
         }
         std::fs::write(dir.join("large.tscn"), &scene).unwrap();
         assert!(std::fs::metadata(dir.join("large.tscn")).unwrap().len() > 1024 * 1024);
-        let map = scene_uid_map(&dir.to_string_lossy());
+        let map = scene_uid_map(&dir.to_string_lossy(), 2 * 1024 * 1024);
         assert_eq!(
             map.into_iter().collect::<Vec<_>>(),
             [("uid://large".to_string(), "large.tscn".to_string())]
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A scene or sidecar larger than `max_file_size` leaves its uid map, as
+    /// its extraction as a source file records it by size alone; one at the
+    /// limit stays. The limit is clamped to the ceiling, whatever is passed.
+    #[test]
+    fn a_scene_or_sidecar_over_max_file_size_leaves_the_uid_map() {
+        let dir = temp_dir("over-limit");
+        let pad = |text: &str, len: usize| format!("{text}{}", " ".repeat(len - text.len()));
+        let header = |uid: &str| format!("[gd_scene format=3 uid=\"uid://{uid}\"]\n");
+        std::fs::write(dir.join("at.tscn"), pad(&header("at"), 4096)).unwrap();
+        std::fs::write(dir.join("over.tscn"), pad(&header("over"), 4097)).unwrap();
+        std::fs::write(dir.join("at.gd.uid"), pad("uid://at_gd\n", 4096)).unwrap();
+        std::fs::write(dir.join("over.gd.uid"), pad("uid://over_gd\n", 4097)).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+
+        assert_eq!(
+            scene_uid_map(&root, 4096).into_iter().collect::<Vec<_>>(),
+            [("uid://at".to_string(), "at.tscn".to_string())]
+        );
+        assert_eq!(
+            gd_uid_sidecar_map(&root, 4096)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [("uid://at_gd".to_string(), "at.gd".to_string())]
+        );
+        // Under a limit both fit, both are mapped.
+        assert_eq!(scene_uid_map(&root, 4097).len(), 2);
+        assert_eq!(gd_uid_sidecar_map(&root, 4097).len(), 2);
+
+        // Past the ceiling: a sparse scene one byte over it is not mapped
+        // even when the caller passes no limit at all.
+        let big = std::fs::File::create(dir.join("big.tscn")).unwrap();
+        std::io::Write::write_all(&mut &big, header("big").as_bytes()).unwrap();
+        big.set_len(MAX_FILE_SIZE_CEILING + 1).unwrap();
+        let unlimited = scene_uid_map(&root, u64::MAX);
+        assert!(!unlimited.contains_key("uid://big"), "{unlimited:?}");
+        assert!(unlimited.contains_key("uid://over"), "{unlimited:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -829,7 +895,7 @@ mod tests {
         let root = dir.to_string_lossy().into_owned();
         let map =
             crate::test_fifo::returns_without_blocking("gd_uid_sidecar_map", &fifo, move || {
-                gd_uid_sidecar_map(&root)
+                gd_uid_sidecar_map(&root, LIMIT)
             });
         assert_eq!(
             map.into_iter().collect::<Vec<_>>(),
@@ -852,7 +918,7 @@ mod tests {
             "uid://bb1ewunp0bc47\n",
         )
         .unwrap();
-        let map = gd_uid_sidecar_map(&dir.to_string_lossy());
+        let map = gd_uid_sidecar_map(&dir.to_string_lossy(), LIMIT);
         assert_eq!(
             map.get("uid://bb1ewunp0bc47").map(String::as_str),
             Some("Scripts/Autoloads/effect_manager.gd")
@@ -865,7 +931,7 @@ mod tests {
         let dir = temp_dir("sidecar-dup");
         std::fs::write(dir.join("a.gd.uid"), "uid://same\n").unwrap();
         std::fs::write(dir.join("b.gd.uid"), "uid://same\n").unwrap();
-        let map = gd_uid_sidecar_map(&dir.to_string_lossy());
+        let map = gd_uid_sidecar_map(&dir.to_string_lossy(), LIMIT);
         assert_eq!(
             map.get("uid://same").map(String::as_str),
             Some("a.gd"),
@@ -874,11 +940,83 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A project path as the index stores it: `/`-separated names, none
+    /// empty, `.` or `..`, and no backslash.
+    #[cfg(unix)]
+    fn is_plain_project_path(path: &str) -> bool {
+        !path.is_empty()
+            && path
+                .split('/')
+                .all(|name| !name.is_empty() && name != "." && name != ".." && !name.contains('\\'))
+    }
+
+    /// On Linux and macOS a backslash is an ordinary byte of a name. The
+    /// scene and uid-sidecar walks map every uid to a project path the index
+    /// can store: a name holding a backslash is skipped, never read as a
+    /// path that leaves the root, names it absolutely or aliases another.
+    #[cfg(unix)]
+    #[test]
+    fn uid_walks_map_only_to_paths_the_index_can_store() {
+        let dir = temp_dir("unstorable");
+        let rooted = format!("{}\\x", dir.to_string_lossy().replace('/', "\\"));
+        std::fs::create_dir_all(dir.join("Scenes")).unwrap();
+        std::fs::write(
+            dir.join("Scenes/menu.tscn"),
+            "[gd_scene format=3 uid=\"uid://menu\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("player.gd.uid"), "uid://player\n").unwrap();
+        for (index, decoy) in [
+            "..\\outside\\main".to_string(),
+            "a\\..\\..\\outside\\main".to_string(),
+            rooted,
+            ".\\alias".to_string(),
+            "d\\/inner".to_string(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let scene = dir.join(format!("{decoy}.tscn"));
+            std::fs::create_dir_all(scene.parent().unwrap()).unwrap();
+            std::fs::write(
+                &scene,
+                format!("[gd_scene format=3 uid=\"uid://scene{index}\"]\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(format!("{decoy}.gd.uid")),
+                format!("uid://script{index}\n"),
+            )
+            .unwrap();
+        }
+
+        let scenes = scene_uid_map(&dir.to_string_lossy(), LIMIT);
+        let scripts = gd_uid_sidecar_map(&dir.to_string_lossy(), LIMIT);
+        std::fs::remove_dir_all(&dir).ok();
+        let unstorable = scenes
+            .iter()
+            .chain(&scripts)
+            .filter(|(_, path)| !is_plain_project_path(path))
+            .collect::<Vec<_>>();
+        assert!(
+            unstorable.is_empty(),
+            "uids mapped to paths the index cannot store: {unstorable:?}"
+        );
+        assert_eq!(
+            scenes.get("uid://menu").map(String::as_str),
+            Some("Scenes/menu.tscn")
+        );
+        assert_eq!(
+            scripts.get("uid://player").map(String::as_str),
+            Some("player.gd")
+        );
+    }
+
     #[test]
     fn gd_uid_sidecar_map_unknown_uid_absent() {
         let dir = temp_dir("sidecar-empty");
         std::fs::write(dir.join("noise.gd.uid"), "not-a-uid-line\n").unwrap();
-        let map = gd_uid_sidecar_map(&dir.to_string_lossy());
+        let map = gd_uid_sidecar_map(&dir.to_string_lossy(), LIMIT);
         assert!(
             !map.contains_key("uid://missing"),
             "an absent uid maps to nothing"

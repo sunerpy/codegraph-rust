@@ -11,7 +11,7 @@
 //!
 //! ### Defaults
 //! - app.log_level: "info"
-//! - indexing.max_file_size: 1048576 bytes
+//! - indexing.max_file_size: 1048576 bytes, clamped to [`MAX_FILE_SIZE_CEILING`] (16 MiB)
 //! - indexing.ignore_dirs: standard per-ecosystem names (node_modules, target, dist, etc.)
 //! - watch.enabled: true
 //! - watch.debounce_ms: 2000
@@ -105,6 +105,12 @@ pub struct IndexingConfig {
 // Skip files larger than this (bytes). Generated bundles, minified JS, and
 // vendored blobs blow the WASM heap. 1 MB covers essentially all hand-written source.
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 1024 * 1024;
+
+/// The most `indexing.max_file_size` can raise the read limit to. A project's
+/// `config.toml` can be committed by whoever owns the repository, so a larger
+/// value is clamped here (with a warning) when the config is parsed, and every
+/// source read clamps its limit again.
+pub const MAX_FILE_SIZE_CEILING: u64 = 16 * 1024 * 1024;
 
 fn default_max_file_size() -> u64 {
     DEFAULT_MAX_FILE_SIZE
@@ -299,8 +305,28 @@ impl Config {
         let path = path.as_ref();
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading config file: {}", path.display()))?;
-        let cfg: Config =
-            toml::from_str(&raw).with_context(|| format!("parsing TOML: {}", path.display()))?;
+        Self::parse(&raw, path)
+    }
+
+    /// Parse the TOML text of the config file at `origin`, the one step every
+    /// config source (the project's `config.toml`, `--config`, `APP_CONFIG`)
+    /// goes through. A `max_file_size` over [`MAX_FILE_SIZE_CEILING`] is
+    /// clamped to it, with a warning naming the file and the original value.
+    pub fn parse(raw: &str, origin: &Path) -> Result<Self> {
+        let mut cfg: Config =
+            toml::from_str(raw).with_context(|| format!("parsing TOML: {}", origin.display()))?;
+        if cfg.indexing.max_file_size > MAX_FILE_SIZE_CEILING {
+            tracing::warn!(
+                config = %origin.display(),
+                max_file_size = cfg.indexing.max_file_size,
+                ceiling = MAX_FILE_SIZE_CEILING,
+                "indexing.max_file_size in {} is {}, over the ceiling; using {} bytes",
+                origin.display(),
+                cfg.indexing.max_file_size,
+                MAX_FILE_SIZE_CEILING,
+            );
+            cfg.indexing.max_file_size = MAX_FILE_SIZE_CEILING;
+        }
         Ok(cfg)
     }
 
@@ -340,9 +366,7 @@ impl Config {
                     .with_context(|| format!("reading config file: {}", project_config.display()));
             }
         };
-        let config: Config = toml::from_str(&raw)
-            .with_context(|| format!("parsing TOML: {}", project_config.display()))?;
-        Ok(Arc::new(config))
+        Self::parse(&raw, &project_config).map(Arc::new)
     }
 
     /// Load the PROCESS-BOOTSTRAP config, before any project is addressed.
@@ -1009,6 +1033,83 @@ ignore_paths = ["custom/gen*"]
         );
         assert_eq!(first.app.name, "scoped");
         assert_eq!(second.app.name, "scoped");
+
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// The events `body` logs at WARN or above, one formatted line each.
+    fn logged_warnings<T>(body: impl FnOnce() -> T) -> (T, Vec<String>) {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let value = tracing::subscriber::with_default(subscriber, body);
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        (value, text.lines().map(str::to_owned).collect())
+    }
+
+    const CEILING: u64 = MAX_FILE_SIZE_CEILING;
+
+    fn config_with_max(max: u64) -> String {
+        format!("[app]\nname = \"p\"\n\n[indexing]\nmax_file_size = {max}\n")
+    }
+
+    /// A committed `config.toml` cannot raise the read limit past the ceiling,
+    /// whichever source the config comes from; the clamp names file and value.
+    #[test]
+    fn a_max_file_size_over_the_ceiling_is_clamped_with_one_warning() {
+        let _env = AppConfigEnvGuard::unset();
+        let (project, paths) = project_paths("ceiling");
+        let huge = i64::MAX as u64;
+        write_current_config(&paths, &config_with_max(huge));
+        let project_config = paths.config_toml();
+
+        let (config, warnings) = logged_warnings(|| Config::load_for_paths(None, &paths).unwrap());
+        assert_eq!(config.indexing.max_file_size, CEILING);
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(warnings[0].contains(&huge.to_string()), "{warnings:#?}");
+        assert!(
+            warnings[0].contains(&project_config.display().to_string()),
+            "{warnings:#?}"
+        );
+
+        let explicit = project.join("explicit.toml");
+        std::fs::write(&explicit, config_with_max(CEILING + 1)).unwrap();
+        let (config, warnings) =
+            logged_warnings(|| Config::load_for_paths(Some(&explicit), &paths).unwrap());
+        assert_eq!(config.indexing.max_file_size, CEILING);
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        drop(_env);
+        {
+            let _env = AppConfigEnvGuard::set(Some(&explicit));
+            let (config, warnings) =
+                logged_warnings(|| Config::load_for_paths(None, &paths).unwrap());
+            assert_eq!(config.indexing.max_file_size, CEILING);
+            assert_eq!(warnings.len(), 1, "{warnings:#?}");
+            let (config, _) = logged_warnings(|| Config::load_env_or_default(None).unwrap());
+            assert_eq!(config.indexing.max_file_size, CEILING);
+        }
+
+        for max in [CEILING, 2 * 1024 * 1024] {
+            std::fs::write(&explicit, config_with_max(max)).unwrap();
+            let (config, warnings) = logged_warnings(|| Config::from_path(&explicit).unwrap());
+            assert_eq!(config.indexing.max_file_size, max);
+            assert!(warnings.is_empty(), "{warnings:#?}");
+        }
 
         let _ = std::fs::remove_dir_all(project);
     }

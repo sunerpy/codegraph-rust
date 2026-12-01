@@ -577,6 +577,10 @@ Three error channels:
   is one: the reason names both schema versions and nothing in the index changes
   ([`cli.md`](cli.md#an-index-a-newer-codegraph-wrote)).
 
+A file whose source is not served because it lies outside the project root is
+not an error: the view says so in an ordinary result
+([Source outside the project root](#source-outside-the-project-root)).
+
 ---
 
 ## Daemon & live watch
@@ -918,3 +922,46 @@ and `codegraph_impact` check every indexed file they would name against disk,
 and when one changed or disappeared since its last sync they name those files
 instead of answering from the frozen graph. `codegraph_status` reports the
 state as `Auto-sync:`.
+
+### Source outside the project root
+
+Every view that returns source reads it through the same probe as the drift
+check: `codegraph_node` (symbol and file view), `codegraph_explore`, the CLI's
+`node`, `explore` and `context`, the Claude prompt-hook, and the same tools over
+HTTP or a daemon session. Before that probe reads a file, it checks the stored
+path twice:
+
+1. **Lexically**, without touching the filesystem: the stored path must be
+   relative, with no `..` component, no root, and no drive or UNC prefix.
+2. **Through the links on disk**: the canonical path of the file must lie inside
+   the canonical project root, compared component by component, so
+   `/a/proj2` is not inside `/a/proj`. A file that does not resolve on disk is
+   unreadable, as it was before this check.
+
+A file that fails either check is not served. The view is still an ordinary
+result (`isError: false`) and gives no source, outline, signature, docstring or
+`Read` suggestion for it:
+
+- the file view, with or without `symbolsOnly`, is the single line
+  `**<path>** — not served: <reason>`, where the reason says whether the stored
+  path leads outside the root or a link on disk takes it there;
+- a symbol view keeps the heading, `**Location:**`, a
+  `> Source not served: <reason>` line and the trail;
+- `codegraph_explore` leaves the file out, as it does an unreadable one;
+- `codegraph context` gives no code block for its symbols and names them on
+  stderr in one `warning:` line.
+
+A refused file is not drift: it adds no staleness banner, and while auto-sync is
+recovering or disabled it does not make `codegraph_search`, `codegraph_callers`,
+`codegraph_callees` or `codegraph_impact` refuse to answer. The check changes
+what a view serves, not the index. Its rows stay in the index and in list
+results until a rebuild drops them. Indexing never stores a path outside the
+root, and an index from an older extraction version is rebuilt by `sync`
+([extraction-version upgrades](cli.md#extraction-version-upgrades)).
+
+A link inside the project to a directory outside it is still followed when
+indexing ([live file watch](cli.md#live-file-watch)), so the files behind it
+stay in the index under the link's path. Their names, signatures (including a
+variable's initial value) and docstrings appear in `codegraph_search`,
+`codegraph_callers` and the other list results; their source bodies and file
+views are not served.

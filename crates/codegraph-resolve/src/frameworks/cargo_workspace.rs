@@ -131,8 +131,9 @@ pub fn crate_map<C: ResolutionContext + ?Sized>(context: &C) -> CrateMap {
 /// The direct subdirectories of the project-relative directory `dir` under
 /// `project_root`, sorted by name (upstream #151's `listDirectories`, which
 /// a glob member's walk reads; `.` or `""` is the root). A directory that
-/// leaves the root lexically, one that cannot be read, and a name that is
-/// no UTF-8 list none; a symbolic link is no directory, as upstream's
+/// leaves the root lexically and one that cannot be read list none, and a
+/// name the index cannot store (no UTF-8, or a backslash) is not listed
+/// (S1b-6); a symbolic link is no directory, as upstream's
 /// `Dirent.isDirectory()` reads it.
 pub(crate) fn list_directories_within(project_root: &str, dir: &str) -> Vec<String> {
     let Some(path) = pathutil::lexical_path_within_root(project_root, dir) else {
@@ -148,7 +149,11 @@ fn list_directories_at(path: &Path) -> Vec<String> {
     let mut names: Vec<String> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|entry| {
+            codegraph_core::project_path::stored_name(&entry.file_name())
+                .ok()
+                .map(str::to_string)
+        })
         .collect();
     names.sort();
     names
@@ -963,5 +968,18 @@ mod tests {
             Vec::<String>::new()
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// On Linux and macOS a backslash is an ordinary byte of a name: a
+    /// subdirectory whose name the index cannot store is not listed.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_lists_no_name_the_index_cannot_store() {
+        let root = temp_dir("list-unstorable");
+        std::fs::create_dir_all(root.join("crates/core")).unwrap();
+        std::fs::create_dir_all(root.join("crates/a\\..\\b")).unwrap();
+        let listed = list_directories_within(root.to_str().unwrap(), "crates");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(listed, ["core"]);
     }
 }

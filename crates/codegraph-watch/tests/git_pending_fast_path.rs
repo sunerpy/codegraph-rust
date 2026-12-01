@@ -1143,3 +1143,41 @@ fn a_git_ignored_shopify_theme_marker_declines() {
         paths(&["templates/index.json"])
     );
 }
+
+/// A committed name the index cannot store as it is (a backslash is an
+/// ordinary byte of a name on Linux and macOS) is pending nowhere: the scan
+/// skips it, so neither the fast path, which takes the name from git, nor the
+/// full inventory reports it, before or after a sync, and no sync stores it.
+#[cfg(unix)]
+#[test]
+fn a_committed_name_the_index_cannot_store_is_pending_nowhere() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("unstorable") else {
+        return;
+    };
+    repo.write("..\\outside\\o.cs", "public class Decoy {}\n");
+    repo.commit("a name holding backslashes");
+
+    let (pending, source) = repo.pending();
+    let full = repo.full();
+    assert!(
+        pending.is_empty() && full.is_empty(),
+        "pending through {source:?}: {pending:?}; the full inventory: {full:?}"
+    );
+    repo.sync();
+    let (pending, source) = repo.pending();
+    let full = repo.full();
+    assert!(
+        pending.is_empty() && full.is_empty(),
+        "after a sync, pending through {source:?}: {pending:?}; the full inventory: {full:?}"
+    );
+    let mut stored = repo
+        .store()
+        .all_files()
+        .unwrap()
+        .into_iter()
+        .map(|file| file.path)
+        .collect::<Vec<_>>();
+    stored.sort();
+    assert_eq!(stored, paths(&["src/a.ts", "src/b.ts"]));
+}
