@@ -618,6 +618,12 @@ Each request-scoped engine loads the addressed project's JSON rules followed by
 its authoritative TOML rules, so a long-lived stdio or HTTP process observes
 edits on its next search/explore request without changing the graph.
 
+Project configuration and index state are read only from regular files
+([`cli.md`](cli.md#files-codegraph-reads-from-the-project-and-index-directory)).
+A project file that resolves to a device or a FIFO, the server's own standard
+input included, is refused without being opened, so a stdio server never reads
+its protocol input through a project file.
+
 Exactly one process owns background writes for each indexed project. Besides the
 short-lived `index.lock` leases taken by individual mutations, the daemon holds an
 OS kernel exclusive lock on `.codegraph/writer.pid` for its whole watcher/catch-up

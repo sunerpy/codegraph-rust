@@ -133,6 +133,42 @@ lease/state gates are configured by the store rather than by callers.
 See [`data-model.md`](data-model.md) for the current schema version, tables,
 indexes, and migration history.
 
+### Reading project and index files
+
+`codegraph-core`'s `source_file` module holds the readers for every file a
+project or its index directory supplies. Source files go through
+`read_source_file`. Every other such file goes through one of two families:
+
+- `open_regular_file`, `read_regular_file` and `read_regular_to_string` follow
+  links, as indexing does. They read project inputs: manifests, `go.mod`,
+  `tsconfig.json` and its `extends` chain, the root `.gitignore`,
+  `codegraph.json`, `config.toml`, Godot scenes, and the source a stored row
+  names.
+- `read_regular_file_nofollow` refuses a link, dangling or not. It reads the
+  state files codegraph publishes in the index directory itself, which are
+  never links: `daemon.pid` and `writer.json`.
+
+Both families refuse a FIFO, device, socket or directory from its `stat`
+without opening it, open without waiting (on Unix with `O_NONBLOCK` and
+`O_NOCTTY`, plus `O_NOFOLLOW` for the second family), and check the opened
+handle again, so an entry replaced in between is refused as well. On Windows the
+no-follow reader also refuses a reparse point. A read that would wait fails
+instead. No reader returns more than its limit, whatever size the file reports:
+reaching the limit plus one byte is an error. A reader that already had a limit
+keeps it; one that had none uses `CONFIG_READ_LIMIT` (4 MiB) for a project input
+or configuration file and `STATE_READ_LIMIT` (64 KiB) for a state file. Godot
+scenes and their `.gd.uid` sidecars are still read without a limit. Each caller
+keeps its decoding: strict UTF-8 stays strict, and lossy stays lossy.
+
+A project input that cannot be read this way counts as absent, as a missing one
+does. The project's `config.toml` is the exception: reading it fails the command
+([`cli.md`](cli.md#files-codegraph-reads-from-the-project-and-index-directory)).
+The index-state slots keep their own link check and are read through
+`open_regular_file` within `STATE_READ_LIMIT`; a slot that is present but is
+not a regular file, is larger than that, or cannot be read makes the index
+`corrupt`. A database path that is a FIFO, device or socket is refused before
+SQLite opens it.
+
 ### Resolution
 
 `ReferenceResolver` reads the complete extracted snapshot (or the bounded
@@ -1173,6 +1209,47 @@ executable is replaced or removed. Explicit direct mode
 (`CODEGRAPH_NO_DAEMON=1`) may own the writer instead; a second direct process fails
 fast rather than alternating sync mutations. An unindexed explicit path remains
 state-free: only `codegraph init` creates an index namespace.
+
+A daemon publishes its rendezvous record, `daemon.pid`, by writing a regular
+file and renaming it into place, so only a regular file there is a record. Every
+read goes through one classifier in `codegraph-daemon`'s `lock` module. A link
+(dangling or not), a FIFO, a device, a socket, a directory, or a regular file
+larger than `STATE_READ_LIMIT`, not UTF-8, or not a record is no daemon's
+record: it is never decoded, followed or judged live. Clearing a stale record
+removes that entry itself, never what a link names; a directory stays. A start
+that clears a stale record and claims again does so at most three times, then
+fails naming `daemon.pid`. The `socketPath` of a record is used only when it is
+byte for byte one of the rendezvous candidates the reader computes for the
+project itself (on Windows, the project's pipe name); otherwise the reader uses
+the project's default rendezvous. A client whose `TMPDIR` differs from the
+daemon's therefore does not attach to a daemon bound on the temp-dir candidate
+and serves the session directly.
+
+Socket removal follows one rule. A daemon removes the socket it bound itself
+when it exits. Any other cleanup removes the entry at a socket path only after
+proving that nothing listens there: the entry is itself a socket (not a link to
+one) and a non-blocking connect to it is refused. Any other connect result,
+including success, a full backlog or a permission error, leaves the entry. On
+Windows no cleanup removes a rendezvous; a named pipe goes with its owner. A
+daemon that finds the writer lock held never bound a socket, so it withdraws
+only its own record. When it binds, a daemon removes a link, a regular file or
+another non-socket entry at a candidate path, skips a directory, and removes a
+socket only when that socket is proven dead. A socket that a daemon still
+listens on stops the start with `a codegraph daemon is already listening at
+<path>; not replacing it`, after the new daemon withdraws its own record, so one
+project never has two daemons.
+
+A live daemon checks its record on every lifecycle tick (250 ms). It publishes
+its own record again when the record is missing, is not a record, or names a
+dead pid. It leaves the record alone when the record names itself or another
+live pid, when it is empty (a record being published) or unreadable, when the
+index root holds an uninit tombstone, and when writing its own fails. So when a
+live daemon's record is replaced by one that names a dead pid, the daemon's
+socket is not removed: the daemon keeps accepting connections, and its watcher
+keeps syncing. A heal clears only the replaced record. A daemon started
+meanwhile either attaches to the running one and exits with `daemon already
+running`, or meets the writer lock, withdraws its own record and exits; neither
+touches the socket. Within a tick the record names the running daemon again.
 
 Streamable HTTP is different: a server is keyed by bind address and can be pinned
 to one project or globally accept explicit per-call projects. Detached HTTP and

@@ -1208,13 +1208,24 @@ through a deterministic candidate chain — first the project-dir
 `.codegraph/daemon.sock`, then a hashed socket under the system temp dir — and
 records the socket it actually bound in the lock file. The pid/lock file always
 stays at `.codegraph/daemon.pid`, and clients read the recorded socket from the
-lock, so they attach to whichever candidate the daemon chose.
+lock, so they attach to whichever candidate the daemon chose. A client uses the
+recorded socket only when it is one of the candidates the client computes for
+the project itself. A client whose `TMPDIR` differs from the daemon's therefore
+does not attach to a daemon bound on the temp-dir candidate, and serves the
+session directly instead.
 
 If the daemon crashes and leaves a stale lock:
 
 ```bash
 codegraph unlock [path]   # removes the stale lock file; live daemon pids are left intact
 ```
+
+`unlock` also removes a `.codegraph/daemon.pid` that is no daemon's record: a
+link (dangling or not), a FIFO, a device, a socket, or a regular file that is
+too large, not UTF-8, or not a record. It removes the entry itself, never what a
+link names. See
+[Files codegraph reads from the project and index directory](#files-codegraph-reads-from-the-project-and-index-directory)
+for the states `unlock` leaves alone.
 
 To suppress the daemon entirely in CI or scripted contexts:
 
@@ -1627,6 +1638,60 @@ Upgrade CodeGraph to use it again. To discard it instead, run `codegraph uninit
 would succeed: a state it accepts and, for a current index, a readable database
 with this binary's extraction stamp. The newer schema is reported before a leftover uninit
 tombstone, whose `init` recovery would refuse such an index.
+
+### Files codegraph reads from the project and index directory
+
+CodeGraph reads project configuration and index state only from regular
+files, and never more than a read limit of each. A FIFO, device, socket or
+directory is refused without being opened, and no read waits for data.
+[`architecture.md`](architecture.md#reading-project-and-index-files) describes
+the readers.
+
+- **Project inputs.** Root and member `package.json`, `pnpm-workspace.yaml`,
+  `go.mod`, `tsconfig.json` and `jsconfig.json` with their `extends` chains, the
+  project-root `.gitignore`, and `.codegraph/codegraph.json` are read through
+  links, like source files. One that is not a regular file, is larger than
+  4 MiB, or (where it is read as text) is not UTF-8 counts as absent, as a
+  missing file does. A reader that already had a size limit keeps it. Godot
+  scenes and their `.gd.uid` sidecars are read from regular files only, with no
+  size limit.
+- **The project `config.toml`.** The selected index root's `config.toml` gives
+  the defaults when it is missing, a dangling link included. When it is not a
+  regular file or is larger than 4 MiB, the command fails, as it already does
+  for a directory there:
+  `reading config file: <path>: not a regular file (fifo)`. A file `APP_CONFIG`
+  names replaces it and is read as before.
+- **`daemon.pid`.** Only a regular file of at most 64 KiB that holds a daemon
+  record counts as one. Any other entry there, such as a link (dangling or not)
+  or a FIFO, is a stale record: the next daemon start removes the entry itself
+  and starts this project's daemon, and `codegraph unlock` removes it too. A
+  directory there cannot be removed this way, and the daemon start fails
+  naming it. A regular record that names a live process which is not this
+  project's daemon keeps every daemon from starting: `daemon.log` reports
+  `daemon already running for this project (pid N)`, `status` reports
+  `daemonRunning: true`, sessions serve without auto-sync, and
+  `codegraph unlock` leaves the record because its pid is live. Remove
+  `.codegraph/daemon.pid` to recover; a daemon that does serve the project
+  publishes its record again within a quarter of a second.
+- **`writer.pid`.** When it is not a regular file, a direct session
+  (`CODEGRAPH_NO_DAEMON=1`) exits with
+  `writer lock path is not a regular physical file: <path>`, and in default
+  daemon mode the daemon exits with the same message in `daemon.log` while
+  sessions serve reads without auto-sync. Remove `.codegraph/writer.pid` to
+  recover. Its JSON companion `writer.json` is diagnostic: one that is not a
+  regular file or is larger than 64 KiB counts as no record.
+- **State slots.** An `index-state.0.json` or `index-state.1.json` that is
+  present but is a link, a directory or another non-regular entry, is larger
+  than 64 KiB, or holds malformed JSON makes `status` report `corrupt`; `sync`,
+  `index --force` and `uninit --force` refuse the index. Remove that entry, then
+  run `codegraph init`.
+- **The `uninitialized` tombstone.** When it is not a regular file,
+  `uninit --force` refuses with
+  `refusing to remove non-file v2 lifecycle child <path>`. Remove it, then run
+  `codegraph init`.
+- **The database.** A `codegraph.db` that is a FIFO, device or socket is
+  refused before SQLite opens it, and the command reports it as not a regular
+  file.
 
 ### Index diagnostics
 
