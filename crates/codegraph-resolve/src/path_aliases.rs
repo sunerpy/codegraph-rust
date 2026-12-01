@@ -49,11 +49,13 @@ pub fn alias_config_inputs(project_root: &str) -> Vec<PathBuf> {
 /// The directories the nearest-config lookup visits for `from_file`, a
 /// project path, nearest first (upstream #2165 `getNearestAliases`): the
 /// file's directory and each one above it, the project root excluded. Empty
-/// for a file at the root, and for a path that is absolute or has a `..`
-/// segment, which could leave the project.
+/// for a file at the root, and for a path that is absolute, has a `..`
+/// segment, or holds a `\` a host may read as a separator, which could leave
+/// the project.
 pub fn nearest_alias_walk(from_file: &str) -> Vec<&str> {
     let leaves = from_file.starts_with('/')
         || from_file.as_bytes().get(1) == Some(&b':')
+        || from_file.contains('\\')
         || from_file.split('/').any(|segment| segment == "..");
     let mut dirs = Vec::new();
     if leaves {
