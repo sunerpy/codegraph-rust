@@ -8,6 +8,7 @@
 
 use std::sync::LazyLock;
 
+use codegraph_core::source_file::CONFIG_READ_LIMIT;
 use codegraph_core::types::Language;
 
 use crate::{Case, Change};
@@ -10289,23 +10290,25 @@ pub fn typescript_tsconfig_paths_alias_appears() -> Case {
         .edge_after("file:src/main.ts", "imports", "function double")
 }
 
-/// A `tsconfig.json` past 64 MiB, its `paths` sending `@lib/*` to `target`,
-/// padded with whitespace to a fixed length.
+/// A `tsconfig.json` just under the configuration read limit, its `paths`
+/// sending `@lib/*` to `target`, padded with whitespace to a fixed length.
 fn large_tsconfig(target: &str) -> String {
     let text = format!(
         "{{\"compilerOptions\":{{\"baseUrl\":\".\",\"paths\":{{\"@lib/*\":[\"{target}\"]}}}}}}"
     );
-    format!("{text}{}\n", " ".repeat(64 * 1024 * 1024 + 1))
+    let padding = usize::try_from(CONFIG_READ_LIMIT).unwrap() - 1024;
+    format!("{text}{}\n", " ".repeat(padding))
 }
 
 static LARGE_TSCONFIG_ELSEWHERE: LazyLock<String> = LazyLock::new(|| large_tsconfig("src/xyz/*"));
 static LARGE_TSCONFIG_LIB: LazyLock<String> = LazyLock::new(|| large_tsconfig("src/lib/*"));
 
-/// W5 goal review: a control file is read whole whatever its size. A
-/// `tsconfig.json` past 64 MiB, replaced with its length and modification
-/// time kept, moves the alias, as a fresh index of the new text has it (the
-/// digest once stood in the size and mtime for the text past 64 MiB).
-pub fn typescript_tsconfig_past_64_mib_replaced_with_its_size_and_mtime_kept() -> Case {
+/// W5 goal review: a control file is read whole, however large within the
+/// configuration read limit. A `tsconfig.json` just under that limit,
+/// replaced with its length and modification time kept, moves the alias, as a
+/// fresh index of the new text has it (the digest once stood in the size and
+/// mtime for a text past 64 MiB).
+pub fn typescript_tsconfig_near_the_read_limit_replaced_with_its_size_and_mtime_kept() -> Case {
     assert_eq!(LARGE_TSCONFIG_ELSEWHERE.len(), LARGE_TSCONFIG_LIB.len());
     Case::new(Change::ControlFile, &[Language::TypeScript])
         .file("tsconfig.json", LARGE_TSCONFIG_ELSEWHERE.as_str())

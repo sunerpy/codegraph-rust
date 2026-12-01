@@ -1787,7 +1787,7 @@ matrix! {
     luau_loader_functions_appear_in_config_toml,
     lua_module_roots_change_moves_a_require_and_the_calls_through_it,
     typescript_tsconfig_paths_alias_appears,
-    typescript_tsconfig_past_64_mib_replaced_with_its_size_and_mtime_kept,
+    typescript_tsconfig_near_the_read_limit_replaced_with_its_size_and_mtime_kept,
     typescript_react_dependency_appears_in_package_json,
     javascript_jsconfig_paths_alias_appears,
     typescript_tsconfig_paths_alias_disappears,
