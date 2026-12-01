@@ -77,7 +77,7 @@ struct Record {
 /// `.git/info/exclude`, index root, extraction rules, binary) proves nothing
 /// about this one.
 pub fn scope_fingerprint(root: &Path, options: &ExtractOptions) -> String {
-    let gitignore = fs::read(root.join(".gitignore")).unwrap_or_default();
+    let gitignore = codegraph_extract::engine::read_root_gitignore(root).unwrap_or_default();
     let repository_exclude =
         codegraph_extract::engine::read_repository_exclude(root).unwrap_or_default();
     let reserved =

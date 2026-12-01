@@ -42,11 +42,11 @@
 //! framework change.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use codegraph_core::node_id::hash_content;
+use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_file};
 use codegraph_core::types::{FileRecord, Language};
 use codegraph_resolve::module_surface::has_module_surface;
 use codegraph_resolve::workspace_packages::{WorkspaceInput, member_listing};
@@ -255,18 +255,11 @@ fn key_of(project_root: &Path, path: &Path) -> String {
     }
 }
 
-/// A file's digest: its whole text's sha256, read whatever its size, as its
-/// readers read it whole; `None` when it is no readable regular file.
+/// A file's digest: its whole text's sha256, as its readers read it whole;
+/// `None` when it is no readable regular file or is larger than
+/// [`CONFIG_READ_LIMIT`], which its readers read as absent.
 fn file_digest(path: &Path) -> Option<String> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let bytes = read_regular_file(path, CONFIG_READ_LIMIT).ok()?;
     Some(hash_content(&String::from_utf8_lossy(&bytes)))
 }
 

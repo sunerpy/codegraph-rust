@@ -11,6 +11,7 @@ use codegraph_core::IndexPaths;
 use codegraph_core::config::Config;
 use codegraph_core::generated_header::{detect_generated_file, is_minifiable_script};
 use codegraph_core::node_id::hash_content;
+use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_to_string};
 use codegraph_core::types::{FileRecord, Language, Node, NodeKind};
 use codegraph_extract::{
     ExtensionOverrides, ExtractOptions, SourceText, detect_language_of, extract_file_with_options,
@@ -3224,7 +3225,7 @@ fn note_python_fixture_readers(
             for value in &change.old_plugins {
                 plugged.extend(quoted_module_files(value));
             }
-            if let Ok(text) = fs::read_to_string(project_root.join(file)) {
+            if let Ok(text) = read_regular_to_string(&project_root.join(file), CONFIG_READ_LIMIT) {
                 plugged.extend(conftest_plugged_modules(&text));
             }
             if !plugged.is_empty() {
@@ -3273,9 +3274,10 @@ fn note_python_fixture_readers(
                     .iter()
                     .filter(|path| is_conftest(path))
                     .map(|path| {
-                        let plugged = fs::read_to_string(project_root.join(path))
-                            .map(|text| conftest_plugged_modules(&text))
-                            .unwrap_or_default();
+                        let plugged =
+                            read_regular_to_string(&project_root.join(path), CONFIG_READ_LIMIT)
+                                .map(|text| conftest_plugged_modules(&text))
+                                .unwrap_or_default();
                         (path.clone(), plugged)
                     })
                     .collect();
@@ -3388,7 +3390,8 @@ fn note_python_global_readers(
                     continue;
                 };
                 let source = sources.entry(found.file_path.clone()).or_insert_with(|| {
-                    fs::read_to_string(project_root.join(&found.file_path)).ok()
+                    read_regular_to_string(&project_root.join(&found.file_path), CONFIG_READ_LIMIT)
+                        .ok()
                 });
                 let before = source.as_deref().and_then(|source| {
                     let line = source
@@ -8083,16 +8086,19 @@ pub(crate) mod tests {
         assert!(imports_double(&db), "{:#?}", edge_projection(&db));
     }
 
-    /// W5-06: a control file is compared by its whole text whatever its size:
-    /// a `tsconfig.json` past 64 MiB replaced with its size and modification
-    /// time kept moves the alias for a full sync and for a watcher's sync of
-    /// the path alike, as a fresh index of the new text has it.
+    /// W5-06: a control file is compared by its whole text, however large
+    /// within the configuration read limit: a `tsconfig.json` just under
+    /// [`CONFIG_READ_LIMIT`] (past any source size limit) replaced with its
+    /// size and modification time kept moves the alias for a full sync and for
+    /// a watcher's sync of the path alike, as a fresh index of the new text has
+    /// it.
     #[test]
     fn a_large_control_file_replaced_with_its_size_and_mtime_kept_is_compared() {
+        let padding = usize::try_from(CONFIG_READ_LIMIT).unwrap() - 1024;
         let padded = |target: &str| {
             format!(
                 "{{\"compilerOptions\":{{\"baseUrl\":\".\",\"paths\":{{\"@lib/*\":[\"{target}\"]}}}}}}{}\n",
-                " ".repeat(64 * 1024 * 1024 + 1)
+                " ".repeat(padding)
             )
         };
         let (before, after) = (padded("src/xyz/*"), padded("src/lib/*"));
