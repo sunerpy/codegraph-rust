@@ -6435,6 +6435,11 @@ fn index_project_inner(
         |index| schedule_tracker.scheduled(index, &files[index]),
         |index| -> Result<ParsePayload> {
             let relative = &files[index];
+            // The scan yields stored forms only (S1b-1).
+            debug_assert!(
+                codegraph_core::project_path::is_stored_form(relative),
+                "scan produced {relative:?}"
+            );
             let full = project.join(relative);
 
             parse_tracker.stage(index, "read");
