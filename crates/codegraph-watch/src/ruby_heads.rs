@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use anyhow::Result;
-use codegraph_core::source_file::{SourceText, read_source_file};
+use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node, NodeKind};
 use codegraph_resolve::ruby_scope::{HEAD_ROW_KEY_PREFIX, HeadEntry, HeadRow, head_row_key};
 use codegraph_store::Store;
@@ -162,7 +162,7 @@ impl RubyRefresh {
 }
 
 fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<String> {
-    match read_source_file(&project_root.join(path), path, max_file_size) {
+    match read_stored_source(project_root, path, max_file_size) {
         Ok((_, SourceText::Text(text))) => Some(text),
         _ => None,
     }

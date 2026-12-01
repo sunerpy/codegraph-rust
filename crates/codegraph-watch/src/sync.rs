@@ -11,7 +11,8 @@ use codegraph_core::IndexPaths;
 use codegraph_core::config::Config;
 use codegraph_core::generated_header::{detect_generated_file, is_minifiable_script};
 use codegraph_core::node_id::hash_content;
-use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_to_string};
+use codegraph_core::project_path::is_stored_form;
+use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_to_string, read_stored_source};
 use codegraph_core::types::{FileRecord, Language, Node, NodeKind};
 use codegraph_extract::{
     ExtensionOverrides, ExtractOptions, SourceText, detect_language_of, extract_file_with_options,
@@ -325,6 +326,11 @@ fn full_inventory(
     let max_file_size = scope.options.max_file_size;
     let mut pending = PendingChanges::default();
     for relative in on_disk {
+        // The scan yields stored forms only (S1b-1).
+        debug_assert!(
+            codegraph_core::project_path::is_stored_form(&relative),
+            "scan produced {relative:?}"
+        );
         let full = project_root.join(&relative);
         let Some(stored) = tracked.get(&relative) else {
             // An untracked video clip named `.ts` is not source sync would add.
@@ -2871,8 +2877,27 @@ fn sync_one(
         return Ok(false);
     }
 
-    let (metadata, source) = read_source_file(&full, relative, scope.options.max_file_size)
-        .with_context(|| format!("read {}", full.display()))?;
+    let (metadata, source) =
+        match read_stored_source(project_root, relative, scope.options.max_file_size) {
+            Ok(read) => read,
+            // Not a regular file once opened, or one on a kernel pseudo
+            // filesystem a link leads into: not source, like a path that is
+            // no regular file at all above. The scan never admits such a link,
+            // so a fresh index holds no row for it either.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                return remove_tracked_file(
+                    store,
+                    relative,
+                    outcome,
+                    dependent_sites,
+                    dependent_fallbacks,
+                    changed_names,
+                );
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("read {}", full.display()));
+            }
+        };
     // A file that became a video clip named `.ts` is no longer source: it leaves
     // the index like a deletion, and an untracked one is ignored (#1910).
     let Some(hash_input) = source.hash_input() else {
@@ -3225,7 +3250,11 @@ fn note_python_fixture_readers(
             for value in &change.old_plugins {
                 plugged.extend(quoted_module_files(value));
             }
-            if let Ok(text) = read_regular_to_string(&project_root.join(file), CONFIG_READ_LIMIT) {
+            // A stored row outside the root is never read (S1f).
+            if is_stored_form(file)
+                && let Ok(text) =
+                    read_regular_to_string(&project_root.join(file), CONFIG_READ_LIMIT)
+            {
                 plugged.extend(conftest_plugged_modules(&text));
             }
             if !plugged.is_empty() {
@@ -3274,10 +3303,15 @@ fn note_python_fixture_readers(
                     .iter()
                     .filter(|path| is_conftest(path))
                     .map(|path| {
-                        let plugged =
-                            read_regular_to_string(&project_root.join(path), CONFIG_READ_LIMIT)
-                                .map(|text| conftest_plugged_modules(&text))
-                                .unwrap_or_default();
+                        // A stored row outside the root is never read (S1f).
+                        let plugged = is_stored_form(path)
+                            .then(|| {
+                                read_regular_to_string(&project_root.join(path), CONFIG_READ_LIMIT)
+                                    .ok()
+                            })
+                            .flatten()
+                            .map(|text| conftest_plugged_modules(&text))
+                            .unwrap_or_default();
                         (path.clone(), plugged)
                     })
                     .collect();
@@ -3390,8 +3424,15 @@ fn note_python_global_readers(
                     continue;
                 };
                 let source = sources.entry(found.file_path.clone()).or_insert_with(|| {
-                    read_regular_to_string(&project_root.join(&found.file_path), CONFIG_READ_LIMIT)
-                        .ok()
+                    is_stored_form(&found.file_path)
+                        .then(|| {
+                            read_regular_to_string(
+                                &project_root.join(&found.file_path),
+                                CONFIG_READ_LIMIT,
+                            )
+                            .ok()
+                        })
+                        .flatten()
                 });
                 let before = source.as_deref().and_then(|source| {
                     let line = source

@@ -585,6 +585,12 @@ pub(crate) fn git_fast_pending(
     }
     let mut pending = PendingChanges::default();
     for relative in candidates {
+        // A name the scan cannot store is pending nowhere (S1b-4); refuse it
+        // before the first probe, so `..` or a rooted git path never reaches
+        // the filesystem.
+        if !codegraph_core::project_path::is_stored_form(&relative) {
+            continue;
+        }
         let full = root.join(&relative);
         if fs::symlink_metadata(&full)
             .is_ok_and(|metadata| metadata.file_type().is_symlink() || metadata.is_dir())

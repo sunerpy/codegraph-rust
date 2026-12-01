@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use anyhow::Result;
-use codegraph_core::source_file::{SourceText, read_source_file};
+use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node};
 use codegraph_resolve::scala_scope::{
     SURFACE_ROW_KEY_PREFIX, ScalaFact, ScalaHead, ScalaSurface, is_scala_type_kind, surface_row_key,
@@ -205,7 +205,7 @@ impl ScalaRefresh {
 }
 
 fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<String> {
-    match read_source_file(&project_root.join(path), path, max_file_size) {
+    match read_stored_source(project_root, path, max_file_size) {
         Ok((_, SourceText::Text(text))) => Some(text),
         _ => None,
     }

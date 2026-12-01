@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
-use codegraph_core::source_file::{SourceText, read_source_file};
+use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 
@@ -434,9 +434,8 @@ impl CppChanges {
                     {
                         continue;
                     }
-                    let full = project_root.join(&file.path);
                     let Ok((_, SourceText::Text(text))) =
-                        read_source_file(&full, &file.path, max_file_size)
+                        read_stored_source(project_root, &file.path, max_file_size)
                     else {
                         continue;
                     };

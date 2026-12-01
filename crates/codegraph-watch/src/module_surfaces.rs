@@ -259,9 +259,8 @@ pub(crate) fn note_surface_changes(
             let surface = match changes.get(&file.path) {
                 Some(change) => change.new.clone(),
                 None => {
-                    let full = project_root.join(&file.path);
-                    match codegraph_core::source_file::read_source_file(
-                        &full,
+                    match codegraph_core::source_file::read_stored_source(
+                        project_root,
                         &file.path,
                         max_file_size,
                     ) {
@@ -328,8 +327,7 @@ pub(crate) fn note_surface_changes(
             closure.insert(path.clone());
             let file = store.file_by_path(&path)?;
             let surface = file.and_then(|file| {
-                let full = project_root.join(&path);
-                codegraph_core::source_file::read_source_file(&full, &path, max_file_size)
+                codegraph_core::source_file::read_stored_source(project_root, &path, max_file_size)
                     .ok()
                     .and_then(|(_, source)| surface_of(&path, file.language, &source))
             });
@@ -445,10 +443,13 @@ fn collect_barrels(
             let now = store
                 .file_by_path(&path)?
                 .and_then(|file| {
-                    let full = project_root.join(&path);
-                    codegraph_core::source_file::read_source_file(&full, &path, max_file_size)
-                        .ok()
-                        .and_then(|(_, source)| surface_of(&path, file.language, &source))
+                    codegraph_core::source_file::read_stored_source(
+                        project_root,
+                        &path,
+                        max_file_size,
+                    )
+                    .ok()
+                    .and_then(|(_, source)| surface_of(&path, file.language, &source))
                 })
                 .map(|surface| SurfaceRow::resolved(&path, &surface, &context).targets)
                 .unwrap_or_default();
