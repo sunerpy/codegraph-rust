@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -8,6 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Args;
+use codegraph_core::managed_file::ensure_real_dir;
+#[cfg(windows)]
+use codegraph_core::managed_file::open_append_regular;
 use codegraph_core::types::{ExtractionResult, Language};
 use codegraph_extract::ExtractionStage;
 use indicatif::ProgressBar;
@@ -47,20 +50,50 @@ struct DiagnosticWriter {
     writer: Option<BufWriter<File>>,
 }
 
+/// Where a debug log is written, which decides how its directory and file
+/// are opened.
+#[derive(Clone, Copy)]
+enum LogPlace {
+    /// A path the user asked for with `--debug-log`, opened as it always was.
+    Requested { truncate: bool },
+    /// The temporary name beside the index directory, kept until a run can
+    /// move the log into the index directory.
+    Temporary,
+    /// The index directory's own `diagnostics/`, which a repository can
+    /// commit or swap: the directory must be a real one and the file new, so
+    /// nothing is written through a link.
+    Managed,
+}
+
 impl DiagnosticWriter {
-    fn create(path: &Path, truncate: bool) -> Result<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create diagnostic directory {}", parent.display()))?;
+    fn create(path: &Path, place: LogPlace) -> Result<Self> {
+        let file = match place {
+            LogPlace::Managed => {
+                if let Some(parent) = path.parent() {
+                    ensure_real_dir(parent).with_context(|| {
+                        format!("create diagnostic directory {}", parent.display())
+                    })?;
+                }
+                OpenOptions::new().write(true).create_new(true).open(path)
+            }
+            LogPlace::Requested { truncate } => {
+                create_parent_dirs(path)?;
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(truncate)
+                    .open(path)
+            }
+            LogPlace::Temporary => {
+                create_parent_dirs(path)?;
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(path)
+            }
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(truncate)
-            .open(path)
-            .with_context(|| format!("create diagnostic log {}", path.display()))?;
+        .with_context(|| format!("create diagnostic log {}", path.display()))?;
         Ok(Self {
             path: path.to_path_buf(),
             writer: Some(BufWriter::new(file)),
@@ -80,42 +113,66 @@ impl DiagnosticWriter {
         Ok(())
     }
 
-    fn relocate(&mut self, destination: &Path) -> Result<()> {
+    /// Move the log to `destination`. Into the index directory's own
+    /// `diagnostics/` ([`LogPlace::Managed`]) only once it is a real
+    /// directory; the file keeps being written through the handle already
+    /// open, never reopened by a path that may name something else by now.
+    fn relocate(&mut self, destination: &Path, place: LogPlace) -> Result<()> {
         if self.path == destination {
             return Ok(());
         }
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create diagnostic directory {}", parent.display()))?;
+            if matches!(place, LogPlace::Managed) {
+                ensure_real_dir(parent)
+            } else {
+                fs::create_dir_all(parent)
+            }
+            .with_context(|| format!("create diagnostic directory {}", parent.display()))?;
         }
-
+        self.writer
+            .as_mut()
+            .expect("diagnostic writer is open before relocation")
+            .flush()?;
         let old_path = self.path.clone();
-        let mut writer = self
-            .writer
-            .take()
-            .expect("diagnostic writer is open before relocation");
-        writer.flush()?;
-        drop(writer);
-
-        if let Err(error) = fs::rename(&old_path, destination) {
-            self.writer = Some(BufWriter::new(
-                OpenOptions::new().append(true).open(&old_path)?,
-            ));
-            return Err(error).with_context(|| {
+        self.rename_open_log(&old_path, destination)
+            .with_context(|| {
                 format!(
                     "move diagnostic log {} to {}",
                     old_path.display(),
                     destination.display()
                 )
-            });
-        }
-
+            })?;
         self.path = destination.to_path_buf();
-        self.writer = Some(BufWriter::new(
-            OpenOptions::new().append(true).open(destination)?,
-        ));
         Ok(())
     }
+
+    /// An open file can be renamed on Unix, and the handle follows it.
+    #[cfg(not(windows))]
+    fn rename_open_log(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    /// Windows cannot rename a file that is open, so the log is closed first
+    /// and reopened, at its new name or, when the rename fails, its old one,
+    /// as a regular file only.
+    #[cfg(windows)]
+    fn rename_open_log(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        drop(self.writer.take());
+        let renamed = fs::rename(from, to);
+        let reopen = if renamed.is_ok() { to } else { from };
+        self.writer = Some(BufWriter::new(open_append_regular(reopen)?));
+        renamed
+    }
+}
+
+fn create_parent_dirs(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create diagnostic directory {}", parent.display()))?;
+    }
+    Ok(())
 }
 
 struct DiagnosticInner {
@@ -130,13 +187,13 @@ pub(crate) struct DiagnosticSink {
 }
 
 impl DiagnosticSink {
-    fn create(path: &Path, truncate: bool) -> Result<Self> {
+    fn create(path: &Path, place: LogPlace) -> Result<Self> {
         let now_ms = now_millis();
         Ok(Self {
             inner: Arc::new(DiagnosticInner {
                 session_id: format!("{}-{now_ms}", std::process::id()),
                 started: Instant::now(),
-                writer: Mutex::new(DiagnosticWriter::create(path, truncate)?),
+                writer: Mutex::new(DiagnosticWriter::create(path, place)?),
             }),
         })
     }
@@ -174,12 +231,12 @@ impl DiagnosticSink {
             .unwrap_or_default()
     }
 
-    fn relocate(&self, destination: &Path) -> Result<()> {
+    fn relocate(&self, destination: &Path, place: LogPlace) -> Result<()> {
         self.inner
             .writer
             .lock()
             .map_err(|_| anyhow::anyhow!("diagnostic writer lock poisoned"))?
-            .relocate(destination)
+            .relocate(destination, place)
     }
 }
 
@@ -193,6 +250,9 @@ pub(crate) struct DiagnosticRun {
     command: &'static str,
     auto_temporary: bool,
     final_path: Option<PathBuf>,
+    /// How [`Self::final_path`] is opened when the log moves there: the
+    /// index directory's own `diagnostics/` unless the user named the path.
+    final_place: LogPlace,
     finished: bool,
     /// Print the phase-timing lines (`CODEGRAPH_PHASE_TIMINGS=1`), read once
     /// when the run starts.
@@ -206,6 +266,7 @@ impl DiagnosticRun {
             command,
             auto_temporary: false,
             final_path: None,
+            final_place: LogPlace::Managed,
             finished: false,
             timings: phase_timings_enabled(),
         }
@@ -224,55 +285,85 @@ impl DiagnosticRun {
 
         let stamp = file_stamp();
         let filename = format!("{command}-{stamp}-{}.jsonl", std::process::id());
-        let (path, auto_temporary, final_path, truncate) = if let Some(path) = &args.debug_log {
-            let requested_absolute = if path.is_absolute() {
-                path.clone()
-            } else {
-                std::env::current_dir()
-                    .unwrap_or_else(|_| project.to_path_buf())
-                    .join(path)
-            };
-            if !index_root.is_dir() && requested_absolute.starts_with(index_root) {
+        let temporary = project.join(format!(
+            ".codegraph-debug-{command}-{stamp}-{}",
+            std::process::id()
+        ));
+        let (path, place, auto_temporary, final_path, final_place) =
+            if let Some(path) = &args.debug_log {
+                let requested_absolute = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| project.to_path_buf())
+                        .join(path)
+                };
+                let requested = LogPlace::Requested { truncate: false };
+                if !index_root.is_dir() && requested_absolute.starts_with(index_root) {
+                    (
+                        temporary,
+                        LogPlace::Temporary,
+                        true,
+                        Some(path.clone()),
+                        requested,
+                    )
+                } else {
+                    (
+                        path.clone(),
+                        LogPlace::Requested { truncate: true },
+                        false,
+                        None,
+                        requested,
+                    )
+                }
+            } else if index_root.is_dir() {
                 (
-                    project.join(format!(
-                        ".codegraph-debug-{command}-{stamp}-{}",
-                        std::process::id()
-                    )),
-                    true,
-                    Some(path.clone()),
+                    index_root.join("diagnostics").join(&filename),
+                    LogPlace::Managed,
                     false,
+                    None,
+                    LogPlace::Managed,
                 )
             } else {
-                (path.clone(), false, None, true)
-            }
-        } else if index_root.is_dir() {
-            (
-                index_root.join("diagnostics").join(&filename),
-                false,
-                None,
-                false,
-            )
-        } else {
-            // Explicit init must not pre-create `.codegraph`: the rebuild layer
-            // owns creation of the permanent lock namespace. Start beside it and
-            // relocate only after begin_full_rebuild has established the root.
-            (
-                project.join(format!(
+                // Explicit init must not pre-create `.codegraph`: the rebuild layer
+                // owns creation of the permanent lock namespace. Start beside it and
+                // relocate only after begin_full_rebuild has established the root.
+                (
+                    temporary,
+                    LogPlace::Temporary,
+                    true,
+                    Some(index_root.join("diagnostics").join(&filename)),
+                    LogPlace::Managed,
+                )
+            };
+        let (sink, auto_temporary, final_path) = match DiagnosticSink::create(&path, place) {
+            Ok(sink) => (sink, auto_temporary, final_path),
+            // The index directory's `diagnostics/` is not a real directory (a
+            // repository can commit a link there): keep the log beside the
+            // index directory instead, as a failed move leaves it.
+            Err(error) if matches!(place, LogPlace::Managed) => {
+                let temporary = project.join(format!(
                     ".codegraph-debug-{command}-{stamp}-{}",
                     std::process::id()
-                )),
-                true,
-                Some(index_root.join("diagnostics").join(&filename)),
-                false,
-            )
+                ));
+                eprintln!(
+                    "Warning: could not write the debug log in the index directory: {error:#}"
+                );
+                (
+                    DiagnosticSink::create(&temporary, LogPlace::Temporary)?,
+                    false,
+                    None,
+                )
+            }
+            Err(error) => return Err(error),
         };
-        let sink = DiagnosticSink::create(&path, truncate)?;
         sink.emit("session_start", fields);
         Ok(Self {
             sink: Some(sink),
             command,
             auto_temporary,
             final_path,
+            final_place,
             finished: false,
             timings: phase_timings_enabled(),
         })
@@ -301,8 +392,16 @@ impl DiagnosticRun {
             ))
         });
         if let Some(sink) = &self.sink {
-            if let Err(error) = sink.relocate(&destination) {
-                eprintln!("Warning: could not move debug log into the index directory: {error:#}");
+            let place = if self.final_path.is_some() {
+                self.final_place
+            } else {
+                LogPlace::Managed
+            };
+            if let Err(error) = sink.relocate(&destination, place) {
+                eprintln!(
+                    "Warning: could not move debug log into the index directory: {error:#}; it stays at {}",
+                    sink.path().display()
+                );
             } else {
                 self.auto_temporary = false;
                 self.final_path = None;
@@ -970,5 +1069,74 @@ mod tests {
                 && event["stage"] == "tree_sitter_parse"
         }));
         fs::remove_dir_all(project).ok();
+    }
+
+    /// A `diagnostics` link in an existing index directory: the log is kept
+    /// beside the index directory and nothing is written where the link points.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_diagnostics_directory_is_never_written_through() {
+        let project = temp_dir("linked-diagnostics");
+        let outside = temp_dir("linked-diagnostics-outside");
+        let index_root = project.join(".codegraph");
+        fs::create_dir_all(&index_root).unwrap();
+        std::os::unix::fs::symlink(&outside, index_root.join("diagnostics")).unwrap();
+        let args = DiagnosticArgs {
+            debug: true,
+            debug_log: None,
+        };
+        let mut run =
+            DiagnosticRun::start(&project, &index_root, "sync", &args, json!({})).unwrap();
+        let log = run.path().unwrap();
+        run.relocate_to_index_root(&index_root);
+        run.finish_success(json!({}));
+        drop(run);
+
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(log.parent(), Some(project.as_path()));
+        assert!(fs::symlink_metadata(&log).unwrap().is_file());
+        fs::remove_dir_all(project).ok();
+        fs::remove_dir_all(outside).ok();
+    }
+
+    /// The log started beside a missing index directory is not moved into a
+    /// `diagnostics` that turned out to be a link, dangling or not.
+    #[cfg(unix)]
+    #[test]
+    fn a_debug_log_is_never_moved_through_a_linked_diagnostics_directory() {
+        for dangling in [false, true] {
+            let project = temp_dir("relocate-linked");
+            let outside = temp_dir("relocate-linked-outside");
+            let target = if dangling {
+                outside.join("missing")
+            } else {
+                outside.clone()
+            };
+            let index_root = project.join(".codegraph");
+            let args = DiagnosticArgs {
+                debug: true,
+                debug_log: None,
+            };
+            let mut run =
+                DiagnosticRun::start(&project, &index_root, "init", &args, json!({})).unwrap();
+            let temporary = run.sink().unwrap().path();
+            fs::create_dir_all(&index_root).unwrap();
+            std::os::unix::fs::symlink(&target, index_root.join("diagnostics")).unwrap();
+            run.relocate_to_index_root(&index_root);
+            run.finish_success(json!({}));
+            drop(run);
+
+            assert_eq!(
+                fs::read_dir(&outside).unwrap().count(),
+                0,
+                "dangling={dangling}"
+            );
+            assert!(
+                temporary.is_file(),
+                "dangling={dangling}: the log moved away"
+            );
+            fs::remove_dir_all(project).ok();
+            fs::remove_dir_all(outside).ok();
+        }
     }
 }
