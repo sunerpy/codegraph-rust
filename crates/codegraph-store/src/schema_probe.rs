@@ -15,8 +15,10 @@
 //! next opener would see, read through a private read-only in-memory handle.
 //! Nothing on disk is created or written.
 
-use std::io;
+use std::io::{self, Read as _};
 use std::path::Path;
+
+use codegraph_core::source_file::open_regular_file;
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -36,11 +38,21 @@ pub(crate) enum ProbedSchema {
     Version(i64),
 }
 
+/// The whole of the regular file at `path`, opened without blocking: a FIFO,
+/// device or socket is an error (InvalidInput) instead of a wait. The size is
+/// not limited, as a database is as large as it is.
+fn read_whole_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+    let (mut file, metadata) = open_regular_file(path)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Read the schema version `db_path` holds, its committed write-ahead log
 /// included, without creating or writing any file. Either way an error leaves
 /// every file as it was.
 pub(crate) fn probe_schema_version(db_path: &Path) -> Result<ProbedSchema, SchemaVersionReadError> {
-    let read = |path: &Path| match std::fs::read(path) {
+    let read = |path: &Path| match read_whole_regular_file(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(SchemaVersionReadError::Io {
