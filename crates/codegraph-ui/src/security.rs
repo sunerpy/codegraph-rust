@@ -328,9 +328,27 @@ fn path_within_root(root: &Path, relative: &str) -> Option<PathBuf> {
     let real_root = std::fs::canonicalize(&root).ok()?;
     match std::fs::canonicalize(&joined) {
         Ok(real) => is_within_dir(&real, &real_root).then_some(real),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(joined),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            existing_ancestor_within(&joined, &real_root).then_some(joined)
+        }
         Err(_) => None,
     }
+}
+
+/// Whether the nearest entry that exists on the way up from the missing
+/// `path` resolves inside `real_root`, so that creating what is missing below
+/// it stays inside the project. The components below that entry are plain
+/// names (the lexical check rules out `..`). An entry that exists but does not
+/// resolve, such as a dangling link, is refused: creating through it would
+/// create its target, wherever that is.
+fn existing_ancestor_within(path: &Path, real_root: &Path) -> bool {
+    let Some(existing) = path
+        .ancestors()
+        .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
+    else {
+        return false;
+    };
+    std::fs::canonicalize(existing).is_ok_and(|real| is_within_dir(&real, real_root))
 }
 
 /// Resolve a project-relative source path to an absolute path that is safe to
