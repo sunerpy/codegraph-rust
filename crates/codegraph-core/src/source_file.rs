@@ -175,6 +175,19 @@ pub fn read_regular_to_string(path: &Path, max_bytes: u64) -> io::Result<String>
     })
 }
 
+/// [`read_regular_to_string`] with no read limit, for a reader that has never
+/// had one and whose result a limit would change: a file past any limit would
+/// drop out of what it builds. It opens the file as [`open_regular_file`]
+/// does, so a FIFO, device or socket is refused unread and a read that would
+/// wait fails with WouldBlock, and reads it to its end. Prefer a limited
+/// reader everywhere else.
+pub fn read_regular_to_string_unlimited(path: &Path) -> io::Result<String> {
+    let (mut file, metadata) = open_regular_file(path)?;
+    let mut text = String::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// A state file that codegraph publishes in the index directory itself, and
 /// that is therefore never a link, read as [`read_regular_file`] reads one,
 /// except that a link, dangling or not, is refused (InvalidInput) instead of
@@ -530,6 +543,9 @@ mod tests {
             ("read_regular_to_string", |path| {
                 outcome(read_regular_to_string(path, 64), String::into_bytes)
             }),
+            ("read_regular_to_string_unlimited", |path| {
+                outcome(read_regular_to_string_unlimited(path), String::into_bytes)
+            }),
             ("open_regular_file", |path| {
                 outcome(open_regular_file(path), |_| Vec::new())
             }),
@@ -613,6 +629,16 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+        assert_eq!(
+            read_regular_to_string_unlimited(&json).unwrap(),
+            fs::read_to_string(&json).unwrap()
+        );
+        assert_eq!(
+            read_regular_to_string_unlimited(&latin1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
 
         let (file, metadata) = open_regular_file(&json).unwrap();
         assert!(metadata.is_file());
@@ -635,6 +661,10 @@ mod tests {
             (
                 "read_regular_to_string",
                 read_regular_to_string(&missing, 64).map(drop),
+            ),
+            (
+                "read_regular_to_string_unlimited",
+                read_regular_to_string_unlimited(&missing).map(drop),
             ),
             (
                 "read_regular_file_nofollow",
@@ -678,6 +708,23 @@ mod tests {
         let empty = dir.join("empty");
         fs::write(&empty, "").unwrap();
         assert!(read_regular_file(&empty, 0).unwrap().is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The unlimited reader reads a file past every limit to its end.
+    #[test]
+    fn the_unlimited_reader_reads_past_every_limit() {
+        let dir = temp_dir("unlimited");
+        let big = dir.join("big.tscn");
+        let text = "a".repeat(usize::try_from(CONFIG_READ_LIMIT).unwrap() + 1);
+        fs::write(&big, &text).unwrap();
+        assert_eq!(
+            read_regular_to_string(&big, CONFIG_READ_LIMIT)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(read_regular_to_string_unlimited(&big).unwrap(), text);
         fs::remove_dir_all(&dir).ok();
     }
 
