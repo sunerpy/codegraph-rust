@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+use codegraph_core::project_path::check_within_root;
 use codegraph_core::types::{Edge, EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 use serde::Serialize;
@@ -1121,8 +1122,9 @@ impl<'store> GraphTraverser<'store> {
     /// Read-only, golden-neutral. Source set is `all_unresolved_refs()` filtered
     /// to path-shaped names. Exclusion precedence: (1) normalized target prefix
     /// `.godot/`/`addons/` → skip; (2) `reference_name` prefix `godot:dynamic:` →
-    /// skip; (3) survivors are dangling iff `project_root.join(normalized)` does
-    /// not exist on disk. Deterministic: sorted by `(from_file, target_path, line)`.
+    /// skip; (3) survivors are dangling iff `normalized` leaves the project root
+    /// lexically (never probed) or `project_root.join(normalized)` does not exist
+    /// on disk. Deterministic: sorted by `(from_file, target_path, line)`.
     pub fn find_dangling_references(
         &self,
         project_root: &Path,
@@ -1143,7 +1145,9 @@ impl<'store> GraphTraverser<'store> {
             if reference.reference_name.starts_with("godot:dynamic:") {
                 continue;
             }
-            if project_root.join(&normalized).exists() {
+            // Prove lexical containment before probing the disk: a target that
+            // leaves the root (or carries a `..` segment) is dangling unprobed.
+            if check_within_root(&normalized).is_ok() && project_root.join(&normalized).exists() {
                 continue;
             }
             out.push(DanglingRef {
