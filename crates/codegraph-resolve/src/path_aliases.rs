@@ -573,6 +573,9 @@ mod tests {
         assert!(nearest_alias_walk("../outside/a.ts").is_empty());
         assert!(nearest_alias_walk("apps/../a.ts").is_empty());
         assert!(nearest_alias_walk("/abs/a.ts").is_empty());
+        // A `\` a host may read as a separator could lead out too (S1f).
+        assert!(nearest_alias_walk(r"apps/..\..\outside/a.ts").is_empty());
+        assert!(nearest_alias_walk(r"apps\a.ts").is_empty());
     }
 
     /// W7-09a: a directory's aliases need its own `tsconfig.json` or
