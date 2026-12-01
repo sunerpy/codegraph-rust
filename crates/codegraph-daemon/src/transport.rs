@@ -25,6 +25,8 @@ use interprocess::local_socket::{GenericFilePath, ToFsName};
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::peer::{self, PeerCheck};
+
 #[cfg(all(test, unix))]
 pub use interprocess::local_socket::Listener;
 pub use interprocess::local_socket::Stream;
@@ -253,7 +255,55 @@ pub fn bind(rendezvous: &Rendezvous) -> io::Result<Listener> {
     Ok(listener)
 }
 
-pub fn connect(rendezvous: &Rendezvous) -> io::Result<Stream> {
+/// Why [`connect`] handed back no stream.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// Nothing accepted a connection at the rendezvous.
+    Io(io::Error),
+    /// Something accepted it, but is not proven to run as this user. The
+    /// connection was closed without reading or writing a byte.
+    Unproven(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::Unproven(reason) => write!(
+                f,
+                "the process at the daemon rendezvous is not proven to run as this user: {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => error.source(),
+            Self::Unproven(_) => None,
+        }
+    }
+}
+
+/// Connect to the daemon at `rendezvous`, and keep the connection only if the
+/// listener runs as this user. Every attach goes through here, so no hello is
+/// read from, and no byte written to, a listener of another user.
+pub fn connect(rendezvous: &Rendezvous) -> Result<Stream, ConnectError> {
+    let stream = connect_unchecked(rendezvous).map_err(ConnectError::Io)?;
+    match peer::check_listener(&stream) {
+        PeerCheck::ThisUser { pid } => {
+            tracing::debug!(?pid, "the daemon rendezvous listener runs as this user");
+            Ok(stream)
+        }
+        PeerCheck::OtherUser(reason) | PeerCheck::Unknown(reason) => {
+            Err(ConnectError::Unproven(reason))
+        }
+    }
+}
+
+/// Connect without asking who listens. Only [`connect`] and tests use it.
+pub(crate) fn connect_unchecked(rendezvous: &Rendezvous) -> io::Result<Stream> {
     Stream::connect(rendezvous.name()?)
 }
 

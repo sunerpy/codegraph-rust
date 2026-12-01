@@ -242,6 +242,14 @@ fn connect_project_daemon_until(
                     db_path,
                 });
             }
+            // Who listens there will not change by asking again: give up at
+            // once, with the typed error, instead of polling another user's process.
+            Err(error @ crate::ConnectError::Unproven(_)) => {
+                return Err(anyhow::Error::new(error).context(format!(
+                    "connecting to daemon socket {}",
+                    socket_path.display()
+                )));
+            }
             Err(error) => {
                 last_error = Some(format!(
                     "connecting to daemon socket {}: {error:#}",

@@ -12,6 +12,7 @@ mod lease_keeper;
 mod lock;
 pub mod mcp_registry;
 mod paths;
+mod peer;
 mod process;
 mod project_service;
 pub mod proxy;
@@ -66,6 +67,7 @@ pub use spawn::{
     spawn_detached_daemon_for_project_service, spawn_detached_http,
 };
 use tracing::{debug, info, warn};
+pub use transport::ConnectError;
 pub use writer_lock::{
     WriterAcquireResult, WriterLockGuard, WriterLockInfo, clear_stale_writer_lock,
     decode_writer_lock_info, read_writer_lock, try_acquire_writer_lock, writer_lock_held_message,
@@ -425,20 +427,52 @@ pub fn run_foreground_gated(
     }
 }
 
-/// Whether a daemon could be listening at the recorded rendezvous
-/// `socket_path` now. On Unix that is its socket file existing. On Windows the
-/// record holds a bare pipe name with no file behind it, so only connecting
-/// can tell; the probe's connection is dropped at once and its session ends.
-pub fn rendezvous_accepts(socket_path: &Path) -> bool {
+/// What [`probe_rendezvous`] found at a recorded rendezvous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RendezvousProbe {
+    /// A daemon could be listening there now.
+    Accepts,
+    /// Something listens there that is not proven to run as this user (only a
+    /// Windows probe connects, so only a Windows probe finds this).
+    Unproven,
+    /// Nothing listens there.
+    Absent,
+}
+
+/// What listens at the recorded rendezvous `socket_path` now. On Unix that is
+/// its socket file existing. On Windows the record holds a bare pipe name with
+/// no file behind it, so only connecting can tell; the probe checks who
+/// listens before anything else and drops the connection at once, which ends
+/// its session without a byte sent.
+pub fn probe_rendezvous(socket_path: &Path) -> RendezvousProbe {
     #[cfg(unix)]
     {
-        socket_path.exists()
+        if socket_path.exists() {
+            RendezvousProbe::Accepts
+        } else {
+            RendezvousProbe::Absent
+        }
     }
     #[cfg(windows)]
     {
-        !socket_path.as_os_str().is_empty()
-            && connect(&Rendezvous::from_socket_path(socket_path)).is_ok()
+        if socket_path.as_os_str().is_empty() {
+            return RendezvousProbe::Absent;
+        }
+        match connect(&Rendezvous::from_socket_path(socket_path)) {
+            Ok(_) => RendezvousProbe::Accepts,
+            Err(ConnectError::Unproven(reason)) => {
+                tracing::debug!(%reason, "the daemon rendezvous is held by an unproven process");
+                RendezvousProbe::Unproven
+            }
+            Err(ConnectError::Io(_)) => RendezvousProbe::Absent,
+        }
     }
+}
+
+/// Whether a daemon of this user could be listening at the recorded rendezvous
+/// `socket_path` now: [`probe_rendezvous`] found [`RendezvousProbe::Accepts`].
+pub fn rendezvous_accepts(socket_path: &Path) -> bool {
+    probe_rendezvous(socket_path) == RendezvousProbe::Accepts
 }
 
 pub fn attach_to_daemon(socket_path: &Path) -> Result<DaemonClient> {
