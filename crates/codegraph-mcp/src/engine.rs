@@ -16217,4 +16217,448 @@ mod tests {
         assert!(!trimmed.contains("step9(request"), "{trimmed}");
         assert!(trimmed.contains("more (signatures elided)"), "{trimmed}");
     }
+
+    // === Stored rows whose file lies outside the project root ===============
+    //
+    // A scan stores no such row, so each test plants it through the Store, as
+    // a database swapped into a project would hold it.
+    mod outside_root {
+        use super::*;
+
+        static ESCAPE_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+        /// In the outside file's text only.
+        const SOURCE_MARKER: &str = "OUTSIDE-SOURCE-MARKER-5521";
+        /// In the stored signatures and docstrings of the outside file's rows.
+        const SIGNATURE_MARKER: &str = "OUTSIDE-SIGNATURE-MARKER-5521";
+        /// In a file inside the root, which is served as before.
+        const INSIDE_MARKER: &str = "INSIDE-SOURCE-MARKER-5521";
+
+        /// Lines 1-3 hold `Holder` and its field, lines 5-7 `leak`, whose
+        /// body holds the marker.
+        fn outside_source() -> String {
+            format!(
+                "pub struct Holder {{\n    pub field: u8,\n}}\n\npub fn leak() -> &'static str {{\n    \"{SOURCE_MARKER}\"\n}}\n"
+            )
+        }
+
+        /// `<tmp>/cg-mcp-escape-<pid>-<seq>/{repo,outside}`, the engine's root
+        /// being `repo`. Dropping it closes the index, then removes the
+        /// sandbox.
+        struct Sandbox {
+            engine: TestEngine,
+            base: PathBuf,
+        }
+
+        impl Drop for Sandbox {
+            fn drop(&mut self) {
+                drop(self.engine.engine.take());
+                let _ = std::fs::remove_dir_all(&self.base);
+            }
+        }
+
+        impl Sandbox {
+            fn new() -> Self {
+                let seq = ESCAPE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let base = std::env::temp_dir()
+                    .join(format!("cg-mcp-escape-{}-{seq}", std::process::id()));
+                match std::fs::remove_dir_all(&base) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("remove the stale {}: {error}", base.display()),
+                }
+                std::fs::create_dir_all(base.join("outside")).unwrap();
+                let engine = test_engine_at(base.join("repo"));
+                Self { engine, base }
+            }
+
+            fn outside(&self) -> PathBuf {
+                self.base.join("outside")
+            }
+
+            /// Writes `text` to `outside/<name>` and stores it under `stored`
+            /// with its real hash, size and modification time, so it is proven
+            /// fresh while it does not change.
+            fn plant(&mut self, stored: &str, name: &str, text: &str, nodes: &[Node]) {
+                let abs = self.outside().join(name);
+                std::fs::write(&abs, text).unwrap();
+                let language = nodes.first().map_or(Language::Rust, |node| node.language);
+                record(&self.engine, stored, &abs, language, nodes.len() as i64);
+                put_nodes(&mut self.engine, nodes);
+            }
+
+            /// [`Self::plant`] of `secret.rs` under `stored`, with `Holder`
+            /// containing its field.
+            fn plant_secret(&mut self, stored: &str) -> Vec<Node> {
+                let nodes = secret_nodes(stored);
+                self.plant(stored, "secret.rs", &outside_source(), &nodes);
+                put_edges(
+                    &mut self.engine,
+                    &[mk_edge(&nodes[0].id, &nodes[1].id, EdgeKind::Contains)],
+                );
+                nodes
+            }
+        }
+
+        /// The file row of `abs` under the name `stored`, as indexing wrote it.
+        fn record(
+            engine: &CodeGraphEngine,
+            stored: &str,
+            abs: &Path,
+            language: Language,
+            node_count: i64,
+        ) {
+            let text = std::fs::read_to_string(abs).unwrap();
+            let metadata = std::fs::metadata(abs).unwrap();
+            let mut file = file_rec(stored, language, node_count);
+            file.content_hash = codegraph_core::node_id::hash_content(&text);
+            file.size = metadata.len() as i64;
+            file.modified_at = metadata
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            put_file(engine, &file);
+        }
+
+        /// `Holder` (lines 1-3), its field, and `leak` (lines 5-7) of the
+        /// outside file stored as `stored`.
+        fn secret_nodes(stored: &str) -> Vec<Node> {
+            let mut holder = node_lang(
+                "Holder",
+                "Holder",
+                stored,
+                1,
+                3,
+                NodeKind::Struct,
+                Language::Rust,
+            );
+            holder.signature = Some("pub struct Holder".to_string());
+            let mut field = node_lang(
+                "field",
+                "Holder::field",
+                stored,
+                2,
+                2,
+                NodeKind::Field,
+                Language::Rust,
+            );
+            field.signature = Some(format!("pub field: u8 // {SIGNATURE_MARKER}"));
+            let mut leak = node_lang(
+                "leak",
+                "leak",
+                stored,
+                5,
+                7,
+                NodeKind::Function,
+                Language::Rust,
+            );
+            leak.signature = Some(format!("pub fn leak() /* {SIGNATURE_MARKER} */"));
+            leak.docstring = Some(format!("Says {SIGNATURE_MARKER}."));
+            vec![holder, field, leak]
+        }
+
+        /// A function `name` (lines 1-3) of `src/inside.rs`, whose body holds
+        /// [`INSIDE_MARKER`], indexed as it is on disk.
+        fn plant_inside(engine: &mut TestEngine, name: &str) {
+            let text = format!("pub fn {name}() -> &'static str {{\n    \"{INSIDE_MARKER}\"\n}}\n");
+            put_indexed_source(engine, "src/inside.rs", &text, Language::Rust, 1);
+            let node = node_lang(
+                name,
+                name,
+                "src/inside.rs",
+                1,
+                3,
+                NodeKind::Function,
+                Language::Rust,
+            );
+            put_nodes(engine, &[node]);
+        }
+
+        /// What `args` gets from `codegraph_node`: no error, and neither the
+        /// outside file's text nor its stored signatures and docstrings.
+        #[track_caller]
+        fn assert_node_serves_nothing_outside(engine: &CodeGraphEngine, args: Value) -> String {
+            let result = engine.execute("codegraph_node", &args);
+            let text = text_of(&result);
+            assert_ne!(result.is_error, Some(true), "{args}: {text}");
+            for marker in [SOURCE_MARKER, SIGNATURE_MARKER] {
+                assert!(!text.contains(marker), "{args} serves {marker}:\n{text}");
+            }
+            text
+        }
+
+        #[test]
+        fn outside_root_file_view_serves_no_source() {
+            let mut sandbox = Sandbox::new();
+            sandbox.plant_secret("../outside/secret.rs");
+            for args in [
+                serde_json::json!({ "file": "../outside/secret.rs" }),
+                serde_json::json!({ "file": "../outside/secret.rs", "symbolsOnly": true }),
+                serde_json::json!({ "file": "../outside/secret.rs", "offset": 5, "limit": 3 }),
+            ] {
+                let text = assert_node_serves_nothing_outside(&sandbox.engine, args);
+                assert!(!text.contains("Read `../outside/secret.rs`"), "{text}");
+            }
+        }
+
+        #[test]
+        fn outside_root_symbol_view_serves_no_code() {
+            let mut sandbox = Sandbox::new();
+            sandbox.plant_secret("../outside/secret.rs");
+            for args in [
+                serde_json::json!({ "symbol": "leak" }),
+                serde_json::json!({ "symbol": "leak", "includeCode": true }),
+                serde_json::json!({ "symbol": "Holder" }),
+                serde_json::json!({ "symbol": "Holder", "includeCode": true }),
+                serde_json::json!({
+                    "symbol": "leak",
+                    "file": "../outside/secret.rs",
+                    "includeCode": true,
+                }),
+            ] {
+                let text = assert_node_serves_nothing_outside(&sandbox.engine, args);
+                assert!(!text.contains("Read `../outside/secret.rs`"), "{text}");
+            }
+        }
+
+        /// Of two definitions of one name, the one inside the root is served
+        /// in full and the outside one's code is not.
+        #[test]
+        fn an_ambiguous_name_serves_only_the_contained_definition() {
+            let mut sandbox = Sandbox::new();
+            sandbox.plant_secret("../outside/secret.rs");
+            plant_inside(&mut sandbox.engine, "leak");
+            let text = assert_node_serves_nothing_outside(
+                &sandbox.engine,
+                serde_json::json!({ "symbol": "leak", "includeCode": true }),
+            );
+            assert!(text.contains("2 definitions named \"leak\""), "{text}");
+            assert!(text.contains(INSIDE_MARKER), "{text}");
+        }
+
+        /// The outside file changed after it was stored: its current text is
+        /// not served whole, and no staleness banner names it.
+        #[test]
+        fn outside_root_drifted_file_is_not_served_whole() {
+            let mut sandbox = Sandbox::new();
+            sandbox.plant_secret("../outside/secret.rs");
+            let edited = format!("{}// {SOURCE_MARKER} again\n", outside_source());
+            std::fs::write(sandbox.outside().join("secret.rs"), edited).unwrap();
+            for args in [
+                serde_json::json!({ "symbol": "leak", "includeCode": true }),
+                serde_json::json!({ "file": "../outside/secret.rs" }),
+            ] {
+                let text = assert_node_serves_nothing_outside(&sandbox.engine, args);
+                assert!(!text.contains("edited since the last index sync"), "{text}");
+            }
+        }
+
+        /// A parent component anywhere, and an absolute path, each reach the
+        /// outside file; on Windows a drive-relative path does too.
+        #[test]
+        fn every_escaping_shape_is_refused() {
+            // `None` stands for the outside file's absolute path.
+            let mut shapes = vec![
+                Some("../outside/secret.rs"),
+                Some("a/../../outside/secret.rs"),
+                None,
+            ];
+            if cfg!(windows) {
+                shapes.push(Some("C:outside/secret.rs"));
+            }
+            let mut served = Vec::new();
+            for shape in shapes {
+                let mut sandbox = Sandbox::new();
+                // `a/..` resolves only through an existing directory.
+                std::fs::create_dir_all(sandbox.engine.project_root.join("a")).unwrap();
+                let stored = shape.map_or_else(
+                    || sandbox.outside().join("secret.rs").display().to_string(),
+                    str::to_string,
+                );
+                sandbox.plant_secret(&stored);
+                for args in [
+                    serde_json::json!({ "file": stored }),
+                    serde_json::json!({ "file": stored, "symbolsOnly": true }),
+                    serde_json::json!({ "symbol": "leak", "includeCode": true }),
+                    serde_json::json!({ "symbol": "Holder" }),
+                ] {
+                    let result = sandbox.engine.execute("codegraph_node", &args);
+                    let text = text_of(&result);
+                    assert_ne!(result.is_error, Some(true), "{args}: {text}");
+                    for marker in [SOURCE_MARKER, SIGNATURE_MARKER] {
+                        if text.contains(marker) {
+                            served.push(format!("{stored}: {args} serves {marker}"));
+                        }
+                    }
+                }
+            }
+            assert!(served.is_empty(), "{served:#?}");
+        }
+
+        #[test]
+        fn explore_and_context_leave_outside_files_out() {
+            let mut sandbox = Sandbox::new();
+            sandbox.plant_secret("../outside/secret.rs");
+            let explore = sandbox.engine.execute(
+                "codegraph_explore",
+                &serde_json::json!({ "query": "leak Holder" }),
+            );
+            let text = text_of(&explore);
+            assert_ne!(explore.is_error, Some(true), "{text}");
+            assert!(
+                !text.contains(SOURCE_MARKER),
+                "explore serves the outside file:\n{text}"
+            );
+            for format in [ContextFormat::Markdown, ContextFormat::Json] {
+                let built = sandbox
+                    .engine
+                    .build_context(
+                        "leak Holder",
+                        &ContextOptions {
+                            format,
+                            ..ContextOptions::default()
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    !built.output.contains(SOURCE_MARKER),
+                    "context serves the outside file:\n{}",
+                    built.output
+                );
+                assert!(
+                    built
+                        .notices
+                        .iter()
+                        .all(|notice| !notice.contains(SOURCE_MARKER)),
+                    "{:?}",
+                    built.notices
+                );
+            }
+        }
+
+        /// A YAML key's code block is its stored signature; one outside the
+        /// root gives no block in either format.
+        #[test]
+        fn context_prints_no_config_leaf_of_an_outside_file() {
+            let mut sandbox = Sandbox::new();
+            let stored = "../outside/settings.yaml";
+            let mut key = node_lang(
+                "api_key",
+                "api_key",
+                stored,
+                1,
+                1,
+                NodeKind::Constant,
+                Language::Yaml,
+            );
+            key.signature = Some(format!("api_key: {SOURCE_MARKER}"));
+            let text = format!("api_key: {SOURCE_MARKER}\n");
+            sandbox.plant(stored, "settings.yaml", &text, &[key]);
+            let context = |format| {
+                sandbox
+                    .engine
+                    .build_context(
+                        "api_key",
+                        &ContextOptions {
+                            format,
+                            ..ContextOptions::default()
+                        },
+                    )
+                    .unwrap()
+                    .output
+            };
+            let markdown = context(ContextFormat::Markdown);
+            assert!(markdown.contains("api_key"), "{markdown}");
+            let code = markdown.split_once("### Code").map_or("", |(_, code)| code);
+            assert!(!code.contains(SOURCE_MARKER), "{markdown}");
+            let json: Value = serde_json::from_str(&context(ContextFormat::Json)).unwrap();
+            assert!(json["nodes"].to_string().contains("api_key"), "{json}");
+            assert!(
+                !json["codeBlocks"].to_string().contains(SOURCE_MARKER),
+                "{json:#}"
+            );
+        }
+
+        /// While auto-sync recovers, a graph answer naming a changed file is
+        /// refused; a file outside the root is not served, so it does not count,
+        /// changed or not.
+        #[test]
+        fn a_search_naming_an_outside_file_is_answered_while_auto_sync_recovers() {
+            let mut sandbox = Sandbox::new();
+            sandbox.plant_secret("../outside/secret.rs");
+            let _guard = codegraph_watch::register_watch_health_for_tests(
+                &sandbox.engine.project_root,
+                codegraph_watch::WatchHealth::Recovering {
+                    reason: "lock held".to_string(),
+                },
+            );
+            let search = |engine: &CodeGraphEngine| {
+                text_of(
+                    &engine.execute("codegraph_search", &serde_json::json!({ "query": "leak" })),
+                )
+            };
+            let unchanged = search(&sandbox.engine);
+            assert!(!unchanged.contains("cannot answer"), "{unchanged}");
+            assert!(unchanged.contains("../outside/secret.rs"), "{unchanged}");
+            let edited = format!("{}// edited\n", outside_source());
+            std::fs::write(sandbox.outside().join("secret.rs"), edited).unwrap();
+            let changed = search(&sandbox.engine);
+            assert!(!changed.contains("cannot answer"), "{changed}");
+            assert!(changed.contains("../outside/secret.rs"), "{changed}");
+        }
+
+        /// Against over-refusal: a file inside the root is served by every view.
+        #[test]
+        fn a_contained_file_is_served_as_before() {
+            let mut sandbox = Sandbox::new();
+            sandbox.plant_secret("../outside/secret.rs");
+            plant_inside(&mut sandbox.engine, "serve");
+            let node = |args: Value| text_of(&sandbox.engine.execute("codegraph_node", &args));
+            for args in [
+                serde_json::json!({ "file": "src/inside.rs" }),
+                serde_json::json!({ "symbol": "serve", "includeCode": true }),
+            ] {
+                let text = node(args.clone());
+                assert!(text.contains(INSIDE_MARKER), "{args}: {text}");
+            }
+            let explore = text_of(&sandbox.engine.execute(
+                "codegraph_explore",
+                &serde_json::json!({ "query": "serve" }),
+            ));
+            assert!(explore.contains(INSIDE_MARKER), "{explore}");
+            let context = sandbox
+                .engine
+                .build_context("serve", &ContextOptions::default())
+                .unwrap();
+            assert!(context.output.contains(INSIDE_MARKER), "{}", context.output);
+            assert!(context.notices.is_empty(), "{:?}", context.notices);
+        }
+
+        /// A link inside the root that leads out of it (OD-C17): its files'
+        /// rows stay, their source is not served.
+        #[cfg(unix)]
+        #[test]
+        fn an_in_root_link_to_outside_serves_no_source() {
+            let mut sandbox = Sandbox::new();
+            std::os::unix::fs::symlink("../outside", sandbox.engine.project_root.join("linked"))
+                .unwrap();
+            sandbox.plant_secret("linked/secret.rs");
+            for args in [
+                serde_json::json!({ "file": "linked/secret.rs" }),
+                serde_json::json!({ "file": "linked/secret.rs", "symbolsOnly": true }),
+                serde_json::json!({ "symbol": "leak", "includeCode": true }),
+                serde_json::json!({ "symbol": "Holder" }),
+            ] {
+                assert_node_serves_nothing_outside(&sandbox.engine, args);
+            }
+            let explore = text_of(
+                &sandbox
+                    .engine
+                    .execute("codegraph_explore", &serde_json::json!({ "query": "leak" })),
+            );
+            assert!(!explore.contains(SOURCE_MARKER), "{explore}");
+        }
+    }
 }
