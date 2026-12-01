@@ -145,9 +145,9 @@ touching the filesystem. Resolution readers fold the path lexically inside the
 root and read nothing outside it. Godot's dangling-reference probe and the
 dead-code source reader prove lexical containment before any probe, so a
 reference that leads outside the root is reported dangling rather than probed.
-A row that fails is read as unreadable. On Linux, the read primitive also
-refuses an opened file on a pseudo filesystem (procfs, sysfs, debugfs, cgroup
-and similar) before reading a byte. Serving source to a client adds a check
+A row that fails is read as unreadable. On Linux, the handle check every
+reader shares also refuses an opened file on a pseudo filesystem (procfs,
+sysfs, debugfs, cgroup and similar) before reading a byte. Serving source to a client adds a check
 through the links on disk
 ([`mcp.md`](mcp.md#source-outside-the-project-root)).
 
@@ -179,8 +179,11 @@ project or its index directory supplies. Source files go through
 Both families refuse a FIFO, device, socket or directory from its `stat`
 without opening it, open without waiting (on Unix with `O_NONBLOCK` and
 `O_NOCTTY`, plus `O_NOFOLLOW` for the second family), and check the opened
-handle again, so an entry replaced in between is refused as well. On Windows the
-no-follow reader also refuses a reparse point. A read that would wait fails
+handle again, so an entry replaced in between is refused as well. On Linux
+that handle check, which `read_source_file` shares, also refuses a file on a
+pseudo filesystem (`fstatfs`), so no reader returns content from procfs or
+sysfs, links followed or not. On Windows the no-follow reader also refuses a
+reparse point. A read that would wait fails
 instead. No reader returns more than its limit, whatever size the file reports:
 reaching the limit plus one byte is an error. A reader that already had a limit
 keeps it; one that had none uses `CONFIG_READ_LIMIT` (4 MiB) for a project input
