@@ -1839,4 +1839,166 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&base);
     }
+
+    /// What a repository may have put under a daemon temp record's name: a
+    /// link to a file outside the index directory, or a link to a path there
+    /// that does not exist.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum TempLink {
+        Sentinel,
+        Dangling,
+    }
+
+    /// Run `write` (which writes `tmp` on its way to `pid_path`) with
+    /// `planted` at `tmp`, then check that nothing outside the index directory
+    /// changed and that `pid_path` ends a regular record `check` accepts.
+    #[cfg(unix)]
+    fn assert_temp_record_never_written_through(
+        label: &str,
+        planted: TempLink,
+        tmp_of: impl Fn(&Path) -> PathBuf,
+        prepare: impl Fn(&Path),
+        write: impl Fn(&Path, &Path),
+        check: impl Fn(&DaemonLockInfo) -> bool,
+    ) {
+        let label = &format!("{label}-{planted:?}").to_lowercase();
+        let base = temp_base(label);
+        let outside = temp_base(&format!("{label}-outside"));
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        prepare(&base);
+        let sentinel = outside.join("sentinel");
+        fs::write(&sentinel, b"SENTINEL\n").unwrap();
+        let missing = outside.join("missing");
+        let target = match planted {
+            TempLink::Sentinel => &sentinel,
+            TempLink::Dangling => &missing,
+        };
+        let tmp = tmp_of(&pid_path);
+        std::os::unix::fs::symlink(target, &tmp).unwrap();
+
+        write(&base, &pid_path);
+
+        let what = format!("{label} with {} {planted:?}", tmp.display());
+        assert_eq!(
+            String::from_utf8_lossy(&fs::read(&sentinel).unwrap()),
+            "SENTINEL\n",
+            "{what}: the file outside the index directory changed"
+        );
+        assert!(
+            fs::symlink_metadata(&missing).is_err(),
+            "{what}: {} was created outside the index directory",
+            missing.display()
+        );
+        let mut entries: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["sentinel"], "{what}: new entries outside");
+        match read_pid_record(&pid_path) {
+            PidRecord::Record { info, .. } => assert!(
+                check(&info),
+                "{what}: {} holds an unexpected record {info:?}",
+                pid_path.display()
+            ),
+            other => panic!(
+                "{what}: {} is no regular record: {other:?}",
+                pid_path.display()
+            ),
+        }
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// The claim's temp record `daemon.pid.<pid>.tmp` is written as a new
+    /// file: a link planted under that name is neither written through nor
+    /// renamed into place.
+    #[cfg(unix)]
+    fn assert_claim_never_writes_through(planted: TempLink) {
+        assert_temp_record_never_written_through(
+            "tmp-link",
+            planted,
+            |pid_path| pid_path.with_extension(format!("pid.{}.tmp", process::id())),
+            |_| {},
+            |base, _| {
+                let acquired = try_acquire_daemon_lock(base).expect("acquire");
+                assert!(matches!(acquired, AcquireResult::Acquired { .. }));
+            },
+            |info| info.pid == process::id(),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_claim_never_writes_through_a_link_at_its_temp_record() {
+        assert_claim_never_writes_through(TempLink::Sentinel);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_claim_never_creates_the_target_of_a_dangling_temp_record() {
+        assert_claim_never_writes_through(TempLink::Dangling);
+    }
+
+    /// Nor the rewrite's temp record `daemon.pid.<pid>.bound`.
+    #[cfg(unix)]
+    fn assert_socket_rewrite_never_writes_through(planted: TempLink) {
+        let moved = PathBuf::from("moved.sock");
+        assert_temp_record_never_written_through(
+            "bound-link",
+            planted,
+            |pid_path| pid_path.with_extension(format!("pid.{}.bound", process::id())),
+            |base| {
+                let acquired = try_acquire_daemon_lock(base).expect("acquire");
+                assert!(matches!(acquired, AcquireResult::Acquired { .. }));
+            },
+            |_, pid_path| {
+                rewrite_lock_socket_path(pid_path, &moved).expect("rewrite");
+            },
+            |info| info.pid == process::id() && info.socket_path == moved,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_socket_rewrite_never_writes_through_a_link_at_its_temp_record() {
+        assert_socket_rewrite_never_writes_through(TempLink::Sentinel);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_socket_rewrite_never_creates_the_target_of_a_dangling_temp_record() {
+        assert_socket_rewrite_never_writes_through(TempLink::Dangling);
+    }
+
+    /// Nor the republish's temp record `daemon.pid.<pid>.reassert`.
+    #[cfg(unix)]
+    fn assert_republish_never_writes_through(planted: TempLink) {
+        assert_temp_record_never_written_through(
+            "reassert-link",
+            planted,
+            |pid_path| pid_path.with_extension(format!("pid.{}.reassert", process::id())),
+            |_| {},
+            |base, pid_path| {
+                let own = this_daemon_record(&socket_path_of(base));
+                let tombstone = pid_path.with_file_name("uninitialized");
+                assert!(reassert_own_record(pid_path, &own, &tombstone));
+            },
+            |info| info.pid == process::id(),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_republish_never_writes_through_a_link_at_its_temp_record() {
+        assert_republish_never_writes_through(TempLink::Sentinel);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_republish_never_creates_the_target_of_a_dangling_temp_record() {
+        assert_republish_never_writes_through(TempLink::Dangling);
+    }
 }
