@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7223,12 +7223,14 @@ impl SpillWriter {
         fs::create_dir_all(&dir)?;
         let edges_path = dir.join(".index-edges.spill");
         let refs_path = dir.join(".index-refs.spill");
+        // A fresh file replaces whatever holds each name, so a link or FIFO
+        // planted in the index directory is never written through.
         let edges = io::BufWriter::new(
-            fs::File::create(&edges_path)
+            codegraph_core::managed_file::create_fresh(&edges_path)
                 .with_context(|| format!("creating spill file {}", edges_path.display()))?,
         );
         let refs = io::BufWriter::new(
-            fs::File::create(&refs_path)
+            codegraph_core::managed_file::create_fresh(&refs_path)
                 .with_context(|| format!("creating spill file {}", refs_path.display()))?,
         );
         Ok(Self {
@@ -7255,19 +7257,34 @@ impl SpillWriter {
         Ok(())
     }
 
-    fn into_reader(mut self) -> Result<SpillReader> {
-        self.edges.flush()?;
-        self.refs.flush()?;
+    /// The same two handles, flushed and rewound: the spill is read back from
+    /// the files it wrote, never by reopening a path that may name something
+    /// else by now.
+    fn into_reader(self) -> Result<SpillReader> {
+        let edges = rewind_spill(self.edges)?;
+        let refs = rewind_spill(self.refs)?;
         Ok(SpillReader {
             edges_path: self.edges_path,
             refs_path: self.refs_path,
+            edges,
+            refs,
         })
     }
+}
+
+fn rewind_spill(writer: io::BufWriter<fs::File>) -> Result<fs::File> {
+    let mut file = writer
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?;
+    file.seek(io::SeekFrom::Start(0))?;
+    Ok(file)
 }
 
 struct SpillReader {
     edges_path: PathBuf,
     refs_path: PathBuf,
+    edges: fs::File,
+    refs: fs::File,
 }
 
 impl SpillReader {
@@ -7275,7 +7292,7 @@ impl SpillReader {
     where
         F: FnMut(&[codegraph_core::types::Edge]) -> Result<()>,
     {
-        let reader = BufReader::new(fs::File::open(&self.edges_path)?);
+        let reader = BufReader::new(&mut self.edges);
         let mut batch: Vec<codegraph_core::types::Edge> = Vec::with_capacity(batch_rows);
         for line in reader.lines() {
             batch.push(serde_json::from_str(&line?)?);
@@ -7294,7 +7311,7 @@ impl SpillReader {
     where
         F: FnMut(&[codegraph_core::types::UnresolvedRef]) -> Result<()>,
     {
-        let reader = BufReader::new(fs::File::open(&self.refs_path)?);
+        let reader = BufReader::new(&mut self.refs);
         let mut batch: Vec<codegraph_core::types::UnresolvedRef> = Vec::with_capacity(batch_rows);
         for line in reader.lines() {
             batch.push(serde_json::from_str(&line?)?);
@@ -7310,6 +7327,7 @@ impl SpillReader {
     }
 
     fn cleanup(self) {
+        drop((self.edges, self.refs));
         let _ = fs::remove_file(&self.edges_path);
         let _ = fs::remove_file(&self.refs_path);
     }

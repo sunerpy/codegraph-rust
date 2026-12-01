@@ -328,9 +328,27 @@ fn path_within_root(root: &Path, relative: &str) -> Option<PathBuf> {
     let real_root = std::fs::canonicalize(&root).ok()?;
     match std::fs::canonicalize(&joined) {
         Ok(real) => is_within_dir(&real, &real_root).then_some(real),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(joined),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            existing_ancestor_within(&joined, &real_root).then_some(joined)
+        }
         Err(_) => None,
     }
+}
+
+/// Whether the nearest entry that exists on the way up from the missing
+/// `path` resolves inside `real_root`, so that creating what is missing below
+/// it stays inside the project. The components below that entry are plain
+/// names (the lexical check rules out `..`). An entry that exists but does not
+/// resolve, such as a dangling link, is refused: creating through it would
+/// create its target, wherever that is.
+fn existing_ancestor_within(path: &Path, real_root: &Path) -> bool {
+    let Some(existing) = path
+        .ancestors()
+        .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
+    else {
+        return false;
+    };
+    std::fs::canonicalize(existing).is_ok_and(|real| is_within_dir(&real, real_root))
 }
 
 /// Resolve a project-relative source path to an absolute path that is safe to
@@ -447,6 +465,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
         assert!(resolve_project_file(dir.path(), "link/secret.txt").is_err());
+    }
+
+    /// A path that does not exist yet passes only when its nearest existing
+    /// ancestor is inside the real root: below a link out of the root, or
+    /// below a dangling link, creating it would make directories outside the
+    /// project.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_path_below_a_link_out_of_the_root_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".codegraph")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join(".codegraph/ui")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("missing"),
+            root.join(".codegraph/dangling"),
+        )
+        .unwrap();
+        let accepted: Vec<&str> = [
+            ".codegraph/ui/trails",
+            ".codegraph/ui/trails/tour.json",
+            ".codegraph/dangling",
+            ".codegraph/dangling/trails/tour.json",
+        ]
+        .into_iter()
+        .filter(|relative| resolve_project_file(root, relative).is_ok())
+        .collect();
+        assert_eq!(accepted, Vec::<&str>::new(), "these must be refused");
+        assert!(
+            resolve_project_file(root, ".codegraph/other/trails/tour.json").is_ok(),
+            "a missing path below real directories still passes"
+        );
     }
 
     // POSIX only, as upstream gates it: on Windows `/` resolves to the root of

@@ -14,11 +14,13 @@
 //! dropped and nothing is silently guessed.
 
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use codegraph_core::managed_file::create_fresh;
+use codegraph_core::source_file::read_regular_file_nofollow;
 use codegraph_core::types::Node;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
@@ -291,13 +293,12 @@ pub fn parse_trail(id: &str, text: &str) -> Option<StoredTrail> {
     })
 }
 
+/// A trail file is the regular file itself: a link (which could name a file
+/// outside the project), FIFO or anything else in the trails directory is
+/// skipped, never followed or read. Too big to be a trail: skipped as well,
+/// without reading past the limit.
 fn read_trail_file(path: &Path, id: &str) -> Option<StoredTrail> {
-    let meta = std::fs::metadata(path).ok()?;
-    // Too big to be a trail: skipped, never read.
-    if !meta.is_file() || meta.len() > MAX_TRAIL_FILE_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = read_regular_file_nofollow(path, MAX_TRAIL_FILE_BYTES).ok()?;
     parse_trail(id, &String::from_utf8_lossy(&bytes))
 }
 
@@ -365,7 +366,9 @@ fn write_failure_with_hint(ctx: &Ctx<'_>, err: &std::io::Error) -> ApiError {
 }
 
 /// Write a trail atomically: a temp file beside the target (named with the pid,
-/// so two viewers on one project cannot share one), then a rename.
+/// so two viewers on one project cannot share one), then a rename. The temp
+/// name is predictable, so whatever already holds it is replaced by a fresh
+/// file rather than written through.
 pub fn write_stored_trail(ctx: &Ctx<'_>, trail: &StoredTrail) -> ApiResult<()> {
     let dir = trails_directory(ctx)?;
     std::fs::create_dir_all(&dir).map_err(|e| write_failure_with_hint(ctx, &e))?;
@@ -377,7 +380,9 @@ pub fn write_stored_trail(ctx: &Ctx<'_>, trail: &StoredTrail) -> ApiResult<()> {
         "{}\n",
         serde_json::to_string_pretty(trail).map_err(|e| ApiError::internal(e.to_string()))?
     );
-    let written = std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, &target));
+    let written = create_fresh(&temp)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&temp, &target));
     if let Err(err) = written {
         let _ = std::fs::remove_file(&temp);
         return Err(write_failure_with_hint(ctx, &err));

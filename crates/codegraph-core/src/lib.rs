@@ -8,6 +8,7 @@ pub mod file_class;
 pub mod generated_header;
 pub mod index_paths;
 pub mod logger;
+pub mod managed_file;
 pub mod node_id;
 pub mod source_file;
 #[cfg(all(test, unix))]
