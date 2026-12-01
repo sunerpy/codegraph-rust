@@ -164,11 +164,7 @@ fn daemon_owner_live(project_root: &Path) -> bool {
 
 /// The live daemon owner's pid recorded in the project's `daemon.pid`.
 fn daemon_owner_pid(project_root: &Path) -> Option<u32> {
-    let pid_path = crate::daemon_pid_path(project_root).ok()?;
-    let raw = std::fs::read_to_string(pid_path).ok()?;
-    crate::decode_lock_info(&raw)
-        .filter(|info| info.pid > 0 && crate::is_process_alive(info.pid))
-        .map(|info| info.pid)
+    crate::live_daemon_owner(project_root).map(|info| info.pid)
 }
 
 /// Cross-platform bounded connect/hello. Named-pipe reads have no portable

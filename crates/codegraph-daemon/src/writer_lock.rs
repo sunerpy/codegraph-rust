@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use codegraph_core::IndexPaths;
+use codegraph_core::source_file::{STATE_READ_LIMIT, read_regular_file_nofollow};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -226,12 +227,12 @@ pub fn clear_stale_writer_lock(project_root: &Path) -> bool {
     removed || cleared
 }
 
+/// The diagnostic record, read only from the regular file a writer renamed
+/// into place: a link or another kind of entry, or one larger than
+/// [`STATE_READ_LIMIT`], is no record.
 fn read_record(path: &Path) -> Option<WriterLockInfo> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
-    decode_writer_lock_info(&fs::read_to_string(path).ok()?)
+    let bytes = read_regular_file_nofollow(path, STATE_READ_LIMIT).ok()?;
+    decode_writer_lock_info(std::str::from_utf8(&bytes).ok()?)
 }
 
 /// Publish the record atomically: write a fresh sibling, then rename it over

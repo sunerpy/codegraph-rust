@@ -41,10 +41,15 @@ pub use lease_keeper::{
     SessionLeaseKeeper, keep_session_attached,
 };
 pub use lock::{
-    AcquireResult, DaemonLockInfo, clear_stale_daemon_lock, clear_stale_daemon_socket,
-    decode_lock_info, encode_lock_info, recorded_socket_path, try_acquire_daemon_lock,
-    unlock_project,
+    AcquireResult, DaemonLockInfo, PidRecord, clear_stale_daemon_lock, clear_stale_daemon_socket,
+    decode_lock_info, encode_lock_info, live_daemon_owner, read_pid_record, recorded_socket_path,
+    try_acquire_daemon_lock, unlock_project,
 };
+/// The ordered socket candidates of a project, exported for tests that place
+/// a record or a socket at one of them.
+#[cfg(unix)]
+#[doc(hidden)]
+pub use paths::daemon_socket_candidates;
 pub use paths::{daemon_log_path, daemon_pid_path, daemon_socket_path};
 pub use process::{
     SupervisionState, current_ppid, is_process_alive, is_session_leader, supervision_lost_reason,
@@ -329,33 +334,67 @@ pub fn start_or_attach_gated(
     gate: Option<StartupGate<'_>>,
 ) -> Result<StartOrAttach> {
     let project_root = project_root.as_ref().to_path_buf();
+    let mut retries = 0;
+    loop {
+        match start_or_attach_once(&project_root, &options, gate)? {
+            Attempt::Done(outcome) => return Ok(outcome),
+            // A stale record was cleared; claim again, a bounded number of times.
+            Attempt::Cleared { .. } if retries < START_RETRY_LIMIT => retries += 1,
+            Attempt::Cleared { pid_path } => bail!(
+                "could not claim the daemon record {} after clearing it {START_RETRY_LIMIT} \
+                 times; another process keeps replacing it",
+                pid_path.display()
+            ),
+        }
+    }
+}
+
+/// How often [`start_or_attach_gated`] clears a stale record and claims again
+/// before it gives up.
+const START_RETRY_LIMIT: usize = 3;
+
+/// One claim of [`start_or_attach_gated`].
+enum Attempt {
+    Done(StartOrAttach),
+    /// The record was stale and is gone; the claim may be tried again.
+    Cleared {
+        pid_path: PathBuf,
+    },
+}
+
+fn start_or_attach_once(
+    project_root: &Path,
+    options: &DaemonOptions,
+    gate: Option<StartupGate<'_>>,
+) -> Result<Attempt> {
     let authorization = match gate {
-        Some(gate) => Some(gate(&project_root)?),
+        Some(gate) => Some(gate(project_root)?),
         None => None,
     };
-    match try_acquire_daemon_lock(&project_root)? {
+    match try_acquire_daemon_lock(project_root)? {
         AcquireResult::Acquired { pid_path, info } => {
             let handle = start_with_lock(
-                project_root,
+                project_root.to_path_buf(),
                 pid_path,
                 info.socket_path,
-                options,
+                options.clone(),
                 authorization,
             )?;
-            Ok(StartOrAttach::Started(handle))
+            Ok(Attempt::Done(StartOrAttach::Started(handle)))
         }
         AcquireResult::Taken { existing, pid_path } => {
             // Nothing will be published on this path, so release the startup
-            // capability before any recursion re-acquires it.
+            // capability before any retry re-acquires it.
             drop(authorization);
             if let Some(info) = existing {
-                if let Ok(client) = attach_to_daemon(&info.socket_path) {
-                    return Ok(StartOrAttach::Attached(client));
+                let socket_path = lock::socket_for_record(project_root, Some(&info))?;
+                if let Ok(client) = attach_to_daemon(&socket_path) {
+                    return Ok(Attempt::Done(StartOrAttach::Attached(client)));
                 }
                 if !clear_stale_daemon_lock(&pid_path, Some(info.pid)) {
                     bail!("daemon already running for this project (pid {})", info.pid);
                 }
-                return start_or_attach_gated(project_root, options, gate);
+                return Ok(Attempt::Cleared { pid_path });
             }
             if !clear_stale_daemon_lock(&pid_path, None) {
                 bail!(
@@ -363,7 +402,7 @@ pub fn start_or_attach_gated(
                     pid_path.display()
                 );
             }
-            start_or_attach_gated(project_root, options, gate)
+            Ok(Attempt::Cleared { pid_path })
         }
     }
 }

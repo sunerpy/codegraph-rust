@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codegraph_daemon::{
     DaemonLockInfo, attach_to_daemon, clear_stale_daemon_socket, daemon_pid_path,
-    daemon_socket_path, encode_lock_info, recorded_socket_path,
+    daemon_socket_candidates, daemon_socket_path, encode_lock_info, recorded_socket_path,
 };
 
 // A pid that is not a live process on any sane Unix host.
@@ -172,17 +172,12 @@ fn clear_stale_daemon_socket_preserves_live_pid_lock() {
 fn clear_stale_daemon_socket_removes_recorded_fallback_socket() {
     let project = temp_project("self-heal-recorded");
     let pid_path = pid_path_of(&project);
-    // Record a DIFFERENT socket than the default: the tmpdir shape production
-    // falls back to when the in-root path exceeds the AF_UNIX limit. Keeping it
-    // in the tmpdir root is also what keeps THIS path bindable.
-    let recorded = std::env::temp_dir().join(format!(
-        "cg-v2-fallback-{}-{}.sock",
-        process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
+    // Record a DIFFERENT socket than the default: the project's own tmpdir
+    // candidate, which production falls back to when the in-root socket cannot
+    // be bound. Only a candidate of this project is ever removed.
+    let candidates = daemon_socket_candidates(&project).expect("resolve the socket candidates");
+    let recorded = candidates[1].clone();
+    assert_ne!(recorded, socket_path_of(&project));
     write_lock(&pid_path, DEAD_PID, &recorded);
     {
         let listener =

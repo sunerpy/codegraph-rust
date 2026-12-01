@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use crate::paths::{daemon_pid_path, daemon_socket_path, rendezvous_dir};
+use codegraph_core::source_file::{STATE_READ_LIMIT, read_regular_file_nofollow};
+
+use crate::paths::{daemon_pid_path, daemon_socket_path, own_rendezvous, rendezvous_dir};
 use crate::process::is_process_alive;
 
 const EMPTY_RETRY_DELAY: Duration = Duration::from_millis(20);
@@ -119,7 +121,7 @@ pub fn try_acquire_daemon_lock(project_root: &Path) -> Result<AcquireResult> {
         return Ok(AcquireResult::Acquired { pid_path, info });
     }
 
-    let existing = read_lock_info_tolerant(&pid_path);
+    let existing = read_pid_record_tolerant(&pid_path).info().cloned();
     Ok(AcquireResult::Taken { pid_path, existing })
 }
 
@@ -128,10 +130,13 @@ pub fn try_acquire_daemon_lock(project_root: &Path) -> Result<AcquireResult> {
 /// selects a socket other than the one recorded at acquire time, so the client
 /// reading the lock attaches to the socket the daemon actually bound.
 pub fn rewrite_lock_socket_path(pid_path: &Path, socket_path: &Path) -> Result<()> {
-    let raw = fs::read_to_string(pid_path)
-        .with_context(|| format!("reading daemon lock {}", pid_path.display()))?;
-    let mut info = decode_lock_info(&raw)
-        .with_context(|| format!("decoding daemon lock {}", pid_path.display()))?;
+    let (raw, mut info) = match read_pid_record(pid_path) {
+        PidRecord::Record { raw, info } if info.pid == process::id() => (raw, info),
+        other => anyhow::bail!(
+            "daemon lock {} is not this daemon's record: {other:?}",
+            pid_path.display()
+        ),
+    };
     info.socket_path = socket_path.to_path_buf();
     // A complete temp record renamed over the lock, so a reader never sees a
     // truncated one, and only while the lock still holds the record read above.
@@ -165,8 +170,9 @@ fn replace_owned_lock(
     let outcome = (|| {
         let mut delays = LOCK_REPLACE_RETRY_DELAYS_MS.iter();
         loop {
-            let current = fs::read_to_string(pid_path).unwrap_or_default();
-            if current != expected {
+            // Read as a record is read: a link or any error is a lost claim.
+            let current = read_regular_file_nofollow(pid_path, STATE_READ_LIMIT);
+            if !current.is_ok_and(|bytes| bytes == expected.as_bytes()) {
                 anyhow::bail!("lost daemon lock ownership of {}", pid_path.display());
             }
             match rename(tmp, pid_path) {
@@ -193,20 +199,21 @@ fn is_transient_sharing_violation(error: &std::io::Error) -> bool {
 pub fn clear_stale_daemon_lock(pid_path: &Path, expected_dead_pid: Option<u32>) -> bool {
     // Port of upstream mcp/daemon.ts:453-481: compare-and-delete the
     // pidfile only after re-reading it, and never remove a lock held by a live pid.
-    let raw = match read_pidfile_tolerant(pid_path) {
-        ReadOutcome::Missing => return true,
-        ReadOutcome::Unreadable => return false,
+    match read_pid_record_tolerant(pid_path) {
+        PidRecord::Missing => return true,
         // An empty pidfile is an in-flight publish (create_new placeholder before
         // the rename lands); treat as live, never delete on empty.
-        ReadOutcome::Empty => return false,
-        ReadOutcome::Content(raw) => raw,
-    };
-    if let Some(info) = decode_lock_info(&raw) {
-        if expected_dead_pid.is_some_and(|pid| pid != info.pid) {
-            return false;
-        }
-        if info.pid > 0 && is_process_alive(info.pid) {
-            return false;
+        PidRecord::Unreadable | PidRecord::Empty => return false,
+        // No daemon's record: the entry itself goes, never what a link names.
+        // A directory cannot be removed this way and stays.
+        PidRecord::NotRegular | PidRecord::Invalid => {}
+        PidRecord::Record { info, .. } => {
+            if expected_dead_pid.is_some_and(|pid| pid != info.pid) {
+                return false;
+            }
+            if info.pid > 0 && is_process_alive(info.pid) {
+                return false;
+            }
         }
     }
     fs::remove_file(pid_path).is_ok()
@@ -336,7 +343,9 @@ fn clear_stale_daemon_socket_with(
 
 /// Whether the published pid record currently names `pid`.
 fn record_names(pid_path: &Path, pid: u32) -> bool {
-    read_lock_info_tolerant(pid_path).is_some_and(|info| info.pid == pid)
+    read_pid_record_tolerant(pid_path)
+        .info()
+        .is_some_and(|info| info.pid == pid)
 }
 
 pub(crate) fn cleanup_owned_lock(pid_path: &Path, pid: u32) -> bool {
@@ -347,56 +356,154 @@ pub(crate) fn cleanup_owned_lock(pid_path: &Path, pid: u32) -> bool {
     owned
 }
 
-enum ReadOutcome {
+/// What a `daemon.pid` entry is. A daemon publishes its record only as a
+/// regular file it wrote and renamed into place, so a link (dangling or not,
+/// wherever it points) or any other kind of entry is no daemon's record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PidRecord {
+    /// No entry at the path.
     Missing,
+    /// A link, FIFO, device, socket or directory.
+    NotRegular,
+    /// A regular file that could not be read (an I/O error, or nothing to
+    /// read without waiting).
     Unreadable,
+    /// Only whitespace: a claim's `create_new` placeholder whose record has
+    /// not been renamed over it yet.
     Empty,
-    Content(String),
+    /// A regular file no daemon wrote: larger than [`STATE_READ_LIMIT`], not
+    /// UTF-8, or not a lock record.
+    Invalid,
+    /// A decoded record.
+    Record { raw: String, info: DaemonLockInfo },
 }
 
-fn read_pidfile_once(pid_path: &Path) -> ReadOutcome {
-    match fs::read_to_string(pid_path) {
-        Ok(raw) if raw.trim().is_empty() => ReadOutcome::Empty,
-        Ok(raw) => ReadOutcome::Content(raw),
-        Err(err) if err.kind() == ErrorKind::NotFound => ReadOutcome::Missing,
-        Err(_) => ReadOutcome::Unreadable,
+impl PidRecord {
+    /// The decoded record, if this is one.
+    #[must_use]
+    pub fn info(&self) -> Option<&DaemonLockInfo> {
+        match self {
+            Self::Record { info, .. } => Some(info),
+            _ => None,
+        }
+    }
+
+    /// The record, if the pid it names is alive: the one liveness test for a
+    /// daemon owner.
+    #[must_use]
+    pub fn live_owner(&self) -> Option<&DaemonLockInfo> {
+        self.info()
+            .filter(|info| info.pid > 0 && is_process_alive(info.pid))
     }
 }
 
-fn read_pidfile_tolerant(pid_path: &Path) -> ReadOutcome {
-    match read_pidfile_once(pid_path) {
-        // Retry once after a short sleep: an empty pidfile is an in-flight
-        // create_new placeholder whose rename has not landed yet.
-        ReadOutcome::Empty => {
+/// Read and classify `pid_path` once, never following a link and never
+/// reading more than [`STATE_READ_LIMIT`]. Nothing is removed here.
+pub fn read_pid_record(pid_path: &Path) -> PidRecord {
+    let bytes = match read_regular_file_nofollow(pid_path, STATE_READ_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(err) => return classify_read_error(pid_path, &err),
+    };
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return PidRecord::Invalid;
+    };
+    if raw.trim().is_empty() {
+        return PidRecord::Empty;
+    }
+    match decode_lock_info(&raw) {
+        Some(info) => PidRecord::Record { raw, info },
+        None => PidRecord::Invalid,
+    }
+}
+
+/// The class of an entry the nofollow read refused or failed on. A refused
+/// entry and a read error both surface as `InvalidInput` (a pseudo file
+/// answers some reads with EINVAL), so the entry's own `lstat` decides which.
+fn classify_read_error(pid_path: &Path, err: &std::io::Error) -> PidRecord {
+    match err.kind() {
+        ErrorKind::NotFound => PidRecord::Missing,
+        ErrorKind::FileTooLarge => PidRecord::Invalid,
+        _ => match fs::symlink_metadata(pid_path) {
+            Err(lstat) if lstat.kind() == ErrorKind::NotFound => PidRecord::Missing,
+            Ok(entry) if !is_plain_regular_file(&entry) => PidRecord::NotRegular,
+            _ => PidRecord::Unreadable,
+        },
+    }
+}
+
+/// A regular file in its own right: not a link and, on Windows, not a
+/// reparse point.
+fn is_plain_regular_file(entry: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        entry.file_type().is_file() && entry.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(not(windows))]
+    {
+        entry.file_type().is_file()
+    }
+}
+
+/// [`read_pid_record`], read once more after [`EMPTY_RETRY_DELAY`] when the
+/// first read finds a claim's placeholder.
+pub(crate) fn read_pid_record_tolerant(pid_path: &Path) -> PidRecord {
+    match read_pid_record(pid_path) {
+        PidRecord::Empty => {
             thread::sleep(EMPTY_RETRY_DELAY);
-            read_pidfile_once(pid_path)
+            read_pid_record(pid_path)
         }
         other => other,
     }
 }
 
-fn read_lock_info_tolerant(pid_path: &Path) -> Option<DaemonLockInfo> {
-    match read_pidfile_tolerant(pid_path) {
-        ReadOutcome::Content(raw) => decode_lock_info(&raw),
-        _ => None,
-    }
+/// The live daemon that owns `project_root`'s rendezvous, per its record.
+#[must_use]
+pub fn live_daemon_owner(project_root: &Path) -> Option<DaemonLockInfo> {
+    let pid_path = daemon_pid_path(project_root).ok()?;
+    read_pid_record_tolerant(&pid_path).live_owner().cloned()
 }
 
 /// The socket a client should connect to for `project_root` (`f83a1ec` /
 /// D-Daemon-b): the path the daemon RECORDED in its lock, which is where it
-/// actually bound after any bind-fallback. Falls back to the computed default
-/// [`daemon_socket_path`] when the lock is absent, unreadable, or carries no
-/// recorded socket (a legacy plain-pid lock). Reading the recorded path — not
-/// recomputing — is what lets a client attach to a daemon that bound a fallback
-/// candidate (e.g. the tmpdir socket on an ExFAT project dir).
+/// actually bound after any bind-fallback, provided it is one of this
+/// project's own candidates ([`own_rendezvous`]). Falls back to the computed
+/// default [`daemon_socket_path`] when the lock is absent, is no record (a
+/// link or another kind of entry), carries no recorded socket (a legacy
+/// plain-pid lock), or records a path no daemon of this project binds.
+/// Reading the recorded path — not recomputing — is what lets a client attach
+/// to a daemon that bound a fallback candidate (e.g. the tmpdir socket on an
+/// ExFAT project dir).
 pub fn recorded_socket_path(project_root: &Path) -> Result<PathBuf> {
     let pid_path = daemon_pid_path(project_root)?;
-    match read_lock_info_tolerant(&pid_path)
-        .map(|info| info.socket_path)
-        .filter(|socket| !socket.as_os_str().is_empty())
-    {
-        Some(recorded) => Ok(recorded),
+    socket_for_record(project_root, read_pid_record_tolerant(&pid_path).info())
+}
+
+/// The socket to connect to for a record already read: see
+/// [`recorded_socket_path`].
+pub(crate) fn socket_for_record(
+    project_root: &Path,
+    record: Option<&DaemonLockInfo>,
+) -> Result<PathBuf> {
+    match recorded_own_rendezvous(project_root, record)? {
+        Some(own) => Ok(own),
         None => daemon_socket_path(project_root),
+    }
+}
+
+/// The recorded socket of `record` when it is one of this project's own
+/// candidates; `None` when there is no record, it records no socket, or the
+/// socket it records is not this project's.
+fn recorded_own_rendezvous(
+    project_root: &Path,
+    record: Option<&DaemonLockInfo>,
+) -> Result<Option<PathBuf>> {
+    match record.map(|info| info.socket_path.as_path()) {
+        Some(recorded) if !recorded.as_os_str().is_empty() => {
+            own_rendezvous(project_root, recorded)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -802,11 +909,68 @@ mod tests {
         else {
             panic!("expected fresh acquire");
         };
-        let recorded = std::env::temp_dir().join("cg-recorded.sock");
+        // A record names one of the project's own candidates; on unix the
+        // tmp one, which differs from the default.
+        #[cfg(unix)]
+        let recorded = crate::paths::daemon_socket_candidates(&base).unwrap()[1].clone();
+        #[cfg(not(unix))]
+        let recorded = socket_path_of(&base);
         rewrite_lock_socket_path(&pid_path, &recorded).unwrap();
         assert_eq!(
             recorded_socket_path(&base).expect("resolve recorded socket"),
             recorded
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Each kind of `daemon.pid` entry is classified without following or
+    /// removing anything.
+    #[test]
+    fn pid_records_are_classified_by_what_the_entry_is() {
+        let base = temp_base("classify");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        assert_eq!(read_pid_record(&pid_path), PidRecord::Missing);
+        fs::write(&pid_path, b" \n").unwrap();
+        assert_eq!(read_pid_record(&pid_path), PidRecord::Empty);
+        fs::write(&pid_path, b"not-a-record").unwrap();
+        assert_eq!(read_pid_record(&pid_path), PidRecord::Invalid);
+        publish_record(&pid_path, process::id(), &socket_path_of(&base));
+        let record = read_pid_record(&pid_path);
+        assert_eq!(record.info().map(|info| info.pid), Some(process::id()));
+        assert_eq!(
+            record.live_owner().map(|info| info.pid),
+            Some(process::id())
+        );
+        publish_record(&pid_path, dead_pid(), &socket_path_of(&base));
+        let record = read_pid_record(&pid_path);
+        assert!(record.info().is_some() && record.live_owner().is_none());
+        fs::remove_file(&pid_path).unwrap();
+        fs::create_dir(&pid_path).unwrap();
+        assert_eq!(read_pid_record(&pid_path), PidRecord::NotRegular);
+        assert!(
+            !clear_stale_daemon_lock(&pid_path, None),
+            "a directory cannot be removed as a record"
+        );
+        assert!(pid_path.is_dir());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A recorded socket that is not one of the project's own candidates is
+    /// never connected to: the client uses the default socket instead.
+    #[test]
+    fn recorded_socket_path_ignores_a_path_that_is_not_a_candidate() {
+        let base = temp_base("recorded-elsewhere");
+        let AcquireResult::Acquired { pid_path, .. } =
+            try_acquire_daemon_lock(&base).expect("acquire")
+        else {
+            panic!("expected fresh acquire");
+        };
+        let elsewhere = std::env::temp_dir().join("cg-recorded-elsewhere.sock");
+        rewrite_lock_socket_path(&pid_path, &elsewhere).unwrap();
+        assert_eq!(
+            recorded_socket_path(&base).expect("resolve recorded socket"),
+            socket_path_of(&base)
         );
         let _ = fs::remove_dir_all(&base);
     }
@@ -1058,8 +1222,10 @@ mod tests {
             !healed,
             "a cleaner that lost the namespace must report that it healed nothing"
         );
-        let surviving =
-            read_lock_info_tolerant(&pid_path).expect("the replacement record survives");
+        let surviving = read_pid_record_tolerant(&pid_path)
+            .info()
+            .cloned()
+            .expect("the replacement record survives");
         assert_eq!(
             surviving.pid,
             process::id(),
@@ -1084,8 +1250,10 @@ mod tests {
         let mut saw_socket_removed = false;
         let healed = clear_stale_daemon_socket_with(&base, |checkpoint| match checkpoint {
             StaleHealCheckpoint::HealClaimHeld => {
-                let claim =
-                    read_lock_info_tolerant(&pid_path).expect("the heal claim is published");
+                let claim = read_pid_record_tolerant(&pid_path)
+                    .info()
+                    .cloned()
+                    .expect("the heal claim is published");
                 assert_eq!(
                     claim.pid,
                     process::id(),
@@ -1434,6 +1602,8 @@ mod tests {
         let (a, b, a_pid, b_pid) = link_to_another_projects_live_record("link-record");
         let b_record = fs::read(&b_pid).unwrap();
 
+        assert_eq!(read_pid_record(&a_pid), PidRecord::NotRegular);
+        assert_eq!(live_daemon_owner(&a), None);
         let recorded = recorded_socket_path(&a).expect("resolve A's recorded socket");
         let cleared = clear_stale_daemon_lock(&a_pid, None);
 
