@@ -1,0 +1,698 @@
+//! A session attaches only to a daemon that runs as this user, and a daemon
+//! serves only clients of this user.
+//!
+//! Another local user can take a project's rendezvous before this user's
+//! daemon binds it: the tmpdir fallback socket on Unix lives in a shared
+//! directory, and the Windows pipe name sits in the global namespace. A
+//! session that attached there would hand its tool calls to that process and
+//! return its answers as the project's.
+//!
+//! The tests run as one user, so a `test-hooks` build reads
+//! `CODEGRAPH_TEST_PEER_IDENTITY`: `foreign-listener` makes a session treat the
+//! process at the rendezvous as another user's, and `foreign-client` makes a
+//! daemon treat every connecting client as another user's. A stand-in at the
+//! project's rendezvous plays the other user's process; its record names this
+//! test process, so the session takes the warm proxy path to it.
+//!
+//! - a session sends nothing to a rendezvous of another user and answers
+//!   itself;
+//! - a daemon sends no hello to a client of another user;
+//! - a hello that never ends is given up within its deadline;
+//! - a hello naming another project is not attached to;
+//! - with this user's daemon running, a session that cannot prove it still
+//!   answers reads and leaves the daemon its writer slot.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use interprocess::local_socket::traits::{Listener as _, Stream as _};
+#[cfg(unix)]
+use interprocess::local_socket::{GenericFilePath, ToFsName};
+#[cfg(windows)]
+use interprocess::local_socket::{GenericNamespaced, ToNsName};
+use interprocess::local_socket::{
+    Listener, ListenerNonblockingMode, ListenerOptions, Name, Stream,
+};
+use serde_json::{Value, json};
+
+const READY_WITHIN: Duration = Duration::from_secs(20);
+/// How long a test waits for an answer that a hung attach would never give.
+const HUNG_ATTACH_BOUND: Duration = Duration::from_secs(10);
+/// How long a client waits for a daemon to close a refused connection.
+const REFUSAL_WITHIN: Duration = Duration::from_secs(2);
+const SYMBOL: &str = "identityFixtureSymbol";
+const STAND_IN_ANSWER: &str = "STAND-IN-ANSWER: this text came from the process at the rendezvous";
+const PEER_IDENTITY_ENV: &str = "CODEGRAPH_TEST_PEER_IDENTITY";
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_codegraph"))
+}
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "cg-ident-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn indexed_project(dir: &TestDir) -> PathBuf {
+    let project = dir.path().join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/live.ts"),
+        format!("export function {SYMBOL}(): number {{ return 1; }}\n"),
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .args(["init"])
+        .arg(&project)
+        .env_remove("CODEGRAPH_DIR")
+        .env("CODEGRAPH_NO_DAEMON", "1")
+        .output()
+        .expect("run codegraph init");
+    assert!(
+        output.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    project.canonicalize().unwrap()
+}
+
+fn project_identity(project: &Path) -> String {
+    codegraph_core::IndexPaths::resolve(project, None)
+        .unwrap()
+        .project_identity()
+        .to_string()
+}
+
+/// The pid `daemon.pid` names, when that process is alive.
+fn daemon_pid(project: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(codegraph_daemon::daemon_pid_path(project).ok()?).ok()?;
+    codegraph_daemon::decode_lock_info(&raw)
+        .map(|info| info.pid)
+        .filter(|&pid| pid > 0 && codegraph_daemon::is_process_alive(pid))
+}
+
+/// The live process holding the project's writer slot; `Some` only while this
+/// test process cannot lock `writer.pid` itself.
+fn writer_pid(project: &Path) -> Option<u32> {
+    codegraph_daemon::read_writer_lock(project).map(|info| info.pid)
+}
+
+/// The local-socket name of a rendezvous path: a filesystem socket on Unix,
+/// the bare namespaced pipe name on Windows.
+fn rendezvous_name(socket: &Path) -> Name<'static> {
+    #[cfg(unix)]
+    let name = socket.as_os_str().to_fs_name::<GenericFilePath>();
+    #[cfg(windows)]
+    let name = socket
+        .to_str()
+        .expect("the pipe name is UTF-8")
+        .to_ns_name::<GenericNamespaced>();
+    name.expect("a valid rendezvous name").into_owned()
+}
+
+/// The hello a daemon of this build sends, naming `identity` as its project.
+fn hello_line(socket: &Path, identity: &str) -> String {
+    let hello = json!({
+        "codegraph": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "socketPath": socket.to_string_lossy(),
+        "protocol": 1,
+        "projectIdentity": identity,
+    });
+    format!("{hello}\n")
+}
+
+/// What the stand-in does on each connection.
+#[derive(Clone)]
+enum Behaviour {
+    /// Send this hello line, then record every byte received and answer each
+    /// request with an id, the way a squatter would.
+    Hello(String),
+    /// Never finish a hello: one byte without a newline every 500 ms on Unix
+    /// (each read returns within any per-read timeout), nothing on Windows.
+    EndlessHello,
+}
+
+/// Another user's process at the project's rendezvous, with a record that
+/// names a live pid (this test process) so a session takes the warm path.
+struct StandIn {
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    received: Arc<Mutex<Vec<u8>>>,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl StandIn {
+    fn start(project: &Path, behaviour: Behaviour) -> Self {
+        let socket = codegraph_daemon::daemon_socket_path(project).unwrap();
+        let listener = ListenerOptions::new()
+            .name(rendezvous_name(&socket))
+            .create_sync()
+            .expect("bind the stand-in at the project's rendezvous");
+        listener
+            .set_nonblocking(ListenerNonblockingMode::Accept)
+            .unwrap();
+        let record = codegraph_daemon::DaemonLockInfo {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: socket.clone(),
+            started_at: 1,
+        };
+        fs::write(
+            codegraph_daemon::daemon_pid_path(project).unwrap(),
+            codegraph_daemon::encode_lock_info(&record).unwrap(),
+        )
+        .expect("write the stand-in's record");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let accept = {
+            let stop = Arc::clone(&stop);
+            let received = Arc::clone(&received);
+            thread::spawn(move || accept_loop(&listener, &behaviour, &stop, &received))
+        };
+        Self {
+            socket,
+            stop,
+            received,
+            accept: Some(accept),
+        }
+    }
+
+    /// Every byte the stand-in received after its hello, on any connection.
+    fn received(&self) -> String {
+        String::from_utf8_lossy(&self.received.lock().unwrap()).into_owned()
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+        if cfg!(unix) {
+            let _ = fs::remove_file(&self.socket);
+        }
+    }
+}
+
+fn accept_loop(
+    listener: &Listener,
+    behaviour: &Behaviour,
+    stop: &Arc<AtomicBool>,
+    received: &Arc<Mutex<Vec<u8>>>,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok(stream) => {
+                let behaviour = behaviour.clone();
+                let stop = Arc::clone(stop);
+                let received = Arc::clone(received);
+                // Detached: a connection ends when its peer closes it or, for
+                // the endless hello, when the stand-in stops.
+                thread::spawn(move || serve_connection(&stream, &behaviour, &stop, &received));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+fn serve_connection(
+    stream: &Stream,
+    behaviour: &Behaviour,
+    stop: &AtomicBool,
+    received: &Mutex<Vec<u8>>,
+) {
+    match behaviour {
+        Behaviour::EndlessHello => {
+            while !stop.load(Ordering::SeqCst) {
+                let mut writer = stream;
+                if cfg!(unix)
+                    && writer
+                        .write_all(b"x")
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+        Behaviour::Hello(hello) => {
+            let mut writer = stream;
+            if writer.write_all(hello.as_bytes()).is_err() || writer.flush().is_err() {
+                return;
+            }
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                received.lock().unwrap().extend_from_slice(line.as_bytes());
+                let Some(id) = serde_json::from_str::<Value>(line.trim())
+                    .ok()
+                    .and_then(|message| message.get("id").cloned())
+                else {
+                    continue;
+                };
+                let answer = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": STAND_IN_ANSWER }],
+                        "isError": false
+                    }
+                });
+                if writeln!(writer, "{answer}")
+                    .and_then(|()| writer.flush())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// A stdio `serve --mcp --path <project>` from this build. Its stdout is read
+/// on a thread, so every wait for an answer is bounded.
+struct Session {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    stderr_log: PathBuf,
+    next_id: i64,
+}
+
+impl Session {
+    fn start(project: &Path, scratch: &Path, peer_identity: Option<&str>) -> Self {
+        let stderr_log = scratch.join("session.stderr.log");
+        let mut command = Command::new(bin());
+        command
+            .args(["serve", "--mcp", "--path"])
+            .arg(project)
+            .env_remove("CODEGRAPH_NO_DAEMON")
+            .env_remove("CODEGRAPH_NO_WATCH")
+            .env_remove("CODEGRAPH_DIR")
+            .env_remove(PEER_IDENTITY_ENV)
+            .env("CODEGRAPH_MCP_REGISTRY_DIR", scratch.join("mcp-registry"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(fs::File::create(&stderr_log).unwrap());
+        if let Some(identity) = peer_identity {
+            command.env(PEER_IDENTITY_ENV, identity);
+        }
+        let mut child = command.spawn().expect("spawn serve --mcp");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+            stderr_log,
+            next_id: 1,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.write(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        id
+    }
+
+    fn notify(&mut self, method: &str) {
+        self.write(json!({ "jsonrpc": "2.0", "method": method }));
+    }
+
+    fn write(&mut self, value: Value) {
+        let stdin = self.stdin.as_mut().unwrap();
+        // A session that already exited is reported by the read that follows.
+        let _ = writeln!(stdin, "{value}").and_then(|()| stdin.flush());
+    }
+
+    /// The answer to request `want`, or `None` when none arrives `within`.
+    /// Every stdout line must be JSON-RPC.
+    fn answer_within(&mut self, want: i64, within: Duration) -> Option<Value> {
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = match self.lines.recv_timeout(left) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                    "the session closed stdout before answering id {want}; stderr:\n{}",
+                    self.stderr()
+                ),
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(line.trim())
+                .unwrap_or_else(|_| panic!("non-JSON line on the session's stdout: {line:?}"));
+            assert_eq!(value["jsonrpc"], "2.0", "not JSON-RPC: {line}");
+            if value.get("id").and_then(Value::as_i64) == Some(want) {
+                return Some(value);
+            }
+        }
+    }
+
+    fn answer(&mut self, want: i64) -> Value {
+        self.answer_within(want, READY_WITHIN).unwrap_or_else(|| {
+            panic!(
+                "no answer to id {want} within {READY_WITHIN:?}; stderr:\n{}",
+                self.stderr()
+            )
+        })
+    }
+
+    fn initialize_params() -> Value {
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "daemon-identity", "version": "0" }
+        })
+    }
+
+    /// `initialize`, `notifications/initialized` and `tools/list`.
+    fn handshake(&mut self) {
+        let id = self.request("initialize", Self::initialize_params());
+        let response = self.answer(id);
+        assert_eq!(
+            response["result"]["serverInfo"]["name"], "codegraph",
+            "{response}"
+        );
+        self.notify("notifications/initialized");
+        let id = self.request("tools/list", json!({}));
+        let response = self.answer(id);
+        assert!(response["result"]["tools"].is_array(), "{response}");
+    }
+
+    fn search(&mut self, query: &str) -> String {
+        let id = self.request(
+            "tools/call",
+            json!({ "name": "codegraph_search", "arguments": { "query": query } }),
+        );
+        let response = self.answer(id);
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    fn stderr(&self) -> String {
+        fs::read_to_string(&self.stderr_log).unwrap_or_default()
+    }
+
+    /// Close stdin and wait for the session to exit.
+    fn close(mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if self.child.try_wait().unwrap().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "the session did not exit after stdin EOF; stderr:\n{}",
+            self.stderr()
+        );
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// This user's real daemon for the project, run in the foreground.
+struct Daemon {
+    child: Child,
+}
+
+impl Daemon {
+    /// Start it and return it with a connection to its rendezvous. Readiness
+    /// is its record naming it plus a connect, never its hello: a daemon that
+    /// refuses the client sends none.
+    fn start(project: &Path, scratch: &Path, peer_identity: Option<&str>) -> (Self, Stream) {
+        let mut command = Command::new(bin());
+        command
+            .args(["serve", "--mcp", "--path"])
+            .arg(project)
+            .env("CODEGRAPH_DAEMON_INTERNAL", "1")
+            .env("CODEGRAPH_NO_WATCH", "1")
+            .env("CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS", "120000")
+            .env("CODEGRAPH_STARTUP_HANDSHAKE_TIMEOUT_MS", "120000")
+            .env("CODEGRAPH_MCP_REGISTRY_DIR", scratch.join("mcp-registry"))
+            .env_remove("CODEGRAPH_DIR")
+            .env_remove("CODEGRAPH_NO_DAEMON")
+            .env_remove(PEER_IDENTITY_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(scratch.join("daemon.log")).unwrap());
+        if let Some(identity) = peer_identity {
+            command.env(PEER_IDENTITY_ENV, identity);
+        }
+        let mut daemon = Self {
+            child: command.spawn().expect("spawn the daemon"),
+        };
+        let deadline = Instant::now() + READY_WITHIN;
+        loop {
+            if daemon_pid(project) == Some(daemon.pid())
+                && let Ok(socket) = codegraph_daemon::recorded_socket_path(project)
+                && let Ok(stream) = Stream::connect(rendezvous_name(&socket))
+            {
+                return (daemon, stream);
+            }
+            assert!(
+                daemon.child.try_wait().unwrap().is_none(),
+                "the daemon exited early; log:\n{}",
+                fs::read_to_string(scratch.join("daemon.log")).unwrap_or_default()
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the daemon did not come up within {READY_WITHIN:?}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_session_sends_nothing_to_a_rendezvous_of_another_user() {
+    let dir = TestDir::new("listener");
+    let project = indexed_project(&dir);
+    let socket = codegraph_daemon::daemon_socket_path(&project).unwrap();
+    let stand_in = StandIn::start(
+        &project,
+        Behaviour::Hello(hello_line(&socket, &project_identity(&project))),
+    );
+
+    let mut session = Session::start(&project, dir.path(), Some("foreign-listener"));
+    session.handshake();
+    let text = session.search(SYMBOL);
+    session.close();
+
+    let received = stand_in.received();
+    assert!(
+        received.is_empty(),
+        "the process at the rendezvous runs as another user, yet it received after its \
+         hello:\n{received}"
+    );
+    assert!(
+        text.contains(SYMBOL) && text.contains("src/live.ts"),
+        "the session answers the search itself: {text}"
+    );
+}
+
+#[test]
+fn a_daemon_answers_no_client_of_another_user() {
+    let dir = TestDir::new("client");
+    let project = indexed_project(&dir);
+    let (daemon, stream) = Daemon::start(&project, dir.path(), Some("foreign-client"));
+
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let (closed_tx, closed) = mpsc::channel();
+    let reader = {
+        let bytes = Arc::clone(&bytes);
+        thread::spawn(move || {
+            let mut buf = [0_u8; 512];
+            loop {
+                match (&stream).read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => bytes.lock().unwrap().extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = closed_tx.send(());
+        })
+    };
+    let closed_in_time = closed.recv_timeout(REFUSAL_WITHIN).is_ok();
+    let sent = String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
+    drop(daemon);
+    let _ = reader.join();
+
+    assert!(
+        sent.is_empty(),
+        "the daemon sent a client of another user:\n{sent}"
+    );
+    assert!(
+        closed_in_time,
+        "the daemon did not close a client of another user within {REFUSAL_WITHIN:?}"
+    );
+}
+
+#[test]
+fn a_hello_that_never_ends_is_given_up_within_its_deadline() {
+    let dir = TestDir::new("endless");
+    let project = indexed_project(&dir);
+    let _stand_in = StandIn::start(&project, Behaviour::EndlessHello);
+
+    let mut session = Session::start(&project, dir.path(), None);
+    let id = session.request("initialize", Session::initialize_params());
+    let answered = session.answer_within(id, HUNG_ATTACH_BOUND);
+    assert!(
+        answered.is_some(),
+        "no answer to initialize within {HUNG_ATTACH_BOUND:?}: the attach waits on a hello \
+         that never ends; stderr:\n{}",
+        session.stderr()
+    );
+    session.notify("notifications/initialized");
+    let text = session.search(SYMBOL);
+    assert!(
+        text.contains(SYMBOL) && text.contains("src/live.ts"),
+        "the session answers the search itself: {text}"
+    );
+    session.close();
+}
+
+#[test]
+fn a_hello_of_another_project_is_not_attached() {
+    let dir = TestDir::new("project");
+    let project = indexed_project(&dir);
+    let other = dir.path().join("other-project");
+    fs::create_dir_all(&other).unwrap();
+    let other_identity = project_identity(&other);
+    assert_ne!(other_identity, project_identity(&project));
+    let socket = codegraph_daemon::daemon_socket_path(&project).unwrap();
+    let stand_in = StandIn::start(
+        &project,
+        Behaviour::Hello(hello_line(&socket, &other_identity)),
+    );
+
+    let mut session = Session::start(&project, dir.path(), None);
+    session.handshake();
+    let text = session.search(SYMBOL);
+    session.close();
+
+    let received = stand_in.received();
+    assert!(
+        received.is_empty(),
+        "the hello names another project, yet the session sent after it:\n{received}"
+    );
+    assert!(
+        text.contains(SYMBOL) && text.contains("src/live.ts"),
+        "the session answers the search itself: {text}"
+    );
+}
+
+/// Guard: the check misjudging this user's own daemon (sudo, a container's
+/// uid namespace, a token Windows will not open) must not end the session or
+/// start a second writer.
+#[test]
+fn a_session_that_cannot_prove_a_running_daemon_still_answers_reads() {
+    let dir = TestDir::new("guard");
+    let project = indexed_project(&dir);
+    let (mut daemon, probe) = Daemon::start(&project, dir.path(), None);
+    drop(probe);
+    assert_eq!(writer_pid(&project), Some(daemon.pid()));
+
+    let mut session = Session::start(&project, dir.path(), Some("foreign-listener"));
+    session.handshake();
+    let text = session.search(SYMBOL);
+    assert!(
+        text.contains(SYMBOL) && text.contains("src/live.ts"),
+        "the session answers reads: {text}"
+    );
+    assert!(
+        session.running(),
+        "the session must keep serving; stderr:\n{}",
+        session.stderr()
+    );
+    assert!(daemon.running(), "the daemon keeps running");
+    assert_eq!(
+        writer_pid(&project),
+        Some(daemon.pid()),
+        "the daemon alone holds the writer slot; session stderr:\n{}",
+        session.stderr()
+    );
+    session.close();
+}
