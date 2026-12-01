@@ -217,7 +217,7 @@ fn regular_entry(path: &Path) -> io::Result<Metadata> {
 
 /// The check every opened handle passes before it is read or handed out,
 /// however it was opened: its own `fstat` must show a regular file.
-fn check_opened_regular(file: &File) -> io::Result<Metadata> {
+pub(crate) fn check_opened_regular(file: &File) -> io::Result<Metadata> {
     let metadata = file.metadata()?;
     if metadata.is_file() {
         Ok(metadata)
@@ -254,42 +254,54 @@ fn open_following(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
 }
 
 /// Open the entry at `path` itself for reading, never what a link names.
-#[cfg(unix)]
 fn open_nofollow(path: &Path) -> io::Result<File> {
-    use rustix::fs::{Mode, OFlags};
+    open_nofollow_with(path, OpenOptions::new().read(true))
+}
 
-    let flags =
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    match rustix::fs::open(path, flags, Mode::empty()) {
-        Ok(fd) => Ok(File::from(fd)),
-        // A link swapped in after the `lstat`.
-        Err(rustix::io::Errno::LOOP) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file (symlink)",
-        )),
-        Err(errno) => Err(errno.into()),
-    }
+/// Open the entry at `path` itself with `options`, never what a link names,
+/// and without waiting. On Unix the open carries `O_NOFOLLOW | O_NONBLOCK |
+/// O_NOCTTY`, replacing any custom flags already set on `options`, and a link
+/// in the last component is InvalidInput naming it; on Windows the open
+/// carries `FILE_FLAG_OPEN_REPARSE_POINT`, so a link or junction opens as
+/// itself. The caller still checks the opened handle.
+#[cfg(unix)]
+pub(crate) fn open_nofollow_with(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    options
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                // A link in the last component, perhaps swapped in after the
+                // caller's `lstat`.
+                io::Error::new(io::ErrorKind::InvalidInput, "not a regular file (symlink)")
+            } else {
+                error
+            }
+        })
 }
 
 #[cfg(windows)]
-fn open_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_nofollow_with(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt as _;
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    OpenOptions::new()
-        .read(true)
+    options
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_nofollow(path: &Path) -> io::Result<File> {
-    File::open(path)
+pub(crate) fn open_nofollow_with(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    options.open(path)
 }
 
 /// Whether Windows marks the entry a reparse point: a junction or another
 /// link form `FileType::is_symlink` misses.
-fn is_reparse_point(metadata: &Metadata) -> bool {
+pub(crate) fn is_reparse_point(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
@@ -326,7 +338,7 @@ fn too_large(max_bytes: u64) -> io::Error {
 }
 
 /// The error for an entry that is not a regular file, naming what it is.
-fn not_regular(metadata: &Metadata) -> io::Error {
+pub(crate) fn not_regular(metadata: &Metadata) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!("not a regular file ({})", file_kind(metadata)),
