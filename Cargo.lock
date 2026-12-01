@@ -660,6 +660,7 @@ dependencies = [
  "indicatif",
  "interprocess",
  "jsonc-parser",
+ "libc",
  "mimalloc",
  "predicates",
  "rayon",
