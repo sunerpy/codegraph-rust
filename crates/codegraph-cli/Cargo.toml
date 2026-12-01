@@ -67,6 +67,7 @@ predicates = { workspace = true }
 interprocess = { workspace = true }
 
 # `setrlimit`, `wait4`, `mkfifo` and `kill` for tests/cli_non_regular_inputs.rs,
-# which caps and measures each child it runs on its own.
+# which caps and measures each child it runs on its own, and `wait4` and
+# `setrlimit` for the child-process memory checks (max_file_size_ceiling.rs).
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
