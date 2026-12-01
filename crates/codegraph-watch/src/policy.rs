@@ -812,6 +812,41 @@ mod tests {
         );
     }
 
+    /// An event path whose name the index cannot store as it is gives no
+    /// project path, whether it names the file under the root or relative to
+    /// it: a parent component anywhere, and on Linux and macOS a backslash,
+    /// which is an ordinary byte of a name there.
+    #[test]
+    fn normalize_relative_refuses_paths_the_index_cannot_store() {
+        let dir = crate::sync::tests::TestDir::new("watch-policy-unstorable");
+        let policy = WatchPolicy::new(dir.path());
+        let mut decoys = vec!["/etc/passwd".to_string(), "a/../../x".to_string()];
+        if cfg!(unix) {
+            decoys.extend(
+                ["..\\x", "a\\..\\..\\x", ".\\x", "\\abs\\x"]
+                    .into_iter()
+                    .map(str::to_string),
+            );
+        }
+        let mut accepted = Vec::new();
+        for decoy in &decoys {
+            let joined = dir.path().join(decoy);
+            for path in [Path::new(decoy), joined.as_path()] {
+                if let Some(relative) = policy.normalize_relative(path) {
+                    accepted.push(format!("{} -> {relative}", path.display()));
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "event paths the index cannot store: {accepted:#?}"
+        );
+        assert_eq!(
+            policy.normalize_relative("src/app.ts").as_deref(),
+            Some("src/app.ts")
+        );
+    }
+
     #[test]
     fn normalize_path_converts_separators_and_collapses_dots() {
         assert_eq!(normalize_path("a/./b"), "a/b");

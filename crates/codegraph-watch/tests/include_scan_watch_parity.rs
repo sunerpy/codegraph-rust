@@ -663,3 +663,159 @@ fn scan_and_watch_agree_on_repository_exclude_rules() {
         fs::remove_dir_all(&project).ok();
     }
 }
+
+/// A project root `repo` beside an `outside` directory holding one source
+/// file, in one sandbox removed on drop.
+#[cfg(unix)]
+struct Contained {
+    sandbox: PathBuf,
+}
+
+#[cfg(unix)]
+impl Contained {
+    fn new(tag: &str) -> Self {
+        let sandbox = unique_project(tag);
+        fs::create_dir_all(sandbox.join("repo")).unwrap();
+        touch(
+            &sandbox.join("outside"),
+            "inner.cs",
+            "public class OutsideInner {}\n",
+        );
+        Self { sandbox }
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.sandbox.join("repo")
+    }
+
+    /// Names that hold a backslash, an ordinary byte of a name on Linux and
+    /// macOS: read with the backslash as a separator, they leave the root,
+    /// name it absolutely, or alias a file beside them.
+    fn decoys(&self) -> Vec<String> {
+        let rooted = format!(
+            "{}\\inner.cs",
+            self.sandbox
+                .join("outside")
+                .to_string_lossy()
+                .replace('/', "\\")
+        );
+        vec![
+            "..\\outside\\inner.cs".to_string(),
+            rooted,
+            "a\\..\\..\\outside\\inner.cs".to_string(),
+            ".\\x.cs".to_string(),
+            "a\\\\b.cs".to_string(),
+            "d\\/y.cs".to_string(),
+        ]
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Contained {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.sandbox);
+    }
+}
+
+#[cfg(unix)]
+const REAL_FILES: [&str; 4] = ["a/b.cs", "d/y.cs", "inside.cs", "x.cs"];
+
+/// The scan and the watcher agree on names the index cannot store: every
+/// path the scan yields reaches sync from its watcher event under the same
+/// name, and every event the watcher hands to sync names a path the scan
+/// yields.
+#[cfg(unix)]
+#[test]
+fn scan_and_watch_agree_on_names_the_index_cannot_store() {
+    let project = Contained::new("unstorable_parity");
+    let repo = project.repo();
+    for file in REAL_FILES {
+        touch(&repo, file, "public class Real {}\n");
+    }
+    for decoy in project.decoys() {
+        touch(&repo, &decoy, "public class Decoy {}\n");
+    }
+
+    let options = ExtractOptions::default();
+    let scanned = scan_project(&repo, &options).expect("scan");
+    let policy =
+        WatchPolicy::with_config(&repo, &options.ignore_dirs, &options.ignore_paths, &[], &[]);
+    let handed_to_sync = |event: &Path| {
+        policy
+            .normalize_relative(event)
+            .filter(|relative| policy.should_handle_file(relative))
+    };
+    let mut divergent = Vec::new();
+    for file in &scanned {
+        let handed = handed_to_sync(&repo.join(file));
+        if handed.as_deref() != Some(file.as_str()) {
+            divergent.push(format!(
+                "the scan yields {file:?}; its event gives {handed:?}"
+            ));
+        }
+    }
+    for name in project
+        .decoys()
+        .into_iter()
+        .chain(REAL_FILES.map(str::to_string))
+    {
+        if let Some(handed) = handed_to_sync(&repo.join(&name))
+            && !scanned.contains(&handed)
+        {
+            divergent.push(format!(
+                "the event for {name:?} gives {handed:?}, which the scan does not yield"
+            ));
+        }
+    }
+    assert!(
+        divergent.is_empty(),
+        "scan⇔watch parity broken: {divergent:#?}"
+    );
+    assert_eq!(scanned, REAL_FILES, "the scan yields the stored names only");
+}
+
+/// An incremental sync handed the events of such names stores no row for
+/// them: the index keeps exactly the files the full sync stored.
+#[cfg(unix)]
+#[test]
+fn an_incremental_sync_stores_no_name_the_index_cannot_store() {
+    use std::time::{Duration, Instant};
+
+    let project = Contained::new("unstorable_sync");
+    let repo = project.repo();
+    for file in REAL_FILES {
+        touch(&repo, file, "public class Real {}\n");
+    }
+    codegraph_watch::sync_project_once(&repo).expect("index the project");
+    for decoy in project.decoys() {
+        touch(&repo, &decoy, "public class Decoy {}\n");
+    }
+
+    let paths =
+        codegraph_core::IndexPaths::resolve(&repo, std::env::var("CODEGRAPH_DIR").ok().as_deref())
+            .expect("resolve the index");
+    codegraph_watch::sync_changed_paths(
+        &repo,
+        paths.current_db(),
+        project.decoys().iter().map(|decoy| repo.join(decoy)),
+    )
+    .expect("incremental sync");
+    let store = codegraph_store::Store::open_for_read(
+        &paths,
+        Instant::now() + Duration::from_secs(30),
+        || false,
+    )
+    .expect("open the index");
+    let mut stored = store
+        .all_files()
+        .expect("read the files")
+        .into_iter()
+        .map(|file| file.path)
+        .collect::<Vec<_>>();
+    stored.sort();
+    drop(store);
+    assert_eq!(
+        stored, REAL_FILES,
+        "the incremental sync stored rows for names the index cannot store"
+    );
+}
