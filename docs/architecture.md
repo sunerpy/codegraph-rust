@@ -145,7 +145,12 @@ touching the filesystem. Resolution readers fold the path lexically inside the
 root and read nothing outside it. Godot's dangling-reference probe and the
 dead-code source reader prove lexical containment before any probe, so a
 reference that leads outside the root is reported dangling rather than probed.
-A row that fails is read as unreadable. On Linux, the handle check every
+The control-input rows a sync compares are computed from the stored rows in
+stored form only, and each project path they digest or list passes
+`join_within_root` first. The git fast path's record, the dependent and
+binding lanes of a sync, and the Shopify theme lane check a stored row or a
+recorded theme root the same way before they stat or list it. A row that fails
+is read as unreadable. On Linux, the handle check every
 reader shares also refuses an opened file on a pseudo filesystem (procfs,
 sysfs, debugfs, cgroup and similar) before reading a byte. Serving source to a client adds a check
 through the links on disk
