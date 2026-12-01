@@ -248,11 +248,53 @@ fn nonblocking_stream_socket() -> io::Result<rustix::fd::OwnedFd> {
 
 #[cfg(test)]
 pub fn bind(rendezvous: &Rendezvous) -> io::Result<Listener> {
-    let listener = ListenerOptions::new()
-        .name(rendezvous.name()?)
-        .create_sync()?;
+    let listener = listener_options(rendezvous)?.create_sync()?;
+    #[cfg(unix)]
+    make_private(rendezvous)?;
     listener.set_nonblocking(ListenerNonblockingMode::Accept)?;
     Ok(listener)
+}
+
+/// Options for a daemon listener at `rendezvous`. On Windows the pipe carries a
+/// descriptor that only this user passes: owner this user, and a protected DACL
+/// with one entry allowing this user. The owner is named because a process
+/// with elevated rights would otherwise give the pipe to the Administrators
+/// group.
+fn listener_options(rendezvous: &Rendezvous) -> io::Result<ListenerOptions<'_>> {
+    let options = ListenerOptions::new().name(rendezvous.name()?);
+    #[cfg(windows)]
+    let options = {
+        use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
+        options.security_descriptor(this_user_only()?)
+    };
+    Ok(options)
+}
+
+/// The SDDL of a descriptor that admits only `sid`.
+#[cfg(windows)]
+fn this_user_only_sddl(sid: &str) -> String {
+    format!("O:{sid}D:P(A;;GA;;;{sid})")
+}
+
+#[cfg(windows)]
+fn this_user_only() -> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor>
+{
+    let sddl = widestring::U16CString::from_str(this_user_only_sddl(&peer::this_user_sid()?))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&sddl)
+}
+
+/// Give the socket just bound at `rendezvous` to this user alone (0600). Until
+/// this runs the mode follows the umask; the daemon's check of each client
+/// covers that window.
+#[cfg(unix)]
+fn make_private(rendezvous: &Rendezvous) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::set_permissions(
+        &rendezvous.socket_path,
+        std::fs::Permissions::from_mode(0o600),
+    )
 }
 
 /// Why [`connect`] handed back no stream.
@@ -310,13 +352,16 @@ pub(crate) fn connect_unchecked(rendezvous: &Rendezvous) -> io::Result<Stream> {
     Stream::connect(rendezvous.name()?)
 }
 
-/// Bind the async (tokio) daemon listener at `rendezvous`. Mirrors [`bind`] but
-/// produces an [`AsyncListener`] whose `accept().await` yields async streams for
-/// the tokio accept loop. Must be called inside a tokio runtime context.
+/// Bind the async (tokio) daemon listener at `rendezvous`, admitting only this
+/// user: a 0600 socket on Unix, a pipe only this user may open on Windows. The
+/// listener yields async streams for the tokio accept loop. Must be called
+/// inside a tokio runtime context. A socket whose mode cannot be set is not
+/// kept: dropping the listener removes it.
 pub fn bind_tokio(rendezvous: &Rendezvous) -> io::Result<AsyncListener> {
-    ListenerOptions::new()
-        .name(rendezvous.name()?)
-        .create_tokio()
+    let listener = listener_options(rendezvous)?.create_tokio()?;
+    #[cfg(unix)]
+    make_private(rendezvous)?;
+    Ok(listener)
 }
 
 #[cfg(all(test, unix))]
@@ -363,5 +408,201 @@ mod tests {
         assert!(!dead_socket_entry(&file), "a regular file is not a socket");
         assert!(!dead_socket_entry(&dir.join("missing.sock")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon socket admits only this user once bound: another user who can
+    /// reach its directory (the shared tmp fallback) cannot connect to it.
+    #[tokio::test]
+    async fn a_bound_daemon_socket_is_private_to_this_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = scratch("private");
+        let socket = dir.join("d.sock");
+        let listener = bind_tokio(&Rendezvous::from_socket_path(&socket)).unwrap();
+        let mode = std::fs::symlink_metadata(&socket)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600, "the bound socket's mode is {mode:o}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FALSE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+    };
+
+    use super::*;
+
+    /// `ACCESS_ALLOWED_ACE_TYPE` (winnt.h), which windows-sys keeps behind a
+    /// feature this crate does not otherwise need.
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    fn scratch_pipe(label: &str) -> Rendezvous {
+        Rendezvous::from_socket_path(format!(
+            "codegraph-transport-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// What the pipe behind a connected client says about who may use it.
+    struct PipeSecurity {
+        sddl: String,
+        owner: String,
+        protected: bool,
+        /// Each DACL entry: its type and the SID it names.
+        entries: Vec<(u8, String)>,
+    }
+
+    fn pipe_security(client: &Stream) -> PipeSecurity {
+        let Stream::NamedPipe(pipe) = client;
+        let handle = pipe.as_handle().as_raw_handle();
+        let mut owner: PSID = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let wanted = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        // SAFETY: an FFI call; on success `descriptor` is a LocalAlloc block
+        // that `owner` and `dacl` point into, freed at the end.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                wanted,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS, "GetSecurityInfo on the pipe");
+
+        let mut text: windows_sys::core::PWSTR = null_mut();
+        // SAFETY: `descriptor` is valid; on success `text` is a LocalAlloc string.
+        let converted = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                wanted,
+                &mut text,
+                null_mut(),
+            )
+        };
+        assert_ne!(converted, FALSE, "the pipe's descriptor converts to SDDL");
+        // SAFETY: the conversion wrote a NUL-terminated string.
+        let sddl = unsafe { widestring::U16CStr::from_ptr_str(text) }.to_string_lossy();
+        // SAFETY: `text` came from the conversion and is freed once.
+        unsafe { LocalFree(text.cast()) };
+
+        assert!(!owner.is_null(), "the pipe has an owner: {sddl}");
+        // SAFETY: `owner` points into `descriptor`, still alive.
+        let owner_sid = unsafe { peer::sid_string(owner) }.expect("the owner SID as a string");
+
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: `descriptor` is valid; both outputs are plain integers.
+        let read = unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+        assert_ne!(read, FALSE, "the descriptor's control bits");
+
+        assert!(!dacl.is_null(), "the pipe has a DACL: {sddl}");
+        let mut size = ACL_SIZE_INFORMATION::default();
+        // SAFETY: `dacl` points into `descriptor`; `size` is the requested class.
+        let sized = unsafe {
+            GetAclInformation(
+                dacl,
+                (&raw mut size).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        assert_ne!(sized, FALSE, "the DACL's size");
+        let entries = (0..size.AceCount)
+            .map(|index| {
+                let mut ace: *mut std::ffi::c_void = null_mut();
+                // SAFETY: `index` is below the DACL's entry count.
+                let got = unsafe { GetAce(dacl, index, &mut ace) };
+                assert_ne!(got, FALSE, "DACL entry {index}");
+                let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+                // SAFETY: every ACE starts with an `ACE_HEADER`.
+                let kind = unsafe { (*ace).Header.AceType };
+                let sid = if kind == ACCESS_ALLOWED_ACE_TYPE {
+                    // SAFETY: an allowed ACE's SID starts at `SidStart`.
+                    unsafe { peer::sid_string((&raw mut (*ace).SidStart).cast()) }
+                        .expect("the entry's SID as a string")
+                } else {
+                    String::new()
+                };
+                (kind, sid)
+            })
+            .collect();
+        // SAFETY: `descriptor` came from `GetSecurityInfo` and is freed once.
+        unsafe { LocalFree(descriptor) };
+        PipeSecurity {
+            sddl,
+            owner: owner_sid,
+            protected: control & SE_DACL_PROTECTED != 0,
+            entries,
+        }
+    }
+
+    /// The daemon pipe names this user as its owner and allows this user
+    /// alone, through a protected DACL nothing inherited can widen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_daemon_pipe_admits_only_this_user() {
+        let rendezvous = scratch_pipe("admits");
+        let listener = bind_tokio(&rendezvous).expect("bind the daemon pipe");
+        let client = {
+            let rendezvous = rendezvous.clone();
+            tokio::task::spawn_blocking(move || connect_unchecked(&rendezvous))
+        }
+        .await
+        .expect("the connecting task finishes")
+        .expect("this user connects to the daemon pipe");
+        let security = pipe_security(&client);
+        drop(client);
+        drop(listener);
+
+        let me = peer::this_user_sid().expect("this user's SID");
+        let sddl = &security.sddl;
+        assert_eq!(security.owner, me, "the pipe's owner is this user: {sddl}");
+        assert!(security.protected, "the pipe's DACL is protected: {sddl}");
+        assert_eq!(
+            security.entries,
+            vec![(ACCESS_ALLOWED_ACE_TYPE, me)],
+            "the pipe's DACL allows this user and nobody else: {sddl}"
+        );
+    }
+
+    /// While a daemon listens at a pipe name, a second listener cannot bind it:
+    /// the first instance's `FILE_FLAG_FIRST_PIPE_INSTANCE` reserves the name,
+    /// so whoever binds first, a squatter or this user's daemon, keeps it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_listener_cannot_take_a_bound_pipe_name() {
+        let rendezvous = scratch_pipe("second");
+        let first = bind_tokio(&rendezvous).expect("bind the daemon pipe");
+        let second = bind_tokio(&rendezvous);
+        drop(first);
+        assert!(
+            second.is_err(),
+            "a second listener bound a pipe name already in use"
+        );
     }
 }

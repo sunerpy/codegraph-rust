@@ -75,8 +75,9 @@ pub use writer_lock::{
 };
 
 use crate::lock::{cleanup_owned_lock, cleanup_owned_rendezvous, rewrite_lock_socket_path};
+use crate::peer::PeerCheck;
 use crate::session::{ControlHandle, ShutdownRequest, serve_session_async};
-use crate::transport::{AsyncListener, Rendezvous, bind_tokio, connect};
+use crate::transport::{AsyncListener, AsyncStream, Rendezvous, bind_tokio, connect};
 
 const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -680,6 +681,20 @@ struct OwnRendezvous {
     tombstone: PathBuf,
 }
 
+/// Whether the process that connected `stream` is proven to run as this user.
+fn client_is_this_user(stream: &AsyncStream) -> bool {
+    match peer::check_client(stream) {
+        PeerCheck::ThisUser { pid } => {
+            debug!(?pid, "daemon client runs as this user");
+            true
+        }
+        PeerCheck::OtherUser(reason) | PeerCheck::Unknown(reason) => {
+            debug!(%reason, "closing a daemon connection not proven to come from this user");
+            false
+        }
+    }
+}
+
 /// Async accept loop (the fully-async session model). A `tokio::select!` races
 /// `listener.accept()` against a lifecycle-check interval; each accepted
 /// connection is served on a `tokio::spawn`ed [`serve_session_async`] task
@@ -755,6 +770,10 @@ async fn run_accept_loop_async(
         }
         tokio::select! {
             accepted = listener.accept() => match accepted {
+                // Checked before the hello: a client not proven to run as this
+                // user is closed unanswered, and does not count as the first
+                // connection the startup backstop waits for.
+                Ok(stream) if !client_is_this_user(&stream) => drop(stream),
                 Ok(stream) => {
                     first_connection_seen = true;
                     let session_project = project_root.clone();

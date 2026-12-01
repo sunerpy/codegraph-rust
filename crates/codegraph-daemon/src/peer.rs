@@ -99,16 +99,11 @@ pub(crate) fn check_listener_with(stream: &Stream, assume: PeerOverride) -> Peer
 }
 
 /// Daemon side: whether the process that connected `stream` runs as this user.
-#[expect(dead_code, reason = "the daemon's accept loop adopts it next")]
 pub(crate) fn check_client(stream: &AsyncStream) -> PeerCheck {
     check_client_with(stream, PeerOverride::of_process())
 }
 
 /// [`check_client`] under an explicit override.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the daemon's accept loop adopts it next")
-)]
 pub(crate) fn check_client_with(stream: &AsyncStream, assume: PeerOverride) -> PeerCheck {
     assume.applied(PeerOverride::ForeignClient, client_identity(stream))
 }
@@ -119,10 +114,6 @@ fn listener_identity(stream: &Stream) -> PeerCheck {
 }
 
 #[cfg(unix)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the daemon's accept loop adopts it next")
-)]
 fn client_identity(stream: &AsyncStream) -> PeerCheck {
     from_credentials(stream.peer_creds())
 }
@@ -175,10 +166,6 @@ fn listener_identity(stream: &Stream) -> PeerCheck {
 }
 
 #[cfg(windows)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the daemon's accept loop adopts it next")
-)]
 fn client_identity(stream: &AsyncStream) -> PeerCheck {
     let pid = match stream.peer_creds().map(|credentials| credentials.pid()) {
         Ok(Some(pid)) => pid,
@@ -194,6 +181,15 @@ fn client_identity(stream: &AsyncStream) -> PeerCheck {
     }
 }
 
+/// This process's user SID in string form, for the daemon pipe's descriptor.
+#[cfg(windows)]
+pub(crate) fn this_user_sid() -> std::io::Result<String> {
+    windows::this_user_sid_string()
+}
+
+#[cfg(all(windows, test))]
+pub(crate) use windows::sid_string;
+
 /// The Win32 calls behind the Windows checks. Every handle and buffer they
 /// return is owned and released here.
 #[cfg(windows)]
@@ -203,7 +199,9 @@ mod windows {
     use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FALSE, HANDLE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
     use windows_sys::Win32::Security::{
         EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
         TOKEN_QUERY, TOKEN_USER, TokenUser,
@@ -211,6 +209,7 @@ mod windows {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows_sys::core::PWSTR;
 
     /// A token's `TOKEN_USER`, in the buffer `GetTokenInformation` filled; the
     /// SID it points to lives in the same buffer. `u64` cells keep the
@@ -265,6 +264,32 @@ mod windows {
         token_user(unsafe { GetCurrentProcess() })
     }
 
+    /// This process's user SID in string form (`S-1-5-21-…`).
+    pub(super) fn this_user_sid_string() -> io::Result<String> {
+        let me = this_user()?;
+        // SAFETY: `me` holds a valid SID while it lives.
+        unsafe { sid_string(me.sid()) }
+    }
+
+    /// `sid` in string form (`S-1-5-21-…`).
+    ///
+    /// # Safety
+    ///
+    /// `sid` points to a valid SID for the duration of the call.
+    pub(crate) unsafe fn sid_string(sid: PSID) -> io::Result<String> {
+        let mut raw: PWSTR = null_mut();
+        // SAFETY: the caller vouches for `sid`; on success `raw` is a
+        // LocalAlloc string, freed below.
+        if unsafe { ConvertSidToStringSidW(sid, &mut raw) } == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `ConvertSidToStringSidW` wrote a NUL-terminated string.
+        let text = unsafe { widestring::U16CStr::from_ptr_str(raw) }.to_string();
+        // SAFETY: `raw` came from `ConvertSidToStringSidW` and is freed once.
+        unsafe { LocalFree(raw.cast()) };
+        text.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
     /// Whether the owner of the pipe object behind `pipe` is this process's user.
     pub(super) fn pipe_owner_is_this_user(pipe: BorrowedHandle<'_>) -> io::Result<bool> {
         let me = this_user()?;
@@ -296,10 +321,6 @@ mod windows {
 
     /// Whether process `pid` runs as this process's user. A process of another
     /// user usually cannot be opened at all, which is an error, not a match.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the daemon's accept loop adopts it next")
-    )]
     pub(super) fn process_is_this_user(pid: u32) -> io::Result<bool> {
         let me = this_user()?;
         // SAFETY: an FFI call; null is failure, anything else a handle owned below.
