@@ -7,7 +7,8 @@
 //! and contributes no nodes, an index the previous extraction version built
 //! with the raised limit is rebuilt rather than kept, and an incremental sync
 //! agrees with a fresh `init`. A Godot scene over the limit leaves the uid
-//! map, as its extraction leaves it unread. On Linux, a link to
+//! map, as its extraction leaves it unread, and a uid sidecar over it binds
+//! no autoload while references are resolved. On Linux, a link to
 //! `/proc/self/pagemap`, a regular file whose reported size is 0 and whose
 //! content never ends, does not make `init` read until memory runs out.
 //!
@@ -368,6 +369,94 @@ fn edit_project_godot(project: &Path) {
         project,
         "project.godot",
         "; edited\nconfig_version=5\n\n[application]\nrun/main_scene=\"uid://big_scene_0\"\n",
+    );
+}
+
+/// A Godot project whose configuration sets `max_file_size` to
+/// [`GODOT_LIMIT`] and whose `project.godot` autoloads `GameFlow` by
+/// `uid://gf`, a uid only the sidecar `game_flow.gd.uid` names, padded to
+/// `sidecar_len` bytes. `main.gd` calls `GameFlow.start()`.
+fn godot_autoload_project(dir: &TestDir, sidecar_len: usize) -> PathBuf {
+    let project = dir.path().join("project");
+    write_config(&project, GODOT_LIMIT);
+    write(
+        &project,
+        "project.godot",
+        "config_version=5\n\n[application]\n\nconfig/name=\"R\"\n\n\
+         [autoload]\n\nGameFlow=\"*uid://gf\"\n",
+    );
+    write(
+        &project,
+        "game_flow.gd",
+        "extends Node\n\nfunc start():\n\tpass\n",
+    );
+    write(&project, "main.gd", MAIN_GD);
+    let mut sidecar = String::from("uid://gf\n");
+    while sidecar.len() < sidecar_len {
+        sidecar.push('\n');
+    }
+    write(&project, "game_flow.gd.uid", &sidecar);
+    project
+}
+
+const MAIN_GD: &str = "extends Node\n\nfunc _ready():\n\tGameFlow.start()\n";
+
+/// Whether the index holds the `calls` edge `main.gd::_ready ->
+/// game_flow.gd::start` that the autoload binding resolves.
+fn autoload_call_resolved(project: &Path) -> bool {
+    read_only(project)
+        .query_row(
+            "SELECT COUNT(*) FROM edges e \
+             JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target \
+             WHERE e.kind = 'calls' AND s.file_path = 'main.gd' AND s.name = '_ready' \
+             AND t.file_path = 'game_flow.gd' AND t.name = 'start'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+        > 0
+}
+
+/// Change `main.gd` so the next `sync` resolves its references again.
+fn edit_main_gd(project: &Path) {
+    write(project, "main.gd", &format!("# edited\n{MAIN_GD}"));
+}
+
+/// A uid sidecar over `max_file_size` binds no autoload while references are
+/// resolved: `GameFlow.start()` stays unresolved after `init` and after a
+/// `sync` that re-resolves `main.gd`, where a sidecar within the limit
+/// resolves it both times. `init` resolves through the whole-graph
+/// `SnapshotResolutionContext` and the `sync` through a
+/// `StoreResolutionContext`; each must answer `max_file_size` with the
+/// project's limit, not the trait's 1 MiB default.
+#[test]
+fn a_uid_sidecar_over_max_file_size_binds_no_autoload() {
+    let dir = TestDir::new("ceiling-godot-autoload");
+    let project = godot_autoload_project(&dir, 12 * 1024);
+    init(&project);
+    assert!(
+        !autoload_call_resolved(&project),
+        "init: a sidecar over max_file_size must not bind the autoload"
+    );
+    edit_main_gd(&project);
+    sync(&project);
+    assert!(
+        !autoload_call_resolved(&project),
+        "sync: a sidecar over max_file_size must not bind the autoload"
+    );
+
+    let fits_dir = TestDir::new("ceiling-godot-autoload-fits");
+    let fits = godot_autoload_project(&fits_dir, 0);
+    init(&fits);
+    assert!(
+        autoload_call_resolved(&fits),
+        "init: a sidecar within max_file_size binds the autoload"
+    );
+    edit_main_gd(&fits);
+    sync(&fits);
+    assert!(
+        autoload_call_resolved(&fits),
+        "sync: a sidecar within max_file_size binds the autoload"
     );
 }
 
