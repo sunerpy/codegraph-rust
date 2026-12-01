@@ -254,6 +254,56 @@ fn framework_extraction_skips_a_file_too_large_to_extract() {
     assert_eq!(sources, vec!["src/app.ts"]);
 }
 
+/// The framework pass reads no file that leaves the project root lexically
+/// (S1f): a swapped-in index can name one, and a readable file sits there.
+#[test]
+fn framework_extraction_reads_nothing_outside_the_root() {
+    let project = Project::new("framework-outside");
+    let outside = project.root.with_file_name(format!(
+        "{}-outside",
+        project.root.file_name().expect("name").to_string_lossy()
+    ));
+    let outside_name = outside.file_name().expect("name").to_string_lossy();
+    project.write(
+        "src-tauri/src/main.rs",
+        "#[tauri::command]\nfn save_config() {}\n",
+    );
+    project.write(
+        "src-tauri/tauri.conf.json",
+        "{ \"productName\": \"x\", \"identifier\": \"dev.x\", \"build\": {}, \"app\": {} }\n",
+    );
+    let call = "import { invoke } from '@tauri-apps/api/core';\ninvoke('save_config');\n";
+    project.write("src/app.ts", call);
+    std::fs::create_dir_all(&outside).expect("create outside");
+    std::fs::write(outside.join("app.ts"), call).expect("write outside");
+
+    let mut resolver = ReferenceResolver::new(project.root_str());
+    {
+        let context = resolver.store_context(project.store());
+        resolver.initialize(&context);
+    }
+    let files = [
+        "src/app.ts".to_string(),
+        format!("../{outside_name}/app.ts"),
+        format!("src/../../{outside_name}/app.ts"),
+        outside.join("app.ts").to_string_lossy().into_owned(),
+    ];
+    let collection = resolver.collect_framework_extraction_with(
+        &files,
+        &codegraph_resolve::framework::FrameworkExtractionContext::without_config(
+            project.root_str(),
+        ),
+        &codegraph_extract::ExtensionOverrides::default(),
+    );
+    std::fs::remove_dir_all(&outside).ok();
+    let sources = collection
+        .unresolved_references
+        .iter()
+        .map(|reference| reference.file_path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(sources, vec!["src/app.ts"]);
+}
+
 /// The same paths are probed again and again within a pass, and the tree
 /// does not change within a pass, so a pass answers each existence probe
 /// once (upstream v1.6.1's `fileExistsMemo`, which upstream's import

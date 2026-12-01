@@ -379,12 +379,17 @@ fn project_files(dir: &str, context: &dyn ResolutionContext) -> Vec<String> {
     project_files_in(Path::new(context.get_project_root()), dir)
 }
 
-/// [`project_files`] under the project `root`.
+/// [`project_files`] under the project `root`. A directory that leaves the
+/// root lexically lists none (S1f), and a name the index cannot store is
+/// not listed (S1b-6).
 fn project_files_in(root: &Path, dir: &str) -> Vec<String> {
     let full = if is_root_dir(dir) {
         root.to_path_buf()
     } else {
-        root.join(dir)
+        match crate::pathutil::lexical_relative(dir) {
+            Some(relative) => root.join(relative),
+            None => return Vec::new(),
+        }
     };
     let Ok(entries) = std::fs::read_dir(full) else {
         return Vec::new();
@@ -392,7 +397,11 @@ fn project_files_in(root: &Path, dir: &str) -> Vec<String> {
     let mut names: Vec<String> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|entry| {
+            codegraph_core::project_path::stored_name(&entry.file_name())
+                .ok()
+                .map(str::to_string)
+        })
         .filter(|name| {
             let lower = name.to_ascii_lowercase();
             lower.ends_with(".csproj") || lower.ends_with(".props")
@@ -1255,5 +1264,43 @@ mod tests {
         assert_eq!(dirname("src/Lib/Guard.cs"), "src/Lib");
         assert_eq!(dirname("Program.cs"), ".");
         assert_eq!(dirname("src"), ".");
+    }
+
+    /// S1f and the walk rule: the project-file listing of a stored C# file's
+    /// directories lists nothing in a directory that leaves the project root
+    /// lexically, and (Linux and macOS, where a backslash is an ordinary
+    /// byte) no name the index cannot store.
+    #[test]
+    fn project_inputs_list_nothing_outside_the_root_or_unstorable() {
+        let root = std::env::temp_dir().join(format!(
+            "cg-csharp-outside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = root.join("repo");
+        std::fs::create_dir_all(project.join("App")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(root.join("outside/Secret.csproj"), "<Project />").unwrap();
+        std::fs::write(project.join("App/App.csproj"), "<Project />").unwrap();
+        #[cfg(unix)]
+        std::fs::write(project.join("App/a\\..\\b.csproj"), "<Project />").unwrap();
+        let outside_file = root
+            .join("outside/Secret.cs")
+            .to_string_lossy()
+            .into_owned();
+        let (listings, project_files) = csharp_project_inputs(
+            &project,
+            &[
+                "App/Program.cs".to_string(),
+                "../outside/Secret.cs".to_string(),
+                "App/../../outside/Secret.cs".to_string(),
+                outside_file,
+            ],
+        );
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(project_files, ["App/App.csproj"], "{listings:?}");
     }
 }

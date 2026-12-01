@@ -89,7 +89,9 @@ pub(super) fn read(
     if scope.admits_file(relative) != Membership::Admitted {
         return None;
     }
-    let (_, source) = read_source_file(&root.join(relative), relative, max_file_size).ok()?;
+    // The rule of `pathutil::lexical_path_within_root`, under a `Path` root.
+    let full = root.join(crate::pathutil::lexical_relative(relative)?);
+    let (_, source) = read_source_file(&full, relative, max_file_size).ok()?;
     let SourceText::Text(text) = source else {
         return None;
     };

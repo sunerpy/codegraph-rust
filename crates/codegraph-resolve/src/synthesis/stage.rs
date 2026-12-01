@@ -1660,11 +1660,14 @@ pub(super) fn read_lines(text: &str, start: i64, end: i64, line: bool) -> Option
 /// for a file over the bound or not source that still reads as its row
 /// says; drifted otherwise.
 fn fresh_text(project_root: &Path, stored: &FileRecord, max_file_size: u64) -> Read {
-    let Ok((metadata, source)) = read_source_file(
-        &project_root.join(&stored.path),
-        &stored.path,
-        max_file_size,
-    ) else {
+    // A row that leaves the root lexically is not read (S1f): it reads as
+    // a file that could not be read.
+    // `pathutil::lexical_path_within_root`'s rule, under a `Path` root.
+    let Some(relative) = crate::pathutil::lexical_relative(&stored.path) else {
+        return Read::Drifted;
+    };
+    let full = project_root.join(relative);
+    let Ok((metadata, source)) = read_source_file(&full, &stored.path, max_file_size) else {
         return Read::Drifted;
     };
     let stat_matches = stored.size == metadata.len() as i64
@@ -2852,5 +2855,46 @@ mod tests {
         assert_eq!(records_alone(&store, &dir, &options).unwrap(), in_stage);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// S1f: a files row that leaves the project root lexically is read as
+    /// drifted, never as text, though a readable file whose content hashes
+    /// to the row's hash sits at that path.
+    #[test]
+    fn a_row_outside_the_root_is_never_read() {
+        let (store, dir) = temp_store("outside-row");
+        let root = dir.join("repo");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let text = "export const secret = 1;\n";
+        std::fs::write(outside.join("secret.ts"), text).unwrap();
+        let row = |path: String| FileRecord {
+            path,
+            content_hash: hash_content(text),
+            language: Language::TypeScript,
+            size: text.len() as i64,
+            modified_at: 0,
+            indexed_at: 0,
+            node_count: 0,
+            errors: Vec::new(),
+            generated: false,
+        };
+        let read: Vec<String> = [
+            "../outside/secret.ts".to_string(),
+            "src/../../outside/secret.ts".to_string(),
+            outside.join("secret.ts").to_string_lossy().into_owned(),
+        ]
+        .into_iter()
+        .filter(|path| {
+            !matches!(
+                fresh_text(&root, &row(path.clone()), 1 << 20),
+                Read::Drifted
+            )
+        })
+        .collect();
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(read.is_empty(), "read outside the root: {read:?}");
     }
 }

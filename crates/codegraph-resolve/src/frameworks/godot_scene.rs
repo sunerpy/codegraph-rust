@@ -64,6 +64,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use codegraph_core::node_id::generate_node_id;
+use codegraph_core::project_path::stored_relative;
 use codegraph_core::source_file::read_regular_to_string_unlimited;
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind, ReferenceSubkind};
 
@@ -226,7 +227,11 @@ pub(crate) fn scene_uid_map(project_root: &str) -> BTreeMap<String, String> {
         let Ok(rel) = full.strip_prefix(root) else {
             continue;
         };
-        let rel = rel.to_string_lossy().replace('\\', "/");
+        // Only a path the index can store exactly is a target (S1b-6): a
+        // backslash is a name's own byte off Windows, never a separator.
+        let Ok(rel) = stored_relative(rel) else {
+            continue;
+        };
         // Only a regular file is read, and never waited on. A scene has no read
         // limit: one would drop larger scenes out of the map.
         let Ok(content) = read_regular_to_string_unlimited(&full) else {
@@ -272,7 +277,10 @@ pub(crate) fn gd_uid_sidecar_map(project_root: &str) -> BTreeMap<String, String>
         let Ok(rel) = full.strip_prefix(root) else {
             continue;
         };
-        let rel = rel.to_string_lossy().replace('\\', "/");
+        // As in `scene_uid_map`: only a path the index can store (S1b-6).
+        let Ok(rel) = stored_relative(rel) else {
+            continue;
+        };
         let Some(gd_path) = rel.strip_suffix(".uid") else {
             continue;
         };
