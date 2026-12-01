@@ -3,11 +3,27 @@
 //! the size limit plus one byte, with a size stamp standing in for a file over
 //! it, and an MPEG transport stream named `.ts` recognised as video rather than
 //! TypeScript before anything parses it.
+//!
+//! Also the readers for the other files a project or its index directory
+//! supplies (configuration, manifests, index state): they read only a regular
+//! file, never more than a limit plus one byte, and never wait. A FIFO,
+//! device, socket or directory is refused before it is opened, the open does
+//! not block, and the opened handle is checked again, so an entry swapped for
+//! something else in between is refused too.
 
 use std::borrow::Cow;
-use std::fs;
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
+
+/// The limit for a project input or configuration file read through
+/// [`read_regular_file`] or [`read_regular_to_string`] that has no limit of its
+/// own: far above any real manifest or config.
+pub const CONFIG_READ_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// The limit for a state file codegraph publishes in the index directory
+/// (`daemon.pid`, `writer.json`, a state slot): far above any it writes.
+pub const STATE_READ_LIMIT: u64 = 64 * 1024;
 
 /// MPEG transport stream: fixed 188-byte packets, each opening with 0x47.
 const MPEG_TS_PACKET_SIZE: usize = 188;
@@ -57,18 +73,22 @@ pub fn oversize_stamp(size: u64) -> String {
 /// after a read that itself stops one byte past the limit, so a file growing
 /// meanwhile is still stamped rather than decoded. Returns the metadata the
 /// file's record is built from. A path that is not a regular file is an error.
+///
+/// The file is opened the way [`open_regular_file`] opens one, so a FIFO or a
+/// device swapped in after the `stat` is refused instead of waited on; a file
+/// the `stat` already shows over the limit is stamped without being opened.
 pub fn read_source_file(
     path: &Path,
     relative: &str,
     max_bytes: u64,
 ) -> io::Result<(fs::Metadata, SourceText)> {
-    let initial = regular_file_metadata(fs::metadata(path)?)?;
+    let initial = regular_entry(path)?;
     if initial.len() > max_bytes {
         let size = initial.len();
         return Ok((initial, SourceText::Oversize(size)));
     }
-    let mut file = fs::File::open(path)?;
-    let opened = regular_file_metadata(file.metadata()?)?;
+    let mut file = open_following(path, OpenOptions::new().read(true))?;
+    let opened = check_opened_regular(&file)?;
     if opened.len() > max_bytes {
         let size = opened.len();
         return Ok((opened, SourceText::Oversize(size)));
@@ -99,25 +119,233 @@ pub fn is_source_file(path: &Path, relative: &str, max_bytes: u64) -> io::Result
     if !has_mpeg_ts_extension(relative) {
         return Ok(true);
     }
-    let metadata = regular_file_metadata(fs::metadata(path)?)?;
+    let metadata = regular_entry(path)?;
     if metadata.len() > max_bytes {
         return Ok(true);
     }
+    let file = open_following(path, OpenOptions::new().read(true))?;
+    check_opened_regular(&file)?;
     let mut head = Vec::with_capacity(MPEG_TS_SNIFF_BYTES);
-    fs::File::open(path)?
-        .take(MPEG_TS_SNIFF_BYTES as u64)
+    file.take(MPEG_TS_SNIFF_BYTES as u64)
         .read_to_end(&mut head)?;
     Ok(!is_mpeg_transport_stream(&head))
 }
 
-fn regular_file_metadata(metadata: fs::Metadata) -> io::Result<fs::Metadata> {
+/// Open `path` with `options` if it names a regular file, following links as
+/// [`File::open`] does. A FIFO, device, socket or directory is refused from
+/// its `stat` (InvalidInput, naming what it is) without being opened. The open
+/// does not wait: on Unix it carries `O_NONBLOCK | O_NOCTTY`, replacing any
+/// custom flags already set on `options`, so a FIFO swapped in meanwhile does
+/// not block it (only a file under a write lease is waited for, as a plain
+/// open waits). The opened handle must be a regular file as well.
+pub fn open_regular(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    regular_entry(path)?;
+    let file = open_following(path, options)?;
+    check_opened_regular(&file)?;
+    Ok(file)
+}
+
+/// [`open_regular`] for reading, with the metadata of the opened handle.
+pub fn open_regular_file(path: &Path) -> io::Result<(File, Metadata)> {
+    regular_entry(path)?;
+    let file = open_following(path, OpenOptions::new().read(true))?;
+    let metadata = check_opened_regular(&file)?;
+    Ok((file, metadata))
+}
+
+/// The bytes of the regular file at `path`, links followed, opened as
+/// [`open_regular_file`] opens it. Never more than `max_bytes` plus one byte
+/// is read, and reaching that byte is FileTooLarge, whatever size the file
+/// reports (`/proc/self/pagemap` reports 0); a handle that already reports
+/// more is refused unread. On Unix the handle stays non-blocking, so a read
+/// that would wait fails with WouldBlock instead.
+pub fn read_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let (file, metadata) = open_regular_file(path)?;
+    read_bounded(file, &metadata, max_bytes)
+}
+
+/// [`read_regular_file`] as text, as strict as [`fs::read_to_string`]: bytes
+/// that are not UTF-8 are InvalidData.
+pub fn read_regular_to_string(path: &Path, max_bytes: u64) -> io::Result<String> {
+    String::from_utf8(read_regular_file(path, max_bytes)?).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
+/// A state file that codegraph publishes in the index directory itself, and
+/// that is therefore never a link, read as [`read_regular_file`] reads one,
+/// except that a link, dangling or not, is refused (InvalidInput) instead of
+/// followed. A missing entry is NotFound. On Unix the open carries
+/// `O_NOFOLLOW`, so a link swapped in after the `lstat` is refused too; on
+/// Windows a reparse point is refused and the file is opened as itself.
+pub fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let entry = fs::symlink_metadata(path)?;
+    if !entry.file_type().is_file() || is_reparse_point(&entry) {
+        return Err(not_regular(&entry));
+    }
+    let file = open_nofollow(path)?;
+    let metadata = check_opened_regular(&file)?;
+    read_bounded(file, &metadata, max_bytes)
+}
+
+/// What `path` names, links followed, if it is a regular file: the `stat`
+/// every following open starts from, so nothing else is ever opened.
+fn regular_entry(path: &Path) -> io::Result<Metadata> {
+    let metadata = fs::metadata(path)?;
     if metadata.is_file() {
         Ok(metadata)
     } else {
-        Err(io::Error::new(
+        Err(not_regular(&metadata))
+    }
+}
+
+/// The check every opened handle passes before it is read or handed out,
+/// however it was opened: its own `fstat` must show a regular file.
+fn check_opened_regular(file: &File) -> io::Result<Metadata> {
+    let metadata = file.metadata()?;
+    if metadata.is_file() {
+        Ok(metadata)
+    } else {
+        Err(not_regular(&metadata))
+    }
+}
+
+/// Open `path`, which its `stat` showed to be a regular file, without waiting
+/// on what may have replaced it since: a FIFO opens at once and then fails the
+/// handle check. Only a file under a write lease is waited for.
+#[cfg(unix)]
+fn open_following(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let raw = |flags: OFlags| flags.bits().cast_signed();
+    match options
+        .custom_flags(raw(OFlags::NONBLOCK | OFlags::NOCTTY))
+        .open(path)
+    {
+        // A file under a write lease (F_SETLEASE) refuses a non-blocking open
+        // rather than wait for the holder; wait as a plain open would.
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            options.custom_flags(raw(OFlags::NOCTTY)).open(path)
+        }
+        opened => opened,
+    }
+}
+
+#[cfg(not(unix))]
+fn open_following(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    options.open(path)
+}
+
+/// Open the entry at `path` itself for reading, never what a link names.
+#[cfg(unix)]
+fn open_nofollow(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags};
+
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => Ok(File::from(fd)),
+        // A link swapped in after the `lstat`.
+        Err(rustix::io::Errno::LOOP) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "source path is not a regular file",
-        ))
+            "not a regular file (symlink)",
+        )),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
+#[cfg(windows)]
+fn open_nofollow(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_nofollow(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// Whether Windows marks the entry a reparse point: a junction or another
+/// link form `FileType::is_symlink` misses.
+fn is_reparse_point(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Read the rest of `file`, whose handle reported `metadata`, never past
+/// `max_bytes` plus one byte: reaching that byte is FileTooLarge.
+fn read_bounded(file: File, metadata: &Metadata, max_bytes: u64) -> io::Result<Vec<u8>> {
+    if metadata.len() > max_bytes {
+        return Err(too_large(max_bytes));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large(max_bytes));
+    }
+    Ok(bytes)
+}
+
+fn too_large(max_bytes: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::FileTooLarge,
+        format!("larger than the read limit of {max_bytes} bytes"),
+    )
+}
+
+/// The error for an entry that is not a regular file, naming what it is.
+fn not_regular(metadata: &Metadata) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("not a regular file ({})", file_kind(metadata)),
+    )
+}
+
+fn file_kind(metadata: &Metadata) -> &'static str {
+    let file_type = metadata.file_type();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        if file_type.is_fifo() {
+            return "fifo";
+        }
+        if file_type.is_char_device() {
+            return "char device";
+        }
+        if file_type.is_block_device() {
+            return "block device";
+        }
+        if file_type.is_socket() {
+            return "socket";
+        }
+    }
+    if file_type.is_symlink() {
+        "symlink"
+    } else if file_type.is_dir() {
+        "directory"
+    } else if is_reparse_point(metadata) {
+        "reparse point"
+    } else {
+        "special file"
     }
 }
 
@@ -273,6 +501,395 @@ mod tests {
         );
         assert!(is_source("clip.bin.c", 1024 * 1024));
         assert!(is_source("app.ts", 1024 * 1024));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What a reader did with a path: the bytes it returned (none for an
+    /// open), or the kind and message of its error.
+    type Outcome = Result<Vec<u8>, (io::ErrorKind, String)>;
+
+    fn outcome<T>(result: io::Result<T>, bytes: impl FnOnce(T) -> Vec<u8>) -> Outcome {
+        result
+            .map(bytes)
+            .map_err(|error| (error.kind(), error.to_string()))
+    }
+
+    fn read_nofollow(path: &Path) -> Outcome {
+        outcome(read_regular_file_nofollow(path, 64), |bytes| bytes)
+    }
+
+    /// One reader, reduced to its [`Outcome`].
+    type Reader = fn(&Path) -> Outcome;
+
+    /// Every reader that follows a link to its target, by name.
+    fn following_readers() -> Vec<(&'static str, Reader)> {
+        vec![
+            ("read_regular_file", |path| {
+                outcome(read_regular_file(path, 64), |bytes| bytes)
+            }),
+            ("read_regular_to_string", |path| {
+                outcome(read_regular_to_string(path, 64), String::into_bytes)
+            }),
+            ("open_regular_file", |path| {
+                outcome(open_regular_file(path), |_| Vec::new())
+            }),
+            ("open_regular for reading", |path| {
+                outcome(open_regular(path, OpenOptions::new().read(true)), |_| {
+                    Vec::new()
+                })
+            }),
+            ("open_regular for reading and writing", |path| {
+                let mut options = OpenOptions::new();
+                options.read(true).write(true);
+                outcome(open_regular(path, &mut options), |_| Vec::new())
+            }),
+            ("read_source_file", |path| {
+                outcome(read_source_file(path, "entry.ts", 64), |(_, text)| {
+                    format!("{text:?}").into_bytes()
+                })
+            }),
+            ("is_source_file", |path| {
+                outcome(is_source_file(path, "entry.ts", 64), |source| {
+                    vec![u8::from(source)]
+                })
+            }),
+        ]
+    }
+
+    /// `result` refused an entry that is not a regular file, saying what it is.
+    fn assert_refused(what: &str, result: Outcome, kind: &str) {
+        match result {
+            Ok(bytes) => panic!(
+                "{what}: returned {} bytes instead of refusing a {kind}",
+                bytes.len()
+            ),
+            Err((error_kind, message)) => {
+                assert_eq!(error_kind, io::ErrorKind::InvalidInput, "{what}: {message}");
+                assert!(
+                    message.contains(&format!("not a regular file ({kind})")),
+                    "{what}: the error must name the {kind}: {message}"
+                );
+            }
+        }
+    }
+
+    /// `result` failed with `kind`.
+    fn assert_fails(what: &str, result: io::Result<()>, kind: io::ErrorKind) {
+        match result {
+            Ok(()) => panic!("{what}: succeeded instead of failing with {kind:?}"),
+            Err(error) => assert_eq!(error.kind(), kind, "{what}: {error}"),
+        }
+    }
+
+    #[test]
+    fn a_regular_file_reads_as_fs_read_does() {
+        let dir = temp_dir("regular");
+        let json = dir.join("package.json");
+        fs::write(&json, "{\"name\": \"caf\u{e9}\"}\n").unwrap();
+        let latin1 = dir.join("latin1.txt");
+        fs::write(&latin1, b"caf\xe9\n").unwrap();
+
+        let expected = fs::read(&json).unwrap();
+        assert_eq!(
+            read_regular_file(&json, CONFIG_READ_LIMIT).unwrap(),
+            expected
+        );
+        assert_eq!(
+            read_regular_file_nofollow(&json, STATE_READ_LIMIT).unwrap(),
+            expected
+        );
+        assert_eq!(
+            read_regular_to_string(&json, CONFIG_READ_LIMIT).unwrap(),
+            fs::read_to_string(&json).unwrap()
+        );
+        // Bytes are bytes; the string reader is as strict as fs::read_to_string.
+        assert_eq!(
+            read_regular_file(&latin1, CONFIG_READ_LIMIT).unwrap(),
+            b"caf\xe9\n"
+        );
+        assert_eq!(
+            read_regular_to_string(&latin1, CONFIG_READ_LIMIT)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let (file, metadata) = open_regular_file(&json).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.len(), expected.len() as u64);
+        drop(file);
+        let rewritten = dir.join("rewritten");
+        fs::write(&rewritten, "abc").unwrap();
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        std::io::Write::write_all(&mut open_regular(&rewritten, &mut options).unwrap(), b"X")
+            .unwrap();
+        assert_eq!(fs::read(&rewritten).unwrap(), b"Xbc");
+
+        let missing = dir.join("missing.json");
+        for (what, result) in [
+            (
+                "read_regular_file",
+                read_regular_file(&missing, 64).map(drop),
+            ),
+            (
+                "read_regular_to_string",
+                read_regular_to_string(&missing, 64).map(drop),
+            ),
+            (
+                "read_regular_file_nofollow",
+                read_regular_file_nofollow(&missing, 64).map(drop),
+            ),
+            ("open_regular_file", open_regular_file(&missing).map(drop)),
+        ] {
+            assert_fails(what, result, io::ErrorKind::NotFound);
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_read_stops_one_byte_past_the_limit() {
+        let dir = temp_dir("limit");
+        let edge = dir.join("edge");
+        let over = dir.join("over");
+        fs::write(&edge, "a".repeat(64)).unwrap();
+        fs::write(&over, "a".repeat(65)).unwrap();
+
+        assert_eq!(read_regular_file(&edge, 64).unwrap().len(), 64);
+        assert_eq!(read_regular_to_string(&edge, 64).unwrap(), "a".repeat(64));
+        assert_eq!(read_regular_file_nofollow(&edge, 64).unwrap().len(), 64);
+        for (what, result) in [
+            ("read_regular_file", read_regular_file(&over, 64).map(drop)),
+            (
+                "read_regular_to_string",
+                read_regular_to_string(&over, 64).map(drop),
+            ),
+            (
+                "read_regular_file_nofollow",
+                read_regular_file_nofollow(&over, 64).map(drop),
+            ),
+            (
+                "read_regular_file at limit 0",
+                read_regular_file(&edge, 0).map(drop),
+            ),
+        ] {
+            assert_fails(what, result, io::ErrorKind::FileTooLarge);
+        }
+        let empty = dir.join("empty");
+        fs::write(&empty, "").unwrap();
+        assert!(read_regular_file(&empty, 0).unwrap().is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_directory_is_refused() {
+        let dir = temp_dir("directory");
+        let sub = dir.join("sub.ts");
+        fs::create_dir(&sub).unwrap();
+        for (what, read) in following_readers() {
+            assert_refused(what, read(&sub), "directory");
+        }
+        assert_refused(
+            "read_regular_file_nofollow",
+            read_nofollow(&sub),
+            "directory",
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Run `read` on `path` and assert it refuses a `kind` within a second,
+    /// releasing the FIFO at `fifo` if the read blocks on it.
+    #[cfg(unix)]
+    fn assert_refused_in_time(what: &str, fifo: &Path, path: &Path, read: Reader, kind: &str) {
+        let start = std::time::Instant::now();
+        let path = path.to_path_buf();
+        let result = crate::test_fifo::returns_without_blocking(what, fifo, move || read(&path));
+        let elapsed = start.elapsed();
+        assert_refused(what, result, kind);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "{what}: took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_blocking() {
+        let dir = temp_dir("fifo");
+        let fifo = dir.join("pipe.ts");
+        crate::test_fifo::make_fifo(&fifo);
+        let link = dir.join("link.ts");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+
+        for (what, read) in following_readers() {
+            assert_refused_in_time(what, &fifo, &fifo, read, "fifo");
+            assert_refused_in_time(&format!("{what} via a link"), &fifo, &link, read, "fifo");
+        }
+        let nofollow = "read_regular_file_nofollow";
+        assert_refused_in_time(nofollow, &fifo, &fifo, read_nofollow, "fifo");
+        let via_link = format!("{nofollow} via a link");
+        assert_refused_in_time(&via_link, &fifo, &link, read_nofollow, "symlink");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A device is refused from its `stat`, never opened: `/dev/zero` would
+    /// otherwise fill memory up to the limit.
+    #[cfg(unix)]
+    #[test]
+    fn devices_are_refused_before_they_are_opened() {
+        let dir = temp_dir("device");
+        for device in ["/dev/zero", "/dev/null"] {
+            let device = Path::new(device);
+            let link = dir.join(device.file_name().unwrap());
+            std::os::unix::fs::symlink(device, &link).unwrap();
+            for (what, read) in following_readers() {
+                assert_refused(what, read(device), "char device");
+                let via_link = format!("{what} via a link");
+                assert_refused(&via_link, read(&link), "char device");
+            }
+            assert_refused("nofollow", read_nofollow(device), "char device");
+            assert_refused("nofollow via a link", read_nofollow(&link), "symlink");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The state-file reader refuses every link, dangling or not, without
+    /// reading its target; the other readers still follow a link to a regular
+    /// file, as a project may link its sources.
+    #[cfg(unix)]
+    #[test]
+    fn the_nofollow_reader_never_follows_a_link() {
+        let dir = temp_dir("nofollow");
+        let record = dir.join("record");
+        fs::write(&record, "{\"pid\": 1}").unwrap();
+        let link = dir.join("daemon.pid");
+        std::os::unix::fs::symlink("record", &link).unwrap();
+        let dangling = dir.join("dangling.pid");
+        std::os::unix::fs::symlink(dir.join("absent"), &dangling).unwrap();
+        let to_dir = dir.join("directory.pid");
+        std::os::unix::fs::symlink(&dir, &to_dir).unwrap();
+
+        for (what, path) in [
+            ("a link to a regular file", &link),
+            ("a dangling link", &dangling),
+            ("a link to a directory", &to_dir),
+        ] {
+            let result = read_nofollow(path);
+            if let Err((_, message)) = &result {
+                assert!(!message.contains("pid"), "{what}: {message}");
+            }
+            assert_refused(what, result, "symlink");
+        }
+        assert_eq!(read_regular_file(&link, 64).unwrap(), b"{\"pid\": 1}");
+        assert_eq!(
+            read_source_file(&link, "daemon.pid", 64).unwrap().1,
+            SourceText::Text("{\"pid\": 1}".to_string())
+        );
+        assert_eq!(
+            read_regular_file(&dangling, 64).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(&record).unwrap(), b"{\"pid\": 1}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_nofollow_reader_refuses_a_file_link() {
+        let dir = temp_dir("nofollow-windows");
+        let record = dir.join("record");
+        fs::write(&record, "record").unwrap();
+        let link = dir.join("daemon.pid");
+        if let Err(error) = std::os::windows::fs::symlink_file(&record, &link) {
+            eprintln!("skipped: this host cannot create a file symlink ({error})");
+            fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let error = read_regular_file_nofollow(&link, STATE_READ_LIMIT).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert_eq!(
+            read_regular_file(&link, STATE_READ_LIMIT).unwrap(),
+            b"record"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Bytes this thread has read from files, as the kernel counts them.
+    #[cfg(target_os = "linux")]
+    fn thread_rchar() -> u64 {
+        fs::read_to_string("/proc/thread-self/io")
+            .expect("read /proc/thread-self/io")
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar:"))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("an rchar line")
+    }
+
+    /// Run `read` on this thread; also return how many bytes it read, less the
+    /// reads of `/proc/thread-self/io` that measure it (within a few bytes).
+    #[cfg(target_os = "linux")]
+    fn bytes_read_by<T>(read: impl FnOnce() -> T) -> (T, u64) {
+        let first = thread_rchar();
+        let second = thread_rchar();
+        let value = read();
+        let after = thread_rchar();
+        (value, (after - second).saturating_sub(second - first))
+    }
+
+    /// `/proc/self/pagemap` is a regular file that reports size 0 and yields
+    /// data far past any limit: the read stops at the byte past the limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_reporting_size_zero_is_read_only_to_the_limit() {
+        const MEASURING_SLACK: u64 = 64;
+        let pagemap = Path::new("/proc/self/pagemap");
+        assert_eq!(fs::metadata(pagemap).unwrap().len(), 0);
+        // pagemap hands out 8-byte entries, so a limit one short of a multiple
+        // of 8 lets the read reach the byte past it, and stop there.
+        let max = 4095;
+        let (result, read) = bytes_read_by(|| read_regular_file(pagemap, max).map(drop));
+        assert_fails("read_regular_file", result, io::ErrorKind::FileTooLarge);
+        assert!(
+            read.abs_diff(max + 1) <= MEASURING_SLACK,
+            "read {read} bytes"
+        );
+        let (result, read) = bytes_read_by(|| read_regular_file_nofollow(pagemap, max).map(drop));
+        assert_fails(
+            "read_regular_file_nofollow",
+            result,
+            io::ErrorKind::FileTooLarge,
+        );
+        assert!(
+            read.abs_diff(max + 1) <= MEASURING_SLACK,
+            "read {read} bytes"
+        );
+        // At a limit that is a multiple of 8 pagemap refuses the one-byte read
+        // past it (EINVAL): an error all the same, after as bounded a read.
+        let (result, read) =
+            bytes_read_by(|| read_regular_to_string(pagemap, CONFIG_READ_LIMIT).map(drop));
+        assert!(result.is_err());
+        assert!(
+            read <= CONFIG_READ_LIMIT + 1 + MEASURING_SLACK,
+            "read {read} bytes"
+        );
+    }
+
+    /// A file over the limit is stamped from its `stat` before it is opened,
+    /// so one this process may not read is still recorded by its size.
+    #[cfg(unix)]
+    #[test]
+    fn an_oversize_file_is_stamped_without_being_opened() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("oversize-unreadable");
+        let big = dir.join("big.ts");
+        fs::write(&big, "a".repeat(65)).unwrap();
+        fs::set_permissions(&big, fs::Permissions::from_mode(0o000)).unwrap();
+        let read = read_source_file(&big, "big.ts", 64).map(|(_, text)| text);
+        let is_source = is_source_file(&big, "big.ts", 64);
+        fs::set_permissions(&big, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read.unwrap(), SourceText::Oversize(65));
+        assert!(is_source.unwrap());
         fs::remove_dir_all(&dir).ok();
     }
 }

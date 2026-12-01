@@ -500,6 +500,7 @@ version = "0.56.1"
 dependencies = [
  "anyhow",
  "globset",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
