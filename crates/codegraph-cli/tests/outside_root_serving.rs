@@ -14,7 +14,8 @@
 //! committed `env_link.rb -> /proc/self/environ` must put none of the indexing
 //! process's environment into the index. On Unix, a `codegraph.db` built in
 //! `other/` and renamed over the indexed project's own, with that project's
-//! state slots kept, must serve none of its row outside the root. On Linux,
+//! state slots kept, must serve none of its row outside the root, and a sync
+//! over it must read no control file outside the root. On Linux,
 //! the two combined: the swapped-in database keeps a row in stored form,
 //! `src/env_link.rb`, and the project links that name to `/proc/self/environ`.
 //! Those runs get a cleared environment holding only [`SECRET_VAR`] beside
@@ -758,4 +759,55 @@ fn a_swapped_in_row_linked_to_the_process_environment_serves_none_of_it() {
     served.extend(run(&sandbox, &["search", SECRET_VAR]).printed(&[&secret]));
     served.extend(db_hits(&sandbox.repo(), &secret));
     assert_none_served(&served);
+}
+
+/// The swapped-in database's row outside the root leads a sync to read no
+/// control file outside it: `package.json` beside `repo/` and in `outside/`
+/// hold text whose digest no `control_inputs:` row may carry, and no row may
+/// name a path outside the root.
+#[cfg(unix)]
+#[test]
+fn a_swapped_in_row_outside_the_root_leads_sync_to_no_control_input_out_of_it() {
+    let sandbox = swapped_sandbox(true, &[]);
+    let mut outside = Vec::new();
+    for relative in ["package.json", "angular.json", "outside/package.json"] {
+        let text = format!("{{\"name\": \"OUTSIDE-CONTROL-{relative}\"}}\n");
+        fs::write(sandbox.base.join(relative), &text).unwrap();
+        outside.push((relative, hash_content(&text)));
+    }
+    fs::write(
+        sandbox.repo().join("src/added.ts"),
+        "export const added = 1;\n",
+    )
+    .unwrap();
+    let sync = lifecycle(&sandbox, "sync", &sandbox.repo());
+    assert!(sync.ok, "{}: failed\n{}", sync.what, sync.stderr);
+
+    let store = Store::open(&sandbox.repo().join(".codegraph").join("codegraph.db")).unwrap();
+    let mut escapes = Vec::new();
+    let mut rows = 0;
+    for kind in ["js", "csharp", "rust", "go"] {
+        let Some(row) = store
+            .get_project_metadata(&format!("control_inputs:{kind}"))
+            .unwrap()
+        else {
+            continue;
+        };
+        rows += 1;
+        let digests: std::collections::BTreeMap<String, Option<String>> =
+            serde_json::from_str(&row).unwrap();
+        for (key, digest) in &digests {
+            let path = key.strip_prefix("dir:").unwrap_or(key);
+            if path != "." && (path.starts_with('/') || path.split('/').any(|part| part == "..")) {
+                escapes.push(format!("control_inputs:{kind} names {key}"));
+            }
+            for (relative, hash) in &outside {
+                if digest.as_deref() == Some(hash.as_str()) {
+                    escapes.push(format!("control_inputs:{kind} {key} holds {relative}"));
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 4, "every kind's row is written");
+    assert!(escapes.is_empty(), "{}", escapes.join("\n"));
 }
