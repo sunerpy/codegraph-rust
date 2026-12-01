@@ -339,3 +339,92 @@ fn an_unreadable_link_target_is_skipped_without_failing_the_scan() {
     assert!(result.links.is_empty());
     fs::remove_dir_all(&root).ok();
 }
+
+/// Links whose names and targets the scan reports, for a failure message.
+fn followed(result: &ScanProjectResult) -> Vec<String> {
+    result
+        .links
+        .iter()
+        .map(|link| format!("{} -> {}", link.relative, link.canonical.display()))
+        .collect()
+}
+
+/// A link into a pseudo filesystem names kernel state, not source: a file
+/// link to `/proc/self/environ` or `/proc/self/pagemap` and a directory link
+/// to `/proc/self/net` are never followed, so nothing they lead to is
+/// scanned, and the scan still succeeds.
+#[cfg(target_os = "linux")]
+#[test]
+fn scan_skips_links_into_pseudo_filesystems() {
+    let root = sandbox("pseudo_proc");
+    let project = root.join("proj");
+    touch(&project, "src/app.rb", "def app; end\n");
+    assert!(link_file(
+        Path::new("/proc/self/environ"),
+        &project.join("env_link.rb")
+    ));
+    assert!(link_file(
+        Path::new("/proc/self/pagemap"),
+        &project.join("big.ts")
+    ));
+    assert!(link_dir(Path::new("/proc/self/net"), &project.join("net")));
+    let thp = Path::new("/sys/kernel/mm/transparent_hugepage/enabled");
+    if thp.is_file() {
+        assert!(link_file(thp, &project.join("thp.rb")));
+    }
+
+    let result = scan_project_with_stats(&project, &ExtractOptions::default());
+    fs::remove_dir_all(&root).ok();
+    let result = result.expect("the scan succeeds");
+    assert_eq!(
+        result.files,
+        strings(&["src/app.rb"]),
+        "nothing behind a link into a pseudo filesystem is scanned; links followed: {:?}",
+        followed(&result)
+    );
+    assert!(
+        result.links.is_empty() && result.linked_dirs.is_empty(),
+        "links followed into a pseudo filesystem: {:?}, linked dirs {:?}",
+        followed(&result),
+        result.linked_dirs
+    );
+}
+
+/// A directory link to `/sys/kernel` is not followed either.
+#[cfg(target_os = "linux")]
+#[test]
+fn scan_skips_a_directory_link_into_sysfs() {
+    let root = sandbox("pseudo_sys");
+    let project = root.join("proj");
+    touch(&project, "src/app.rb", "def app; end\n");
+    assert!(link_dir(Path::new("/sys/kernel"), &project.join("sysk")));
+
+    let result = scan_project_with_stats(&project, &ExtractOptions::default());
+    fs::remove_dir_all(&root).ok();
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => panic!("the scan failed: {error:#}"),
+    };
+    assert_eq!(result.files, strings(&["src/app.rb"]));
+    assert!(
+        result.links.is_empty() && result.linked_dirs.is_empty(),
+        "links followed into a pseudo filesystem: {:?}",
+        followed(&result)
+    );
+}
+
+/// A link to a device is skipped as it always was: it is neither a file nor
+/// a directory.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_device_is_not_scanned() {
+    let root = sandbox("device");
+    let project = root.join("proj");
+    touch(&project, "src/app.ts", "export const app = 1;");
+    assert!(link_file(Path::new("/dev/null"), &project.join("null.ts")));
+
+    let result = scan(&project);
+    fs::remove_dir_all(&root).ok();
+    assert_eq!(result.files, strings(&["src/app.ts"]));
+    assert!(result.links.is_empty(), "{:?}", followed(&result));
+}

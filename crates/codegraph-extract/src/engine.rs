@@ -2717,4 +2717,128 @@ mod tests {
             ]
         );
     }
+
+    /// A sandbox holding a project root `repo` and a sibling `outside`
+    /// directory with one source file, removed on drop.
+    struct Contained {
+        sandbox: PathBuf,
+        repo: PathBuf,
+        outside: PathBuf,
+    }
+
+    impl Contained {
+        fn new(tag: &str) -> Self {
+            let sandbox = unique_project(&format!("contained_{tag}"));
+            let repo = sandbox.join("repo");
+            let outside = sandbox.join("outside");
+            fs::create_dir_all(&repo).unwrap();
+            touch(
+                &outside,
+                "secret.cs",
+                "public class OutsideSecret { public void Leak() {} }\n",
+            );
+            Self {
+                sandbox,
+                repo,
+                outside,
+            }
+        }
+    }
+
+    impl Drop for Contained {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.sandbox);
+        }
+    }
+
+    /// On Linux and macOS a backslash is an ordinary byte of a file name, so a
+    /// repository can hold names that read as other paths once a backslash is
+    /// taken for a separator. The scan skips every name it cannot store as it
+    /// is: none of them, nor anything below such a directory, is scanned.
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_names_it_cannot_store() {
+        let project = Contained::new("names");
+        let repo = &project.repo;
+        for real in ["inside.cs", "x.cs", "a/b.cs", "a/ina.cs", "d/y.cs"] {
+            touch(repo, real, "public class Real {}\n");
+        }
+        let rooted = format!(
+            "{}\\secret.cs",
+            project.outside.to_string_lossy().replace('/', "\\")
+        );
+        for decoy in [
+            "..\\outside\\secret.cs",
+            rooted.as_str(),
+            "a\\..\\..\\outside\\secret.cs",
+            ".\\x.cs",
+            "a\\\\b.cs",
+            "d\\/y.cs",
+            "..\\..\\outdir/z.cs",
+        ] {
+            touch(repo, decoy, "public class Decoy {}\n");
+        }
+
+        let scanned = scan_project_with_stats(repo, &ExtractOptions::default()).expect("scan");
+        assert_eq!(
+            scanned.files,
+            ["a/b.cs", "a/ina.cs", "d/y.cs", "inside.cs", "x.cs"],
+            "only the names the index can store are scanned"
+        );
+    }
+
+    /// A name that is not valid UTF-8 cannot be stored as it is either (Linux;
+    /// macOS refuses to create one): the scan skips it, so extracting the
+    /// project reads only the files beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_skips_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let project = Contained::new("not_utf8");
+        let repo = &project.repo;
+        touch(repo, "inside.cs", "public class Inside {}\n");
+        fs::write(
+            repo.join(std::ffi::OsStr::from_bytes(b"b\xff.cs")),
+            "public class NotUnicode {}\n",
+        )
+        .unwrap();
+
+        let scanned = scan_project_with_stats(repo, &ExtractOptions::default()).expect("scan");
+        assert_eq!(scanned.files, ["inside.cs"]);
+        let extracted = extract_project(repo, &ExtractOptions::default());
+        assert!(
+            extracted.is_ok(),
+            "extracting the project reads only names it can store: {extracted:?}"
+        );
+    }
+
+    /// Extracting one file by a path that leads outside the project root
+    /// fails before anything is read, however the path is spelled.
+    #[test]
+    fn extract_file_refuses_a_path_outside_the_root() {
+        let project = Contained::new("extract");
+        fs::create_dir_all(project.repo.join("a")).unwrap();
+        let absolute = project.outside.join("secret.cs");
+        let mut paths = vec![
+            PathBuf::from("../outside/secret.cs"),
+            PathBuf::from("a/../../outside/secret.cs"),
+            absolute,
+        ];
+        if cfg!(unix) {
+            paths.push(PathBuf::from("a\\..\\..\\outside\\secret.cs"));
+        }
+        let extracted = paths
+            .iter()
+            .filter_map(|path| {
+                let result = extract_file(&project.repo, path).ok()?;
+                let names = result.nodes.into_iter().map(|node| node.name);
+                Some((path.display().to_string(), names.collect::<Vec<_>>()))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            extracted.is_empty(),
+            "extracted files outside the root: {extracted:?}"
+        );
+    }
 }
