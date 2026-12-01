@@ -661,18 +661,24 @@ mod tests {
     /// file-level claims to unix. The ORDERING guarantees stay asserted on EVERY
     /// platform: the pid record as exclusion, a competing start refused at the
     /// midpoint, and the crash residue the stale heal clears.
-    fn publish_socket_file(socket: &Path, contents: &[u8]) {
+    ///
+    /// On unix the socket is real and dead: bound, then its listener dropped,
+    /// so the file stays and nobody listens on it.
+    fn publish_socket_file(socket: &Path) {
         #[cfg(unix)]
-        fs::write(socket, contents).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(socket).unwrap());
         #[cfg(not(unix))]
-        let _ = (socket, contents);
+        let _ = socket;
+    }
+
+    /// Whether the socket file is there; always true on windows, which has
+    /// none (see [`publish_socket_file`]).
+    fn socket_file_present(socket: &Path) -> bool {
+        cfg!(not(unix)) || socket.exists()
     }
 
     fn assert_socket_file_present(socket: &Path, message: &str) {
-        #[cfg(unix)]
-        assert!(socket.exists(), "{message}");
-        #[cfg(not(unix))]
-        let _ = (socket, message);
+        assert!(socket_file_present(socket), "{message}");
     }
 
     fn assert_socket_file_absent(socket: &Path, message: &str) {
@@ -895,7 +901,7 @@ mod tests {
             started_at: 1,
         };
         fs::write(&pid_path, encode_lock_info(&old).unwrap()).unwrap();
-        publish_socket_file(&socket, b"old");
+        publish_socket_file(&socket);
 
         let mut replacement_claim = None;
         let cleaned = cleanup_owned_rendezvous_with(&pid_path, &socket, departing, |checkpoint| {
@@ -934,7 +940,7 @@ mod tests {
         else {
             panic!("a cleaned namespace must be claimable");
         };
-        publish_socket_file(&socket, b"new");
+        publish_socket_file(&socket);
         assert!(
             !cleanup_owned_rendezvous(&pid_path, &socket, departing),
             "a second cleanup pass by the departed owner must be refused"
@@ -965,7 +971,7 @@ mod tests {
             started_at: 1,
         };
         fs::write(&pid_path, encode_lock_info(&old).unwrap()).unwrap();
-        publish_socket_file(&socket, b"old");
+        publish_socket_file(&socket);
 
         // Simulate the crash by panicking-free early return: run cleanup only up to
         // the socket-removed boundary and drop the process there.
@@ -1072,7 +1078,7 @@ mod tests {
         let pid_path = pid_path_of(&base);
         let socket = socket_path_of(&base);
         publish_record(&pid_path, dead_pid(), &socket);
-        fs::write(&socket, b"stale").unwrap();
+        publish_socket_file(&socket);
 
         let mut competing_start = None;
         let mut saw_socket_removed = false;
@@ -1085,16 +1091,13 @@ mod tests {
                     process::id(),
                     "the heal claim must name this cleaner"
                 );
-                assert!(socket.exists(), "the socket is untouched under the claim");
+                assert_socket_file_present(&socket, "the socket is untouched under the claim");
                 competing_start =
                     Some(try_acquire_daemon_lock(&base).expect("competing start under the claim"));
             }
             StaleHealCheckpoint::SocketRemoved => {
                 saw_socket_removed = true;
-                assert!(
-                    !socket.exists(),
-                    "the stale socket is gone at this boundary"
-                );
+                assert_socket_file_absent(&socket, "the stale socket is gone at this boundary");
                 assert!(
                     pid_path.exists(),
                     "the heal claim must STILL be published while the socket is unlinked"
@@ -1133,11 +1136,11 @@ mod tests {
         let pid_path = pid_path_of(&base);
         let socket = socket_path_of(&base);
         publish_record(&pid_path, dead_pid(), &socket);
-        fs::write(&socket, b"stale").unwrap();
+        publish_socket_file(&socket);
 
         assert!(clear_stale_daemon_socket(&base), "the stale residue heals");
         assert!(!pid_path.exists(), "the stale record is gone");
-        assert!(!socket.exists(), "the stale socket is gone");
+        assert_socket_file_absent(&socket, "the stale socket is gone");
         let AcquireResult::Acquired { .. } =
             try_acquire_daemon_lock(&base).expect("post-heal acquire")
         else {
@@ -1157,14 +1160,14 @@ mod tests {
         create_rendezvous_dir(&base);
         let pid_path = pid_path_of(&base);
         let socket = socket_path_of(&base);
-        fs::write(&socket, b"orphan").unwrap();
+        publish_socket_file(&socket);
         assert!(!pid_path.exists(), "precondition: no record at all");
 
         let mut claim_held_with_socket_present = false;
         let healed = clear_stale_daemon_socket_with(&base, |checkpoint| {
             if checkpoint == StaleHealCheckpoint::HealClaimHeld {
                 claim_held_with_socket_present =
-                    record_names(&pid_path, process::id()) && socket.exists();
+                    record_names(&pid_path, process::id()) && socket_file_present(&socket);
             }
         });
 
@@ -1174,7 +1177,7 @@ mod tests {
              proving the removal happens UNDER the claim and not before it"
         );
         assert!(healed, "an unowned namespace with a leftover socket heals");
-        assert!(!socket.exists(), "the orphaned socket is removed");
+        assert_socket_file_absent(&socket, "the orphaned socket is removed");
         assert!(!pid_path.exists(), "the heal claim is released");
         let _ = fs::remove_dir_all(&base);
     }
@@ -1195,6 +1198,319 @@ mod tests {
         let _ = fs::write(&socket, b"");
         assert!(clear_stale_daemon_socket(&base));
         assert!(!pid_path.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A `daemon.pid` that is a FIFO is no record: reading it does not wait for
+    /// a writer that never comes, and the stale entry is cleared.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_pid_record_is_read_and_cleared_without_blocking() {
+        let base = temp_base("pid-fifo");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        crate::test_fifo::make_fifo(&pid_path);
+
+        let project = base.clone();
+        let recorded = crate::test_fifo::returns_without_blocking(
+            "recorded_socket_path",
+            &pid_path,
+            move || recorded_socket_path(&project).expect("resolve recorded socket"),
+        );
+        assert_eq!(recorded, socket_path_of(&base));
+
+        let cleared_path = pid_path.clone();
+        let cleared = crate::test_fifo::returns_without_blocking(
+            "clear_stale_daemon_lock",
+            &pid_path,
+            move || clear_stale_daemon_lock(&cleared_path, None),
+        );
+        assert!(cleared, "a FIFO is no record, so it is stale");
+        assert_entry_absent(&pid_path, "the FIFO is removed");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// No entry at all is left at `path`, not even a link.
+    #[cfg(unix)]
+    fn assert_entry_absent(path: &Path, message: &str) {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            other => panic!("{message}: {} is still there: {other:?}", path.display()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn socket_inode(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|metadata| metadata.file_type().is_socket())
+            .map(|metadata| metadata.ino())
+    }
+
+    /// A replaced record (a dead pid naming the default socket) does not make a
+    /// live daemon's socket stale: the heal clears the record and its own claim,
+    /// and the socket that still accepts connections stays where it is.
+    #[cfg(unix)]
+    #[test]
+    fn the_heal_never_unlinks_a_socket_that_accepts() {
+        let base = temp_base("heal-live-socket");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let socket = socket_path_of(&base);
+        let live = std::os::unix::net::UnixListener::bind(&socket).expect("bind a live socket");
+        let inode = socket_inode(&socket).expect("the live socket is bound");
+        publish_record(&pid_path, dead_pid(), &socket);
+
+        let _ = clear_stale_daemon_socket(&base);
+
+        assert_eq!(
+            socket_inode(&socket),
+            Some(inode),
+            "the heal removed a socket that still accepts connections"
+        );
+        std::os::unix::net::UnixStream::connect(&socket)
+            .expect("the live socket still accepts connections");
+        assert_entry_absent(&pid_path, "the replaced record and the heal claim are gone");
+        drop(live);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A recorded socket path that is not one of this project's own candidates
+    /// is never unlinked, even when a dead socket sits there.
+    #[cfg(unix)]
+    #[test]
+    fn the_heal_unlinks_nothing_for_a_path_that_is_not_a_candidate() {
+        let base = temp_base("heal-elsewhere");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let elsewhere = base.join("elsewhere.sock");
+        publish_socket_file(&elsewhere);
+        let inode = socket_inode(&elsewhere).expect("the dead socket is there");
+        publish_record(&pid_path, dead_pid(), &elsewhere);
+
+        let _ = clear_stale_daemon_socket(&base);
+
+        assert_eq!(
+            socket_inode(&elsewhere),
+            Some(inode),
+            "the heal unlinked a path that is not this project's socket"
+        );
+        assert_entry_absent(&pid_path, "the stale record is cleared");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// On Windows a record names a pipe, never a file: a recorded path is
+    /// never removed, whether absolute or relative to the working directory.
+    #[cfg(windows)]
+    #[test]
+    fn the_heal_unlinks_nothing_for_a_path_that_is_not_a_candidate() {
+        let base = temp_base("heal-elsewhere");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let outside = temp_base("heal-elsewhere-outside").join("sentinel.txt");
+        fs::write(&outside, b"sentinel").unwrap();
+        let relative = PathBuf::from(format!(
+            "cg-heal-relative-{}-{}.txt",
+            process::id(),
+            now_millis()
+        ));
+        fs::write(&relative, b"relative sentinel").unwrap();
+
+        for recorded in [&outside, &relative] {
+            publish_record(&pid_path, dead_pid(), recorded);
+            let _ = clear_stale_daemon_socket(&base);
+            assert!(
+                recorded.exists(),
+                "the heal removed {}, which no daemon of this project bound",
+                recorded.display()
+            );
+        }
+        assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
+        assert_eq!(fs::read(&relative).unwrap(), b"relative sentinel");
+        let _ = fs::remove_file(&relative);
+        let _ = fs::remove_dir_all(outside.parent().unwrap());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Only a socket nobody listens on is stale: a regular file at the default
+    /// socket path is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn the_heal_leaves_a_regular_file_at_the_socket_path() {
+        let base = temp_base("heal-regular-file");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let socket = socket_path_of(&base);
+        fs::write(&socket, b"not a socket").unwrap();
+        publish_record(&pid_path, dead_pid(), &socket);
+
+        let _ = clear_stale_daemon_socket(&base);
+
+        assert_eq!(
+            fs::read(&socket).ok().as_deref(),
+            Some(&b"not a socket"[..]),
+            "the heal removed a regular file at the socket path"
+        );
+        assert_entry_absent(&pid_path, "the stale record is cleared");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The same for a link at the default socket path to a file outside the
+    /// project: the link and its target are left as they were.
+    #[cfg(unix)]
+    #[test]
+    fn the_heal_leaves_a_link_at_the_socket_path() {
+        let base = temp_base("heal-link");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let socket = socket_path_of(&base);
+        let outside = temp_base("heal-link-outside");
+        let sentinel = outside.join("sentinel.txt");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        std::os::unix::fs::symlink(&sentinel, &socket).unwrap();
+        publish_record(&pid_path, dead_pid(), &socket);
+
+        let _ = clear_stale_daemon_socket(&base);
+
+        assert!(
+            fs::symlink_metadata(&socket).is_ok_and(|metadata| metadata.file_type().is_symlink()),
+            "the heal removed a link at the socket path"
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_entry_absent(&pid_path, "the stale record is cleared");
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// `to`, as a relative link target from the directory `from`.
+    #[cfg(unix)]
+    fn relative_target(from: &Path, to: &Path) -> PathBuf {
+        let from: Vec<_> = from.components().collect();
+        let to: Vec<_> = to.components().collect();
+        let common = from
+            .iter()
+            .zip(&to)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut target = PathBuf::new();
+        for _ in common..from.len() {
+            target.push("..");
+        }
+        for component in &to[common..] {
+            target.push(component.as_os_str());
+        }
+        target
+    }
+
+    /// Project A's `daemon.pid` is a relative link to project B's record, which
+    /// names a live pid (this process). Returns A, B, A's pid path, B's pid path.
+    #[cfg(unix)]
+    fn link_to_another_projects_live_record(label: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let a = temp_base(&format!("{label}-a"));
+        let b = temp_base(&format!("{label}-b"));
+        create_rendezvous_dir(&a);
+        create_rendezvous_dir(&b);
+        let a_pid = pid_path_of(&a);
+        let b_pid = pid_path_of(&b);
+        publish_record(&b_pid, process::id(), &socket_path_of(&b));
+        std::os::unix::fs::symlink(relative_target(a_pid.parent().unwrap(), &b_pid), &a_pid)
+            .unwrap();
+        assert_eq!(
+            fs::read(&a_pid).unwrap(),
+            fs::read(&b_pid).unwrap(),
+            "precondition: the link resolves to B's record"
+        );
+        (a, b, a_pid, b_pid)
+    }
+
+    /// A daemon publishes its record as a regular file it renamed into place,
+    /// so a link is no daemon's record, even one that resolves to another
+    /// project's record of a live daemon: A's link is stale and is removed,
+    /// and A's socket is A's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_projects_live_record_is_no_record() {
+        let (a, b, a_pid, b_pid) = link_to_another_projects_live_record("link-record");
+        let b_record = fs::read(&b_pid).unwrap();
+
+        let recorded = recorded_socket_path(&a).expect("resolve A's recorded socket");
+        let cleared = clear_stale_daemon_lock(&a_pid, None);
+
+        assert!(
+            cleared,
+            "a link to another project's live record must be cleared as stale"
+        );
+        assert_entry_absent(&a_pid, "the link itself is removed");
+        assert_eq!(
+            recorded,
+            socket_path_of(&a),
+            "A's socket must not come from B's record"
+        );
+        assert_eq!(
+            fs::read(&b_pid).unwrap(),
+            b_record,
+            "B's record is untouched"
+        );
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    /// A dangling link is no daemon's record: it is stale and removed.
+    #[cfg(unix)]
+    #[test]
+    fn clear_stale_lock_removes_a_dangling_link() {
+        let base = temp_base("clear-dangling");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        std::os::unix::fs::symlink(base.join("nowhere.pid"), &pid_path).unwrap();
+
+        assert!(clear_stale_daemon_lock(&pid_path, None));
+        assert_entry_absent(&pid_path, "a dangling link is removed");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A record longer than 64 KiB is not one a daemon wrote, even when it
+    /// names a live pid (this process) padded with whitespace: it is stale and
+    /// removed.
+    #[cfg(unix)]
+    #[test]
+    fn clear_stale_lock_removes_an_oversized_record() {
+        let base = temp_base("clear-oversized");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let live = DaemonLockInfo {
+            pid: process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: socket_path_of(&base),
+            started_at: 1,
+        };
+        let mut oversized = encode_lock_info(&live).unwrap().into_bytes();
+        oversized.resize(64 * 1024 + 1, b' ');
+        fs::write(&pid_path, &oversized).unwrap();
+
+        assert!(
+            clear_stale_daemon_lock(&pid_path, None),
+            "a record longer than 64 KiB is not one a daemon wrote"
+        );
+        assert_entry_absent(&pid_path, "an oversized record is removed");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Bytes that are not UTF-8 are no record either.
+    #[cfg(unix)]
+    #[test]
+    fn clear_stale_lock_removes_a_record_that_is_not_utf8() {
+        let base = temp_base("clear-not-utf8");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        fs::write(&pid_path, [0xff, 0xfe, b'{', b'}']).unwrap();
+
+        assert!(
+            clear_stale_daemon_lock(&pid_path, None),
+            "bytes that are not UTF-8 are not a record"
+        );
+        assert_entry_absent(&pid_path, "a non-UTF-8 record is removed");
         let _ = fs::remove_dir_all(&base);
     }
 }

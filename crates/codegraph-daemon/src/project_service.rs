@@ -278,4 +278,59 @@ mod tests {
         assert!(!root.join(".codegraph").exists());
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[cfg(unix)]
+    fn temp_project(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-project-service-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    /// Project A's `daemon.pid` is a relative link to project B's record of a
+    /// live daemon (this process). A link is no daemon's record, so A has no
+    /// live owner, and a session must not be led to B's daemon.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_projects_live_record_names_no_owner() {
+        let a = temp_project("link-a");
+        let b = temp_project("link-b");
+        let a_pid = crate::daemon_pid_path(&a).unwrap();
+        let b_pid = crate::daemon_pid_path(&b).unwrap();
+        std::fs::create_dir_all(a_pid.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(b_pid.parent().unwrap()).unwrap();
+        let record = crate::DaemonLockInfo {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: crate::daemon_socket_path(&b).unwrap(),
+            started_at: 1,
+        };
+        std::fs::write(&b_pid, crate::encode_lock_info(&record).unwrap()).unwrap();
+        let b_from_a = Path::new("..")
+            .join("..")
+            .join(b.file_name().unwrap())
+            .join(b_pid.strip_prefix(&b).unwrap());
+        assert_eq!(
+            a_pid.strip_prefix(&a).unwrap().components().count(),
+            2,
+            "precondition: A's record sits two levels below A"
+        );
+        std::os::unix::fs::symlink(&b_from_a, &a_pid).unwrap();
+        assert_eq!(
+            std::fs::read(&a_pid).unwrap(),
+            std::fs::read(&b_pid).unwrap(),
+            "precondition: the link resolves to B's record"
+        );
+
+        assert_eq!(daemon_owner_pid(&a), None);
+        assert!(!daemon_owner_live(&a));
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
 }

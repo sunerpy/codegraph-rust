@@ -359,6 +359,31 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// `writer.json` is read up to 64 KiB, far more than any record a writer
+    /// publishes. A larger one is no record: here the live owner's record
+    /// padded with whitespace past the limit.
+    #[test]
+    fn an_oversized_record_is_no_record() {
+        let root = project("oversized");
+        let first = match try_acquire_writer_lock(&root, "daemon").unwrap() {
+            WriterAcquireResult::Acquired(guard) => guard,
+            other => panic!("unexpected acquisition result: {other:?}"),
+        };
+        let record_path = writer_record_path(first.path());
+        let mut oversized = fs::read(&record_path).unwrap();
+        oversized.resize(64 * 1024 + 1, b' ');
+        fs::write(&record_path, &oversized).unwrap();
+        match try_acquire_writer_lock(&root, "direct").unwrap() {
+            WriterAcquireResult::Taken { existing, .. } => assert_eq!(
+                existing, None,
+                "a record longer than 64 KiB is not one a writer published"
+            ),
+            other => panic!("a second writer must be rejected: {other:?}"),
+        }
+        drop(first);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn unindexed_project_is_never_initialized_by_writer_acquisition() {
         let root = std::env::temp_dir().join(format!(

@@ -17,6 +17,9 @@ mod project_service;
 pub mod proxy;
 mod session;
 pub mod spawn;
+#[cfg(all(test, unix))]
+#[path = "../../codegraph-core/src/test_fifo.rs"]
+mod test_fifo;
 mod transport;
 mod writer_lock;
 
@@ -1362,6 +1365,145 @@ mod tests {
             err.to_string().contains("connecting to daemon socket"),
             "unexpected error: {err}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn socket_inode(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|metadata| metadata.file_type().is_socket())
+            .map(|metadata| metadata.ino())
+    }
+
+    /// The in-root and tmp socket candidates; the test project's path is short
+    /// enough for both.
+    #[cfg(unix)]
+    fn in_root_and_tmp_candidates(root: &Path) -> (PathBuf, PathBuf) {
+        let candidates = paths::daemon_socket_candidates(root).expect("resolve candidates");
+        let [in_root, tmp] = candidates.as_slice() else {
+            panic!("precondition: an in-root and a tmp candidate: {candidates:?}");
+        };
+        (in_root.clone(), tmp.clone())
+    }
+
+    /// A start that wins the pid claim but finds the writer lock held never
+    /// bound a socket, so it must not remove the one the live daemon serves on.
+    /// In-process the writer lock refuses a second handle just as it refuses
+    /// another process, and the record names this pid, as a claim would.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_lock_loser_leaves_the_live_socket_alone() {
+        let root = temp_root("writer-loser");
+        let StartOrAttach::Started(handle) =
+            start_or_attach(&root, quiet_options()).expect("start daemon A")
+        else {
+            panic!("a fresh project must start a daemon");
+        };
+        let socket = handle.socket_path().to_path_buf();
+        let inode = socket_inode(&socket).expect("daemon A's socket is bound");
+
+        let err = start_with_lock(
+            root.clone(),
+            pid_path_of(&root),
+            socket.clone(),
+            quiet_options(),
+            None,
+        )
+        .expect_err("a start that finds the writer lock held must fail");
+        assert!(
+            err.to_string().contains("writer lock held"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            socket_inode(&socket),
+            Some(inode),
+            "the writer-lock loser removed daemon A's socket"
+        );
+        attach_to_daemon(&socket).expect("daemon A still accepts connections");
+
+        handle.stop().expect("stop daemon A");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A socket that still accepts connections is never replaced: the bind
+    /// reports the listener and tries no other candidate.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_with_fallback_never_replaces_a_live_listener() {
+        let root = temp_root("bind-live");
+        create_rendezvous_dir(&root);
+        let (in_root, tmp) = in_root_and_tmp_candidates(&root);
+        let live = std::os::unix::net::UnixListener::bind(&in_root).expect("bind a live socket");
+        let inode = socket_inode(&in_root).expect("the live socket is bound");
+
+        let result = bind_with_fallback(&root, in_root.clone());
+        let bound = result.as_ref().map(|(_, bound)| bound.clone());
+        assert!(
+            matches!(&result, Err(err) if err.to_string().contains("already listening")),
+            "binding over a live listener must fail, got {bound:?}"
+        );
+        assert_eq!(
+            socket_inode(&in_root),
+            Some(inode),
+            "the live listener's socket was replaced"
+        );
+        std::os::unix::net::UnixStream::connect(&in_root)
+            .expect("the live listener still accepts connections");
+        assert!(
+            fs::symlink_metadata(&tmp).is_err(),
+            "no other candidate is bound"
+        );
+        drop(result);
+        drop(live);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A socket file nobody listens on is stale: it is replaced and the in-root
+    /// candidate bound.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_with_fallback_replaces_a_dead_socket() {
+        let root = temp_root("bind-dead");
+        create_rendezvous_dir(&root);
+        let (in_root, _) = in_root_and_tmp_candidates(&root);
+        drop(std::os::unix::net::UnixListener::bind(&in_root).expect("bind a socket"));
+        assert!(
+            socket_inode(&in_root).is_some(),
+            "precondition: a dead socket"
+        );
+
+        let (_listener, bound) =
+            bind_with_fallback(&root, in_root.clone()).expect("a dead socket is replaced");
+        assert_eq!(bound, in_root);
+        let _ = fs::remove_file(&bound);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A link at the in-root socket path, dangling here, is never a live
+    /// daemon's socket: the link itself is removed and the daemon binds and
+    /// records the in-root candidate, not the tmp one.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_in_root_socket_path_is_replaced() {
+        let root = temp_root("bind-link");
+        create_rendezvous_dir(&root);
+        let (in_root, _) = in_root_and_tmp_candidates(&root);
+        std::os::unix::fs::symlink(root.join("nowhere.sock"), &in_root).unwrap();
+
+        let StartOrAttach::Started(handle) =
+            start_or_attach(&root, quiet_options()).expect("start a daemon")
+        else {
+            panic!("a fresh project must start a daemon");
+        };
+        let bound = handle.socket_path().to_path_buf();
+        let recorded = decode_lock_info(&fs::read_to_string(pid_path_of(&root)).unwrap())
+            .expect("the daemon's record")
+            .socket_path;
+        handle.stop().expect("stop the daemon");
+        assert_eq!(bound, in_root, "the daemon must bind the in-root candidate");
+        assert_eq!(recorded, in_root, "the record must name the in-root socket");
         let _ = fs::remove_dir_all(&root);
     }
 }
