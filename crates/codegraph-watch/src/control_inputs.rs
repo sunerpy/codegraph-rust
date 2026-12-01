@@ -1180,4 +1180,151 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// A temp directory holding `repo/`, the project root, beside
+    /// `package.json`, `angular.json` and `outside/`, which hold text no
+    /// digest may carry: what a stored row that leaves the root leads to.
+    struct OutsideTree {
+        base: PathBuf,
+        /// The digest of each file outside the root, as a read gives it.
+        outside: Vec<(PathBuf, String)>,
+    }
+
+    impl Drop for OutsideTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    impl OutsideTree {
+        fn new(tag: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "cg-control-inputs-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(base.join("repo/src")).unwrap();
+            std::fs::create_dir_all(base.join("outside")).unwrap();
+            std::fs::write(base.join("repo/src/a.ts"), "export const a = 1;\n").unwrap();
+            let mut outside = Vec::new();
+            for relative in [
+                "package.json",
+                "angular.json",
+                "nx.json",
+                "outside/package.json",
+                "outside/angular.json",
+                "outside/nx.json",
+                "outside/Cargo.toml",
+                "outside/go.mod",
+                "outside/x.csproj",
+            ] {
+                let text = format!("{{\"outside\": \"OUTSIDE-CONTROL-{relative}\"}}\n");
+                std::fs::write(base.join(relative), &text).unwrap();
+                outside.push((base.join(relative), hash_content(&text)));
+            }
+            Self { base, outside }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.base.join("repo")
+        }
+
+        /// Stored rows a swapped-in database can hold: one in stored form,
+        /// and ones that leave the root by `..`, by an absolute path, or by
+        /// a `\` this host's paths may read as a separator.
+        fn rows(&self) -> Vec<FileRecord> {
+            let absolute = self
+                .base
+                .join("outside")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut rows = vec![("src/a.ts".to_string(), Language::TypeScript)];
+            for (name, language) in [
+                ("x.ts", Language::TypeScript),
+                ("x.rs", Language::Rust),
+                ("x.go", Language::Go),
+                ("x.cs", Language::CSharp),
+            ] {
+                rows.push((format!("../outside/{name}"), language));
+                rows.push((format!("{absolute}/{name}"), language));
+                rows.push((format!("..\\outside\\{name}"), language));
+                rows.push((format!("src/..\\..\\outside\\{name}"), language));
+            }
+            rows.into_iter()
+                .map(|(path, language)| FileRecord {
+                    path,
+                    content_hash: String::new(),
+                    language,
+                    size: 0,
+                    modified_at: 0,
+                    indexed_at: 0,
+                    node_count: 0,
+                    errors: Vec::new(),
+                    generated: false,
+                })
+                .collect()
+        }
+
+        /// Every key of `digests` that names a path outside the root, and
+        /// every digest of a file outside it, one report line each.
+        fn escapes(&self, kind: ControlKind, digests: &Digests) -> Vec<String> {
+            let mut out = Vec::new();
+            for (key, digest) in digests {
+                let path = key.strip_prefix("dir:").unwrap_or(key);
+                let inside = path == "."
+                    || (codegraph_core::project_path::check_within_root(path).is_ok()
+                        && !path.contains('\\'));
+                if !inside {
+                    out.push(format!("{kind:?}: key {key} leaves the root"));
+                }
+                for (file, outside) in &self.outside {
+                    if digest.as_deref() == Some(outside.as_str()) {
+                        out.push(format!("{kind:?}: {key} holds {}", file.display()));
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    /// S1f: a stored row that leaves the root, as a swapped-in database
+    /// holds it, leads no kind's readers to read or probe a path outside the
+    /// root; the row in stored form still has its inputs.
+    #[test]
+    fn stored_rows_outside_the_root_lead_no_control_input_out_of_it() {
+        let tree = OutsideTree::new("outside-rows");
+        let rows = tree.rows();
+        let mut escapes = Vec::new();
+        for kind in ControlKind::ALL {
+            escapes.extend(tree.escapes(kind, &digests_of(kind, &tree.root(), &rows)));
+        }
+        assert!(escapes.is_empty(), "{}", escapes.join("\n"));
+        let js = digests_of(ControlKind::Js, &tree.root(), &rows);
+        assert!(js.contains_key("src/package.json"), "{js:?}");
+    }
+
+    /// S1f: the rows a full index and a sync write from the store hold no
+    /// input outside the root either.
+    #[test]
+    fn the_rows_written_from_a_store_with_outside_rows_stay_inside() {
+        let tree = OutsideTree::new("outside-store");
+        let store = Store::open(&tree.base.join("index.db")).unwrap();
+        for row in tree.rows() {
+            store.upsert_file(&row).unwrap();
+        }
+        write_index_rows(&store, &tree.root(), &[]).unwrap();
+        let mut escapes = Vec::new();
+        for kind in ControlKind::ALL {
+            escapes.extend(tree.escapes(kind, &read_row(&store, kind).unwrap().unwrap()));
+        }
+        let check = check(&store, &tree.root(), true, false, &[], &[]).unwrap();
+        for (kind, digests) in &check.rows {
+            escapes.extend(tree.escapes(*kind, digests));
+        }
+        assert!(escapes.is_empty(), "{}", escapes.join("\n"));
+        drop(store);
+    }
 }
