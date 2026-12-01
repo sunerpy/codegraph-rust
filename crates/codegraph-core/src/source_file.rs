@@ -1012,8 +1012,9 @@ mod tests {
 
     /// `/proc/self/pagemap` is a regular file that reports size 0 and yields
     /// data far past any limit. It lives on procfs, so every reader refuses it
-    /// once opened, before a byte is read: under PR-S2 alone it was read to the
-    /// byte past the limit and then refused as FileTooLarge (S1h, step 2).
+    /// once opened, before a byte is read. With only the regular-file checks
+    /// of #360 it was read to the byte past the limit and then refused as
+    /// FileTooLarge.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_pseudo_file_reporting_size_zero_is_refused_before_a_read() {

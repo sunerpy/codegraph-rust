@@ -20,11 +20,15 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use codegraph_daemon::{
-    daemon_pid_path, daemon_socket_path, is_process_alive, spawn_detached_daemon, unlock_project,
+    daemon_pid_path, daemon_socket_path, spawn_detached_daemon, unlock_project,
 };
 use codegraph_store::Store;
 use interprocess::local_socket::traits::Stream as _;
 use interprocess::local_socket::{GenericFilePath, Stream, ToFsName};
+
+#[path = "common/process.rs"]
+mod process;
+use process::process_is_gone_or_zombie;
 
 /// Env var carrying the database a child process must plant a live write-ahead
 /// log into before dying.
@@ -449,20 +453,6 @@ fn poll_for_daemon_pid(socket: &Path, timeout: Duration) -> Option<u32> {
         std::thread::sleep(Duration::from_millis(25));
     }
     None
-}
-
-fn process_is_gone_or_zombie(pid: u32) -> bool {
-    if !is_process_alive(pid) {
-        return true;
-    }
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .map(|state| state == "Z")
-            .unwrap_or(false),
-        Err(_) => true,
-    }
 }
 
 fn kill_and_reap(pid: u32) {
