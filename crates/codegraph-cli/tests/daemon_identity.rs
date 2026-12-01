@@ -20,7 +20,9 @@
 //! - a hello that never ends is given up within its deadline;
 //! - a hello naming another project is not attached to;
 //! - with this user's daemon running, a session that cannot prove it still
-//!   answers reads and leaves the daemon its writer slot.
+//!   answers reads and leaves the daemon its writer slot;
+//! - a cold session that cannot prove the daemon it spawned serves reads
+//!   without auto-sync once the writer slot stays taken.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -50,6 +52,11 @@ const REFUSAL_WITHIN: Duration = Duration::from_secs(2);
 const SYMBOL: &str = "identityFixtureSymbol";
 const STAND_IN_ANSWER: &str = "STAND-IN-ANSWER: this text came from the process at the rendezvous";
 const PEER_IDENTITY_ENV: &str = "CODEGRAPH_TEST_PEER_IDENTITY";
+/// The stderr line of a session that serves in-process because the process
+/// at its rendezvous is not proven to be this user's daemon for the project.
+const UNPROVEN_NOTICE: &str = "is not proven to run as this user for this project";
+/// The stderr notice of a session that serves reads without auto-sync.
+const READ_ONLY_NOTICE: &str = "Serving reads in-process without auto-sync";
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_codegraph"))
@@ -321,6 +328,16 @@ struct Session {
 
 impl Session {
     fn start(project: &Path, scratch: &Path, peer_identity: Option<&str>) -> Self {
+        Self::start_with(project, scratch, peer_identity, &[])
+    }
+
+    /// [`Session::start`] with extra environment variables.
+    fn start_with(
+        project: &Path,
+        scratch: &Path,
+        peer_identity: Option<&str>,
+        envs: &[(&str, &str)],
+    ) -> Self {
         let stderr_log = scratch.join("session.stderr.log");
         let mut command = Command::new(bin());
         command
@@ -337,6 +354,7 @@ impl Session {
         if let Some(identity) = peer_identity {
             command.env(PEER_IDENTITY_ENV, identity);
         }
+        command.envs(envs.iter().copied());
         let mut child = command.spawn().expect("spawn serve --mcp");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
@@ -448,8 +466,26 @@ impl Session {
         self.child.try_wait().unwrap().is_none()
     }
 
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     fn stderr(&self) -> String {
         fs::read_to_string(&self.stderr_log).unwrap_or_default()
+    }
+
+    /// Wait until stderr contains `text`; `false` when it does not `within`.
+    fn stderr_shows(&self, text: &str, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            if self.stderr().contains(text) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     /// Close stdin and wait for the session to exit.
@@ -560,6 +596,10 @@ fn a_session_sends_nothing_to_a_rendezvous_of_another_user() {
     let mut session = Session::start(&project, dir.path(), Some("foreign-listener"));
     session.handshake();
     let text = session.search(SYMBOL);
+    // No process of this user writes the index, so the session does.
+    let writer = writer_pid(&project);
+    let session_pid = session.pid();
+    let stderr = session.stderr();
     session.close();
 
     let received = stand_in.received();
@@ -572,6 +612,21 @@ fn a_session_sends_nothing_to_a_rendezvous_of_another_user() {
         text.contains(SYMBOL) && text.contains("src/live.ts"),
         "the session answers the search itself: {text}"
     );
+    assert!(
+        stderr.contains(UNPROVEN_NOTICE) && !stderr.contains(READ_ONLY_NOTICE),
+        "the session says why it serves in-process, and it is not read-only:\n{stderr}"
+    );
+    assert_eq!(
+        writer,
+        Some(session_pid),
+        "with the writer slot free the session takes it; stderr:\n{stderr}"
+    );
+    if cfg!(unix) {
+        assert!(
+            stand_in.socket.exists(),
+            "the session removed the rendezvous of a process it could not prove"
+        );
+    }
 }
 
 #[test]
@@ -693,6 +748,72 @@ fn a_session_that_cannot_prove_a_running_daemon_still_answers_reads() {
         Some(daemon.pid()),
         "the daemon alone holds the writer slot; session stderr:\n{}",
         session.stderr()
+    );
+    let stderr = session.stderr();
+    assert!(
+        stderr.contains(UNPROVEN_NOTICE) && stderr.contains(READ_ONLY_NOTICE),
+        "the session says it serves reads in-process without auto-sync:\n{stderr}"
+    );
+    session.close();
+}
+
+/// Stops the daemon a cold session spawned for `project`, if one runs.
+struct SpawnedDaemon<'a>(&'a Path);
+
+impl Drop for SpawnedDaemon<'_> {
+    fn drop(&mut self) {
+        let _ = codegraph_daemon::request_daemon_shutdown(self.0, &project_identity(self.0));
+    }
+}
+
+/// A cold session spawns this user's daemon, then cannot prove it: the lease
+/// keeper stops attaching, finds the writer slot held by that daemon on each of
+/// its tries, and the session keeps serving reads without auto-sync.
+#[test]
+fn a_cold_session_that_cannot_prove_its_daemon_serves_reads() {
+    let dir = TestDir::new("cold");
+    let project = indexed_project(&dir);
+    let _spawned = SpawnedDaemon(&project);
+
+    let mut session = Session::start_with(
+        &project,
+        dir.path(),
+        Some("foreign-listener"),
+        &[
+            ("CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS", "60000"),
+            ("CODEGRAPH_DAEMON_RETRY_MS", "200"),
+            ("CODEGRAPH_DAEMON_RETRY_MAX_MS", "1000"),
+        ],
+    );
+    session.handshake();
+    let text = session.search(SYMBOL);
+    assert!(
+        text.contains(SYMBOL) && text.contains("src/live.ts"),
+        "the session answers reads: {text}"
+    );
+    assert!(
+        session.stderr_shows(READ_ONLY_NOTICE, READY_WITHIN),
+        "the session never said it serves reads without auto-sync; stderr:\n{}",
+        session.stderr()
+    );
+    let stderr = session.stderr();
+    assert!(
+        stderr.contains(UNPROVEN_NOTICE),
+        "the session says why it serves in-process:\n{stderr}"
+    );
+    let daemon = daemon_pid(&project);
+    assert!(
+        daemon.is_some(),
+        "the spawned daemon runs; stderr:\n{stderr}"
+    );
+    assert_eq!(
+        writer_pid(&project),
+        daemon,
+        "the spawned daemon alone holds the writer slot; stderr:\n{stderr}"
+    );
+    assert!(
+        session.running(),
+        "the session keeps serving; stderr:\n{stderr}"
     );
     session.close();
 }

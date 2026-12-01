@@ -22,6 +22,7 @@ use codegraph_core::generated_header::detect_generated_file;
 use codegraph_core::logger::{LoggerConfig, init_logger};
 use codegraph_core::node_id::hash_content;
 use codegraph_core::types::{Edge, ExtractionResult, FileRecord, Language, Node, NodeKind};
+use codegraph_daemon::{InProcessWriter, READ_ONLY_SESSION_NOTICE, UNPROVEN_RENDEZVOUS_NOTICE};
 use codegraph_extract::{ExtractOptions, detect_language_of};
 use codegraph_graph::graph::{GodotReach, GraphTraverser, group_definitions};
 use codegraph_graph::query::{SearchOptions, search_nodes};
@@ -4366,6 +4367,9 @@ fn serve_spawn_or_proxy(
                         eprintln!("[CodeGraph MCP] {READ_ONLY_SESSION_NOTICE}: {reason}.");
                     }
                 },
+                WarmAttach::Unproven => {
+                    return serve_unproven_rendezvous(project, project_root, no_watch);
+                }
                 WarmAttach::Unavailable => {}
             }
             // A failed transport attach does not grant a second watcher. Keep the
@@ -4379,9 +4383,62 @@ fn serve_spawn_or_proxy(
     }
 }
 
-/// The stderr notice of a session that serves reads while another process owns
-/// the project's writer slot (upstream's `readOnlyFallback`).
-const READ_ONLY_SESSION_NOTICE: &str = "Serving reads in-process without auto-sync";
+/// The process at the project's daemon rendezvous is not proven to be this
+/// user's daemon for it: nothing more goes to that process, its rendezvous is
+/// left alone, and the session serves in-process. With the writer slot free
+/// (no writer of this user runs) the session takes it and keeps the index live
+/// itself; with it taken, most likely by this user's own daemon that the check
+/// misjudged, the session serves reads only.
+fn serve_unproven_rendezvous(
+    project: Option<PathBuf>,
+    project_root: &Path,
+    no_watch: bool,
+) -> Result<()> {
+    // stdout carries JSON-RPC only; MCP hosts log stderr.
+    eprintln!("[CodeGraph MCP] {UNPROVEN_RENDEZVOUS_NOTICE}");
+    let _writer = match start_in_process_writer(project_root, no_watch) {
+        InProcessWriter::Started(held) => Some(held),
+        InProcessWriter::NotTaken(reason) => {
+            eprintln!("[CodeGraph MCP] {READ_ONLY_SESSION_NOTICE}: {reason}.");
+            None
+        }
+    };
+    serve_direct_stdio(project, explicit_project_services(no_watch))
+}
+
+/// Take the project's writer slot for this process and start what a direct
+/// writer runs with it: the watcher and the catch-up.
+fn start_in_process_writer(project_root: &Path, no_watch: bool) -> InProcessWriter {
+    if !(should_run_serve_services(false, project_root) && should_run_daemon_services(project_root))
+    {
+        return InProcessWriter::NotTaken("live services are off for this root".to_string());
+    }
+    match codegraph_daemon::try_acquire_writer_lock(project_root, "direct") {
+        Ok(codegraph_daemon::WriterAcquireResult::Acquired(guard)) => {
+            let watcher = start_direct_watcher(project_root, no_watch);
+            let catch_up = spawn_catch_up(project_root);
+            InProcessWriter::Started(Box::new((guard, watcher, catch_up)))
+        }
+        Ok(codegraph_daemon::WriterAcquireResult::Taken { existing, .. }) => {
+            InProcessWriter::NotTaken(existing.map_or_else(
+                || "another process holds the project's writer slot".to_string(),
+                |info| format!("PID {} holds the project's writer slot", info.pid),
+            ))
+        }
+        Err(error) => {
+            InProcessWriter::NotTaken(format!("the writer slot could not be taken ({error:#})"))
+        }
+    }
+}
+
+/// The lease keeper's in-process fallback for `project_root`.
+fn in_process_writer(
+    project_root: &Path,
+    no_watch: bool,
+) -> impl FnMut() -> InProcessWriter + Send + use<> {
+    let project_root = project_root.to_path_buf();
+    move || start_in_process_writer(&project_root, no_watch)
+}
 
 /// Cold: kick off the shared daemon, then serve this session direct immediately.
 /// The spawn is best-effort and idempotent — `start_or_attach` (via the daemon's
@@ -4407,8 +4464,11 @@ fn serve_cold_start(
         // starts or re-attaches a daemon with backoff (upstream #2293). It runs
         // on its own thread, so the handshake below still never waits on the
         // daemon.
-        let _lease_keeper =
-            codegraph_daemon::keep_session_attached(project_root.to_path_buf(), no_watch);
+        let _lease_keeper = codegraph_daemon::keep_session_attached(
+            project_root.to_path_buf(),
+            no_watch,
+            in_process_writer(project_root, no_watch),
+        );
         serve_direct_stdio(project, explicit_project_services(no_watch))
     } else {
         // If the child could not even be spawned, preserve the established
@@ -4434,8 +4494,11 @@ fn serve_after_replacement(
     if let WarmAttach::Proxied(result) = proxy_to_running_daemon(project_root) {
         return result;
     }
-    let _lease_keeper =
-        codegraph_daemon::keep_session_attached(project_root.to_path_buf(), no_watch);
+    let _lease_keeper = codegraph_daemon::keep_session_attached(
+        project_root.to_path_buf(),
+        no_watch,
+        in_process_writer(project_root, no_watch),
+    );
     serve_direct_stdio(project, explicit_project_services(no_watch))
 }
 
@@ -4445,6 +4508,9 @@ enum WarmAttach {
     Proxied(Result<()>),
     /// The daemon is another build: its hello did not match this one.
     VersionMismatch,
+    /// The process at the rendezvous is not proven to be this user's daemon
+    /// for the project; nothing was sent to it.
+    Unproven,
     /// No usable socket, or the attach failed.
     Unavailable,
 }
@@ -4459,10 +4525,16 @@ fn proxy_to_running_daemon(project_root: &Path) -> WarmAttach {
     let Ok(socket_path) = codegraph_daemon::recorded_socket_path(project_root) else {
         return WarmAttach::Unavailable;
     };
-    if !codegraph_daemon::rendezvous_accepts(&socket_path) {
-        tracing::debug!("proxy_to_running_daemon: daemon socket missing; falling back to direct");
-        heal_stale_daemon_if_dead(project_root);
-        return WarmAttach::Unavailable;
+    match codegraph_daemon::probe_rendezvous(&socket_path) {
+        codegraph_daemon::RendezvousProbe::Accepts => {}
+        codegraph_daemon::RendezvousProbe::Unproven => return WarmAttach::Unproven,
+        codegraph_daemon::RendezvousProbe::Absent => {
+            tracing::debug!(
+                "proxy_to_running_daemon: daemon socket missing; falling back to direct"
+            );
+            heal_stale_daemon_if_dead(project_root);
+            return WarmAttach::Unavailable;
+        }
     }
 
     // A daemon's hello must name the project this session computed.
@@ -4486,6 +4558,11 @@ fn proxy_to_running_daemon(project_root: &Path) -> WarmAttach {
         Ok(codegraph_daemon::ProxyOutcome::VersionMismatch) => {
             tracing::debug!("proxy_to_running_daemon: daemon version mismatch");
             WarmAttach::VersionMismatch
+        }
+        // Checked before the heal: an unproven rendezvous is never removed.
+        Err(err) if codegraph_daemon::is_unproven(&err) => {
+            tracing::debug!(error = %format!("{err:#}"), "proxy_to_running_daemon: rendezvous unproven");
+            WarmAttach::Unproven
         }
         Err(err) => {
             tracing::debug!(error = %err, "proxy_to_running_daemon: proxy attach failed; falling back to direct");
@@ -4517,6 +4594,9 @@ fn replace_older_daemon(project_root: &Path) -> DaemonReplacement {
         .and_then(|socket| codegraph_daemon::attach_to_daemon(&socket))
     {
         Ok(client) => client.hello,
+        Err(error) if codegraph_daemon::is_unproven(&error) => {
+            return DaemonReplacement::Kept(UNPROVEN_KEPT.to_string());
+        }
         Err(error) => {
             return DaemonReplacement::Kept(format!(
                 "the project's daemon could not be reached ({error:#})"
@@ -4579,11 +4659,19 @@ fn replace_older_daemon(project_root: &Path) -> DaemonReplacement {
         Ok(ShutdownOutcome::Declined { pid, detail }) => DaemonReplacement::Kept(format!(
             "the project's daemon (pid {pid}) is no longer the codegraph {version} one ({detail})"
         )),
+        // The shutdown connection checks who listens before any byte is sent.
+        Err(error) if codegraph_daemon::is_unproven(&error) => {
+            DaemonReplacement::Kept(UNPROVEN_KEPT.to_string())
+        }
         Err(error) => DaemonReplacement::Kept(format!(
             "the codegraph {version} daemon could not be asked to drain ({error:#})"
         )),
     }
 }
+
+/// Why a session kept a daemon it could not prove: no shutdown frame is sent.
+const UNPROVEN_KEPT: &str =
+    "the process at the project's daemon rendezvous is not proven to be this user's daemon";
 
 /// Fire-and-forget spawn of the shared daemon on a cold start so subsequent
 /// sessions attach warm. Best-effort: errors are logged and swallowed (this

@@ -38,8 +38,9 @@ pub use control::{
 };
 pub use install::{CODEGRAPH_DAEMON_INSTALL_CHECK_MS, InstallIdentity, install_check_interval};
 pub use lease_keeper::{
-    CODEGRAPH_DAEMON_RETRY_MAX_MS, CODEGRAPH_DAEMON_RETRY_MS, DaemonRetryPolicy,
-    SessionLeaseKeeper, keep_session_attached,
+    CODEGRAPH_DAEMON_RETRY_MAX_MS, CODEGRAPH_DAEMON_RETRY_MS, DaemonRetryPolicy, InProcessWriter,
+    READ_ONLY_SESSION_NOTICE, SessionLeaseKeeper, UNPROVEN_RENDEZVOUS_NOTICE,
+    keep_session_attached,
 };
 pub use lock::{
     AcquireResult, DaemonLockInfo, PidRecord, clear_stale_daemon_lock, clear_stale_daemon_socket,
@@ -67,7 +68,7 @@ pub use spawn::{
     spawn_detached_daemon_for_project_service, spawn_detached_http,
 };
 use tracing::{debug, info, warn};
-pub use transport::ConnectError;
+pub use transport::{ConnectError, is_unproven};
 pub use writer_lock::{
     WriterAcquireResult, WriterLockGuard, WriterLockInfo, clear_stale_writer_lock,
     decode_writer_lock_info, read_writer_lock, try_acquire_writer_lock, writer_lock_held_message,

@@ -331,6 +331,19 @@ impl std::error::Error for ConnectError {
     }
 }
 
+/// Whether `error`, or any error it wraps, is [`ConnectError::Unproven`]: the
+/// attach failed because the process at the rendezvous is not proven to be
+/// this user's daemon for this project, which asking again will not change.
+#[must_use]
+pub fn is_unproven(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ConnectError>(),
+            Some(ConnectError::Unproven(_))
+        )
+    })
+}
+
 /// Connect to the daemon at `rendezvous`, and keep the connection only if the
 /// listener runs as this user. Every attach goes through here, so no hello is
 /// read from, and no byte written to, a listener of another user.

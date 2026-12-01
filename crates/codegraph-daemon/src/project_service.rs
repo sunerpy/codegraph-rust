@@ -67,9 +67,32 @@ impl codegraph_mcp::ProjectService for ProjectDaemonLease {
 #[must_use]
 pub fn project_service_broker(no_watch: bool) -> codegraph_mcp::ProjectServiceBroker {
     codegraph_mcp::ProjectServiceBroker::new(Arc::new(move |project_root| {
-        let lease = retain_project_daemon(project_root, no_watch)?;
-        Ok(Arc::new(lease) as codegraph_mcp::ProjectServiceHandle)
+        service_or_unavailable(project_root, retain_project_daemon(project_root, no_watch))
     }))
+}
+
+/// The service handle for a retained lease. A rendezvous whose process is not
+/// proven to be this user's daemon for the project leaves the project without
+/// live services for this session: the handle holds nothing and is never
+/// stale, so tool calls are answered from the index as it is, and nothing is
+/// sent to that process, polled, or started against it again.
+fn service_or_unavailable(
+    project_root: &Path,
+    lease: Result<ProjectDaemonLease>,
+) -> Result<codegraph_mcp::ProjectServiceHandle> {
+    match lease {
+        Ok(lease) => Ok(Arc::new(lease) as codegraph_mcp::ProjectServiceHandle),
+        Err(error) if crate::is_unproven(&error) => {
+            tracing::info!(
+                project = %project_root.display(),
+                error = %format!("{error:#}"),
+                "no live services for this project in this session: its daemon rendezvous is \
+                 not proven to be this user's"
+            );
+            Ok(Arc::new(()) as codegraph_mcp::ProjectServiceHandle)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Start/attach the existing project's shared daemon, retain a session
@@ -177,13 +200,12 @@ fn daemon_owner_pid(project_root: &Path) -> Option<u32> {
 fn connect_project_daemon_bounded(project_root: PathBuf) -> Result<ProjectDaemonLease> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = connect_project_daemon_until(&project_root, CONNECT_BUDGET)
-            .map_err(|error| format!("{error:#}"));
-        let _ = tx.send(result);
+        let _ = tx.send(connect_project_daemon_until(&project_root, CONNECT_BUDGET));
     });
     match rx.recv_timeout(CONNECT_BUDGET + CONNECT_RESULT_MARGIN) {
-        Ok(Ok(lease)) => Ok(lease),
-        Ok(Err(error)) => bail!("{error}"),
+        // The error keeps its type, so a caller can tell an unproven
+        // rendezvous (`crate::is_unproven`) from a daemon that is not up yet.
+        Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => bail!(
             "shared daemon did not become ready within {:?}",
             CONNECT_BUDGET
@@ -279,6 +301,23 @@ fn connect_project_daemon_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unproven_rendezvous_leaves_the_project_without_live_services() {
+        let unproven = Err(anyhow::Error::new(crate::ConnectError::Unproven(
+            "another user".to_string(),
+        ))
+        .context("connecting to daemon socket"));
+        let handle = service_or_unavailable(Path::new("/project"), unproven)
+            .expect("an unproven rendezvous is served without live services, not an error");
+        assert!(handle.is_live(), "the empty handle is never re-prepared");
+
+        let down = Err(anyhow::anyhow!("shared daemon was not reachable within 8s"));
+        assert!(
+            service_or_unavailable(Path::new("/project"), down).is_err(),
+            "any other failure stays an error, so a later call retries"
+        );
+    }
 
     #[test]
     fn unindexed_project_is_rejected_without_creating_state() {
