@@ -16,7 +16,8 @@
 //!
 //! - a session sends nothing to a rendezvous of another user and answers
 //!   itself;
-//! - a daemon sends no hello to a client of another user;
+//! - a daemon sends no hello to a client of another user, keeps running and
+//!   accepting, and does not count the refused client as its first;
 //! - a hello that never ends is given up within its deadline;
 //! - a hello naming another project is not attached to;
 //! - a daemon of this version whose hello names no project is handed over like
@@ -24,7 +25,13 @@
 //! - with this user's daemon running, a session that cannot prove it still
 //!   answers reads and leaves the daemon its writer slot;
 //! - a cold session that cannot prove the daemon it spawned serves reads
-//!   without auto-sync once the writer slot stays taken.
+//!   without auto-sync once the writer slot stays taken;
+//! - a session that adopts a project from the client's roots sends nothing to
+//!   a rendezvous of another user or after a hello of another project, and
+//!   answers itself (Unix: the too-broad root is a private `HOME`).
+//!
+//! Where a refusal could have another cause, the session's debug log shows
+//! which check refused: the hook, or the hello's project.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -59,6 +66,14 @@ const PEER_IDENTITY_ENV: &str = "CODEGRAPH_TEST_PEER_IDENTITY";
 const UNPROVEN_NOTICE: &str = "is not proven to run as this user for this project";
 /// The stderr notice of a session that serves reads without auto-sync.
 const READ_ONLY_NOTICE: &str = "Serving reads in-process without auto-sync";
+/// Debug logging on a session's stderr, where the reason a rendezvous is
+/// unproven, or an attach failed, is written.
+const DEBUG_LOG: (&str, &str) = ("RUST_LOG", "codegraph=debug,codegraph_daemon=debug");
+/// The reason a check gives when the test hook, not the operating system,
+/// made it treat this user's peer as another user's.
+const HOOK_REASON: &str = "a test hook treats this user's peer as another user";
+/// The reason a session gives for a hello that names another project.
+const OTHER_PROJECT_REASON: &str = "its hello names project";
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_codegraph"))
@@ -417,11 +432,37 @@ impl Session {
         peer_identity: Option<&str>,
         envs: &[(&str, &str)],
     ) -> Self {
-        let stderr_log = scratch.join("session.stderr.log");
+        let mut command = Command::new(bin());
+        command.args(["serve", "--mcp", "--path"]).arg(project);
+        Self::spawn(command, scratch, peer_identity, envs)
+    }
+
+    /// A session launched at `home`, which is also its `HOME`: a root too broad
+    /// for live services, so it serves until the client's roots name a project
+    /// and then serves that adopted project.
+    #[cfg(unix)]
+    fn start_adopting(
+        home: &Path,
+        scratch: &Path,
+        peer_identity: Option<&str>,
+        envs: &[(&str, &str)],
+    ) -> Self {
         let mut command = Command::new(bin());
         command
             .args(["serve", "--mcp", "--path"])
-            .arg(project)
+            .arg(home)
+            .env("HOME", home);
+        Self::spawn(command, scratch, peer_identity, envs)
+    }
+
+    fn spawn(
+        mut command: Command,
+        scratch: &Path,
+        peer_identity: Option<&str>,
+        envs: &[(&str, &str)],
+    ) -> Self {
+        let stderr_log = scratch.join("session.stderr.log");
+        command
             .env_remove("CODEGRAPH_NO_DAEMON")
             .env_remove("CODEGRAPH_NO_WATCH")
             .env_remove("CODEGRAPH_DIR")
@@ -492,7 +533,10 @@ impl Session {
             let value: Value = serde_json::from_str(line.trim())
                 .unwrap_or_else(|_| panic!("non-JSON line on the session's stdout: {line:?}"));
             assert_eq!(value["jsonrpc"], "2.0", "not JSON-RPC: {line}");
-            if value.get("id").and_then(Value::as_i64) == Some(want) {
+            // A request of the server's own, such as `roots/list`, is no answer.
+            if value.get("method").is_none()
+                && value.get("id").and_then(Value::as_i64) == Some(want)
+            {
                 return Some(value);
             }
         }
@@ -505,6 +549,27 @@ impl Session {
                 self.stderr()
             )
         })
+    }
+
+    /// The server's next request for `method`, skipping every other line.
+    #[cfg(unix)]
+    fn server_request(&mut self, method: &str) -> Value {
+        let deadline = Instant::now() + READY_WITHIN;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left).unwrap_or_else(|_| {
+                panic!(
+                    "no {method} request within {READY_WITHIN:?}; stderr:\n{}",
+                    self.stderr()
+                )
+            });
+            let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+                panic!("non-JSON line on the session's stdout: {line:?}");
+            };
+            if value["method"] == method {
+                return value;
+            }
+        }
     }
 
     fn initialize_params() -> Value {
@@ -604,6 +669,17 @@ impl Daemon {
     /// is its record naming it plus a connect, never its hello: a daemon that
     /// refuses the client sends none.
     fn start(project: &Path, scratch: &Path, peer_identity: Option<&str>) -> (Self, Stream) {
+        Self::start_with(project, scratch, peer_identity, &[])
+    }
+
+    /// [`Daemon::start`] with extra environment variables, which override the
+    /// defaults.
+    fn start_with(
+        project: &Path,
+        scratch: &Path,
+        peer_identity: Option<&str>,
+        envs: &[(&str, &str)],
+    ) -> (Self, Stream) {
         let mut command = Command::new(bin());
         command
             .args(["serve", "--mcp", "--path"])
@@ -622,6 +698,7 @@ impl Daemon {
         if let Some(identity) = peer_identity {
             command.env(PEER_IDENTITY_ENV, identity);
         }
+        command.envs(envs.iter().copied());
         let mut daemon = Self {
             child: command.spawn().expect("spawn the daemon"),
         };
@@ -655,6 +732,59 @@ impl Daemon {
     }
 }
 
+impl Daemon {
+    fn log(scratch: &Path) -> String {
+        fs::read_to_string(scratch.join("daemon.log")).unwrap_or_default()
+    }
+
+    /// Whether it is still running after `within`.
+    fn stays_running(&mut self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if !self.running() {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        self.running()
+    }
+
+    /// Whether it exits on its own `within`.
+    fn exits_within(&mut self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while self.running() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        true
+    }
+}
+
+/// What a daemon sends on `stream` before it closes it, and whether it closed
+/// it `within`. A reader still blocked then ends when the daemon goes.
+fn read_until_closed(stream: Stream, within: Duration) -> (String, bool) {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let (closed_tx, closed) = mpsc::channel();
+    {
+        let bytes = Arc::clone(&bytes);
+        thread::spawn(move || {
+            let mut buf = [0_u8; 512];
+            loop {
+                match (&stream).read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => bytes.lock().unwrap().extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+    }
+    let closed_in_time = closed.recv_timeout(within).is_ok();
+    let sent = String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
+    (sent, closed_in_time)
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -672,7 +802,8 @@ fn a_session_sends_nothing_to_a_rendezvous_of_another_user() {
         Behaviour::Hello(hello_line(&socket, &project_identity(&project))),
     );
 
-    let mut session = Session::start(&project, dir.path(), Some("foreign-listener"));
+    let mut session =
+        Session::start_with(&project, dir.path(), Some("foreign-listener"), &[DEBUG_LOG]);
     session.handshake();
     let text = session.search(SYMBOL);
     // No process of this user writes the index, so the session does.
@@ -695,6 +826,12 @@ fn a_session_sends_nothing_to_a_rendezvous_of_another_user() {
         stderr.contains(UNPROVEN_NOTICE) && !stderr.contains(READ_ONLY_NOTICE),
         "the session says why it serves in-process, and it is not read-only:\n{stderr}"
     );
+    // The stand-in runs as this user: only the hook makes it another user's,
+    // not, say, a pipe owner the check does not accept.
+    assert!(
+        stderr.contains(HOOK_REASON),
+        "the stand-in was refused for a reason other than the test hook:\n{stderr}"
+    );
     assert_eq!(
         writer,
         Some(session_pid),
@@ -708,32 +845,17 @@ fn a_session_sends_nothing_to_a_rendezvous_of_another_user() {
     }
 }
 
+/// The refusal closes one connection; the daemon keeps running and keeps
+/// accepting. Its hook makes it treat every client as another user's, so the
+/// next client is refused the same way.
 #[test]
 fn a_daemon_answers_no_client_of_another_user() {
     let dir = TestDir::new("client");
     let project = indexed_project(&dir);
-    let (daemon, stream) = Daemon::start(&project, dir.path(), Some("foreign-client"));
+    let (mut daemon, stream) = Daemon::start(&project, dir.path(), Some("foreign-client"));
+    let socket = codegraph_daemon::recorded_socket_path(&project).unwrap();
 
-    let bytes = Arc::new(Mutex::new(Vec::new()));
-    let (closed_tx, closed) = mpsc::channel();
-    let reader = {
-        let bytes = Arc::clone(&bytes);
-        thread::spawn(move || {
-            let mut buf = [0_u8; 512];
-            loop {
-                match (&stream).read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => bytes.lock().unwrap().extend_from_slice(&buf[..n]),
-                }
-            }
-            let _ = closed_tx.send(());
-        })
-    };
-    let closed_in_time = closed.recv_timeout(REFUSAL_WITHIN).is_ok();
-    let sent = String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
-    drop(daemon);
-    let _ = reader.join();
-
+    let (sent, closed_in_time) = read_until_closed(stream, REFUSAL_WITHIN);
     assert!(
         sent.is_empty(),
         "the daemon sent a client of another user:\n{sent}"
@@ -741,6 +863,67 @@ fn a_daemon_answers_no_client_of_another_user() {
     assert!(
         closed_in_time,
         "the daemon did not close a client of another user within {REFUSAL_WITHIN:?}"
+    );
+
+    assert!(
+        daemon.stays_running(Duration::from_secs(1)),
+        "the daemon exited after refusing a client of another user; log:\n{}",
+        Daemon::log(dir.path())
+    );
+    assert_eq!(
+        daemon_pid(&project),
+        Some(daemon.pid()),
+        "the daemon's record still names it after the refusal"
+    );
+    let again = Stream::connect(rendezvous_name(&socket)).unwrap_or_else(|error| {
+        panic!(
+            "the daemon stopped accepting after a refusal: {error}; log:\n{}",
+            Daemon::log(dir.path())
+        )
+    });
+    let (sent, closed_in_time) = read_until_closed(again, REFUSAL_WITHIN);
+    assert!(
+        sent.is_empty() && closed_in_time,
+        "the next client of another user is refused the same way: closed {closed_in_time}, \
+         sent:\n{sent}"
+    );
+    assert!(daemon.running(), "the daemon keeps running");
+}
+
+/// A daemon that no client of this user reaches exits on its startup backstop:
+/// a refused connection is not the first client it waits for.
+#[test]
+fn a_refused_client_does_not_hold_off_the_startup_backstop() {
+    const BACKSTOP_MS: u64 = 3_000;
+    let dir = TestDir::new("backstop");
+    let project = indexed_project(&dir);
+    let backstop = BACKSTOP_MS.to_string();
+    let (mut daemon, stream) = Daemon::start_with(
+        &project,
+        dir.path(),
+        Some("foreign-client"),
+        &[(
+            codegraph_daemon::CODEGRAPH_STARTUP_HANDSHAKE_TIMEOUT_MS,
+            backstop.as_str(),
+        )],
+    );
+    let (sent, closed_in_time) = read_until_closed(stream, REFUSAL_WITHIN);
+    assert!(
+        sent.is_empty() && closed_in_time,
+        "the daemon refuses the client: closed {closed_in_time}, sent:\n{sent}"
+    );
+
+    let within = Duration::from_millis(BACKSTOP_MS) + READY_WITHIN;
+    assert!(
+        daemon.exits_within(within),
+        "the daemon still runs {within:?} after a {BACKSTOP_MS} ms startup backstop: the \
+         refused client counted as its first; log:\n{}",
+        Daemon::log(dir.path())
+    );
+    let log = Daemon::log(dir.path());
+    assert!(
+        log.contains("startup-handshake backstop"),
+        "the daemon exits on its startup backstop; log:\n{log}"
     );
 }
 
@@ -750,7 +933,7 @@ fn a_hello_that_never_ends_is_given_up_within_its_deadline() {
     let project = indexed_project(&dir);
     let _stand_in = StandIn::start(&project, Behaviour::EndlessHello);
 
-    let mut session = Session::start(&project, dir.path(), None);
+    let mut session = Session::start_with(&project, dir.path(), None, &[DEBUG_LOG]);
     let id = session.request("initialize", Session::initialize_params());
     let answered = session.answer_within(id, HUNG_ATTACH_BOUND);
     assert!(
@@ -764,6 +947,13 @@ fn a_hello_that_never_ends_is_given_up_within_its_deadline() {
     assert!(
         text.contains(SYMBOL) && text.contains("src/live.ts"),
         "the session answers the search itself: {text}"
+    );
+    // The listener was proven this user's, so the session read the hello and
+    // gave it up; an unproven listener would never have been read.
+    let stderr = session.stderr();
+    assert!(
+        !stderr.contains(UNPROVEN_NOTICE) && stderr.contains("reading daemon hello"),
+        "the session never waited on the stand-in's hello:\n{stderr}"
     );
     session.close();
 }
@@ -782,15 +972,21 @@ fn a_hello_of_another_project_is_not_attached() {
         Behaviour::Hello(hello_line(&socket, &other_identity)),
     );
 
-    let mut session = Session::start(&project, dir.path(), None);
+    let mut session = Session::start_with(&project, dir.path(), None, &[DEBUG_LOG]);
     session.handshake();
     let text = session.search(SYMBOL);
+    let stderr = session.stderr();
     session.close();
 
     let received = stand_in.received();
     assert!(
         received.is_empty(),
         "the hello names another project, yet the session sent after it:\n{received}"
+    );
+    // The listener was proven this user's, so it is the hello that was refused.
+    assert!(
+        stderr.contains(OTHER_PROJECT_REASON) && !stderr.contains(HOOK_REASON),
+        "the session refused the stand-in before comparing its hello's project:\n{stderr}"
     );
     assert!(
         text.contains(SYMBOL) && text.contains("src/live.ts"),
@@ -961,4 +1157,108 @@ fn a_cold_session_that_cannot_prove_its_daemon_serves_reads() {
         "the session keeps serving; stderr:\n{stderr}"
     );
     session.close();
+}
+
+/// A session at a too-broad root that adopts `project` from the client's
+/// roots, with the stand-in at `project`'s rendezvous: what it answers a
+/// search with afterwards, and its stderr. The adopted project is served by a
+/// new MCP session, which still waits for its own `initialize` (PR-SESS (d)
+/// replays the first one instead; drop the second `initialize` then).
+#[cfg(unix)]
+fn search_after_adoption(
+    dir: &TestDir,
+    project: &Path,
+    peer_identity: Option<&str>,
+) -> (String, String) {
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let mut session = Session::start_adopting(&home, dir.path(), peer_identity, &[DEBUG_LOG]);
+    let mut params = Session::initialize_params();
+    params["capabilities"] = json!({ "roots": { "listChanged": true } });
+    let id = session.request("initialize", params);
+    session.answer(id);
+    session.notify("notifications/initialized");
+    let roots = session.server_request("roots/list");
+    session.write(json!({
+        "jsonrpc": "2.0",
+        "id": roots["id"],
+        "result": { "roots": [{ "uri": format!("file://{}", project.display()), "name": "p" }] }
+    }));
+
+    session.handshake();
+    let text = session.search(SYMBOL);
+    let stderr = session.stderr();
+    session.close();
+    (text, stderr)
+}
+
+/// The adopted-root path checks the process at the adopted project's
+/// rendezvous like the warm path: a listener of another user gets nothing
+/// after its hello, and the session answers itself.
+#[cfg(unix)]
+#[test]
+fn an_adopted_project_sends_nothing_to_a_rendezvous_of_another_user() {
+    let dir = TestDir::new("adopt-listener");
+    let project = indexed_project(&dir);
+    let socket = codegraph_daemon::daemon_socket_path(&project).unwrap();
+    let stand_in = StandIn::start(
+        &project,
+        Behaviour::Hello(hello_line(&socket, &project_identity(&project))),
+    );
+
+    let (text, stderr) = search_after_adoption(&dir, &project, Some("foreign-listener"));
+
+    let received = stand_in.received();
+    assert!(
+        received.is_empty(),
+        "the process at the adopted project's rendezvous runs as another user, yet it \
+         received after its hello:\n{received}\nsession stderr:\n{stderr}"
+    );
+    assert!(
+        text.contains(SYMBOL) && text.contains("src/live.ts") && !text.contains(STAND_IN_ANSWER),
+        "the session answers the search itself: {text}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("serve_adopted: daemon preflight failed"),
+        "the session did not refuse the stand-in on the adopted-root path:\n{stderr}"
+    );
+    assert!(
+        stand_in.socket.exists(),
+        "the session removed the rendezvous of a process it could not prove"
+    );
+}
+
+/// The adopted-root path compares the hello's project before attaching: a
+/// hello of this user naming another project gets nothing after it, and the
+/// session answers itself instead of ending.
+#[cfg(unix)]
+#[test]
+fn an_adopted_project_is_not_attached_to_a_hello_of_another_project() {
+    let dir = TestDir::new("adopt-project");
+    let project = indexed_project(&dir);
+    let other = dir.path().join("other-project");
+    fs::create_dir_all(&other).unwrap();
+    let socket = codegraph_daemon::daemon_socket_path(&project).unwrap();
+    let stand_in = StandIn::start(
+        &project,
+        Behaviour::Hello(hello_line(&socket, &project_identity(&other))),
+    );
+
+    let (text, stderr) = search_after_adoption(&dir, &project, None);
+    assert!(
+        stderr.contains("serve_adopted: daemon version mismatch or another project's hello"),
+        "the session did not refuse the hello on the adopted-root path:\n{stderr}"
+    );
+
+    let received = stand_in.received();
+    assert!(
+        received.is_empty(),
+        "the hello names another project, yet the session sent after it:\n{received}\n\
+         session stderr:\n{stderr}"
+    );
+    assert!(
+        text.contains(SYMBOL) && text.contains("src/live.ts") && !text.contains(STAND_IN_ANSWER),
+        "the session answers the search itself: {text}\nstderr:\n{stderr}"
+    );
 }
