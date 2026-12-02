@@ -1368,20 +1368,36 @@ and serves the session directly.
 
 Socket removal follows one rule. A daemon removes the socket it bound itself
 when it exits. Any other cleanup removes the entry at a socket path only after
-proving that nothing listens there: the entry is itself a socket (not a link to
-one) and a non-blocking connect to it is refused. Any other connect result,
-including success, a full backlog on Linux or a permission error, leaves the
-entry. On macOS a listener whose accept backlog is full also refuses a
-connect, so there the socket of a daemon with that many connections waiting
-counts as dead. On Windows no cleanup removes a rendezvous; a named pipe goes
-with its owner. A
-daemon that finds the writer lock held never bound a socket, so it withdraws
-only its own record. When it binds, a daemon removes a link, a regular file or
-another non-socket entry at a candidate path, skips a directory, and removes a
-socket only when that socket is proven dead. A socket that a daemon still
-listens on stops the start with
+proving that nothing listens there, in two steps. First, holding no claim on
+the project's record, it confirms the socket dead: the entry is itself a socket
+(not a link to one), keeps its device and inode, and refuses a non-blocking
+connect at every probe of a window. On Linux and Android the window is one
+probe, because a live listener there never refuses a connect; one whose accept
+backlog is full makes the connect wait. On other Unix systems such a listener
+refuses the connect too (measured on macOS), so the window is five probes
+250 ms apart, about one second. Second, holding the claim, it removes the entry
+only when it is still that socket and refuses one more connect. Any other
+connect result, including success, a connect that would wait or a permission
+error, leaves the entry. No window runs while any claim is held, so a start
+never waits on one: a start that meets a heal's claim reports `daemon already
+running for this project (pid N)` at once. On Windows no cleanup removes a
+rendezvous; a named pipe goes with its owner. A daemon that finds the writer
+lock held never bound a socket, so it withdraws only its own record. When it
+binds, a daemon removes a link, a regular file or another non-socket entry at
+a candidate path, skips a directory, and removes a socket only when it
+confirmed that socket dead before its claim. A start confirms the candidates
+only while no live pid owns the record, and keeps what it confirmed across its
+claims, so a crashed daemon's socket costs one window. Any other socket at a
+candidate stops the start with
 `a codegraph daemon is already listening at <path>; not replacing it`, after the
 new daemon withdraws its own record, so one project never has two daemons.
+
+Outside Linux and Android one case is still taken for dead: a listener that
+accepts nothing for a whole window while its backlog stays full, because a
+process of this user fills it on purpose or a daemon's accept loop stalls that
+long. Such a socket refuses every new client in the same way, so it gives no
+new connection either way. Sessions already connected keep working, and the
+daemon exits once it is idle.
 
 A live daemon checks its record on every lifecycle tick (250 ms). It publishes
 its own record again when the record is missing, is not a record, or names a
