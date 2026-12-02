@@ -484,6 +484,56 @@ mod tests {
         assert_eq!(replaced(&paths), None, "the rebuilt index is served");
     }
 
+    /// A `-wal` or `-shm` beside the database, as a process killed with it
+    /// open leaves them, does not hide a replaced database: the read and
+    /// status gates still report it as `Replaced`, which is what a starting
+    /// daemon rebuilds, and leave the sidecars where they are. The database
+    /// the slot names, and one that lost its stamp, keep their answers: the
+    /// sidecar refusal and `StampMissing`.
+    #[test]
+    fn a_replaced_database_beside_a_sidecar_is_still_replaced() {
+        let sidecar = |paths: &IndexPaths, suffix: &str| {
+            let mut path = paths.current_db().into_os_string();
+            path.push(suffix);
+            PathBuf::from(path)
+        };
+        let (_home, paths) = indexed("sidecar-home");
+        let (_other, other) = indexed("sidecar-other");
+        std::fs::write(sidecar(&paths, "-wal"), b"").expect("leave a -wal");
+        std::fs::write(sidecar(&paths, "-shm"), b"").expect("leave a -shm");
+        let error = Store::open_for_read(&paths, deadline(), || false)
+            .expect_err("the published database beside a sidecar is refused");
+        assert!(
+            matches!(&error, StoreError::CurrentWithDatabaseSidecar { .. }),
+            "{error:?}"
+        );
+
+        let staged = paths.current_db().with_file_name(".swap.tmp");
+        std::fs::copy(other.current_db(), &staged).expect("stage the other database");
+        std::fs::rename(&staged, paths.current_db()).expect("rename it over this one's");
+        assert_eq!(replaced(&paths), Some(ReplacedReason::BindingMismatch));
+        let status = Store::open_for_status(&paths, deadline(), || false).expect("status");
+        assert_eq!(
+            status.status,
+            Some(ExtractionStatus::Replaced {
+                reason: ReplacedReason::BindingMismatch
+            })
+        );
+        drop(status);
+        assert!(
+            sidecar(&paths, "-wal").exists() && sidecar(&paths, "-shm").exists(),
+            "a gate removed a sidecar"
+        );
+
+        let (_project, lost) = indexed("sidecar-lost-stamp");
+        alter_database(
+            &lost,
+            &format!("DELETE FROM project_metadata WHERE key = '{EXTRACTION_VERSION_KEY}';"),
+        );
+        std::fs::write(sidecar(&lost, "-wal"), b"").expect("leave a -wal");
+        assert_eq!(replaced(&lost), Some(ReplacedReason::StampMissing));
+    }
+
     /// A database without the binding its bound slot names, one without its
     /// extraction stamp (bound slot or not), and a slot naming a binding of
     /// the wrong JSON type are all `Replaced`; `uninit --force` discards such
