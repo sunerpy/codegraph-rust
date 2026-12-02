@@ -6,6 +6,7 @@
 //! not implement task-25 file watching.
 
 pub mod control;
+mod gone;
 pub mod http_registry;
 mod install;
 mod lease_keeper;
@@ -77,8 +78,9 @@ use tracing::{debug, info, warn};
 pub use transport::daemon_pipe_descriptor;
 pub use transport::{ConnectError, is_unproven};
 pub use writer_lock::{
-    WriterAcquireResult, WriterLockGuard, WriterLockInfo, clear_stale_writer_lock,
-    decode_writer_lock_info, read_writer_lock, try_acquire_writer_lock, writer_lock_held_message,
+    WRITER_SLOT_CHECK_INTERVAL, WriterAcquireResult, WriterLockGuard, WriterLockInfo, WriterSlot,
+    WriterSlotKeeper, WriterSlotMonitor, clear_stale_writer_lock, decode_writer_lock_info,
+    monitor_writer_slot, read_writer_lock, try_acquire_writer_lock, writer_lock_held_message,
     writer_pid_path,
 };
 
@@ -745,9 +747,12 @@ async fn run_accept_loop_async(
     registry: SessionRegistry,
     shutdown: Arc<AtomicBool>,
     options: DaemonOptions,
-    _writer_guard: WriterLockGuard,
+    writer_guard: WriterLockGuard,
 ) -> Result<()> {
     let pid_path = own.pid_path.clone();
+    // Checked on every tick: a `writer.pid` replaced under this daemon is taken
+    // over or given up, and one that stays missing is given up after the grace.
+    let writer_slot = WriterSlotKeeper::new(writer_guard);
     use interprocess::local_socket::traits::tokio::Listener as _;
 
     let original_ppid = options.parent_pid.unwrap_or_else(current_ppid);
@@ -893,6 +898,15 @@ async fn run_accept_loop_async(
                 }
                 if registry.active_count() == 0 && idle_ms > idle_timeout_ms {
                     info!(idle_ms, idle_timeout_ms, "daemon idle-exit: no clients");
+                    break None;
+                }
+                // Another process holds the file `writer.pid` names now, or it
+                // stayed missing: this daemon is no longer the project's writer.
+                if !writer_slot.still_held() {
+                    warn!(
+                        reason = %writer_slot.lost_reason().unwrap_or_default(),
+                        "daemon exiting: it no longer holds the project's writer slot"
+                    );
                     break None;
                 }
                 // A record replaced under this live daemon (a pull over the

@@ -439,6 +439,20 @@ impl Session {
         self.write(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
     }
 
+    /// What `codegraph_status` answers.
+    #[cfg(unix)]
+    fn status(&mut self) -> String {
+        let id = self.request(
+            "tools/call",
+            json!({ "name": "codegraph_status", "arguments": {} }),
+        );
+        let response = self.answer(id);
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
     fn search(&mut self, query: &str) -> String {
         let id = self.request(
             "tools/call",
@@ -1269,6 +1283,11 @@ fn a_writer_pid_directory_link_still_fails_closed() {
     fs::remove_dir(&writer).unwrap();
 }
 
+/// What `codegraph_status` says while the session's own watcher keeps the
+/// index live.
+#[cfg(unix)]
+const WATCHING: &str = "**Auto-sync:** watching";
+
 /// Upper bound for a writer to give its slot up once `writer.pid` is deleted:
 /// a one-second grace period plus a direct session's five-second check.
 #[cfg(unix)]
@@ -1278,7 +1297,7 @@ const GIVE_UP_WITHIN: Duration = Duration::from_secs(15);
 /// interrupted `uninit --force` leaves it. The writer never creates it again,
 /// and once it has stayed missing for the grace period (one second here) the
 /// writer gives the slot up: a daemon exits, and a direct session releases the
-/// lock and keeps answering reads.
+/// lock, no longer reports auto-sync as watching, and keeps answering reads.
 #[cfg(unix)]
 #[rstest]
 #[case::daemon(Writer::Daemon)]
@@ -1289,6 +1308,13 @@ fn a_writer_gives_up_a_deleted_writer_pid_after_the_grace(#[case] kind: Writer) 
     let mut writer = RunningWriter::start(kind, &project, dir.path(), &[(GONE_GRACE_ENV, "1000")]);
     let path = codegraph_daemon::writer_pid_path(&project).unwrap();
     let held = SlotFile::open(&project);
+    if let RunningWriter::Session(session) = &mut writer {
+        assert!(
+            session.status().contains(WATCHING),
+            "a direct writer does not report auto-sync as watching: {}",
+            session.status()
+        );
+    }
     fs::remove_file(&path).unwrap();
 
     let gave_up = match &mut writer {
@@ -1315,6 +1341,14 @@ fn a_writer_gives_up_a_deleted_writer_pid_after_the_grace(#[case] kind: Writer) 
         assert!(
             found.contains(SYMBOL),
             "the session stopped answering: {found}"
+        );
+        assert!(
+            poll_until(Duration::from_secs(5), || !session
+                .status()
+                .contains(WATCHING)),
+            "the session still reports auto-sync as watching after it gave the writer slot up: \
+             {}",
+            session.status()
         );
     }
 }

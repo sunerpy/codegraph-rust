@@ -3988,9 +3988,16 @@ fn serve_direct(
     explicit_path: bool,
 ) -> Result<()> {
     let run_services = should_run_serve_services(explicit_path, project_root);
-    let _writer_guard = if run_services && should_run_daemon_services(project_root) {
+    // The watcher and the catch-up run with the writer slot (see
+    // `start_direct_writer`). Both are skipped for a too-broad root ($HOME /
+    // filesystem root), which gets no writer slot either, and for a bare serve
+    // from an unindexed cwd, so the cwd is never self-indexed (keeps it
+    // adoptable via roots/list).
+    let writer = if run_services && should_run_daemon_services(project_root) {
         match codegraph_daemon::try_acquire_writer_lock(project_root, "direct")? {
-            codegraph_daemon::WriterAcquireResult::Acquired(guard) => Some(guard),
+            codegraph_daemon::WriterAcquireResult::Acquired(guard) => {
+                Some(start_direct_writer(project_root, guard, no_watch))
+            }
             codegraph_daemon::WriterAcquireResult::Taken { pid_path, existing } => {
                 bail!(
                     "{}",
@@ -4001,6 +4008,48 @@ fn serve_direct(
     } else {
         None
     };
+    // A too-broad root still asks for its watcher, which Layer A
+    // (`watch_disabled_reason`) refuses, saying why.
+    let _watcher = (run_services && writer.is_none())
+        .then(|| start_direct_watcher(project_root, no_watch, None));
+    serve_direct_stdio(project, explicit_project_services(no_watch))
+}
+
+/// What a direct writer runs while it holds the project's writer slot: the
+/// watcher and the catch-up sync. The slot is checked before each watcher
+/// sync and every [`codegraph_daemon::WRITER_SLOT_CHECK_INTERVAL`]. Once it is
+/// lost (another process holds the file `writer.pid` names now, or the file
+/// stayed missing for the grace period), both stop, the lock is released, and
+/// the session goes on serving reads, saying why on stderr.
+struct DirectWriter {
+    // Dropped first, so no check runs while the watcher stops.
+    _monitor: codegraph_daemon::WriterSlotMonitor,
+    /// Taken out and stopped once the slot is lost.
+    _watcher: Arc<std::sync::Mutex<Option<codegraph_watch::ProjectWatcher>>>,
+    _catch_up_done: Arc<AtomicBool>,
+}
+
+/// Start what a direct writer runs with `guard`, the project's writer slot.
+fn start_direct_writer(
+    project_root: &Path,
+    guard: codegraph_daemon::WriterLockGuard,
+    no_watch: bool,
+) -> DirectWriter {
+    let slot = Arc::new(codegraph_daemon::WriterSlotKeeper::new(guard));
+    // Shared by the watcher's syncs and the catch-up, so a lost slot refuses
+    // their queued lease loops and interrupts a running one.
+    let cancel = codegraph_watch::SyncCancellation::new();
+    let gate: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let slot = Arc::clone(&slot);
+        let cancel = cancel.clone();
+        Arc::new(move || {
+            let held = slot.still_held();
+            if !held {
+                cancel.cancel();
+            }
+            held
+        })
+    };
     // Watcher startup stays here (pre-handshake). Layer A
     // (`watch_disabled_reason`) already refuses to walk HOME / the filesystem
     // root, so a home-rooted launch never exhausts inotify. Restarting the
@@ -4008,21 +4057,43 @@ fn serve_direct(
     // (Layer B) would require McpServer to own the watcher lifecycle across
     // crates; it is deferred — the adopted root still serves tools and is
     // reconciled by the background catch-up sync, just without a live watch.
-    // Skipped entirely for a bare serve from an unindexed cwd so the cwd is
-    // never self-indexed (keeps it adoptable via roots/list).
-    let _watcher = run_services.then(|| start_direct_watcher(project_root, no_watch));
+    let watcher = Arc::new(std::sync::Mutex::new(start_direct_watcher(
+        project_root,
+        no_watch,
+        Some((gate, cancel.clone())),
+    )));
     // Background catch-up of edits made while the server was down (#905). It runs
     // on a detached worker thread; `server.run` proceeds immediately so the FIRST
     // tools/call NEVER waits on the reconcile. Bind the flag to keep it alive (a
     // future status surface can read it); it is intentionally never awaited.
-    // Skipped for a too-broad root ($HOME / filesystem root) — `sync_project_once`
-    // there walks the entire home tree and pegs a CPU at 99% — and for a bare
-    // serve from an unindexed cwd, where `Store::open` would otherwise create
-    // `.codegraph/` and race roots adoption (the real project root Zed reports
-    // would then be rejected as "already indexed cwd").
-    let _catch_up_done = (run_services && should_run_daemon_services(project_root))
-        .then(|| spawn_catch_up(project_root));
-    serve_direct_stdio(project, explicit_project_services(no_watch))
+    let catch_up_done = spawn_catch_up(project_root, cancel.clone());
+    let monitor = codegraph_daemon::monitor_writer_slot(
+        slot,
+        codegraph_daemon::WRITER_SLOT_CHECK_INTERVAL,
+        {
+            let watcher = Arc::clone(&watcher);
+            move |reason| {
+                cancel.cancel();
+                tracing::warn!(%reason, "gave up the project's writer slot; auto-sync stopped");
+                // stdout carries JSON-RPC only; MCP hosts log stderr.
+                eprintln!("[CodeGraph MCP] {READ_ONLY_SESSION_NOTICE}: {reason}.");
+                // A stopped watcher also withdraws its health, so this session
+                // no longer reports itself as watching.
+                let stopped = watcher
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(watcher) = stopped {
+                    watcher.stop();
+                }
+            }
+        },
+    );
+    DirectWriter {
+        _monitor: monitor,
+        _watcher: watcher,
+        _catch_up_done: catch_up_done,
+    }
 }
 
 /// Serve the direct (pinned) stdio path through the rmcp [`CodeGraphHandler`]
@@ -4218,13 +4289,17 @@ fn guard_indexable_root(root: &Path) -> Result<()> {
 /// `Arc<AtomicBool>` flipped to `true` when the background sync finishes, so a
 /// status surface could observe completion. The request path MUST NOT block on
 /// it: this runs on a detached `std::thread` and is never joined on the
-/// handshake / tool-call path.
-fn spawn_catch_up(project_root: &Path) -> Arc<AtomicBool> {
+/// handshake / tool-call path. `cancel` refuses its queued lease loop and
+/// interrupts a running one.
+fn spawn_catch_up(
+    project_root: &Path,
+    cancel: codegraph_watch::SyncCancellation,
+) -> Arc<AtomicBool> {
     let done = Arc::new(AtomicBool::new(false));
     let thread_done = Arc::clone(&done);
     let root = project_root.to_path_buf();
     std::thread::spawn(move || {
-        match codegraph_watch::sync_project_once(&root) {
+        match codegraph_watch::sync_project_once_cancellable(&root, &cancel) {
             Ok(outcome) => {
                 if let Some(notice) = outcome.unstorable_notice() {
                     tracing::warn!("catch-up sync {notice}");
@@ -4246,9 +4321,15 @@ fn spawn_catch_up(project_root: &Path) -> Arc<AtomicBool> {
     done
 }
 
+/// The project's watcher for a direct session. A writer passes the gate its
+/// syncs ask first and the cancellation they share with its catch-up.
 fn start_direct_watcher(
     project_root: &Path,
     no_watch: bool,
+    writer: Option<(
+        Arc<dyn Fn() -> bool + Send + Sync>,
+        codegraph_watch::SyncCancellation,
+    )>,
 ) -> Option<codegraph_watch::ProjectWatcher> {
     // Include/exclude, debounce, the enable flag, and extension overrides all come
     // from THIS project's own config (its resolved index root), so a direct serve
@@ -4279,6 +4360,10 @@ fn start_direct_watcher(
     opts.on_sync_error = Some(std::sync::Arc::new(|reason: String| {
         tracing::warn!(%reason, "file watcher warning");
     }));
+    if let Some((gate, cancel)) = writer {
+        opts.writer_gate = Some(gate);
+        opts = opts.with_cancellation(cancel);
+    }
     match codegraph_watch::start_serve_watcher(project_root, opts) {
         Ok(Some(watcher)) => {
             tracing::info!("file watcher active — graph will auto-sync on changes");
@@ -4426,9 +4511,7 @@ fn start_in_process_writer(project_root: &Path, no_watch: bool) -> InProcessWrit
     }
     match codegraph_daemon::try_acquire_writer_lock(project_root, "direct") {
         Ok(codegraph_daemon::WriterAcquireResult::Acquired(guard)) => {
-            let watcher = start_direct_watcher(project_root, no_watch);
-            let catch_up = spawn_catch_up(project_root);
-            InProcessWriter::Started(Box::new((guard, watcher, catch_up)))
+            InProcessWriter::Started(Box::new(start_direct_writer(project_root, guard, no_watch)))
         }
         Ok(codegraph_daemon::WriterAcquireResult::Taken { existing, .. }) => {
             InProcessWriter::NotTaken(existing.map_or_else(

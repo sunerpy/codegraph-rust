@@ -29,6 +29,9 @@ type SyncFn = Arc<dyn Fn(Vec<String>) -> Result<SyncOutcome> + Send + Sync>;
 /// or cannot be expressed as a path list (see [`RemovalHint`]).
 type FullSyncFn = Arc<dyn Fn() -> Result<SyncOutcome> + Send + Sync>;
 type NoticeCallback = Arc<dyn Fn(String) + Send + Sync>;
+/// Asked before each sync: whether this process still owns the project's
+/// writer slot.
+type WriterGate = Arc<dyn Fn() -> bool + Send + Sync>;
 /// The drift sentinel's check: `Some(detail)` when the disk holds changes the
 /// index never recorded, `None` when it is current or cannot be read right now.
 type DriftCheckFn = Arc<dyn Fn() -> Result<Option<String>> + Send + Sync>;
@@ -1000,6 +1003,10 @@ pub struct WatchOptions {
     /// Called for a non-degrading watch/sync error (e.g. inotify watch-count
     /// exhaustion). May fire more than once; the watcher keeps running.
     pub on_sync_error: Option<NoticeCallback>,
+    /// Asked before each sync. `false` means this process no longer owns the
+    /// project's writer slot: the watcher stops for good, without syncing.
+    /// `None` (the default) syncs unasked.
+    pub writer_gate: Option<WriterGate>,
     /// The addressed project's `config.toml` indexing scope. Threaded into the
     /// [`WatchPolicy`] and default sync functions so watcher scope matches scan.
     pub ignore_dirs: Vec<String>,
@@ -1125,6 +1132,7 @@ impl Default for WatchOptions {
             on_sync_complete: None,
             on_degraded: None,
             on_sync_error: None,
+            writer_gate: None,
             ignore_dirs: indexing.ignore_dirs,
             ignore_paths: indexing.ignore_paths,
             include: indexing.include,
@@ -1445,6 +1453,7 @@ impl ProjectWatcher {
         let on_sync_complete = options.on_sync_complete.clone();
         let on_degraded = options.on_degraded.clone();
         let on_sync_error = options.on_sync_error.clone();
+        let writer_gate = options.writer_gate.clone();
         let loop_degraded = Arc::clone(&degraded);
         let loop_watcher = Arc::clone(&watcher);
         let finished = Arc::new(AtomicBool::new(false));
@@ -1461,6 +1470,7 @@ impl ProjectWatcher {
                 on_sync_complete,
                 on_degraded,
                 on_sync_error,
+                writer_gate,
                 degraded: loop_degraded,
                 watcher: loop_watcher,
                 known_dirs,
@@ -1840,6 +1850,7 @@ struct EventLoopCtx {
     on_sync_complete: Option<SyncCallback>,
     on_degraded: Option<NoticeCallback>,
     on_sync_error: Option<NoticeCallback>,
+    writer_gate: Option<WriterGate>,
     degraded: Arc<DegradedState>,
     watcher: SharedWatcher,
     known_dirs: BTreeSet<String>,
@@ -1868,6 +1879,7 @@ fn event_loop(ctx: EventLoopCtx) {
         on_sync_complete,
         on_degraded,
         on_sync_error,
+        writer_gate,
         degraded,
         watcher,
         mut known_dirs,
@@ -2289,6 +2301,17 @@ fn event_loop(ctx: EventLoopCtx) {
                 }
             }
             None => {
+                // A process that lost the project's writer slot writes no more:
+                // stop watching for good.
+                if let Some(gate) = &writer_gate
+                    && !gate()
+                {
+                    tracing::info!("watcher stopping: this process no longer owns the writer slot");
+                    if let Ok(mut guard) = watcher.lock() {
+                        let _ = guard.take();
+                    }
+                    break;
+                }
                 // A removal whose known directory is gone stands for that
                 // directory's removal, reported or not (see
                 // `vanished_known_dirs`).
@@ -4197,6 +4220,80 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("one pending file syncs after the quick window");
         assert_eq!(paths, vec!["src/alpha.ts".to_string()]);
+        watcher.stop();
+    }
+
+    /// A watcher whose sync reports each call's paths on a channel and that
+    /// asks a gate answering `owns_slot` before each sync, counting the asks.
+    fn gated_watcher(
+        dir: &crate::sync::tests::TestDir,
+        owns_slot: bool,
+    ) -> (
+        ProjectWatcher,
+        mpsc::Receiver<Vec<String>>,
+        Arc<AtomicUsize>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let sync_fn: SyncFn = Arc::new(move |paths| {
+            tx.lock().unwrap().send(paths).unwrap();
+            Ok(SyncOutcome::default())
+        });
+        let asked = Arc::new(AtomicUsize::new(0));
+        let gate_asked = Arc::clone(&asked);
+        let watcher = ProjectWatcher::start(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_secs(30),
+                inert_for_tests: true,
+                sync_fn: Some(sync_fn),
+                writer_gate: Some(Arc::new(move || {
+                    gate_asked.fetch_add(1, Ordering::SeqCst);
+                    owns_slot
+                })),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        (watcher, rx, asked)
+    }
+
+    // A writer that owns the slot syncs each batch, and is asked first.
+    #[test]
+    fn a_gated_watcher_syncs_while_its_writer_owns_the_slot() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-gate-open");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let (watcher, synced, asked) = gated_watcher(&dir, true);
+        watcher.ingest_event_for_tests("src/alpha.ts");
+        let paths = synced
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the batch syncs");
+        assert_eq!(paths, vec!["src/alpha.ts".to_string()]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(!watcher.is_finished());
+        watcher.stop();
+    }
+
+    // A writer that lost the slot syncs nothing more: the watcher stops.
+    #[test]
+    fn a_gated_watcher_stops_without_syncing_once_its_writer_lost_the_slot() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-gate-closed");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let (watcher, synced, asked) = gated_watcher(&dir, false);
+        watcher.ingest_event_for_tests("src/alpha.ts");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !watcher.is_finished() {
+            assert!(Instant::now() < deadline, "the watcher kept running");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            synced.try_recv().is_err(),
+            "a batch synced past a closed gate"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
         watcher.stop();
     }
 
