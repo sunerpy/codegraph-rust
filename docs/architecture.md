@@ -194,7 +194,10 @@ handle again, so an entry replaced in between is refused as well. On Linux
 that handle check, which `read_source_file` shares, also refuses a file on a
 pseudo filesystem (`fstatfs`), so no reader returns content from procfs or
 sysfs, links followed or not. On Windows the no-follow reader also refuses a
-reparse point. A read that would wait fails
+reparse point, and the handle check first asks the handle's type
+(`GetFileType`): a handle that is not a disk file, such as a named pipe or a
+character device like `NUL`, whose metadata can pass for a regular file's, is
+refused with `InvalidInput` before a byte is read. A read that would wait fails
 instead. No reader returns more than its limit, whatever size the file reports:
 reaching the limit plus one byte is an error. A reader that already had a limit
 keeps it; one that had none uses `CONFIG_READ_LIMIT` (4 MiB) for a project input
@@ -212,6 +215,18 @@ The index-state slots keep their own link check and are read through
 not a regular file, is larger than that, or cannot be read makes the index
 `corrupt`. A database path that is a FIFO, device or socket is refused before
 SQLite opens it.
+
+An indexing pass sorts a failed source read with `SourceText::of_failed_read`.
+A path that names no regular file any more (`NotFound`, `NotADirectory`, a
+link that loops, or `InvalidInput`, the refusal of an entry that is no regular
+file) gets no row, as a deleted file gets none. Any other failure is
+`SourceText::Unreadable`: the file is recorded with the error's kind and no
+content ([`data-model.md`](data-model.md#files)), and the rest of the project
+is indexed. `probe_source_file` opens a file the way `read_source_file` does
+and closes it unread; it never opens a file over the size limit. A sync and the
+pending-change inventories ask it before they take an unchanged size and
+modification time for an unchanged file, since a change of mode or owner moves
+neither.
 
 ### Writing index-directory files
 

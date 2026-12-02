@@ -659,6 +659,9 @@ stored `files.node_count` column, so the golden output is unaffected.
 `files --json` lists each file's `path`, `language`, `nodeCount`, `size` and
 `errors`: the errors extraction recorded for it, such as a parse that produced no
 symbols or a file over `max_file_size` (an empty array when it parsed cleanly).
+A file the index could not read has `size` `-1` and the one error
+`read failed: <kind>`
+([source files the index cannot read](#source-files-the-index-cannot-read)).
 
 ---
 
@@ -1185,7 +1188,10 @@ none of its symbols, so `status` also reads the stored rows (upstream #2336).
   hash-based `sync` does not revisit it, and `codegraph index` rebuilds it.
 - `filesWithParseErrors`: files whose recorded parse failure left them without
   symbols. They stay that way until the file or the parser changes;
-  `codegraph files --json` shows the errors.
+  `codegraph files --json` shows the errors. A file the index could not read
+  counts here as well, and the warning lists it among the files that could not
+  be parsed, until a sync reads it
+  ([source files the index cannot read](#source-files-the-index-cannot-read)).
 
 A file over `max_file_size` and a file-level-only language (YAML, Twig,
 properties, Godot scenes, resources and project files) are empty on purpose and
@@ -2036,12 +2042,52 @@ file or `APP_CONFIG` is clamped to the ceiling, and a warning names the file and
 the configured value. A Godot scene or `.gd.uid` sidecar over the limit is not
 read for its `uid://` handle either, so a `uid://` reference to it resolves as
 an unknown uid. On Linux, a file that resolves into a pseudo filesystem
-such as procfs or sysfs is treated as unreadable: none of its content is read
-or stored. A `.ts` file whose head is an MPEG transport
+such as procfs or sysfs is refused once opened: none of its content is read
+or stored, and it has no row. A `.ts` file whose head is an MPEG transport
 stream is video rather than TypeScript: it is neither indexed nor counted, and a
 tracked file that turns into one leaves the index. Bytes that are not valid
 UTF-8 are decoded with U+FFFD replacements, so a Latin-1 or binary source file
 is indexed like any other instead of failing the run.
+
+### Source files the index cannot read
+
+A source file that is there but cannot be read, for example because its
+permissions or a directory on its path refuse the read, does not stop the run.
+`init`, `index` and `sync` record the file without its content, index the rest
+of the project and exit 0. The file has no symbols and the one error
+`read failed: <kind>`, the error's kind as Rust names it, such as
+`PermissionDenied`; [`data-model.md`](data-model.md#files) describes its row.
+`init` and `index` count it among the skipped files of their summary. Each of
+the three commands prints one line on stderr that counts such files and names
+at most five, in path order, with control characters escaped:
+
+```text
+warning: 1 file could not be read, so its symbols are missing: src/locked.ts
+warning: 7 files could not be read, so their symbols are missing: a.ts, b.ts, c.ts, d.ts, e.ts (+2 more)
+```
+
+`--quiet` leaves the line out. A sync that the daemon, the watcher or an MCP
+session runs records the same row without the warning.
+
+Every `codegraph sync` reads such a file again and warns about it while it
+stays unreadable. Once a read succeeds, the file is indexed like any other.
+While the read fails the same way, the sync keeps the row, and `status`
+reports nothing pending for the file.
+
+A file that becomes unreadable is a pending change even when its size and
+modification time stay the same, as they do after a `chmod` or `chown`. A sync
+and the full inventory of `status` call a file whose stamp matches its row
+unchanged only once they have opened it the way the read does. A file over
+`max_file_size` is never opened, so it keeps its size-stamp row. The git fast
+path of `status` sees the change only when git lists the file: git can miss a
+mode change made within the second of the change time it recorded for the file,
+and misses every one under `core.trustctime=false`. The next `sync` still
+finds it.
+
+A path that names no regular file is not a read failure and gets no row, as a
+deleted file gets none: a file removed after the scan, a path under a directory
+that was replaced by a file, a link that loops, and an entry that is no regular
+file once opened.
 
 ### An index whose last build did not finish
 

@@ -21,8 +21,12 @@ migrations`. Existing databases run every missing migration in ascending order,
 each in its own transaction, when a write-capable connection opens a current
 index (a sync, a mutation, a stale-sidecar recovery), under its exclusive lease
 and before its first write; a full rebuild starts a new database at the current
-schema instead. A read-only open never migrates, and nothing it runs reads
-`resolved_refs`.
+schema instead. Each migration's transaction takes SQLite's write lock as it
+begins (`BEGIN IMMEDIATE`) and reads the recorded version again while it holds
+the lock. A migration that a writer outside the lease protocol committed in the
+meantime is skipped and the later ones still run, and a version newer than this
+binary's found there is refused, as it is on open. A read-only open never
+migrates, and nothing it runs reads `resolved_refs`.
 
 Migrations that add a column first inspect `PRAGMA table_info`. This makes replay
 safe when a newer base schema already contains the column while still failing
@@ -232,6 +236,19 @@ and on Windows no `:`. A stored-form path is never absolute, never has a leading
 lexically. Indexing skips a file or directory whose name is not a stored name
 instead of translating it, and readers treat a row that is not in stored form as
 unreadable ([`architecture.md`](architecture.md#discovery-and-extraction)).
+
+A file that is there but that the index could not read gets a row with a fixed
+stamp that no file on disk has: `size` `-1`, meaning its content is unknown,
+`modified_at` `0`, an empty `content_hash`, and the `language` and `generated`
+flag its path alone gives. Its `node_count` is `0` and `errors` holds the one
+error `read failed: <kind>`, where `<kind>` is the name Rust gives the error's
+`std::io::ErrorKind`, such as `PermissionDenied`. The file has no nodes, and no
+lane in `project_metadata` keeps a row for it. A full index, a migration rebuild
+and a sync write the same row for the same failure. The stamp never matches, so
+every sync reads the file again: once the read succeeds the row is replaced
+like any changed file's, and while it fails the same way the sync keeps the row.
+A path that names no regular file any more gets no row, as a deleted file gets
+none ([`cli.md`](cli.md#source-files-the-index-cannot-read)).
 
 Migration 8 deliberately does not read source to backfill `generated`; older rows
 remain zero until re-extraction. Readers combine the stored flag with compatible
