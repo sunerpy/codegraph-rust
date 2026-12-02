@@ -362,8 +362,8 @@ back, so the `file` `src/a\u{000A}b.ts` names `src/a<LF>b.ts`: the `file` of
 `codegraph_node`, `codegraph_callers`, `codegraph_callees` and
 `codegraph_impact`, the `path` and `pattern` of `codegraph_files`, and a path in
 a `codegraph_explore` query. Read with its `\` as a separator, the same argument
-names `src/a/u{000A}b.ts`; where that file is stored too, the answer lists both
-files.
+names `src/a/u{000A}b.ts`; where that file is stored too, the argument is
+ambiguous and the answer lists both files.
 
 ---
 
