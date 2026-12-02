@@ -1624,10 +1624,31 @@ fn cmd_init(
     // initialized, no agent config is written there, and on Windows a network
     // path is refused before anything asks the share.
     guard_indexable_root(&project)?;
+    // A `building` index is either being rebuilt by another process now, which
+    // this init would only wait 30 s for and then fail, or what a build that
+    // did not finish left behind, which this init rebuilds.
+    let unfinished = match probe_building_index(&index_paths(&project)?) {
+        Ok(BuildingProbe::Running) => bail!(
+            "another process is rebuilding the CodeGraph index in {}; wait for it to finish or \
+             try again later",
+            project.display()
+        ),
+        Ok(BuildingProbe::Unfinished) => true,
+        // A lease error other than the timeout (an index without its permanent
+        // lock, for one) is the rebuild's to report: it takes the lease with
+        // the same checks and refuses with its own words.
+        Ok(BuildingProbe::NotBuilding) | Err(_) => false,
+    };
     if explicit_init_observes_readable_current(&project)? {
         println!("Already initialized in {}", project.display());
         println!("Use \"codegraph index\" to re-index or \"codegraph sync\" to update");
         return installer::run_install_local_targets(project, target);
+    }
+    if unfinished {
+        eprintln!(
+            "The previous index build in {} did not finish; rebuilding the index",
+            project.display()
+        );
     }
     // The rebuild layer creates the current root and its permanent lock under the
     // one outer exclusive lease; pre-creating it here would produce a lockless
@@ -9311,6 +9332,176 @@ fn explicit_init_observes_readable_current(project: &Path) -> Result<bool> {
             },
         ) => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// What [`probe_building_index`] finds. It only observes: the caller decides
+/// what to say and how the command exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildingProbe {
+    /// The state is not `building`, or it stopped being `building` before the
+    /// probe held the lease.
+    NotBuilding,
+    /// Another process holds the lease exclusively: a build is running there.
+    Running,
+    /// No process holds the lease and the state is still `building`: the build
+    /// that published it ended without finishing.
+    Unfinished,
+}
+
+/// Tell a running build from one that ended without finishing, at once rather
+/// than after a writer's 30 s lease wait, with the bounded shared lease
+/// `status` and `unlock` take ([`STATUS_LEASE_TIMEOUT`]). A state other than
+/// `building` answers [`BuildingProbe::NotBuilding`] without opening the lock.
+/// A lease error other than the timeout, such as `LockNotFound` for an index
+/// without its permanent lock, is returned for the caller to judge.
+fn probe_building_index(
+    paths: &codegraph_core::IndexPaths,
+) -> Result<BuildingProbe, codegraph_store::IndexLeaseError> {
+    probe_building_index_with(paths, || {
+        matches!(
+            Store::extraction_status(paths),
+            ExtractionStatus::Building { .. }
+        )
+    })
+}
+
+/// [`probe_building_index`] with the state read given: `building` says
+/// whether the index state is `building` now.
+fn probe_building_index_with(
+    paths: &codegraph_core::IndexPaths,
+    building: impl Fn() -> bool,
+) -> Result<BuildingProbe, codegraph_store::IndexLeaseError> {
+    if !building() {
+        return Ok(BuildingProbe::NotBuilding);
+    }
+    let _lease = match IndexLease::acquire_shared_existing(
+        paths,
+        std::time::Instant::now() + STATUS_LEASE_TIMEOUT,
+        || false,
+    ) {
+        Ok(lease) => lease,
+        // A holder that is not building may have published another state by
+        // now, as an `uninit` or a build that just finished does before it
+        // lets the lease go: only a state still `building` is a running build.
+        Err(codegraph_store::IndexLeaseError::TimedOut { .. }) => {
+            return Ok(if building() {
+                BuildingProbe::Running
+            } else {
+                BuildingProbe::NotBuilding
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    // Read again while the shared lease is held, so no writer publishes under
+    // this read.
+    Ok(if building() {
+        BuildingProbe::Unfinished
+    } else {
+        BuildingProbe::NotBuilding
+    })
+}
+
+#[cfg(test)]
+mod building_probe_tests {
+    use super::{BuildingProbe, probe_building_index, probe_building_index_with};
+    use codegraph_core::IndexPaths;
+    use codegraph_store::{IndexLease, IndexLeaseError, StatePhase, publish_index_state};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    const LEASE_WAIT: Duration = Duration::from_secs(10);
+
+    /// A new project folder and its default index paths.
+    fn project(label: &str) -> (PathBuf, IndexPaths) {
+        let root = std::env::temp_dir().join(format!(
+            "codegraph-cli-building-probe-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = IndexPaths::resolve(&root, None).unwrap();
+        (root, paths)
+    }
+
+    /// Create the index, publish `building` and keep the exclusive lease.
+    fn start_building(paths: &IndexPaths) -> IndexLease {
+        let lease = IndexLease::create_exclusive(paths, Instant::now() + LEASE_WAIT, || false)
+            .expect("create the index");
+        publish_index_state(paths, &lease, StatePhase::Building).expect("publish building");
+        lease
+    }
+
+    #[test]
+    fn a_running_build_is_told_from_one_that_did_not_finish() {
+        let (root, paths) = project("states");
+        assert_eq!(
+            probe_building_index(&paths).unwrap(),
+            BuildingProbe::NotBuilding
+        );
+        assert!(!paths.current_root().exists(), "the probe creates nothing");
+
+        let lease = start_building(&paths);
+        let started = Instant::now();
+        assert_eq!(
+            probe_building_index(&paths).unwrap(),
+            BuildingProbe::Running
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the probe waits 100 ms"
+        );
+        drop(lease);
+        assert_eq!(
+            probe_building_index(&paths).unwrap(),
+            BuildingProbe::Unfinished
+        );
+
+        // Another state answers without the lock: a writer still holds it here.
+        let lease =
+            IndexLease::acquire_exclusive_existing(&paths, Instant::now() + LEASE_WAIT, || false)
+                .expect("take the lease again");
+        publish_index_state(&paths, &lease, StatePhase::Current).expect("publish current");
+        assert_eq!(
+            probe_building_index(&paths).unwrap(),
+            BuildingProbe::NotBuilding
+        );
+        drop(lease);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A lease still held after the state left `building` is no running
+    /// build: the next `init` takes the usual way and waits for the lease.
+    #[test]
+    fn a_held_lease_is_no_running_build_once_the_state_left_building() {
+        let (root, paths) = project("left-building");
+        let lease = start_building(&paths);
+        // `building` at the first read only, as when the holder publishes
+        // `uninitialized` or `current` and keeps the lease a while longer.
+        let reads = std::cell::Cell::new(0);
+        let probe = probe_building_index_with(&paths, || {
+            reads.set(reads.get() + 1);
+            reads.get() == 1
+        });
+        assert_eq!(probe.unwrap(), BuildingProbe::NotBuilding);
+        assert_eq!(reads.get(), 2, "the state is read again after the wait");
+        drop(lease);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_building_index_without_its_lock_is_left_to_the_caller() {
+        let (root, paths) = project("lockless");
+        drop(start_building(&paths));
+        std::fs::remove_file(paths.permanent_lock()).unwrap();
+        assert!(matches!(
+            probe_building_index(&paths),
+            Err(IndexLeaseError::LockNotFound { .. })
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 

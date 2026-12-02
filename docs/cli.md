@@ -1920,6 +1920,28 @@ tracked file that turns into one leaves the index. Bytes that are not valid
 UTF-8 are decoded with U+FFFD replacements, so a Latin-1 or binary source file
 is indexed like any other instead of failing the run.
 
+### An index whose last build did not finish
+
+A build that stops before it finishes, because it was killed or failed, leaves
+the index `building`: `status` reports that state, and the reads and MCP tools
+refuse the index. `codegraph init`, and the `init` step of
+`codegraph install --init`, first check, as `status` does, whether another
+process holds the index lock:
+
+- If one does and the index is still `building` when the check gives up, after
+  100 ms, that process is rebuilding the index. `init` changes nothing and exits
+  1 at once with
+  `another process is rebuilding the CodeGraph index in <project>; wait for it to finish or try again later`.
+  When the holder has published another state by then, as `uninit` and a build
+  that just finished do before they let the lock go, `init` waits for the lock
+  as usual.
+- If none does, the build that left the state ended without finishing. `init`
+  prints `The previous index build in <project> did not finish; rebuilding the index`
+  on stderr, then rebuilds the index as a first `init` does.
+
+An index left `building` without its permanent lock cannot be checked this
+way: `init` refuses it with a message that says to run `codegraph status`.
+
 ### After `uninit --force`
 
 `uninit --force` deletes the database and leaves `.codegraph/` holding its
@@ -1929,7 +1951,9 @@ an MCP session and the daemon refuse it. `codegraph init` rebuilds it and then
 removes the tombstone. Until that `init` finishes, every other rebuild refuses
 the index, even one an interrupted `init` left `building`, because only `init`
 removes the tombstone; `status` and the read errors name `codegraph init` as the
-recovery then.
+recovery then. A `sync`, a watcher or a catch-up refuses such an index before
+it runs git or reads the project, so it holds the index lock only for that
+check, and an `init` started meanwhile rebuilds the index.
 
 ### An index a newer CodeGraph wrote
 

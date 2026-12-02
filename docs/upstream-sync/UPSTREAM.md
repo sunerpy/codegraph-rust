@@ -294,6 +294,28 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-02 — `fd2c36b3` (#3336) PORTED: `init` says when a build is running elsewhere or did not finish
+
+The v1.6.4 audit recorded `fd2c36b3` (#3336, row 255) as `PARTIAL`. The Rust
+`init` already rebuilt an index whose last build did not finish, so upstream's
+misleading "Already initialized" could not occur, but it had no answer for a
+build running in another process: it waited 30 s for the index lock and then
+failed with a lock timeout. This change ports both answers in the shape of the
+Rust lifecycle. Row 255 is `PORT` from here on. It is on the branch and
+unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `fd2c36b3` build running elsewhere | **PORT** (was `PARTIAL`) | `readLastIndexRun` (`src/bin/codegraph.ts`) tells a rebuild that another process runs (a live `rebuild.pid`) from a run that died; `runInit` then answers "Already initialized" and `An index rebuild ("codegraph index") is running in another process.` | `probe_building_index` (`crates/codegraph-cli/src/main.rs`) takes the shared index lease of a `building` index within `status`'s bound (`STATUS_LEASE_TIMEOUT`); a lease held by another process is `BuildingProbe::Running`, and `cmd_init`, which `install --init` runs too, exits 1 at once with `another process is rebuilding the CodeGraph index in <project>; wait for it to finish or try again later` | exit status and stderr only; no graph or schema change | `crates/codegraph-cli/tests/c_early_index/init_lifecycle.rs` (`init_answers_at_once_while_another_process_rebuilds_the_index`, `install_init_answers_at_once_while_another_process_rebuilds_the_index`); `building_probe_tests` in the `codegraph` binary |
+| `fd2c36b3` run that did not finish | **PORT** | for an `indexing` state with no rebuild running, and for `partial` and `failed`, `init` says the index is incomplete with the sentence `status` prints, drops the sync hint and does not rebuild | a free lease over a `building` state is `BuildingProbe::Unfinished`: `init` prints `The previous index build in <project> did not finish; rebuilding the index` on stderr and rebuilds the index, as it already did; Rust has no separate partial or failed state, since a failed build stays `building` | one stderr line | `init_lifecycle.rs` (`init_after_a_killed_init_says_the_previous_build_did_not_finish_and_rebuilds`, Unix only) |
+
+Upstream's `init` reports either case and exits 0 without building. The Rust
+`init` makes the index usable or fails: it rebuilds an index whose build did not
+finish, and while a build runs elsewhere it can do neither, so it exits 1 and
+changes nothing. A `building` index without its permanent lock is refused as
+before. The lease check is the one `status` and `unlock` make
+([`cli.md`](../cli.md#an-index-whose-last-build-did-not-finish)).
+
 ### 2026-12-02 — `5e0c42cb` (#2929) and `e7c9ffd0` (#3012) PORTED: no entry point opens a sensitive folder as a project; `init`, `index`, `sync` and the prompt hook KEEP-RUST
 
 The v1.6.4 audit recorded `5e0c42cb` (#2929, row 66) as `PARTIAL`, because only
