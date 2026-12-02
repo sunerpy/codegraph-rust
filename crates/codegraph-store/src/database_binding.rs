@@ -833,4 +833,73 @@ mod tests {
             assert_eq!(slot_bytes(&paths), slots, "{case}: the sync changed a slot");
         }
     }
+
+    /// A database the namespace did not publish that a newer codegraph wrote
+    /// is refused as the newer codegraph's, not as `Replaced`: the rebuild
+    /// that replaces a replaced database refuses it (OD-19), so a sync would
+    /// not recover it. A read, `status` and a sync give that refusal, which
+    /// offers `uninit --force`, under a bound slot and under an unbound one
+    /// whose database lost its stamp, and change nothing; `uninit --force`
+    /// then discards it, as it discards any replaced database.
+    #[test]
+    fn a_replaced_database_a_newer_codegraph_wrote_is_refused_as_newer() {
+        let newer = crate::migrations::CURRENT_SCHEMA_VERSION + 1;
+        let (_home, paths) = indexed("newer-home");
+        let (_other, other) = indexed("newer-other");
+        alter_database(
+            &other,
+            &format!(
+                "INSERT INTO schema_versions (version, applied_at, description) \
+                 VALUES ({newer}, 0, 'newer');"
+            ),
+        );
+        let staged = paths.current_db().with_file_name(".swap.tmp");
+        std::fs::copy(other.current_db(), &staged).expect("stage the other database");
+        std::fs::rename(&staged, paths.current_db()).expect("rename it over this one's");
+        let bytes = || (std::fs::read(paths.current_db()).ok(), slot_bytes(&paths));
+
+        for case in ["bound", "unbound, without its stamp"] {
+            if case != "bound" {
+                alter_database(
+                    &paths,
+                    &format!(
+                        "DELETE FROM project_metadata WHERE key = '{EXTRACTION_VERSION_KEY}';"
+                    ),
+                );
+                rewrite_binding(&paths, "");
+            }
+            let before = bytes();
+            let refused_as_newer = |what: &str, error: StoreError| {
+                assert!(
+                    matches!(
+                        error,
+                        StoreError::FutureSchema { found, discard_with_uninit: true, .. }
+                            if found == newer
+                    ),
+                    "{case}: {what}: {error:?}"
+                );
+            };
+            refused_as_newer(
+                "a read",
+                Store::open_for_read(&paths, deadline(), || false)
+                    .expect_err("a newer codegraph's database is not served"),
+            );
+            match Store::open_for_status(&paths, deadline(), || false) {
+                Err(error) => refused_as_newer("status", error),
+                Ok(status) => panic!("{case}: status reports {:?}", status.status),
+            }
+            refused_as_newer(
+                "a sync",
+                Store::open_for_write(
+                    &paths,
+                    exclusive(&paths),
+                    StoreWritePurpose::IncrementalSync,
+                )
+                .expect_err("a sync does not rebuild a newer codegraph's database"),
+            );
+            assert!(bytes() == before, "{case}: a refusal changed the index");
+        }
+        uninit_index(&paths, deadline(), || false).expect("uninit discards it");
+        assert!(!paths.current_db().exists());
+    }
 }

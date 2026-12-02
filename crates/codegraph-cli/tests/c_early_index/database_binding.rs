@@ -13,7 +13,9 @@
 //! `codegraph sync` (or `init`) rebuilds the index from the project's own
 //! files. A slot written before bindings existed has none; it is served, and
 //! the first sync binds it without leaving an unbound slot that would serve a
-//! database swapped in later.
+//! database swapped in later. A database a newer CodeGraph wrote is reported
+//! as that instead, since the rebuild would refuse it, and neither a sync nor
+//! a starting daemon runs git or reads the project before refusing it.
 //!
 //! Projects A and B each hold one file, `src/shared.ts`, with the same length
 //! and modification time and a different function. A sync that trusted the
@@ -22,8 +24,9 @@
 //! an output: `search` repeats the query in every answer, so the name proves
 //! nothing. Every run keeps the MCP registries inside the test's own directory
 //! and disables the daemon and the watcher, except the cold sessions of the
-//! last two tests: they run in the default daemon mode, and each test stops any
-//! daemon its session started.
+//! two daemon-mode tests, which run in the default daemon mode, each test
+//! stopping any daemon its session started, and the foreground daemon the last
+//! test runs with the watcher off.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -1379,6 +1382,370 @@ fn a_daemon_whose_rebuild_fails_still_refuses_the_replaced_database() {
         problems.push(
             "a failed rebuild must leave the database and the state slots as they were".to_string(),
         );
+    }
+    assert_no_problems(&problems);
+}
+
+// ---- A database a newer CodeGraph wrote ------------------------------------
+
+/// The schema a newer CodeGraph records: one past this binary's.
+const NEWER_SCHEMA: i64 = codegraph_store::migrations::CURRENT_SCHEMA_VERSION + 1;
+
+/// Records schema [`NEWER_SCHEMA`] in `project`'s own database, as a newer
+/// CodeGraph's migration does. Closing the connection folds the write into the
+/// main file and removes the sidecars.
+fn record_newer_schema(project: &Path) {
+    let connection = rusqlite::Connection::open(index_paths(project).current_db())
+        .expect("open the index database");
+    connection
+        .execute(
+            "INSERT INTO schema_versions (version, applied_at, description) VALUES (?1, 0, 'newer')",
+            [NEWER_SCHEMA],
+        )
+        .expect("record a newer schema");
+    connection.close().expect("close the index database");
+    assert_no_sidecars(project);
+}
+
+/// Rewrites `project`'s authoritative state slot as the extraction version
+/// before this binary's published it, under the checksum of that record, and
+/// removes the other slot: the index is `outdated`, which a sync and a
+/// starting daemon migrate from the project's files.
+fn make_outdated(project: &Path) {
+    let paths = index_paths(project);
+    let slot = authoritative_slot(project);
+    let record = &slot.record;
+    let built = codegraph_store::CURRENT_EXTRACTION_VERSION - 1;
+    let checksum = codegraph_store::checksum_hex(
+        record.sequence,
+        record.storage_protocol,
+        built,
+        "current",
+        &record.project_identity,
+    );
+    let outdated = format!(
+        "{{\"sequence\":{},\"storageProtocol\":{},\"extractionVersion\":{built},\
+         \"phase\":\"current\",\"projectIdentity\":\"{}\",\"checksum\":\"{checksum}\"}}",
+        record.sequence, record.storage_protocol, record.project_identity
+    );
+    fs::write(&slot.path, outdated).expect("rewrite the state slot");
+    for other in paths.state_slots() {
+        if other != slot.path {
+            let _ = fs::remove_file(other);
+        }
+    }
+    assert_eq!(
+        classify(&paths).status(),
+        &ExtractionStatus::Outdated { built }
+    );
+}
+
+/// What a refusal of a newer CodeGraph's database misses: it serves nothing of
+/// project B, names the newer schema and offers `uninit --force`, which
+/// discards the index, and does not name `codegraph sync`, whose rebuild
+/// refuses that database too.
+fn newer_faults(text: &str) -> Vec<&'static str> {
+    let mut faults = Vec::new();
+    if text.contains(SWAP_SIGIL) {
+        faults.push("serves project B's function");
+    }
+    if !text.contains(&format!("schema {NEWER_SCHEMA}")) {
+        faults.push("does not name the newer schema");
+    }
+    if !text.contains("uninit --force") {
+        faults.push("does not offer `uninit --force`");
+    }
+    if text.contains(RECOVERY) {
+        faults.push("names `codegraph sync`, whose rebuild refuses the database");
+    }
+    faults
+}
+
+/// `status --json` of a newer CodeGraph's index: `current`, not initialized,
+/// and a detail that names the versions and the recovery that works.
+fn reported_as_newer(run: &Run) -> Option<String> {
+    let mut faults = Vec::new();
+    match run.json() {
+        Some(status) if run.ok => {
+            if status["extractionStatus"] != "current" {
+                faults.push(format!(
+                    "extractionStatus is {}",
+                    status["extractionStatus"]
+                ));
+            }
+            if status["initialized"].as_bool() != Some(false) {
+                faults.push(format!("initialized is {}", status["initialized"]));
+            }
+            let detail = status["extractionStatusDetail"]
+                .as_str()
+                .unwrap_or_default();
+            faults.extend(
+                newer_faults(detail)
+                    .into_iter()
+                    .map(|fault| format!("extractionStatusDetail {fault}")),
+            );
+        }
+        _ => faults.push("prints no status document".to_string()),
+    }
+    let faults: Vec<&str> = faults.iter().map(String::as_str).collect();
+    problem(&run.what, &faults, &run.report())
+}
+
+/// Project B's database, which a newer CodeGraph wrote, renamed over project
+/// A's. It is not the database A's slot published, but it is not reported as
+/// replaced: the rebuild `codegraph sync` would run refuses it. `status`, in
+/// JSON and as text, `search` and MCP `codegraph_status` report the newer
+/// schema and `uninit --force` instead, and change no byte; `uninit --force`
+/// followed by `init` gives A its own index back.
+#[test]
+fn a_replaced_database_a_newer_codegraph_wrote_is_reported_as_newer() {
+    let sandbox = Sandbox::new("newer-status");
+    let (a, b) = two_projects(&sandbox);
+    record_newer_schema(&b);
+    swap_database(&b, &a);
+    let before = namespace_bytes(&a);
+
+    let mut problems = Vec::new();
+    problems.extend(reported_as_newer(&lifecycle(
+        &sandbox,
+        "status",
+        &a,
+        &["--json"],
+    )));
+    let text = lifecycle(&sandbox, "status", &a, &[]);
+    let mut faults = newer_faults(&text.stdout);
+    if !text.ok {
+        faults.push("exits non-zero");
+    }
+    problems.extend(problem(&text.what, &faults, &text.report()));
+    let read = search(&sandbox, SWAP_SYMBOL, &a);
+    let mut faults = newer_faults(&format!("{}{}", read.stdout, read.stderr));
+    if read.ok {
+        faults.push("exits 0");
+    }
+    problems.extend(problem(&read.what, &faults, &read.report()));
+    let mut mcp = McpSession::start(&sandbox);
+    let answer = mcp.call("codegraph_status", json!({ "projectPath": path_str(&a) }));
+    mcp.finish();
+    problems.extend(problem(
+        "MCP codegraph_status",
+        &newer_faults(&answer),
+        &answer,
+    ));
+    if namespace_bytes(&a) != before {
+        problems.push("a refusal changed the database or a state slot".to_string());
+    }
+
+    let uninit = lifecycle(&sandbox, "uninit", &a, &["--force"]);
+    let init = lifecycle(&sandbox, "init", &a, &[]);
+    if uninit.ok && init.ok {
+        problems.extend(reported_as_current(&lifecycle(
+            &sandbox,
+            "status",
+            &a,
+            &["--json"],
+        )));
+        problems.extend(serves_home(&search(&sandbox, HOME_SYMBOL, &a)));
+    } else {
+        problems.push(format!(
+            "`uninit --force` and then `init` must rebuild the index:\n{}\n{}",
+            uninit.report(),
+            init.report()
+        ));
+    }
+    assert_no_problems(&problems);
+}
+
+/// The name of the source directory [`LockedDir`] locks.
+#[cfg(unix)]
+const LOCKED_DIR: &str = "qzlockedsources";
+
+/// A `git` first on `PATH` that appends each call's arguments to `calls` and
+/// fails, so a run shows whether it asked git anything. Returns that `PATH`.
+#[cfg(unix)]
+fn counting_git(sandbox: &Sandbox, calls: &Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = sandbox.scratch("git-bin");
+    fs::create_dir_all(&dir).expect("create the git directory");
+    let git = dir.join("git");
+    fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 128\n",
+            calls.display()
+        ),
+    )
+    .expect("write the counting git");
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).expect("make it executable");
+    // Another thread of this test binary may fork while the script is still
+    // open for writing, and running it meanwhile fails with ETXTBSY. Once one
+    // run succeeded no writer is left; that run's line is not a call.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match Command::new(&git).stdin(Stdio::null()).status() {
+            Ok(_) => break,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("cannot run {}: {error}", git.display()),
+        }
+    }
+    fs::remove_file(calls).expect("forget the trial run");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&path)))
+        .expect("join PATH")
+}
+
+/// A directory of a project's sources that no one may list, so a scan of the
+/// project fails naming it. Root lists it anyway, which `effective` records.
+/// Dropping it lets the sandbox remove it.
+#[cfg(unix)]
+struct LockedDir {
+    path: PathBuf,
+    effective: bool,
+}
+
+#[cfg(unix)]
+impl LockedDir {
+    fn new(project: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = project.join("src").join(LOCKED_DIR);
+        fs::create_dir_all(&path).expect("create the locked directory");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("lock it");
+        let effective = fs::read_dir(&path).is_err();
+        Self { path, effective }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LockedDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Runs `command` with its output in files, so no full pipe stalls it, and
+/// kills it when it has not exited within [`WAIT`].
+fn bounded(sandbox: &Sandbox, mut command: Command, what: String) -> Run {
+    let (stdout, stderr) = (sandbox.scratch("stdout"), sandbox.scratch("stderr"));
+    let mut child = command
+        .stdout(fs::File::create(&stdout).expect("create the stdout file"))
+        .stderr(fs::File::create(&stderr).expect("create the stderr file"))
+        .spawn()
+        .expect("spawn codegraph");
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll codegraph") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stderr = fs::read_to_string(&stderr).unwrap_or_default();
+    if status.is_none() {
+        stderr.push_str(&format!("\n(killed: still running after {WAIT:?})"));
+    }
+    Run {
+        what,
+        stdout: fs::read_to_string(&stdout).unwrap_or_default(),
+        stderr,
+        ok: status.is_some_and(|status| status.success()),
+    }
+}
+
+/// A sync and a starting daemon refuse a database a newer CodeGraph wrote
+/// before they run git or read a file of the project, as the rebuild they
+/// would start refuses it: project B's renamed over project A's current index,
+/// which both rebuild as replaced, and A's own under an outdated slot, which
+/// both migrate. The daemon runs in the foreground, as a session starts it.
+/// Each run fails naming the newer schema and `uninit --force`, the daemon
+/// claims no record, and the database and the state slots keep their bytes.
+/// On Unix a `git` first on `PATH` records every call, and a source directory
+/// no one may list makes a scan of A fail naming it.
+#[test]
+fn a_newer_schema_is_refused_before_a_rebuild_reads_the_project() {
+    let mut problems = Vec::new();
+    for case in ["replaced", "outdated"] {
+        let sandbox = Sandbox::new(&format!("newer-{case}"));
+        let (a, b) = two_projects(&sandbox);
+        if case == "replaced" {
+            record_newer_schema(&b);
+            swap_database(&b, &a);
+        } else {
+            record_newer_schema(&a);
+            make_outdated(&a);
+        }
+        let record = codegraph_daemon::daemon_pid_path(&a).expect("the daemon record's path");
+        let before = namespace_bytes(&a);
+        #[cfg(unix)]
+        let calls = sandbox.scratch("git-calls");
+        #[cfg(unix)]
+        let path = counting_git(&sandbox, &calls);
+        #[cfg(unix)]
+        let locked = LockedDir::new(&a);
+
+        for runs in ["sync", "daemon"] {
+            let mut command = codegraph(&sandbox);
+            if runs == "sync" {
+                command.arg("sync").arg(&a);
+            } else {
+                command
+                    .args(["serve", "--mcp", "--path"])
+                    .arg(&a)
+                    .env_remove("CODEGRAPH_NO_DAEMON")
+                    .env("CODEGRAPH_DAEMON_INTERNAL", "1")
+                    .env("CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS", "5000");
+            }
+            #[cfg(unix)]
+            command.env("PATH", &path);
+            let run = bounded(&sandbox, command, format!("{case}: the {runs}"));
+            let output = format!(
+                "{}{}{}",
+                run.stdout,
+                run.stderr,
+                fs::read_to_string(index_paths(&a).daemon_log()).unwrap_or_default()
+            );
+            let mut faults: Vec<String> = newer_faults(&output)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if run.ok {
+                faults.push("exits 0".to_string());
+            }
+            #[cfg(unix)]
+            {
+                let asked = fs::read_to_string(&calls).unwrap_or_default();
+                if !asked.is_empty() {
+                    faults.push(format!(
+                        "runs git: {}",
+                        asked.trim_end().replace('\n', " | ")
+                    ));
+                }
+                let _ = fs::remove_file(&calls);
+                if locked.effective && output.contains(LOCKED_DIR) {
+                    faults.push(format!(
+                        "scans the project, reading {}",
+                        locked.path.display()
+                    ));
+                }
+            }
+            if namespace_bytes(&a) != before {
+                faults.push("changes the database or a state slot".to_string());
+            }
+            if fs::symlink_metadata(&record).is_ok() {
+                faults.push("leaves a daemon record".to_string());
+            }
+            let faults: Vec<&str> = faults.iter().map(String::as_str).collect();
+            problems.extend(problem(&run.what, &faults, &run.report()));
+        }
     }
     assert_no_problems(&problems);
 }
