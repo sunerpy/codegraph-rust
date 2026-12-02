@@ -82,7 +82,7 @@ pub use writer_lock::{
     WRITER_SLOT_CHECK_INTERVAL, WriterAcquireResult, WriterLockGuard, WriterLockInfo, WriterSlot,
     WriterSlotKeeper, WriterSlotMonitor, clear_stale_writer_lock, decode_writer_lock_info,
     monitor_writer_slot, read_writer_lock, try_acquire_writer_lock, writer_lock_held_message,
-    writer_pid_path,
+    writer_pid_path, writer_slot_free,
 };
 
 use crate::lock::{cleanup_owned_lock, cleanup_owned_rendezvous, rewrite_lock_socket_path};
@@ -510,6 +510,23 @@ pub fn probe_rendezvous(socket_path: &Path) -> RendezvousProbe {
 /// `socket_path` now: [`probe_rendezvous`] found [`RendezvousProbe::Accepts`].
 pub fn rendezvous_accepts(socket_path: &Path) -> bool {
     probe_rendezvous(socket_path) == RendezvousProbe::Accepts
+}
+
+/// Whether no process listens at any of `project_root`'s rendezvous
+/// candidates (on Unix the in-root and the tmp socket, on Windows the pipe):
+/// each one has no entry, or refuses or finds nothing on a connect. Anything
+/// that accepts a connection counts, whether or not it would prove to be this
+/// user's daemon, and so does any error. A project whose candidates cannot be
+/// resolved may have a listener, so the answer is `false`.
+#[must_use]
+pub fn nobody_listens(project_root: &Path) -> bool {
+    daemon_socket_path(project_root)
+        .and_then(|preferred| socket_candidate_chain(project_root, preferred))
+        .is_ok_and(|candidates| {
+            candidates
+                .iter()
+                .all(|candidate| transport::nobody_listens_at(candidate))
+        })
 }
 
 pub fn attach_to_daemon(socket_path: &Path) -> Result<DaemonClient> {
@@ -1602,6 +1619,38 @@ mod tests {
             let _ = fs::remove_file(stale);
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Nobody listens for a project while each candidate has no entry or
+    /// refuses a connection; a listener at any one of them, the tmp one here,
+    /// counts. The project sits under `/tmp`, so both candidates exist
+    /// wherever `TMPDIR` points.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_listens_for_a_project_until_any_candidate_listens() {
+        let root = Path::new("/tmp").join(format!(
+            "cg-nobody-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        create_rendezvous_dir(&root);
+        let (in_root, tmp) = in_root_and_tmp_candidates(&root);
+        let none = nobody_listens(&root);
+        drop(std::os::unix::net::UnixListener::bind(&in_root).unwrap());
+        let dead = nobody_listens(&root);
+        let listener = std::os::unix::net::UnixListener::bind(&tmp).unwrap();
+        let listened = !nobody_listens(&root);
+        drop(listener);
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_dir_all(&root);
+        assert!(none, "no candidate has an entry");
+        assert!(dead, "a socket nobody listens on");
+        assert!(listened, "a listener at the tmp candidate was missed");
     }
 
     #[test]

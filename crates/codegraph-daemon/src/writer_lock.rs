@@ -245,33 +245,70 @@ pub fn read_writer_lock(project_root: &Path) -> Option<WriterLockInfo> {
     }
 }
 
-/// Whether a live writer holds the project's writer slot now: another handle
-/// holds the kernel lock of `writer.pid`. The entry is opened read-only as
-/// itself, never through a link and without waiting on what it is, and is
-/// never created. A missing entry, one that is no regular file, or one that
-/// cannot be opened or locked shows no holder. Finding the slot free takes the
-/// lock for a moment, as [`read_writer_lock`] does.
-pub(crate) fn writer_slot_held(project_root: &Path) -> bool {
+/// What taking the lock of a project's `writer.pid` for a moment showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotLock {
+    /// There is no `writer.pid`, so nothing holds it.
+    Missing,
+    /// `writer.pid` is a regular file whose lock was free: it was taken and
+    /// let go at once.
+    Free,
+    /// Another handle holds the lock of `writer.pid`.
+    Held,
+    /// `writer.pid` is no regular file, or it could not be opened or locked.
+    Unknown,
+}
+
+/// Take the lock of `project_root`'s `writer.pid` for a moment, as
+/// [`read_writer_lock`] does. The entry is opened read-only as itself, never
+/// through a link and without waiting on what it is, and is never created.
+fn probe_writer_slot(project_root: &Path) -> SlotLock {
     let Ok(path) = writer_pid_path(project_root) else {
-        return false;
+        return SlotLock::Unknown;
     };
-    if !fs::symlink_metadata(&path).is_ok_and(|entry| is_plain_file(&entry)) {
-        return false;
+    match fs::symlink_metadata(&path) {
+        Ok(entry) if is_plain_file(&entry) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return SlotLock::Missing,
+        _ => return SlotLock::Unknown,
     }
-    let Ok(file) = open_entry_read_only(&path) else {
-        return false;
+    let file = match open_entry_read_only(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return SlotLock::Missing,
+        Err(_) => return SlotLock::Unknown,
     };
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return false;
+        return SlotLock::Unknown;
     }
     match file.try_lock() {
         Ok(()) => {
             let _ = file.unlock();
-            false
+            SlotLock::Free
         }
-        Err(std::fs::TryLockError::WouldBlock) => true,
-        Err(std::fs::TryLockError::Error(_)) => false,
+        Err(std::fs::TryLockError::WouldBlock) => SlotLock::Held,
+        Err(std::fs::TryLockError::Error(_)) => SlotLock::Unknown,
     }
+}
+
+/// Whether a live writer holds the project's writer slot now: another handle
+/// holds the kernel lock of `writer.pid`. A missing entry, one that is no
+/// regular file, or one that cannot be opened or locked shows no holder.
+pub(crate) fn writer_slot_held(project_root: &Path) -> bool {
+    probe_writer_slot(project_root) == SlotLock::Held
+}
+
+/// Whether no process holds the project's writer slot, shown by taking the
+/// lock of `writer.pid` for a moment: there is no `writer.pid`, or it is a
+/// regular file whose lock was free. A held lock, an entry that is no regular
+/// file (a link is never followed), and one that cannot be opened or locked
+/// show nothing, so the answer is `false`. `writer.pid` is never created. A
+/// writer still holding a `writer.pid` that was replaced or removed after it
+/// took it is not seen here.
+#[must_use]
+pub fn writer_slot_free(project_root: &Path) -> bool {
+    matches!(
+        probe_writer_slot(project_root),
+        SlotLock::Missing | SlotLock::Free
+    )
 }
 
 /// Open the entry at `path` itself for reading: on Unix with `O_NOFOLLOW`, so
@@ -844,6 +881,50 @@ mod tests {
         match try_acquire_writer_lock(&root, "direct").unwrap() {
             WriterAcquireResult::Acquired(_) => {}
             other => panic!("asking left the slot locked: {other:?}"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The slot is free with no `writer.pid` (asking never creates one) and
+    /// with one nobody holds, and not while a writer holds it.
+    #[test]
+    fn a_slot_is_free_with_no_writer_pid_or_one_nobody_holds() {
+        let root = project("free");
+        let path = writer_pid_path(&root).unwrap();
+        assert!(writer_slot_free(&root), "nobody holds a missing writer.pid");
+        assert!(!path.exists(), "asking never creates writer.pid");
+
+        let guard = acquired(&root, "daemon");
+        assert!(!writer_slot_free(&root), "a live writer holds the slot");
+        drop(guard);
+        assert!(path.is_file(), "precondition: writer.pid stays");
+        assert!(writer_slot_free(&root), "a released slot is free");
+        match try_acquire_writer_lock(&root, "direct").unwrap() {
+            WriterAcquireResult::Acquired(_) => {}
+            other => panic!("asking left the slot locked: {other:?}"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An entry at `writer.pid` that is no regular file cannot be locked as
+    /// itself, so it never shows a free slot: a directory, and on Unix a link
+    /// (even to a file nobody holds) and a FIFO.
+    #[test]
+    fn a_writer_pid_that_is_no_regular_file_is_never_free() {
+        let root = project("free-not-file");
+        let path = writer_pid_path(&root).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!writer_slot_free(&root), "a directory showed a free slot");
+        fs::remove_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            let target = root.join("free-target");
+            fs::write(&target, b"").unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(!writer_slot_free(&root), "a link showed a free slot");
+            fs::remove_file(&path).unwrap();
+            crate::test_fifo::make_fifo(&path);
+            assert!(!writer_slot_free(&root), "a FIFO showed a free slot");
         }
         let _ = fs::remove_dir_all(root);
     }

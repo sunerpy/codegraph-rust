@@ -8,9 +8,7 @@
 //! [`connect_unchecked`]).
 
 use std::io;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -237,6 +235,62 @@ pub(crate) fn dead_socket_entry(path: &Path) -> bool {
         rustix::net::connect(&probe, &address),
         Err(rustix::io::Errno::CONNREFUSED)
     )
+}
+
+/// Whether no process listens at the rendezvous `path`: there is no entry
+/// there; the entry is neither a socket nor a link, and nothing listens at a
+/// file, a directory, a FIFO or a device; or a non-blocking connect to it,
+/// through a link as a client's goes, is refused or finds nothing. A connect
+/// that goes through (whoever accepts it), one that would wait on a full
+/// backlog, a permission error, a path too long for an address and any other
+/// error may be a listener's, so the answer is `false`; a probe that reaches a
+/// live daemon only opens a session it closes at once. Not seen here: a
+/// listener whose socket entry was replaced or removed, and on macOS one whose
+/// accept backlog is full, which refuses a connect there too.
+#[cfg(unix)]
+pub(crate) fn nobody_listens_at(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let file_type = match std::fs::symlink_metadata(path) {
+        Ok(entry) => entry.file_type(),
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    };
+    if !file_type.is_socket() && !file_type.is_symlink() {
+        return true;
+    }
+    let Ok(address) = rustix::net::SocketAddrUnix::new(path) else {
+        return false;
+    };
+    let Ok(probe) = nonblocking_stream_socket() else {
+        return false;
+    };
+    // A link to something that is no socket: refused on Linux, ENOTSOCK on
+    // the BSDs.
+    matches!(
+        rustix::net::connect(&probe, &address),
+        Err(rustix::io::Errno::CONNREFUSED | rustix::io::Errno::NOENT | rustix::io::Errno::NOTSOCK)
+    )
+}
+
+/// Whether no process listens at the rendezvous `path`, a bare pipe name: no
+/// pipe of that name exists. An open that succeeds (it is closed at once,
+/// without a byte sent), a pipe whose every instance is busy, a refused open
+/// and any other error may be a listener's, so the answer is `false`. The
+/// open never waits for a busy pipe.
+#[cfg(windows)]
+pub(crate) fn nobody_listens_at(path: &Path) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
+    let Ok(pipe) = Rendezvous::from_socket_path(path).pipe_path() else {
+        return false;
+    };
+    let Ok(pipe) = widestring::U16CString::from_str(pipe) else {
+        return false;
+    };
+    match pipe_client::open_once(&pipe) {
+        Ok(_) => false,
+        Err(error) => error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32),
+    }
 }
 
 /// A close-on-exec, non-blocking AF_UNIX stream socket for one probe.
@@ -500,25 +554,9 @@ mod pipe_client {
     pub(super) fn open(path: &U16CStr) -> io::Result<OwnedHandle> {
         let deadline = Instant::now() + BUSY_PIPE_WAIT;
         loop {
-            // SAFETY: an FFI call; `path` is NUL-terminated and outlives it.
-            let raw = unsafe {
-                CreateFileW(
-                    path.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    null_mut(),
-                    OPEN_EXISTING,
-                    FLAGS,
-                    null_mut(),
-                )
-            };
-            if raw != INVALID_HANDLE_VALUE {
-                // SAFETY: `CreateFileW` succeeded, so `raw` is a handle nobody else owns.
-                return Ok(unsafe { OwnedHandle::from_raw_handle(raw) });
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
-                return Err(error);
+            match open_once(path) {
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {}
+                opened => return opened,
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -539,6 +577,28 @@ mod pipe_client {
                 }
             }
         }
+    }
+
+    /// Open the client end of the pipe at `path` once, never waiting: a pipe
+    /// whose every instance is busy is `ERROR_PIPE_BUSY`.
+    pub(super) fn open_once(path: &U16CStr) -> io::Result<OwnedHandle> {
+        // SAFETY: an FFI call; `path` is NUL-terminated and outlives it.
+        let raw = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null_mut(),
+                OPEN_EXISTING,
+                FLAGS,
+                null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `CreateFileW` succeeded, so `raw` is a handle nobody else owns.
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
     }
 }
 
@@ -601,6 +661,80 @@ mod tests {
         assert!(!dead_socket_entry(&file), "a regular file is not a socket");
         assert!(!dead_socket_entry(&dir.join("missing.sock")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nobody listens where there is no entry, at a socket that refuses a
+    /// connection, at an entry that is no socket, or through a link to one of
+    /// those. A listening socket that never accepts, and a link to it, are
+    /// listened at.
+    #[test]
+    fn nobody_listens_only_where_a_connect_cannot_go_through() {
+        let dir = scratch("nobody");
+        assert!(nobody_listens_at(&dir.join("missing.sock")), "no entry");
+
+        let dead = dir.join("dead.sock");
+        drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+        assert!(nobody_listens_at(&dead), "a socket nobody listens on");
+        let file = dir.join("file.sock");
+        std::fs::write(&file, b"not a socket").unwrap();
+        assert!(nobody_listens_at(&file), "a regular file");
+        let folder = dir.join("folder.sock");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(nobody_listens_at(&folder), "a directory");
+        for (name, target) in [
+            ("dangling", dir.join("gone")),
+            ("to-dead", dead.clone()),
+            ("to-file", file.clone()),
+        ] {
+            let link = dir.join(format!("{name}.sock"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(nobody_listens_at(&link), "a link, {name}");
+        }
+
+        let live = dir.join("live.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
+        let to_live = dir.join("to-live.sock");
+        std::os::unix::fs::symlink(&live, &to_live).unwrap();
+        let at_socket = nobody_listens_at(&live);
+        let through_link = nobody_listens_at(&to_live);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!at_socket, "a listening socket was taken for nobody");
+        assert!(
+            !through_link,
+            "a link to a listening socket was taken for nobody"
+        );
+    }
+
+    /// On Linux a listener whose accept backlog is full makes a connect wait
+    /// (EAGAIN) rather than refuse, so it is still listened at.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_listener_with_a_full_backlog_is_listened_at_on_linux() {
+        let dir = scratch("full-backlog");
+        let path = dir.join("full.sock");
+        let address = rustix::net::SocketAddrUnix::new(&path).unwrap();
+        let listener = nonblocking_stream_socket().unwrap();
+        rustix::net::bind(&listener, &address).unwrap();
+        rustix::net::listen(&listener, 1).unwrap();
+        let mut waiting = Vec::new();
+        loop {
+            let client = nonblocking_stream_socket().unwrap();
+            match rustix::net::connect(&client, &address) {
+                Ok(()) => waiting.push(client),
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(other) => panic!("a connect to a listener that never accepts: {other}"),
+            }
+            assert!(waiting.len() < 64, "the backlog never filled");
+        }
+        let listened = !nobody_listens_at(&path);
+        drop(waiting);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            listened,
+            "a listener with a full backlog was taken for nobody"
+        );
     }
 
     /// A daemon socket admits only this user once bound: another user who can
@@ -835,6 +969,19 @@ mod windows_tests {
             vec![(ACCESS_ALLOWED_ACE_TYPE, me)],
             "the pipe's DACL allows this user and nobody else: {sddl}"
         );
+    }
+
+    /// Nobody listens at a pipe name no listener bound; a bound one is listened
+    /// at, and finding out never waits for the listener to accept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nobody_listens_only_at_a_pipe_nobody_bound() {
+        let rendezvous = scratch_pipe("nobody");
+        let name = rendezvous.socket_path.clone();
+        assert!(nobody_listens_at(&name), "a pipe nobody bound");
+        let listener = bind_tokio(&rendezvous).expect("bind the daemon pipe");
+        let listened = !nobody_listens_at(&name);
+        drop(listener);
+        assert!(listened, "a bound pipe was taken for nobody");
     }
 
     /// While a daemon listens at a pipe name, a second listener cannot bind it:

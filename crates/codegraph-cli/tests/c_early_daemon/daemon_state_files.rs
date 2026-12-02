@@ -1119,8 +1119,9 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
 /// dead pid, and a second daemon starts, or `codegraph sync` runs, before the
 /// live daemon publishes its record again: the test holds the daemon stopped
 /// meanwhile, the way a busy daemon misses its republishing tick. Neither
-/// removes the sidecars: `-shm` keeps its inode, and afterwards the open
-/// connection reads what the live daemon synced.
+/// removes the sidecars: `-shm` keeps its inode, afterwards the open
+/// connection reads what the live daemon synced, and once it closes the
+/// session finds the edit.
 #[cfg(unix)]
 #[rstest]
 #[case::second_daemon(Starter::SecondDaemon)]
@@ -1178,20 +1179,27 @@ fn startup_recovery_never_removes_sidecars_under_a_live_daemon(#[case] starter: 
         recorded_pid(&project)
     );
 
+    // A query refuses an index whose `-wal` another connection keeps (the
+    // read gate wants it free of sidecars), so the open connection reads the
+    // sync first and closes before the session queries.
     let edited = "stateFilesEditAfterRecovery";
     write_live_source(&project, edited);
-    session.wait_for_symbol(edited);
-    let seen: i64 = reader
-        .query_row(
-            "SELECT count(*) FROM nodes WHERE name = ?1",
-            [edited],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let synced = poll_until(EDIT_VISIBLE_WITHIN, || {
+        reader
+            .query_row(
+                "SELECT count(*) FROM nodes WHERE name = ?1",
+                [edited],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0
+    });
     assert!(
-        seen > 0,
+        synced,
         "the open connection does not read what the live daemon synced"
     );
+    drop(reader);
+    session.wait_for_symbol(edited);
     session.close();
 }
 

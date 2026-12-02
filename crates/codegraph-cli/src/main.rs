@@ -1615,21 +1615,32 @@ fn cmd_uninit(path: Option<PathBuf>, force: bool) -> Result<()> {
 /// of stalling behind a long-lived MCP reader's shared lease.
 const STALE_SIDECAR_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Whether this project's PREVIOUS rendezvous owner may still be running.
+/// Whether this project's PREVIOUS rendezvous owner, or another writer of the
+/// project, may still be running.
 ///
 /// Read-only by construction: unlike `clear_stale_daemon_lock`, which removes a
 /// stale record as a side effect, the startup gate must only OBSERVE the owner —
 /// the record is the single-instance exclusion `try_acquire_daemon_lock` claims
 /// moments later, so removing it here would open a double-start window.
 ///
-/// Not live only when no daemon of the project answers and the record is gone,
-/// or [`codegraph_daemon::daemon_owner`] proves it stale by its pid: dead, or
-/// running another program. Fail-closed otherwise: any entry that is not a
-/// decoded record (an unreadable, empty or invalid file, a link, a FIFO) is
+/// Not live only when all three hold: no process holds the writer slot
+/// (`writer.pid` is missing, or its lock is free); nothing listens at any of
+/// the project's rendezvous candidates (each is missing or refuses a
+/// connection; one that accepts counts, proven or not); and no daemon of the
+/// project answers while the record is gone, or
+/// [`codegraph_daemon::daemon_owner`] proves it stale by its pid: dead, or
+/// running another program. Fail-closed otherwise: a `writer.pid` that is no
+/// regular file or cannot be locked, and any record entry that is not a
+/// decoded record (an unreadable, empty or invalid file, a link, a FIFO), are
 /// reported as LIVE. An empty record is an in-flight `create_new` placeholder
 /// whose rename has not landed, exactly as the daemon lock layer already treats
 /// it; the start path removes the other kinds as stale and runs this gate again.
 fn previous_daemon_owner_may_be_live(project_root: &Path) -> bool {
+    if !codegraph_daemon::writer_slot_free(project_root)
+        || !codegraph_daemon::nobody_listens(project_root)
+    {
+        return true;
+    }
     match codegraph_daemon::daemon_owner(project_root) {
         Ok(codegraph_daemon::DaemonOwner::Absent) => false,
         Ok(codegraph_daemon::DaemonOwner::Stale(stale)) => {
@@ -1651,7 +1662,9 @@ fn previous_daemon_owner_may_be_live(project_root: &Path) -> bool {
 /// demands sidecar-freedom, and a namespace this repair cannot fix is still
 /// refused.
 ///
-/// Both guards must hold: the rendezvous owner is provably not alive AND the
+/// Both guards must hold: nothing of the project is provably left running (no
+/// writer holds its slot, nothing listens at its rendezvous candidates, and the
+/// previous owner is gone; see [`previous_daemon_owner_may_be_live`]) AND the
 /// exclusive lease is obtainable within a short bound, so a live daemon's or a
 /// live MCP reader's sidecars are never folded underneath them. A failure here is
 /// swallowed to a log line: recovery is opportunistic, and the authoritative
@@ -4924,6 +4937,130 @@ mod daemon_record_tests {
         std::fs::remove_file(&pid_path).unwrap();
         assert_eq!(unlock_daemon_record(&project).unwrap(), (false, None));
         let _ = std::fs::remove_dir_all(&project);
+    }
+
+    /// A pid no process can have.
+    const DEAD_PID: u32 = 4_000_000_000;
+
+    /// A project whose record names [`DEAD_PID`], as a crash or a pull leaves
+    /// it, with its socket candidates. Dropping it removes the project and
+    /// whatever a test left at a candidate (the tmp one is outside it).
+    struct DeadOwner {
+        project: PathBuf,
+        candidates: Vec<PathBuf>,
+    }
+
+    impl DeadOwner {
+        fn new(label: &str) -> Self {
+            let project = temp_project(label);
+            let pid_path = codegraph_daemon::daemon_pid_path(&project).unwrap();
+            std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+            let record = codegraph_daemon::DaemonLockInfo {
+                pid: DEAD_PID,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                socket_path: codegraph_daemon::daemon_socket_path(&project).unwrap(),
+                started_at: 1,
+            };
+            std::fs::write(
+                &pid_path,
+                codegraph_daemon::encode_lock_info(&record).unwrap(),
+            )
+            .unwrap();
+            let candidates = codegraph_daemon::daemon_socket_candidates(&project).unwrap();
+            Self {
+                project,
+                candidates,
+            }
+        }
+
+        fn may_be_live(&self) -> bool {
+            previous_daemon_owner_may_be_live(&self.project)
+        }
+    }
+
+    impl Drop for DeadOwner {
+        fn drop(&mut self) {
+            for candidate in &self.candidates {
+                let _ = std::fs::remove_file(candidate);
+            }
+            let _ = std::fs::remove_dir_all(&self.project);
+        }
+    }
+
+    /// The record names a dead pid, no writer holds the slot (no `writer.pid`,
+    /// then a free one), and nothing listens at a candidate (none there, then
+    /// a socket nobody listens on and a plain file): the previous owner is
+    /// gone, so its leftover sidecars may be recovered.
+    #[test]
+    fn a_dead_owner_with_no_writer_and_no_listener_is_gone() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let owner = DeadOwner::new("dead-unused");
+        assert!(!owner.may_be_live(), "no writer.pid and no socket");
+
+        let writer = codegraph_daemon::writer_pid_path(&owner.project).unwrap();
+        std::fs::write(&writer, b"").unwrap();
+        assert!(!owner.may_be_live(), "a writer.pid nobody holds");
+
+        drop(std::os::unix::net::UnixListener::bind(&owner.candidates[0]).unwrap());
+        if let Some(other) = owner.candidates.get(1) {
+            std::fs::write(other, b"not a socket").unwrap();
+        }
+        assert!(!owner.may_be_live(), "a socket nobody listens on");
+    }
+
+    /// A writer holding the slot (here this test, as a live daemon or direct
+    /// session does) keeps the previous owner possibly live, though the
+    /// record names a dead pid and nothing listens.
+    #[test]
+    fn a_held_writer_slot_keeps_a_dead_owner_possibly_live() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let owner = DeadOwner::new("dead-writer-held");
+        let guard = match codegraph_daemon::try_acquire_writer_lock(&owner.project, "direct") {
+            Ok(codegraph_daemon::WriterAcquireResult::Acquired(guard)) => guard,
+            other => panic!("the writer slot was not free: {other:?}"),
+        };
+        assert!(
+            owner.may_be_live(),
+            "a held writer slot was taken for a gone owner"
+        );
+        drop(guard);
+        assert!(!owner.may_be_live(), "a released writer slot still counts");
+    }
+
+    /// A `writer.pid` that is no regular file cannot be locked as itself, so it
+    /// proves nothing about a writer: the previous owner may be live.
+    #[test]
+    fn a_writer_pid_that_is_no_file_keeps_a_dead_owner_possibly_live() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let owner = DeadOwner::new("dead-writer-link");
+        let writer = codegraph_daemon::writer_pid_path(&owner.project).unwrap();
+        std::os::unix::fs::symlink(owner.project.join("elsewhere"), &writer).unwrap();
+        assert!(
+            owner.may_be_live(),
+            "a link at writer.pid was taken for a free writer slot"
+        );
+    }
+
+    /// Anything listening at any candidate, here a socket at the last one
+    /// that never accepts and never says hello, keeps the previous owner
+    /// possibly live: a connection that goes through counts, proven or not.
+    #[test]
+    fn a_listener_at_any_candidate_keeps_a_dead_owner_possibly_live() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let owner = DeadOwner::new("dead-listener");
+        let last = owner.candidates.last().unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(last).unwrap();
+        assert!(
+            owner.may_be_live(),
+            "a listener at {} was taken for nobody",
+            last.display()
+        );
+        drop(listener);
+        assert!(!owner.may_be_live(), "a socket nobody listens on counts");
     }
 }
 
