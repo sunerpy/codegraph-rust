@@ -314,3 +314,130 @@ fn rmcp_http_no_roots_never_adopts() {
         let _ = server_task.await;
     });
 }
+
+/// A system folder CodeGraph never opens as a project, on every platform.
+fn system_folder() -> PathBuf {
+    PathBuf::from(if cfg!(windows) { r"C:\Windows" } else { "/etc" })
+}
+
+/// `codegraph_search` through `client`, with `extra` arguments: whether it is
+/// an error, and its text.
+async fn search(
+    client: &rmcp::service::Peer<RoleClient>,
+    extra: serde_json::Value,
+) -> (bool, String) {
+    let mut arguments = json!({ "query": "McpServer" });
+    if let (Some(arguments), Some(extra)) = (arguments.as_object_mut(), extra.as_object()) {
+        arguments.extend(extra.clone());
+    }
+    let call = CallToolRequestParams::new("codegraph_search".to_string())
+        .with_arguments(arguments.as_object().cloned().unwrap());
+    let result = client.call_tool(call).await.expect("tools/call");
+    let text = result
+        .content
+        .iter()
+        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+        .collect();
+    (result.is_error == Some(true), text)
+}
+
+/// A session started in a system folder, or pinned to one the way the daemon
+/// and `serve --http --path` pin theirs, has no default project: a call
+/// without `projectPath` is told why, and naming the folder is refused. Neither
+/// offers `codegraph init`, which would refuse the folder too.
+#[test]
+fn rmcp_a_session_in_a_system_folder_has_no_default_project() {
+    rt().block_on(async {
+        let folder = system_folder();
+        let refusal = format!(
+            "Refusing to operate on sensitive system directory: {}",
+            folder.display()
+        );
+        let handlers = [
+            (
+                "started there",
+                CodeGraphHandler::serve_with_roots(Some(folder.clone()), Some(folder.clone())),
+            ),
+            ("pinned there", CodeGraphHandler::new(Some(folder.clone()))),
+        ];
+        for (how, handler) in handlers {
+            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+            let server_task = tokio::spawn(async move {
+                if let Ok(running) = handler.serve(server_io).await {
+                    let _ = running.waiting().await;
+                }
+            });
+            let client = ClientConfig::default()
+                .serve(client_io)
+                .await
+                .expect("rmcp client handshake");
+
+            let (is_error, text) = search(&client, json!({})).await;
+            assert!(
+                !is_error && text.starts_with("No default project:") && text.contains(&refusal),
+                "{how}: a call without projectPath: {text}"
+            );
+            assert!(!text.contains("codegraph init"), "{how}: {text}");
+            let (is_error, text) = search(&client, json!({ "projectPath": folder })).await;
+            assert!(
+                is_error && text == format!("Error: {refusal}"),
+                "{how}: projectPath {}: {text}",
+                folder.display()
+            );
+
+            let _ = client.cancel().await;
+            let _ = server_task.await;
+        }
+    });
+}
+
+/// A session whose folder was refused has no default project to keep, so it
+/// adopts the indexed root a roots-capable client reports, even with a cwd
+/// elsewhere.
+#[test]
+fn rmcp_a_session_in_a_system_folder_adopts_the_clients_indexed_root() {
+    rt().block_on(async {
+        let indexed = setup_mini_project();
+        let cwd = unindexed_dir("refused-start-cwd");
+        let handler = CodeGraphHandler::serve_with_roots(
+            Some(system_folder()),
+            Some(cwd.path().to_path_buf()),
+        );
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server_task = tokio::spawn(async move {
+            if let Ok(running) = handler.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let client = RootsClient {
+            reported_root: indexed.path().to_path_buf(),
+        }
+        .serve(client_io)
+        .await
+        .expect("rmcp client handshake");
+
+        // The roots round-trip follows `initialized`; poll until it is done.
+        let unserved = |is_error: bool, text: &str| {
+            is_error
+                || text.trim().is_empty()
+                || text.starts_with("No default project")
+                || text.contains("No indexed project")
+        };
+        let mut answer = search(&client, json!({})).await;
+        for _ in 0..50 {
+            if !unserved(answer.0, &answer.1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            answer = search(&client, json!({})).await;
+        }
+        assert!(
+            !unserved(answer.0, &answer.1),
+            "the client's indexed root was not adopted: {}",
+            answer.1
+        );
+
+        let _ = client.cancel().await;
+        let _ = server_task.await;
+    });
+}

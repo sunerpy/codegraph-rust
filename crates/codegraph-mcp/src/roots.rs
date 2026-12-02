@@ -4,8 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use codegraph_core::root_guard::home_dir;
+use codegraph_core::root_guard::{self, Refused, RootRefusal, home_dir};
 use serde_json::{Value, json};
+
+/// Why a folder is one CodeGraph never opens as a project, or `None`. Injected
+/// where a unit test refuses a folder of its own; production passes
+/// [`root_guard::sensitive_refusal`].
+pub(crate) type Guard = fn(&Path) -> Option<Refused>;
 
 pub const ROOTS_LIST_REQUEST_ID: &str = "codegraph-roots-list-1";
 
@@ -164,6 +169,23 @@ pub struct ServerRootResolution {
     /// The downward scan stopped at its visit budget or deadline, so the
     /// candidates are incomplete and none was adopted.
     pub scan_truncated: bool,
+    /// The default project was refused: the folder searched from, the root
+    /// the upward walk landed on, or every sub-project the downward scan found
+    /// is a folder CodeGraph never opens as a project. `root` is then `None`.
+    pub refusal: Option<Refused>,
+}
+
+impl ServerRootResolution {
+    fn unresolved(search_from: PathBuf, refusal: Option<Refused>) -> Self {
+        Self {
+            search_from,
+            root: None,
+            via_subproject_scan: false,
+            candidates: Vec::new(),
+            scan_truncated: false,
+            refusal,
+        }
+    }
 }
 
 /// Resolve the default project for a stdio MCP server.
@@ -171,29 +193,52 @@ pub struct ServerRootResolution {
 /// The downward scan is deliberately caller-controlled so long-running
 /// no-default sessions can run the cheap upward walk on every request while
 /// throttling the bounded workspace scan to once per five seconds.
+///
+/// A folder CodeGraph never opens as a project (a credential folder, a system
+/// folder itself, on Windows a network or device path) is never the default
+/// project: not as the folder searched from, which is then neither walked up
+/// from nor scanned below, not as the root the walk lands on, and not as a
+/// sub-project the scan finds.
 #[must_use]
 pub fn resolve_server_root(
     search_from: impl AsRef<Path>,
     scan_subprojects: bool,
 ) -> ServerRootResolution {
-    let search_from = absolute_search_path(search_from.as_ref());
+    resolve_server_root_with(
+        search_from.as_ref(),
+        scan_subprojects,
+        root_guard::sensitive_refusal,
+    )
+}
+
+fn resolve_server_root_with(
+    search_from: &Path,
+    scan_subprojects: bool,
+    guard: Guard,
+) -> ServerRootResolution {
+    let search_from = absolute_search_path(search_from);
+    // Checked before anything is probed: a network path is not touched.
+    if let Some(refusal) = guard(&search_from) {
+        return ServerRootResolution::unresolved(search_from, Some(refusal));
+    }
     if let Some(root) = find_nearest_indexed_root(&search_from) {
+        // `/etc/x` walks up into an index of `/etc`.
+        if root != search_from
+            && let Some(refusal) = guard(&root)
+        {
+            return ServerRootResolution::unresolved(search_from, Some(refusal));
+        }
         return ServerRootResolution {
             search_from,
             root: Some(root),
             via_subproject_scan: false,
             candidates: Vec::new(),
             scan_truncated: false,
+            refusal: None,
         };
     }
     if !scan_subprojects || !eligible_for_subproject_scan(&search_from) {
-        return ServerRootResolution {
-            search_from,
-            root: None,
-            via_subproject_scan: false,
-            candidates: Vec::new(),
-            scan_truncated: false,
-        };
+        return ServerRootResolution::unresolved(search_from, None);
     }
 
     let scan = scan_indexed_subprojects(
@@ -205,14 +250,31 @@ pub fn resolve_server_root(
             deadline: Instant::now() + SUBPROJECT_SCAN_DEADLINE,
         },
     );
+    // A refused sub-project is neither adopted nor listed: a tool call naming
+    // it would be refused.
+    let found = scan.candidates.len();
+    let mut refusal = None;
+    let candidates: Vec<PathBuf> = scan
+        .candidates
+        .into_iter()
+        .filter(|candidate| match guard(candidate) {
+            Some(refused) => {
+                refusal.get_or_insert(refused);
+                false
+            }
+            None => true,
+        })
+        .collect();
     // Only a complete scan can prove a candidate is the only one.
-    let adopt = !scan.truncated && scan.candidates.len() == 1;
-    let root = adopt.then(|| scan.candidates[0].clone());
+    let adopt = !scan.truncated && found == 1 && candidates.len() == 1;
+    let root = adopt.then(|| candidates[0].clone());
     ServerRootResolution {
         search_from,
         root,
         via_subproject_scan: adopt,
-        candidates: scan.candidates,
+        // Said only when it leaves nothing to list.
+        refusal: refusal.filter(|_| candidates.is_empty()),
+        candidates,
         scan_truncated: scan.truncated,
     }
 }
@@ -230,16 +292,31 @@ pub(crate) struct ServerRootDiscovery {
     /// The scan outcome last reported on stderr, so a retry reports a new
     /// outcome once instead of every few seconds.
     reported_scan: Option<(Vec<PathBuf>, bool)>,
+    guard: Guard,
+    /// The default project the last resolution refused.
+    refusal: Option<Refused>,
+    /// The workspace root the client reported that was refused last.
+    client_refusal: Option<Refused>,
+    /// The refusal last reported on stderr, so each is reported once.
+    reported_refusal: Option<Refused>,
 }
 
 impl ServerRootDiscovery {
     pub(crate) fn new(search_from: Option<PathBuf>) -> Self {
+        Self::with_guard(search_from, root_guard::sensitive_refusal)
+    }
+
+    pub(crate) fn with_guard(search_from: Option<PathBuf>, guard: Guard) -> Self {
         Self {
             search_from,
             known_candidates: Vec::new(),
             last_subproject_scan: None,
             scan_truncated: false,
             reported_scan: None,
+            guard,
+            refusal: None,
+            client_refusal: None,
+            reported_refusal: None,
         }
     }
 
@@ -249,7 +326,9 @@ impl ServerRootDiscovery {
     /// never delays the handshake.
     pub(crate) fn startup_resolution(&mut self) -> Option<ServerRootResolution> {
         let search_from = self.search_from.as_ref()?;
-        Some(resolve_server_root(search_from, false))
+        let resolution = resolve_server_root_with(search_from, false, self.guard);
+        self.refusal.clone_from(&resolution.refusal);
+        Some(resolution)
     }
 
     pub(crate) fn retry_resolution(&mut self) -> Option<ServerRootResolution> {
@@ -267,7 +346,7 @@ impl ServerRootDiscovery {
                 now.checked_duration_since(last)
                     .is_some_and(|elapsed| elapsed >= SUBPROJECT_RESCAN_TTL)
             });
-        let resolution = resolve_server_root(search_from, scan_due);
+        let resolution = resolve_server_root_with(search_from, scan_due, self.guard);
         if scan_due {
             self.last_subproject_scan = Some(now);
             self.scan_truncated = resolution.scan_truncated;
@@ -276,6 +355,10 @@ impl ServerRootDiscovery {
             self.known_candidates.clear();
         } else if scan_due {
             self.known_candidates.clone_from(&resolution.candidates);
+        }
+        // A retry without the scan keeps what the last scan refused.
+        if scan_due || resolution.root.is_some() || resolution.refusal.is_some() {
+            self.refusal.clone_from(&resolution.refusal);
         }
         Some(resolution)
     }
@@ -296,6 +379,9 @@ impl ServerRootDiscovery {
     /// candidates it found and whether it stopped early, once per distinct
     /// outcome. `None` when there is nothing new to say.
     pub(crate) fn scan_notice(&mut self, resolution: &ServerRootResolution) -> Option<String> {
+        if let Some(refused) = &resolution.refusal {
+            return self.refusal_notice(refused);
+        }
         if resolution.root.is_some()
             || (resolution.candidates.is_empty() && !resolution.scan_truncated)
         {
@@ -325,8 +411,46 @@ impl ServerRootDiscovery {
         Some(notice)
     }
 
+    /// Forget what the last scan listed and the client root refused last, once
+    /// a workspace root was adopted.
     pub(crate) fn clear_candidates(&mut self) {
         self.known_candidates.clear();
+        self.client_refusal = None;
+    }
+
+    /// The stderr notice owed for the default project `refused`, once per
+    /// distinct refusal.
+    pub(crate) fn refusal_notice(&mut self, refused: &Refused) -> Option<String> {
+        self.first_report(refused)
+            .then(|| default_refusal_notice(refused))
+    }
+
+    /// Remember a workspace root the client reported that was refused, so a
+    /// tool call without `projectPath` says why; the stderr notice it owes,
+    /// once per distinct refusal.
+    pub(crate) fn refuse_client_root(&mut self, refused: Refused) -> Option<String> {
+        let notice = self.first_report(&refused).then(|| {
+            format!(
+                "[CodeGraph MCP] {}. The client's workspace root is not adopted as the default project.",
+                refusal_message(&refused)
+            )
+        });
+        self.client_refusal = Some(refused);
+        notice
+    }
+
+    /// The refusal a tool call without `projectPath` explains when the session
+    /// has no indexed default project.
+    pub(crate) fn default_refusal(&self) -> Option<&Refused> {
+        self.refusal.as_ref().or(self.client_refusal.as_ref())
+    }
+
+    fn first_report(&mut self, refused: &Refused) -> bool {
+        if self.reported_refusal.as_ref() == Some(refused) {
+            return false;
+        }
+        self.reported_refusal = Some(refused.clone());
+        true
     }
 }
 
@@ -565,6 +689,12 @@ pub enum ProjectArg {
     /// Nothing resolved to an existing index (valid roots with absent DBs, or no
     /// candidate matched) — the genuine "run `codegraph init`" case.
     NotIndexed,
+    /// A `projectPath` candidate is a folder CodeGraph never opens as a
+    /// project; it was not probed. A tool error ([`refusal_message`]).
+    Refused(Refused),
+    /// No `projectPath`, and the default project was refused: the session has
+    /// none ([`default_refused_message`]).
+    DefaultRefused(Refused),
 }
 
 impl ProjectArg {
@@ -584,32 +714,62 @@ impl ProjectArg {
 /// candidate wins immediately (a valid configured root is honored even if an
 /// earlier candidate carried a bad config); otherwise the FIRST invalid-config
 /// diagnostic is surfaced (fail closed); otherwise [`ProjectArg::NotIndexed`].
+///
+/// Each candidate, and the default project, is first checked against the
+/// folders CodeGraph never opens as a project, and a refused one is never
+/// probed: the first refused candidate before an indexed one is
+/// [`ProjectArg::Refused`], a refused default [`ProjectArg::DefaultRefused`].
+/// `default_refusal` is the session's own refused default (the folder it
+/// started in, a client root it did not adopt), explained to a call without
+/// `projectPath` when no indexed default is left.
 pub fn resolve_project_arg(
     raw: Option<&str>,
     cwd: Option<&Path>,
     default_project: Option<&Path>,
+    default_refusal: Option<&Refused>,
 ) -> ProjectArg {
-    resolve_project_arg_with(raw, cwd, default_project, &probe_root)
+    resolve_project_arg_with(
+        raw,
+        cwd,
+        default_project,
+        default_refusal,
+        &probe_root,
+        root_guard::sensitive_refusal,
+    )
 }
 
-/// [`resolve_project_arg`] with the per-candidate classifier injected, so the
-/// candidate ORDER and the indexed/absent/invalid decision are unit-tested
-/// without mutating the process-global `CODEGRAPH_DIR`. Production callers use
-/// [`resolve_project_arg`], which injects [`probe_root`].
+/// [`resolve_project_arg`] with the per-candidate classifier and the
+/// sensitive-folder check injected, so the candidate ORDER and the
+/// indexed/absent/invalid/refused decision are unit-tested without mutating
+/// the process-global `CODEGRAPH_DIR` or depending on the home directory.
+/// Production callers use [`resolve_project_arg`], which injects [`probe_root`]
+/// and [`root_guard::sensitive_refusal`].
 fn resolve_project_arg_with(
     raw: Option<&str>,
     cwd: Option<&Path>,
     default_project: Option<&Path>,
+    default_refusal: Option<&Refused>,
     probe: &dyn Fn(&Path) -> RootStatus,
+    guard: Guard,
 ) -> ProjectArg {
     let Some(raw) = raw else {
+        let unresolved = || {
+            default_refusal
+                .cloned()
+                .map_or(ProjectArg::NotIndexed, ProjectArg::DefaultRefused)
+        };
         return match default_project {
-            Some(p) => match probe(p) {
-                RootStatus::Indexed => ProjectArg::Resolved(p.to_path_buf()),
-                RootStatus::Invalid(detail) => ProjectArg::InvalidConfig(detail),
-                RootStatus::Absent => ProjectArg::NotIndexed,
-            },
-            None => ProjectArg::NotIndexed,
+            Some(p) => {
+                if let Some(refused) = guard(p) {
+                    return ProjectArg::DefaultRefused(refused);
+                }
+                match probe(p) {
+                    RootStatus::Indexed => ProjectArg::Resolved(p.to_path_buf()),
+                    RootStatus::Invalid(detail) => ProjectArg::InvalidConfig(detail),
+                    RootStatus::Absent => unresolved(),
+                }
+            }
+            None => unresolved(),
         };
     };
 
@@ -631,6 +791,11 @@ fn resolve_project_arg_with(
 
     let mut first_invalid: Option<String> = None;
     for candidate in &candidates {
+        // The candidate is the root that would be served, so this also covers
+        // the root it resolves to: the check compares its real path too.
+        if let Some(refused) = guard(candidate) {
+            return ProjectArg::Refused(refused);
+        }
         match probe(candidate) {
             RootStatus::Indexed => return ProjectArg::Resolved(candidate.clone()),
             RootStatus::Invalid(detail) if first_invalid.is_none() => {
@@ -657,15 +822,86 @@ pub fn invalid_config_message(detail: &str) -> String {
     )
 }
 
+/// The tool error for a `projectPath` in a folder CodeGraph never opens as a
+/// project, in upstream's words, with `(resolves to …)` when the refusal was
+/// decided on another spelling (a link's target, a mapped drive's share).
+/// Creating an index there is refused too, so `codegraph init` is not offered.
+pub(crate) fn refusal_message(refused: &Refused) -> String {
+    let what = match refused.kind {
+        RootRefusal::NetworkPath => "a network or device path",
+        RootRefusal::SensitiveSystem => "sensitive system directory",
+        _ => "sensitive directory",
+    };
+    let mut message = format!(
+        "Refusing to operate on {what}: {}",
+        refused.spelled.display()
+    );
+    if let Some(resolved) = &refused.resolved {
+        message.push_str(&format!(" (resolves to {})", resolved.display()));
+    }
+    message
+}
+
+/// What a tool call without `projectPath` gets when the session's default
+/// project was refused.
+pub(crate) fn default_refused_message(refused: &Refused) -> String {
+    let (what, where_to) = match refused.kind {
+        RootRefusal::NetworkPath => (
+            "a network or device path",
+            "an indexed project on a local drive",
+        ),
+        _ => ("a sensitive directory", "an indexed project"),
+    };
+    format!(
+        "No default project: the folder this session would serve by default is {what}, which CodeGraph does not open as a project. {}. Pass a `projectPath` argument naming {where_to}.",
+        refusal_message(refused)
+    )
+}
+
+/// The stderr notice for a refused default project.
+pub(crate) fn default_refusal_notice(refused: &Refused) -> String {
+    format!(
+        "[CodeGraph MCP] {}. No default project; pass `projectPath` per call.",
+        refusal_message(refused)
+    )
+}
+
+/// Whether a tool call without `projectPath` is served from `default_project`:
+/// it is indexed and not a folder CodeGraph never opens as a project. Selects
+/// the `tools/list` schema variant and whether discovery retries.
+pub(crate) fn has_indexed_default(default_project: Option<&Path>) -> bool {
+    has_indexed_default_with(default_project, root_guard::sensitive_refusal)
+}
+
+fn has_indexed_default_with(default_project: Option<&Path>, guard: Guard) -> bool {
+    default_project.is_some_and(|project| guard(project).is_none() && db_exists_for(project))
+}
+
 pub struct WorkspaceRoots {
     roots_list_requested: bool,
+    guard: Guard,
+    /// The workspace root refused last, until [`Self::take_refused`].
+    refused: Option<Refused>,
 }
 
 impl WorkspaceRoots {
     pub const fn new() -> Self {
+        Self::with_guard(root_guard::sensitive_refusal)
+    }
+
+    pub(crate) const fn with_guard(guard: Guard) -> Self {
         Self {
             roots_list_requested: false,
+            guard,
+            refused: None,
         }
+    }
+
+    /// The workspace root the client reported that was refused last: a folder
+    /// CodeGraph never opens as a project, so it was neither probed nor
+    /// adopted.
+    pub(crate) fn take_refused(&mut self) -> Option<Refused> {
+        self.refused.take()
     }
 
     pub fn should_request_roots(
@@ -688,7 +924,7 @@ impl WorkspaceRoots {
     }
 
     pub fn adopt_from_initialize(
-        &self,
+        &mut self,
         default_project: &mut Option<PathBuf>,
         cwd: Option<&Path>,
         params: Option<&Value>,
@@ -715,11 +951,11 @@ impl WorkspaceRoots {
                     .and_then(file_uri_to_path)
             });
         let path = path?;
-        adopt_path(default_project, cwd, path)
+        self.adopt_path(default_project, cwd, path)
     }
 
     pub fn adopt_from_roots_result(
-        &self,
+        &mut self,
         default_project: &mut Option<PathBuf>,
         cwd: Option<&Path>,
         result: Option<&Value>,
@@ -736,9 +972,34 @@ impl WorkspaceRoots {
             else {
                 continue;
             };
-            if let Some(adopted) = adopt_path(default_project, cwd, path) {
+            if let Some(adopted) = self.adopt_path(default_project, cwd, path) {
                 return Some(adopted);
             }
+        }
+        None
+    }
+
+    fn adopt_path(
+        &mut self,
+        default_project: &mut Option<PathBuf>,
+        cwd: Option<&Path>,
+        path: PathBuf,
+    ) -> Option<PathBuf> {
+        if default_project.as_ref() == Some(&path) {
+            return None;
+        }
+        if !default_is_adoptable(default_project.as_ref(), cwd) {
+            return None;
+        }
+        // Checked before the path is probed: a network path is not touched.
+        if let Some(refused) = (self.guard)(&path) {
+            self.refused = Some(refused);
+            return None;
+        }
+        if db_exists_for(&path) {
+            let adopted = path.clone();
+            *default_project = Some(path);
+            return Some(adopted);
         }
         None
     }
@@ -750,25 +1011,6 @@ pub fn roots_list_request() -> Value {
         "id": ROOTS_LIST_REQUEST_ID,
         "method": "roots/list",
     })
-}
-
-fn adopt_path(
-    default_project: &mut Option<PathBuf>,
-    cwd: Option<&Path>,
-    path: PathBuf,
-) -> Option<PathBuf> {
-    if default_project.as_ref() == Some(&path) {
-        return None;
-    }
-    if !default_is_adoptable(default_project.as_ref(), cwd) {
-        return None;
-    }
-    if db_exists_for(&path) {
-        let adopted = path.clone();
-        *default_project = Some(path);
-        return Some(adopted);
-    }
-    None
 }
 
 fn default_is_absent_or_home(default_project: Option<&PathBuf>) -> bool {
@@ -1391,6 +1633,12 @@ mod tests {
         }
     }
 
+    /// A sensitive-folder check that refuses nothing, for the tests about
+    /// candidate order and index states.
+    fn never_refused(_: &Path) -> Option<Refused> {
+        None
+    }
+
     /// `raw = None` + an INVALID default root ⇒ [`ProjectArg::InvalidConfig`]
     /// carrying the diagnostic — NOT `NotIndexed`. This is the exact Failure-B
     /// masking: a bad `CODEGRAPH_DIR` used to collapse into "no indexed project".
@@ -1401,7 +1649,7 @@ mod tests {
             default.clone(),
             RootStatus::Invalid("unsafe root: project root itself".to_string()),
         )]);
-        match resolve_project_arg_with(None, None, Some(&default), &probe) {
+        match resolve_project_arg_with(None, None, Some(&default), None, &probe, never_refused) {
             ProjectArg::InvalidConfig(detail) => {
                 assert!(detail.contains("project root itself"), "{detail}")
             }
@@ -1422,7 +1670,8 @@ mod tests {
             (bare.clone(), RootStatus::Indexed),
         ]);
         assert_eq!(
-            resolve_project_arg_with(Some("proj"), Some(&cwd), None, &probe).resolved(),
+            resolve_project_arg_with(Some("proj"), Some(&cwd), None, None, &probe, never_refused)
+                .resolved(),
             Some(bare.as_path()),
             "an indexed later candidate must win over an earlier invalid one"
         );
@@ -1440,7 +1689,8 @@ mod tests {
             (joined, RootStatus::Invalid("first-invalid".to_string())),
             (bare, RootStatus::Invalid("second-invalid".to_string())),
         ]);
-        match resolve_project_arg_with(Some("proj"), Some(&cwd), None, &probe) {
+        match resolve_project_arg_with(Some("proj"), Some(&cwd), None, None, &probe, never_refused)
+        {
             ProjectArg::InvalidConfig(detail) => assert_eq!(detail, "first-invalid"),
             other => panic!("expected InvalidConfig, got {other:?}"),
         }
@@ -1452,7 +1702,14 @@ mod tests {
     fn resolve_project_arg_all_absent_is_not_indexed() {
         let probe = stub_probe(vec![]);
         assert!(matches!(
-            resolve_project_arg_with(Some("/tmp/cg-stub-absolute"), None, None, &probe),
+            resolve_project_arg_with(
+                Some("/tmp/cg-stub-absolute"),
+                None,
+                None,
+                None,
+                &probe,
+                never_refused
+            ),
             ProjectArg::NotIndexed
         ));
     }
@@ -1499,7 +1756,7 @@ mod tests {
             Some(child.as_path())
         );
         assert!(matches!(
-            resolve_project_arg(workspace.path().to_str(), None, None),
+            resolve_project_arg(workspace.path().to_str(), None, None, None),
             ProjectArg::NotIndexed
         ));
     }
@@ -1749,5 +2006,333 @@ mod tests {
         assert!(message.starts_with("No indexed project resolved."));
         assert!(message.contains("service-a, service-b"));
         assert!(message.contains("projectPath"));
+    }
+
+    // === Folders CodeGraph never opens as a project ==========================
+
+    /// The folder name the checks below refuse, standing in for the home
+    /// directory's credential folders and the system folders.
+    const SENSITIVE: &str = "cg-sensitive";
+
+    /// Refuses a path with a [`SENSITIVE`] component, and so everything below
+    /// it, the way a credential folder is refused.
+    fn refuse_tree(path: &Path) -> Option<Refused> {
+        path.components()
+            .any(|component| component.as_os_str() == SENSITIVE)
+            .then(|| Refused {
+                kind: RootRefusal::SensitiveHome,
+                spelled: path.to_path_buf(),
+                resolved: None,
+            })
+    }
+
+    /// Refuses a path named [`SENSITIVE`] but not the folders below it, the
+    /// way a system folder is refused.
+    fn refuse_exact(path: &Path) -> Option<Refused> {
+        (path.file_name() == Some(std::ffi::OsStr::new(SENSITIVE))).then(|| Refused {
+            kind: RootRefusal::SensitiveSystem,
+            spelled: path.to_path_buf(),
+            resolved: None,
+        })
+    }
+
+    /// A classifier that records every path it is asked about and finds an
+    /// index only at the `indexed` paths.
+    fn recording_probe<'a>(
+        indexed: &'a [PathBuf],
+        probed: &'a std::cell::RefCell<Vec<PathBuf>>,
+    ) -> impl Fn(&Path) -> RootStatus + 'a {
+        move |candidate: &Path| {
+            probed.borrow_mut().push(candidate.to_path_buf());
+            if indexed.iter().any(|path| path == candidate) {
+                RootStatus::Indexed
+            } else {
+                RootStatus::Absent
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_project_path_candidate_is_never_probed() {
+        let refused = PathBuf::from("/home/u/cg-sensitive/tool");
+        let default = PathBuf::from("/srv/cg-sensitive/app");
+        let indexed = [refused.clone(), default.clone(), PathBuf::from("/work/app")];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let resolve = |raw: &str, cwd: &str| {
+            resolve_project_arg_with(
+                Some(raw),
+                Some(Path::new(cwd)),
+                Some(&default),
+                None,
+                &probe,
+                refuse_tree,
+            )
+        };
+
+        match resolve("/home/u/cg-sensitive/tool", "/elsewhere") {
+            ProjectArg::Refused(refusal) => assert_eq!(refusal.spelled, refused),
+            other => panic!("an indexed folder in a sensitive one was not refused: {other:?}"),
+        }
+        assert!(probed.borrow().is_empty(), "probed {:?}", probed.borrow());
+        // Relative: the candidate joined to the cwd is refused before any probe.
+        assert!(matches!(
+            resolve("tool", "/home/u/cg-sensitive"),
+            ProjectArg::Refused(_)
+        ));
+        assert!(probed.borrow().is_empty(), "probed {:?}", probed.borrow());
+        // The default project a bare name matches is refused, and not probed.
+        match resolve("app", "/elsewhere") {
+            ProjectArg::Refused(refusal) => assert_eq!(refusal.spelled, default),
+            other => panic!("the default matched by name was not refused: {other:?}"),
+        }
+        assert!(!probed.borrow().contains(&default), "{:?}", probed.borrow());
+        // An indexed candidate ahead of the refused one is served.
+        assert_eq!(
+            resolve("app", "/work").resolved(),
+            Some(Path::new("/work/app"))
+        );
+    }
+
+    #[test]
+    fn a_refused_default_project_is_not_served_and_says_why() {
+        let sensitive = PathBuf::from("/home/u/cg-sensitive");
+        let project = PathBuf::from("/work/app");
+        let indexed = [sensitive.clone(), project.clone()];
+        let probed = std::cell::RefCell::new(Vec::new());
+        let probe = recording_probe(&indexed, &probed);
+        let earlier = refuse_tree(Path::new("/home/u/cg-sensitive/zed")).unwrap();
+        let resolve = |raw: Option<&str>, default: Option<&Path>, remembered: Option<&Refused>| {
+            resolve_project_arg_with(raw, None, default, remembered, &probe, refuse_tree)
+        };
+
+        match resolve(None, Some(&sensitive), None) {
+            ProjectArg::DefaultRefused(refusal) => assert_eq!(refusal.spelled, sensitive),
+            other => panic!("a sensitive default was not refused: {other:?}"),
+        }
+        assert!(probed.borrow().is_empty(), "probed {:?}", probed.borrow());
+        // What the session refused earlier explains a call with no default.
+        for default in [None, Some(Path::new("/home/u"))] {
+            match resolve(None, default, Some(&earlier)) {
+                ProjectArg::DefaultRefused(refusal) => assert_eq!(refusal, earlier),
+                other => panic!("the earlier refusal was not explained: {other:?}"),
+            }
+            assert!(matches!(
+                resolve(None, default, None),
+                ProjectArg::NotIndexed
+            ));
+        }
+        // An indexed default is served, and a projectPath decides for itself.
+        assert_eq!(
+            resolve(None, Some(&project), Some(&earlier)).resolved(),
+            Some(project.as_path())
+        );
+        assert!(matches!(
+            resolve(Some("/work/none"), None, Some(&earlier)),
+            ProjectArg::NotIndexed
+        ));
+    }
+
+    #[test]
+    fn refusals_name_the_folder_and_never_offer_init() {
+        let refused = |kind, spelled: &str, resolved: Option<&str>| Refused {
+            kind,
+            spelled: PathBuf::from(spelled),
+            resolved: resolved.map(PathBuf::from),
+        };
+        let home = refused(RootRefusal::SensitiveHome, "/home/u/.ssh", None);
+        let linked = refused(
+            RootRefusal::SensitiveHome,
+            "/links/keys",
+            Some("/home/u/.ssh"),
+        );
+        let system = refused(RootRefusal::SensitiveSystem, "/etc", None);
+        let network = refused(
+            RootRefusal::NetworkPath,
+            "Z:/proj",
+            Some("//server/share/proj"),
+        );
+        assert_eq!(
+            refusal_message(&home),
+            "Refusing to operate on sensitive directory: /home/u/.ssh"
+        );
+        assert_eq!(
+            refusal_message(&linked),
+            "Refusing to operate on sensitive directory: /links/keys (resolves to /home/u/.ssh)"
+        );
+        assert_eq!(
+            refusal_message(&system),
+            "Refusing to operate on sensitive system directory: /etc"
+        );
+        assert_eq!(
+            refusal_message(&network),
+            "Refusing to operate on a network or device path: Z:/proj (resolves to //server/share/proj)"
+        );
+        for refusal in [&home, &linked, &system, &network] {
+            let explained = default_refused_message(refusal);
+            assert!(explained.starts_with("No default project:"), "{explained}");
+            assert!(explained.contains(&refusal_message(refusal)), "{explained}");
+            assert!(explained.contains("`projectPath`"), "{explained}");
+            let notice = default_refusal_notice(refusal);
+            assert!(notice.starts_with("[CodeGraph MCP] Refusing to operate on"));
+            for text in [refusal_message(refusal), explained, notice] {
+                assert!(!text.contains("codegraph init"), "{text}");
+            }
+        }
+        assert!(default_refused_message(&home).contains("is a sensitive directory"));
+        let explained = default_refused_message(&network);
+        assert!(
+            explained.contains("is a network or device path"),
+            "{explained}"
+        );
+        assert!(explained.contains("on a local drive"), "{explained}");
+    }
+
+    #[test]
+    fn a_refused_folder_is_never_the_server_root() {
+        // Refused where it starts: not walked up from, and not scanned below.
+        let base = unindexed_dir("guard-start");
+        let start = base.path().join(SENSITIVE);
+        std::fs::create_dir_all(start.join(".git")).unwrap();
+        mark_indexed(base.path());
+        mark_indexed(&start.join("service-a"));
+        let resolved = resolve_server_root_with(&start, true, refuse_tree);
+        assert_eq!(resolved.root, None);
+        assert!(resolved.candidates.is_empty(), "{resolved:?}");
+        assert_eq!(resolved.refusal.map(|refusal| refusal.spelled), Some(start));
+
+        // Refused where the upward walk lands.
+        let base = unindexed_dir("guard-landing");
+        let landing = base.path().join(SENSITIVE);
+        mark_indexed(&landing);
+        let below = landing.join("sub");
+        std::fs::create_dir_all(&below).unwrap();
+        let resolved = resolve_server_root_with(&below, true, refuse_exact);
+        assert_eq!(resolved.root, None);
+        assert_eq!(
+            resolved.refusal.map(|refusal| refusal.spelled),
+            Some(landing.clone())
+        );
+
+        // The only sub-project the scan finds is refused, so nothing is left.
+        let workspace = unindexed_dir("guard-sole");
+        std::fs::create_dir(workspace.path().join(".git")).unwrap();
+        let sole = workspace.path().join(SENSITIVE);
+        mark_indexed(&sole);
+        let resolved = resolve_server_root_with(workspace.path(), true, refuse_exact);
+        assert_eq!(resolved.root, None);
+        assert!(resolved.candidates.is_empty(), "{resolved:?}");
+        assert_eq!(resolved.refusal.map(|refusal| refusal.spelled), Some(sole));
+
+        // Beside another, it is not listed, and neither is adopted.
+        let workspace = unindexed_dir("guard-mixed");
+        std::fs::create_dir(workspace.path().join(".git")).unwrap();
+        mark_indexed(&workspace.path().join(SENSITIVE));
+        let other = workspace.path().join("service-a");
+        mark_indexed(&other);
+        let resolved = resolve_server_root_with(workspace.path(), true, refuse_exact);
+        assert_eq!(resolved.root, None);
+        assert_eq!(resolved.candidates, vec![other]);
+        assert_eq!(resolved.refusal, None);
+    }
+
+    #[test]
+    fn discovery_says_once_why_it_has_no_default_project() {
+        let base = unindexed_dir("guard-discovery");
+        let start = base.path().join(SENSITIVE);
+        std::fs::create_dir_all(&start).unwrap();
+        let mut discovery = ServerRootDiscovery::with_guard(Some(start.clone()), refuse_tree);
+        let resolution = discovery
+            .startup_resolution()
+            .expect("search path configured");
+        let refused = resolution.refusal.clone().expect("the start is refused");
+        let notice = discovery
+            .refusal_notice(&refused)
+            .expect("said the first time");
+        assert!(
+            notice.contains("Refusing to operate on sensitive directory")
+                && notice.contains("No default project"),
+            "{notice}"
+        );
+        assert_eq!(discovery.refusal_notice(&refused), None, "said once");
+        let retried = discovery
+            .retry_resolution()
+            .expect("search path configured");
+        assert_eq!(retried.refusal.as_ref(), Some(&refused));
+        assert_eq!(
+            discovery.scan_notice(&retried),
+            None,
+            "a retry repeats nothing"
+        );
+        assert_eq!(discovery.default_refusal(), Some(&refused));
+
+        // A refused client root explains a session with no default project,
+        // until a root is adopted.
+        let plain = unindexed_dir("guard-discovery-plain");
+        let mut discovery =
+            ServerRootDiscovery::with_guard(Some(plain.path().to_path_buf()), refuse_tree);
+        let _ = discovery.startup_resolution();
+        assert_eq!(discovery.default_refusal(), None);
+        let client = refuse_tree(&start).unwrap();
+        let notice = discovery
+            .refuse_client_root(client.clone())
+            .expect("said the first time");
+        assert!(
+            notice.contains("not adopted as the default project"),
+            "{notice}"
+        );
+        assert_eq!(discovery.refuse_client_root(client.clone()), None);
+        assert_eq!(discovery.default_refusal(), Some(&client));
+        discovery.clear_candidates();
+        assert_eq!(discovery.default_refusal(), None);
+    }
+
+    #[test]
+    fn a_refused_client_root_is_not_adopted() {
+        let base = unindexed_dir("guard-client");
+        let sensitive = base.path().join(SENSITIVE);
+        mark_indexed(&sensitive);
+        let project = indexed_project("guard-client-ok");
+        let uri = |path: &Path| format!("file://{}", path.display());
+        let mut roots = WorkspaceRoots::with_guard(refuse_tree);
+        let mut default_project = None;
+
+        let adopted = roots.adopt_from_initialize(
+            &mut default_project,
+            None,
+            Some(&json!({ "rootUri": uri(&sensitive) })),
+        );
+        assert_eq!(adopted, None);
+        assert_eq!(default_project, None);
+        let refused = roots.take_refused().expect("the client root was refused");
+        assert_eq!(refused.spelled, sensitive);
+        assert_eq!(roots.take_refused(), None);
+
+        // The next root the client lists is still adopted.
+        let adopted = roots.adopt_from_roots_result(
+            &mut default_project,
+            None,
+            Some(&json!({ "roots": [
+                { "uri": uri(&sensitive), "name": "settings" },
+                { "uri": uri(project.path()), "name": "proj" }
+            ] })),
+        );
+        assert_eq!(adopted.as_deref(), Some(project.path()));
+        assert_eq!(default_project.as_deref(), Some(project.path()));
+        assert_eq!(
+            roots.take_refused().map(|refusal| refusal.spelled),
+            Some(sensitive)
+        );
+    }
+
+    #[test]
+    fn a_refused_default_is_not_an_indexed_one() {
+        let base = unindexed_dir("guard-default");
+        let sensitive = base.path().join(SENSITIVE);
+        mark_indexed(&sensitive);
+        let project = indexed_project("guard-default-ok");
+        assert!(!has_indexed_default_with(Some(&sensitive), refuse_tree));
+        assert!(has_indexed_default_with(Some(project.path()), refuse_tree));
+        assert!(!has_indexed_default_with(None, refuse_tree));
     }
 }

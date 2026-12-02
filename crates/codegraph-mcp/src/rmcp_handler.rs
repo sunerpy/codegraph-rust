@@ -39,8 +39,8 @@ use crate::instructions::server_instructions;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::ToolResult;
 use crate::roots::{
-    ServerRootDiscovery, WorkspaceRoots, db_exists_for, db_path_for, format_subproject_candidates,
-    not_indexed_message,
+    ServerRootDiscovery, WorkspaceRoots, db_path_for, default_refused_message,
+    format_subproject_candidates, has_indexed_default, not_indexed_message, refusal_message,
 };
 use crate::schemas;
 
@@ -224,6 +224,13 @@ impl CodeGraphHandler {
                     );
                 }
                 resolved_default = Some(root);
+            } else if let Some(refused) = &resolution.refusal {
+                // A folder CodeGraph never opens: the session has no default
+                // project, and a tool call without `projectPath` says why.
+                if let Some(notice) = discovery.refusal_notice(refused) {
+                    eprintln!("{notice}");
+                }
+                resolved_default = None;
             } else {
                 eprintln!(
                     "[CodeGraph MCP] No index at or above {}: no default project, live sync disabled.",
@@ -259,9 +266,7 @@ impl CodeGraphHandler {
     /// Whether the default project has an on-disk index — selects the
     /// `tools/list` schema variant (`has_default_codegraph`, server.rs:249).
     fn has_default_codegraph(&self) -> bool {
-        self.default_project_snapshot()
-            .as_ref()
-            .is_some_and(|p| db_exists_for(p))
+        has_indexed_default(self.default_project_snapshot().as_deref())
     }
 
     fn retry_default_project(&self) {
@@ -288,7 +293,7 @@ impl CodeGraphHandler {
             .default_project
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if default.as_ref().is_some_and(|path| db_exists_for(path)) {
+        if has_indexed_default(default.as_deref()) {
             return;
         }
         let relative = root
@@ -322,10 +327,18 @@ impl CodeGraphHandler {
     /// unsafe configured root fails closed with the real diagnostic instead of a
     /// generic miss (the Failure-B fix).
     fn resolve_project_arg(&self, raw: Option<&str>) -> crate::roots::ProjectArg {
+        let default_refusal = self.root_discovery.as_ref().and_then(|discovery| {
+            discovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .default_refusal()
+                .cloned()
+        });
         crate::roots::resolve_project_arg(
             raw,
             self.cwd.as_deref(),
             self.default_project_snapshot().as_deref(),
+            default_refusal.as_ref(),
         )
     }
 
@@ -341,11 +354,18 @@ impl CodeGraphHandler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old_default = guard.clone();
-        let adopted = WorkspaceRoots::new().adopt_from_roots_result(
-            &mut guard,
-            self.cwd.as_deref(),
-            Some(roots_result),
-        );
+        let mut roots = WorkspaceRoots::new();
+        let adopted =
+            roots.adopt_from_roots_result(&mut guard, self.cwd.as_deref(), Some(roots_result));
+        if let Some(refused) = roots.take_refused()
+            && let Some(discovery) = &self.root_discovery
+            && let Some(notice) = discovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refuse_client_root(refused)
+        {
+            eprintln!("{notice}");
+        }
         if let Some(adopted) = &adopted {
             if let Some(discovery) = &self.root_discovery {
                 discovery
@@ -599,6 +619,14 @@ impl ServerHandler for CodeGraphHandler {
                 };
                 return Ok(tool_result_to_call_result(&result).into());
             }
+            crate::roots::ProjectArg::Refused(refused) => {
+                let result = ToolResult::error(refusal_message(&refused));
+                return Ok(tool_result_to_call_result(&result).into());
+            }
+            crate::roots::ProjectArg::DefaultRefused(refused) => {
+                let result = ToolResult::text(default_refused_message(&refused));
+                return Ok(tool_result_to_call_result(&result).into());
+            }
         };
         // Handler half of the debug split (paired with the `debug_log_requests`
         // middleware): logs the resolved tool + projectPath — values already in
@@ -824,7 +852,22 @@ pub fn serve_http_with_project_services(
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        // Every session is pinned to the default project, and each call refuses
+        // a refused one: say so once here, and do not probe the folder.
+        let refused_default = default_project
+            .as_deref()
+            .and_then(codegraph_core::root_guard::sensitive_refusal);
+        if let Some(refused) = &refused_default {
+            eprintln!("{}", crate::roots::default_refusal_notice(refused));
+        }
         match &default_project {
+            Some(project) if refused_default.is_some() => {
+                tracing::info!(
+                    %addr,
+                    project = %project.display(),
+                    "streamable-HTTP serving on http://{addr}/mcp"
+                );
+            }
             Some(project) => {
                 let db = db_path_for(project);
                 let db_display = db
@@ -1432,6 +1475,23 @@ mod handler_tests {
         let handler = CodeGraphHandler::serve_with_roots(None, None);
         let roots = json!({ "roots": [] });
         assert_eq!(handler.adopt_client_roots(&roots), None);
+    }
+
+    /// A system folder the client reports is not adopted, and a call without
+    /// `projectPath` is told why.
+    #[cfg(unix)]
+    #[test]
+    fn adopt_client_roots_refuses_a_system_folder_and_says_why() {
+        let handler = CodeGraphHandler::serve_with_roots(None, None);
+        let roots = json!({ "roots": [{ "uri": "file:///etc", "name": "etc" }] });
+        assert_eq!(handler.adopt_client_roots(&roots), None);
+        assert_eq!(handler.default_project_snapshot(), None);
+        match handler.resolve_project_arg(None) {
+            crate::roots::ProjectArg::DefaultRefused(refused) => {
+                assert_eq!(refused.spelled, PathBuf::from("/etc"));
+            }
+            other => panic!("the refused client root was not explained: {other:?}"),
+        }
     }
 
     fn workspace_root() -> PathBuf {

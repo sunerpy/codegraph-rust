@@ -20,8 +20,9 @@ use crate::instructions::server_instructions;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse, ToolResult, error_codes};
 use crate::roots::{
-    ROOTS_LIST_REQUEST_ID, ServerRootDiscovery, WorkspaceRoots, db_exists_for, db_path_for,
-    format_subproject_candidates, format_tool_debug_line, not_indexed_message, roots_list_request,
+    ROOTS_LIST_REQUEST_ID, ServerRootDiscovery, WorkspaceRoots, db_path_for,
+    default_refused_message, format_subproject_candidates, format_tool_debug_line,
+    has_indexed_default, not_indexed_message, refusal_message, roots_list_request,
 };
 use crate::schemas;
 
@@ -256,6 +257,13 @@ impl McpServer {
                     );
                 }
                 resolved_default = Some(root);
+            } else if let Some(refused) = &resolution.refusal {
+                // A folder CodeGraph never opens: the session has no default
+                // project, and a tool call without `projectPath` says why.
+                if let Some(notice) = root_discovery.refusal_notice(refused) {
+                    eprintln!("{notice}");
+                }
+                resolved_default = None;
             } else {
                 eprintln!(
                     "[CodeGraph MCP] No index at or above {}: no default project, live sync disabled.",
@@ -290,10 +298,7 @@ impl McpServer {
     /// default project is resolved, REQUIRED when none is (`hasDefaultCodeGraph`
     /// / `session.ts:222-231`).
     fn has_default_codegraph(&self) -> bool {
-        let Some(project) = &self.default_project else {
-            return false;
-        };
-        db_exists_for(project)
+        has_indexed_default(self.default_project.as_deref())
     }
 
     fn retry_default_project(&mut self) -> Option<PathBuf> {
@@ -451,6 +456,7 @@ impl McpServer {
                     self.debug_roots_adopted(&adopted, old_default.as_deref());
                     return Dispatch::ReplyWithAdoption { reply, adopted };
                 }
+                self.note_refused_client_root();
                 if self.workspace_roots.should_request_roots(
                     self.default_project.as_ref(),
                     cwd.as_deref(),
@@ -519,7 +525,18 @@ impl McpServer {
             self.debug_roots_adopted(&adopted, old_default.as_deref());
             return Some(adopted);
         }
+        self.note_refused_client_root();
         None
+    }
+
+    /// Say once on stderr that a workspace root from the client was refused,
+    /// and remember it for a tool call without `projectPath`.
+    fn note_refused_client_root(&mut self) {
+        if let Some(refused) = self.workspace_roots.take_refused()
+            && let Some(notice) = self.root_discovery.refuse_client_root(refused)
+        {
+            eprintln!("{notice}");
+        }
     }
 
     fn debug_roots_adopted(&self, adopted: &Path, old_default: Option<&Path>) {
@@ -594,6 +611,18 @@ impl McpServer {
                     serde_json::to_value(result).expect("ToolResult serializes"),
                 );
             }
+            crate::roots::ProjectArg::Refused(refused) => {
+                return Dispatch::Reply(
+                    serde_json::to_value(ToolResult::error(refusal_message(&refused)))
+                        .expect("ToolResult serializes"),
+                );
+            }
+            crate::roots::ProjectArg::DefaultRefused(refused) => {
+                return Dispatch::Reply(
+                    serde_json::to_value(ToolResult::text(default_refused_message(&refused)))
+                        .expect("ToolResult serializes"),
+                );
+            }
         };
         if raw_project.is_some()
             && let Some(project_services) = &self.project_services
@@ -652,7 +681,12 @@ impl McpServer {
     /// Delegates to the shared [`crate::roots::resolve_project_arg`] so this
     /// front-end and the rmcp handler stay byte-identical.
     fn resolve_project_arg(&self, raw: Option<&str>) -> crate::roots::ProjectArg {
-        crate::roots::resolve_project_arg(raw, self.cwd.as_deref(), self.default_project.as_deref())
+        crate::roots::resolve_project_arg(
+            raw,
+            self.cwd.as_deref(),
+            self.default_project.as_deref(),
+            self.root_discovery.default_refusal(),
+        )
     }
 
     /// Open one request-scoped engine and update the #925 identity-change
@@ -1774,5 +1808,84 @@ mod tests {
             "an all-unindexed roots response adopts nothing → loop runs to EOF"
         );
         let _ = std::fs::remove_dir_all(&unindexed);
+    }
+
+    /// A session started in a system folder has no default project: a call
+    /// without `projectPath` is told why, and naming the folder is refused,
+    /// neither offering `codegraph init`, which would refuse the folder too.
+    #[test]
+    fn a_session_in_a_system_folder_has_no_default_project_and_says_why() {
+        let folder = PathBuf::from(if cfg!(windows) { r"C:\Windows" } else { "/etc" });
+        let refusal = format!(
+            "Refusing to operate on sensitive system directory: {}",
+            folder.display()
+        );
+        let mut server = McpServer::new_with_cwd(Some(folder.clone()), None);
+        let mut search = |arguments: Value| {
+            let replies = one_line(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "codegraph_search", "arguments": arguments }
+                }),
+            );
+            let result = replies[0]["result"].clone();
+            let text = result["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            (result["isError"] == json!(true), text)
+        };
+
+        let (is_error, text) = search(json!({ "query": "x" }));
+        assert!(
+            !is_error && text.starts_with("No default project:") && text.contains(&refusal),
+            "a call without projectPath: {text}"
+        );
+        assert!(!text.contains("codegraph init"), "{text}");
+        let (is_error, text) = search(json!({ "query": "x", "projectPath": folder }));
+        assert!(
+            is_error && text == format!("Error: {refusal}"),
+            "projectPath: {text}"
+        );
+        assert_eq!(server.default_project(), None);
+    }
+
+    /// A system folder the client reports, in `initialize` or in its
+    /// `roots/list` answer, is not adopted, and a call without `projectPath`
+    /// is told why.
+    #[cfg(unix)]
+    #[test]
+    fn a_system_folder_the_client_reports_is_not_adopted_and_a_call_says_why() {
+        let roots = json!([{ "uri": "file:///etc", "name": "etc" }]);
+        let mut from_initialize = McpServer::new(None);
+        let _ = run_initialize_capture(&mut from_initialize, json!({ "rootUri": "file:///etc" }));
+        let mut from_roots_list = McpServer::new(None);
+        run_roots_list_response(&mut from_roots_list, roots);
+        for (how, mut server) in [
+            ("initialize", from_initialize),
+            ("roots/list", from_roots_list),
+        ] {
+            assert_eq!(server.default_project(), None, "{how}");
+            let replies = one_line(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "codegraph_search", "arguments": { "query": "x" } }
+                }),
+            );
+            let text = replies[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                text.starts_with("No default project:")
+                    && text.contains("Refusing to operate on sensitive system directory: /etc"),
+                "{how}: {text}"
+            );
+        }
     }
 }
