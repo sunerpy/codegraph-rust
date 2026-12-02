@@ -1666,9 +1666,11 @@ fn previous_daemon_owner_may_be_live(project_root: &Path) -> bool {
 /// writer holds its slot, nothing listens at its rendezvous candidates, and the
 /// previous owner is gone; see [`previous_daemon_owner_may_be_live`]) AND the
 /// exclusive lease is obtainable within a short bound, so a live daemon's or a
-/// live MCP reader's sidecars are never folded underneath them. A failure here is
-/// swallowed to a log line: recovery is opportunistic, and the authoritative
-/// verdict is always the gate's.
+/// live MCP reader's sidecars are never folded underneath them. Under that lease
+/// the store proves no other SQLite connection has the database open before it
+/// folds anything, and removes nothing itself. A failure here is swallowed to a
+/// log line: recovery is opportunistic, and the authoritative verdict is always
+/// the gate's.
 fn recover_dead_owner_sidecars(paths: &codegraph_core::IndexPaths, project_root: &Path) {
     if previous_daemon_owner_may_be_live(project_root) {
         return;
