@@ -11,7 +11,9 @@
 //! file, never more than a limit plus one byte, and never wait. A FIFO,
 //! device, socket or directory is refused before it is opened, the open does
 //! not block, and the opened handle is checked again, so an entry swapped for
-//! something else in between is refused too.
+//! something else in between is refused too. On Windows, where a named pipe
+//! or a device passes for a regular file until it is opened, that check
+//! refuses it by the type of the handle.
 
 use crate::config::MAX_FILE_SIZE_CEILING;
 use crate::node_id::hash_content;
@@ -245,7 +247,8 @@ pub fn probe_source_file(path: &Path, metadata: &Metadata, max_bytes: u64) -> io
 /// does not wait: on Unix it carries `O_NONBLOCK | O_NOCTTY`, replacing any
 /// custom flags already set on `options`, so a FIFO swapped in meanwhile does
 /// not block it (only a file under a write lease is waited for, as a plain
-/// open waits). The opened handle must be a regular file as well.
+/// open waits). The opened handle must be a regular file as well; on Windows
+/// that is where a named pipe or a device is refused, as its `stat` passes.
 pub fn open_regular(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     regular_entry(path)?;
     let file = open_following(path, options)?;
@@ -324,16 +327,54 @@ fn regular_entry(path: &Path) -> io::Result<Metadata> {
 }
 
 /// The check every opened handle passes before it is read or handed out,
-/// however it was opened, links followed or not: its own `fstat` must show a
+/// however it was opened, links followed or not: on Windows the handle must
+/// be a disk file (`reject_non_disk_handle`), its own `fstat` must show a
 /// regular file, and that file must not live on a pseudo filesystem
 /// ([`reject_pseudo_filesystem`]).
 pub(crate) fn check_opened_regular(file: &File) -> io::Result<Metadata> {
+    #[cfg(windows)]
+    reject_non_disk_handle(file)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(not_regular(&metadata));
     }
     reject_pseudo_filesystem(file)?;
     Ok(metadata)
+}
+
+/// Refuse an opened handle that Windows does not report as a disk file
+/// (`GetFileType`), with `InvalidInput` naming what it is: a named pipe, or a
+/// character device such as `NUL` or a console. There `FileType::is_file`
+/// means only neither a directory nor a link, so a pipe's metadata passes for
+/// a regular file's, and a read on a pipe can wait without end. The type is
+/// asked before any metadata: the metadata query is not meant for a pipe.
+#[cfg(windows)]
+fn reject_non_disk_handle(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    // GetFileType results (fileapi.h). Anything else, FILE_TYPE_UNKNOWN
+    // included, is no disk file either.
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const FILE_TYPE_CHAR: u32 = 0x0002;
+    const FILE_TYPE_PIPE: u32 = 0x0003;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(h_file: isize) -> u32;
+    }
+
+    // SAFETY: `file` owns a live handle for the whole call, and GetFileType
+    // only reports the kind of object it refers to.
+    let kind = match unsafe { GetFileType(file.as_raw_handle() as isize) } {
+        FILE_TYPE_DISK => return Ok(()),
+        FILE_TYPE_CHAR => "char device",
+        FILE_TYPE_PIPE => "pipe",
+        _ => "unknown file type",
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("not a regular file ({kind})"),
+    ))
 }
 
 /// Open `path`, which its `stat` showed to be a regular file, without waiting
@@ -1065,6 +1106,174 @@ mod tests {
             b"record"
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A named pipe server of `instances` instances, each waiting for a
+    /// client. Every open of its path takes one, a `stat` included, and keeps
+    /// it: an instance whose client has closed takes no other.
+    #[cfg(windows)]
+    struct TestPipe {
+        path: std::path::PathBuf,
+        servers: Vec<std::os::windows::io::OwnedHandle>,
+    }
+
+    #[cfg(windows)]
+    impl TestPipe {
+        fn new(tag: &str, instances: usize) -> Self {
+            use std::os::windows::ffi::OsStrExt as _;
+            use std::os::windows::io::{FromRawHandle as _, OwnedHandle, RawHandle};
+
+            const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+            const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+            const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+            const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+            const INVALID_HANDLE_VALUE: isize = -1;
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CreateNamedPipeW(
+                    lp_name: *const u16,
+                    dw_open_mode: u32,
+                    dw_pipe_mode: u32,
+                    n_max_instances: u32,
+                    n_out_buffer_size: u32,
+                    n_in_buffer_size: u32,
+                    n_default_time_out: u32,
+                    lp_security_attributes: *mut core::ffi::c_void,
+                ) -> isize;
+            }
+
+            let path = std::path::PathBuf::from(format!(
+                r"\\.\pipe\codegraph-source-file-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+            name.push(0);
+            let servers = (0..instances)
+                .map(|instance| {
+                    // The first instance claims the name: no other pipe answers it.
+                    let first = if instance == 0 {
+                        FILE_FLAG_FIRST_PIPE_INSTANCE
+                    } else {
+                        0
+                    };
+                    // SAFETY: `name` is a NUL-terminated UTF-16 name that
+                    // outlives the call; no security attributes are passed.
+                    let raw = unsafe {
+                        CreateNamedPipeW(
+                            name.as_ptr(),
+                            PIPE_ACCESS_DUPLEX | first,
+                            PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_UNLIMITED_INSTANCES,
+                            512,
+                            512,
+                            0,
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    assert_ne!(
+                        raw,
+                        INVALID_HANDLE_VALUE,
+                        "create instance {instance} of {}: {}",
+                        path.display(),
+                        io::Error::last_os_error()
+                    );
+                    // SAFETY: CreateNamedPipeW succeeded, so `raw` is a handle
+                    // nobody else owns.
+                    unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) }
+                })
+                .collect();
+            Self { path, servers }
+        }
+
+        /// Close every server end, which ends a read waiting on the pipe.
+        fn close(&mut self) {
+            self.servers.clear();
+        }
+    }
+
+    /// Run `read` on a worker thread and return its result. A read still
+    /// running after two seconds waits on the pipe: the test closes `pipe`,
+    /// which ends that read, and fails.
+    #[cfg(windows)]
+    fn returns_without_waiting<T: Send + 'static>(
+        what: &str,
+        pipe: &mut TestPipe,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read());
+        });
+        match receiver.recv_timeout(Duration::from_secs(2)) {
+            Ok(value) => return value,
+            Err(RecvTimeoutError::Disconnected) => panic!("{what}: the read panicked"),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        pipe.close();
+        let after = match receiver.recv_timeout(Duration::from_secs(5)) {
+            Err(RecvTimeoutError::Timeout) => "it was still waiting 5 s after the pipe closed",
+            _ => "it returned only once the pipe closed",
+        };
+        panic!(
+            "{what}: waited on the named pipe {} for 2 s; {after}",
+            pipe.path.display()
+        );
+    }
+
+    /// Every reader that follows links, `open_regular_file` among them,
+    /// refuses a named pipe as what it is without waiting on it: on Windows a
+    /// pipe's metadata passes for a regular file's, so only the type of the
+    /// opened handle tells them apart.
+    #[cfg(windows)]
+    #[test]
+    fn the_following_readers_refuse_a_named_pipe() {
+        let readers = following_readers();
+        // A reader's `stat` and its open take an instance apiece.
+        let mut pipe = TestPipe::new("following", 2 * readers.len() + 2);
+        for (what, read) in readers {
+            let path = pipe.path.clone();
+            let result = returns_without_waiting(what, &mut pipe, move || read(&path));
+            assert_refused(what, result, "pipe");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_nofollow_reader_refuses_a_named_pipe() {
+        // Its `lstat` and its open take an instance apiece.
+        let mut pipe = TestPipe::new("nofollow", 4);
+        let path = pipe.path.clone();
+        let what = "read_regular_file_nofollow";
+        let result = returns_without_waiting(what, &mut pipe, move || read_nofollow(&path));
+        assert_refused(what, result, "pipe");
+    }
+
+    /// The check on an opened handle, without the `stat` the readers run
+    /// before it: a named pipe and the NUL device are refused as what they are.
+    #[cfg(windows)]
+    #[test]
+    fn the_handle_check_refuses_a_pipe_and_a_char_device() {
+        let pipe = TestPipe::new("handle", 2);
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&pipe.path)
+            .expect("open the pipe");
+        let checked = outcome(check_opened_regular(&file), |_| Vec::new());
+        assert_refused("a named pipe handle", checked, "pipe");
+        let nul = OpenOptions::new()
+            .read(true)
+            .open(r"\\.\NUL")
+            .expect("open the NUL device");
+        let checked = outcome(check_opened_regular(&nul), |_| Vec::new());
+        assert_refused("the NUL device", checked, "char device");
     }
 
     /// Bytes this thread has read from files, as the kernel counts them.
