@@ -314,6 +314,20 @@ fn begin_full_rebuild_with(
     begin_from_authorization(paths, lease, kind, authorization, fault)
 }
 
+/// Refuse, before a migration reads anything of the project, a namespace the
+/// rebuild `authorization` leads to would refuse: one that holds the uninit
+/// tombstone, which only an explicit `init` removes. This is the read-only
+/// check [`resume_full_rebuild`] runs again under the same retained exclusive
+/// lease before it publishes `phase=building`, so a sync, a watcher or a
+/// catch-up that must not rebuild holds the lease for this check alone, not for
+/// git and a scan of the project first. Nothing is created or written.
+pub fn refuse_tombstoned_before_rebuild(
+    paths: &IndexPaths,
+    authorization: &crate::connection::StoreWriteAuthorization,
+) -> Result<(), RebuildError> {
+    refuse_tombstoned_namespace(paths, &authorization.lease)
+}
+
 /// Refuse a rebuild other than an explicit `init` while the uninit tombstone
 /// exists, in any form: only an explicit `init` removes it, so any other
 /// rebuild would publish Current under it, which no read accepts. Runs under

@@ -59,9 +59,10 @@ const INDEXED_WITH_VERSION_KEY: &str = "indexed_with_version";
 ///
 /// `authorization` must be the `FullRebuildRequired` capability the incremental
 /// sync's state gate returned; the rebuild layer revalidates it and refuses any
-/// state it did not accept for escalation. A database a newer codegraph wrote,
-/// which the rebuild refuses to replace, is refused before git runs or a file
-/// of the project is read.
+/// state it did not accept for escalation. A namespace that holds the uninit
+/// tombstone, which only an explicit `init` may rebuild, and a database a newer
+/// codegraph wrote, which the rebuild refuses to replace, are refused before
+/// git runs or a file of the project is read.
 pub(crate) fn migrate_project(
     project_root: &Path,
     paths: &IndexPaths,
@@ -71,6 +72,8 @@ pub(crate) fn migrate_project(
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<SyncOutcome> {
     // Under the lease the authorization retains, as the rebuild checks again.
+    // The rebuild's own order: the tombstone first, then the schema.
+    codegraph_store::refuse_tombstoned_before_rebuild(paths, &authorization)?;
     codegraph_store::refuse_newer_schema_before_rebuild(paths, &authorization)?;
     // The addressed project's own scan/extract options and framework config; the
     // migration never consults a process-global value.
