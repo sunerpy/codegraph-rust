@@ -634,10 +634,11 @@ const RUNS_QUOTE_LIMIT: usize = 200;
 /// [`DaemonOwner::Absent`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DaemonOwner {
-    /// A daemon of this user for this project answered at one of its
-    /// rendezvous candidates, as `pid` by its hello. The record may name
-    /// another pid (it is out of date), or be gone.
-    Live { pid: u32 },
+    /// A daemon of this user for this project answered at `socket`, one of
+    /// its rendezvous candidates, as `pid` by its hello. The record may name
+    /// another pid or another socket (it is out of date), or be gone, so a
+    /// client attaches at `socket`.
+    Live { pid: u32, socket: PathBuf },
     /// The rendezvous a client of this project connects to is held by a
     /// process not proven to be this user's daemon for it: it runs as another
     /// user, or its hello names another project.
@@ -664,6 +665,15 @@ pub enum DaemonOwner {
 }
 
 impl DaemonOwner {
+    /// The rendezvous a [`Self::Live`] daemon answered at.
+    #[must_use]
+    pub fn live_socket(&self) -> Option<&Path> {
+        match self {
+            Self::Live { socket, .. } => Some(socket),
+            _ => None,
+        }
+    }
+
     /// Whether a daemon of the project may be running or about to: every
     /// verdict but [`Self::Stale`] and [`Self::Absent`], the only two under
     /// which a new daemon may start.
@@ -868,7 +878,12 @@ pub(crate) fn judge_daemon_owner(
         }
         match probe.hello(candidate, OWNER_HELLO_BUDGET) {
             HelloAnswer::Daemon { pid } if own_socket.is_some() && pid == process::id() => {}
-            HelloAnswer::Daemon { pid } => return DaemonOwner::Live { pid },
+            HelloAnswer::Daemon { pid } => {
+                return DaemonOwner::Live {
+                    pid,
+                    socket: candidate.clone(),
+                };
+            }
             HelloAnswer::Unproven(reason) if index == 0 => unproven = Some(reason),
             HelloAnswer::Unproven(_) | HelloAnswer::Nobody | HelloAnswer::Silent => {}
         }
@@ -3039,7 +3054,13 @@ mod owner_tests {
         let script = Script::new(old_record(RECORD_PID))
             .alive(RECORD_PID)
             .answer(0, HelloAnswer::Daemon { pid: RECORD_PID });
-        assert_eq!(judge(&script), DaemonOwner::Live { pid: RECORD_PID });
+        assert_eq!(
+            judge(&script),
+            DaemonOwner::Live {
+                pid: RECORD_PID,
+                socket: candidate(0)
+            }
+        );
         assert_eq!(
             *script.asked.borrow(),
             vec![(candidate(0), OWNER_HELLO_BUDGET)],
@@ -3048,7 +3069,8 @@ mod owner_tests {
     }
 
     /// A daemon answering for a record that names a dead pid, another
-    /// program, or nothing is live as the pid its hello names.
+    /// program, or nothing is live as the pid its hello names, at the
+    /// candidate it answered at rather than the one the record names.
     #[test]
     fn a_daemon_answering_for_an_out_of_date_record_is_live_as_itself() {
         let records = [
@@ -3063,7 +3085,10 @@ mod owner_tests {
                 .answer(1, HelloAnswer::Daemon { pid: 4_100_003 });
             assert_eq!(
                 judge(&script),
-                DaemonOwner::Live { pid: 4_100_003 },
+                DaemonOwner::Live {
+                    pid: 4_100_003,
+                    socket: candidate(1)
+                },
                 "{record:?}"
             );
         }
@@ -3090,7 +3115,10 @@ mod owner_tests {
             .answer(1, HelloAnswer::Daemon { pid: OTHER_PID });
         assert_eq!(
             judge(&behind),
-            DaemonOwner::Live { pid: OTHER_PID },
+            DaemonOwner::Live {
+                pid: OTHER_PID,
+                socket: candidate(1)
+            },
             "a daemon of the project answering elsewhere is still live"
         );
     }
@@ -3294,7 +3322,13 @@ mod owner_tests {
             "the daemon's own socket was asked"
         );
         let as_client = script();
-        assert_eq!(judge(&as_client), DaemonOwner::Live { pid: own });
+        assert_eq!(
+            judge(&as_client),
+            DaemonOwner::Live {
+                pid: own,
+                socket: candidate(0)
+            }
+        );
     }
 
     #[test]
@@ -3583,7 +3617,10 @@ mod owner_tests {
         );
         assert_eq!(
             daemon_owner(&project).unwrap(),
-            DaemonOwner::Live { pid: 4246 }
+            DaemonOwner::Live {
+                pid: 4246,
+                socket: daemon_socket_path(&project).unwrap()
+            }
         );
         listener.join().unwrap();
         let _ = fs::remove_dir_all(&project);

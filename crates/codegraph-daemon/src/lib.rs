@@ -488,7 +488,7 @@ fn start_or_attach_once(
                 DaemonOwner::Stale(_)
                 | DaemonOwner::Starting { pid: None }
                 | DaemonOwner::Unreadable { .. } => return Err(cannot_clear()),
-                DaemonOwner::Live { pid } | DaemonOwner::Starting { pid: Some(pid) } => {
+                DaemonOwner::Live { pid, .. } | DaemonOwner::Starting { pid: Some(pid) } => {
                     bail!("daemon already running for this project (pid {pid})")
                 }
                 DaemonOwner::Busy { .. } => {

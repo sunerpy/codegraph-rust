@@ -4528,7 +4528,10 @@ fn serve_spawn_or_proxy(
     match cold_start_action(may_be_running) {
         ColdStartAction::ProxyToRunningDaemon => {
             tracing::debug!("serve_spawn_or_proxy: attaching to existing daemon (warm)");
-            match proxy_to_running_daemon(project_root) {
+            let answered = owner
+                .as_ref()
+                .and_then(codegraph_daemon::DaemonOwner::live_socket);
+            match proxy_to_running_daemon(project_root, answered) {
                 WarmAttach::Proxied(result) => return result,
                 WarmAttach::VersionMismatch => match replace_older_daemon(project_root) {
                     DaemonReplacement::Drained => {
@@ -4676,7 +4679,7 @@ fn serve_after_replacement(
         return serve_direct(project, project_root, no_watch, explicit_path);
     }
     poll_for_daemon_socket(project_root);
-    if let WarmAttach::Proxied(result) = proxy_to_running_daemon(project_root) {
+    if let WarmAttach::Proxied(result) = proxy_to_running_daemon(project_root, None) {
         return result;
     }
     let _lease_keeper = codegraph_daemon::keep_session_attached(
@@ -4706,8 +4709,17 @@ enum WarmAttach {
 /// semantics: `run_proxy` answers `initialize`/`tools/list` locally and
 /// forwards tool calls; its fd half-close / ppid-watchdog teardown is untouched.
 /// A mismatch is reported before `run_proxy` reads any client input.
-fn proxy_to_running_daemon(project_root: &Path) -> WarmAttach {
-    let Ok(socket_path) = codegraph_daemon::recorded_socket_path(project_root) else {
+///
+/// `answered` is the rendezvous a daemon of the project answered at when the
+/// owner check found one; it is dialled rather than the record's socket, which
+/// can be out of date for a moment (the record gone, or naming the in-root
+/// candidate of a daemon bound on the temp-dir one) until the daemon
+/// publishes its record again.
+fn proxy_to_running_daemon(project_root: &Path, answered: Option<&Path>) -> WarmAttach {
+    let Some(socket_path) = answered
+        .map(Path::to_path_buf)
+        .or_else(|| codegraph_daemon::recorded_socket_path(project_root).ok())
+    else {
         return WarmAttach::Unavailable;
     };
     match codegraph_daemon::probe_rendezvous(&socket_path) {
@@ -5479,7 +5491,7 @@ fn unlock_daemon_record(project: &Path) -> Result<(bool, Option<String>)> {
                 Some(format!("The daemon record {} {why}", record.display())),
             ))
         }
-        DaemonOwner::Live { pid } => kept(format!(
+        DaemonOwner::Live { pid, .. } => kept(format!(
             "a CodeGraph daemon (pid {pid}) serves this project."
         )),
         DaemonOwner::Busy { pid } => kept(format!(

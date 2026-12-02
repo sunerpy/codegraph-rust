@@ -364,7 +364,7 @@ impl SelfCheck {
     async fn check_record(&mut self, now: Instant) -> Option<String> {
         let own = &self.own;
         if let Some(Judged { record, owner }) = self.judge.finished().await {
-            if let DaemonOwner::Live { pid } = owner {
+            if let DaemonOwner::Live { pid, .. } = owner {
                 return Some(format!(
                     "its record {} names pid {pid}, another daemon of this project, which answers",
                     own.pid_path.display()
@@ -703,7 +703,14 @@ mod tests {
     async fn a_record_naming_another_daemon_makes_this_one_step_aside() {
         let layout = Layout::new("other-daemon");
         let other = Unrelated::start();
-        let (verdict, calls) = verdict(DaemonOwner::Live { pid: other.pid() }, None);
+        let answered = layout.project.join("other.sock");
+        let (verdict, calls) = verdict(
+            DaemonOwner::Live {
+                pid: other.pid(),
+                socket: answered,
+            },
+            None,
+        );
         let mut check = layout.check(verdict);
         let theirs = layout.record_of(other.pid());
         layout.publish(&theirs);
