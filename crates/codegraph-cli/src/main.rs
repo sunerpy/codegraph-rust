@@ -9358,12 +9358,20 @@ enum BuildingProbe {
 fn probe_building_index(
     paths: &codegraph_core::IndexPaths,
 ) -> Result<BuildingProbe, codegraph_store::IndexLeaseError> {
-    let building = || {
+    probe_building_index_with(paths, || {
         matches!(
             Store::extraction_status(paths),
             ExtractionStatus::Building { .. }
         )
-    };
+    })
+}
+
+/// [`probe_building_index`] with the state read given: `building` says
+/// whether the index state is `building` now.
+fn probe_building_index_with(
+    paths: &codegraph_core::IndexPaths,
+    building: impl Fn() -> bool,
+) -> Result<BuildingProbe, codegraph_store::IndexLeaseError> {
     if !building() {
         return Ok(BuildingProbe::NotBuilding);
     }
@@ -9373,8 +9381,15 @@ fn probe_building_index(
         || false,
     ) {
         Ok(lease) => lease,
+        // A holder that is not building may have published another state by
+        // now, as an `uninit` or a build that just finished does before it
+        // lets the lease go: only a state still `building` is a running build.
         Err(codegraph_store::IndexLeaseError::TimedOut { .. }) => {
-            return Ok(BuildingProbe::Running);
+            return Ok(if building() {
+                BuildingProbe::Running
+            } else {
+                BuildingProbe::NotBuilding
+            });
         }
         Err(error) => return Err(error),
     };
@@ -9389,7 +9404,7 @@ fn probe_building_index(
 
 #[cfg(test)]
 mod building_probe_tests {
-    use super::{BuildingProbe, probe_building_index};
+    use super::{BuildingProbe, probe_building_index, probe_building_index_with};
     use codegraph_core::IndexPaths;
     use codegraph_store::{IndexLease, IndexLeaseError, StatePhase, publish_index_state};
     use std::path::PathBuf;
@@ -9454,6 +9469,25 @@ mod building_probe_tests {
             probe_building_index(&paths).unwrap(),
             BuildingProbe::NotBuilding
         );
+        drop(lease);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A lease still held after the state left `building` is no running
+    /// build: the next `init` takes the usual way and waits for the lease.
+    #[test]
+    fn a_held_lease_is_no_running_build_once_the_state_left_building() {
+        let (root, paths) = project("left-building");
+        let lease = start_building(&paths);
+        // `building` at the first read only, as when the holder publishes
+        // `uninitialized` or `current` and keeps the lease a while longer.
+        let reads = std::cell::Cell::new(0);
+        let probe = probe_building_index_with(&paths, || {
+            reads.set(reads.get() + 1);
+            reads.get() == 1
+        });
+        assert_eq!(probe.unwrap(), BuildingProbe::NotBuilding);
+        assert_eq!(reads.get(), 2, "the state is read again after the wait");
         drop(lease);
         std::fs::remove_dir_all(&root).unwrap();
     }
