@@ -10,18 +10,18 @@
 //! 4. removes only the v2 `codegraph.db`, `-wal`, and `-shm`,
 //! 5. rebuilds into a fresh state-gated writer database, and
 //! 6. finalizes: restore default pragmas -> final checkpoint + compaction ->
-//!    stamp extraction version -> checkpoint that stamp into the main database ->
-//!    close the final SQLite connection.
+//!    stamp extraction version and a new namespace binding -> checkpoint both
+//!    into the main database -> close the final SQLite connection.
 //!
 //! Only after every one of those steps succeeded may the rebuild atomically
-//! publish `phase=current`; it then removes a tombstone only for an explicit,
-//! successful `init`. Because nothing else removes it, every other rebuild (a
-//! reindex, the migration a sync escalates to) refuses a namespace holding the
-//! tombstone before step 3: it would publish Current under a tombstone, which no
-//! read accepts. Any earlier fault leaves the namespace `Building` (or
-//! `Missing`, before the first publication), fail-closed and unreadable. The
-//! handle's `Drop` is emergency best-effort only: it can never publish `Current`,
-//! because no publication call exists on that path.
+//! publish `phase=current`, naming that binding; it then removes a tombstone
+//! only for an explicit, successful `init`. Because nothing else removes it,
+//! every other rebuild (a reindex, the migration a sync escalates to) refuses a
+//! namespace holding the tombstone before step 3: it would publish Current under
+//! a tombstone, which no read accepts. Any earlier fault leaves the namespace
+//! `Building` (or `Missing`, before the first publication), fail-closed and
+//! unreadable. The handle's `Drop` is emergency best-effort only: it can never
+//! publish `Current`, because no publication call exists on that path.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -34,6 +34,7 @@ use crate::connection::{
     Store, StoreError, StoreWriteOpen, StoreWritePurpose, database_sidecar_path,
     first_existing_database_artifact,
 };
+use crate::index_state_publisher::publish_rebuilt_current;
 use crate::migrations::CURRENT_SCHEMA_VERSION;
 use crate::schema_probe::ProbedSchema;
 use crate::{
@@ -433,11 +434,11 @@ fn remove_owner_mismatched_state_slots(
 /// the exclusive lease the authorization still retains.
 ///
 /// This is the migration entry point for an incremental sync that classified
-/// `Missing`, `Outdated`, or a recoverable `Building` under its one outer
-/// exclusive lease (frozen plan lines 557-565). No lease is acquired here: doing
-/// so would be a nested acquisition of a lock this process already holds. The
-/// retained authorization's status is the accepted classification, so no
-/// reclassification-after-precheck TOCTOU is possible.
+/// `Missing`, `Outdated`, `Replaced`, or a recoverable `Building` under its one
+/// outer exclusive lease (frozen plan lines 557-565). No lease is acquired
+/// here: doing so would be a nested acquisition of a lock this process already
+/// holds. The retained authorization's status is the accepted classification,
+/// so no reclassification-after-precheck TOCTOU is possible.
 pub fn resume_full_rebuild(
     paths: &IndexPaths,
     authorization: crate::connection::StoreWriteAuthorization,
@@ -461,6 +462,7 @@ fn resume_full_rebuild_with(
     match authorization.status() {
         crate::ExtractionStatus::Missing
         | crate::ExtractionStatus::Outdated { .. }
+        | crate::ExtractionStatus::Replaced { .. }
         | crate::ExtractionStatus::Building { .. } => {}
         other => {
             return Err(RebuildError::Store(StoreError::WritePurposeRejected {
@@ -648,6 +650,10 @@ impl ActiveFullRebuild {
             .as_ref()
             .expect("an active rebuild owns its final writer until finish");
         let db_path = store.path().to_path_buf();
+        // Drawn before any finalization write, so a failing generator leaves
+        // the namespace `Building` like every other finalization fault.
+        let binding = crate::database_binding::generate()
+            .map_err(|source| StoreError::GenerateNamespaceBinding { source })?;
 
         checkpoint(fault, RebuildCheckpoint::BeforePragmasRestored)?;
         restore_default_pragmas(store, &db_path)?;
@@ -659,10 +665,12 @@ impl ActiveFullRebuild {
 
         checkpoint(fault, RebuildCheckpoint::BeforeVersionStamp)?;
         store.stamp_extraction_version()?;
+        store.stamp_namespace_binding(&binding)?;
         checkpoint(fault, RebuildCheckpoint::VersionStamped)?;
 
-        // The stamp must live in the main database file, not only in the WAL:
-        // a Current namespace is corroborated from main-file bytes.
+        // The stamp and the binding must live in the main database file, not
+        // only in the WAL: a Current namespace is corroborated from main-file
+        // bytes.
         checkpoint(fault, RebuildCheckpoint::BeforeStampCheckpoint)?;
         store.checkpoint_wal_truncate()?;
         checkpoint(fault, RebuildCheckpoint::StampCheckpointed)?;
@@ -679,7 +687,7 @@ impl ActiveFullRebuild {
         checkpoint(fault, RebuildCheckpoint::ConnectionClosed)?;
 
         checkpoint(fault, RebuildCheckpoint::BeforeCurrentPublication)?;
-        publish_index_state(&self.paths, &self.lease, StatePhase::Current)?;
+        publish_rebuilt_current(&self.paths, &self.lease, &binding)?;
         checkpoint(fault, RebuildCheckpoint::CurrentPublished)?;
 
         if self.kind == RebuildKind::ExplicitInit {

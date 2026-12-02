@@ -58,6 +58,14 @@
 //!   six readable so an older binary can still recognize a future namespace.
 //! - Unknown fields are IGNORED (forward compatibility). Missing or wrong-typed
 //!   required fields are `Corrupt`.
+//! - One optional field follows them: `databaseBinding`, the 32-lowercase-hex
+//!   binding a full rebuild recorded in the database it published (see
+//!   `crate::database_binding`). The checksum does not cover it, so a release
+//!   without bindings reads a bound slot unchanged, and a slot without it (or
+//!   with JSON `null`) is unbound. Any other JSON type is kept as its JSON
+//!   text, which names no binding a database can carry. Only a corroborating
+//!   `Store` open compares it with the database; this classifier never opens
+//!   SQLite, so it never reports [`ExtractionStatus::Replaced`].
 //! - `phase` is exactly one of `building`, `current`, `uninitialized` for
 //!   storage protocol [`CURRENT_STORAGE_PROTOCOL`]; any other value is `Corrupt`.
 //! - `checksum` is the lowercase 64-hex SHA-256 of [`canonical_checksum_payload`],
@@ -258,6 +266,9 @@ pub struct StateSlotRecord {
     pub project_identity: String,
     /// The verbatim `checksum` string as stored.
     pub checksum: String,
+    /// The `databaseBinding` the slot names, outside the checksum: the binding
+    /// of the database it published. `None` for an unbound slot.
+    pub database_binding: Option<String>,
 }
 
 /// Why a namespace is [`ExtractionStatus::Corrupt`]. Typed so callers branch on
@@ -509,6 +520,40 @@ pub enum ExtractionStatus {
         /// The typed reason.
         reason: CorruptReason,
     },
+    /// The state slots publish a complete index, but the database beside them
+    /// is not the one they published. The slot classifier never reports it: a
+    /// corroborating `Store` open does, after reading the database. Nothing
+    /// reads it; a sync, `index`, or `init` rebuilds it from the project's
+    /// files, as they migrate an `Outdated` namespace.
+    Replaced {
+        /// The typed reason.
+        reason: ReplacedReason,
+    },
+}
+
+/// Why a `Current` namespace's database is [`ExtractionStatus::Replaced`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplacedReason {
+    /// The state slot names a database binding the database does not record.
+    BindingMissing,
+    /// The database records a binding other than the one the state slot names.
+    BindingMismatch,
+    /// The database has no extraction stamp, which every published one has.
+    StampMissing,
+}
+
+impl fmt::Display for ReplacedReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BindingMissing => {
+                "the database is not the one this index published (it records no binding)"
+            }
+            Self::BindingMismatch => {
+                "the database is not the one this index published (its binding differs)"
+            }
+            Self::StampMissing => "the database has lost its extraction stamp",
+        })
+    }
 }
 
 impl fmt::Display for ExtractionStatus {
@@ -523,6 +568,7 @@ impl fmt::Display for ExtractionStatus {
             }
             Self::Future { built } => write!(f, "future (built with extraction version {built})"),
             Self::Corrupt { reason } => write!(f, "corrupt: {reason}"),
+            Self::Replaced { reason } => write!(f, "replaced: {reason}"),
         }
     }
 }
@@ -629,6 +675,10 @@ struct WireSlot {
     #[serde(rename = "projectIdentity")]
     project_identity: String,
     checksum: String,
+    /// Optional and outside the checksum; read as any JSON value so no type
+    /// of it can make a slot unreadable.
+    #[serde(rename = "databaseBinding", default)]
+    database_binding: Option<serde_json::Value>,
 }
 
 fn read_slot(index: u8, path: &Path) -> RawSlot {
@@ -840,6 +890,10 @@ fn validate_parsed(index: u8, path: &Path, wire: &WireSlot, owner_identity: &str
         phase_raw: wire.phase.clone(),
         project_identity: wire.project_identity.clone(),
         checksum: wire.checksum.clone(),
+        database_binding: wire.database_binding.as_ref().map(|value| match value {
+            serde_json::Value::String(binding) => binding.clone(),
+            other => other.to_string(),
+        }),
     };
 
     if wire.storage_protocol > CURRENT_STORAGE_PROTOCOL {

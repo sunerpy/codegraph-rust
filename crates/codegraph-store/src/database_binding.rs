@@ -1,0 +1,523 @@
+//! The binding that ties an index's database to the state slot that published
+//! it.
+//!
+//! A state slot names its project by an identity taken from the project
+//! directory, so a slot brought in from another tree is refused as an owner
+//! mismatch. The database beside it carries no such tie of its own: another
+//! tree's `codegraph.db` renamed over the namespace's own (a pull that writes a
+//! tracked `.codegraph/codegraph.db`, say) would be served as the project's
+//! index. So every full rebuild draws a new binding of 128 random bits,
+//! records it in the new database under [`NAMESPACE_BINDING_KEY`] before the
+//! extraction stamp is checkpointed into the main file, and publishes it with
+//! `phase=current` as the state slot's `databaseBinding`. A `Current` open
+//! accepts the database only when the two are equal; a database whose binding
+//! differs or is missing, or that lost its extraction stamp, is
+//! [`crate::ExtractionStatus::Replaced`].
+//!
+//! The slot checksum does not cover the field, so a release without bindings
+//! reads a bound slot unchanged, and this one reads that release's slots as
+//! unbound. An unbound `Current` slot is served as before; the first writable
+//! open (an incremental sync, a catch-up) binds it under its exclusive lease:
+//! a new binding into the database, a checkpoint into the main file, then a
+//! `Current -> Current` publication naming it. Read-only opens never write
+//! one.
+
+/// The `project_metadata` key under which a database records its binding.
+/// Single source of truth for the key spelling.
+pub const NAMESPACE_BINDING_KEY: &str = "namespace_binding";
+
+/// Random bytes in one binding.
+const BINDING_BYTES: usize = 16;
+
+/// A new binding: 128 bits from the operating system's random number
+/// generator, as 32 lowercase hex digits.
+pub(crate) fn generate() -> Result<String, getrandom::Error> {
+    let mut bytes = [0_u8; BINDING_BYTES];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Whether `value` has the shape [`generate`] returns. A state slot or a
+/// database naming anything else names no binding either side could match.
+pub(crate) fn is_well_formed(value: &str) -> bool {
+    value.len() == BINDING_BYTES * 2
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use codegraph_core::IndexPaths;
+    use rusqlite::{Connection, OptionalExtension};
+
+    use super::*;
+    use crate::connection::{SqliteImage, deserialize_read_only};
+    use crate::index_state_publisher::bind_current_index_state;
+    use crate::{
+        AuthoritativeSlot, EXTRACTION_VERSION_KEY, ExtractionStatus, IndexLease, RebuildKind,
+        ReplacedReason, StatePhase, StatePublishError, Store, StoreError, StoreWriteOpen,
+        StoreWritePurpose, begin_full_rebuild, classify, publish_index_state, resume_full_rebuild,
+        uninit_index,
+    };
+
+    struct TempProject(PathBuf);
+
+    impl TempProject {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "codegraph-binding-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).expect("create binding unit project");
+            Self(path.canonicalize().expect("canonicalize binding project"))
+        }
+
+        fn paths(&self) -> IndexPaths {
+            IndexPaths::resolve(&self.0, None).expect("resolve binding unit paths")
+        }
+    }
+
+    impl Drop for TempProject {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
+    /// A complete index of `kind`, built through the real rebuild finalizer.
+    fn rebuild(paths: &IndexPaths, kind: RebuildKind) {
+        let rebuild = begin_full_rebuild(paths, kind, deadline(), || false)
+            .expect("begin a rebuild")
+            .open_store()
+            .expect("open the rebuild target");
+        rebuild
+            .set_project_metadata("indexed_with_version", "test")
+            .expect("write a metadata row");
+        rebuild.finish().expect("finish the rebuild");
+    }
+
+    fn indexed(label: &str) -> (TempProject, IndexPaths) {
+        let project = TempProject::new(label);
+        let paths = project.paths();
+        rebuild(&paths, RebuildKind::ExplicitInit);
+        (project, paths)
+    }
+
+    fn authority(paths: &IndexPaths) -> AuthoritativeSlot {
+        classify(paths)
+            .authoritative()
+            .cloned()
+            .expect("an authoritative state slot")
+    }
+
+    /// Both slot files, as bytes.
+    fn slot_bytes(paths: &IndexPaths) -> [Option<Vec<u8>>; 2] {
+        paths.state_slots().map(|slot| std::fs::read(slot).ok())
+    }
+
+    /// The binding the database's main file records, read the way the read
+    /// gate reads it: from the file's bytes, without opening the file.
+    fn recorded_binding(paths: &IndexPaths) -> Option<String> {
+        let bytes = std::fs::read(paths.current_db()).expect("read the database");
+        let mut conn = Connection::open_in_memory().expect("in-memory handle");
+        deserialize_read_only(&mut conn, SqliteImage::copy_from(&bytes).expect("image"))
+            .expect("deserialize the database");
+        conn.query_row(
+            "SELECT value FROM project_metadata WHERE key = ?1",
+            [NAMESPACE_BINDING_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("read namespace_binding")
+    }
+
+    /// Rewrites the authoritative slot as a release before bindings wrote it:
+    /// the same six fields and checksum, and `extra` in place of the binding.
+    fn rewrite_binding(paths: &IndexPaths, extra: &str) {
+        let slot = authority(paths);
+        let record = &slot.record;
+        let bytes = format!(
+            "{{\"sequence\":{},\"storageProtocol\":{},\"extractionVersion\":{},\"phase\":\"{}\",\
+             \"projectIdentity\":\"{}\",\"checksum\":\"{}\"{extra}}}",
+            record.sequence,
+            record.storage_protocol,
+            record.extraction_version,
+            record.phase_raw,
+            record.project_identity,
+            record.checksum
+        );
+        std::fs::write(&slot.path, bytes).expect("rewrite the state slot");
+        assert_eq!(classify(paths).status(), &ExtractionStatus::Current);
+    }
+
+    /// Runs `sql` on the database and closes it, which folds the write into
+    /// the main file and removes the sidecars.
+    fn alter_database(paths: &IndexPaths, sql: &str) {
+        let conn = Connection::open(paths.current_db()).expect("open the database");
+        conn.execute_batch(sql).expect("alter the database");
+        conn.close().expect("close the database");
+        assert_no_sidecars(&paths.current_db());
+    }
+
+    fn assert_no_sidecars(db: &Path) {
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            assert!(!PathBuf::from(sidecar).exists(), "{suffix} beside {db:?}");
+        }
+    }
+
+    fn exclusive(paths: &IndexPaths) -> IndexLease {
+        IndexLease::acquire_exclusive_existing(paths, deadline(), || false)
+            .expect("acquire the exclusive lease")
+    }
+
+    fn replaced(paths: &IndexPaths) -> Option<ReplacedReason> {
+        match Store::open_for_read(paths, deadline(), || false) {
+            Err(StoreError::StateRejected {
+                status: ExtractionStatus::Replaced { reason },
+            }) => Some(reason),
+            Ok(_) => None,
+            Err(error) => panic!("a read failed for another reason: {error}"),
+        }
+    }
+
+    #[test]
+    fn bindings_are_new_random_lowercase_hex() {
+        let first = generate().expect("draw a binding");
+        let second = generate().expect("draw another binding");
+        assert!(is_well_formed(&first), "{first}");
+        assert!(is_well_formed(&second), "{second}");
+        assert_ne!(first, second, "two draws of 128 random bits collided");
+        for malformed in [
+            "",
+            "00",
+            &first.to_uppercase(),
+            &format!("{first}0"),
+            &"g".repeat(32),
+        ] {
+            assert!(!is_well_formed(malformed), "{malformed:?} is not a binding");
+        }
+    }
+
+    /// The state slot a rebuild publishes names the binding its database
+    /// records in the main file, and every rebuild draws a new one.
+    #[test]
+    fn a_rebuild_publishes_the_binding_its_database_records() {
+        let (_project, paths) = indexed("rebuilt");
+        let slot = authority(&paths);
+        let published = slot
+            .record
+            .database_binding
+            .clone()
+            .expect("the published Current slot names a binding");
+        assert!(is_well_formed(&published), "{published}");
+        assert_eq!(
+            recorded_binding(&paths).as_deref(),
+            Some(published.as_str())
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&slot.path).unwrap()).unwrap();
+        assert_eq!(json["databaseBinding"], published.as_str());
+        assert_no_sidecars(&paths.current_db());
+        drop(Store::open_for_read(&paths, deadline(), || false).expect("the index is served"));
+
+        rebuild(&paths, RebuildKind::Reindex);
+        let again = authority(&paths).record.database_binding;
+        assert!(again.is_some() && again != Some(published), "{again:?}");
+        assert_eq!(recorded_binding(&paths), again);
+    }
+
+    /// `Current -> Current` is the binding entry's transition alone: an
+    /// ordinary publication requesting it is an invalid transition, and the
+    /// entry refuses every other state.
+    #[test]
+    fn current_over_current_is_published_only_by_the_binding_entry() {
+        let (_project, paths) = indexed("entry");
+        let before = authority(&paths).record;
+        let lease = exclusive(&paths);
+        let error = publish_index_state(&paths, &lease, StatePhase::Current)
+            .expect_err("an ordinary publication must not succeed Current with Current");
+        assert!(
+            matches!(
+                &error,
+                StatePublishError::InvalidTransition {
+                    current: ExtractionStatus::Current,
+                    requested: StatePhase::Current,
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            authority(&paths).record,
+            before,
+            "a refusal changed the slot"
+        );
+
+        let binding = generate().unwrap();
+        let published = bind_current_index_state(&paths, &lease, &binding)
+            .expect("the binding entry succeeds Current with Current");
+        assert_eq!(published.record.sequence, before.sequence + 1);
+        assert_eq!(published.record.phase, Some(StatePhase::Current));
+        assert_eq!(
+            published.record.database_binding.as_deref(),
+            Some(binding.as_str())
+        );
+        assert_eq!(authority(&paths).record, published.record);
+        drop(lease);
+
+        let fresh = TempProject::new("entry-missing");
+        let fresh_paths = fresh.paths();
+        let lease = IndexLease::create_exclusive(&fresh_paths, deadline(), || false).unwrap();
+        for expected in ["missing", "building"] {
+            let error = bind_current_index_state(&fresh_paths, &lease, &binding)
+                .expect_err("the binding entry succeeds only Current");
+            assert!(
+                matches!(
+                    (&error, expected),
+                    (
+                        StatePublishError::InvalidTransition {
+                            current: ExtractionStatus::Missing,
+                            requested: StatePhase::Current,
+                        },
+                        "missing"
+                    ) | (
+                        StatePublishError::InvalidTransition {
+                            current: ExtractionStatus::Building { .. },
+                            requested: StatePhase::Current,
+                        },
+                        "building"
+                    )
+                ),
+                "{expected}: {error:?}"
+            );
+            publish_index_state(&fresh_paths, &lease, StatePhase::Building).unwrap();
+        }
+    }
+
+    /// A slot a release before bindings published is served, and only its
+    /// first writable open binds it: a new binding in the database's main
+    /// file and in the slot, one publication. Read-only opens write nothing.
+    #[test]
+    fn an_unbound_slot_is_served_and_bound_by_its_first_incremental_sync() {
+        let (_project, paths) = indexed("unbound");
+        let carried = authority(&paths).record.database_binding;
+        rewrite_binding(&paths, "");
+        let unbound = authority(&paths).record;
+        assert_eq!(unbound.database_binding, None);
+
+        let slots = slot_bytes(&paths);
+        drop(
+            Store::open_for_read(&paths, deadline(), || false).expect("an unbound slot is served"),
+        );
+        let status = Store::open_for_status(&paths, deadline(), || false).expect("status");
+        assert_eq!(status.status, Some(ExtractionStatus::Current));
+        assert!(status.store().is_some());
+        drop(status);
+        assert_eq!(
+            slot_bytes(&paths),
+            slots,
+            "a read-only open wrote the state slots"
+        );
+
+        let opened = Store::open_for_write(
+            &paths,
+            exclusive(&paths),
+            StoreWritePurpose::IncrementalSync,
+        )
+        .expect("open the unbound index for a sync");
+        let StoreWriteOpen::Current(store) = opened else {
+            panic!("an unbound Current index is synced in place: {opened:?}");
+        };
+        let bound = authority(&paths).record;
+        assert_eq!(
+            bound.sequence,
+            unbound.sequence + 1,
+            "one publication binds it"
+        );
+        assert_eq!(bound.phase, Some(StatePhase::Current));
+        let binding = bound
+            .database_binding
+            .clone()
+            .expect("the first sync binds the slot");
+        assert!(is_well_formed(&binding), "{binding}");
+        assert_ne!(
+            Some(&binding),
+            carried.as_ref(),
+            "a new binding, not the database's old one"
+        );
+        assert_eq!(
+            recorded_binding(&paths).as_deref(),
+            Some(binding.as_str()),
+            "the binding is in the main file before the slot names it"
+        );
+        store.finish_current_mutation().expect("finish the sync");
+        drop(
+            Store::open_for_read(&paths, deadline(), || false).expect("the bound index is served"),
+        );
+
+        let opened = Store::open_for_write(
+            &paths,
+            exclusive(&paths),
+            StoreWritePurpose::IncrementalSync,
+        )
+        .expect("open the bound index for a sync");
+        let StoreWriteOpen::Current(store) = opened else {
+            panic!("a bound Current index is synced in place: {opened:?}");
+        };
+        store
+            .finish_current_mutation()
+            .expect("finish the second sync");
+        assert_eq!(
+            authority(&paths).record,
+            bound,
+            "a bound slot is not published again"
+        );
+    }
+
+    /// Another namespace's database renamed over this one's, with this one's
+    /// state slots kept, is `Replaced`: reads and status refuse it, only the
+    /// lifecycle writers accept it, and the sync's rebuild binds a new one.
+    #[test]
+    fn a_database_from_another_namespace_is_replaced_and_rebuilt_by_a_sync() {
+        let (_home, paths) = indexed("home");
+        let (_other, other) = indexed("other");
+        let staged = paths.current_db().with_file_name(".swap.tmp");
+        std::fs::copy(other.current_db(), &staged).expect("stage the other database");
+        std::fs::rename(&staged, paths.current_db()).expect("rename it over this one's");
+        let slots = slot_bytes(&paths);
+
+        let error = Store::open_for_read(&paths, deadline(), || false)
+            .expect_err("a replaced database is not served");
+        assert!(
+            matches!(
+                &error,
+                StoreError::StateRejected {
+                    status: ExtractionStatus::Replaced {
+                        reason: ReplacedReason::BindingMismatch
+                    }
+                }
+            ),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("replaced") && message.contains("codegraph sync"),
+            "{message}"
+        );
+        let status = Store::open_for_status(&paths, deadline(), || false).expect("status");
+        assert_eq!(
+            status.status,
+            Some(ExtractionStatus::Replaced {
+                reason: ReplacedReason::BindingMismatch
+            })
+        );
+        assert!(status.store().is_none(), "status keeps no store over it");
+        drop(status);
+
+        let replaced_status = ExtractionStatus::Replaced {
+            reason: ReplacedReason::BindingMismatch,
+        };
+        for purpose in [
+            StoreWritePurpose::CurrentMutation,
+            StoreWritePurpose::StaleSidecarRecovery,
+        ] {
+            let error = Store::open_for_write(&paths, exclusive(&paths), purpose)
+                .expect_err("only a lifecycle writer accepts a replaced database");
+            assert!(
+                matches!(&error, StoreError::WritePurposeRejected { purpose: refused, status }
+                    if *refused == purpose && *status == replaced_status),
+                "{purpose}: {error:?}"
+            );
+        }
+        for purpose in [
+            StoreWritePurpose::FullRebuild,
+            StoreWritePurpose::UninitContinuation,
+        ] {
+            let opened = Store::open_for_write(&paths, exclusive(&paths), purpose).unwrap();
+            let (StoreWriteOpen::FullRebuildRequired(authorization)
+            | StoreWriteOpen::UninitContinuation(authorization)) = opened
+            else {
+                panic!("{purpose} authorizes a replaced database: {opened:?}");
+            };
+            assert_eq!(authorization.status(), &replaced_status, "{purpose}");
+        }
+        assert_eq!(
+            slot_bytes(&paths),
+            slots,
+            "a refusal or an authorization wrote a slot"
+        );
+
+        let opened = Store::open_for_write(
+            &paths,
+            exclusive(&paths),
+            StoreWritePurpose::IncrementalSync,
+        )
+        .expect("a sync opens a replaced database for a rebuild");
+        let StoreWriteOpen::FullRebuildRequired(authorization) = opened else {
+            panic!("a sync rebuilds a replaced database: {opened:?}");
+        };
+        assert_eq!(authorization.status(), &replaced_status);
+        let rebuilt = resume_full_rebuild(&paths, authorization)
+            .expect("the sync's rebuild accepts it")
+            .open_store()
+            .expect("open the rebuild target");
+        rebuilt.finish().expect("finish the rebuild");
+        let binding = authority(&paths).record.database_binding;
+        assert!(binding.is_some(), "the rebuild binds the new database");
+        assert_ne!(binding, authority(&other).record.database_binding);
+        assert_eq!(recorded_binding(&paths), binding);
+        assert_eq!(replaced(&paths), None, "the rebuilt index is served");
+    }
+
+    /// A database without the binding its bound slot names, one without its
+    /// extraction stamp (bound slot or not), and a slot naming a binding of
+    /// the wrong JSON type are all `Replaced`; `uninit --force` discards such
+    /// an index as it discards a Current one.
+    #[test]
+    fn a_database_that_lost_its_binding_or_stamp_is_replaced() {
+        let (_project, paths) = indexed("lost-binding");
+        alter_database(
+            &paths,
+            &format!("DELETE FROM project_metadata WHERE key = '{NAMESPACE_BINDING_KEY}';"),
+        );
+        assert_eq!(replaced(&paths), Some(ReplacedReason::BindingMissing));
+
+        let (_project, paths) = indexed("lost-stamp");
+        alter_database(
+            &paths,
+            &format!("DELETE FROM project_metadata WHERE key = '{EXTRACTION_VERSION_KEY}';"),
+        );
+        assert_eq!(replaced(&paths), Some(ReplacedReason::StampMissing));
+        rewrite_binding(&paths, "");
+        assert_eq!(
+            replaced(&paths),
+            Some(ReplacedReason::StampMissing),
+            "an unbound slot's database without its stamp is replaced too"
+        );
+        uninit_index(&paths, deadline(), || false).expect("uninit discards a replaced index");
+        assert!(!paths.current_db().exists());
+
+        let (_project, paths) = indexed("typed-binding");
+        rewrite_binding(&paths, ",\"databaseBinding\":7");
+        assert_eq!(
+            authority(&paths).record.database_binding.as_deref(),
+            Some("7")
+        );
+        assert_eq!(replaced(&paths), Some(ReplacedReason::BindingMismatch));
+        rewrite_binding(&paths, ",\"databaseBinding\":null");
+        assert_eq!(authority(&paths).record.database_binding, None);
+        assert_eq!(replaced(&paths), None, "a null binding is an unbound slot");
+    }
+}

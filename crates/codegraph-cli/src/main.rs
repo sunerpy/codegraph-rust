@@ -2717,6 +2717,7 @@ fn extraction_status_name(status: &codegraph_store::ExtractionStatus) -> &'stati
         codegraph_store::ExtractionStatus::Outdated { .. } => "outdated",
         codegraph_store::ExtractionStatus::Future { .. } => "future",
         codegraph_store::ExtractionStatus::Corrupt { .. } => "corrupt",
+        codegraph_store::ExtractionStatus::Replaced { .. } => "replaced",
     }
 }
 
@@ -8603,6 +8604,12 @@ fn resolve_required_project(path: Option<PathBuf>) -> Result<PathBuf> {
         ),
         ExtractionStatus::Future { built } => bail!(
             "CodeGraph index in {} was built by a newer CodeGraph version (extraction version {built}); upgrade CodeGraph before reading it",
+            project.display()
+        ),
+        // Only an open that reads the database reports it, never the slots.
+        ExtractionStatus::Replaced { reason } => bail!(
+            "CodeGraph index in {} is replaced: {reason}; run `codegraph sync {}` to rebuild it",
+            project.display(),
             project.display()
         ),
         ExtractionStatus::Corrupt { reason } => {
