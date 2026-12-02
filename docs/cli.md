@@ -1920,6 +1920,24 @@ tracked file that turns into one leaves the index. Bytes that are not valid
 UTF-8 are decoded with U+FFFD replacements, so a Latin-1 or binary source file
 is indexed like any other instead of failing the run.
 
+### An index whose last build did not finish
+
+A build that stops before it finishes, because it was killed or failed, leaves
+the index `building`: `status` reports that state, and the reads and MCP tools
+refuse the index. `codegraph init`, and the `init` step of
+`codegraph install --init`, first check, as `status` does, whether another
+process holds the index lock:
+
+- If one does, that process is rebuilding the index. `init` changes nothing
+  and exits 1 at once with
+  `another process is rebuilding the CodeGraph index in <project>; wait for it to finish or try again later`.
+- If none does, the build that left the state ended without finishing. `init`
+  prints `The previous index build in <project> did not finish; rebuilding the index`
+  on stderr, then rebuilds the index as a first `init` does.
+
+An index left `building` without its permanent lock cannot be checked this
+way: `init` refuses it with a message that says to run `codegraph status`.
+
 ### After `uninit --force`
 
 `uninit --force` deletes the database and leaves `.codegraph/` holding its
