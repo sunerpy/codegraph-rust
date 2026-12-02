@@ -36,6 +36,9 @@
 //!   as a separator, `src/a\u{000A}b.ts` is `src/a/u{000A}b.ts`; where that
 //!   file exists too ([`DECOY`]), an answer names the file the path was
 //!   printed for or lists both, and never the other file alone.
+//! - The heading `callers`, `callees` and `impact` print for a definition, in
+//!   the CLI and in MCP: a Vue component's qualified name starts with its
+//!   stored path ([`COMPONENT`]), so it is escaped there as the path is.
 //!
 //! A text answer must hold no code point of the escaped set other than the
 //! line feeds and tabs of its own layout, and no raw name; it must show the
@@ -164,6 +167,18 @@ const DECOY: &str = "src/a/u{000A}b.ts";
 const GODOT_DECOY_REAL: &str = "res/d\ne.tres";
 const GODOT_DECOY_PRINTED: &str = "res/d\\u{000A}e.tres";
 const GODOT_DECOY: &str = "res/d/u{000A}e.tres";
+
+/// A Vue component in a directory whose name holds a line feed. The
+/// component's qualified name is `{stored path}::Button`.
+const COMPONENT: &str = "src/x\ny/Button.vue";
+/// The directory of [`COMPONENT`], raw.
+const COMPONENT_DIRECTORY: &str = "x\ny";
+/// The qualified name of [`COMPONENT`]'s component as text output writes it.
+const COMPONENT_QUALIFIED: &str = "src/x\\u{000A}y/Button.vue::Button";
+/// A second definition of the component, so an answer heads each one.
+const OTHER_COMPONENT: &str = "src/other/Button.vue";
+/// The source of both components.
+const COMPONENT_SOURCE: &str = "<template>\n  <button>{{ label }}</button>\n</template>\n<script setup lang=\"ts\">\ndefineProps<{ label: string }>()\n</script>\n";
 
 impl Name {
     /// The stored file name, raw.
@@ -733,6 +748,21 @@ impl Report {
             let problem = format!("names neither {DECOY_PRINTED} nor both files");
             self.add(what, &[problem], answer);
         }
+    }
+
+    /// `answer` passes [`Report::text`], and names [`COMPONENT`]'s component
+    /// by its escaped qualified name, its directory never raw: a line feed
+    /// is layout to [`Report::text`].
+    fn component(&mut self, what: &str, answer: &str) {
+        self.text(what, answer, &[]);
+        let mut problems = Vec::new();
+        if answer.contains(COMPONENT_DIRECTORY) {
+            problems.push(format!("raw directory {COMPONENT_DIRECTORY:?}"));
+        }
+        if !answer.contains(COMPONENT_QUALIFIED) {
+            problems.push(format!("no {COMPONENT_QUALIFIED}"));
+        }
+        self.add(what, &problems, answer);
     }
 
     #[track_caller]
@@ -1490,4 +1520,39 @@ fn explore_names_the_files_a_printed_path_set_aside_escaped() {
     report.require(&what, &answer, "#### src/p/m\\u{001B}n.ts");
     report.require(&what, &answer, "Not pinned: 3 other `m\\u{001B}n.ts` files");
     report.assert_clean("explore set-aside note");
+}
+
+#[test]
+fn definition_headings_escape_the_stored_path_a_qualified_name_holds() {
+    let mut report = Report::default();
+    // With two definitions an answer heads each one; with one, the CLI still
+    // heads its answer with the definition, and MCP lists the component and
+    // its file as two.
+    for paths in [&[COMPONENT, OTHER_COMPONENT][..], &[COMPONENT]] {
+        let files: Vec<(&str, String)> = paths
+            .iter()
+            .map(|&path| (path, COMPONENT_SOURCE.to_string()))
+            .collect();
+        let project = Project::new(&files);
+        let root = project.root_arg();
+        project.run(&["init", root]);
+        let stored = project.stored_paths();
+        assert!(
+            stored.iter().any(|path| path == COMPONENT),
+            "the index stores {COMPONENT:?}: {stored:?}"
+        );
+        let definitions = format!("{} component(s)", paths.len());
+        for command in ["callers", "callees", "impact"] {
+            let args = [command, "Button", "-p", root];
+            let answer = project.run(&args).stdout;
+            let what = format!("{}, {definitions}", project.describe(&args));
+            report.component(&what, &answer);
+        }
+        let mut session = Session::start(&project);
+        for tool in ["codegraph_callers", "codegraph_callees", "codegraph_impact"] {
+            let answer = session.call(tool, json!({ "symbol": "Button" }));
+            report.component(&format!("{tool} Button, {definitions}"), &answer);
+        }
+    }
+    report.assert_clean("definition headings");
 }

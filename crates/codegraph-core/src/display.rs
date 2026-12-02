@@ -359,18 +359,41 @@ mod tests {
     }
 
     #[test]
-    fn only_a_file_node_has_its_names_escaped() {
+    fn only_a_file_node_has_its_name_escaped() {
         let file = node(NodeKind::File, "a\nb.ts", "src/a\nb.ts");
         assert_eq!(node_name(&file), "a\\u{000A}b.ts");
         assert_eq!(node_qualified_name(&file), "src/a\\u{000A}b.ts");
         let symbol = node(NodeKind::Function, "g\u{202e}h", "M::g\u{202e}h");
         assert!(matches!(node_name(&symbol), Cow::Borrowed("g\u{202e}h")));
-        assert!(matches!(
-            node_qualified_name(&symbol),
-            Cow::Borrowed("M::g\u{202e}h")
-        ));
         let plain = node(NodeKind::File, "b.ts", "src/b.ts");
         assert!(matches!(node_name(&plain), Cow::Borrowed("b.ts")));
+    }
+
+    #[test]
+    fn every_qualified_name_is_escaped_as_a_path_is() {
+        // A component's or a route's qualified name starts with its stored
+        // path, and a route's ends in a path made of its directories.
+        for (kind, qualified, shown) in [
+            (
+                NodeKind::Component,
+                "src/x\ny/Button.vue::Button",
+                "src/x\\u{000A}y/Button.vue::Button",
+            ),
+            (
+                NodeKind::Route,
+                "app/x\u{1b}y/route.ts::GET:/x\u{1b}y",
+                "app/x\\u{001B}y/route.ts::GET:/x\\u{001B}y",
+            ),
+            (NodeKind::Function, "M::g\u{202e}h", "M::g\\u{202E}h"),
+        ] {
+            let named = node(kind, "n", qualified);
+            assert_eq!(node_qualified_name(&named), shown, "{kind:?}");
+        }
+        let plain = node(NodeKind::Component, "Button", "src/b/Button.vue::Button");
+        assert!(matches!(
+            node_qualified_name(&plain),
+            Cow::Borrowed("src/b/Button.vue::Button")
+        ));
     }
 
     #[test]
