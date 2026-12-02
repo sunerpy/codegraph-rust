@@ -1163,7 +1163,8 @@ fn corroborate_current_database_with(
 /// another or none, or one that lost its extraction stamp, is not the database
 /// the namespace published and is reported as replaced, ahead of the stamp and
 /// schema checks, since neither tells anything about a database the namespace
-/// did not publish.
+/// did not publish. A database without the `project_metadata` table records
+/// neither row (see [`project_metadata_value`]).
 ///
 /// `allow_live_sidecar` relaxes ONLY the sidecar check, and only for a
 /// write-capable open. The sidecar-free rule is an artifact contract for the
@@ -1214,16 +1215,12 @@ fn corroborate_current_database_options(
     if let Some(reason) = binding_mismatch(&conn, &db_path, published)? {
         return Ok(CurrentDatabase::Replaced(reason));
     }
-    let stamp = conn
-        .query_row(
-            "SELECT value FROM project_metadata WHERE key = ?1",
-            [EXTRACTION_VERSION_KEY],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|source| StoreError::ReadExtractionStamp {
-            path: db_path.clone(),
-            source,
+    let stamp =
+        project_metadata_value::<String>(&conn, EXTRACTION_VERSION_KEY).map_err(|source| {
+            StoreError::ReadExtractionStamp {
+                path: db_path.clone(),
+                source,
+            }
         })?;
     if stamp.is_none() {
         // Every database a rebuild publishes carries its stamp.
@@ -1256,13 +1253,7 @@ fn binding_mismatch(
     let Some(published) = published else {
         return Ok(None);
     };
-    let recorded = conn
-        .query_row(
-            "SELECT value FROM project_metadata WHERE key = ?1",
-            [NAMESPACE_BINDING_KEY],
-            |row| row.get::<_, rusqlite::types::Value>(0),
-        )
-        .optional()
+    let recorded = project_metadata_value::<rusqlite::types::Value>(conn, NAMESPACE_BINDING_KEY)
         .map_err(|source| StoreError::ReadNamespaceBinding {
             path: db_path.to_path_buf(),
             source,
@@ -1276,6 +1267,34 @@ fn binding_mismatch(
         }
         Some(_) => Some(ReplacedReason::BindingMismatch),
     })
+}
+
+/// `key`'s value in the `project_metadata` table of the database `conn`
+/// reads. Every database a rebuild publishes has that table; one without it,
+/// such as another tool's database, records no row, so the table's absence
+/// reads as the row's. Any other failure, the table's shape or a damaged page
+/// included, is returned.
+fn project_metadata_value<T: rusqlite::types::FromSql>(
+    conn: &Connection,
+    key: &str,
+) -> rusqlite::Result<Option<T>> {
+    let has_table = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_metadata'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !has_table {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT value FROM project_metadata WHERE key = ?1",
+        [key],
+        |row| row.get::<_, T>(0),
+    )
+    .optional()
 }
 
 /// The corroboration `uninit --force` runs on a `Current` namespace before its

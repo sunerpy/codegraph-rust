@@ -866,7 +866,9 @@ slot names a binding: reads, `status`, MCP requests, the daemon's startup
 check, a sync, `index`, `init` and `uninit --force`. A database that records
 another binding or none is `replaced`. So is a `current` database that has lost
 its extraction stamp, bound or not, since every database a full index publishes
-carries one.
+carries one. A database without the `project_metadata` table, such as another
+tool's SQLite file, records neither row and is replaced the same way; any other
+failure to read either row is an error, and the open fails.
 
 No command serves a replaced database. Reads and MCP tools refuse it, naming
 the reason and `codegraph sync`; `status` reports it as `replaced`

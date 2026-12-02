@@ -1167,8 +1167,10 @@ closes. A live or contended owner is never folded underneath
 
 A current index's state slot names the database it published, and a database
 that is not that one is `replaced`: it records another binding or none, or it
-has lost its extraction stamp. An index whose slot names no binding yet, such as
-one an older release built, is served and bound by its first sync
+has lost its extraction stamp. A database without the `project_metadata` table
+that holds both, such as another tool's SQLite file, has neither. An index
+whose slot names no binding yet, such as one an older release built, is served
+and bound by its first sync
 ([`data-model.md`](data-model.md#database-binding)). `status --json` reports a
 replaced database with `extractionStatus: "replaced"` and
 `initialized: false`, and `extractionStatusDetail` gives the reason and the

@@ -623,6 +623,31 @@ mod tests {
         );
     }
 
+    /// A database whose schema cannot be read, here because the b-tree header
+    /// of its first page, which holds the schema, names no page type, is not
+    /// taken for one without the metadata table: the open fails with the
+    /// read's error, bound slot or not.
+    #[test]
+    fn a_database_whose_schema_cannot_be_read_is_an_error() {
+        let (_project, paths) = indexed("damaged-schema");
+        let mut bytes = std::fs::read(paths.current_db()).expect("read the database");
+        bytes[100] = 0xff;
+        std::fs::write(paths.current_db(), bytes).expect("damage the first page");
+        let error = Store::open_for_read(&paths, deadline(), || false)
+            .expect_err("a database whose schema cannot be read is not served");
+        assert!(
+            matches!(error, StoreError::ReadNamespaceBinding { .. }),
+            "{error:?}"
+        );
+        rewrite_binding(&paths, "");
+        let error = Store::open_for_read(&paths, deadline(), || false)
+            .expect_err("a database whose schema cannot be read is not served");
+        assert!(
+            matches!(error, StoreError::ReadExtractionStamp { .. }),
+            "{error:?}"
+        );
+    }
+
     /// Writes slot `index` as a valid `Current` at `sequence` that names no
     /// binding, as a release before bindings wrote one.
     fn write_unbound_current(paths: &IndexPaths, index: usize, sequence: u64) {
