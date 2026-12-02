@@ -1408,23 +1408,32 @@ to attach or start a daemon, a start that lost the claim, the heal, `unlock` and
 candidates for a hello, first the one a client of the record connects to, over a
 connection that proves the listener's user; each candidate gets at most 500 ms,
 and all of them 2 s. A daemon of this project that answers makes the owner
-`Live`, whatever pid the record names; a process not proven to be one at that
+`Live`, whatever pid or socket the record names, and a session attaches at the
+candidate it answered at; a process not proven to be one at that
 first candidate makes it `Unproven`. When no daemon answers, the record decides.
 No record is `Absent`, and a dead pid or an entry that is no record is `Stale`.
 For a live pid, a held writer slot is `Busy` (a daemon still starting, or a
 direct session), a record published in the last 10 s (or up to 1 s ahead of the
 clock) is `Starting`, and otherwise the OS says what the process runs. Another
-program makes the record `Stale`. A CodeGraph server, or a process the OS says
-nothing about, is `Unresponsive`: its record stays, and the refusal names the
+program makes the record `Stale`, and so does a CodeGraph server that started
+more than 2 s after the record was published: a daemon publishes its record after
+it starts, so that process was only given the dead daemon's pid. A live daemon
+holds its writer slot and is `Busy` before its start is compared, so a wall clock
+set forward since it started cannot make its record stale. Any other CodeGraph
+server, or a process the OS says nothing about, is `Unresponsive`: its record
+stays, and the refusal names the
 pid, what it runs, and how to clear it. A daemon starts only over `Stale` or `Absent`, and a stale
 record is removed only while the entry still holds the bytes that were judged.
 `status` reports a running daemon only for `Live`.
 
 `process_identity` asks the OS, within 2 s per lookup. Linux and Android read
 the `exe` link, `cmdline` and `stat` of `/proc/<pid>` through one handle on the
-directory, so every read describes the same process; other Unix systems run
+directory, so every read describes the same process, and the running boot's
+`boot_id`, which with the start tick in `stat` places the process's start on the
+boot clock; other Unix systems run
 `ps -ww -o lstart= -o command= -p <pid>`; Windows reads the image path and the
-creation time, and no command line. A process runs a CodeGraph server when its
+creation time, and no command line, and a process that has exited counts as
+gone though its pid still opens. A process runs a CodeGraph server when its
 executable's file name starts with `codegraph`, ASCII case ignored, and its
 arguments, where the OS gives them, hold `serve` and the role's flag (`--mcp`
 for a daemon, `--http` for an HTTP server). When the executable cannot be read,
@@ -1432,8 +1441,12 @@ as for another user's process on Linux, the program the arguments name
 decides. A lookup that says nothing is `Unknown`, which is never evidence, and
 this process is never another process. `codegraph http stop` uses the same
 lookup: it signals a registered pid only when the process runs a CodeGraph HTTP
-server and, where the OS gives a start time, started no more than 2 s after the
-entry was written ([`cli.md`](cli.md#codegraph-http--list-and-stop-detached-http-mcp-servers)).
+server that started when the entry says. A Linux entry records its server's boot
+and start tick, and both must match, so setting the wall clock, which moves the
+start times Linux derives from the boot time, changes nothing. Elsewhere, and for
+an entry without them, the process must have started no more than 2 s after the
+entry was written, where the OS gives a start time
+([`cli.md`](cli.md#codegraph-http--list-and-stop-detached-http-mcp-servers)).
 
 Socket removal follows one rule. A daemon removes the socket it bound itself
 when it exits. Any other cleanup removes the entry at a socket path only after
@@ -1512,7 +1525,8 @@ is missing, is neither a socket nor a link, or refuses a non-blocking connect
 (made through a link, as a client's is), while a connect that goes through
 counts whoever accepts it, and so does one that would wait; on Windows no pipe
 of the project's name exists. And the record must be missing, or `daemon_owner`
-must find it stale by its pid, dead or running another program; an entry that
+must find it stale by its pid, dead, running another program, or a CodeGraph
+server that started after the record; an entry that
 is no record keeps the recovery off, and a daemon start removes it as stale and
 runs the check again. The fold then runs under a bounded exclusive lease, on a
 connection that first proves it is the only one with the database open. After

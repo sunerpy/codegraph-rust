@@ -963,8 +963,12 @@ program. Each command therefore asks the OS what the pid runs, for at most 2 s
 (Linux reads `/proc`, other Unix systems run `ps`, and Windows reads the image
 name and creation time but no command line). The pid counts as the registered
 server when its executable's file name starts with `codegraph`, its command line,
-where the OS gives one, runs `serve --http`, and its start time, where the OS
-gives one, is no more than 2 s after the entry's `startedAt`.
+where the OS gives one, runs `serve --http`, and it started when the entry says.
+On Linux an entry records the boot its server started in (`bootId`) and its start
+in clock ticks after that boot (`startTicks`), and the pid must match both, so
+setting the wall clock does not change the answer. Elsewhere, and for an entry
+without them, the pid's start time, where the OS gives one, must be no more than
+2 s after the entry's `startedAt`.
 
 - `list` and `status` leave out an entry whose pid is provably not that server,
   and keep the entry on disk. An entry whose pid the OS tells nothing about is
@@ -1140,7 +1144,8 @@ acquisition, and a starting daemon does before its startup check. Each attempts
 it only once nothing of the project is left running: no process holds its writer
 slot, nothing listens at its rendezvous candidates (a candidate that accepts a
 connection counts, whoever answers), and its `daemon.pid` is missing or names a
-dead pid or another program. A bounded exclusive lease must then succeed, and the
+dead pid, another program, or a CodeGraph server that started more than 2 s after
+the record was published. A bounded exclusive lease must then succeed, and the
 store folds the log only after proving that no other SQLite connection has the
 database open. An open connection, a `sqlite3` shell included, leaves everything
 as it was, and the read gate keeps refusing the index while that connection stays
@@ -1347,7 +1352,9 @@ codegraph unlock [path]   # removes a record no daemon owns; a running daemon's 
 
 `unlock` judges `.codegraph/daemon.pid` the way a daemon start does. It removes
 the record when no daemon answers for the project and the record's pid is dead
-or, as the OS reports, runs another program. It also removes an entry that is
+or, as the OS reports, runs another program or a CodeGraph server that started
+more than 2 s after the record was published, which is a process the OS gave the
+dead daemon's pid to. It also removes an entry that is
 no daemon's record: a link (dangling or not), a FIFO, a device, a socket, or a
 regular file that is too large, not UTF-8, or not a record. It removes the entry
 itself, never what a link names, and only while the entry is still the one it
@@ -1356,7 +1363,8 @@ the reason when a daemon answers for the project, a live writer holds the
 project's writer slot, the record was published in the last 10 s, the process
 at the project's rendezvous is not proven to be this user's daemon, or the
 record cannot be read. When the record names a live process that runs a
-CodeGraph server but does not answer, or one the OS tells nothing about,
+CodeGraph server, started no later than that, and does not answer, or one the OS
+tells nothing about,
 `unlock` keeps the record and prints the pid, what the process runs, and how to
 clear it: stop the process with `kill <pid>` (on Windows
 `taskkill /PID <pid> /F`), or delete `.codegraph/daemon.pid`. See
@@ -1835,11 +1843,13 @@ the readers.
   project's rendezvous and by what the OS says the process runs
   ([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)). When no
   daemon answers, no writer holds the project's writer slot, and the process
-  runs another program, the record is stale as well: the next daemon start
+  runs another program, or a CodeGraph server that started more than 2 s after
+  the record was published, the record is stale as well: the next daemon start
   removes it, and the process is never signalled. A
   running daemon publishes its own record over such a record within a few
   seconds. A record that names a live process running a CodeGraph server that
-  does not answer, or a process the OS tells nothing about, stays: no daemon
+  started no later than that and does not answer, or a process the OS tells
+  nothing about, stays: no daemon
   starts, `daemon.log` and the session's stderr name the pid, what it runs and
   how to clear it (`kill <pid>`, on Windows `taskkill /PID <pid> /F`, or
   deleting `.codegraph/daemon.pid`), and sessions serve reads without
