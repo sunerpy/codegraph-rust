@@ -23,7 +23,11 @@
 //!   symbol-pointer hint.
 //! - JSON output (`--json`, `context --format json`, `affected`, `export` and
 //!   `codegraph_export`): each name parses back to the stored name, and no
-//!   escaped form appears outside a Markdown field.
+//!   escaped form appears outside a Markdown field. `node --json` and
+//!   `explore --json` print an envelope instead, `{command, query, output,
+//!   isError}`: its `output` is the MCP tool's Markdown, which names each file
+//!   escaped, and its `query` echoes the argument, so no field of it holds a
+//!   name the index stores.
 //! - `audit` on a Godot project whose resources and scenes carry such names
 //!   ([`GODOT`]): orphans, dangling references, the sites that reference a
 //!   path, the verify plan, and the same in `--json`.
@@ -685,6 +689,15 @@ script = ExtResource("1")
         report.stderr(&what, &printed.stderr, &[]);
     }
 
+    /// Run `node --json` or `explore --json`, checked by
+    /// [`Report::envelope`].
+    fn envelope(&self, report: &mut Report, args: &[&str], expected: &[&Name]) {
+        let printed = self.run(args);
+        let what = self.describe(args);
+        report.envelope(&what, &printed.stdout, args, expected);
+        report.stderr(&what, &printed.stderr, &[]);
+    }
+
     /// Run a text command whose path argument `name` takes the printed form
     /// in `given` and the stored one in `stored`: the first must answer as
     /// text, and as the second does once the second's echo of the argument
@@ -822,6 +835,38 @@ impl Report {
                 .map(|name| format!("no string {:?}", name.stored)),
         );
         self.add(what, &problems, answer);
+    }
+
+    /// `answer` is the envelope `node --json` and `explore --json` print:
+    /// it passes [`Report::json`] with its `output` as Markdown and no name
+    /// expected, as it holds none the index stores; its keys are `command`,
+    /// `query`, `output` and `isError` alone; `command` and `query` are the
+    /// subcommand and the argument `args` gave, `isError` is false; and
+    /// `output` passes [`Report::text`] for `expected`.
+    fn envelope(&mut self, what: &str, answer: &str, args: &[&str], expected: &[&Name]) {
+        self.json(what, answer, &[], &["/output"]);
+        let Ok(envelope) = serde_json::from_str::<Value>(answer) else {
+            return;
+        };
+        let keys: BTreeSet<&str> = envelope
+            .as_object()
+            .map(|fields| fields.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let mut problems = Vec::new();
+        if keys != BTreeSet::from(["command", "isError", "output", "query"]) {
+            problems.push(format!("keys {keys:?}"));
+        }
+        for (key, given) in [("command", args[0]), ("query", args[1])] {
+            if envelope[key] != given {
+                problems.push(format!("{key} is not {}", excerpt(given)));
+            }
+        }
+        if envelope["isError"].as_bool() != Some(false) {
+            problems.push("isError is not false".to_string());
+        }
+        self.add(what, &problems, answer);
+        let output = envelope["output"].as_str().unwrap_or_default();
+        self.text(&format!("{what} .output"), output, expected);
     }
 
     /// `answer` is `expected`.
@@ -1358,8 +1403,10 @@ fn json_output_keeps_the_stored_names() {
         project.json(&mut report, &callees, &[name, callee(index)], &[]);
         let impact = ["impact", function, "-p", root, "--depth", "4", "--json"];
         project.json(&mut report, &impact, &all, &[]);
+        // The envelope's `output` is the file view's Markdown: it names the
+        // file and the file that calls into it, escaped.
         let node = ["node", name.stored, "-p", root, "--json"];
-        project.json(&mut report, &node, &[name], &["/output"]);
+        project.envelope(&mut report, &node, &[name, caller(index)]);
         project.json(
             &mut report,
             &["affected", name.stored, "-p", root],
@@ -1369,7 +1416,7 @@ fn json_output_keeps_the_stored_names() {
     }
     project.json(&mut report, &["files", "-p", root, "--json"], &all, &[]);
     let explore = ["explore", EXPLORE_QUERY, "-p", root, "--json"];
-    project.json(&mut report, &explore, &[], &["/output"]);
+    project.envelope(&mut report, &explore, &all);
     let context = ["context", CONTEXT_TASK, "-p", root, "--format", "json"];
     project.json(&mut report, &context, &all, &[]);
     project.json(&mut report, &["check", "-p", root, "--json"], &all, &[]);
