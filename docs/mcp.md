@@ -572,13 +572,24 @@ LLM a high-level structural summary of the entire codebase.
 
 Three error channels:
 
-- **Unknown tool name** — JSON-RPC error `-32602` (invalid params).
+- **Unknown tool name, or `arguments` that is not an object** — JSON-RPC error
+  `-32602` (invalid params); no tool runs.
 - **Missing or invalid required argument** — tool result with
   `{content: ..., isError: true}` and `Error: <message>` body.
 - **A project whose index cannot be opened** — the same `isError` tool result,
   `Failed to open project at <path>: <reason>`. An index a newer CodeGraph wrote
   is one: the reason names both schema versions and nothing in the index changes
   ([`cli.md`](cli.md#an-index-a-newer-codegraph-wrote)).
+
+A `tools/call` passes its arguments as an object. A missing `arguments`, `null`
+and `{}` mean no arguments, and so does `""`, which some clients send for none:
+that call gets the answer of the same call without `arguments`. Every other
+value gets `-32602` with the message `tools/call arguments must be an object`:
+a non-empty string, a number, a boolean or an array, `0` and `false` included.
+The arguments are checked before the tool is looked up, so a call that names an
+unknown tool with such arguments gets this error too. Every stdio session, one
+launched at `$HOME` included, and the Streamable HTTP server answer the same
+way.
 
 A file whose source is not served because it lies outside the project root is
 not an error: the view says so in an ordinary result
@@ -686,12 +697,20 @@ The common case is an IDE or agent (e.g. Kiro) that launches
 without the guard, the server would spawn a daemon that indexes the entire home
 tree and peg a CPU at 99%. In this initial safe mode the server still answers the
 handshake, but it will not start background services against such a root,
-attach to a daemon already running for it, or take its writer slot. If the
-client advertises MCP roots support, the server sends `roots/list`, adopts the
-first indexed root from the client's response, starts or attaches to that root's
-shared project daemon, then proxies the current stdio session to that daemon.
-That lets a single global config recover the real project even when the launch
-CWD was home, without hardcoding `--path`. An `initialize` is answered with the
+attach to a daemon already running for it, or take its writer slot. The session
+adopts the indexed project its client names: the workspace in its `initialize`
+(`rootUri`, `rootPath` or `workspaceFolders[0].uri`) or, if the client
+advertises MCP roots support, the first indexed root of its answer to the
+`roots/list` the server sends ([Project resolution](#project-resolution)). The
+server then starts or attaches to that root's shared project daemon and proxies
+the rest of the stdio session to it. With `CODEGRAPH_NO_DAEMON=1`, or when it
+cannot attach to that daemon, it serves the adopted project's index in this
+process instead, without live sync. Either way the session goes on serving: the
+server that takes it over reads the client's `initialize` and
+`notifications/initialized` first, and its reply to that `initialize` is
+dropped, so the client gets one answer. That lets a single global config
+recover the real project even when the launch CWD was home, without hardcoding
+`--path`. An `initialize` is answered with the
 protocol version a direct session would negotiate. A client on MCP 2026-07-28
 opens with `server/discover` instead and names its protocol version in each
 request's `_meta`; such a session is answered throughout by the handler a direct
@@ -748,6 +767,28 @@ file watching. Streamable HTTP global/no-path mode does not adopt a cwd child;
 because HTTP requests carry no session, one explicit-project service broker is
 shared by the whole server process, so the 32-project bound and the retained
 connections last until the server exits.
+
+### When a stdio session ends
+
+A stdio session ends when its host closes the session's stdin. It also ends when
+the host stops reading the session's stdout but keeps stdin open: the first
+reply the session cannot write because nothing reads the other end any more
+ends it. That failure is `EPIPE` on a pipe, a reset or aborted connection on a
+socket, and on Windows a broken, closing or disconnected pipe. The session then
+exits with status 0, as at the end of its input. A session served in this
+process releases what it holds; under `CODEGRAPH_NO_DAEMON=1` that is the
+project's writer slot, watcher and catch-up, so the next direct session for the
+project is accepted. A session proxied to the shared daemon closes only its own
+daemon connection, and the daemon serves its other sessions on. Other write
+failures do not end a session. A host that reads slowly only holds replies
+back, and one that stops reading while the session is idle is noticed at the
+next reply.
+
+A session launched at a root no index may be built in (see above) holds no
+writer slot. Until it adopts a project, the first reply it cannot write ends it
+with status 1. Once it serves an adopted project in this process, or answers a
+2026-07-28 client, a host that stops reading does not end it: it runs until
+stdin closes.
 
 ---
 
