@@ -2,6 +2,8 @@
 //! several existing indexes through explicit `projectPath` values. First access
 //! waits for catch-up, each project gets one shared daemon/watcher owner, and a
 //! second connected MCP session keeps that owner alive after the first closes.
+//! An index a session built for its launch folder with automatic
+//! initialization on gets the same live sync in that session.
 
 #![cfg(unix)]
 
@@ -76,9 +78,15 @@ struct McpClient {
 
 impl McpClient {
     fn spawn(workspace: &Path, registry: &Path, name: &str) -> Self {
+        Self::spawn_with(workspace, registry, name, &[])
+    }
+
+    /// [`McpClient::spawn`] with `env` added to the session's environment.
+    fn spawn_with(workspace: &Path, registry: &Path, name: &str, env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(bin())
             .args(["serve", "--mcp"])
             .current_dir(workspace)
+            .envs(env.iter().copied())
             .env("CODEGRAPH_MCP_REGISTRY_DIR", registry)
             .env("CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS", "60000")
             .env("CODEGRAPH_DAEMON_MAX_IDLE_MS", "60000")
@@ -316,4 +324,57 @@ fn explicit_projects_catch_up_and_share_watcher_ownership_across_sessions() {
     second.close();
     shutdown_daemon(&service_a);
     shutdown_daemon(&service_b);
+}
+
+/// Stops the daemon serving a project when dropped, however the test ends.
+struct DaemonStop(PathBuf);
+
+impl Drop for DaemonStop {
+    fn drop(&mut self) {
+        if let Ok(paths) = codegraph_core::IndexPaths::resolve(&self.0, None) {
+            let _ = codegraph_daemon::request_daemon_shutdown(&self.0, paths.project_identity());
+        }
+    }
+}
+
+/// With automatic initialization on and the daemon allowed, the index a
+/// session builds for its launch folder gets live sync in that session: an
+/// edit made after the build becomes visible.
+#[test]
+fn auto_init_index_gets_live_sync_in_the_same_session() {
+    let workspace = TestDir::new("auto-init");
+    let project = workspace.path().join("autoinit-live");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::create_dir_all(project.join(".git/objects")).unwrap();
+    fs::create_dir_all(project.join(".git/refs")).unwrap();
+    fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        project.join("src/live.ts"),
+        "export function initialAutoInit(): number { return 1; }\n",
+    )
+    .unwrap();
+    let registry = workspace.path().join("mcp-registry");
+    let _daemon = DaemonStop(project.clone());
+
+    let mut client = McpClient::spawn_with(
+        &project,
+        &registry,
+        "auto-init-live",
+        &[
+            ("CODEGRAPH_MCP_AUTO_INIT", "1"),
+            ("CODEGRAPH_MCP_AUTO_INIT_WAIT_MS", "30000"),
+        ],
+    );
+    // The first call builds the launch folder's index within its wait.
+    let built = client.search(&project, "initialAutoInit");
+    assert!(is_symbol_hit(&built, "initialAutoInit"), "{built}");
+
+    let edited = "editedAfterAutoInitUnique";
+    fs::write(
+        project.join("src/live.ts"),
+        format!("export function {edited}(): number {{ return 2; }}\n"),
+    )
+    .unwrap();
+    wait_for_watched_symbol(&mut client, &project, edited);
+    client.close();
 }

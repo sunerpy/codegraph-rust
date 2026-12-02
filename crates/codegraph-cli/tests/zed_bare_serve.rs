@@ -11,13 +11,19 @@
 //!   (b) `codegraph_search` (no projectPath) returns a NON-EMPTY, non-error
 //!       result resolved against the adopted root,
 //!   (c) the unindexed cwd still has NO `.codegraph/` dir afterward.
+//!
+//! With automatic initialization switched on (`CODEGRAPH_MCP_AUTO_INIT=1`)
+//! and the cwd an unindexed git repository root, the session still adopts an
+//! indexed root its client reports and builds nothing in the cwd; a client
+//! whose roots leave the cwd out is told why the cwd was not indexed.
 
 #![cfg(unix)]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -243,5 +249,285 @@ fn zed_bare_serve_adopts_roots_and_does_not_self_index_cwd() {
     assert!(
         !unindexed.path().join(".codegraph").exists(),
         "bare serve from an unindexed cwd must NOT create .codegraph/ in it"
+    );
+}
+
+/// The switch and the first call's wait an MCP host sets to opt in to
+/// automatic initialization of the session's launch folder. The wait is long
+/// enough for a build started by mistake to finish inside the call.
+const AUTO_INIT: [(&str, &str); 2] = [
+    ("CODEGRAPH_MCP_AUTO_INIT", "1"),
+    ("CODEGRAPH_MCP_AUTO_INIT_WAIT_MS", "30000"),
+];
+
+/// What a refused automatic initialization says before the consent sentence.
+const DID_NOT_RUN: &str = "Automatic initialization did not run: ";
+
+/// The sentence every not-indexed answer ends with.
+const ASK_BEFORE_INIT: &str = "If the project has no CodeGraph index yet, tell the user so, offer to run `codegraph init .` in the project directory, and do not run it without the user's consent.";
+
+/// An unindexed copy of the mini fixture at `dir/name` with one more function,
+/// `symbol`, at the root of a synthetic git checkout.
+fn git_root_copy(dir: &TestDir, name: &str, symbol: &str) -> PathBuf {
+    let project = dir.path().join(name);
+    copy_tree(&mini_fixture(), &project);
+    fs::write(
+        project.join("src").join(format!("{symbol}.ts")),
+        format!("export function {symbol}(): number {{\n  return 1;\n}}\n"),
+    )
+    .unwrap();
+    fs::create_dir_all(project.join(".git/objects")).unwrap();
+    fs::create_dir_all(project.join(".git/refs")).unwrap();
+    fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    project
+}
+
+fn init_project(project: &Path) {
+    let status = Command::new(bin())
+        .args(["init", project.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run codegraph init");
+    assert!(status.success(), "init failed for {}", project.display());
+}
+
+/// A direct `serve --mcp` session started in `cwd` with automatic
+/// initialization on, whose client declares roots and answers the server's
+/// `roots/list` with `roots`. Every stdout line read must be JSON-RPC.
+struct RootsClient {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+}
+
+impl RootsClient {
+    fn start(cwd: &Path, state: &Path, roots: &[&Path]) -> Self {
+        let mut child = Command::new(bin())
+            .args(["serve", "--mcp"])
+            .current_dir(cwd)
+            .envs(AUTO_INIT)
+            .env("CODEGRAPH_NO_DAEMON", "1")
+            .env("CODEGRAPH_NO_WATCH", "1")
+            .env("CODEGRAPH_MCP_REGISTRY_DIR", state.join("mcp-registry"))
+            .env("CODEGRAPH_HTTP_REGISTRY_DIR", state.join("http-registry"))
+            .env_remove("CODEGRAPH_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn serve --mcp");
+        let stdout = child.stdout.take().expect("child stdout");
+        let (lines_tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if lines_tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut client = Self {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+        };
+        client.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "roots": { "listChanged": true } },
+                "clientInfo": { "name": "zed", "version": "1" }
+            }
+        }));
+        let first = client.next();
+        assert_eq!(
+            first["id"],
+            json!(1),
+            "first frame is the initialize result"
+        );
+        client.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        let request = client.next();
+        assert_eq!(request["method"], json!("roots/list"), "{request}");
+        let listed: Vec<Value> = roots
+            .iter()
+            .map(|root| json!({ "uri": format!("file://{}", root.display()), "name": "root" }))
+            .collect();
+        client.send(&json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": { "roots": listed }
+        }));
+        client
+    }
+
+    fn send(&mut self, frame: &Value) {
+        let stdin = self.stdin.as_mut().expect("child stdin");
+        writeln!(stdin, "{frame}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// The next stdout line; the deadline is a deadlock guard only.
+    fn next(&mut self) -> Value {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(60))
+                .expect("a JSON-RPC line before the deadlock guard");
+            if let Some(value) = json_rpc_line(&line) {
+                return value;
+            }
+        }
+    }
+
+    /// `codegraph_search` with `arguments` and its reply.
+    fn search(&mut self, id: u64, arguments: Value) -> Value {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "codegraph_search", "arguments": arguments }
+        }));
+        loop {
+            let frame = self.next();
+            if frame.get("method").is_none() && frame["id"] == json!(id) {
+                return frame;
+            }
+        }
+    }
+
+    /// Close stdin, wait for the exit, and check every line written after the
+    /// last one read; stdout closes with the session.
+    fn finish(mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "serve --mcp did not exit after stdin EOF"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "serve --mcp exited with {status:?}");
+        loop {
+            match self.lines.recv_timeout(Duration::from_secs(10)) {
+                Ok(line) => {
+                    json_rpc_line(&line);
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("stdout stayed open after the session exited")
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RootsClient {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// One stdout line as JSON; every non-empty line must be JSON-RPC.
+fn json_rpc_line(line: &str) -> Option<Value> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value: Value = serde_json::from_str(trimmed)
+        .unwrap_or_else(|_| panic!("a stdout line is not JSON: {line:?}"));
+    assert_eq!(value["jsonrpc"], json!("2.0"), "not JSON-RPC: {line}");
+    Some(value)
+}
+
+fn reply_text(reply: &Value) -> &str {
+    reply["result"]["content"][0]["text"].as_str().unwrap_or("")
+}
+
+/// With automatic initialization on, a session started in an unindexed git
+/// root still adopts the indexed root its client reports, and builds nothing
+/// in the folder it started in.
+#[test]
+fn zed_bare_serve_with_auto_init_adopts_the_clients_indexed_root() {
+    let launch_home = TestDir::new("auto-launch");
+    let indexed_home = TestDir::new("auto-indexed");
+    let launch = git_root_copy(&launch_home, "launch", "zqlaunchroot");
+    let indexed = git_root_copy(&indexed_home, "proj", "zqadoptedroot");
+    init_project(&indexed);
+    let mut client = RootsClient::start(&launch, launch_home.path(), &[&indexed]);
+
+    // As in the test above, a call can race ahead of the adoption; retry it.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut id = 2;
+    let text = loop {
+        let reply = client.search(id, json!({ "query": "zqadoptedroot" }));
+        let text = reply_text(&reply).to_string();
+        if reply["result"]["isError"] != json!(true)
+            && !text.contains("No indexed project resolved")
+        {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the client's root was never adopted: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        id += 1;
+    };
+    client.finish();
+
+    assert!(
+        text.contains("### zqadoptedroot ("),
+        "the answer comes from the adopted root: {text}"
+    );
+    assert!(
+        !launch.join(".codegraph").exists(),
+        "a client that reports an indexed root keeps the launch folder unindexed"
+    );
+}
+
+/// With automatic initialization on, a client whose roots leave out the
+/// launch folder gets told why it did not run, with the consent sentence last,
+/// and no folder is indexed.
+#[test]
+fn zed_bare_serve_with_auto_init_refuses_when_the_client_roots_leave_out_the_launch_root() {
+    let launch_home = TestDir::new("auto-roots-launch");
+    let other_home = TestDir::new("auto-roots-other");
+    let launch = git_root_copy(&launch_home, "launch", "zqlaunchroot");
+    let other = git_root_copy(&other_home, "other", "zqotherroot");
+    let mut client = RootsClient::start(&launch, launch_home.path(), &[&other]);
+
+    let bare = client.search(2, json!({ "query": "zqlaunchroot" }));
+    let explicit = client.search(
+        3,
+        json!({ "query": "zqlaunchroot", "projectPath": launch.to_str().unwrap() }),
+    );
+    client.finish();
+
+    for reply in [&bare, &explicit] {
+        let text = reply_text(reply);
+        assert!(
+            text.contains(DID_NOT_RUN) && text.ends_with(ASK_BEFORE_INIT),
+            "the answer says why automatic initialization did not run and still asks for \
+             consent: {text}"
+        );
+    }
+    assert!(
+        !launch.join(".codegraph").exists(),
+        "the launch folder was indexed"
+    );
+    assert!(
+        !other.join(".codegraph").exists(),
+        "the client's root was indexed"
     );
 }
