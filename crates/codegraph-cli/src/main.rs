@@ -3039,6 +3039,33 @@ fn emit_serve_startup_debug(
     );
 }
 
+/// The default project `serve --mcp` starts with, from its launch folder
+/// `search_from` and the stdio resolver's `resolution` of it: the root the
+/// resolver found (a usable ancestor, or exactly one indexed sub-project).
+/// A launch folder the root guard refused is kept as given: the MCP layer
+/// refuses it again and the session has no default project, so no ancestor
+/// is walked up to and nothing at or above the folder is probed. Otherwise
+/// `lifecycle` walks up for an interrupted or outdated index, which the
+/// resolver does not count as usable; a refused root it lands on is refused
+/// again where the session starts.
+fn serve_default_root(
+    search_from: &Path,
+    resolution: &codegraph_mcp::ServerRootResolution,
+    lifecycle: impl FnOnce(&Path) -> PathBuf,
+) -> PathBuf {
+    if let Some(root) = &resolution.root {
+        return root.clone();
+    }
+    let launch_folder_refused = resolution
+        .refusal
+        .as_ref()
+        .is_some_and(|refused| refused.spelled == resolution.search_from);
+    if launch_folder_refused {
+        return search_from.to_path_buf();
+    }
+    lifecycle(search_from)
+}
+
 fn cmd_serve(
     path: Option<PathBuf>,
     mcp: bool,
@@ -3062,12 +3089,8 @@ fn cmd_serve(
     }
     let explicit_path = path.is_some();
     let search_from = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
-    // Preserve the existing lifecycle-root fallback for interrupted/outdated
-    // indexes, but prefer the shared stdio resolver when it finds a usable
-    // ancestor or exactly one indexed child workspace project.
-    let lifecycle_root = resolve_project_path_optional(&search_from);
     let resolution = codegraph_mcp::resolve_server_root(&search_from, true);
-    let project_root = resolution.root.clone().unwrap_or(lifecycle_root);
+    let project_root = serve_default_root(&search_from, &resolution, resolve_project_path_optional);
     if resolution.via_subproject_scan {
         let relative = project_root
             .strip_prefix(&resolution.search_from)
@@ -3230,6 +3253,15 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
     let addr_key = addr.to_string();
 
     let (project, mode) = match path {
+        // A folder the root guard refuses is pinned as given: the server says
+        // so once at startup and refuses it on every call. Nothing walks up
+        // from it or asks the file system about it first, so an index above
+        // it is not served and a network path is not touched.
+        Some(raw)
+            if codegraph_core::root_guard::sensitive_refusal(&absolute_path(&raw)).is_some() =>
+        {
+            (Some(absolute_path(raw)), HttpMode::Pinned)
+        }
         Some(raw) => {
             let project = resolve_project_path_optional(&absolute_path(raw));
             let db = db_path(&project)?;
@@ -5392,11 +5424,69 @@ pub fn select_serve_mode(
 mod serve_mode_tests {
     use super::{
         ColdStartAction, ServeMode, cold_start_action, debug_enabled, effective_log_level,
-        emit_serve_startup_debug, guard_indexable_root, select_serve_mode,
+        emit_serve_startup_debug, guard_indexable_root, select_serve_mode, serve_default_root,
         should_run_daemon_services, should_run_serve_services,
     };
     use crate::test_env::env_guard;
-    use std::path::Path;
+    use codegraph_core::root_guard::{Refused, RootRefusal};
+    use codegraph_mcp::ServerRootResolution;
+    use std::path::{Path, PathBuf};
+
+    /// A resolution of `search_from` that found no root, refused as
+    /// `refused` (spelled as given) when that is `Some`.
+    fn unresolved(
+        search_from: &Path,
+        refused: Option<(&Path, RootRefusal)>,
+    ) -> ServerRootResolution {
+        ServerRootResolution {
+            search_from: search_from.to_path_buf(),
+            root: None,
+            via_subproject_scan: false,
+            candidates: Vec::new(),
+            scan_truncated: false,
+            refusal: refused.map(|(spelled, kind)| Refused {
+                kind,
+                spelled: spelled.to_path_buf(),
+                resolved: None,
+            }),
+        }
+    }
+
+    /// A refused launch folder is kept as given and never walked up from, so
+    /// an index above it is not adopted and the folder is not probed. A
+    /// refused root found above an ordinary folder, or no root at all, keeps
+    /// the walk up for an interrupted or outdated index.
+    #[test]
+    fn a_refused_launch_folder_is_kept_as_given_and_never_walked_up_from() {
+        let refused = Path::new("/home/u/.config/tool");
+        for kind in [RootRefusal::SensitiveHome, RootRefusal::NetworkPath] {
+            let resolution = unresolved(refused, Some((refused, kind)));
+            let root = serve_default_root(refused, &resolution, |_| {
+                panic!("walked up from a refused launch folder")
+            });
+            assert_eq!(root, refused);
+        }
+        let ordinary = Path::new("/srv/project/sub");
+        let landed = unresolved(
+            ordinary,
+            Some((Path::new("/"), RootRefusal::FilesystemRoot)),
+        );
+        assert_eq!(
+            serve_default_root(ordinary, &landed, |_| PathBuf::from("/")),
+            PathBuf::from("/")
+        );
+        let none = unresolved(ordinary, None);
+        assert_eq!(
+            serve_default_root(ordinary, &none, |start| start.join("lifecycle")),
+            ordinary.join("lifecycle")
+        );
+        let mut found = unresolved(ordinary, None);
+        found.root = Some(PathBuf::from("/srv/project"));
+        assert_eq!(
+            serve_default_root(ordinary, &found, |_| panic!("walked up past a found root")),
+            PathBuf::from("/srv/project")
+        );
+    }
 
     #[test]
     fn debug_enabled_honors_truthy_values_only() {
@@ -9241,10 +9331,17 @@ fn cmd_ui(
         },
     };
     let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    // A folder the root guard refuses is refused as given, before anything
+    // is probed or walked up from: an index above it is not shown for it,
+    // and a network path is not touched.
+    if let Some(refused) = codegraph_core::root_guard::sensitive_refusal(&start) {
+        ui_refusal(codegraph_mcp::refusal_message(&refused));
+    }
     let indexed = codegraph_ui::find_indexed_root(&start);
     let project = indexed.clone().unwrap_or_else(|| start.clone());
     // The same sensitive-directory refusal the MCP entry points use, before
-    // anything opens: `codegraph ui /etc` is turned away here.
+    // anything opens: `codegraph ui /etc` is turned away here, and so is an
+    // index found above an ordinary folder in a refused one.
     if let Err(reason) = codegraph_ui::security::validate_project_path(&project) {
         ui_refusal(reason);
     }
