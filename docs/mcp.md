@@ -857,8 +857,9 @@ CodeGraph never opens a sensitive folder as a project. These are refused:
   or `/opt/app`, is an ordinary project.
 - **A credential or configuration folder in the home directory, or anything
   inside one:** `.ssh`, `.gnupg`, `.aws`, `.config`, `.kube` and `.docker` in
-  `$HOME` (`%USERPROFILE%` on Windows). `~/.config/nvim` is refused too, and no
-  setting allows it.
+  `$HOME` (`%USERPROFILE%` on Windows; when the variable is unset or empty, the
+  home the system records for the account). `~/.config/nvim` is refused too, and
+  no setting allows it.
 - **On Windows, a path that is not on a drive letter:** a UNC share
   (`\\server\share\…`, `\\localhost\C$\…`, `\\wsl$\…`, `\\wsl.localhost\…`), a
   mapped network drive, whose real path is a share, and a device or volume path
@@ -913,7 +914,8 @@ Every place that would serve a folder checks it first:
   indexed root the client reports, even when the folder came from `--path`.
 - **Sessions pinned to one project** (the daemon's sessions and
   `serve --http --path`): the project is checked on every call, and the HTTP
-  server also says it once at startup.
+  server also says it once at startup. A refused `--path` is pinned as given,
+  so the server does not walk up from it to an index above it.
 - **Background services:** no daemon, watcher or catch-up runs for a sensitive
   folder.
 

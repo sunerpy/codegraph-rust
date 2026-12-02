@@ -87,8 +87,10 @@ again for every file it reads: a system folder itself, a credential or
 configuration folder in the home directory or anything inside one, and on
 Windows a UNC or device path are refused, whether the path names them directly,
 through a link or in another spelling, with the MCP tools' words.
-`codegraph ui` looks for an index at or above the folder it is given and checks
-the root it finds. The home directory and the folders above it are served.
+`codegraph ui` checks the folder it is given first, so a refused folder is
+turned away before the viewer looks above it, then looks for an index at or
+above the folder and checks the root it finds. The home directory and the
+folders above it are served.
 Every response carries `nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer` and a content security policy that allows only
 the viewer's own scripts and connections.
