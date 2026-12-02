@@ -1631,9 +1631,9 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   indexes like any folder; `/mnt/c/proj` is a project in both.
 - **Windows network and device paths.** Every entry the guard covers refuses
   a path whose spelling or real path is not on a drive letter: a UNC share, a
-  mapped network drive, and a `\\.\`, `\\?\` or `\??\` device or volume path
-  (the NT-namespace `\??\` is read as `\\?\`). The spelling is judged before
-  anything asks the share. colby strips a Win32 namespace prefix and compares
+  mapped network drive, a `\\.\`, `\\?\` or `\??\` device or volume path (the
+  NT-namespace `\??\` is read as `\\?\`), and a drive designator that is not a
+  letter (`+:\…`). The spelling is judged before anything asks the share. colby strips a Win32 namespace prefix and compares
   the rest with its lists like any other path.
 - **More folders (OD-C28).** The home set adds `.kube` and `.docker` to
   colby's `.ssh`, `.gnupg`, `.aws` and `.config`, and the system set adds

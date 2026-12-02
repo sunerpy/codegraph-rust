@@ -883,8 +883,9 @@ identity too (device and inode; volume serial number and file id on Windows), so
 an alias that no spelling matches, such as a bind mount, is refused. Paths
 compare by whole components (`/a/bc` is not inside `/a/b`), ignoring case on
 Windows and macOS. On Windows `\\?\C:\x`, `\\.\C:\x` and the NT-namespace
-`\??\C:\x` compare as `C:\x`, and a network or device spelling, `\??\UNC\…`
-included, is refused before anything asks the share. The home folders' real
+`\??\C:\x` compare as `C:\x`, a drive designator that is not a letter (`+:\…`,
+which `subst` can define) is a device path, and a network or device spelling,
+`\??\UNC\…` included, is refused before anything asks the share. The home folders' real
 paths and identities are read again after two seconds, the system folders' once
 per process.
 

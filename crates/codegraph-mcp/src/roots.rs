@@ -792,7 +792,8 @@ fn resolve_project_arg_with(
     let mut first_invalid: Option<String> = None;
     for candidate in &candidates {
         // The candidate is the root that would be served, so this also covers
-        // the root it resolves to: the check compares its real path too.
+        // the root it resolves to: the check reads the spelling as Win32 does
+        // and compares its real path too.
         if let Some(refused) = guard(candidate) {
             return ProjectArg::Refused(refused);
         }

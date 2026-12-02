@@ -17,7 +17,8 @@
 //! file system. The real form is the folder the path really names: its
 //! `fs::canonicalize`, or for a path that does not exist yet, the real path of
 //! its nearest existing ancestor with the rest appended. On Windows an
-//! NT-namespace path (`\??\C:\x`) is read as the `\\?\` path it names, both
+//! NT-namespace path (`\??\C:\x`) is read as the `\\?\` path it names and a
+//! drive designator that is not a letter (`+:\x`) as a device path, both
 //! forms are compared in their plain spelling (`\\?\C:\x` and `\\.\C:\x` are
 //! `C:\x`, `\\?\UNC\server\share` is `\\server\share`), and a path whose either
 //! form is not on a drive letter (UNC, device and volume names) is refused as a
@@ -546,33 +547,47 @@ fn push_new<T: PartialEq>(items: &mut Vec<T>, item: T) {
 
 /// `path` made absolute against `cwd`, nothing folded. Unchanged when it is
 /// already absolute or there is no current directory, except that on Windows
-/// an NT-namespace path is first read as the `\\?\` path it names.
+/// a spelling Win32 reads as a verbatim path is first written as one.
 fn joined(path: &Path, cwd: Option<&Path>) -> PathBuf {
-    let path = nt_as_verbatim(path);
+    let path = as_win32_reads_it(path);
     match cwd {
         Some(cwd) if !path.is_absolute() => cwd.join(&path),
         _ => path.into_owned(),
     }
 }
 
-/// `\??\x` as `\\?\x`. Win32 opens both as they are, so they name the same
-/// object, but `Path` finds no prefix in the first and would join it to the
-/// current drive. Any other path is returned as it is.
+/// `path` written as the verbatim path Win32 reads it as, where `Path` finds
+/// no prefix in it and would join it to the current drive: an NT-namespace
+/// path, `\??\x` as `\\?\x`, and a drive designator that is not an ASCII
+/// letter, such as one `subst` defines, `+:\x` as the device path `\\?\+:\x`.
+/// Win32 opens each spelling as that path. Any other path is returned as it
+/// is.
 #[cfg(windows)]
-fn nt_as_verbatim(path: &Path) -> Cow<'_, Path> {
+fn as_win32_reads_it(path: &Path) -> Cow<'_, Path> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
-    if !path.as_os_str().as_encoded_bytes().starts_with(br"\??\") {
+    let mut units = path.as_os_str().encode_wide();
+    let lead = (units.next(), units.next());
+    let kept = if path.as_os_str().as_encoded_bytes().starts_with(br"\??\") {
+        4
+    } else if let (Some(first), Some(second)) = lead
+        && second == u16::from(b':')
+        && first != u16::from(b'\\')
+        && first != u16::from(b'/')
+        && !u8::try_from(first).is_ok_and(|unit| unit.is_ascii_alphabetic())
+    {
+        0
+    } else {
         return Cow::Borrowed(path);
-    }
+    };
     let mut verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
-    verbatim.extend(path.as_os_str().encode_wide().skip(4));
+    verbatim.extend(path.as_os_str().encode_wide().skip(kept));
     Cow::Owned(PathBuf::from(OsString::from_wide(&verbatim)))
 }
 
-/// Only Windows has NT-namespace paths.
+/// Only Windows reads a path past what `Path` parses.
 #[cfg(not(windows))]
-fn nt_as_verbatim(path: &Path) -> Cow<'_, Path> {
+fn as_win32_reads_it(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 
@@ -1313,6 +1328,10 @@ mod tests {
             r"\??\GLOBALROOT\Device\Mup\localhost\C$\x",
             r"\??\Volume{00000000-0000-0000-0000-000000000000}\x",
             r"\??\",
+            r"+:\Users\u\.ssh",
+            "+:x",
+            "\u{20ac}:\\x",
+            r"1:\x",
         ] {
             for check in [Check::Sensitive, Check::Indexable] {
                 let kind = setup
