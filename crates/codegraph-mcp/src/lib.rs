@@ -20,6 +20,7 @@ pub mod engine;
 pub mod explore_budget;
 pub(crate) mod explore_gather;
 pub(crate) mod explore_rank;
+pub(crate) mod handover;
 pub(crate) mod host_output;
 pub mod instructions;
 pub mod outside_root;
@@ -33,6 +34,7 @@ pub mod schemas;
 pub mod server;
 
 pub use engine::CodeGraphEngine;
+pub use handover::{AnsweredHandshake, WithoutReplyTo};
 pub use host_output::output_reader_gone;
 pub use project_services::{
     MAX_SESSION_PROJECT_SERVICES, ProjectService, ProjectServiceBroker, ProjectServiceHandle,

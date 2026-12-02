@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::engine::CodeGraphEngine;
+use crate::handover::AnsweredHandshake;
 use crate::instructions::server_instructions;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::{
@@ -192,6 +193,9 @@ pub enum RunUntilAdoption<R> {
     Eof,
     Adopted {
         project_root: PathBuf,
+        /// The handshake this loop answered, for the server that takes the
+        /// session over to read first ([`AnsweredHandshake::hand_over`]).
+        handshake: AnsweredHandshake,
         reader: R,
     },
     /// Before any `initialize`, a request opened MCP 2026-07-28's inline
@@ -217,6 +221,9 @@ pub struct McpServer {
     /// The session has answered an `initialize`: it is in the initialize
     /// lifecycle, and stays with this loop.
     saw_initialize: bool,
+    /// The `initialize` handshake this loop answered, kept for the server an
+    /// adoption hands the session to.
+    handshake: AnsweredHandshake,
 }
 
 impl McpServer {
@@ -292,6 +299,7 @@ impl McpServer {
             no_roots: false,
             project_services,
             saw_initialize: false,
+            handshake: AnsweredHandshake::default(),
         }
     }
 
@@ -336,6 +344,11 @@ impl McpServer {
     /// The loop knows only the `initialize` lifecycle. A session that opens with
     /// the inline one instead ends it with [`RunUntilAdoption::Inline`], so the
     /// rmcp handler answers it as it answers a direct session.
+    ///
+    /// An adoption hands the session to a server for the adopted project,
+    /// which waits for an `initialize`; the client sent its only one to this
+    /// loop. [`RunUntilAdoption::Adopted`] therefore carries the handshake this
+    /// loop answered, for that server to read first.
     pub fn run_until_adoption<R: BufRead, W: Write>(
         &mut self,
         mut reader: R,
@@ -364,6 +377,7 @@ impl McpServer {
             if let Some(project_root) = handled.adopted {
                 return Ok(RunUntilAdoption::Adopted {
                     project_root,
+                    handshake: std::mem::take(&mut self.handshake),
                     reader,
                 });
             }
@@ -402,6 +416,14 @@ impl McpServer {
                 ))]);
             }
         };
+        // The handshake a server that takes the session over reads again.
+        match (req.method.as_str(), &req.id) {
+            ("initialize", Some(id)) => self.handshake.record_initialize(line, id.clone()),
+            ("initialized" | "notifications/initialized", None) => {
+                self.handshake.record_initialized(line);
+            }
+            _ => {}
+        }
         let (responses, adopted) = self.dispatch_to_responses(&req);
         HandledLine { responses, adopted }
     }
@@ -1048,6 +1070,7 @@ mod tests {
         let RunUntilAdoption::Adopted {
             project_root,
             mut reader,
+            ..
         } = outcome
         else {
             panic!("indexed roots/list response must stop the loop for handoff");
@@ -1057,6 +1080,125 @@ mod tests {
         let mut remaining = String::new();
         reader.read_to_string(&mut remaining).unwrap();
         assert_eq!(remaining, format!("{next}\n"));
+    }
+
+    /// What the server that takes the session over reads, and which of the
+    /// lines it writes (`written`) reach the client.
+    fn handed_over(
+        handshake: AnsweredHandshake,
+        reader: impl BufRead,
+        written: &[Value],
+    ) -> (String, Vec<Value>) {
+        let mut out = Vec::new();
+        let (mut reader, mut writer) = handshake.hand_over(reader, &mut out);
+        let mut input = String::new();
+        reader.read_to_string(&mut input).unwrap();
+        for line in written {
+            writeln!(writer, "{line}").unwrap();
+        }
+        drop(writer);
+        (input, parse_json_lines(&out))
+    }
+
+    /// An `initialize` that names an indexed project adopts it at once. The
+    /// server that takes the session over reads that request before the rest
+    /// of the input, and its reply to it does not reach the client, which was
+    /// answered here.
+    #[test]
+    fn an_initialize_adoption_hands_over_the_answered_request() {
+        let project = indexed_project("handover-initialize");
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": format!("file://{}", project.path().display()) }
+        });
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+        let mut server = McpServer::new(None);
+
+        let (out, outcome) = run_lines(
+            &mut server,
+            &[initialize.clone(), initialized.clone(), list.clone()],
+        );
+
+        assert_eq!(
+            out.len(),
+            1,
+            "only the initialize is answered here: {out:?}"
+        );
+        assert_eq!(out[0]["id"], json!(1));
+        let RunUntilAdoption::Adopted {
+            project_root,
+            handshake,
+            reader,
+        } = outcome
+        else {
+            panic!("an indexed rootUri must stop the loop for the handover");
+        };
+        assert_eq!(project_root, project.path());
+        let reply = json!({ "jsonrpc": "2.0", "id": 1, "result": {} });
+        let answer = json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": [] } });
+        let (input, output) = handed_over(handshake, reader, &[reply, answer.clone()]);
+        assert_eq!(input, format!("{initialize}\n{initialized}\n{list}\n"));
+        assert_eq!(output, vec![answer]);
+    }
+
+    /// A `roots/list` answer adopts once the client finished its handshake:
+    /// the `initialize` and the initialized notification are handed over, and
+    /// a request this loop answered in between is not.
+    #[test]
+    fn a_roots_list_adoption_hands_over_the_whole_handshake() {
+        let project = indexed_project("handover-roots");
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": "init",
+            "method": "initialize",
+            "params": { "capabilities": { "roots": { "listChanged": true } } }
+        });
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let ping = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
+        let roots = json!({
+            "jsonrpc": "2.0",
+            "id": ROOTS_LIST_REQUEST_ID,
+            "result": {
+                "roots": [{ "uri": format!("file://{}", project.path().display()), "name": "p" }]
+            }
+        });
+        let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+        let mut server = McpServer::new(None);
+
+        let (out, outcome) = run_lines(
+            &mut server,
+            &[
+                initialize.clone(),
+                initialized.clone(),
+                ping,
+                roots,
+                list.clone(),
+            ],
+        );
+
+        // The initialize reply, this loop's roots/list request, the ping reply.
+        let written: Vec<&Value> = out.iter().map(|line| &line["id"]).collect();
+        assert_eq!(
+            written,
+            [&json!("init"), &json!(ROOTS_LIST_REQUEST_ID), &json!(2)]
+        );
+        let RunUntilAdoption::Adopted {
+            handshake, reader, ..
+        } = outcome
+        else {
+            panic!("an indexed roots/list answer must stop the loop for the handover");
+        };
+        let reply = json!({ "jsonrpc": "2.0", "id": "init", "result": {} });
+        let (input, output) = handed_over(handshake, reader, &[reply.clone(), reply.clone()]);
+        assert_eq!(input, format!("{initialize}\n{initialized}\n{list}\n"));
+        assert_eq!(
+            output,
+            vec![reply],
+            "only the first reply to the initialize is dropped"
+        );
     }
 
     #[test]

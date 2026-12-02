@@ -4694,8 +4694,15 @@ fn serve_direct_no_services(
         RunUntilAdoption::Eof => Ok(()),
         RunUntilAdoption::Adopted {
             project_root,
+            handshake,
             reader,
-        } => serve_adopted_project(reader, stdout, project_root, no_watch),
+        } => {
+            // The adopted project's server, in this process or its daemon's
+            // session, reads the client's handshake first; its reply to that
+            // `initialize` is dropped, since the client was answered already.
+            let (reader, writer) = handshake.hand_over(reader, stdout);
+            serve_adopted_project(reader, writer, project_root, no_watch)
+        }
         // MCP 2026-07-28: the rmcp handler answers the session, still with no
         // daemon, watcher or catch-up for the refused root.
         RunUntilAdoption::Inline { first_line, reader } => server
