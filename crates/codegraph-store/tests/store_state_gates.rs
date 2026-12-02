@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use codegraph_core::IndexPaths;
 use codegraph_store::{
     CURRENT_EXTRACTION_VERSION, CURRENT_STORAGE_PROTOCOL, EXTRACTION_VERSION_KEY,
-    ExtractionStampIssue, ExtractionStatus, IndexLease, IndexLeaseValidationError, Store,
-    StoreError, StoreWriteOpen, StoreWritePurpose, checksum_hex,
+    ExtractionStampIssue, ExtractionStatus, IndexLease, IndexLeaseValidationError, ReplacedReason,
+    Store, StoreError, StoreWriteOpen, StoreWritePurpose, checksum_hex,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::json;
@@ -684,13 +684,16 @@ fn current_read_stamp_failures_are_typed_and_byte_nonmutating() {
 
         let error = Store::open_for_read(&paths, deadline(), || false)
             .expect_err("bad extraction stamp must fail closed");
+        // A Current database without its stamp is not the one the namespace
+        // published: refused as replaced.
         assert!(matches!(
             (expected, error),
             (
                 "missing",
-                StoreError::InvalidExtractionStamp {
-                    issue: ExtractionStampIssue::Missing,
-                    ..
+                StoreError::StateRejected {
+                    status: ExtractionStatus::Replaced {
+                        reason: ReplacedReason::StampMissing
+                    }
                 }
             ) | (
                 "malformed",
@@ -779,11 +782,25 @@ fn status_current_uses_the_same_read_only_stamp_corroboration() {
     drop(opened);
     assert_snapshot_unchanged(&before, &snapshot_tree(project.path()));
 
-    for (stamp, expected) in [
-        (None, "missing"),
-        (Some("02"), "malformed"),
-        (Some("1"), "mismatch"),
-    ] {
+    // A Current database without its stamp is not the one the namespace
+    // published: status reports it as replaced data, keeping no store.
+    let project = TempProject::new("status-current-missing-stamp");
+    let paths = stage_current(&project, None);
+    let before = snapshot_tree(project.path());
+    let opened = Store::open_for_status(&paths, deadline(), || false)
+        .expect("a replaced Current database is status data");
+    assert_eq!(
+        opened.status,
+        Some(ExtractionStatus::Replaced {
+            reason: ReplacedReason::StampMissing
+        })
+    );
+    assert!(!opened.rebuilding);
+    assert!(opened.store().is_none());
+    drop(opened);
+    assert_snapshot_unchanged(&before, &snapshot_tree(project.path()));
+
+    for (stamp, expected) in [(Some("02"), "malformed"), (Some("1"), "mismatch")] {
         let project = TempProject::new("status-current-bad-stamp");
         let paths = stage_current(&project, stamp);
         let before = snapshot_tree(project.path());
@@ -792,12 +809,6 @@ fn status_current_uses_the_same_read_only_stamp_corroboration() {
         assert!(matches!(
             (expected, error),
             (
-                "missing",
-                StoreError::InvalidExtractionStamp {
-                    issue: ExtractionStampIssue::Missing,
-                    ..
-                }
-            ) | (
                 "malformed",
                 StoreError::InvalidExtractionStamp {
                     issue: ExtractionStampIssue::Malformed { .. },
@@ -987,7 +998,6 @@ fn current_full_rebuild_requires_the_same_database_corroboration_as_a_read() {
     for (fixture, stamp, expected) in [
         ("missing-db", None, "missing-db"),
         ("tombstone", Some("2"), "tombstone"),
-        ("missing-stamp", None, "missing-stamp"),
         ("malformed-stamp", Some("02"), "malformed-stamp"),
         ("mismatched-stamp", Some("1"), "mismatched-stamp"),
     ] {
@@ -1028,13 +1038,6 @@ fn current_full_rebuild_requires_the_same_database_corroboration_as_a_read() {
                 &error,
                 StoreError::CurrentTombstoned { path } if path == &paths.tombstone()
             ),
-            "missing-stamp" => matches!(
-                &error,
-                StoreError::InvalidExtractionStamp {
-                    issue: ExtractionStampIssue::Missing,
-                    ..
-                }
-            ),
             "malformed-stamp" => matches!(
                 &error,
                 StoreError::InvalidExtractionStamp {
@@ -1057,6 +1060,28 @@ fn current_full_rebuild_requires_the_same_database_corroboration_as_a_read() {
         assert!(matched, "unexpected {expected} rejection: {error:?}");
         assert_snapshot_unchanged(&before, &snapshot_tree(project.path()));
     }
+
+    // A Current database without its stamp is not the one the namespace
+    // published: the full rebuild that replaces it is authorized, as for an
+    // Outdated namespace, and the authorization changes nothing.
+    let project = TempProject::new("missing-stamp");
+    let paths = stage_current(&project, None);
+    let lease = IndexLease::acquire_exclusive_existing(&paths, deadline(), || false)
+        .expect("acquire replaced Current rebuild lease");
+    let before = snapshot_tree(project.path());
+    let opened = Store::open_for_write(&paths, lease, StoreWritePurpose::FullRebuild)
+        .expect("a replaced database authorizes its full rebuild");
+    let StoreWriteOpen::FullRebuildRequired(authorization) = opened else {
+        panic!("expected a full-rebuild authorization, got {opened:?}");
+    };
+    assert_eq!(
+        authorization.status(),
+        &ExtractionStatus::Replaced {
+            reason: ReplacedReason::StampMissing
+        }
+    );
+    drop(authorization);
+    assert_snapshot_unchanged(&before, &snapshot_tree(project.path()));
 }
 
 #[test]

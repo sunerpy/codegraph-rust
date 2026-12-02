@@ -148,9 +148,10 @@ pub fn uninit_index_with_drain(
     uninit_index_with(paths, deadline, cancelled, drain, &mut NoFault)
 }
 
-/// The states `uninit` removes. An index an older version built is removed as
-/// it is: uninit reads no row of it, so it need not be rebuilt first. A
-/// refusal elsewhere offers `uninit --force` only for these.
+/// The states `uninit` removes. An index an older version built, or one whose
+/// database was replaced, is removed as it is: uninit reads no row of it, so it
+/// need not be rebuilt first. A refusal elsewhere offers `uninit --force` only
+/// for these.
 pub(crate) fn uninit_accepts(status: &ExtractionStatus) -> bool {
     matches!(
         status,
@@ -158,6 +159,7 @@ pub(crate) fn uninit_accepts(status: &ExtractionStatus) -> bool {
             | ExtractionStatus::Building { .. }
             | ExtractionStatus::Uninitialized
             | ExtractionStatus::Outdated { .. }
+            | ExtractionStatus::Replaced { .. }
     )
 }
 

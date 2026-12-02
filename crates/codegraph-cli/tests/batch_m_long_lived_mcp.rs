@@ -58,7 +58,9 @@
 //! change and nothing weakens a state-slot, sidecar, stamp, or lease gate: both
 //! databases are produced by the real `codegraph init`, so the target namespace
 //! keeps its own valid permanent lock, its own `Current` state slots, and an
-//! exact extraction stamp in the replaced bytes.
+//! exact extraction stamp in the replaced bytes. The replacement also records
+//! the database binding the target's state slot names, as the database that
+//! namespace published does.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -347,6 +349,40 @@ fn build_replacement_database(staging: &TestDir) -> PathBuf {
     db
 }
 
+/// Record in the replacement database the binding the served project's state
+/// slot names, so the read gate takes the replacement for the database the
+/// namespace published. A replacement recording its own staging binding is
+/// refused as replaced, the swap detection `tests/c_early_index/
+/// database_binding.rs` covers; this file proves handle release. Only the
+/// state slot is read: the served database is never opened here.
+fn adopt_served_binding(replacement_db: &Path, served: &Path) {
+    let classification = codegraph_store::classify(&index_paths(served));
+    let binding = classification
+        .authoritative()
+        .and_then(|slot| slot.record.database_binding.clone())
+        .expect("the served project's init publishes a database binding");
+    let connection =
+        rusqlite::Connection::open(replacement_db).expect("open the replacement database");
+    let updated = connection
+        .execute(
+            "UPDATE project_metadata SET value = ?1 WHERE key = ?2",
+            [binding.as_str(), codegraph_store::NAMESPACE_BINDING_KEY],
+        )
+        .expect("record the served project's binding");
+    assert_eq!(updated, 1, "the staging init recorded a binding of its own");
+    connection.close().expect("close the replacement database");
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = replacement_db.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = PathBuf::from(sidecar);
+        assert!(
+            !sidecar.exists(),
+            "closing the last connection folds {} away",
+            sidecar.display()
+        );
+    }
+}
+
 /// Replace the live v2 main database file while the long-lived MCP process is
 /// still running. The project's SOURCES are deliberately left untouched.
 ///
@@ -417,6 +453,7 @@ fn long_lived_v2_mcp_releases_handles_per_request() {
 
     let staging = TestDir::new("staging");
     let replacement_db = build_replacement_database(&staging);
+    adopt_served_binding(&replacement_db, &project);
 
     // ONE long-lived shipped MCP process serves the whole session.
     let mut server = LongLivedMcp::spawn(&project);

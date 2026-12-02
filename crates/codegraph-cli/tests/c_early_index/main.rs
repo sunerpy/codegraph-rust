@@ -2,4 +2,5 @@
 //! binary: on Windows every test binary is linked on its own, so the batch's
 //! test files are modules of a few targets instead of one binary each.
 
+mod database_binding;
 mod sensitive_roots;

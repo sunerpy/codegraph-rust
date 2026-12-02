@@ -4,10 +4,12 @@ use std::time::Instant;
 use codegraph_core::IndexPaths;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
+use crate::database_binding;
 use crate::migrations;
 use crate::{
     CURRENT_EXTRACTION_VERSION, EXTRACTION_VERSION_KEY, ExtractionStatus, IndexLease,
-    IndexLeaseError, IndexLeaseValidationError, classify,
+    IndexLeaseError, IndexLeaseValidationError, IndexStateClassification, NAMESPACE_BINDING_KEY,
+    ReplacedReason, StatePublishError, classify,
 };
 
 /// Why a `Current` state slot could not be corroborated against the SQLite
@@ -228,7 +230,10 @@ pub enum StoreError {
     Lease(#[from] IndexLeaseError),
     #[error(transparent)]
     LeaseValidation(#[from] IndexLeaseValidationError),
-    #[error("state-gated Store open rejected index state {status}")]
+    #[error(
+        "state-gated Store open rejected index state {status}{}",
+        state_rejected_recovery(status)
+    )]
     StateRejected { status: ExtractionStatus },
     #[error("{purpose} is not authorized for index state {status}")]
     WritePurposeRejected {
@@ -275,6 +280,27 @@ pub enum StoreError {
         path: PathBuf,
         issue: ExtractionStampIssue,
     },
+    #[error("failed to read the namespace binding from SQLite database {path}: {source}")]
+    ReadNamespaceBinding {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error("failed to draw a namespace binding from the operating system: {source}")]
+    GenerateNamespaceBinding {
+        #[source]
+        source: getrandom::Error,
+    },
+    #[error("failed to record the namespace binding in SQLite database {path}: {source}")]
+    StampNamespaceBinding {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// Publishing the binding of an unbound `Current` namespace failed. The
+    /// namespace is still `Current`, bound or not, and no row was changed.
+    #[error(transparent)]
+    PublishNamespaceBinding(#[from] StatePublishError),
     #[error("only a state-gated write Store may stamp the extraction version")]
     StampNotAuthorized,
     #[error("only a state-gated write Store may be closed as a rebuild finalizer")]
@@ -307,6 +333,18 @@ pub enum StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// The recovery a [`StoreError::StateRejected`] message names besides its
+/// state. A replaced database is rebuilt by the command that migrates an
+/// outdated index.
+fn state_rejected_recovery(status: &ExtractionStatus) -> &'static str {
+    match status {
+        ExtractionStatus::Replaced { .. } => {
+            "; run `codegraph sync` to rebuild the index from the project's files"
+        }
+        _ => "",
+    }
+}
 
 #[derive(Debug)]
 pub struct Store {
@@ -369,7 +407,8 @@ impl Store {
     }
 
     /// Classify only the two fixed state slots. This never opens SQLite and
-    /// never creates or mutates a filesystem entry.
+    /// never creates or mutates a filesystem entry, so it never reports
+    /// [`ExtractionStatus::Replaced`]: only an open that reads the database can.
     #[must_use]
     pub fn extraction_status(paths: &IndexPaths) -> ExtractionStatus {
         classify(paths).status().clone()
@@ -377,7 +416,9 @@ impl Store {
 
     /// Acquire and retain a bounded shared lease, require Current state, and
     /// corroborate the existing database through a read-only/no-create SQLite
-    /// handle and the exact current extraction stamp.
+    /// handle, the binding the state slot names, and the exact current
+    /// extraction stamp. A database that is not the one the slot published is
+    /// refused as [`ExtractionStatus::Replaced`].
     pub fn open_for_read(
         paths: &IndexPaths,
         deadline: Instant,
@@ -390,18 +431,25 @@ impl Store {
             }
             Err(error) => return Err(StoreError::Lease(error)),
         };
-        let status = Self::extraction_status(paths);
+        let classification = classify(paths);
+        let status = classification.status().clone();
         reject_missing_database_artifacts(paths, &status)?;
         if status != ExtractionStatus::Current {
             return Err(StoreError::StateRejected { status });
         }
-        open_current_read_only(paths, lease)
+        open_current_read_only(paths, lease, published_binding(&classification))?.map_err(
+            |reason| StoreError::StateRejected {
+                status: ExtractionStatus::Replaced { reason },
+            },
+        )
     }
 
     /// Probe status under a short shared lease. Contention is status data rather
     /// than an error and never opens SQLite. Non-Current states are reported
     /// without SQLite; Current is corroborated through [`Self::open_for_read`]'s
-    /// exact read-only path while retaining the same acquired lease.
+    /// exact read-only path while retaining the same acquired lease, and a
+    /// database that is not the one the slot published is reported as
+    /// [`ExtractionStatus::Replaced`] without a store.
     pub fn open_for_status(
         paths: &IndexPaths,
         deadline: Instant,
@@ -440,10 +488,17 @@ impl Store {
             Err(error) => return Err(StoreError::Lease(error)),
         };
 
-        let status = Self::extraction_status(paths);
+        let classification = classify(paths);
+        let mut status = classification.status().clone();
         reject_missing_database_artifacts(paths, &status)?;
         let store = if status == ExtractionStatus::Current {
-            Some(open_current_read_only(paths, lease)?)
+            match open_current_read_only(paths, lease, published_binding(&classification))? {
+                Ok(store) => Some(store),
+                Err(reason) => {
+                    status = ExtractionStatus::Replaced { reason };
+                    None
+                }
+            }
         } else {
             drop(lease);
             None
@@ -506,7 +561,9 @@ impl Store {
         before_write_open: impl FnOnce(),
     ) -> Result<StoreWriteOpen> {
         lease.validate_exclusive(paths)?;
-        let status = Self::extraction_status(paths);
+        let classification = classify(paths);
+        let status = classification.status().clone();
+        let published = published_binding(&classification).map(str::to_owned);
 
         // Every Corrupt classification that reaches this gate is refused. The
         // explicit-init OwnerMismatch-only normalization, when applicable, has
@@ -539,8 +596,9 @@ impl Store {
                 // exists precisely BECAUSE sidecars are present, so it tolerates
                 // them for the same reason — and, once its connection proves no
                 // other one has the database open, folds them away.
-                let (corroboration, source_conn) = corroborate_current_database_options(
+                let corroborated = corroborate_current_database_options(
                     paths,
+                    published.as_deref(),
                     true,
                     false,
                     matches!(
@@ -549,8 +607,24 @@ impl Store {
                             | StoreWritePurpose::StaleSidecarRecovery
                     ),
                 )?;
-                drop(corroboration);
-                drop(source_conn);
+                if let CurrentDatabase::Replaced(reason) = corroborated {
+                    // Not the database this namespace published: no row of it
+                    // is updated. An incremental sync rebuilds it from source,
+                    // as it migrates an Outdated namespace, under the same lease.
+                    let status = ExtractionStatus::Replaced { reason };
+                    return if purpose == StoreWritePurpose::IncrementalSync {
+                        Ok(StoreWriteOpen::FullRebuildRequired(
+                            StoreWriteAuthorization {
+                                status,
+                                purpose,
+                                lease,
+                            },
+                        ))
+                    } else {
+                        Err(StoreError::WritePurposeRejected { purpose, status })
+                    };
+                }
+                drop(corroborated);
                 refuse_non_regular_database(&paths.current_db())?;
                 before_write_open();
                 // The fixed lock path may be replaced after classification and
@@ -589,14 +663,29 @@ impl Store {
                 // exclusive lease before the first write (W5-09e).
                 migrations::ensure_schema_and_migrations(&mut conn)
                     .map_err(|error| migration_error(&db_path, error, true))?;
-                Ok(StoreWriteOpen::Current(Box::new(Self {
+                let store = Self {
                     conn,
                     _source_conn: None,
                     path: db_path,
                     access: StoreAccess::StateWrite,
                     guarded_paths: Some(paths.clone()),
                     lease: Some(lease),
-                })))
+                };
+                // A slot an older release published names no binding. The
+                // first sync binds it, before its own first change, and a
+                // sync after a crash that cut the binding short finishes it.
+                if purpose == StoreWritePurpose::IncrementalSync {
+                    if published.is_none() {
+                        store.bind_unbound_current()?;
+                    } else if crate::index_state_publisher::unbound_current_beside_bound(
+                        &classification,
+                    )
+                    .is_some()
+                    {
+                        store.retire_unbound_current()?;
+                    }
+                }
+                Ok(StoreWriteOpen::Current(Box::new(store)))
             }
             // Frozen plan lines 557-565: an incremental sync classifies BEFORE
             // row mutation. A namespace that is not a corroborated Current
@@ -622,12 +711,16 @@ impl Store {
                 ))
             }
             StoreWritePurpose::FullRebuild => {
-                if status == ExtractionStatus::Current {
-                    let (corroboration, source_conn) =
-                        corroborate_current_database_with(paths, allow_current_tombstone)?;
-                    drop(corroboration);
-                    drop(source_conn);
-                }
+                let status = if status == ExtractionStatus::Current {
+                    corroborate_current_database_with(
+                        paths,
+                        published.as_deref(),
+                        allow_current_tombstone,
+                    )?
+                    .into_status()
+                } else {
+                    status
+                };
                 Ok(StoreWriteOpen::FullRebuildRequired(
                     StoreWriteAuthorization {
                         status,
@@ -645,17 +738,18 @@ impl Store {
                         | ExtractionStatus::Outdated { .. }
                 ) =>
             {
-                if status == ExtractionStatus::Current {
-                    // A live reader may legitimately have recreated WAL/SHM on a
-                    // still-Current namespace. Uninit owns the exclusive lease,
-                    // corroborates the checkpointed main-file extraction stamp,
-                    // then publishes Uninitialized before deleting those
-                    // sidecars. Rejecting them here would make that required
-                    // cleanup path unreachable.
-                    let (corroboration, source_conn) = corroborate_current_for_uninit(paths)?;
-                    drop(corroboration);
-                    drop(source_conn);
-                }
+                // A live reader may legitimately have recreated WAL/SHM on a
+                // still-Current namespace. Uninit owns the exclusive lease,
+                // corroborates the checkpointed main-file extraction stamp,
+                // then publishes Uninitialized before deleting those
+                // sidecars. Rejecting them here would make that required
+                // cleanup path unreachable. A replaced database is discarded
+                // the same way.
+                let status = if status == ExtractionStatus::Current {
+                    corroborate_current_for_uninit(paths, published.as_deref())?.into_status()
+                } else {
+                    status
+                };
                 Ok(StoreWriteOpen::UninitContinuation(
                     StoreWriteAuthorization {
                         status,
@@ -785,7 +879,15 @@ impl Store {
             StoreWritePurpose::StaleSidecarRecovery,
         ) {
             Ok(StoreWriteOpen::Current(store)) => store,
-            Err(StoreError::DatabaseInUse { .. }) => return Ok(false),
+            // A replaced database is no Current one to recover; the gate that
+            // follows refuses it with its recovery.
+            Err(
+                StoreError::DatabaseInUse { .. }
+                | StoreError::WritePurposeRejected {
+                    status: ExtractionStatus::Replaced { .. },
+                    ..
+                },
+            ) => return Ok(false),
             Err(error) => return Err(error),
             Ok(other) => {
                 unreachable!("stale sidecar recovery returned unexpected Store open: {other:?}")
@@ -882,6 +984,79 @@ impl Store {
         })
     }
 
+    /// Record `binding` as this database's namespace binding. Gated like
+    /// [`Self::stamp_extraction_version`]; the rebuild finalizer writes it
+    /// beside the stamp, before the checkpoint that carries both into the main
+    /// file.
+    pub(crate) fn stamp_namespace_binding(&self, binding: &str) -> Result<usize> {
+        self.validate_state_write_authority()
+            .map_err(|error| match error {
+                StoreError::CloseNotAuthorized => StoreError::StampNotAuthorized,
+                other => other,
+            })?;
+        self.set_project_metadata(NAMESPACE_BINDING_KEY, binding)
+            .map_err(|source| StoreError::StampNamespaceBinding {
+                path: self.path.clone(),
+                source,
+            })
+    }
+
+    /// Bind the `Current` namespace this writer opened, whose state slot names
+    /// no binding (an older release published it): record a new binding, fold
+    /// it into the main database file, publish `Current` naming it, then
+    /// remove the unbound slot that publication succeeded
+    /// ([`Self::retire_unbound_current`]), all under the exclusive lease this
+    /// writer holds and before its first change. A new binding every time: one
+    /// a crash left in the database unpublished is never reused. When a
+    /// connection outside the lease keeps the checkpoint from folding the
+    /// whole log, nothing is published; the slot stays unbound, served as
+    /// before, and the next writable open binds it.
+    fn bind_unbound_current(&self) -> Result<()> {
+        let binding = database_binding::generate()
+            .map_err(|source| StoreError::GenerateNamespaceBinding { source })?;
+        self.stamp_namespace_binding(&binding)?;
+        if !self.checkpoint_wal_fully()? {
+            return Ok(());
+        }
+        self.validate_state_write_authority()?;
+        let (Some(paths), Some(lease)) = (&self.guarded_paths, &self.lease) else {
+            return Err(StoreError::CloseNotAuthorized);
+        };
+        crate::index_state_publisher::bind_current_index_state(paths, lease, &binding)?;
+        self.retire_unbound_current()
+    }
+
+    /// Remove the unbound `Current` slot beside this writer's bound one, the
+    /// slot a binding publication succeeded. Kept, it would serve any
+    /// database once the bound slot is gone. [`Self::bind_unbound_current`]
+    /// removes it right after its publication; a writable open after a crash
+    /// between the two removes it before its first change.
+    fn retire_unbound_current(&self) -> Result<()> {
+        self.validate_state_write_authority()?;
+        let (Some(paths), Some(lease)) = (&self.guarded_paths, &self.lease) else {
+            return Err(StoreError::CloseNotAuthorized);
+        };
+        crate::index_state_publisher::retire_unbound_current(paths, lease)?;
+        Ok(())
+    }
+
+    /// [`Self::checkpoint_wal_truncate`], reporting whether SQLite completed it:
+    /// `false` when another connection kept part of the log out of the main
+    /// file.
+    fn checkpoint_wal_fully(&self) -> Result<bool> {
+        self.validate_state_write_authority()?;
+        let busy = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|source| StoreError::CheckpointWal {
+                path: self.path.clone(),
+                source,
+            })?;
+        Ok(busy == 0)
+    }
+
     pub(crate) fn validate_state_write_authority(&self) -> Result<()> {
         if self.access != StoreAccess::StateWrite || self.lease.is_none() {
             return Err(StoreError::CloseNotAuthorized);
@@ -917,30 +1092,81 @@ impl Store {
     }
 }
 
-fn open_current_read_only(paths: &IndexPaths, lease: IndexLease) -> Result<Store> {
-    let (conn, source_conn) = corroborate_current_database(paths)?;
-    Ok(Store {
+/// A read-only Store over a corroborated `Current` database, or why the
+/// database is not the one the namespace published (the lease is released).
+fn open_current_read_only(
+    paths: &IndexPaths,
+    lease: IndexLease,
+    published: Option<&str>,
+) -> Result<std::result::Result<Store, ReplacedReason>> {
+    let (conn, source_conn) = match corroborate_current_database(paths, published)? {
+        CurrentDatabase::Corroborated(handles) => *handles,
+        CurrentDatabase::Replaced(reason) => return Ok(Err(reason)),
+    };
+    Ok(Ok(Store {
         conn,
         _source_conn: Some(source_conn),
         path: paths.current_db(),
         access: StoreAccess::StateRead,
         guarded_paths: Some(paths.clone()),
         lease: Some(lease),
-    })
+    }))
 }
 
-fn corroborate_current_database(paths: &IndexPaths) -> Result<(Connection, Connection)> {
-    corroborate_current_database_with(paths, false)
+/// The binding the authoritative slot of `classification` names, if any.
+fn published_binding(classification: &IndexStateClassification) -> Option<&str> {
+    classification
+        .authoritative()
+        .and_then(|slot| slot.record.database_binding.as_deref())
+}
+
+/// What corroborating a `Current` namespace found its database to be.
+enum CurrentDatabase {
+    /// The database the namespace published: the deserialized read-only query
+    /// handle and the retained source connection, boxed because the other
+    /// variant is one byte.
+    Corroborated(Box<(Connection, Connection)>),
+    /// Not the database the namespace published.
+    Replaced(ReplacedReason),
+}
+
+impl CurrentDatabase {
+    /// The status this corroboration gives a `Current` namespace, closing any
+    /// handle it opened.
+    fn into_status(self) -> ExtractionStatus {
+        match self {
+            Self::Corroborated(..) => ExtractionStatus::Current,
+            Self::Replaced(reason) => ExtractionStatus::Replaced { reason },
+        }
+    }
+}
+
+fn corroborate_current_database(
+    paths: &IndexPaths,
+    published: Option<&str>,
+) -> Result<CurrentDatabase> {
+    corroborate_current_database_with(paths, published, false)
 }
 
 fn corroborate_current_database_with(
     paths: &IndexPaths,
+    published: Option<&str>,
     allow_tombstone: bool,
-) -> Result<(Connection, Connection)> {
-    corroborate_current_database_options(paths, true, allow_tombstone, false)
+) -> Result<CurrentDatabase> {
+    corroborate_current_database_options(paths, published, true, allow_tombstone, false)
 }
 
 /// Corroborate a `Current` namespace from its main-database bytes.
+///
+/// `published` is the binding the authoritative state slot names. When it
+/// names one, the database must record the same one; a database that records
+/// another or none, or one that lost its extraction stamp, is not the database
+/// the namespace published and is reported as replaced, ahead of the stamp and
+/// schema checks, since neither tells anything about a database the namespace
+/// did not publish. A database without the `project_metadata` table records
+/// neither row (see [`project_metadata_value`]). Only a schema positively
+/// newer than this binary's still changes the answer, as it does beside a
+/// tombstone: the rebuild would refuse such a database (see [`replaced`]).
 ///
 /// `allow_live_sidecar` relaxes ONLY the sidecar check, and only for a
 /// write-capable open. The sidecar-free rule is an artifact contract for the
@@ -954,21 +1180,17 @@ fn corroborate_current_database_with(
 /// already-checkpointed main-file bytes, so the version gate is unchanged.
 fn corroborate_current_database_options(
     paths: &IndexPaths,
+    published: Option<&str>,
     check_schema: bool,
     allow_tombstone: bool,
     allow_live_sidecar: bool,
-) -> Result<(Connection, Connection)> {
+) -> Result<CurrentDatabase> {
     let db_path = paths.current_db();
     if !allow_tombstone && artifact_exists(&paths.tombstone())? {
         // A database a newer codegraph wrote is reported as that before the
         // tombstone, whose recovery (`init`) would refuse it (OD-19); uninit
-        // discards both. Read without touching a file, and only a version
-        // positively newer changes the answer.
-        if check_schema
-            && let Ok(crate::schema_probe::ProbedSchema::Version(found)) =
-                crate::schema_probe::probe_schema_version(&db_path)
-            && found > migrations::CURRENT_SCHEMA_VERSION
-        {
+        // discards both.
+        if check_schema && let Some(found) = newer_schema(&db_path) {
             return Err(StoreError::FutureSchema {
                 path: db_path,
                 found,
@@ -987,17 +1209,20 @@ fn corroborate_current_database_options(
         return Err(StoreError::CurrentWithDatabaseSidecar { path });
     }
     let (conn, source_conn) = open_read_only_without_sidecars(&db_path)?;
-    let stamp = conn
-        .query_row(
-            "SELECT value FROM project_metadata WHERE key = ?1",
-            [EXTRACTION_VERSION_KEY],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|source| StoreError::ReadExtractionStamp {
-            path: db_path.clone(),
-            source,
+    if let Some(reason) = binding_mismatch(&conn, &db_path, published)? {
+        return replaced(&db_path, check_schema, reason);
+    }
+    let stamp =
+        project_metadata_value::<String>(&conn, EXTRACTION_VERSION_KEY).map_err(|source| {
+            StoreError::ReadExtractionStamp {
+                path: db_path.clone(),
+                source,
+            }
         })?;
+    if stamp.is_none() {
+        // Every database a rebuild publishes carries its stamp.
+        return replaced(&db_path, check_schema, ReplacedReason::StampMissing);
+    }
     validate_extraction_stamp(&db_path, stamp)?;
     if check_schema {
         if allow_live_sidecar {
@@ -1011,7 +1236,98 @@ fn corroborate_current_database_options(
             check_schema_version(&db_path, &conn)?;
         }
     }
-    Ok((conn, source_conn))
+    Ok(CurrentDatabase::Corroborated(Box::new((conn, source_conn))))
+}
+
+/// Why the database does not record `published`, the binding its `Current`
+/// state slot names; `None` when it does or when the slot names none. Only
+/// two well-formed, equal bindings match.
+fn binding_mismatch(
+    conn: &Connection,
+    db_path: &Path,
+    published: Option<&str>,
+) -> Result<Option<ReplacedReason>> {
+    let Some(published) = published else {
+        return Ok(None);
+    };
+    let recorded = project_metadata_value::<rusqlite::types::Value>(conn, NAMESPACE_BINDING_KEY)
+        .map_err(|source| StoreError::ReadNamespaceBinding {
+            path: db_path.to_path_buf(),
+            source,
+        })?;
+    Ok(match recorded {
+        None => Some(ReplacedReason::BindingMissing),
+        Some(rusqlite::types::Value::Text(recorded))
+            if recorded == published && database_binding::is_well_formed(published) =>
+        {
+            None
+        }
+        Some(_) => Some(ReplacedReason::BindingMismatch),
+    })
+}
+
+/// The database at `db_path` that the namespace did not publish, for
+/// `reason`, unless `check_schema` and it records a schema newer than this
+/// binary's. The rebuild that replaces a replaced database refuses one a newer
+/// codegraph wrote (OD-19), so `codegraph sync` would not recover it: it is
+/// refused as the newer codegraph's, as it is beside a tombstone, naming the
+/// recovery that works. `uninit --force` discards it, since uninit's own
+/// corroboration reads the same bytes without a schema check and finds the
+/// database replaced.
+fn replaced(db_path: &Path, check_schema: bool, reason: ReplacedReason) -> Result<CurrentDatabase> {
+    if check_schema && let Some(found) = newer_schema(db_path) {
+        return Err(StoreError::FutureSchema {
+            path: db_path.to_path_buf(),
+            found,
+            supported: migrations::CURRENT_SCHEMA_VERSION,
+            discard_with_uninit: true,
+        });
+    }
+    Ok(CurrentDatabase::Replaced(reason))
+}
+
+/// The schema the database at `db_path` records when it is positively newer
+/// than this binary's, read as its next opener would read it, its committed
+/// write-ahead log included, without touching a file (OD-19). A version that
+/// cannot be read gives `None` here: only a positively newer one changes an
+/// answer.
+fn newer_schema(db_path: &Path) -> Option<i64> {
+    match crate::schema_probe::probe_schema_version(db_path) {
+        Ok(crate::schema_probe::ProbedSchema::Version(found))
+            if found > migrations::CURRENT_SCHEMA_VERSION =>
+        {
+            Some(found)
+        }
+        _ => None,
+    }
+}
+
+/// `key`'s value in the `project_metadata` table of the database `conn`
+/// reads. Every database a rebuild publishes has that table; one without it,
+/// such as another tool's database, records no row, so the table's absence
+/// reads as the row's. Any other failure, the table's shape or a damaged page
+/// included, is returned.
+fn project_metadata_value<T: rusqlite::types::FromSql>(
+    conn: &Connection,
+    key: &str,
+) -> rusqlite::Result<Option<T>> {
+    let has_table = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_metadata'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !has_table {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT value FROM project_metadata WHERE key = ?1",
+        [key],
+        |row| row.get::<_, T>(0),
+    )
+    .optional()
 }
 
 /// The corroboration `uninit --force` runs on a `Current` namespace before its
@@ -1019,18 +1335,22 @@ fn corroborate_current_database_options(
 /// newer codegraph's index; it still reads the extraction stamp row. A
 /// tombstone beside `Current` is an init that published but could not remove
 /// it: uninit discards that index too, and the tombstone stays.
-fn corroborate_current_for_uninit(paths: &IndexPaths) -> Result<(Connection, Connection)> {
-    corroborate_current_database_options(paths, false, true, true)
+fn corroborate_current_for_uninit(
+    paths: &IndexPaths,
+    published: Option<&str>,
+) -> Result<CurrentDatabase> {
+    corroborate_current_database_options(paths, published, false, true, true)
 }
 
 /// Whether `uninit --force` would discard the namespace in `status` now: a
 /// state it accepts, and for `Current` its own read-only corroboration
-/// (database present, main file readable, extraction stamp this binary's).
-/// A refusal offers uninit only when this holds; it creates and writes no
-/// file.
+/// (database present, main file readable, extraction stamp this binary's, or
+/// a replaced database, which uninit discards too). A refusal offers uninit
+/// only when this holds; it creates and writes no file.
 pub(crate) fn uninit_would_discard(paths: &IndexPaths, status: &ExtractionStatus) -> bool {
     crate::uninit::uninit_accepts(status)
-        && (*status != ExtractionStatus::Current || corroborate_current_for_uninit(paths).is_ok())
+        && (*status != ExtractionStatus::Current
+            || corroborate_current_for_uninit(paths, published_binding(&classify(paths))).is_ok())
 }
 
 /// Refuse a database that records a schema newer than this binary's, read on

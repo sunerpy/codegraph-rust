@@ -29,6 +29,10 @@ rusqlite = { workspace = true }
 tracing = { workspace = true }
 cap-std = { workspace = true }
 cap-fs-ext = { workspace = true }
+# The random binding a rebuilt database and its state slot share. 0.4 is the
+# version the workspace already builds (rand, tempfile, uuid), so Cargo.lock
+# only gains this edge.
+getrandom = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
