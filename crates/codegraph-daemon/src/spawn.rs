@@ -282,6 +282,7 @@ mod tests {
     /// that cannot run is a failure, for the same reason as above.
     fn zombie_children_from_ps() -> usize {
         let parent_pid = std::process::id();
+        // console-window-guard: test-only; this module is cfg(all(test, unix)).
         let output = Command::new("ps")
             .args(["-A", "-o", "ppid=,stat="])
             .output()
@@ -398,6 +399,7 @@ mod tests {
     #[test]
     fn the_zombie_counter_sees_an_unreaped_child_until_it_is_reaped() {
         let _serial = serial();
+        // console-window-guard: test-only; this module is cfg(all(test, unix)).
         let mut child = Command::new(true_exe()).spawn().expect("spawn `true`");
         let deadline = Instant::now() + Duration::from_secs(5);
         while zombie_children_of_current_process() == 0 {
