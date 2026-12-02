@@ -1190,6 +1190,11 @@ The JSON carries no counts, sizes or `recoveryCommand`. Human output shows
 `replaced: <reason>` on the `State:` line, then says that nothing is read from
 the database and names the same `codegraph sync` recovery.
 
+A replaced database that records a schema newer than this binary's is reported
+as [an index a newer CodeGraph wrote](#an-index-a-newer-codegraph-wrote)
+instead, by `status` and by each command that refuses it, since the rebuild
+would refuse it; `uninit --force` still discards it.
+
 No command serves it. `search` and the other reads exit 1 naming the state, its
 reason and `codegraph sync`; MCP tools answer
 `Failed to open project at <path>: …` with the same text; the viewer answers
@@ -1865,10 +1870,10 @@ would succeed: a state it accepts and, for a current index, a readable database
 with this binary's extraction stamp or a
 [replaced](#codegraph-status--a-replaced-database) one. The newer schema is
 reported before a leftover uninit tombstone, whose `init` recovery would refuse
-such an index. Without a tombstone, a replaced database is reported as replaced
-whatever schema it records; the rebuild that its `codegraph sync` recovery or a
-starting daemon runs refuses a newer one the same way and offers
-`uninit --force`.
+such an index, and before the reason a database is replaced, since the rebuild
+that is its `codegraph sync` recovery would refuse it too. A sync, and a
+starting daemon that would upgrade an outdated index or rebuild a replaced
+one, refuse such a database before they run git or read a file of the project.
 
 ### Files codegraph reads from the project and index directory
 

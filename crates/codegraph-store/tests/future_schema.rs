@@ -501,11 +501,12 @@ fn a_newer_schema_with_a_bad_stamp_never_offers_uninit() {
 }
 
 /// A `Current` database that lost its extraction stamp is not the one the
-/// namespace published: a read refuses it as replaced, and `uninit --force`
-/// discards it. A rebuild still refuses its newer schema, and that refusal,
-/// tombstoned or not, offers uninit, because uninit works on it.
+/// namespace published, which `uninit --force` discards. One that records a
+/// newer schema is still refused as a newer codegraph's, tombstoned or not:
+/// the rebuild that would replace it refuses it. A read and a rebuild refuse
+/// it, and the refusal offers uninit, because uninit works on it.
 #[test]
-fn a_newer_schema_without_its_stamp_is_replaced_and_offers_uninit() {
+fn a_newer_schema_without_its_stamp_is_refused_as_newer_and_offers_uninit() {
     for tombstone in [false, true] {
         let project = TempProject::new(&format!("lost-stamp-{tombstone}"));
         let paths = stage_current(&project);
@@ -522,21 +523,7 @@ fn a_newer_schema_without_its_stamp_is_replaced_and_offers_uninit() {
         let Err(error) = Store::open_for_read(&paths, deadline(), || false) else {
             panic!("{tombstone}: a read opened it");
         };
-        if tombstone {
-            assert_future_schema(&error, true);
-        } else {
-            assert!(
-                matches!(
-                    error,
-                    StoreError::StateRejected {
-                        status: ExtractionStatus::Replaced {
-                            reason: codegraph_store::ReplacedReason::StampMissing
-                        }
-                    }
-                ),
-                "{error:?}"
-            );
-        }
+        assert_future_schema(&error, true);
         assert_eq!(
             snapshot(&paths),
             before,

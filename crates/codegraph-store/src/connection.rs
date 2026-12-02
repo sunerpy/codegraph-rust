@@ -1164,7 +1164,9 @@ fn corroborate_current_database_with(
 /// the namespace published and is reported as replaced, ahead of the stamp and
 /// schema checks, since neither tells anything about a database the namespace
 /// did not publish. A database without the `project_metadata` table records
-/// neither row (see [`project_metadata_value`]).
+/// neither row (see [`project_metadata_value`]). Only a schema positively
+/// newer than this binary's still changes the answer, as it does beside a
+/// tombstone: the rebuild would refuse such a database (see [`replaced`]).
 ///
 /// `allow_live_sidecar` relaxes ONLY the sidecar check, and only for a
 /// write-capable open. The sidecar-free rule is an artifact contract for the
@@ -1187,13 +1189,8 @@ fn corroborate_current_database_options(
     if !allow_tombstone && artifact_exists(&paths.tombstone())? {
         // A database a newer codegraph wrote is reported as that before the
         // tombstone, whose recovery (`init`) would refuse it (OD-19); uninit
-        // discards both. Read without touching a file, and only a version
-        // positively newer changes the answer.
-        if check_schema
-            && let Ok(crate::schema_probe::ProbedSchema::Version(found)) =
-                crate::schema_probe::probe_schema_version(&db_path)
-            && found > migrations::CURRENT_SCHEMA_VERSION
-        {
+        // discards both.
+        if check_schema && let Some(found) = newer_schema(&db_path) {
             return Err(StoreError::FutureSchema {
                 path: db_path,
                 found,
@@ -1213,7 +1210,7 @@ fn corroborate_current_database_options(
     }
     let (conn, source_conn) = open_read_only_without_sidecars(&db_path)?;
     if let Some(reason) = binding_mismatch(&conn, &db_path, published)? {
-        return Ok(CurrentDatabase::Replaced(reason));
+        return replaced(&db_path, check_schema, reason);
     }
     let stamp =
         project_metadata_value::<String>(&conn, EXTRACTION_VERSION_KEY).map_err(|source| {
@@ -1224,7 +1221,7 @@ fn corroborate_current_database_options(
         })?;
     if stamp.is_none() {
         // Every database a rebuild publishes carries its stamp.
-        return Ok(CurrentDatabase::Replaced(ReplacedReason::StampMissing));
+        return replaced(&db_path, check_schema, ReplacedReason::StampMissing);
     }
     validate_extraction_stamp(&db_path, stamp)?;
     if check_schema {
@@ -1267,6 +1264,42 @@ fn binding_mismatch(
         }
         Some(_) => Some(ReplacedReason::BindingMismatch),
     })
+}
+
+/// The database at `db_path` that the namespace did not publish, for
+/// `reason`, unless `check_schema` and it records a schema newer than this
+/// binary's. The rebuild that replaces a replaced database refuses one a newer
+/// codegraph wrote (OD-19), so `codegraph sync` would not recover it: it is
+/// refused as the newer codegraph's, as it is beside a tombstone, naming the
+/// recovery that works. `uninit --force` discards it, since uninit's own
+/// corroboration reads the same bytes without a schema check and finds the
+/// database replaced.
+fn replaced(db_path: &Path, check_schema: bool, reason: ReplacedReason) -> Result<CurrentDatabase> {
+    if check_schema && let Some(found) = newer_schema(db_path) {
+        return Err(StoreError::FutureSchema {
+            path: db_path.to_path_buf(),
+            found,
+            supported: migrations::CURRENT_SCHEMA_VERSION,
+            discard_with_uninit: true,
+        });
+    }
+    Ok(CurrentDatabase::Replaced(reason))
+}
+
+/// The schema the database at `db_path` records when it is positively newer
+/// than this binary's, read as its next opener would read it, its committed
+/// write-ahead log included, without touching a file (OD-19). A version that
+/// cannot be read gives `None` here: only a positively newer one changes an
+/// answer.
+fn newer_schema(db_path: &Path) -> Option<i64> {
+    match crate::schema_probe::probe_schema_version(db_path) {
+        Ok(crate::schema_probe::ProbedSchema::Version(found))
+            if found > migrations::CURRENT_SCHEMA_VERSION =>
+        {
+            Some(found)
+        }
+        _ => None,
+    }
 }
 
 /// `key`'s value in the `project_metadata` table of the database `conn`

@@ -48,7 +48,10 @@ even when DDL is unchanged.
 A database whose `schema_versions` records a version above this binary's was
 written by a newer codegraph, and this binary neither reads, writes nor replaces
 it. Reads, `status`, a sync, an MCP session, a daemon, `init` and `index --force`
-refuse it before they change a byte. The check sees what the database's next
+refuse it before they change a byte, and a sync and a starting daemon refuse it
+before they run git or read a file of the project, even where the index is
+outdated or its database [replaced](#database-binding), which they would
+otherwise rebuild. The check sees what the database's next
 opener would see, including a version that is only in an un-checkpointed
 write-ahead log: where a log may exist, the main file and the log's committed
 frames are read into memory and checked there, as SQLite's recovery would apply
@@ -876,8 +879,10 @@ the reason and `codegraph sync`; `status` reports it as `replaced`
 from the project's files under the sync's exclusive lease, the way it migrates
 an outdated index, and `index` and `init` rebuild it too; none of its rows
 reaches the new index. A daemon whose startup check finds one rebuilds it the
-same way before it serves, and a daemon whose rebuild fails does not start. A
-rebuild still refuses one that records a newer schema, as
+same way before it serves, and a daemon whose rebuild fails does not start.
+One that records a newer schema is not reported as replaced: the rebuild would
+refuse it, so every open that checks the schema refuses it as a newer
+codegraph's database, as
 [Initialization and migration](#initialization-and-migration) describes.
 `uninit --force` discards any replaced database.
 

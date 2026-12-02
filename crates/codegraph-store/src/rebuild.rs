@@ -342,6 +342,20 @@ fn refuse_newer_schema_database(
     newer_schema_check(paths)
 }
 
+/// Refuse, before a migration reads anything of the project, a database the
+/// rebuild `authorization` leads to would refuse to replace: one a newer
+/// codegraph wrote (OD-19). This is the read-only check [`resume_full_rebuild`]
+/// runs again under the same retained exclusive lease before it publishes
+/// `phase=building`, so a sync, or a daemon's upgrade, that must not rebuild
+/// runs neither git nor its scan of the project first. Nothing is created or
+/// written.
+pub fn refuse_newer_schema_before_rebuild(
+    paths: &IndexPaths,
+    authorization: &crate::connection::StoreWriteAuthorization,
+) -> Result<(), RebuildError> {
+    refuse_newer_schema_database(paths, &authorization.lease)
+}
+
 /// The check itself. A file that is not a SQLite database is no index any
 /// codegraph wrote, so a rebuild replaces it as before; a database whose version
 /// cannot be read is refused.
