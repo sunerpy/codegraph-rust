@@ -32,7 +32,7 @@
 | `search`          | FTS5 + multi-signal scored symbol search                                                                                      | `<search>`, `-p`, `-l/--limit`, `-k/--kind`, `-j/--json`, `--strict`                                                                       |
 | `files`           | List indexed files (tree/flat/grouped)                                                                                        | `-p`, `--filter <DIR>`, `--language <LANG>`, `--pattern`, `--format`, `--max-depth`, `-j`                                                  |
 | `serve`           | Start the server; `--mcp` enters MCP stdio mode                                                                               | `-p`, `--mcp`, `--no-watch`                                                                                                                |
-| `unlock`          | Clear a stale daemon lock (keeps live pids)                                                                                   | `[path]`                                                                                                                                   |
+| `unlock`          | Clear a daemon record no daemon owns (keeps one a daemon may own)                                                             | `[path]`                                                                                                                                   |
 | `callers`         | Who calls a symbol (along calls/references/imports)                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `callees`         | What a symbol calls                                                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `impact`          | Blast radius of changing a symbol (incoming deps, transitive)                                                                 | `<symbol>`, `-p`, `-d/--depth`, `-j`, `--strict`, `--file <FILE>`                                                                          |
@@ -944,6 +944,44 @@ codegraph completions elvish > ~/.config/codegraph/completion.elv
 
 ---
 
+## `codegraph http` — list and stop detached HTTP MCP servers
+
+Each `serve --http` server registers itself under its bind address in a global
+registry: `CODEGRAPH_HTTP_REGISTRY_DIR` when set, otherwise
+`$XDG_STATE_HOME/codegraph/http`, `~/.local/state/codegraph/http`, or
+`%LOCALAPPDATA%\codegraph\http` on Windows. `codegraph http` reads it back:
+
+```bash
+codegraph http list            # ADDR, PID, MODE, PROJECT, STARTED, LOG
+codegraph http status [addr]   # one server's details, or the list and a count
+codegraph http stop <addr>     # stop the server on <addr>
+```
+
+An entry whose pid is dead is removed as the registry is read. A live pid is not
+enough either: once a server is gone, the OS can give its pid to another
+program. Each command therefore asks the OS what the pid runs, for at most 2 s
+(Linux reads `/proc`, other Unix systems run `ps`, and Windows reads the image
+name and creation time but no command line). The pid counts as the registered
+server when its executable's file name starts with `codegraph`, its command line,
+where the OS gives one, runs `serve --http`, and its start time, where the OS
+gives one, is no more than 2 s after the entry's `startedAt`.
+
+- `list` and `status` leave out an entry whose pid is provably not that server,
+  and keep the entry on disk. An entry whose pid the OS tells nothing about is
+  listed.
+- `stop` signals only the registered server (SIGTERM on Unix, `TerminateProcess`
+  on Windows), waits up to 5 s for it to exit, and removes its entry. A pid that
+  runs another program, or a CodeGraph process that started too late to be the
+  registered server, gets no signal: `stop` removes the entry and says why, as in
+  ``Process <pid> runs `<command>`, which is not a CodeGraph HTTP server; it was sent no signal.``
+  A pid the OS tells nothing about gets no signal and keeps its entry; `stop`
+  prints the pid, `kill <pid>` (on Windows `taskkill /PID <pid> /F`) for the
+  server, and the entry's path to delete if the process is not the server.
+
+Every branch exits 0, including `No HTTP MCP server running on <addr>.`
+
+---
+
 ## `codegraph mcp list` — see the running stdio MCP servers
 
 `serve --mcp` runs in the foreground, so several stdio MCP processes can be alive
@@ -1098,8 +1136,17 @@ codegraph sync /path/to/project
 ```
 
 `sync` and `index` attempt the recovery synchronously before their ordinary writer
-acquisition, but only after the previous daemon owner is proven dead and a bounded
-exclusive lease succeeds. A live or contended owner is never folded underneath.
+acquisition, and a starting daemon does before its startup check. Each attempts
+it only once nothing of the project is left running: no process holds its writer
+slot, nothing listens at its rendezvous candidates (a candidate that accepts a
+connection counts, whoever answers), and its `daemon.pid` is missing or names a
+dead pid or another program. A bounded exclusive lease must then succeed, and the
+store folds the log only after proving that no other SQLite connection has the
+database open. An open connection, a `sqlite3` shell included, leaves everything
+as it was, and the read gate keeps refusing the index while that connection stays
+open. SQLite itself removes `-wal` and `-shm` as the recovering connection
+closes. A live or contended owner is never folded underneath
+([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)).
 
 ---
 
@@ -1183,6 +1230,30 @@ still guards each individual read/write operation. Keeping these capabilities
 separate means many proxy clients can share one watcher while two long-lived
 direct writers cannot alternate syncs.
 
+The lock stays on the file a writer opened, so a pull or a checkout that
+replaces or removes `writer.pid` would let a second writer lock the new file. A
+writer therefore keeps checking that `writer.pid` still names its file: a
+daemon on every lifecycle tick (250 ms), a direct writer before each sync and
+every 5 s.
+
+- A regular file that took its place and no other process holds is taken
+  over: the writer locks it, releases the old file and logs
+  `writer.pid was replaced; this writer took the new file over`. A link, FIFO
+  or device there is first replaced with a fresh regular file, as at startup
+  ([`writer.pid` below](#files-codegraph-reads-from-the-project-and-index-directory)).
+- When another process holds the file `writer.pid` names, or `writer.pid` is
+  now a directory, the writer gives the slot up at once.
+- A missing `writer.pid` is never created again. The writer gives the slot up
+  once it has stayed missing for 30 s; one that comes back sooner is checked as
+  above.
+
+A daemon that gives the slot up drains and exits, logging
+`daemon exiting: it no longer holds the project's writer slot` with the reason,
+and a later session starts a new one. A direct session stops its watcher and
+catch-up, keeps answering reads, and prints
+`[CodeGraph MCP] Serving reads in-process without auto-sync: <reason>.` on
+stderr; `codegraph_status` no longer reports `Auto-sync:` for it.
+
 Cold-start latency remains bounded: after a successful fire-and-forget daemon
 spawn, the first foreground stdio process answers MCP directly but starts no
 watcher/catch-up of its own. If the child cannot be spawned, that foreground
@@ -1191,8 +1262,13 @@ process falls back to direct writer mode and takes `writer.pid` itself.
 That cold-start session still depends on the daemon for live sync, so once the
 daemon's socket is up it retains a passive client connection to it for as long
 as the session runs. The daemon therefore never idle-exits under an open
-session. If the connection stops being live — the daemon crashed, was replaced,
-or the index was removed or re-created — the session waits
+session. The connection belongs to the daemon whose hello answered it (on Linux
+the hello's pid must also be the process the kernel reports at the other end of
+the socket, or the rendezvous is unproven), and it stays live while that process
+runs, `daemon.pid` names it, and the index database is still the file it
+attached to. If the connection stops being live — the daemon crashed or was
+replaced, its record names another process, or the index was removed or
+re-created — the session waits
 `CODEGRAPH_DAEMON_RETRY_MS`, starts a daemon if none owns the project, and
 attaches again, doubling the wait after each miss up to
 `CODEGRAPH_DAEMON_RETRY_MAX_MS`. It never starts a daemon for a project whose
@@ -1229,6 +1305,22 @@ the current install.
 A cold-start session whose own install changed stops starting daemons, keeps
 serving reads, and asks on stderr to be restarted.
 
+A daemon also leaves once the project it serves is gone. On every lifecycle tick
+it checks that the project directory and the index directory are still
+directories, that its record `daemon.pid` is in place, and on Unix that its
+socket path still names the socket it bound. Once one of them has stayed gone
+for 30 s, the daemon drains and exits; state that comes back sooner, such as a
+network share that dropped out for a moment, keeps it running. A socket path
+that names another entry ends the daemon at once, and that entry is left alone.
+A record that is missing or names no live process is published again at once,
+and one that names another live process is judged: the daemon steps aside for
+another daemon that answers for the project, and otherwise publishes its own
+record again ([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)).
+`daemon.log` records
+`daemon state looks gone; exiting if it stays gone for the grace period`, then
+`daemon state is back` or `daemon exiting: it no longer serves this project`
+with the reason.
+
 On filesystems that reject binding an `AF_UNIX` socket inside the project
 directory (ExFAT/FAT, some network mounts, WSL DrvFs), the daemon falls back
 through a deterministic candidate chain — first the project-dir
@@ -1241,18 +1333,35 @@ the project itself. A client whose `TMPDIR` differs from the daemon's therefore
 does not attach to a daemon bound on the temp-dir candidate, and serves the
 session directly instead.
 
-If the daemon crashes and leaves a stale lock:
+`status` reports `Daemon: running` (`daemonRunning: true` with `--json`) only
+while a daemon of this user answers at one of the project's rendezvous
+candidates with a hello that names the project. Each candidate gets at most
+500 ms, so a daemon that does not answer reads as stopped, whatever pid its
+record names. A daemon that answers sees a session that closes at once.
+
+If a daemon crashed and left its record behind:
 
 ```bash
-codegraph unlock [path]   # removes the stale lock file; live daemon pids are left intact
+codegraph unlock [path]   # removes a record no daemon owns; a running daemon's record stays
 ```
 
-`unlock` also removes a `.codegraph/daemon.pid` that is no daemon's record: a
-link (dangling or not), a FIFO, a device, a socket, or a regular file that is
-too large, not UTF-8, or not a record. It removes the entry itself, never what a
-link names. See
+`unlock` judges `.codegraph/daemon.pid` the way a daemon start does. It removes
+the record when no daemon answers for the project and the record's pid is dead
+or, as the OS reports, runs another program. It also removes an entry that is
+no daemon's record: a link (dangling or not), a FIFO, a device, a socket, or a
+regular file that is too large, not UTF-8, or not a record. It removes the entry
+itself, never what a link names, and only while the entry is still the one it
+judged. It keeps the record and prints `Left the daemon record in place:` with
+the reason when a daemon answers for the project, a live writer holds the
+project's writer slot, the record was published in the last 10 s, the process
+at the project's rendezvous is not proven to be this user's daemon, or the
+record cannot be read. When the record names a live process that runs a
+CodeGraph server but does not answer, or one the OS tells nothing about,
+`unlock` keeps the record and prints the pid, what the process runs, and how to
+clear it: stop the process with `kill <pid>` (on Windows
+`taskkill /PID <pid> /F`), or delete `.codegraph/daemon.pid`. See
 [Files codegraph reads from the project and index directory](#files-codegraph-reads-from-the-project-and-index-directory)
-for the states `unlock` leaves alone.
+for what a daemon start does with each kind of record.
 
 To suppress the daemon entirely in CI or scripted contexts:
 
@@ -1722,20 +1831,30 @@ the readers.
   or a FIFO, is a stale record: the next daemon start removes the entry itself
   and starts this project's daemon, and `codegraph unlock` removes it too. A
   directory there cannot be removed this way, and the daemon start fails
-  naming it. A regular record that names a live process which is not this
-  project's daemon keeps every daemon from starting: `daemon.log` reports
-  `daemon already running for this project (pid N)`, `status` reports
-  `daemonRunning: true`, sessions serve without auto-sync, and
-  `codegraph unlock` leaves the record because its pid is live. Remove
-  `.codegraph/daemon.pid` to recover; a daemon that does serve the project
-  publishes its record again within a quarter of a second.
-- **`writer.pid`.** When it is not a regular file, a direct session
-  (`CODEGRAPH_NO_DAEMON=1`) exits with
-  `writer lock path is not a regular physical file: <path>`, and in default
-  daemon mode the daemon exits with the same message in `daemon.log` while
-  sessions serve reads without auto-sync. Remove `.codegraph/writer.pid` to
-  recover. Its JSON companion `writer.json` is diagnostic: one that is not a
-  regular file or is larger than 64 KiB counts as no record.
+  naming it. A record whose pid is alive is judged by what answers at the
+  project's rendezvous and by what the OS says the process runs
+  ([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)). When no
+  daemon answers, no writer holds the project's writer slot, and the process
+  runs another program, the record is stale as well: the next daemon start
+  removes it, and the process is never signalled. A
+  running daemon publishes its own record over such a record within a few
+  seconds. A record that names a live process running a CodeGraph server that
+  does not answer, or a process the OS tells nothing about, stays: no daemon
+  starts, `daemon.log` and the session's stderr name the pid, what it runs and
+  how to clear it (`kill <pid>`, on Windows `taskkill /PID <pid> /F`, or
+  deleting `.codegraph/daemon.pid`), and sessions serve reads without
+  auto-sync.
+- **`writer.pid`.** A link (dangling or not), a FIFO or a device there is
+  replaced, never followed: the writer creates a fresh file
+  `writer.pid.<pid>.<random>.tmp` exclusively, renames it over the entry and
+  takes the slot as usual. A running writer that finds such an entry does the
+  same. A directory there, on Windows a directory link or junction as well, is
+  never replaced: a direct session (`CODEGRAPH_NO_DAEMON=1`) exits with
+  `writer lock path is not a regular physical file: <path> (a directory is never replaced; remove it)`,
+  and in default daemon mode the daemon exits with the same message in
+  `daemon.log` while sessions serve reads without auto-sync. Remove the
+  directory to recover. Its JSON companion `writer.json` is diagnostic: one
+  that is not a regular file or is larger than 64 KiB counts as no record.
 - **State slots.** An `index-state.0.json` or `index-state.1.json` that is
   present but is a link, a directory or another non-regular entry, is larger
   than 64 KiB, or holds malformed JSON makes `status` report `corrupt`; `sync`,

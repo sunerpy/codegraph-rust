@@ -750,8 +750,9 @@ and HTTP headers are specified in [`mcp.md`](mcp.md).
 
 `serve --mcp` chooses direct mode or the per-project shared daemon. A daemon owns
 one project rendezvous, accepts multiple client sessions, starts the watcher, and
-exits after its last client has been idle for the configured period. IPC uses Unix
-local sockets or Windows named pipes. Project lock/state files stay under the
+exits after its last client has been idle for the configured period, or sooner
+once it no longer holds the writer slot or the project it serves is gone. IPC
+uses Unix local sockets or Windows named pipes. Project lock/state files stay under the
 selected index root; long Unix socket paths may use a deterministic temporary
 socket location recorded in the rendezvous metadata.
 
@@ -1279,13 +1280,46 @@ exclusive lock for the lifetime of the ONE process allowed to run watcher/catch-
 services for that project. Its JSON (`pid`, mode, start time) is diagnostic only;
 the kernel lock is authority and is released automatically on process exit.
 
-Default daemon mode multiplexes every MCP client onto that one writer. On a cold
-start the foreground stdio session answers immediately without its own background
-services while the detached daemon takes ownership. Once the daemon's socket is
-up, the session retains a passive lease on it, the same client connection an
-explicit `projectPath` service holds, so the daemon does not idle-exit while the
-session lives. If that lease stops being live (the daemon died, was replaced, or
-the index was re-created), the session starts or re-attaches a daemon with
+The kernel lock sits on the file, not on the path, and a pull can replace or
+remove `writer.pid` under a live writer. A writer's `WriterSlotKeeper` therefore
+checks the path again (`WriterLockGuard::revalidate`): the daemon on every
+lifecycle tick, a direct writer before each watcher sync and every 5 s
+(`WRITER_SLOT_CHECK_INTERVAL`). The path still naming the held file is `Held`.
+A regular file in its place that this process can lock is `Rebound`: the writer
+moves its lock to that file and publishes `writer.json` again. A file another
+process holds, a directory, or a file this process cannot take is `Lost`. A
+missing path is `Missing` and is never created again, since `uninit --force`
+and `rm -rf .codegraph` leave it missing on purpose; missing at every check for
+the grace period (`GONE_GRACE`, 30 s) counts as lost. A writer that loses the
+slot releases its lock. A daemon then drains and exits. A direct session cancels
+its catch-up, stops its watcher, which asks its `writer_gate` before each sync,
+and serves reads only. A guard removes `writer.json` on exit only while the
+record there is its own.
+
+Taking the slot repairs a `writer.pid` that is a link, a FIFO or a device: a
+fresh `writer.pid.<pid>.<random>.tmp`, created with `create_new`, is renamed over
+the entry itself, never through it, and on Unix the slot file is opened with
+`O_NOFOLLOW`. Revalidation repairs such an entry the same way before it takes the
+new file. Two writers that repair at once each rename their own file, and only
+the one whose file the path names last passes the check after its lock, so the
+project ends with one writer. A directory, which a rename cannot replace (on
+Windows also a directory link or junction), stops the acquisition. Until the
+next check after a replacement, two processes may each hold a lock; every sync
+still takes the exclusive `index.lock` lease before it writes.
+
+Default daemon mode multiplexes every MCP client onto the project's one writer.
+On a cold start the foreground stdio session answers immediately without its own
+background services while the detached daemon takes ownership. Once the
+daemon's socket is up, the session retains a passive lease on it, the same
+client connection an explicit `projectPath` service holds, so the daemon does
+not idle-exit while the session lives. A lease belongs to the daemon whose hello
+answered it, identified by the pid in that hello. A hello without a usable pid,
+or on Linux one whose pid is not the listener's pid the kernel reports for the
+connection, fails the attach as unproven before the client writes a byte. The
+lease is live while that pid runs, the record still names it, and the database
+file keeps the identity it had at the attach. If that lease stops being live
+(the daemon died, was replaced, its record names another process, or the index
+was re-created), the session starts or re-attaches a daemon with
 exponential backoff, and never creates an index that is gone. A session that
 meets a daemon of an older plain `X.Y.Z` release asks it to drain over the
 project-bound control channel and starts one from its own install; a daemon of
@@ -1366,6 +1400,41 @@ the project's default rendezvous. A client whose `TMPDIR` differs from the
 daemon's therefore does not attach to a daemon bound on the temp-dir candidate
 and serves the session directly.
 
+A live pid in a record proves nothing once the OS has given that number to
+another program, so who owns a project's rendezvous is judged in one place,
+`daemon_owner` in `codegraph-daemon`'s `lock` module. A session deciding whether
+to attach or start a daemon, a start that lost the claim, the heal, `unlock` and
+`status` all use it. It reads the record, then asks the project's rendezvous
+candidates for a hello, first the one a client of the record connects to, over a
+connection that proves the listener's user; each candidate gets at most 500 ms,
+and all of them 2 s. A daemon of this project that answers makes the owner
+`Live`, whatever pid the record names; a process not proven to be one at that
+first candidate makes it `Unproven`. When no daemon answers, the record decides.
+No record is `Absent`, and a dead pid or an entry that is no record is `Stale`.
+For a live pid, a held writer slot is `Busy` (a daemon still starting, or a
+direct session), a record published in the last 10 s (or up to 1 s ahead of the
+clock) is `Starting`, and otherwise the OS says what the process runs. Another
+program makes the record `Stale`. A CodeGraph server, or a process the OS says
+nothing about, is `Unresponsive`: its record stays, and the refusal names the
+pid, what it runs, and how to clear it. A daemon starts only over `Stale` or `Absent`, and a stale
+record is removed only while the entry still holds the bytes that were judged.
+`status` reports a running daemon only for `Live`.
+
+`process_identity` asks the OS, within 2 s per lookup. Linux and Android read
+the `exe` link, `cmdline` and `stat` of `/proc/<pid>` through one handle on the
+directory, so every read describes the same process; other Unix systems run
+`ps -ww -o lstart= -o command= -p <pid>`; Windows reads the image path and the
+creation time, and no command line. A process runs a CodeGraph server when its
+executable's file name starts with `codegraph`, ASCII case ignored, and its
+arguments, where the OS gives them, hold `serve` and the role's flag (`--mcp`
+for a daemon, `--http` for an HTTP server). When the executable cannot be read,
+as for another user's process on Linux, the program the arguments name
+decides. A lookup that says nothing is `Unknown`, which is never evidence, and
+this process is never another process. `codegraph http stop` uses the same
+lookup: it signals a registered pid only when the process runs a CodeGraph HTTP
+server and, where the OS gives a start time, started no more than 2 s after the
+entry was written ([`cli.md`](cli.md#codegraph-http--list-and-stop-detached-http-mcp-servers)).
+
 Socket removal follows one rule. A daemon removes the socket it bound itself
 when it exits. Any other cleanup removes the entry at a socket path only after
 proving that nothing listens there, in two steps. First, holding no claim on
@@ -1396,20 +1465,72 @@ Outside Linux and Android one case is still taken for dead: a listener that
 accepts nothing for a whole window while its backlog stays full, because a
 process of this user fills it on purpose or a daemon's accept loop stalls that
 long. Such a socket refuses every new client in the same way, so it gives no
-new connection either way. Sessions already connected keep working, and the
-daemon exits once it is idle.
+new connection either way. Sessions already connected keep working until the
+daemon leaves: it exits once its socket has stayed missing for the grace period,
+or at once when another socket takes the path, as the self-check below says.
 
-A live daemon checks its record on every lifecycle tick (250 ms). It publishes
-its own record again when the record is missing, is not a record, or names a
-dead pid. It leaves the record alone when the record names itself or another
-live pid, when it is empty (a record being published) or unreadable, when the
-index root holds an uninit tombstone, and when writing its own fails. So when a
-live daemon's record is replaced by one that names a dead pid, the daemon's
-socket is not removed: the daemon keeps accepting connections, and its watcher
-keeps syncing. A heal clears only the replaced record. A daemon started
-meanwhile either attaches to the running one and exits with `daemon already
-running`, or meets the writer lock, withdraws its own record and exits; neither
-touches the socket. Within a tick the record names the running daemon again.
+A live daemon checks itself on every lifecycle tick (250 ms), right after its
+writer slot, in `codegraph-daemon`'s `self_check` module. The project directory
+and the index directory must still be directories, looked at without following
+a link, and its record must be in place; on Unix its socket path must still
+name the socket it bound, compared by device and inode with what it saw right
+after the bind. A failure to look, other than a missing path, counts as
+present. Once one of them has stayed gone for the grace period (`GONE_GRACE`,
+30 s), the daemon drains and exits; state that comes back sooner, as a network
+share that dropped out for a moment does, keeps it running. A socket path that
+names another entry ends the daemon at once, since no client reaches it, and
+the entry is left alone. On its way out, a daemon whose socket path no longer
+names its socket removes only its own record, and its listener does not remove
+the path as it drops.
+
+The record is checked on the same tick. The daemon publishes its own record
+again at once when the record is missing, is not a record, or names a dead pid,
+so a missing record counts as gone only while it cannot be published: under an
+uninit tombstone in the index root, or when the write fails. It leaves alone a
+record that names itself, an empty one (a record being published) and an
+unreadable one. A record that names another live process is judged as
+`daemon_owner` judges one, with the daemon's own socket not asked and a hello
+naming the daemon itself not counted, on a blocking thread, one judgement at a
+time and at most every 2 s. When another daemon of the project answers, this one
+drains and exits. Otherwise it publishes its own record again, and only while
+the judged record is still in place. So when a live daemon's record is replaced,
+by one that names a dead pid or another program, its socket is not removed: it
+keeps accepting connections, its watcher keeps syncing, and the record names it
+again within a tick, or after one judgement for a live pid. A heal clears only
+the replaced record. A daemon started meanwhile either attaches to the running
+one and exits with `daemon already running`, or meets the writer lock, withdraws
+its own record and exits; neither touches the socket.
+
+A daemon killed with a database connection open can leave `-wal` and `-shm`
+behind, and the strict read gate refuses an index with them. A starting daemon,
+`sync` and `index` fold such a log back into the database first, but only once
+nothing of the project is left running (`previous_daemon_owner_may_be_live` in
+the CLI). No process may hold the writer slot: `writer.pid` is missing, or its
+lock is free when taken for a moment; any other entry there counts as held.
+Nothing may listen at any of the project's rendezvous candidates: on Unix each
+is missing, is neither a socket nor a link, or refuses a non-blocking connect
+(made through a link, as a client's is), while a connect that goes through
+counts whoever accepts it, and so does one that would wait; on Windows no pipe
+of the project's name exists. And the record must be missing, or `daemon_owner`
+must find it stale by its pid, dead or running another program; an entry that
+is no record keeps the recovery off, and a daemon start removes it as stale and
+runs the check again. The fold then runs under a bounded exclusive lease, on a
+connection that first proves it is the only one with the database open. After
+that connection has opened the WAL in normal locking mode, it sets
+`busy_timeout(0)` and `locking_mode=EXCLUSIVE` and runs the empty transaction
+`BEGIN IMMEDIATE; COMMIT`, which in WAL mode takes the main file's exclusive
+lock and keeps it until the connection closes. Any connection that has read the
+database keeps a shared lock on that file until it closes, so the step fails
+while one is open, and the recovery then closes its connection without
+migrating, checkpointing or removing anything.
+Once the proof holds, the log is checkpointed with `TRUNCATE` and the connection
+closes; SQLite removes `-wal` and `-shm` in that close. Nothing is removed by
+path, and a sidecar still there afterwards is reported as not recovered. A
+connection that has only opened the database holds no lock and has no log state
+to lose, so it does not stop the recovery. Outside Linux and Android a listener
+whose accept backlog is full refuses a connect too, so the candidate check
+counts it as nobody; a daemon holds its writer slot for as long as it runs, and
+that and the exclusive lock still stop the recovery.
 
 Streamable HTTP is different: a server is keyed by bind address and can be pinned
 to one project or globally accept explicit per-call projects. Detached HTTP and
