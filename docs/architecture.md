@@ -1313,7 +1313,11 @@ SECURITY_IDENTIFICATION`) rather than through interprocess, whose open sets no
 impersonation level. The listener's token for the client is therefore an
 identification token: before the owner check runs, a listener that took the name
 first can read which user connected but cannot act as that user, even with
-`SeImpersonatePrivilege`.
+`SeImpersonatePrivilege`. While every instance of the pipe is busy, the client
+waits for a free one for at most 2 s in all, the same bound as on the hello
+(`DAEMON_HELLO_TIMEOUT_MS`); interprocess's own open would wait without limit.
+A rendezvous whose instances stay busy that long is unproven: whoever holds the
+name lets no client in, so nobody can be asked which user it runs as.
 
 The client reads the daemon's hello with bounds: at most `MAX_HELLO_LINE_BYTES`
 (4096) bytes plus one, within `DAEMON_HELLO_TIMEOUT_MS` (2 s) in total, and one

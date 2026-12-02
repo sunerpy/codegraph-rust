@@ -325,10 +325,12 @@ fn make_private(rendezvous: &Rendezvous) -> io::Result<()> {
 pub enum ConnectError {
     /// Nothing accepted a connection at the rendezvous.
     Io(io::Error),
-    /// Something accepted it, but is not proven to be this user's daemon for
-    /// this project: the operating system does not show it running as this
-    /// user (the connection was closed without reading or writing a byte), or
-    /// its hello names another project (nothing was written to it).
+    /// Something holds the rendezvous, but is not proven to be this user's
+    /// daemon for this project: the operating system does not show it running
+    /// as this user (the connection was closed without reading or writing a
+    /// byte), its hello names another project (nothing was written to it), or
+    /// the connect timed out, so nobody could be asked (on Windows, every
+    /// instance of the pipe stayed busy for the whole wait a client allows).
     Unproven(String),
 }
 
@@ -356,7 +358,8 @@ impl std::error::Error for ConnectError {
 
 /// Whether `error`, or any error it wraps, is [`ConnectError::Unproven`]: the
 /// attach failed because the process at the rendezvous is not proven to be
-/// this user's daemon for this project, which asking again will not change.
+/// this user's daemon for this project, which asking again is not expected to
+/// change.
 #[must_use]
 pub fn is_unproven(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -369,9 +372,11 @@ pub fn is_unproven(error: &anyhow::Error) -> bool {
 
 /// Connect to the daemon at `rendezvous`, and keep the connection only if the
 /// listener runs as this user. Every attach goes through here, so no hello is
-/// read from, and no byte written to, a listener of another user.
+/// read from, and no byte written to, a listener of another user. A connect
+/// that times out is unproven too: on Windows, one to a pipe whose every
+/// instance stays busy for the two seconds a client waits (`BUSY_PIPE_WAIT`).
 pub fn connect(rendezvous: &Rendezvous) -> Result<Stream, ConnectError> {
-    let stream = connect_unchecked(rendezvous).map_err(ConnectError::Io)?;
+    let stream = connect_unchecked(rendezvous).map_err(unconnected)?;
     match peer::check_listener(&stream) {
         PeerCheck::ThisUser { pid } => {
             tracing::debug!(?pid, "the daemon rendezvous listener runs as this user");
@@ -380,6 +385,19 @@ pub fn connect(rendezvous: &Rendezvous) -> Result<Stream, ConnectError> {
         PeerCheck::OtherUser(reason) | PeerCheck::Unknown(reason) => {
             Err(ConnectError::Unproven(reason))
         }
+    }
+}
+
+/// Why a connect that made no connection failed. One that timed out found the
+/// rendezvous held, but nothing there let this client in within the wait it
+/// allows (on Windows, every instance of the pipe stayed busy), so nobody could
+/// be asked who listens: that is unproven, not a rendezvous where nothing
+/// listens.
+fn unconnected(error: io::Error) -> ConnectError {
+    if error.kind() == io::ErrorKind::TimedOut {
+        ConnectError::Unproven(error.to_string())
+    } else {
+        ConnectError::Io(error)
     }
 }
 
@@ -395,9 +413,13 @@ pub(crate) fn connect_unchecked(rendezvous: &Rendezvous) -> io::Result<Stream> {
 /// impersonation level and so lets whoever listens at the name act as this
 /// user (`SecurityImpersonation`) before [`connect`] can check who it is. This
 /// open allows identification only: a listener may learn which user connected
-/// but cannot act as that user. Everything else follows interprocess's
-/// `Stream::connect`: read and write access, a byte-mode overlapped handle,
-/// blocking, and on a busy pipe a wait with no time limit for a free instance.
+/// but cannot act as that user. It follows interprocess's `Stream::connect` in
+/// read and write access, a byte-mode overlapped handle and blocking, but not
+/// in how long it waits on a busy pipe. interprocess waits for a free instance
+/// with no time limit, so a process that keeps every instance of the pipe taken
+/// would hold the client there for good. This open waits [`BUSY_PIPE_WAIT`] in
+/// all and then fails with [`io::ErrorKind::TimedOut`], which [`connect`]
+/// counts as unproven.
 #[cfg(windows)]
 pub(crate) fn connect_unchecked(rendezvous: &Rendezvous) -> io::Result<Stream> {
     let path = widestring::U16CString::from_str(rendezvous.pipe_path()?)
@@ -411,30 +433,59 @@ pub(crate) fn connect_unchecked(rendezvous: &Rendezvous) -> io::Result<Stream> {
     Ok(Stream::from(pipe))
 }
 
+/// How long, in all, a Windows client waits for a free instance while every
+/// instance of a daemon pipe is busy, on the monotonic clock. A daemon of this
+/// user creates its next instance as soon as it accepts a client, so its pipe
+/// is busy for moments; a pipe still busy after this long is held by a process
+/// that lets nobody in, and may stay so for good. The limit equals the one on
+/// the daemon's hello
+/// ([`DAEMON_HELLO_TIMEOUT_MS`](crate::session::DAEMON_HELLO_TIMEOUT_MS)):
+/// both waits stand between a warm session and its first answer to its MCP
+/// host, and neither should hold the session longer than the other.
+#[cfg(windows)]
+const BUSY_PIPE_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(crate::session::DAEMON_HELLO_TIMEOUT_MS);
+
+/// The `WaitNamedPipeW` time-out, in milliseconds, for the `remaining` part of
+/// a busy-pipe wait. Never 0: that is `NMPWAIT_USE_DEFAULT_WAIT`, the default
+/// the pipe's creator set, which whoever holds the name chooses. Never
+/// `u32::MAX` either: that is `NMPWAIT_WAIT_FOREVER`.
+#[cfg(any(windows, test))]
+fn pipe_wait_millis(remaining: std::time::Duration) -> u32 {
+    const LONGEST: u32 = u32::MAX - 1;
+    u32::try_from(remaining.as_millis()).map_or(LONGEST, |millis| millis.clamp(1, LONGEST))
+}
+
 /// The client open of a daemon pipe, at the identification level.
 #[cfg(windows)]
 mod pipe_client {
     use std::io;
     use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
     use std::ptr::null_mut;
+    use std::time::Instant;
 
     use widestring::U16CStr;
     use windows_sys::Win32::Foundation::{
-        ERROR_PIPE_BUSY, FALSE, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, FALSE, GENERIC_READ, GENERIC_WRITE,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
         SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
-    use windows_sys::Win32::System::Pipes::{NMPWAIT_WAIT_FOREVER, WaitNamedPipeW};
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    use super::{BUSY_PIPE_WAIT, pipe_wait_millis};
 
     /// Overlapped, as interprocess's streams expect, and naming the
     /// impersonation level a listener may use: identification.
     const FLAGS: u32 = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
 
     /// Open the client end of the pipe at `path`. While every instance is
-    /// busy, wait for one to be free and try again, as interprocess does.
+    /// busy, wait for one to be free and try again, until [`BUSY_PIPE_WAIT`]
+    /// has passed since the call; then fail with [`io::ErrorKind::TimedOut`].
     pub(super) fn open(path: &U16CStr) -> io::Result<OwnedHandle> {
+        let deadline = Instant::now() + BUSY_PIPE_WAIT;
         loop {
             // SAFETY: an FFI call; `path` is NUL-terminated and outlives it.
             let raw = unsafe {
@@ -456,9 +507,23 @@ mod pipe_client {
             if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
                 return Err(error);
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "every instance of the pipe stayed busy for {} ms",
+                        BUSY_PIPE_WAIT.as_millis()
+                    ),
+                ));
+            }
             // SAFETY: an FFI call; `path` is NUL-terminated and outlives it.
-            if unsafe { WaitNamedPipeW(path.as_ptr(), NMPWAIT_WAIT_FOREVER) } == FALSE {
-                return Err(io::Error::last_os_error());
+            if unsafe { WaitNamedPipeW(path.as_ptr(), pipe_wait_millis(remaining)) } == FALSE {
+                let error = io::Error::last_os_error();
+                // A wait that ran out leaves the decision to the deadline above.
+                if error.raw_os_error() != Some(ERROR_SEM_TIMEOUT as i32) {
+                    return Err(error);
+                }
             }
         }
     }
@@ -539,6 +604,55 @@ mod tests {
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(mode, 0o600, "the bound socket's mode is {mode:o}");
+    }
+}
+
+/// The rules a Windows client follows on a busy pipe, as plain values, so they
+/// are checked on every platform.
+#[cfg(test)]
+mod busy_pipe_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A connect that timed out is unproven, like a listener of another user,
+    /// and never "nothing listens", which a session would heal and retry.
+    #[test]
+    fn a_connect_that_timed_out_is_unproven() {
+        let busy = io::Error::new(
+            io::ErrorKind::TimedOut,
+            "every instance of the pipe stayed busy for 2000 ms",
+        );
+        assert!(
+            matches!(unconnected(busy), ConnectError::Unproven(reason) if reason.contains("busy")),
+            "a timed-out connect is unproven, with its reason"
+        );
+        let wrapped = anyhow::Error::new(unconnected(io::Error::from(io::ErrorKind::TimedOut)))
+            .context("connecting to daemon socket");
+        assert!(is_unproven(&wrapped), "callers see it through context");
+        assert!(
+            matches!(
+                unconnected(io::Error::from(io::ErrorKind::NotFound)),
+                ConnectError::Io(_)
+            ),
+            "a pipe that is not there stays a plain connect error"
+        );
+    }
+
+    /// Each wait on a busy pipe is a real, finite time-out: at least 1 ms,
+    /// since 0 asks for the default the pipe's creator set, and never the
+    /// value that waits forever, however much of the limit is left.
+    #[test]
+    fn a_busy_pipe_wait_is_never_the_creators_default_nor_endless() {
+        assert_eq!(pipe_wait_millis(Duration::ZERO), 1);
+        assert_eq!(pipe_wait_millis(Duration::from_micros(999)), 1);
+        assert_eq!(pipe_wait_millis(Duration::from_millis(1)), 1);
+        assert_eq!(pipe_wait_millis(Duration::from_millis(1999)), 1999);
+        assert_eq!(
+            pipe_wait_millis(Duration::from_millis(u64::from(u32::MAX))),
+            u32::MAX - 1
+        );
+        assert_eq!(pipe_wait_millis(Duration::MAX), u32::MAX - 1);
     }
 }
 
@@ -811,6 +925,93 @@ mod windows_tests {
             level, SecurityIdentification,
             "the listener got the client's token at level {level} \
              (1 = SecurityIdentification, 2 = SecurityImpersonation)"
+        );
+    }
+
+    /// A pipe whose every instance stays busy, as when the process holding
+    /// the name keeps its only instance taken, is given up once the busy-pipe
+    /// limit has passed and counts as unproven, so a session serves in-process
+    /// rather than wait for a free instance without end. The pipe carries this
+    /// user's daemon descriptor, so only the wait, not the owner check, can
+    /// make the connect unproven. Its creator's default wait is far past the
+    /// limit: a client that asked for the default would wait that long.
+    #[test]
+    fn a_pipe_whose_every_instance_stays_busy_is_unproven_within_the_limit() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use interprocess::os::windows::security_descriptor::AsSecurityDescriptor as _;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        };
+        use windows_sys::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_WAIT,
+        };
+
+        let rendezvous = scratch_pipe("busy");
+        let path = widestring::U16CString::from_str(rendezvous.pipe_path().expect("the pipe path"))
+            .expect("the pipe path in UTF-16");
+        let descriptor = this_user_only().expect("this user's daemon pipe descriptor");
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.as_sd().cast_mut(),
+            bInheritHandle: FALSE,
+        };
+        // SAFETY: an FFI call; `path`, `attributes` and the descriptor it
+        // points to outlive it.
+        let raw = unsafe {
+            CreateNamedPipeW(
+                path.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                512,
+                512,
+                600_000,
+                &attributes,
+            )
+        };
+        assert_ne!(
+            raw,
+            INVALID_HANDLE_VALUE,
+            "create a pipe of one instance: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: `CreateNamedPipeW` succeeded, so `raw` is a handle nobody else owns.
+        let server = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let occupant = connect_unchecked(&rendezvous).expect("take the pipe's only instance");
+
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(connect(&rendezvous));
+        });
+        // Bounded, so a wait without end fails the test instead of hanging it.
+        let outcome = rx.recv_timeout(Duration::from_secs(10));
+        let elapsed = started.elapsed();
+        drop(occupant);
+        drop(server);
+
+        match outcome.expect("a connect to a busy pipe returns within 10 s") {
+            Err(ConnectError::Unproven(reason)) => assert!(
+                reason.contains("busy"),
+                "unproven for another reason than the busy pipe: {reason}"
+            ),
+            Err(ConnectError::Io(error)) => {
+                panic!("a busy pipe counted as one nobody listens at: {error}")
+            }
+            Ok(_) => panic!("connected to a pipe whose only instance was taken"),
+        }
+        assert!(
+            elapsed >= BUSY_PIPE_WAIT,
+            "gave up after {elapsed:?}, before the {BUSY_PIPE_WAIT:?} limit"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "gave up after {elapsed:?}, well past the {BUSY_PIPE_WAIT:?} limit"
         );
     }
 }

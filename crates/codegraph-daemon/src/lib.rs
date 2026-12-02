@@ -439,7 +439,8 @@ pub fn run_foreground_gated(
 pub enum RendezvousProbe {
     /// A daemon could be listening there now.
     Accepts,
-    /// Something listens there that is not proven to run as this user (only a
+    /// Something listens there that is not proven to run as this user, or that
+    /// kept every pipe instance busy for as long as a client waits (only a
     /// Windows probe connects, so only a Windows probe finds this).
     Unproven,
     /// Nothing listens there.
