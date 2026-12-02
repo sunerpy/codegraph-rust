@@ -1276,7 +1276,11 @@ fn leave_sidecars_of_a_killed_process(db: &Path) {
         let mut sidecar = db.as_os_str().to_os_string();
         sidecar.push(suffix);
         let len = fs::metadata(&sidecar).map(|meta| meta.len()).unwrap_or(0);
-        assert!(len > 0, "{suffix} beside {} is missing or empty", db.display());
+        assert!(
+            len > 0,
+            "{suffix} beside {} is missing or empty",
+            db.display()
+        );
     }
 }
 
