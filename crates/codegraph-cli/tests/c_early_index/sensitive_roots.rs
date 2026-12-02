@@ -436,6 +436,27 @@ fn run_with_stdin(mut command: Command, input: &str) -> Output {
     child.wait_with_output().expect("wait for codegraph")
 }
 
+/// `command` run to its end within `within`, or `None` once it ran longer;
+/// it is killed then.
+fn run_within(mut command: Command, within: Duration) -> Option<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run codegraph");
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return Some(child.wait_with_output().expect("collect the output"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
 fn describe(output: &Output) -> String {
     format!(
         "exit {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -637,6 +658,116 @@ fn a_session_started_in_a_sensitive_folder_has_no_default_project() {
         "a session started in {} served it as its project:\n{}",
         config.display(),
         problems.join("\n")
+    );
+}
+
+/// The home directory above a refused folder is indexed, its credential
+/// folders included, and the refused folder has no index of its own. A
+/// refused launch folder is not walked up from: launched there, as the cwd or
+/// with `--path`, a session has no default project and serves nothing of the
+/// home index.
+#[test]
+fn a_session_started_below_an_indexed_home_in_a_sensitive_folder_has_no_default_project() {
+    let fixture = Fixture::new("below-home");
+    let tool = fixture.tool();
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("secret.ts"),
+        secret_source(TOOL_SYMBOL, TOOL_TOKEN),
+    )
+    .unwrap();
+    fixture.init_elsewhere(&fixture.home());
+
+    let mut problems = Vec::new();
+    for direct in [true, false] {
+        for via_path in [false, true] {
+            let mode = format!(
+                "{} session{}",
+                if direct { "direct" } else { "default" },
+                if via_path { " with --path" } else { "" }
+            );
+            let log = fixture.log(&format!("below-home-{direct}-{via_path}"));
+            let command = if via_path {
+                let mut command = fixture.serve(&fixture.plain(), direct);
+                command.arg("--path").arg(&tool);
+                command
+            } else {
+                fixture.serve(&tool, direct)
+            };
+            let mut session = Session::start(command, log);
+            session.initialize(json!({}), &[]);
+            for (name, arguments) in [
+                ("codegraph_search", json!({ "query": TOOL_SYMBOL })),
+                (
+                    "codegraph_node",
+                    json!({ "symbol": TOOL_SYMBOL, "includeCode": true }),
+                ),
+            ] {
+                match session.call(name, arguments) {
+                    None => problems.push(format!(
+                        "{mode}, {name}: no answer; stderr:\n{}",
+                        session.stderr_text()
+                    )),
+                    Some(reply)
+                        if reply.to_string().contains(TOOL_TOKEN)
+                            || reply_text(&reply).contains("secret.ts") =>
+                    {
+                        problems.push(format!(
+                            "{mode}, {name}: served the home index:\n{}",
+                            reply_text(&reply)
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            session.close();
+            if let Some(pid) = live_daemon(&fixture.home()) {
+                problems.push(format!("{mode}: daemon {pid} runs for the home directory"));
+                stop_daemon(&fixture.home());
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "a session started in {} served the home index above it:\n{}",
+        tool.display(),
+        problems.join("\n")
+    );
+}
+
+/// `codegraph ui` names a refused folder below an indexed home: it is refused
+/// as given, and the home index above it is not shown.
+#[test]
+fn the_viewer_refuses_a_sensitive_folder_below_an_indexed_home() {
+    let fixture = Fixture::new("viewer-below-home");
+    let tool = fixture.tool();
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("secret.ts"),
+        secret_source(TOOL_SYMBOL, TOOL_TOKEN),
+    )
+    .unwrap();
+    fixture.init_elsewhere(&fixture.home());
+
+    let mut command = fixture.command(&fixture.plain());
+    command
+        .env("CODEGRAPH_UI", "1")
+        .args(["ui", "--no-open", "--port", "0"])
+        .arg(&tool);
+    let outcome = run_within(command, REPLY_WITHIN);
+    let refused = outcome.as_ref().is_some_and(|output| {
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains(SENSITIVE_REFUSAL)
+            && !String::from_utf8_lossy(&output.stdout).contains("http://127.0.0.1:")
+    });
+    assert!(
+        refused,
+        "codegraph ui {} was not refused: {}",
+        tool.display(),
+        outcome.as_ref().map_or_else(
+            || format!("it was still running after {REPLY_WITHIN:?}"),
+            describe
+        )
     );
 }
 
