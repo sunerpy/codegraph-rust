@@ -928,8 +928,9 @@ CodeGraph never opens a sensitive folder as a project. These are refused:
   to any local folder, and the path alone does not show which, so the host and
   share names make no difference.
 
-The home directory itself is not a sensitive folder. It and the folders above it
-get no background services (see [Daemon & live watch](#daemon--live-watch)).
+The home directory itself is not a sensitive folder, unless it is one of the
+system folders above, such as `/root`. It and the folders above it get no
+background services (see [Daemon & live watch](#daemon--live-watch)).
 
 A path is compared in two forms. One is the path as spelled, made absolute
 against the current directory with `.` and `..` folded, without asking the file

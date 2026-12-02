@@ -1641,8 +1641,8 @@ Three escape hatches:
   **not** override the root guard above or an explicit `CODEGRAPH_NO_WATCH=1`.
 - `CODEGRAPH_NO_WATCH=1` (or `serve --no-watch`) — disable watching entirely.
   `--no-watch` and `CODEGRAPH_NO_WATCH=1` are fully equivalent.
-- `--path <project>` — pin to a specific project root, avoiding the root guard
-  entirely.
+- `--path <project>` — pin the server to a specific project root instead of the
+  directory it was started in. The root guard above still applies to that root.
 
 ### Environment variable reference
 
