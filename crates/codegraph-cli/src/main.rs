@@ -1657,10 +1657,10 @@ fn previous_daemon_owner_may_be_live(project_root: &Path) -> bool {
 /// write-ahead log behind, and the sidecar-freedom clause of the `Current` read
 /// contract then refuses EVERY later daemon start until `codegraph init` is
 /// re-run. The remedy is recovery, not permission: fold that log back into the
-/// main database under an exclusive lease and delete the checkpointed sidecars,
-/// then let the UNCHANGED gate decide. Nothing is relaxed — the gate below still
-/// demands sidecar-freedom, and a namespace this repair cannot fix is still
-/// refused.
+/// main database under an exclusive lease, so SQLite removes the checkpointed
+/// sidecars as it closes, then let the UNCHANGED gate decide. Nothing is
+/// relaxed — the gate below still demands sidecar-freedom, and a namespace this
+/// repair cannot fix is still refused.
 ///
 /// Both guards must hold: nothing of the project is provably left running (no
 /// writer holds its slot, nothing listens at its rendezvous candidates, and the
