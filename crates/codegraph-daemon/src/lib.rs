@@ -18,6 +18,7 @@ mod process;
 pub mod process_identity;
 mod project_service;
 pub mod proxy;
+mod self_check;
 mod session;
 pub mod spawn;
 #[cfg(all(test, unix))]
@@ -86,6 +87,7 @@ pub use writer_lock::{
 
 use crate::lock::{cleanup_owned_lock, cleanup_owned_rendezvous, rewrite_lock_socket_path};
 use crate::peer::PeerCheck;
+use crate::self_check::{OwnRecord, SelfCheck};
 use crate::session::{ControlHandle, ShutdownRequest, serve_session_async};
 use crate::transport::{AsyncListener, AsyncStream, Rendezvous, bind_tokio, connect};
 
@@ -588,12 +590,20 @@ fn start_with_lock(
     let thread_shutdown = Arc::clone(&shutdown);
     let thread_project = project_root.clone();
     let thread_socket = socket_path.clone();
-    let thread_pid_path = pid_path.clone();
-    let rendezvous_record = OwnRendezvous {
-        pid_path: thread_pid_path,
-        record: own_record,
-        tombstone,
-    };
+    // Taken right after the bind: the socket identity it records is the one
+    // this daemon listens on.
+    let self_check = SelfCheck::new(
+        OwnRecord {
+            project_root: project_root.clone(),
+            project_identity: project_identity.clone(),
+            pid_path: pid_path.clone(),
+            record: own_record,
+            tombstone,
+            socket: socket_path.clone(),
+        },
+        index_paths.project().to_path_buf(),
+        index_paths.current_root().to_path_buf(),
+    );
 
     let thread = thread::spawn(move || {
         runtime.block_on(run_accept_loop_async(
@@ -601,7 +611,7 @@ fn start_with_lock(
             thread_project,
             project_identity,
             thread_socket,
-            rendezvous_record,
+            self_check,
             thread_registry,
             thread_shutdown,
             options,
@@ -707,14 +717,6 @@ impl std::fmt::Display for AlreadyListening {
 
 impl std::error::Error for AlreadyListening {}
 
-/// What a running daemon needs to keep its pid record published: the record
-/// path, the record it published, and the index's `uninit` tombstone.
-struct OwnRendezvous {
-    pid_path: PathBuf,
-    record: DaemonLockInfo,
-    tombstone: PathBuf,
-}
-
 /// Whether the process that connected `stream` is proven to run as this user.
 fn client_is_this_user(stream: &AsyncStream) -> bool {
     match peer::check_client(stream) {
@@ -743,13 +745,13 @@ async fn run_accept_loop_async(
     project_root: PathBuf,
     project_identity: String,
     socket_path: PathBuf,
-    own: OwnRendezvous,
+    mut self_check: SelfCheck,
     registry: SessionRegistry,
     shutdown: Arc<AtomicBool>,
     options: DaemonOptions,
     writer_guard: WriterLockGuard,
 ) -> Result<()> {
-    let pid_path = own.pid_path.clone();
+    let pid_path = self_check.pid_path().to_path_buf();
     // Checked on every tick: a `writer.pid` replaced under this daemon is taken
     // over or given up, and one that stays missing is given up after the grace.
     let writer_slot = WriterSlotKeeper::new(writer_guard);
@@ -909,11 +911,15 @@ async fn run_accept_loop_async(
                     );
                     break None;
                 }
-                // A record replaced under this live daemon (a pull over the
-                // ignored file, a heal of a forged record) points clients and
-                // starters elsewhere; publish ours again.
-                if lock::reassert_own_record(&own.pid_path, &own.record, &own.tombstone) {
-                    info!(pid_path = %own.pid_path.display(), "daemon republished its replaced record");
+                // The project or the state it is served from gone for the
+                // grace period, a socket no client reaches, or another daemon
+                // of the project named by the record: this daemon steps aside.
+                // A record replaced under it (a pull over the ignored file, a
+                // heal of a forged record) points clients and starters
+                // elsewhere; it publishes its own again (see `self_check`).
+                if let Some(reason) = self_check.tick(std::time::Instant::now()).await {
+                    warn!(reason, "daemon exiting: it no longer serves this project");
+                    break None;
                 }
             }
         }
@@ -946,7 +952,18 @@ async fn run_accept_loop_async(
         Some(watcher) => watcher.detach(),
         None => {}
     }
-    cleanup_owned_rendezvous(&pid_path, &socket_path, std::process::id());
+    // Only this process's own rendezvous goes: a socket path that names
+    // another entry now (a pull replaced the socket) is left alone, and only
+    // the record, if it is still ours, is removed.
+    #[cfg(unix)]
+    let socket_ours = self_check.socket_still_bound();
+    #[cfg(not(unix))]
+    let socket_ours = true;
+    if socket_ours {
+        cleanup_owned_rendezvous(&pid_path, &socket_path, std::process::id());
+    } else {
+        cleanup_owned_lock(&pid_path, std::process::id());
+    }
     if let Some(request) = pending_shutdown {
         if !drained {
             warn!(
@@ -961,6 +978,16 @@ async fn run_accept_loop_async(
         }
     }
     info!(project = %project_root.display(), "daemon stopped");
+    // Dropping the listener removes whatever its path names. Once that is no
+    // longer the socket it bound (removed above, or replaced), the path may
+    // name a new daemon's socket by now; leave it.
+    #[cfg(unix)]
+    {
+        let mut listener = listener;
+        if !self_check.socket_still_bound() {
+            listener.do_not_reclaim_name_on_drop();
+        }
+    }
     match stop_reason {
         Some(err) => Err(err),
         None => Ok(()),

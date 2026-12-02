@@ -16,6 +16,11 @@
 //!   live daemon serves and another connection has open;
 //! - a daemon exits once its project is gone, and keeps running when the
 //!   project comes back within the grace period;
+//! - a daemon whose socket path names another entry exits at once and leaves
+//!   that entry alone, and one whose socket stays missing for the grace period
+//!   exits then; a record naming another daemon of the project makes the
+//!   daemon step aside, and one naming a process that is no daemon gets the
+//!   daemon's own record published over it;
 //! - a `writer.pid` that is a link is replaced by a regular file and taken,
 //!   and one that is a directory still stops the session;
 //! - a writer whose `writer.pid` was deleted never creates it again, and gives
@@ -1153,6 +1158,227 @@ fn a_daemon_stays_when_its_project_comes_back_within_the_grace() {
         daemon_answers(&project, daemon.pid()),
         "the daemon no longer answers; its log:\n{}",
         daemon.log()
+    );
+}
+
+/// Upper bound for a daemon to notice what was done to its socket or record:
+/// a few lifecycle ticks, the two-second interval of its record probe, and
+/// slack for a loaded runner.
+#[cfg(unix)]
+const NOTICE_WITHIN: Duration = Duration::from_secs(10);
+
+/// The socket the project's daemon bound, as its record names it.
+#[cfg(unix)]
+fn bound_socket(project: &Path) -> PathBuf {
+    codegraph_daemon::recorded_socket_path(project).unwrap()
+}
+
+/// A pull replaces the daemon's socket with a file. No client reaches the
+/// daemon any more, so it drains and exits at once, well inside the minute of
+/// grace set here, and leaves the file that took its socket's place alone.
+#[cfg(unix)]
+#[test]
+fn a_daemon_whose_socket_is_replaced_leaves_the_replacement_alone() {
+    let dir = TestDir::new("sock-replaced");
+    let project = indexed_project(&dir);
+    let mut daemon = Daemon::start(&project, dir.path(), "daemon", &[(GONE_GRACE_ENV, "60000")]);
+    let socket = bound_socket(&project);
+    let staged = socket.with_file_name("daemon.sock.pulled");
+    fs::write(&staged, b"pulled").unwrap();
+    fs::rename(&staged, &socket).unwrap();
+    let planted = inode(&socket);
+    assert!(
+        daemon.exits_within(Duration::from_secs(5)),
+        "the daemon still runs 5 s after a file replaced its socket {}; its log:\n{}",
+        socket.display(),
+        daemon.log()
+    );
+    assert_eq!(
+        (inode(&socket), fs::read(&socket).ok()),
+        (planted, Some(b"pulled".to_vec())),
+        "the exiting daemon removed or changed the file that replaced its socket"
+    );
+}
+
+/// A daemon whose socket was deleted cannot be reached; once the socket has
+/// stayed missing for the grace period (one second here) the daemon exits.
+#[cfg(unix)]
+#[test]
+fn a_daemon_leaves_once_its_socket_is_gone_for_the_grace() {
+    let dir = TestDir::new("sock-gone");
+    let project = indexed_project(&dir);
+    let mut daemon = Daemon::start(&project, dir.path(), "daemon", &[(GONE_GRACE_ENV, "1000")]);
+    fs::remove_file(bound_socket(&project)).unwrap();
+    assert!(
+        daemon.exits_within(Duration::from_secs(5)),
+        "the daemon still runs 5 s after its socket was deleted (grace 1 s); its log:\n{}",
+        daemon.log()
+    );
+}
+
+/// A socket moved away and back within the grace period is the socket the
+/// daemon bound: the daemon keeps running and answering.
+#[cfg(unix)]
+#[test]
+fn a_daemon_stays_when_its_socket_comes_back_within_the_grace() {
+    let dir = TestDir::new("sock-back");
+    let project = indexed_project(&dir);
+    let mut daemon = Daemon::start(&project, dir.path(), "daemon", &[(GONE_GRACE_ENV, "3000")]);
+    let socket = bound_socket(&project);
+    let away = socket.with_file_name("daemon.sock.away");
+    fs::rename(&socket, &away).unwrap();
+    thread::sleep(Duration::from_millis(500));
+    fs::rename(&away, &socket).unwrap();
+    assert!(
+        !daemon.exits_within(Duration::from_secs(9)),
+        "the daemon exited although its socket came back within the grace period; its log:\n{}",
+        daemon.log()
+    );
+    assert!(
+        daemon_answers(&project, daemon.pid()),
+        "the daemon no longer answers; its log:\n{}",
+        daemon.log()
+    );
+}
+
+/// A listener at one of the project's rendezvous candidates that answers each
+/// connection with the hello of a daemon of the project named `pid`, the way
+/// another daemon of the project would. It removes its socket when dropped.
+#[cfg(unix)]
+struct OtherDaemon {
+    socket: PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    accept: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl OtherDaemon {
+    fn start(project: &Path, socket: &Path, pid: u32) -> Self {
+        use std::sync::atomic::Ordering;
+
+        let identity = codegraph_core::IndexPaths::resolve(project, None)
+            .unwrap()
+            .project_identity()
+            .to_string();
+        let hello = json!({
+            "codegraph": env!("CARGO_PKG_VERSION"),
+            "pid": pid,
+            "socketPath": socket.to_string_lossy(),
+            "protocol": 1,
+            "projectIdentity": identity,
+        });
+        let hello = format!("{hello}\n");
+        let listener = std::os::unix::net::UnixListener::bind(socket)
+            .unwrap_or_else(|error| panic!("bind {}: {error}", socket.display()));
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accept = {
+            let stop = std::sync::Arc::clone(&stop);
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.write_all(hello.as_bytes());
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        Self {
+            socket: socket.to_path_buf(),
+            stop,
+            accept: Some(accept),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OtherDaemon {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+        let _ = fs::remove_file(&self.socket);
+    }
+}
+
+/// Another daemon of the project answers at its other rendezvous candidate,
+/// and the record names it. The running daemon steps aside for it: it drains
+/// and exits, and leaves that daemon's record and socket alone.
+#[cfg(unix)]
+#[test]
+fn a_daemon_steps_aside_for_another_daemon_its_record_names() {
+    let dir = TestDir::new("other-daemon");
+    let project = indexed_project(&dir);
+    let mut daemon = Daemon::start(&project, dir.path(), "daemon", &[]);
+    let own = bound_socket(&project);
+    let elsewhere = codegraph_daemon::daemon_socket_candidates(&project)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| *candidate != own)
+        .expect("the project has a second rendezvous candidate");
+    let other_pid = std::process::id();
+    let _other = OtherDaemon::start(&project, &elsewhere, other_pid);
+    let record = codegraph_daemon::encode_lock_info(&codegraph_daemon::DaemonLockInfo {
+        pid: other_pid,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        socket_path: elsewhere.clone(),
+        started_at: 1,
+    })
+    .unwrap();
+    plant_record(&project, &record);
+    assert!(
+        daemon.exits_within(NOTICE_WITHIN),
+        "the daemon still runs {NOTICE_WITHIN:?} after its record came to name another daemon \
+         of the project, {other_pid} at {}; its log:\n{}",
+        elsewhere.display(),
+        daemon.log()
+    );
+    assert_eq!(
+        fs::read_to_string(record_path(&project)).ok(),
+        Some(record),
+        "the exiting daemon changed the record of the daemon it stepped aside for"
+    );
+    assert!(
+        inode(&elsewhere).is_some(),
+        "the exiting daemon removed the other daemon's socket"
+    );
+}
+
+/// A pull replaces the record with one naming a live process that is no
+/// daemon. The running daemon judges it: no other daemon of the project
+/// answers, so it publishes its own record over it and keeps serving.
+#[cfg(unix)]
+#[test]
+fn a_daemon_takes_its_record_back_from_a_process_that_is_no_daemon() {
+    let dir = TestDir::new("record-back");
+    let project = indexed_project(&dir);
+    let mut daemon = Daemon::start(&project, dir.path(), "daemon", &[]);
+    let mut foreign = Foreign::start();
+    plant_record(&project, &record_naming(&project, foreign.pid()));
+    assert!(
+        poll_until(NOTICE_WITHIN, || daemon_answers(&project, daemon.pid())),
+        "{NOTICE_WITHIN:?} after the record came to name {}, which is no daemon, it names {:?}, \
+         not the running daemon {}; its log:\n{}",
+        foreign.pid(),
+        recorded_pid(&project),
+        daemon.pid(),
+        daemon.log()
+    );
+    assert!(
+        daemon.running(),
+        "the daemon exited; its log:\n{}",
+        daemon.log()
+    );
+    assert!(
+        foreign.running(),
+        "the process the record named was signalled"
     );
 }
 

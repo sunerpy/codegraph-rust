@@ -195,6 +195,29 @@ pub(crate) fn reassert_own_record(pid_path: &Path, own: &DaemonLockInfo, tombsto
     if !stale || fs::symlink_metadata(tombstone).is_ok() {
         return false;
     }
+    publish_own_record(pid_path, own)
+}
+
+/// Publish `own` over the record at `pid_path` while the entry is still
+/// `judged`: a record a judgement of this daemon found naming no other daemon
+/// of the project ([`owner_besides_this_daemon`]). Nothing is written once the
+/// entry changed since, or once `tombstone` exists. Returns whether the record
+/// was published.
+pub(crate) fn republish_over(
+    pid_path: &Path,
+    own: &DaemonLockInfo,
+    tombstone: &Path,
+    judged: &PidRecord,
+) -> bool {
+    if read_pid_record(pid_path) != *judged || fs::symlink_metadata(tombstone).is_ok() {
+        return false;
+    }
+    publish_own_record(pid_path, own)
+}
+
+/// Rename a complete temp record of `own` over `pid_path`: a link or FIFO
+/// there is replaced, not followed.
+fn publish_own_record(pid_path: &Path, own: &DaemonLockInfo) -> bool {
     let Ok(payload) = encode_lock_info(own) else {
         return false;
     };
@@ -763,8 +786,31 @@ pub fn daemon_owner(project_root: &Path) -> Result<DaemonOwner> {
         project_root: project_root.to_path_buf(),
         pid_path: paths.daemon_pid(),
         project_identity: paths.project_identity().to_string(),
+        read: None,
     };
     Ok(judge_daemon_owner(&probe, None))
+}
+
+/// Who owns the rendezvous of `project_root` (whose record is `pid_path` and
+/// whose identity is `project_identity`) besides this process, its daemon at
+/// `own_socket`, judged from `record` as this daemon read it: [`daemon_owner`]
+/// without asking `own_socket`, and with no hello naming this process
+/// counting as another daemon's. Connects to sockets and may ask the OS what
+/// a process runs, so a daemon calls it off its lifecycle tick.
+pub(crate) fn owner_besides_this_daemon(
+    project_root: &Path,
+    pid_path: &Path,
+    project_identity: &str,
+    own_socket: &Path,
+    record: PidRecord,
+) -> DaemonOwner {
+    let probe = SystemProbe {
+        project_root: project_root.to_path_buf(),
+        pid_path: pid_path.to_path_buf(),
+        project_identity: project_identity.to_string(),
+        read: Some(record),
+    };
+    judge_daemon_owner(&probe, Some(own_socket))
 }
 
 /// [`daemon_owner`] over `probe`. `own_socket` is the socket this process
@@ -883,6 +929,8 @@ struct SystemProbe {
     project_root: PathBuf,
     pid_path: PathBuf,
     project_identity: String,
+    /// The record the caller already read and asks about, if it did.
+    read: Option<PidRecord>,
 }
 
 impl OwnerProbe for SystemProbe {
@@ -891,7 +939,9 @@ impl OwnerProbe for SystemProbe {
     }
 
     fn record(&self) -> PidRecord {
-        read_pid_record_tolerant(&self.pid_path)
+        self.read
+            .clone()
+            .unwrap_or_else(|| read_pid_record_tolerant(&self.pid_path))
     }
 
     fn candidates(&self, record: Option<&DaemonLockInfo>) -> Vec<PathBuf> {
