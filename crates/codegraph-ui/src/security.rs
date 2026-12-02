@@ -16,6 +16,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use codegraph_core::root_guard::home_dir;
+
 /// Host names that mean "this machine", stored without IPv6 brackets.
 const LOOPBACK_HOSTNAMES: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
@@ -241,12 +243,6 @@ const SENSITIVE_PATHS: [&str; 18] = [
 
 /// Home subdirectories that hold credentials.
 const SENSITIVE_HOME_DIRS: [&str; 4] = [".ssh", ".gnupg", ".aws", ".config"];
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
 
 /// Upstream `validateProjectPath`: `Err` when the root is a sensitive system or
 /// credential directory, or is not an accessible directory.

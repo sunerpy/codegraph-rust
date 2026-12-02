@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use codegraph_core::root_guard::home_dir;
 use serde_json::{Value, json};
 
 pub const ROOTS_LIST_REQUEST_ID: &str = "codegraph-roots-list-1";
@@ -800,17 +801,6 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(decoded))
-}
-
-fn home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE").map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME").map(PathBuf::from)
-    }
 }
 
 fn canonicalize_lenient(path: &Path) -> PathBuf {

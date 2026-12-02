@@ -456,7 +456,7 @@ fn physical_identity(project: &Path) -> Result<String, IndexPathsError> {
 }
 
 #[cfg(unix)]
-fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsError> {
+pub(crate) fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsError> {
     use std::os::unix::fs::MetadataExt as _;
 
     // `st_dev` + `st_ino` uniquely identify a filesystem object on POSIX; std
@@ -481,7 +481,7 @@ fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsError> {
 }
 
 #[cfg(windows)]
-fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsError> {
+pub(crate) fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsError> {
     // The volume serial number + 128-bit file id from
     // GetFileInformationByHandleEx(FileIdInfo) are the stable physical
     // identifiers on Windows (the 64-bit BY_HANDLE index is insufficient on
@@ -499,7 +499,7 @@ fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsError> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsError> {
+pub(crate) fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsError> {
     // Fail closed: no stable physical identifier available. NEVER fall back to
     // path spelling.
     Err(IndexPathsError::UnsupportedFilesystem {

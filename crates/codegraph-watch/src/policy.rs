@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use codegraph_core::root_guard::{self, RootRefusal};
 use codegraph_extract::{ExtensionOverrides, RootGitignore, detect_language_with};
 
 pub const CODEGRAPH_NO_WATCH: &str = "CODEGRAPH_NO_WATCH";
@@ -340,101 +341,56 @@ pub fn watch_disabled_reason(project_root: impl AsRef<Path>, no_watch: bool) -> 
 fn home_or_too_broad_root_reason(project_root: &Path) -> Option<String> {
     // The watcher keeps its original "refusing to watch …" wording, so its
     // tests and user-facing messages are unchanged. The home/filesystem-root
-    // DECISION, however, is shared with the daemon/catch-up guard via the
-    // public `too_broad_root_reason` below — both must agree on what counts as
-    // "too broad to run background services in".
-    classify_too_broad_root(project_root).map(|kind| match kind {
-        TooBroadRoot::FilesystemRoot(resolved) => format!(
+    // DECISION, however, is shared with the daemon/catch-up guard: both wrap
+    // `root_guard::too_broad_refusal` and must agree on what counts as "too
+    // broad to run background services in".
+    too_broad_root(project_root).map(|(kind, resolved)| match kind {
+        RootRefusal::FilesystemRoot => format!(
             "refusing to watch the filesystem root ({}); launch with --path <project> or open the workspace as the working directory",
             resolved.display()
         ),
-        TooBroadRoot::HomeDirectory(resolved) => format!(
+        _ => format!(
             "refusing to watch the home directory ({}); launch with --path <project> or open the workspace as the working directory",
             resolved.display()
         ),
     })
 }
 
-/// Classifies a resolved project root that is too broad to run background
-/// services (watcher, daemon, catch-up sync) against.
+/// Returns `Some(reason)` when `project_root` is too broad to run daemon
+/// services (watcher, detached daemon, catch-up sync) against: the filesystem
+/// root or exactly `$HOME`, as `codegraph_core::root_guard::too_broad_refusal`
+/// decides. Returns `None` for any real project root, including projects
+/// nested under `$HOME`.
 ///
-/// An EXACT `$HOME` or filesystem-root match is too broad; a project nested
-/// under `$HOME` (e.g. `~/workspace/proj`) is NOT.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TooBroadRoot {
-    /// The resolved root is the filesystem root (e.g. `/` or `C:\`).
-    FilesystemRoot(PathBuf),
-    /// The resolved root is exactly the user's home directory.
-    HomeDirectory(PathBuf),
-}
-
-/// Returns `Some(reason)` when `project_root` resolves to a root too broad to
-/// run daemon services (watcher, detached daemon, catch-up sync) against —
-/// namely an exact `$HOME` or filesystem-root match. Returns `None` for any
-/// real project root, including projects nested under `$HOME`.
-///
-/// Paths are canonicalized leniently first, so `~/.` resolves to `$HOME` and a
-/// user-supplied `/config/.` compares equal to `$HOME`.
+/// The root is compared as spelled and as its real path, so `~/.`, a
+/// user-supplied `/config/.` and a link to `$HOME` all count as `$HOME`.
 ///
 /// This is the single source of truth shared by the watcher guard
 /// (`watch_disabled_reason`) and the daemon/catch-up guard in the CLI; the
 /// message is phrased generically because it now governs more than the watcher.
 pub fn too_broad_root_reason(project_root: &Path) -> Option<String> {
-    classify_too_broad_root(project_root).map(|kind| match kind {
-        TooBroadRoot::FilesystemRoot(resolved) => format!(
+    too_broad_root(project_root).map(|(kind, resolved)| match kind {
+        RootRefusal::FilesystemRoot => format!(
             "launched at the filesystem root ({}); daemon, watcher, and catch-up are disabled — launch with --path <project> or open a project folder",
             resolved.display()
         ),
-        TooBroadRoot::HomeDirectory(resolved) => format!(
+        _ => format!(
             "launched at the home directory ({}); daemon, watcher, and catch-up are disabled — launch with --path <project> or open a project folder",
             resolved.display()
         ),
     })
 }
 
-fn classify_too_broad_root(project_root: &Path) -> Option<TooBroadRoot> {
-    let resolved = canonicalize_lenient(project_root);
-
-    if is_filesystem_root(&resolved) {
-        return Some(TooBroadRoot::FilesystemRoot(resolved));
-    }
-
-    if let Some(home) = home_dir()
-        && resolved == canonicalize_lenient(&home)
-    {
-        return Some(TooBroadRoot::HomeDirectory(resolved));
-    }
-
-    None
+/// The shared decision (`FilesystemRoot` or `HomeDirectory`) and the path the
+/// messages show: the root canonicalized leniently, as they always have.
+fn too_broad_root(project_root: &Path) -> Option<(RootRefusal, PathBuf)> {
+    let refused = root_guard::too_broad_refusal(project_root)?;
+    Some((refused.kind, canonicalize_lenient(project_root)))
 }
 
 fn canonicalize_lenient(path: &Path) -> PathBuf {
     path.canonicalize()
         .unwrap_or_else(|_| path.components().collect::<PathBuf>())
-}
-
-fn home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE").map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME").map(PathBuf::from)
-    }
-}
-
-fn is_filesystem_root(path: &Path) -> bool {
-    use std::path::Component;
-    let mut components = path.components();
-    match components.next() {
-        Some(Component::RootDir) => components.next().is_none(),
-        Some(Component::Prefix(_)) => {
-            matches!(components.next(), None | Some(Component::RootDir))
-                && components.next().is_none()
-        }
-        _ => false,
-    }
 }
 
 /// The `build/` structural rule, segment by segment: a `build` directory on the
@@ -972,12 +928,5 @@ mod tests {
         assert!(!is_windows_drive_mount(Path::new("/mnt/abc/project")));
         assert!(!is_windows_drive_mount(Path::new("/home/user/project")));
         assert!(!is_windows_drive_mount(Path::new("/mnt")));
-    }
-
-    #[test]
-    fn is_filesystem_root_recognizes_unix_root_only() {
-        assert!(is_filesystem_root(Path::new("/")));
-        assert!(!is_filesystem_root(Path::new("/usr")));
-        assert!(!is_filesystem_root(Path::new("/home/user")));
     }
 }
