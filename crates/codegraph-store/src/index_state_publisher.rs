@@ -20,7 +20,8 @@ use thiserror::Error;
 use crate::file_identity::is_regular;
 use crate::{
     CURRENT_EXTRACTION_VERSION, CURRENT_STORAGE_PROTOCOL, ExtractionStatus, IndexLease,
-    IndexLeaseValidationError, SlotOutcome, StatePhase, StateSlotRecord, checksum_hex, classify,
+    IndexLeaseValidationError, IndexStateClassification, SlotOutcome, StatePhase, StateSlotRecord,
+    checksum_hex, classify,
 };
 
 const TEMP_PREFIX: &str = ".codegraph-index-state-publisher-v2-";
@@ -65,6 +66,8 @@ pub enum StatePublishOperation {
     RenameTemp,
     /// Synchronizing the parent directory after the rename.
     SyncParent,
+    /// Removing the unbound inactive `Current` slot a binding succeeded.
+    RemoveInactiveSlot,
 }
 
 impl fmt::Display for StatePublishOperation {
@@ -77,6 +80,7 @@ impl fmt::Display for StatePublishOperation {
             Self::PrepareInactiveSlot => "prepare inactive state slot",
             Self::RenameTemp => "rename publisher temporary file",
             Self::SyncParent => "synchronize state-slot parent directory",
+            Self::RemoveInactiveSlot => "remove inactive state slot",
         })
     }
 }
@@ -152,6 +156,141 @@ pub fn publish_index_state(
     publish_index_state_with(paths, lease, phase, &mut NoFault)
 }
 
+/// Publish `phase=current` naming `binding`, the binding a full rebuild just
+/// recorded in its new database. Validated like every other publication: the
+/// accepted classification must be `Building`.
+pub(crate) fn publish_rebuilt_current(
+    paths: &IndexPaths,
+    lease: &IndexLease,
+    binding: &str,
+) -> Result<PublishedState, StatePublishError> {
+    publish_with(
+        paths,
+        lease,
+        StatePhase::Current,
+        SlotBinding::Rebuilt(binding),
+        &mut NoFault,
+    )
+}
+
+/// The binding entry: publish `Current` over an unbound `Current`, naming
+/// `binding`, which its caller has just recorded in the database and
+/// checkpointed into the main file. `Current -> Current` is valid only here;
+/// [`publish_index_state`] refuses it as an invalid transition.
+pub(crate) fn bind_current_index_state(
+    paths: &IndexPaths,
+    lease: &IndexLease,
+    binding: &str,
+) -> Result<PublishedState, StatePublishError> {
+    publish_with(
+        paths,
+        lease,
+        StatePhase::Current,
+        SlotBinding::Bound(binding),
+        &mut NoFault,
+    )
+}
+
+/// The binding entry's second step: remove the unbound `Current` slot that
+/// [`bind_current_index_state`] succeeded, which stays beside the bound one
+/// as the inactive slot. Kept, it would be authoritative again once the bound
+/// slot is removed and serve whatever database is there without a comparison.
+/// Removed, a namespace that loses its bound slot has no slot left, and its
+/// database is refused. A missing inactive slot is a state the classifier
+/// accepts and every publication passes through.
+///
+/// Under `lease`, the accepted classification must name such a slot
+/// ([`unbound_current_beside_bound`]); any other namespace is left as it is.
+/// Returns whether a slot was removed.
+pub(crate) fn retire_unbound_current(
+    paths: &IndexPaths,
+    lease: &IndexLease,
+) -> Result<bool, StatePublishError> {
+    lease.validate_exclusive(paths)?;
+    let classification = classify(paths);
+    let Some(index) = unbound_current_beside_bound(&classification) else {
+        return Ok(false);
+    };
+    let slots = paths.state_slots();
+    let target = &slots[index];
+    let parent = target
+        .parent()
+        .ok_or(StatePublishError::ClassifierInvariant {
+            detail: "fixed state slot has no parent directory",
+        })?;
+    let remove_error = |source| io_error(StatePublishOperation::RemoveInactiveSlot, target, source);
+    lease.validate_exclusive(paths)?;
+    match std::fs::symlink_metadata(target) {
+        Ok(metadata) if is_regular(&metadata) => {}
+        Ok(_) => {
+            return Err(StatePublishError::ClassifierInvariant {
+                detail: "inactive fixed slot changed after under-lease classification",
+            });
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(remove_error(source)),
+    }
+    match std::fs::remove_file(target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(remove_error(source)),
+    }
+    sync_parent(parent)?;
+    Ok(true)
+}
+
+/// The inactive slot of a `Current` namespace whose authoritative slot names a
+/// binding, when it is a valid `Current` of this extraction version that names
+/// none: the slot a binding publication succeeded. Of the slots a namespace
+/// can keep beside a bound one, only this one would serve a database without
+/// a comparison were it authoritative. Any other phase or extraction version
+/// is refused or rebuilt, and a slot that names a binding is compared.
+pub(crate) fn unbound_current_beside_bound(
+    classification: &IndexStateClassification,
+) -> Option<usize> {
+    if classification.status() != &ExtractionStatus::Current {
+        return None;
+    }
+    let authority = classification.authoritative()?;
+    authority.record.database_binding.as_ref()?;
+    let inactive = match authority.index {
+        0 => 1,
+        1 => 0,
+        _ => return None,
+    };
+    match classification.slot(inactive) {
+        SlotOutcome::Valid(record)
+            if record.phase == Some(StatePhase::Current)
+                && record.extraction_version == CURRENT_EXTRACTION_VERSION
+                && record.database_binding.is_none() =>
+        {
+            Some(inactive)
+        }
+        _ => None,
+    }
+}
+
+/// The `databaseBinding` a publication writes, and which transitions it may
+/// make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotBinding<'a> {
+    /// None: every [`publish_index_state`] publication.
+    Unbound,
+    /// The binding of a database a rebuild finished: a lifecycle successor.
+    Rebuilt(&'a str),
+    /// The binding entry's: `Current -> Current` and nothing else.
+    Bound(&'a str),
+}
+
+impl<'a> SlotBinding<'a> {
+    fn binding(self) -> Option<&'a str> {
+        match self {
+            Self::Unbound => None,
+            Self::Rebuilt(binding) | Self::Bound(binding) => Some(binding),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct WireState<'a> {
     sequence: u64,
@@ -163,6 +302,8 @@ struct WireState<'a> {
     #[serde(rename = "projectIdentity")]
     project_identity: &'a str,
     checksum: &'a str,
+    #[serde(rename = "databaseBinding", skip_serializing_if = "Option::is_none")]
+    database_binding: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,19 +335,38 @@ fn publish_index_state_with(
     phase: StatePhase,
     fault: &mut impl FaultInjector,
 ) -> Result<PublishedState, StatePublishError> {
+    publish_with(paths, lease, phase, SlotBinding::Unbound, fault)
+}
+
+fn publish_with(
+    paths: &IndexPaths,
+    lease: &IndexLease,
+    phase: StatePhase,
+    binding: SlotBinding<'_>,
+    fault: &mut impl FaultInjector,
+) -> Result<PublishedState, StatePublishError> {
     // Capability validation and accepted classification must both happen before
     // temp creation or any other mutation.
     lease.validate_exclusive(paths)?;
     let classification = classify(paths);
+    // The slot classifier never reports `Replaced`; refuse it like the other
+    // states no publication may succeed.
     if matches!(
         classification.status(),
-        ExtractionStatus::Future { .. } | ExtractionStatus::Corrupt { .. }
+        ExtractionStatus::Future { .. }
+            | ExtractionStatus::Corrupt { .. }
+            | ExtractionStatus::Replaced { .. }
     ) {
         return Err(StatePublishError::Refused {
             status: classification.status().clone(),
         });
     }
-    validate_transition(classification.status(), phase)?;
+    match binding {
+        SlotBinding::Bound(_) => validate_binding_transition(classification.status(), phase)?,
+        SlotBinding::Unbound | SlotBinding::Rebuilt(_) => {
+            validate_transition(classification.status(), phase)?;
+        }
+    }
 
     let (sequence, target_index) = match classification.status() {
         ExtractionStatus::Missing => {
@@ -244,7 +404,9 @@ fn publish_index_state_with(
             }
             (sequence, 1 - authority_index)
         }
-        ExtractionStatus::Future { .. } | ExtractionStatus::Corrupt { .. } => unreachable!(),
+        ExtractionStatus::Future { .. }
+        | ExtractionStatus::Corrupt { .. }
+        | ExtractionStatus::Replaced { .. } => unreachable!(),
     };
 
     match classification.slot(target_index) {
@@ -279,6 +441,7 @@ fn publish_index_state_with(
         phase: phase_wire,
         project_identity: owner,
         checksum: &checksum,
+        database_binding: binding.binding(),
     })
     .map_err(|source| StatePublishError::Serialize { source })?;
 
@@ -381,6 +544,7 @@ fn publish_index_state_with(
         phase_raw: phase_wire.to_string(),
         project_identity: owner.to_string(),
         checksum,
+        database_binding: binding.binding().map(str::to_owned),
     };
     Ok(PublishedState {
         slot: u8::try_from(target_index).expect("fixed slot index fits u8"),
@@ -460,6 +624,26 @@ fn validate_transition(
             )
     );
     if allowed {
+        Ok(())
+    } else {
+        Err(StatePublishError::InvalidTransition {
+            current: current.clone(),
+            requested,
+        })
+    }
+}
+
+/// The binding entry's one transition: an unbound `Current` re-published as
+/// `Current`. It adds no lifecycle step, so [`validate_transition`] keeps
+/// refusing it for every other publication.
+fn validate_binding_transition(
+    current: &ExtractionStatus,
+    requested: StatePhase,
+) -> Result<(), StatePublishError> {
+    if matches!(
+        (current, requested),
+        (ExtractionStatus::Current, StatePhase::Current)
+    ) {
         Ok(())
     } else {
         Err(StatePublishError::InvalidTransition {
@@ -625,6 +809,7 @@ mod tests {
                     phase: phase.as_wire(),
                     project_identity: owner,
                     checksum: &checksum,
+                    database_binding: None,
                 })
                 .expect("serialize outdated prior state");
                 std::fs::write(&paths.state_slots()[1], &bytes)

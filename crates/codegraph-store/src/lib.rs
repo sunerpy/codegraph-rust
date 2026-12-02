@@ -1,5 +1,6 @@
 pub mod change_log;
 pub mod connection;
+mod database_binding;
 mod file_identity;
 pub mod index_lease;
 pub mod index_state;
@@ -26,12 +27,14 @@ pub use connection::{
     ExtractionStampIssue, SchemaVersionReadError, Store, StoreError, StoreStatusOpen,
     StoreWriteAuthorization, StoreWriteOpen, StoreWritePurpose,
 };
+pub use database_binding::NAMESPACE_BINDING_KEY;
 pub use file_identity::{PathIdentity, path_still_names_file};
 pub use index_lease::{IndexLease, IndexLeaseError, IndexLeaseValidationError};
 pub use index_state::{
     AuthoritativeSlot, CURRENT_EXTRACTION_VERSION, CURRENT_STORAGE_PROTOCOL, CorruptReason,
-    EXTRACTION_VERSION_KEY, ExtractionStatus, IndexStateClassification, SlotOutcome, StatePhase,
-    StateSlotRecord, canonical_checksum_payload, checksum_hex, classify, classify_slots,
+    EXTRACTION_VERSION_KEY, ExtractionStatus, IndexStateClassification, ReplacedReason,
+    SlotOutcome, StatePhase, StateSlotRecord, canonical_checksum_payload, checksum_hex, classify,
+    classify_slots,
 };
 pub use index_state_publisher::{
     ParentSyncStatus, PublishedState, StatePublishError, publish_index_state,
@@ -42,7 +45,7 @@ pub use queries::{
 };
 pub use rebuild::{
     ActiveFullRebuild, FullRebuild, RebuildError, RebuildKind, begin_full_rebuild,
-    resume_full_rebuild,
+    refuse_newer_schema_before_rebuild, resume_full_rebuild,
 };
 pub use uninit::{UninitError, UninitOutcome, uninit_index, uninit_index_with_drain};
 pub use viewer::{FilePairEdgeRow, RoutingRow, TopCallingFile};

@@ -455,16 +455,13 @@ fn a_tombstoned_newer_schema_index_is_refused_then_discarded_by_uninit() {
     );
 }
 
-/// `uninit --force` refuses a `Current` database whose extraction stamp is
-/// missing or not this binary's, so a refusal of such a newer-schema index,
-/// tombstoned or not, does not offer it.
+/// `uninit --force` refuses a `Current` database whose extraction stamp is not
+/// this binary's, so a refusal of such a newer-schema index, tombstoned or
+/// not, does not offer it. (A database without its stamp is replaced, which
+/// uninit discards: see the next test.)
 #[test]
 fn a_newer_schema_with_a_bad_stamp_never_offers_uninit() {
-    for (label, stamp) in [
-        ("missing", None),
-        ("malformed", Some("02")),
-        ("mismatched", Some("1")),
-    ] {
+    for (label, stamp) in [("malformed", Some("02")), ("mismatched", Some("1"))] {
         for tombstone in [false, true] {
             let project = TempProject::new(&format!("bad-stamp-{label}-{tombstone}"));
             let paths = stage_current(&project);
@@ -500,6 +497,44 @@ fn a_newer_schema_with_a_bad_stamp_never_offers_uninit() {
                 "{label}/{tombstone}: a refusal changed it"
             );
         }
+    }
+}
+
+/// A `Current` database that lost its extraction stamp is not the one the
+/// namespace published, which `uninit --force` discards. One that records a
+/// newer schema is still refused as a newer codegraph's, tombstoned or not:
+/// the rebuild that would replace it refuses it. A read and a rebuild refuse
+/// it, and the refusal offers uninit, because uninit works on it.
+#[test]
+fn a_newer_schema_without_its_stamp_is_refused_as_newer_and_offers_uninit() {
+    for tombstone in [false, true] {
+        let project = TempProject::new(&format!("lost-stamp-{tombstone}"));
+        let paths = stage_current(&project);
+        set_stamp(&paths.current_db(), None);
+        record_newer_schema(&paths.current_db());
+        if tombstone {
+            std::fs::write(paths.tombstone(), b"remove failed").expect("stage the tombstone");
+        }
+        let before = snapshot(&paths);
+        assert_rebuild_refused(
+            begin_full_rebuild(&paths, RebuildKind::ExplicitInit, deadline(), || false),
+            true,
+        );
+        let Err(error) = Store::open_for_read(&paths, deadline(), || false) else {
+            panic!("{tombstone}: a read opened it");
+        };
+        assert_future_schema(&error, true);
+        assert_eq!(
+            snapshot(&paths),
+            before,
+            "{tombstone}: a refusal changed it"
+        );
+        uninit_index(&paths, deadline(), || false)
+            .unwrap_or_else(|error| panic!("{tombstone}: uninit discards it: {error}"));
+        assert!(
+            !paths.current_db().exists(),
+            "{tombstone}: uninit removed it"
+        );
     }
 }
 

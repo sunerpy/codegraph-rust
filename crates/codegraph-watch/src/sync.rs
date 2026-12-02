@@ -520,25 +520,33 @@ fn sync_project_once_with_scope(
 /// What [`upgrade_outdated_index_once`] found under its exclusive lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutdatedUpgrade {
-    /// A complete index an older extraction version built, rebuilt from source
-    /// into the current namespace.
+    /// A complete index an older extraction version built, or a current one
+    /// whose database is not the one its state slot published, rebuilt from
+    /// source into the current namespace.
     Upgraded(SyncOutcome),
-    /// Any other namespace, left untouched; the text says why.
+    /// Any other namespace, left untouched; the text says why. A current
+    /// index whose state slot names no binding yet is bound on the way, as its
+    /// first sync binds it.
     Skipped(String),
 }
 
-/// Rebuild a complete index an older extraction version built, and nothing
-/// else: the upgrade a daemon runs before its startup gate.
+/// Rebuild a complete index an older extraction version built, or a current
+/// index whose database is not the one its state slot published, and nothing
+/// else: the upgrade a daemon runs before it serves, ahead of its startup gate
+/// for an outdated index and after the gate refused a replaced database.
 ///
 /// The state gate classifies an older version's `building` and `current`
 /// phases as `Outdated` (its `uninitialized` one is `Uninitialized`), and
 /// `codegraph sync` migrates both. An automatic upgrade must not undo an older
 /// `uninit --force` or recreate a database someone removed, so this takes
 /// ONE exclusive lease, reclassifies under it, and requires an `Outdated`
-/// status whose authoritative slot records the `current` phase, no
-/// uninitialized tombstone, and the database file. Only then does it run the
-/// migration `sync` runs, under the same lease, so no writer can change the
-/// namespace between the check and the rebuild.
+/// status whose authoritative slot records the `current` phase, or a `Current`
+/// status, with no uninitialized tombstone and the database file. Only then
+/// does it open the namespace as `codegraph sync` opens it, under the same
+/// lease, so no writer can change the namespace between the check and the
+/// rebuild. That open reads a `Current` namespace's database: one that is not
+/// the database the slot published is rebuilt, as an `Outdated` namespace is
+/// migrated, and the one it published is left as it is.
 pub fn upgrade_outdated_index_once(project_root: impl AsRef<Path>) -> Result<OutdatedUpgrade> {
     let project_root = project_root.as_ref();
     let paths = index_paths(project_root)?;
@@ -549,21 +557,36 @@ pub fn upgrade_outdated_index_once(project_root: impl AsRef<Path>) -> Result<Out
         Instant::now() + SYNC_LEASE_TIMEOUT,
         || false,
     )?;
-    if let Some(reason) = not_a_complete_outdated_index(&paths)? {
+    if let Some(reason) = not_an_index_to_upgrade(&paths)? {
         return Ok(OutdatedUpgrade::Skipped(reason));
     }
     match Store::open_for_write(&paths, lease, StoreWritePurpose::IncrementalSync)? {
-        StoreWriteOpen::FullRebuildRequired(authorization) => crate::migrate::migrate_project(
-            project_root,
-            &paths,
-            authorization,
-            &scope,
-            started,
-            |_, _| {},
-        )
-        .map(OutdatedUpgrade::Upgraded),
+        StoreWriteOpen::FullRebuildRequired(authorization)
+            if matches!(
+                authorization.status(),
+                ExtractionStatus::Outdated { .. } | ExtractionStatus::Replaced { .. }
+            ) =>
+        {
+            crate::migrate::migrate_project(
+                project_root,
+                &paths,
+                authorization,
+                &scope,
+                started,
+                |_, _| {},
+            )
+            .map(OutdatedUpgrade::Upgraded)
+        }
+        // The database is the one the `Current` namespace published, so
+        // nothing is rebuilt. The open bound the slot if it named no binding.
+        StoreWriteOpen::Current(store) => {
+            store.finish_current_mutation()?;
+            Ok(OutdatedUpgrade::Skipped(
+                "the current index's database is the one its state slot published".to_string(),
+            ))
+        }
         // The check above held this lease, so the gate classifies the same
-        // `Outdated` namespace; any other answer is refused, not written.
+        // namespace; any other answer is refused, not written.
         _ => bail!(
             "the index state gate did not authorize upgrading {}",
             paths.current_root().display()
@@ -571,20 +594,25 @@ pub fn upgrade_outdated_index_once(project_root: impl AsRef<Path>) -> Result<Out
     }
 }
 
-/// Why the namespace is not a complete index an older extraction version
-/// built, or `None` when it is.
-fn not_a_complete_outdated_index(paths: &IndexPaths) -> Result<Option<String>> {
+/// Why the namespace is neither a complete index an older extraction version
+/// built nor a current one, or `None` when it is either. Whether a current
+/// index's database is the one its state slot published only a read of the
+/// database tells: the write open after this check does it.
+fn not_an_index_to_upgrade(paths: &IndexPaths) -> Result<Option<String>> {
     let classification = classify(paths);
-    if !matches!(classification.status(), ExtractionStatus::Outdated { .. }) {
-        return Ok(Some(format!("index state is {}", classification.status())));
-    }
-    let record = classification.authoritative().map(|slot| &slot.record);
-    if record.and_then(|record| record.phase) != Some(StatePhase::Current) {
-        return Ok(Some(format!(
-            "the outdated index records phase {}, not {}",
-            record.map_or("unknown", |record| record.phase_raw.as_str()),
-            StatePhase::Current.as_wire()
-        )));
+    match classification.status() {
+        ExtractionStatus::Outdated { .. } => {
+            let record = classification.authoritative().map(|slot| &slot.record);
+            if record.and_then(|record| record.phase) != Some(StatePhase::Current) {
+                return Ok(Some(format!(
+                    "the outdated index records phase {}, not {}",
+                    record.map_or("unknown", |record| record.phase_raw.as_str()),
+                    StatePhase::Current.as_wire()
+                )));
+            }
+        }
+        ExtractionStatus::Current => {}
+        status => return Ok(Some(format!("index state is {status}"))),
     }
     match fs::symlink_metadata(paths.tombstone()) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -12893,6 +12921,284 @@ pub(crate) mod tests {
             codegraph_store::ExtractionStatus::Outdated { built }
         );
         built
+    }
+
+    /// The upgrade a daemon runs before it serves (ahead of its startup gate
+    /// for an outdated index, after the gate refused a replaced database)
+    /// rebuilds an index an older extraction version built and one whose
+    /// database is not the one its state slot published, and leaves every
+    /// other namespace as it is.
+    mod daemon_upgrade {
+        use super::*;
+        use codegraph_store::{
+            CURRENT_EXTRACTION_VERSION, CURRENT_STORAGE_PROTOCOL, EXTRACTION_VERSION_KEY,
+            NAMESPACE_BINDING_KEY, ReplacedReason, checksum_hex,
+        };
+
+        const HOME: (&str, &str) = (
+            "src/home.ts",
+            "export function homeOfTheUpgrade(): number {\n  return 1;\n}\n",
+        );
+        const OTHER: (&str, &str) = (
+            "src/other.ts",
+            "export function otherOfTheUpgrade(): number {\n  return 2;\n}\n",
+        );
+
+        fn deadline() -> Instant {
+            Instant::now() + Duration::from_secs(10)
+        }
+
+        fn paths(dir: &TestDir) -> IndexPaths {
+            index_paths(dir.path()).unwrap()
+        }
+
+        /// A namespace holding `file`, synced the way a daemon's catch-up does.
+        fn synced(name: &str, file: (&str, &str)) -> TestDir {
+            let dir = TestDir::new(&format!("daemon-upgrade-{name}"));
+            write_files(dir.path(), &[file]);
+            sync_project_once(dir.path()).unwrap();
+            assert_no_sidecars(&dir);
+            dir
+        }
+
+        fn assert_no_sidecars(dir: &TestDir) {
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = paths(dir).current_db().into_os_string();
+                sidecar.push(suffix);
+                let sidecar = PathBuf::from(sidecar);
+                assert!(!sidecar.exists(), "{} must not exist", sidecar.display());
+            }
+        }
+
+        /// The state a status probe reports: unlike the slot classifier, it
+        /// reads the database, so it sees `Replaced`.
+        fn probed(dir: &TestDir) -> Option<ExtractionStatus> {
+            Store::open_for_status(&paths(dir), deadline(), || false)
+                .unwrap()
+                .status
+        }
+
+        /// Runs `sql` on `dir`'s own database; closing it folds the write into
+        /// the main file.
+        fn edit_database(dir: &TestDir, sql: &str, key: &str) {
+            let connection = rusqlite::Connection::open(paths(dir).current_db()).unwrap();
+            assert_eq!(connection.execute(sql, [key]).unwrap(), 1, "{sql} {key}");
+            connection.close().unwrap();
+            assert_no_sidecars(dir);
+        }
+
+        /// `from`'s database renamed over `into`'s, `into`'s state slots kept.
+        fn swap_database(from: &TestDir, into: &TestDir) {
+            let target = paths(into).current_db();
+            let staged = target.with_file_name(".swap.tmp");
+            fs::copy(paths(from).current_db(), &staged).unwrap();
+            fs::rename(&staged, &target).unwrap();
+        }
+
+        /// Runs the daemon's upgrade over `dir` and returns what keeps it from
+        /// being a rebuild into a `Current` namespace that holds `file` and
+        /// whose state slot names the binding its database records.
+        fn not_rebuilt(dir: &TestDir, file: &str) -> Option<String> {
+            match upgrade_outdated_index_once(dir.path()) {
+                Ok(OutdatedUpgrade::Upgraded(_)) => {}
+                Ok(OutdatedUpgrade::Skipped(reason)) => {
+                    return Some(format!("the daemon's upgrade skipped it: {reason}"));
+                }
+                Err(error) => return Some(format!("the daemon's upgrade failed: {error:#}")),
+            }
+            let status = probed(dir);
+            if status != Some(ExtractionStatus::Current) {
+                return Some(format!("the upgrade left it {status:?}"));
+            }
+            let paths = paths(dir);
+            let store = Store::open_for_read(&paths, deadline(), || false).unwrap();
+            if store.file_by_path(file).unwrap().is_none() {
+                return Some(format!("the rebuild did not index {file}"));
+            }
+            let recorded = store.get_project_metadata(NAMESPACE_BINDING_KEY).unwrap();
+            let bound = classify(&paths)
+                .authoritative()
+                .and_then(|slot| slot.record.database_binding.clone());
+            (bound.is_none() || bound != recorded).then(|| {
+                format!("the state slot names {bound:?}, the database records {recorded:?}")
+            })
+        }
+
+        #[test]
+        fn an_outdated_index_is_rebuilt() {
+            let dir = synced("outdated", HOME);
+            stage_outdated(&dir);
+            if let Some(miss) = not_rebuilt(&dir, HOME.0) {
+                panic!("outdated: {miss}");
+            }
+        }
+
+        /// A database swapped in from another namespace, one that lost its
+        /// binding, and one that lost its extraction stamp.
+        #[test]
+        fn a_replaced_database_is_rebuilt() {
+            let swapped = synced("swapped", HOME);
+            let other = synced("swapped-other", OTHER);
+            swap_database(&other, &swapped);
+            let unbound = synced("binding-lost", HOME);
+            let delete = "DELETE FROM project_metadata WHERE key = ?1";
+            edit_database(&unbound, delete, NAMESPACE_BINDING_KEY);
+            let unstamped = synced("stamp-lost", HOME);
+            edit_database(&unstamped, delete, EXTRACTION_VERSION_KEY);
+            let cases = [
+                ("swapped", &swapped, ReplacedReason::BindingMismatch),
+                ("binding lost", &unbound, ReplacedReason::BindingMissing),
+                ("stamp lost", &unstamped, ReplacedReason::StampMissing),
+            ];
+            for (case, dir, reason) in cases {
+                assert_eq!(
+                    probed(dir),
+                    Some(ExtractionStatus::Replaced { reason }),
+                    "{case}: the case starts replaced"
+                );
+            }
+
+            let misses: Vec<String> = cases
+                .iter()
+                .filter_map(|(case, dir, _)| {
+                    not_rebuilt(dir, HOME.0).map(|m| format!("{case}: {m}"))
+                })
+                .collect();
+            assert!(misses.is_empty(), "{}", misses.join("\n"));
+            let store = Store::open_for_read(&paths(&swapped), deadline(), || false).unwrap();
+            assert!(
+                store.file_by_path(OTHER.0).unwrap().is_none(),
+                "the rebuild must drop the swapped-in database's file"
+            );
+        }
+
+        /// Writes one state slot naming `phase` at `extraction_version` and
+        /// removes the other.
+        fn stage_slot(dir: &TestDir, extraction_version: u64, phase: &str) {
+            let paths = paths(dir);
+            let identity = paths.project_identity();
+            let protocol = CURRENT_STORAGE_PROTOCOL;
+            let checksum = checksum_hex(77, protocol, extraction_version, phase, identity);
+            let [slot0, slot1] = paths.state_slots();
+            let body = format!(
+                "{{\"sequence\":77,\"storageProtocol\":{protocol},\
+                 \"extractionVersion\":{extraction_version},\"phase\":\"{phase}\",\
+                 \"projectIdentity\":\"{identity}\",\"checksum\":\"{checksum}\"}}\n"
+            );
+            fs::write(&slot0, body).unwrap();
+            let _ = fs::remove_file(&slot1);
+        }
+
+        /// Every byte the upgrade could change: the database, both state slots
+        /// and the tombstone.
+        fn namespace_bytes(dir: &TestDir) -> Vec<Option<Vec<u8>>> {
+            let paths = paths(dir);
+            let [slot0, slot1] = paths.state_slots();
+            [paths.current_db(), slot0, slot1, paths.tombstone()]
+                .iter()
+                .map(|path| fs::read(path).ok())
+                .collect()
+        }
+
+        /// A current index, an interrupted build, an `uninit --force`, a
+        /// namespace without state slots, one a newer release wrote, and one
+        /// whose state slot cannot be read: the upgrade skips each and changes
+        /// none of its bytes.
+        #[test]
+        fn every_other_namespace_is_left_as_it_is() {
+            let current = synced("current", HOME);
+            let building = synced("building", HOME);
+            stage_slot(&building, CURRENT_EXTRACTION_VERSION, "building");
+            let uninitialized = synced("uninitialized", HOME);
+            codegraph_store::uninit_index(&paths(&uninitialized), deadline(), || false).unwrap();
+            let missing = synced("missing", HOME);
+            for slot in paths(&missing).state_slots() {
+                let _ = fs::remove_file(slot);
+            }
+            let future = synced("future", HOME);
+            stage_slot(&future, CURRENT_EXTRACTION_VERSION + 1, "current");
+            let corrupt = synced("corrupt", HOME);
+            let [slot0, slot1] = paths(&corrupt).state_slots();
+            fs::write(&slot0, "{ not a state slot").unwrap();
+            let _ = fs::remove_file(&slot1);
+
+            let built = CURRENT_EXTRACTION_VERSION;
+            for (case, dir, starts) in [
+                ("current", &current, Some(ExtractionStatus::Current)),
+                (
+                    "building",
+                    &building,
+                    Some(ExtractionStatus::Building { built }),
+                ),
+                (
+                    "uninitialized",
+                    &uninitialized,
+                    Some(ExtractionStatus::Uninitialized),
+                ),
+                ("missing", &missing, Some(ExtractionStatus::Missing)),
+                (
+                    "future",
+                    &future,
+                    Some(ExtractionStatus::Future { built: built + 1 }),
+                ),
+                ("corrupt", &corrupt, None),
+            ] {
+                let status = Store::extraction_status(&paths(dir));
+                match &starts {
+                    Some(starts) => assert_eq!(&status, starts, "{case}: the case's start"),
+                    None => assert!(
+                        matches!(status, ExtractionStatus::Corrupt { .. }),
+                        "{case}: the case starts corrupt, not {status}"
+                    ),
+                }
+                let bytes = namespace_bytes(dir);
+                match upgrade_outdated_index_once(dir.path()) {
+                    Ok(OutdatedUpgrade::Skipped(_)) => {}
+                    other => panic!("{case}: the daemon's upgrade must skip it, got {other:?}"),
+                }
+                assert_eq!(Store::extraction_status(&paths(dir)), status, "{case}");
+                assert!(
+                    namespace_bytes(dir) == bytes,
+                    "{case}: the daemon's upgrade changed the namespace"
+                );
+            }
+        }
+
+        /// A current index whose state slot predates bindings is served as it
+        /// is, so the upgrade does not rebuild it; binding it on the way, one
+        /// publication, is allowed.
+        #[test]
+        fn an_index_whose_slot_predates_bindings_is_not_rebuilt() {
+            let dir = synced("slot-unbound", HOME);
+            let slot = classify(&paths(&dir)).authoritative().cloned().unwrap();
+            let record = &slot.record;
+            let unbound = format!(
+                "{{\"sequence\":{},\"storageProtocol\":{},\"extractionVersion\":{},\
+                 \"phase\":\"{}\",\"projectIdentity\":\"{}\",\"checksum\":\"{}\"}}",
+                record.sequence,
+                record.storage_protocol,
+                record.extraction_version,
+                record.phase_raw,
+                record.project_identity,
+                record.checksum
+            );
+            fs::write(&slot.path, unbound).unwrap();
+            assert_eq!(probed(&dir), Some(ExtractionStatus::Current));
+
+            match upgrade_outdated_index_once(dir.path()) {
+                Ok(OutdatedUpgrade::Skipped(_)) => {}
+                other => panic!("the daemon's upgrade must not rebuild it, got {other:?}"),
+            }
+            let after = classify(&paths(&dir))
+                .authoritative()
+                .map(|slot| slot.record.sequence);
+            assert!(
+                after.is_some_and(|after| after <= record.sequence + 1),
+                "sequence {} became {after:?}: more than one publication",
+                record.sequence
+            );
+            assert_eq!(probed(&dir), Some(ExtractionStatus::Current));
+        }
     }
 
     #[test]
