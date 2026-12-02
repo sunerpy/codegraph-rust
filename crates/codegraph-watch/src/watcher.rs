@@ -6906,4 +6906,284 @@ mod tests {
             synced.lock().unwrap()
         );
     }
+
+    // ---- what each backend reports for a lost event or a changed root -------
+    //
+    // notify's backends report an event loss above the watched roots, a
+    // backend error followed by a rescan, and a watched root that changed in
+    // shapes no runner produces on demand. The inert tests feed each shape to
+    // the loop as the backend would and pin what the loop does with it.
+
+    /// Flush the loop, wait for the full sync `shape` owes, and check that a
+    /// second flush finds nothing left to sync.
+    fn expect_one_full_sync(watcher: &ProjectWatcher, log: &SyncLog, shape: &str) {
+        watcher.flush_for_tests();
+        log.full
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("{shape} schedules a full sync"));
+        watcher.flush_for_tests();
+        assert!(
+            log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+            "{shape} runs one full sync, not two"
+        );
+    }
+
+    /// FSEvents reports `MustScanSubDirs` at an ancestor of the watched roots,
+    /// often `/` or their common parent, and notify passes it on there as an
+    /// `Other` event flagged `Rescan` (notify #1021), with the cause of the
+    /// drop when FSEvents gave one. It names no path below the root, so only
+    /// the full sync can find what was lost.
+    #[test]
+    fn a_rescan_reported_above_the_root_runs_a_full_sync() {
+        use notify::event::Flag;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-rescan-above-root");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let parent = w729_root(dir.path())
+            .parent()
+            .expect("a temp directory has a parent")
+            .to_path_buf();
+        let (watcher, log) = logging_watcher(dir.path(), quiet_options(), || Ok(()));
+
+        for event in [
+            Event::new(EventKind::Other)
+                .add_path(PathBuf::from("/"))
+                .set_flag(Flag::Rescan),
+            Event::new(EventKind::Other)
+                .add_path(parent)
+                .set_flag(Flag::Rescan)
+                .set_info("rescan: kernel dropped"),
+        ] {
+            let shape = format!("a rescan at {:?}", event.paths);
+            watcher.ingest_notify_event_for_tests(Ok(event));
+            expect_one_full_sync(&watcher, &log, &shape);
+        }
+        let healthy = wait_until(|| watcher.health() == WatchHealth::Healthy);
+        watcher.stop();
+        assert!(healthy, "the committed full sync ends the recovery");
+        assert!(
+            log.incremental.lock().unwrap().is_empty(),
+            "a rescan above the root never takes the path-scoped sync"
+        );
+    }
+
+    /// notify's Windows backend reports a change record it cannot decode as
+    /// an `InvalidData` error on the watched root, then a path-less rescan
+    /// (notify #1077). The error carries none of the errnos that exhaust a
+    /// resource, so it is one warning; the rescan is one full sync; and the
+    /// watcher keeps watching.
+    #[test]
+    fn a_backend_error_then_a_rescan_warns_without_degrading() {
+        use notify::event::Flag;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-error-then-rescan");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let root = w729_root(dir.path());
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let degraded_calls = Arc::new(AtomicUsize::new(0));
+        let notice_sink = Arc::clone(&notices);
+        let degraded_sink = Arc::clone(&degraded_calls);
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                on_sync_error: Some(Arc::new(move |notice| {
+                    notice_sink.lock().unwrap().push(notice);
+                })),
+                on_degraded: Some(Arc::new(move |_| {
+                    degraded_sink.fetch_add(1, AtomicOrdering::SeqCst);
+                })),
+                ..quiet_options()
+            },
+            || Ok(()),
+        );
+
+        let record = io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid directory notification record",
+        );
+        watcher.ingest_notify_event_for_tests(Err(notify::Error::io(record).add_path(root)));
+        watcher
+            .ingest_notify_event_for_tests(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+        expect_one_full_sync(&watcher, &log, "a rescan after a backend error");
+        let healthy = wait_until(|| watcher.health() == WatchHealth::Healthy);
+        watcher.stop();
+
+        let notices = notices.lock().unwrap();
+        assert_eq!(notices.len(), 1, "one notice, for the error: {notices:?}");
+        assert!(
+            notices[0].starts_with("file watcher warning: ")
+                && notices[0].contains("invalid directory notification record"),
+            "the warning carries the backend's error: {}",
+            notices[0]
+        );
+        assert_eq!(
+            degraded_calls.load(AtomicOrdering::SeqCst),
+            0,
+            "an error without a resource errno never degrades"
+        );
+        assert!(
+            healthy,
+            "the committed full sync leaves the watcher healthy"
+        );
+        assert!(log.incremental.lock().unwrap().is_empty());
+    }
+
+    /// The shapes a watched root that changed is reported in, at `path`, the
+    /// path its watch was registered at: FSEvents tags the removal or the
+    /// rename away of a stream root `root changed`, and notify's Windows
+    /// backend reports a watched directory deleted as a folder removal.
+    fn root_change_events(path: &Path) -> Vec<Event> {
+        use notify::event::{ModifyKind, RenameMode};
+        let at = |kind| Event::new(kind).add_path(path.to_path_buf());
+        vec![
+            at(EventKind::Remove(RemoveKind::Any)).set_info("root changed"),
+            at(EventKind::Remove(RemoveKind::Folder)).set_info("root changed"),
+            at(EventKind::Modify(ModifyKind::Name(RenameMode::From))).set_info("root changed"),
+            at(EventKind::Remove(RemoveKind::Folder)),
+        ]
+    }
+
+    /// Where the root watch is recursive, a followed directory link gets a
+    /// watch of its own, whose root can change under it: the link removed or
+    /// retargeted, or its target renamed or deleted. Each shape is a change
+    /// to the links the index follows and runs one full sync.
+    #[test]
+    fn symlink_root_change_on_a_followed_link_runs_a_full_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-symlink-root-change");
+        let outside = LinkTarget::new("root-change");
+        fs::write(outside.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let link = w729_root(dir.path()).join("ext");
+        let (watcher, log) = logging_watcher(dir.path(), quiet_options(), || Ok(()));
+
+        for event in root_change_events(&link) {
+            let shape = format!("{:?} ({:?}) on the link", event.kind, event.info());
+            watcher.ingest_notify_event_for_tests(Ok(event));
+            expect_one_full_sync(&watcher, &log, &shape);
+        }
+        let healthy = wait_until(|| watcher.health() == WatchHealth::Healthy);
+        watcher.stop();
+        assert!(
+            healthy,
+            "a root change on a link leaves the watcher healthy"
+        );
+        assert!(
+            log.incremental.lock().unwrap().is_empty(),
+            "a root change on a link never takes the path-scoped sync"
+        );
+    }
+
+    /// The same shapes at the project root name no path the index stores: the
+    /// loop drops them, syncs nothing, keeps its health, and syncs the next
+    /// edit as usual.
+    #[test]
+    fn a_root_change_on_the_project_root_changes_nothing() {
+        use notify::event::{DataChange, ModifyKind};
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-project-root-change");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/app.ts"), "export const app = 1;\n").unwrap();
+        let root = w729_root(dir.path());
+        let degraded_calls = Arc::new(AtomicUsize::new(0));
+        let degraded_sink = Arc::clone(&degraded_calls);
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                on_degraded: Some(Arc::new(move |_| {
+                    degraded_sink.fetch_add(1, AtomicOrdering::SeqCst);
+                })),
+                ..quiet_options()
+            },
+            || Ok(()),
+        );
+
+        for event in root_change_events(&root) {
+            watcher.ingest_notify_event_for_tests(Ok(event));
+        }
+        watcher.flush_for_tests();
+        assert!(
+            log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a root change on the project root schedules no full sync"
+        );
+        assert!(
+            log.incremental.lock().unwrap().is_empty(),
+            "a root change on the project root schedules no path-scoped sync"
+        );
+        assert_eq!(watcher.health(), WatchHealth::Healthy);
+
+        watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+            DataChange::Content,
+        )))
+        .add_path(root.join("src/app.ts"))));
+        watcher.flush_for_tests();
+        let synced = wait_until(|| !log.incremental.lock().unwrap().is_empty());
+        let healthy = watcher.health() == WatchHealth::Healthy;
+        watcher.stop();
+        assert!(synced, "an edit after the root change still syncs");
+        assert_eq!(
+            *log.incremental.lock().unwrap(),
+            vec![vec!["src/app.ts".to_string()]],
+            "the edit alone, path by path"
+        );
+        assert!(log.full.try_recv().is_err(), "the edit owes no full sync");
+        assert!(healthy, "a root change on the project root never degrades");
+        assert_eq!(degraded_calls.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    /// Reading a watched file opens and closes it. inotify reports the open
+    /// under notify's default event kinds, which [`changes_content`] drops;
+    /// FSEvents and Windows report nothing. So three reads, left three
+    /// debounce windows to fire, schedule no sync, while an edit made after
+    /// them still syncs. The edit follows the reads in the backend's event
+    /// order, so once it is synced every event the reads caused has reached
+    /// the loop.
+    #[test]
+    fn reading_a_watched_file_schedules_no_sync() {
+        // `recording_watcher`'s debounce.
+        const WINDOW: Duration = Duration::from_millis(50);
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-real-reads");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let read = dir.path().join("src/read.ts");
+        fs::write(&read, "export const read = 1;\n").unwrap();
+        let (watcher, synced, full) = recording_watcher(dir.path());
+        // A backend may still report what happened just before its watch
+        // began: an edit made after the start, once synced, follows all of it.
+        fs::write(dir.path().join("src/settle.ts"), "export const s = 1;\n").unwrap();
+        let settled = wait_until(|| saw_path(&synced, "src/settle.ts"));
+        synced.lock().unwrap().clear();
+        let full_before = full.load(AtomicOrdering::SeqCst);
+
+        for _ in 0..3 {
+            assert_eq!(
+                fs::read_to_string(&read).unwrap(),
+                "export const read = 1;\n"
+            );
+        }
+        std::thread::sleep(WINDOW * 3);
+        let queued = watcher.pending_files();
+        fs::write(dir.path().join("src/edit.ts"), "export const e = 1;\n").unwrap();
+        let edited = wait_until(|| saw_path(&synced, "src/edit.ts"));
+        let full_after = full.load(AtomicOrdering::SeqCst);
+        watcher.stop();
+
+        assert!(
+            settled,
+            "the real watcher syncs an edit made after its start"
+        );
+        assert!(edited, "an edit after the reads still syncs");
+        assert!(
+            !queued.iter().any(|file| file.path == "src/read.ts"),
+            "three reads queue nothing: {queued:?}"
+        );
+        assert!(
+            !saw_path(&synced, "src/read.ts"),
+            "reading a file never syncs it: {:?}",
+            synced.lock().unwrap()
+        );
+        assert_eq!(full_after, full_before, "reading a file runs no full sync");
+    }
 }
