@@ -345,6 +345,13 @@ path outside the project's index directory. The first call with an explicit
 below); that is cache maintenance inside `.codegraph/`, never the creation of
 an index or a change to user files, so the hint stays `true`.
 
+Tool results write the control characters of a stored file path or file name
+(U+0000-U+001F, U+007F-U+009F, U+061C, U+200E, U+200F, U+2028-U+202E and
+U+2066-U+2069) as `\u{XXXX}`, so `src/a<LF>b.ts` reads `src/a\u{000A}b.ts` and
+a file name cannot add lines or Markdown structure to an answer, while
+`codegraph_export` keeps the stored name and symbol names and source text are
+shown as they are.
+
 ---
 
 ## Tool Usage Notes

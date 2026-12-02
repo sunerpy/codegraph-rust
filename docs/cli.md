@@ -1683,6 +1683,13 @@ is colored on a color terminal (not `TERM=dumb`) or under `CLICOLOR_FORCE`, and
 `NO_COLOR` turns that off too. Upstream's `--color` and `--no-color` are not
 flags here: passing either is an argument error.
 
+Text output writes the control characters of a stored file path or file name
+(U+0000-U+001F, U+007F-U+009F, U+061C, U+200E, U+200F, U+2028-U+202E and
+U+2066-U+2069) as `\u{XXXX}`, so `src/a<LF>b.ts` prints as `src/a\u{000A}b.ts`
+and a file name cannot add lines or run an escape sequence in a terminal, while
+`--json` and `context --format json` keep the stored name and symbol names and
+source text are shown as they are.
+
 ### Output to a closed pipe
 
 On Unix, a command whose stdout reader goes away, as in

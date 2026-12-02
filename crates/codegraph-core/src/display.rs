@@ -60,20 +60,23 @@ pub fn escape_name(name: &str) -> Cow<'_, str> {
 /// segment of its stored path, so its name is escaped as the path is; a
 /// symbol's name is content and is shown as stored.
 pub fn node_name(node: &Node) -> Cow<'_, str> {
-    if node.kind == NodeKind::File {
-        escape_name(&node.name)
-    } else {
-        Cow::Borrowed(&node.name)
-    }
+    escape_node_name(node.kind, &node.name)
 }
 
 /// [`node_name`] for the qualified name, which for a file node is its stored
 /// path.
 pub fn node_qualified_name(node: &Node) -> Cow<'_, str> {
-    if node.kind == NodeKind::File {
-        escape_name(&node.qualified_name)
+    escape_node_name(node.kind, &node.qualified_name)
+}
+
+/// [`node_name`] for a node known only by its kind and a name, as a summary
+/// of one carries them: `name` is escaped when `kind` is a file and shown as
+/// it is otherwise.
+pub fn escape_node_name(kind: NodeKind, name: &str) -> Cow<'_, str> {
+    if kind == NodeKind::File {
+        escape_name(name)
     } else {
-        Cow::Borrowed(&node.qualified_name)
+        Cow::Borrowed(name)
     }
 }
 
@@ -212,5 +215,19 @@ mod tests {
         ));
         let plain = node(NodeKind::File, "b.ts", "src/b.ts");
         assert!(matches!(node_name(&plain), Cow::Borrowed("b.ts")));
+    }
+
+    #[test]
+    fn a_name_is_escaped_by_its_kind_alone() {
+        assert_eq!(
+            escape_node_name(NodeKind::File, "src/c\u{1b}[2Jd.ts"),
+            "src/c\\u{001B}[2Jd.ts"
+        );
+        for kind in [NodeKind::Function, NodeKind::Module, NodeKind::Import] {
+            assert!(
+                matches!(escape_node_name(kind, "a\nb"), Cow::Borrowed("a\nb")),
+                "{kind:?}"
+            );
+        }
     }
 }

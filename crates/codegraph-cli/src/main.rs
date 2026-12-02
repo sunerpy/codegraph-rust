@@ -18,6 +18,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
+use codegraph_core::display::{escape_name, escape_node_name, node_name, node_qualified_name};
 use codegraph_core::generated_header::detect_generated_file;
 use codegraph_core::logger::{LoggerConfig, init_logger};
 use codegraph_core::node_id::hash_content;
@@ -1565,9 +1566,9 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         .map(|m| {
             format!(
                 "  - {} ({} \u{2014} {}:{})",
-                m.name,
+                escape_node_name(m.kind, &m.name),
                 m.kind.as_str(),
-                m.file_path,
+                escape_name(&m.file_path),
                 m.start_line
             )
         })
@@ -2378,8 +2379,9 @@ fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> 
                 format_number(outcome.pending_refs_resolved as i64)
             );
         }
+        // Each warning opens with the stored path of the file it is about.
         for warning in &sync_warnings {
-            eprintln!("warning: {warning}");
+            eprintln!("warning: {}", escape_name(warning));
         }
         if let Some(notice) = outcome.unstorable_notice() {
             eprintln!("warning: {notice}");
@@ -2888,7 +2890,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             ("removed", &pending.removed),
         ] {
             for path in paths {
-                println!("  {label:8} {path}");
+                println!("  {label:8} {}", escape_name(path));
             }
         }
     }
@@ -2948,7 +2950,12 @@ impl FilesMissingSymbols {
     /// content is current, so a wiped row needs `codegraph index`.
     fn warnings(&self) -> Vec<String> {
         let sample = |paths: &[String]| {
-            let mut text = paths.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            let mut text = paths
+                .iter()
+                .take(3)
+                .map(|path| escape_name(path))
+                .collect::<Vec<_>>()
+                .join(", ");
             if paths.len() > 3 {
                 text.push_str(&format!(
                     " (+{} more)",
@@ -3211,7 +3218,11 @@ fn cmd_search(
         println!("\nSearch Results for \"{search}\":\n");
         for result in results {
             println!("{}", format_search_result_line(&result));
-            println!("  {}:{}", result.node.file_path, result.node.start_line);
+            println!(
+                "  {}:{}",
+                escape_name(&result.node.file_path),
+                result.node.start_line
+            );
             if let Some(signature) = &result.node.signature {
                 println!("  {signature}");
             }
@@ -3229,7 +3240,7 @@ fn cmd_search(
 /// rendering `score * 100` produced nonsensical values like `12042%` (upstream
 /// #1045). The score stays in the `--json` output for sorting/thresholding.
 fn format_search_result_line(result: &SearchResult) -> String {
-    format!("{:<12}{}", result.node.kind, result.node.name)
+    format!("{:<12}{}", result.node.kind, node_name(&result.node))
 }
 
 fn cmd_files(
@@ -6708,9 +6719,9 @@ fn cmd_impact(
             if definitions.len() > 1 {
                 println!(
                     "\n{} ({}) - {}:{} - {} affected symbols:\n",
-                    head.qualified_name,
+                    node_qualified_name(head),
                     head.kind,
-                    head.file_path,
+                    escape_name(&head.file_path),
                     head.start_line,
                     definition.affected.len()
                 );
@@ -6722,7 +6733,10 @@ fn cmd_impact(
                 );
                 println!(
                     "{} ({}) - {}:{}\n",
-                    head.qualified_name, head.kind, head.file_path, head.start_line
+                    node_qualified_name(head),
+                    head.kind,
+                    escape_name(&head.file_path),
+                    head.start_line
                 );
             }
             print_by_file(&definition.affected);
@@ -6930,9 +6944,12 @@ fn cmd_check(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     } else {
         println!("\nFound {} circular dependencies:\n", cycles.len());
         for cycle in &cycles {
-            let mut chain = cycle.clone();
+            let mut chain = cycle
+                .iter()
+                .map(|file| escape_name(file))
+                .collect::<Vec<_>>();
             if let Some(first) = cycle.first() {
-                chain.push(first.clone());
+                chain.push(escape_name(first));
             }
             println!("  {}", chain.join(" \u{2192} "));
         }
@@ -7183,7 +7200,11 @@ fn print_audit_orphans(orphans: &[codegraph_graph::graph::OrphanResource]) {
     } else {
         println!("\nFound {} orphan resources:\n", orphans.len());
         for orphan in orphans {
-            print!("  {} [{}]", orphan.file_path, orphan.confidence);
+            print!(
+                "  {} [{}]",
+                escape_name(&orphan.file_path),
+                orphan.confidence
+            );
             if let Some(note) = &orphan.note {
                 print!(" \u{2014} {note}");
             }
@@ -7200,7 +7221,10 @@ fn print_audit_dangling(dangling: &[codegraph_graph::graph::DanglingRef]) {
         for reference in dangling {
             println!(
                 "  {}:{} \u{2192} {} ({})",
-                reference.from_file, reference.line, reference.target_path, reference.kind
+                escape_name(&reference.from_file),
+                reference.line,
+                reference.target_path,
+                reference.kind
             );
         }
     }
@@ -7219,15 +7243,13 @@ fn print_audit_impact(impact: &codegraph_graph::graph::ResourceImpact) {
             impact.affected.len()
         );
         for affected in &impact.affected {
+            let from_file = escape_name(&affected.from_file);
             match &affected.edge_subkind {
                 Some(subkind) => println!(
-                    "  {}:{} ({}/{})",
-                    affected.from_file, affected.line, affected.edge_kind, subkind
+                    "  {from_file}:{} ({}/{})",
+                    affected.line, affected.edge_kind, subkind
                 ),
-                None => println!(
-                    "  {}:{} ({})",
-                    affected.from_file, affected.line, affected.edge_kind
-                ),
+                None => println!("  {from_file}:{} ({})", affected.line, affected.edge_kind),
             }
         }
     }
@@ -7237,15 +7259,15 @@ fn print_verify_plan(plan: &VerifyPlan) {
     println!("\nverify-plan for {}:", plan.changed);
     println!("  loadScripts ({}):", plan.load_scripts.len());
     for script in &plan.load_scripts {
-        println!("    {script}");
+        println!("    {}", escape_name(script));
     }
     println!("  loadResources ({}):", plan.load_resources.len());
     for resource in &plan.load_resources {
-        println!("    {resource}");
+        println!("    {}", escape_name(resource));
     }
     println!("  openScenes ({}):", plan.open_scenes.len());
     for scene in &plan.open_scenes {
-        println!("    {scene}");
+        println!("    {}", escape_name(scene));
     }
 }
 
@@ -8780,7 +8802,13 @@ fn print_index_result(result: &IndexSummary) {
         let extensions = result
             .top_unsupported_extensions
             .iter()
-            .map(|(extension, count)| format!("{extension} ({})", format_number(*count as i64)))
+            .map(|(extension, count)| {
+                format!(
+                    "{} ({})",
+                    escape_name(extension),
+                    format_number(*count as i64)
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ");
         println!(
@@ -8801,8 +8829,9 @@ fn print_index_result(result: &IndexSummary) {
     if result.files_skipped > 0 {
         println!("Skipped {} files", format_number(result.files_skipped));
     }
+    // Each warning opens with the stored path of the file it is about.
     for warning in &result.warnings {
-        eprintln!("warning: {warning}");
+        eprintln!("warning: {}", escape_name(warning));
     }
 }
 
@@ -10214,16 +10243,18 @@ fn print_related_report(
         } else {
             definition.nodes.len().to_string()
         };
+        let head_name = node_qualified_name(head);
+        let head_file = escape_name(&head.file_path);
         if report.definitions.len() > 1 {
             println!(
-                "\n{} ({}) - {}:{} ({count}):\n",
-                head.qualified_name, head.kind, head.file_path, head.start_line
+                "\n{head_name} ({}) - {head_file}:{} ({count}):\n",
+                head.kind, head.start_line
             );
         } else {
             println!("\n{title} of \"{symbol}\" ({count}):\n");
             println!(
-                "{} ({}) - {}:{}\n",
-                head.qualified_name, head.kind, head.file_path, head.start_line
+                "{head_name} ({}) - {head_file}:{}\n",
+                head.kind, head.start_line
             );
         }
         if definition.nodes.is_empty() {
@@ -10245,8 +10276,8 @@ fn print_related_report(
             } else {
                 format!(" [{}]", kinds.join(", "))
             };
-            println!("{:<12}{}{relation}", node.kind, node.name);
-            println!("  {}:{}\n", node.file_path, node.start_line);
+            println!("{:<12}{}{relation}", node.kind, node_name(node));
+            println!("  {}:{}\n", escape_name(&node.file_path), node.start_line);
         }
         if definition.nodes.len() > report.limit {
             println!(
@@ -10265,9 +10296,10 @@ fn print_by_file(nodes: &[NodeSummary]) {
     let mut files = by_file.keys().copied().collect::<Vec<_>>();
     files.sort_unstable();
     for file in files {
-        println!("{file}");
+        println!("{}", escape_name(file));
         for node in &by_file[file] {
-            println!("  {:<12}{}:{}", node.kind, node.name, node.start_line);
+            let name = escape_node_name(node.kind, &node.name);
+            println!("  {:<12}{name}:{}", node.kind, node.start_line);
         }
         println!();
     }
@@ -10278,7 +10310,9 @@ fn print_files_flat(files: &[FileRecord]) {
     for file in files {
         println!(
             "  {} ({}, {} symbols)",
-            file.path, file.language, file.node_count
+            escape_name(&file.path),
+            file.language,
+            file.node_count
         );
     }
 }
@@ -10295,7 +10329,11 @@ fn print_files_grouped(files: &[FileRecord]) {
         group.sort_by(|a, b| a.path.cmp(&b.path));
         println!("{} ({}):", language, group.len());
         for file in group {
-            println!("  {} ({} symbols)", file.path, file.node_count);
+            println!(
+                "  {} ({} symbols)",
+                escape_name(&file.path),
+                file.node_count
+            );
         }
         println!();
     }
@@ -10308,7 +10346,9 @@ fn print_files_tree(files: &[FileRecord], max_depth: Option<usize>) {
         if max_depth.is_none_or(|max| depth <= max) {
             println!(
                 "  {} ({}, {} symbols)",
-                file.path, file.language, file.node_count
+                escape_name(&file.path),
+                file.language,
+                file.node_count
             );
         }
     }
