@@ -4972,8 +4972,9 @@ mod daemon_record_tests {
     }
 
     /// `unlock` leaves a record naming a CodeGraph process that does not
-    /// answer (this one), says which and how to clear it, and reports nothing
-    /// once there is no record.
+    /// answer (this one, which started before the record was published),
+    /// says which and how to clear it, and reports nothing once there is no
+    /// record.
     #[test]
     fn unlock_keeps_a_record_of_an_unresponsive_codegraph_process_and_says_why() {
         let mut env = env_guard();
@@ -4981,11 +4982,14 @@ mod daemon_record_tests {
         let project = temp_project("unlock-kept");
         let pid_path = codegraph_daemon::daemon_pid_path(&project).unwrap();
         std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+        // Published an hour ahead: after this process started, and no daemon
+        // starting.
+        let published = codegraph_daemon::http_registry::now_millis() + 3_600_000;
         let record = codegraph_daemon::DaemonLockInfo {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             socket_path: codegraph_daemon::daemon_socket_path(&project).unwrap(),
-            started_at: 1,
+            started_at: u128::from(published),
         };
         let bytes = codegraph_daemon::encode_lock_info(&record).unwrap();
         std::fs::write(&pid_path, &bytes).unwrap();

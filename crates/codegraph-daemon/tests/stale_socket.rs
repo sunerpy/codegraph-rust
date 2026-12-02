@@ -148,8 +148,15 @@ fn clear_stale_daemon_socket_preserves_live_pid_lock() {
     let pid_path = pid_path_of(&project);
     let socket_path = socket_path_of(&project);
 
-    // Our own pid is alive — a live lock must never be cleared.
-    write_lock(&pid_path, process::id(), &socket_path);
+    // Our own pid is alive — a live lock must never be cleared. A daemon
+    // publishes its record after it starts; this one is an hour ahead, so it
+    // postdates this process and names no daemon still starting.
+    let published = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a clock after 1970")
+        .as_millis()
+        + 3_600_000;
+    write_lock_at(&pid_path, process::id(), &socket_path, published);
     {
         let listener =
             std::os::unix::net::UnixListener::bind(&socket_path).expect("bind unix listener");
@@ -203,11 +210,16 @@ fn clear_stale_daemon_socket_removes_recorded_fallback_socket() {
 }
 
 fn write_lock(pid_path: &Path, pid: u32, socket_path: &Path) {
+    write_lock_at(pid_path, pid, socket_path, 1);
+}
+
+/// [`write_lock`], published at `started_at` (epoch milliseconds).
+fn write_lock_at(pid_path: &Path, pid: u32, socket_path: &Path, started_at: u128) {
     let info = DaemonLockInfo {
         pid,
         version: "test".to_string(),
         socket_path: socket_path.to_path_buf(),
-        started_at: 1,
+        started_at,
     };
     fs::create_dir_all(pid_path.parent().expect("pid parent")).expect("create the rendezvous dir");
     fs::write(pid_path, encode_lock_info(&info).expect("serialize lock")).expect("write lock");

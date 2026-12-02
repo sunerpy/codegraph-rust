@@ -650,10 +650,12 @@ pub enum DaemonOwner {
     /// is a claim's placeholder (`None`) whose record is not in place yet.
     Starting { pid: Option<u32> },
     /// No daemon answered, and the record names a live process that runs a
-    /// CodeGraph server or that the OS does not describe. The record stays.
+    /// CodeGraph server that did not start after the record was published,
+    /// or that the OS does not describe. The record stays.
     Unresponsive(UnresponsiveOwner),
-    /// The record names no daemon: its pid is dead, it runs another program,
-    /// or the entry is no record at all.
+    /// The record names no daemon: its pid is dead, it runs another program
+    /// or a CodeGraph server that started after the record was published, or
+    /// the entry is no record at all.
     Stale(StaleRecord),
     /// The record is a regular file that cannot be read. It stays.
     Unreadable { pid_path: PathBuf },
@@ -726,6 +728,9 @@ pub enum StaleReason {
     Dead { pid: u32 },
     /// The record's pid runs a program that is not a CodeGraph daemon.
     OtherProgram { pid: u32 },
+    /// The record's pid runs a CodeGraph server that started later than the
+    /// record was published, so it is not the daemon that published it.
+    StartedLater { pid: u32 },
 }
 
 /// A record [`daemon_owner`] judged stale, as it was read then.
@@ -806,8 +811,10 @@ pub(crate) trait OwnerProbe {
 /// record at all [`DaemonOwner::Stale`]; for a live pid, a held writer slot is
 /// [`DaemonOwner::Busy`], a record published in the last 10 s (or up to 1 s
 /// ahead) [`DaemonOwner::Starting`], and otherwise what the OS says the
-/// process runs: another program is stale, a CodeGraph server or a process
-/// the OS does not describe [`DaemonOwner::Unresponsive`].
+/// process runs: another program, or a CodeGraph server that started more
+/// than 2 s after the record was published, is stale; any other CodeGraph
+/// server or a process the OS does not describe is
+/// [`DaemonOwner::Unresponsive`].
 pub fn daemon_owner(project_root: &Path) -> Result<DaemonOwner> {
     let paths = crate::paths::index_paths(project_root)?;
     let probe = SystemProbe {
@@ -911,6 +918,9 @@ fn judge_record(probe: &impl OwnerProbe, record: PidRecord) -> DaemonOwner {
     let description = probe.describe(pid);
     match classify(description.as_ref(), ServerRole::Daemon) {
         HolderKind::Other => stale(StaleReason::OtherProgram { pid }),
+        HolderKind::CodeGraphServer if started_after(description.as_ref(), info.started_at) => {
+            stale(StaleReason::StartedLater { pid })
+        }
         kind => DaemonOwner::Unresponsive(UnresponsiveOwner {
             pid,
             kind,
@@ -918,6 +928,28 @@ fn judge_record(probe: &impl OwnerProbe, record: PidRecord) -> DaemonOwner {
             pid_path,
         }),
     }
+}
+
+/// Whether the process `description` describes started more than the slack
+/// HTTP entries get ([`crate::http_registry::START_SLACK`]) after
+/// `published`, the epoch milliseconds its record was published at. A daemon
+/// publishes its record after it starts, so such a process is not the daemon
+/// that published it. A record without a time (0) or a start the OS does not
+/// report proves nothing.
+///
+/// Only a record whose writer slot is free is judged so: a live daemon holds
+/// its slot and is [`DaemonOwner::Busy`] before this, so a wall clock set
+/// forward since a daemon started cannot make its record stale.
+fn started_after(description: Option<&ProcessDescription>, published: u128) -> bool {
+    let Some(started) = description.and_then(|known| known.started_at) else {
+        return false;
+    };
+    let latest = u64::try_from(published)
+        .ok()
+        .filter(|millis| *millis > 0)
+        .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
+        .and_then(|recorded| recorded.checked_add(crate::http_registry::START_SLACK));
+    latest.is_some_and(|latest| started > latest)
 }
 
 /// What `description` says its process runs, printable: its arguments, or
@@ -3213,8 +3245,9 @@ mod owner_tests {
         }
         for after_ms in [2_001, 30_000] {
             let owner = judged(after_ms);
-            assert!(
-                matches!(owner, DaemonOwner::Stale(_)),
+            assert_eq!(
+                stale_reason(&owner),
+                Some(StaleReason::StartedLater { pid: OTHER_PID }),
                 "started {after_ms} ms after its record: {owner:?}"
             );
         }
@@ -3413,7 +3446,7 @@ mod owner_tests {
 
     /// The system's answers: a record naming a child that runs `sleep` is
     /// stale, and one naming this process, a CodeGraph process whatever its
-    /// arguments, stays.
+    /// arguments, stays while it is no older than this process.
     #[cfg(unix)]
     #[test]
     fn a_record_is_judged_by_what_its_live_process_runs() {
@@ -3430,7 +3463,9 @@ mod owner_tests {
             Some(StaleReason::OtherProgram { pid: child.id() }),
             "{owner:?}"
         );
-        write_record(&project, process::id(), 1);
+        // Published after this process started, and an hour ahead so that
+        // it is no daemon starting either.
+        write_record(&project, process::id(), now_millis() + 3_600_000);
         let owner = daemon_owner(&project).unwrap();
         assert!(
             matches!(
@@ -3455,7 +3490,11 @@ mod owner_tests {
         let project = project("before");
         write_record(&project, process::id(), 1);
         let owner = daemon_owner(&project).unwrap();
-        assert!(matches!(owner, DaemonOwner::Stale(_)), "{owner:?}");
+        assert_eq!(
+            stale_reason(&owner),
+            Some(StaleReason::StartedLater { pid: process::id() }),
+            "{owner:?}"
+        );
         let _ = fs::remove_dir_all(&project);
     }
 
