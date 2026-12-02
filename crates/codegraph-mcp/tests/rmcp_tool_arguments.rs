@@ -268,3 +268,37 @@ fn the_hand_rolled_server_answers_non_object_arguments_with_invalid_params() {
     let replies = over_hand_rolled(project.path(), requests(&cases));
     judge("the hand-rolled server", &cases, &replies);
 }
+
+/// `""` means no arguments: through an rmcp session each such call gets the
+/// answer of the same call without `arguments`, byte for byte but the id,
+/// shaped the same way for the peer (no `resultType` for one that negotiated
+/// a version before 2026-07-28). The tools give the same answer twice: a file
+/// listing, a tool error and an unknown tool.
+#[test]
+fn an_rmcp_session_answers_empty_string_arguments_as_none() {
+    let project = setup_mini_project();
+    let tools = [
+        "codegraph_files",
+        "codegraph_search",
+        "codegraph_not_a_tool",
+    ];
+    let mut requests = Vec::new();
+    for (id, tool) in (60_i64..).step_by(2).zip(tools) {
+        requests.push(call(id, tool, None));
+        requests.push(call(id + 1, tool, Some(json!(""))));
+    }
+    let replies = over_rmcp_session(project.path(), requests);
+    for (tool, pair) in tools.iter().zip(replies.chunks(2)) {
+        let [without, empty] = pair else {
+            panic!("two replies per tool: {pair:?}")
+        };
+        let mut empty = empty.clone();
+        empty["id"] = without["id"].clone();
+        assert_eq!(&empty, without, "{tool}: \"\" answered unlike no arguments");
+    }
+    assert!(
+        replies[0]["result"].get("resultType").is_none(),
+        "the session negotiated 2025-06-18: {}",
+        replies[0]
+    );
+}

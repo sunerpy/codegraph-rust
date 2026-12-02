@@ -18,7 +18,10 @@ use serde_json::{Value, json};
 use crate::engine::CodeGraphEngine;
 use crate::instructions::server_instructions;
 use crate::project_services::ProjectServiceBroker;
-use crate::protocol::{JsonRpcRequest, JsonRpcResponse, ToolResult, error_codes};
+use crate::protocol::{
+    JsonRpcRequest, JsonRpcResponse, TOOL_ARGUMENTS_NOT_OBJECT, ToolResult, error_codes,
+    tool_call_arguments,
+};
 use crate::roots::{
     ROOTS_LIST_REQUEST_ID, ServerRootDiscovery, WorkspaceRoots, db_path_for,
     default_refused_message, format_subproject_candidates, format_tool_debug_line,
@@ -548,8 +551,10 @@ impl McpServer {
         );
     }
 
-    /// `handleToolsCall` (`session.ts:204-232`). Validates the tool name; an
-    /// unknown name is a JSON-RPC `-32602` error (NOT tool content).
+    /// `handleToolsCall` (`session.ts:304-342` at upstream fd57eaaa). Validates
+    /// the tool name and the arguments; a missing name, arguments that are not
+    /// an object ([`tool_call_arguments`]) and an unknown name are each a
+    /// JSON-RPC `-32602` error (NOT tool content), checked in that order.
     fn handle_tools_call(&mut self, req: &JsonRpcRequest) -> Dispatch {
         let params = req.params.clone().unwrap_or(Value::Null);
         let tool_name = match params.get("name").and_then(Value::as_str) {
@@ -558,16 +563,19 @@ impl McpServer {
                 return Dispatch::Err(error_codes::INVALID_PARAMS, "Missing tool name".to_string());
             }
         };
+        let Some(args) = tool_call_arguments(params.get("arguments")) else {
+            return Dispatch::Err(
+                error_codes::INVALID_PARAMS,
+                TOOL_ARGUMENTS_NOT_OBJECT.to_string(),
+            );
+        };
         if !schemas::is_known_tool(&tool_name) {
             return Dispatch::Err(
                 error_codes::INVALID_PARAMS,
                 format!("Unknown tool: {tool_name}"),
             );
         }
-        let args = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let args = Value::Object(args);
 
         let raw_project = args.get("projectPath").and_then(Value::as_str);
         let adopted = raw_project
