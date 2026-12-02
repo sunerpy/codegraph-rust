@@ -90,12 +90,28 @@ const HOME_TTL: Duration = Duration::from_secs(2);
 /// Whether paths compare ignoring case: NTFS and APFS ignore it by default.
 const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
-/// The user's home directory: `USERPROFILE` on Windows, `HOME` elsewhere.
-/// `None` when the variable is unset or empty.
+/// The user's home directory: `USERPROFILE` on Windows, `HOME` elsewhere,
+/// and when that variable is unset or empty, the home the system records for
+/// the account (`std::env::home_dir`: the password database on Unix, the
+/// profile directory on Windows), so a process started without the variable
+/// still has its credential folders refused. `None` only when neither gives
+/// one.
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    home_dir_from(
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }),
+        std::env::home_dir,
+    )
+}
+
+/// [`home_dir`] from the variable's value and the account's recorded home.
+fn home_dir_from(
+    variable: Option<std::ffi::OsString>,
+    account: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    match variable.filter(|value| !value.is_empty()) {
+        Some(value) => Some(PathBuf::from(value)),
+        None => account().filter(|home| !home.as_os_str().is_empty()),
+    }
 }
 
 /// Why `path` is too broad for background services: it is the filesystem root
@@ -715,6 +731,27 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
+
+    /// The variable decides when it is set to something; when it is unset or
+    /// empty, the account's recorded home does, and an empty one is none.
+    #[test]
+    fn the_home_falls_back_to_the_accounts_when_the_variable_is_unset_or_empty() {
+        let account = || Some(PathBuf::from("/account/home"));
+        assert_eq!(
+            home_dir_from(Some("/variable/home".into()), account),
+            Some(PathBuf::from("/variable/home"))
+        );
+        assert_eq!(
+            home_dir_from(None, account),
+            Some(PathBuf::from("/account/home"))
+        );
+        assert_eq!(
+            home_dir_from(Some("".into()), account),
+            Some(PathBuf::from("/account/home"))
+        );
+        assert_eq!(home_dir_from(None, || Some(PathBuf::new())), None);
+        assert_eq!(home_dir_from(None, || None), None);
+    }
 
     /// A file system that answers from maps and records every path it is asked
     /// about. Nothing exists unless added.
