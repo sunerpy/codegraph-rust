@@ -24,6 +24,13 @@
 //! - JSON output (`--json`, `context --format json`, `affected`, `export` and
 //!   `codegraph_export`): each name parses back to the stored name, and no
 //!   escaped form appears outside a Markdown field.
+//! - `audit` on a Godot project whose resources and scenes carry such names
+//!   ([`GODOT`]): orphans, dangling references, the sites that reference a
+//!   path, the verify plan, and the same in `--json`.
+//! - What `init`, `index`, `sync` and `status` print about files
+//!   ([`COLLAPSED`], [`UNSUPPORTED`]): the warning for a file that parses to
+//!   nothing, the files missing their symbols, and the extensions skipped in a
+//!   project with no supported file.
 //!
 //! A text answer must hold no code point of the escaped set other than the
 //! line feeds and tabs of its own layout, and no raw name; it must show the
@@ -61,20 +68,51 @@ const HOOK_CALL_PROMPT: &str = "what calls golfOverride()";
 const HOOK_PROSE_PROMPT: &str =
     "the alpha line feed, charlie escape, echo delete and golf override";
 
-/// One file of the project.
+/// One file of a project.
 struct Name {
     /// The project-relative path the index stores.
     stored: &'static str,
     /// The file name, the last segment of `stored`, as text output writes it.
     escaped: &'static str,
     /// A search query that finds the file's node and holds no control
-    /// character.
+    /// character; empty outside [`NAMES`].
     file_query: &'static str,
-    /// The function the file defines.
+    /// The function the file defines; empty outside [`NAMES`].
     function: &'static str,
-    /// The function it calls: the next file's.
+    /// The function it calls: the next file's; empty outside [`NAMES`].
     calls: &'static str,
 }
+
+/// A file of the audit or index-message projects, which define no function.
+const fn other(stored: &'static str, escaped: &'static str) -> Name {
+    Name {
+        stored,
+        escaped,
+        file_query: "",
+        function: "",
+        calls: "",
+    }
+}
+
+/// The Godot project's resources and scenes. The first names
+/// `res/referenced.tres` and the missing `res://missing/ghost.tres`, the two
+/// scenes attach `player.gd`, and nothing names any of the four.
+static GODOT: [Name; 4] = [
+    other("res/d\ne.tres", "d\\u{000A}e.tres"),
+    other("res/o\u{1b}[2Jp.tres", "o\\u{001B}[2Jp.tres"),
+    other("res/s\u{7f}t.tscn", "s\\u{007F}t.tscn"),
+    other("res/u\u{202e}v.tscn", "u\\u{202E}v.tscn"),
+];
+
+/// TypeScript files that parse to nothing, beside a `src/ok.ts` that parses.
+static COLLAPSED: [Name; 2] = [
+    other("src/w\u{1b}[2Jx.ts", "w\\u{001B}[2Jx.ts"),
+    other("src/y\nz.ts", "y\\u{000A}z.ts"),
+];
+
+/// The one file of a project with no supported file, and the entry `init`
+/// lists for its extension, escaped: an extension is shown lower-cased.
+const UNSUPPORTED: (&str, &str) = ("notes.a\u{1b}[2J", ".a\\u{001B}[2j (1)");
 
 static NAMES: [Name; 4] = [
     Name {
@@ -128,6 +166,11 @@ fn callee(index: usize) -> &'static Name {
 
 fn all_names() -> Vec<&'static Name> {
     NAMES.iter().collect()
+}
+
+/// The names of every project.
+fn every_name() -> impl Iterator<Item = &'static Name> {
+    NAMES.iter().chain(&GODOT).chain(&COLLAPSED)
 }
 
 /// Whether text output writes `c` as `\u{XXXX}`.
@@ -196,25 +239,40 @@ struct Project {
 }
 
 impl Project {
-    /// Create the files, index them, and check that the index stores each
-    /// name exactly.
-    fn indexed() -> Self {
+    /// A project of `files`, each a project-relative path and its content,
+    /// not indexed yet.
+    fn new(files: &[(&str, String)]) -> Self {
         let scratch = Scratch::new();
         let root = scratch.0.join("project");
-        fs::create_dir_all(root.join("src")).expect("create the project");
+        fs::create_dir_all(&root).expect("create the project");
         fs::create_dir(scratch.0.join("home")).expect("create the home directory");
-        for name in &NAMES {
-            let source = format!(
-                "export function {}(depth: number): number {{\n  return depth > 0 ? {}(depth - 1) : 0;\n}}\n",
-                name.function, name.calls
-            );
-            fs::write(root.join(name.stored), source).expect("write a project file");
+        for (path, content) in files {
+            let path = root.join(path);
+            let directory = path.parent().expect("a project file has a directory");
+            fs::create_dir_all(directory).expect("create a project directory");
+            fs::write(path, content).expect("write a project file");
         }
-        let project = Self {
+        Self {
             scratch,
             root,
             runs: AtomicU32::new(0),
-        };
+        }
+    }
+
+    /// The project of [`NAMES`]: create the files, index them, and check that
+    /// the index stores each name exactly.
+    fn indexed() -> Self {
+        let files: Vec<(&str, String)> = NAMES
+            .iter()
+            .map(|name| {
+                let source = format!(
+                    "export function {}(depth: number): number {{\n  return depth > 0 ? {}(depth - 1) : 0;\n}}\n",
+                    name.function, name.calls
+                );
+                (name.stored, source)
+            })
+            .collect();
+        let project = Self::new(&files);
         project.run(&["init", project.root_arg()]);
         let mut expected: Vec<String> = NAMES.iter().map(|name| name.stored.to_string()).collect();
         expected.sort();
@@ -224,6 +282,63 @@ impl Project {
             "the index stores each name exactly"
         );
         project
+    }
+
+    /// The Godot project of [`GODOT`], indexed.
+    fn godot() -> Self {
+        let resource = "[gd_resource type=\"Resource\" format=3]\n\n[resource]\n";
+        let data = r#"[gd_resource type="Resource" format=3]
+
+[ext_resource type="Resource" path="res://res/referenced.tres" id="1"]
+[ext_resource type="Resource" path="res://missing/ghost.tres" id="2"]
+
+[resource]
+linked = ExtResource("1")
+ghost = ExtResource("2")
+"#;
+        let scene = r#"[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://player.gd" id="1"]
+
+[node name="Root" type="Button"]
+script = ExtResource("1")
+"#;
+        let files = [
+            (
+                "project.godot",
+                "config_version=5\n\n[application]\n\nconfig/name=\"Escapes\"\n",
+            ),
+            (
+                "player.gd",
+                "extends Button\n\nfunc _on_pressed():\n\tpass\n",
+            ),
+            ("res/referenced.tres", resource),
+            (GODOT[0].stored, data),
+            (GODOT[1].stored, resource),
+            (GODOT[2].stored, scene),
+            (GODOT[3].stored, scene),
+        ];
+        let files: Vec<(&str, String)> = files
+            .iter()
+            .map(|&(path, content)| (path, content.to_string()))
+            .collect();
+        let project = Self::new(&files);
+        project.run(&["init", project.root_arg()]);
+        project.assert_stores(&GODOT);
+        project
+    }
+
+    /// The index stores each of `names` exactly.
+    #[track_caller]
+    fn assert_stores(&self, names: &[Name]) {
+        let stored = self.stored_paths();
+        for name in names {
+            assert!(
+                stored.iter().any(|path| path == name.stored),
+                "the index stores {:?} exactly: {stored:?}",
+                name.stored
+            );
+        }
     }
 
     fn root_arg(&self) -> &str {
@@ -341,9 +456,16 @@ impl Project {
         format!("codegraph {}", shown.join(" "))
     }
 
-    /// Append a line to every file, so each differs from its indexed state.
+    /// Append a line to every file of [`NAMES`], so each differs from its
+    /// indexed state.
     fn edit_files(&self) {
-        for name in &NAMES {
+        self.edit(&NAMES);
+    }
+
+    /// Append a line to each of `names`, so each differs from its indexed
+    /// state.
+    fn edit(&self, names: &[Name]) {
+        for name in names {
             OpenOptions::new()
                 .append(true)
                 .open(self.root.join(name.stored))
@@ -459,7 +581,7 @@ impl Report {
         strings.retain(|(pointer, _)| !markdown.contains(&pointer.as_str()));
         let mut problems: Vec<String> = strings
             .iter()
-            .filter(|(_, text)| NAMES.iter().any(|name| text.contains(name.escaped)))
+            .filter(|(_, text)| every_name().any(|name| text.contains(name.escaped)))
             .map(|(pointer, text)| format!("{pointer} holds an escaped name: {}", excerpt(text)))
             .collect();
         problems.extend(
@@ -484,8 +606,7 @@ impl Report {
 
 /// One problem for each name `text` holds raw.
 fn raw_names(text: &str) -> Vec<String> {
-    NAMES
-        .iter()
+    every_name()
         .filter(|name| text.contains(name.file_name()))
         .map(|name| format!("raw name {:?}", name.file_name()))
         .collect()
@@ -900,4 +1021,74 @@ fn json_output_keeps_the_stored_names() {
     project.edit_files();
     project.json(&mut report, &["status", root, "--json"], &all, &[]);
     report.assert_clean("JSON output");
+}
+
+#[test]
+fn audit_text_escapes_control_characters_in_stored_names() {
+    let project = Project::godot();
+    let root = project.root_arg();
+    let mut report = Report::default();
+    let [data, orphan, scene, other_scene] = &GODOT;
+    let resources = [data, orphan, scene, other_scene];
+    project.text(&mut report, &["audit", "-p", root, "--orphans"], &resources);
+    project.text(&mut report, &["audit", "-p", root, "--dangling"], &[data]);
+    let impact = ["audit", "-p", root, "--impact", "res/referenced.tres"];
+    project.text(&mut report, &impact, &[data]);
+    let plan = [
+        "audit",
+        "-p",
+        root,
+        "--impact",
+        "player.gd",
+        "--verify-plan",
+    ];
+    project.text(&mut report, &plan, &[scene, other_scene]);
+    let json = [
+        "audit",
+        "-p",
+        root,
+        "--orphans",
+        "--dangling",
+        "--impact",
+        "player.gd",
+        "--verify-plan",
+        "--json",
+    ];
+    project.json(&mut report, &json, &resources, &[]);
+    report.assert_clean("audit");
+}
+
+#[test]
+fn index_messages_escape_control_characters_in_stored_names() {
+    let mut files = vec![(
+        "src/ok.ts",
+        "export function okay(): number {\n  return 1;\n}\n".to_string(),
+    )];
+    for name in &COLLAPSED {
+        files.push((name.stored, "}}}} ))) {{{{ @@@ ;;; ===\n".to_string()));
+    }
+    let project = Project::new(&files);
+    let root = project.root_arg();
+    let mut report = Report::default();
+    let collapsed: Vec<&Name> = COLLAPSED.iter().collect();
+    // `init`, `index` and `sync` warn on standard error about each file that
+    // parses to nothing, and `status` lists the files missing their symbols.
+    project.text_and_stderr(&mut report, &["init", root], &[], &collapsed);
+    project.assert_stores(&COLLAPSED);
+    project.text(&mut report, &["status", root], &collapsed);
+    let index = ["index", "--force", root];
+    project.text_and_stderr(&mut report, &index, &[], &collapsed);
+    project.edit(&COLLAPSED);
+    project.text_and_stderr(&mut report, &["sync", root], &[], &collapsed);
+
+    // An index with no supported file lists the extensions it skipped.
+    let (file, extension) = UNSUPPORTED;
+    let unsupported = Project::new(&[(file, "plain\n".to_string())]);
+    let init = ["init", unsupported.root_arg()];
+    let printed = unsupported.text(&mut report, &init, &[]);
+    if !printed.contains(extension) {
+        let what = unsupported.describe(&init);
+        report.add(&what, &[format!("no {extension}")], &printed);
+    }
+    report.assert_clean("index messages");
 }
