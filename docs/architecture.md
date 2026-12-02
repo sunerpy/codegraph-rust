@@ -761,7 +761,13 @@ deletions, and scope changes through `codegraph-watch`. A burst past 500 paths,
 a backend's sign of dropped events, or (on Windows) drift found by an idle
 sentinel escalates to one full reconcile, reported as RECOVERING until it
 commits. A directory that arrives whole is walked and its files join the batch;
-one holding more than 500 escalates like a dropped event. A sync re-resolves the references that name what it changed, a
+one holding more than 500 escalates like a dropped event. A watched directory
+that is removed or moved away escalates to the full reconcile as well, without
+RECOVERING, because the tracked files under it may send no events of their
+own. On ReFS, a Dev Drive included, a tree removed with `std::fs::remove_dir_all`
+reports only its files' removals and none of its directories', so a removal
+whose known directory is gone when the batch goes out counts as that
+directory's removal. A sync re-resolves the references that name what it changed, a
 qualified one (`User.create`) by its last segment as well (at most 500 per
 segment), and one written with `::` (an Erlang `util::double/1`, a MyBatis
 include's `app.CommonMapper::userColumns`) by the whole qualified name of a node

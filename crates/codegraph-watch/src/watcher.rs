@@ -1706,6 +1706,50 @@ fn changes_content(kind: &EventKind) -> bool {
     }
 }
 
+/// Drop from `known_dirs` each known directory that is gone above a pending
+/// path that is gone, with its descendants, and say whether one of them is
+/// watched, so that its removal owes the full sync. ReFS, a Dev Drive
+/// included, reports a directory tree removed with `std::fs::remove_dir_all`
+/// as the removals of its files alone, with no event for the directories
+/// (run 46800335637). The check runs when the batch goes out rather than when
+/// an event arrives: `remove_dir_all` removes the files before their
+/// directories, so a directory may still be there when its first file's event
+/// is read. Where the directories' removals are reported, they have already
+/// left `known_dirs` and this finds nothing.
+fn vanished_known_dirs<'a>(
+    root: &Path,
+    pending: impl IntoIterator<Item = &'a String>,
+    known_dirs: &mut BTreeSet<String>,
+    policy: &WatchPolicy,
+) -> bool {
+    let mut owes_full_sync = false;
+    for relative in pending {
+        if fs::symlink_metadata(root.join(relative)).is_ok() {
+            continue;
+        }
+        // The topmost known directory that is gone: walk up until an
+        // ancestor exists.
+        let mut topmost = None;
+        let mut current = relative.as_str();
+        while let Some((parent, _)) = current.rsplit_once('/') {
+            if fs::symlink_metadata(root.join(parent)).is_ok() {
+                break;
+            }
+            if known_dirs.contains(parent) {
+                topmost = Some(parent.to_string());
+            }
+            current = parent;
+        }
+        let Some(removed) = topmost else {
+            continue;
+        };
+        owes_full_sync |= policy.should_watch_dir(&removed);
+        let descendant_prefix = format!("{removed}/");
+        known_dirs.retain(|known| known != &removed && !known.starts_with(&descendant_prefix));
+    }
+    owes_full_sync
+}
+
 fn classify_removed_directory(
     hint: RemovalHint,
     relative: &str,
@@ -2238,6 +2282,19 @@ fn event_loop(ctx: EventLoopCtx) {
                 }
             }
             None => {
+                // A removal whose known directory is gone stands for that
+                // directory's removal, reported or not (see
+                // `vanished_known_dirs`).
+                if pending.len() <= SCOPED_SYNC_MAX_PENDING
+                    && vanished_known_dirs(
+                        &project_root,
+                        pending.keys(),
+                        &mut known_dirs,
+                        &runtime_scope.policy,
+                    )
+                {
+                    full_sync_pending = true;
+                }
                 // Taken for the attempt; a failed or paused sync puts it back.
                 let mut batch = Some(std::mem::take(&mut pending));
                 let paths = batch
@@ -3276,6 +3333,204 @@ mod tests {
         assert!(
             saw_full,
             "removing a watched directory must escalate to the full sync"
+        );
+    }
+
+    /// An inert watcher whose incremental syncs record their paths, whose full
+    /// syncs are counted, and whose completed syncs arrive on the receiver, so a
+    /// test drives every event itself.
+    fn inert_recording_watcher(
+        root: &Path,
+    ) -> (
+        ProjectWatcher,
+        Recorded,
+        Arc<AtomicUsize>,
+        mpsc::Receiver<SyncOutcome>,
+    ) {
+        let synced: Recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&synced);
+        let full = Arc::new(AtomicUsize::new(0));
+        let full_counter = Arc::clone(&full);
+        let (outcome_tx, outcome_rx) = mpsc::channel();
+        let watcher = ProjectWatcher::start(
+            root,
+            WatchOptions {
+                debounce: Duration::from_secs(30),
+                quick_window: None,
+                inert_for_tests: true,
+                sync_fn: Some(Arc::new(move |paths| {
+                    sink.lock().unwrap().push(paths);
+                    Ok(SyncOutcome::default())
+                })),
+                full_sync_fn: Some(Arc::new(move || {
+                    full_counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(SyncOutcome::default())
+                })),
+                on_sync_complete: Some(Arc::new(move |outcome| {
+                    let _ = outcome_tx.send(outcome);
+                })),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        (watcher, synced, full, outcome_rx)
+    }
+
+    /// ReFS, a Dev Drive included, reports a directory tree that
+    /// `std::fs::remove_dir_all` removes as the removals of its files alone,
+    /// with no event for the directories (run 46800335637). A reported removal
+    /// whose known directory is gone stands for that directory's removal and
+    /// owes the full sync, as a reported directory removal does.
+    #[test]
+    fn a_removal_under_a_vanished_directory_escalates_to_one_full_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-vanished-dir");
+        fs::create_dir_all(dir.path().join("src/feature")).unwrap();
+        fs::write(
+            dir.path().join("src/feature/mod.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/keep.ts"), "export const y = 1;\n").unwrap();
+        let (watcher, synced, full, outcomes) = inert_recording_watcher(dir.path());
+
+        fs::remove_dir_all(dir.path().join("src/feature")).unwrap();
+        watcher.ingest_ambiguous_remove_for_tests("src/feature/mod.ts");
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the batch syncs");
+        watcher.stop();
+
+        assert_eq!(
+            full.load(AtomicOrdering::SeqCst),
+            1,
+            "a removal under a removed directory owes the full sync"
+        );
+        assert!(
+            synced.lock().unwrap().is_empty(),
+            "the full sync replaces the path sync: {:?}",
+            synced.lock().unwrap()
+        );
+    }
+
+    /// The same in observe-only mode, two levels deep: removing `pkg` reports
+    /// only `pkg/inner/a.ts`, and the observer is asked for a scan.
+    #[test]
+    fn an_observer_is_asked_for_a_scan_when_a_vanished_directory_held_a_removed_file() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-vanished-observe");
+        fs::create_dir_all(dir.path().join("pkg/inner")).unwrap();
+        fs::write(dir.path().join("pkg/inner/a.ts"), "export const a = 1;\n").unwrap();
+        let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let scans = Arc::new(AtomicUsize::new(0));
+        let scan_counter = Arc::clone(&scans);
+        let (outcome_tx, outcome_rx) = mpsc::channel();
+        let mut options = WatchOptions {
+            debounce: Duration::from_secs(30),
+            quick_window: None,
+            inert_for_tests: true,
+            ..WatchOptions::default()
+        }
+        .observe_only(
+            move |paths| sink.lock().unwrap().push(paths),
+            move || {
+                scan_counter.fetch_add(1, AtomicOrdering::SeqCst);
+            },
+        );
+        options.on_sync_complete = Some(Arc::new(move |outcome| {
+            let _ = outcome_tx.send(outcome);
+        }));
+        let watcher = ProjectWatcher::start(dir.path(), options).unwrap().unwrap();
+
+        fs::remove_dir_all(dir.path().join("pkg")).unwrap();
+        watcher.ingest_ambiguous_remove_for_tests("pkg/inner/a.ts");
+        watcher.flush_for_tests();
+        outcome_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the batch is handed out");
+        watcher.stop();
+
+        assert_eq!(
+            scans.load(AtomicOrdering::SeqCst),
+            1,
+            "one scan is asked for"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// The directory is judged when the batch goes out, not when the event
+    /// arrives: `remove_dir_all` removes the files before their directories, so
+    /// the directory may still be there when its first file's event is read.
+    #[test]
+    fn a_directory_that_vanishes_before_its_batch_goes_out_counts_as_removed() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-vanished-late");
+        fs::create_dir_all(dir.path().join("src/feature")).unwrap();
+        fs::write(
+            dir.path().join("src/feature/mod.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        let (watcher, synced, full, outcomes) = inert_recording_watcher(dir.path());
+
+        fs::remove_file(dir.path().join("src/feature/mod.ts")).unwrap();
+        watcher.ingest_ambiguous_remove_for_tests("src/feature/mod.ts");
+        // A snapshot round-trip proves the loop has read the event while the
+        // directory is still there.
+        assert_eq!(watcher.pending_files().len(), 1);
+        fs::remove_dir(dir.path().join("src/feature")).unwrap();
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the batch syncs");
+        watcher.stop();
+
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 1);
+        assert!(
+            synced.lock().unwrap().is_empty(),
+            "{:?}",
+            synced.lock().unwrap()
+        );
+    }
+
+    /// A removed file whose directory is still there is a path change: no
+    /// full sync.
+    #[test]
+    fn a_removal_whose_directory_remains_stays_a_path_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-vanished-guard");
+        fs::create_dir_all(dir.path().join("src/feature")).unwrap();
+        fs::write(
+            dir.path().join("src/feature/mod.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/feature/keep.ts"),
+            "export const y = 1;\n",
+        )
+        .unwrap();
+        let (watcher, synced, full, outcomes) = inert_recording_watcher(dir.path());
+
+        fs::remove_file(dir.path().join("src/feature/mod.ts")).unwrap();
+        watcher.ingest_ambiguous_remove_for_tests("src/feature/mod.ts");
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the batch syncs");
+        watcher.stop();
+
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![vec!["src/feature/mod.ts".to_string()]]
         );
     }
 
