@@ -1688,7 +1688,10 @@ Text output writes the control characters of a stored file path or file name
 U+2066-U+2069) as `\u{XXXX}`, so `src/a<LF>b.ts` prints as `src/a\u{000A}b.ts`
 and a file name cannot add lines or run an escape sequence in a terminal, while
 `--json` and `context --format json` keep the stored name and symbol names and
-source text are shown as they are.
+source text are shown as they are. A qualified name is escaped whole, as many
+start with the stored path: for the Vue component in `src/x<LF>y/Button.vue`,
+the heading of `callers`, `callees` and `impact` names it
+`src/x\u{000A}y/Button.vue::Button`.
 
 A path argument reads that form back, so `node src/a\u{000A}b.ts` reads
 `src/a<LF>b.ts`: the `node` target and its `-f`, the `--file` of `callers`,

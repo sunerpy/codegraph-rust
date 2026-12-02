@@ -5,11 +5,11 @@
 //! control or a bidirectional control. Written raw, it forges lines and
 //! Markdown structure in an agent's context, runs escape sequences in a
 //! terminal, or reorders the text a reader sees. Every text output therefore
-//! writes a stored path, and the name of a file node (the last segment of its
-//! path), through [`escape_name`]. JSON output carries the stored name, and
-//! symbol names, signatures, docstrings and source text are content, written
-//! as they are. A path argument reads the escaped form back
-//! ([`path_readings`]).
+//! writes a stored path, the name of a file node (the last segment of its
+//! path) and any qualified name, which often holds the stored path, through
+//! [`escape_name`]. JSON output carries the stored name, and symbol names,
+//! signatures, docstrings and source text are content, written as they are.
+//! A path argument reads the escaped form back ([`path_readings`]).
 
 use std::borrow::Cow;
 
@@ -132,10 +132,15 @@ pub fn node_name(node: &Node) -> Cow<'_, str> {
     escape_node_name(node.kind, &node.name)
 }
 
-/// [`node_name`] for the qualified name, which for a file node is its stored
-/// path.
+/// The qualified name text output shows for `node`, escaped whatever its
+/// kind. A file node's is its stored path, and many others hold it: a Vue
+/// or Svelte component's is `{path}::{name}`, a route's `{path}::route:{url}`
+/// (a file-system router makes the URL of directory names), and CFML and
+/// other framework nodes' start the same way. Which part came from a path is
+/// not recorded, so the whole name is escaped. An ordinary name comes back
+/// borrowed.
 pub fn node_qualified_name(node: &Node) -> Cow<'_, str> {
-    escape_node_name(node.kind, &node.qualified_name)
+    escape_name(&node.qualified_name)
 }
 
 /// [`node_name`] for a node known only by its kind and a name, as a summary

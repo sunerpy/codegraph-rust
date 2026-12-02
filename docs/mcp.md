@@ -350,12 +350,16 @@ Tool results write the control characters of a stored file path or file name
 U+2066-U+2069) as `\u{XXXX}`, so `src/a<LF>b.ts` reads `src/a\u{000A}b.ts` and
 a file name cannot add lines or Markdown structure to an answer, while
 `codegraph_export` keeps the stored name and symbol names and source text are
-shown as they are. A path argument reads that form back, so the `file`
-`src/a\u{000A}b.ts` names `src/a<LF>b.ts`: the `file` of `codegraph_node`,
-`codegraph_callers`, `codegraph_callees` and `codegraph_impact`, the `path` and
-`pattern` of `codegraph_files`, and a path in a `codegraph_explore` query. Read
-with its `\` as a separator, the same argument names `src/a/u{000A}b.ts`; where
-that file is stored too, the answer lists both files.
+shown as they are. A qualified name is escaped whole, as many start with the
+stored path: for the Vue component in `src/x<LF>y/Button.vue`, the definition
+heading of `codegraph_callers`, `codegraph_callees` and `codegraph_impact`
+names it `src/x\u{000A}y/Button.vue::Button`. A path argument reads that form
+back, so the `file` `src/a\u{000A}b.ts` names `src/a<LF>b.ts`: the `file` of
+`codegraph_node`, `codegraph_callers`, `codegraph_callees` and
+`codegraph_impact`, the `path` and `pattern` of `codegraph_files`, and a path in
+a `codegraph_explore` query. Read with its `\` as a separator, the same argument
+names `src/a/u{000A}b.ts`; where that file is stored too, the answer lists both
+files.
 
 ---
 
