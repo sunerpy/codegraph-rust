@@ -1163,6 +1163,43 @@ open. SQLite itself removes `-wal` and `-shm` as the recovering connection
 closes. A live or contended owner is never folded underneath
 ([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)).
 
+## `codegraph status` — a replaced database
+
+A current index's state slot names the database it published, and a database
+that is not that one is `replaced`: it records another binding or none, or it
+has lost its extraction stamp. An index whose slot names no binding yet, such as
+one an older release built, is served and bound by its first sync
+([`data-model.md`](data-model.md#database-binding)). `status --json` reports a
+replaced database with `extractionStatus: "replaced"` and
+`initialized: false`, and `extractionStatusDetail` gives the reason and the
+command that rebuilds the index:
+
+```text
+the database is not the one this index published (its binding differs); run `codegraph sync /path/to/project` to rebuild it from the project's files
+```
+
+The reason is one of:
+
+- `the database is not the one this index published (its binding differs)`
+- `the database is not the one this index published (it records no binding)`
+- `the database has lost its extraction stamp`
+
+The JSON carries no counts, sizes or `recoveryCommand`. Human output shows
+`replaced: <reason>` on the `State:` line, then says that nothing is read from
+the database and names the same `codegraph sync` recovery.
+
+No command serves it. `search` and the other reads exit 1 naming the state, its
+reason and `codegraph sync`; MCP tools answer
+`Failed to open project at <path>: …` with the same text; the viewer answers
+`index-unusable`. A daemon does not start on it and logs why to
+`.codegraph/daemon.log`, so in the default daemon mode tool calls keep
+answering with the refusal until the index is rebuilt.
+
+Every sync rebuilds it from the project's files, the way it migrates an
+outdated index: `codegraph sync`, the catch-up of a session run with
+`CODEGRAPH_NO_DAEMON=1`, and a watcher's sync. `codegraph index` and
+`codegraph init` rebuild it as well, and `uninit --force` discards it.
+
 ---
 
 ## Daemon, watch & environment variables
@@ -1819,8 +1856,12 @@ refuse it, change nothing, and name both schema versions. `status` reports it as
 Upgrade CodeGraph to use it again. To discard it instead, run `codegraph uninit
 --force` and then `codegraph init`; the refusal offers that only where `uninit`
 would succeed: a state it accepts and, for a current index, a readable database
-with this binary's extraction stamp. The newer schema is reported before a leftover uninit
-tombstone, whose `init` recovery would refuse such an index.
+with this binary's extraction stamp or a
+[replaced](#codegraph-status--a-replaced-database) one. The newer schema is
+reported before a leftover uninit tombstone, whose `init` recovery would refuse
+such an index. Without a tombstone, a replaced database is reported as replaced
+whatever schema it records; the rebuild that its `codegraph sync` recovery runs
+refuses a newer one the same way and offers `uninit --force`.
 
 ### Files codegraph reads from the project and index directory
 

@@ -55,7 +55,8 @@ frames are read into memory and checked there, as SQLite's recovery would apply
 them, so no `-wal` or `-shm` is created or folded. A database whose version cannot
 be read is refused as well. A rebuild still replaces a file that is not a SQLite
 database at all. `uninit --force` skips the schema check and removes such an
-index from the states it accepts (current, building, outdated, uninitialized).
+index from the states it accepts (current, replaced, building, outdated,
+uninitialized).
 
 ## Application tables
 
@@ -280,6 +281,16 @@ a sync decides step by step from those.
 | `key`        | TEXT primary key | metadata name      |
 | `value`      | TEXT not null    | serialized value   |
 | `updated_at` | INTEGER not null | epoch milliseconds |
+
+`indexed_with_extraction_version` is the extraction stamp: the extraction
+version that built the database. A `current` namespace is served only when it
+equals this binary's. `namespace_binding` is the database's binding, 32
+lowercase hex digits, which its `current` state slot names as
+`databaseBinding` ([Database binding](#database-binding)). A full index writes
+both before the checkpoint that carries them into the main database file; the
+first sync of an index whose state slot names no binding writes a new
+`namespace_binding`. The binding is random, so two indexes of the same source
+differ in this row. Neither is a canonical surface.
 
 Module-surface rows record what other files' resolution reads from a
 JavaScript-family module's own text, which no node records: its re-exports and
@@ -829,6 +840,61 @@ building namespace unreadable rather than publishing a partial database.
 Readers and writers are state-gated. The permanent lock file is a capability tied
 to the resolved database parent; a path string or stale PID alone is not write
 authority.
+
+## Database binding
+
+The index directory publishes its state in two state slots,
+`index-state.0.json` and `index-state.1.json`. The slot with the higher
+`sequence` is authoritative. It names the phase (`building`, `current` or
+`uninitialized`), the storage protocol, the extraction version and the
+`projectIdentity` of the project directory, under a SHA-256 `checksum`; a slot
+written for another directory is refused as an owner mismatch.
+
+A `current` slot also names the database it published. Its `databaseBinding`
+holds 32 lowercase hex digits, 128 bits from the operating system's random
+number generator, and the database records the same value as its
+`namespace_binding` row. Every full index draws a new binding, writes it beside
+the extraction stamp before the checkpoint that carries the stamp into the main
+database file, and publishes it with `phase=current`. A `building` or
+`uninitialized` slot names none. The checksum does not cover the field. A
+release without bindings ignores it, and the slots it publishes name none. A
+slot without the field, or with JSON `null`, is unbound; any other value that
+is not 32 lowercase hex digits matches no database.
+
+Every open that corroborates a `current` namespace compares the two when the
+slot names a binding: reads, `status`, MCP requests, the daemon's startup
+check, a sync, `index`, `init` and `uninit --force`. A database that records
+another binding or none is `replaced`. So is a `current` database that has lost
+its extraction stamp, bound or not, since every database a full index publishes
+carries one.
+
+No command serves a replaced database. Reads and MCP tools refuse it, naming
+the reason and `codegraph sync`; `status` reports it as `replaced`
+([`cli.md`](cli.md#codegraph-status--a-replaced-database)); a daemon does not
+start on it. A sync rebuilds it from the project's files under the sync's
+exclusive lease, the way it migrates an outdated index, and `index` and `init`
+rebuild it too; none of its rows reaches the new index. A rebuild still refuses
+one that records a newer schema, as
+[Initialization and migration](#initialization-and-migration) describes.
+`uninit --force` discards any replaced database.
+
+A `current` slot that names no binding is served without the comparison. The
+first sync that opens it, whichever process runs it, binds it under the sync's
+exclusive lease and before its first change: it records a new binding in the
+database, folds the write-ahead log into the main file with a `TRUNCATE`
+checkpoint, then publishes `phase=current` naming that binding. Binding changes
+no graph row; the sequence moves by one. This is the only publication that may
+follow `current` with `current`; any other request for one is refused as an
+invalid transition. When another connection keeps the checkpoint from folding
+the whole log, nothing is published: the slot stays unbound and served, and a
+later sync binds it with another new binding. A crash before the publication
+leaves the same state. A read never writes a binding, so an index that is only
+read stays unbound.
+
+Binding trusts the database the index holds when it binds: a database that
+replaced an unbound index's own before that first sync is bound as the
+project's own and served. The binding tells which database a namespace
+published; it is not a checksum of the database's rows.
 
 ## Canonical schema proof
 
