@@ -1711,6 +1711,29 @@ fn store_gate_child_process() {
             std::io::stdout().flush().expect("flush WAL sentinel");
             std::process::exit(91);
         }
+        "hold-idle-wal-writer" => {
+            let conn = open_idle_wal_writer(&paths.current_db());
+            println!("READY");
+            std::io::stdout().flush().expect("flush READY");
+            let mut command = [0_u8; 1];
+            loop {
+                std::io::stdin()
+                    .read_exact(&mut command)
+                    .expect("read a holder command");
+                match command[0] {
+                    b'w' => {
+                        commit_probe(&conn, AFTER_RECOVERY_PROBE);
+                        println!("WROTE");
+                        std::io::stdout().flush().expect("flush WROTE");
+                    }
+                    b'q' => break,
+                    other => panic!("unknown holder command {other}"),
+                }
+            }
+            drop(conn);
+            println!("CLOSED");
+            std::io::stdout().flush().expect("flush CLOSED");
+        }
         other => panic!("unknown Store gate child action {other}"),
     }
 }
@@ -1881,4 +1904,294 @@ fn wait_bounded(child: &mut Child, timeout: Duration) -> std::process::ExitStatu
         }
         std::thread::park_timeout(Duration::from_millis(5));
     }
+}
+
+/// The probe row a connection holding the database open commits before a
+/// recovery runs, and the one it commits after.
+const HELD_PROBE: &str = "held_wal_probe";
+const AFTER_RECOVERY_PROBE: &str = "after_recovery_probe";
+
+/// Open `db` the way a live writer holds it: WAL mode, automatic checkpoints
+/// off, one row committed and the connection left idle. Until it closes, the
+/// connection holds the main file's shared lock, and `-wal` carries frames no
+/// checkpoint has copied into the main file.
+fn open_idle_wal_writer(db: &Path) -> Connection {
+    let conn = Connection::open(db).expect("open the database the way a live writer does");
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(mode, "wal", "the index database is in WAL mode");
+    conn.pragma_update(None, "wal_autocheckpoint", 0)
+        .expect("turn automatic checkpoints off");
+    commit_probe(&conn, HELD_PROBE);
+    conn
+}
+
+fn commit_probe(conn: &Connection, key: &str) {
+    conn.execute(
+        "INSERT INTO project_metadata (key, value, updated_at) VALUES (?1, 'committed', 0)",
+        [key],
+    )
+    .expect("commit a probe row");
+}
+
+/// The probe row `key` as a new connection reads it.
+fn fresh_probe(paths: &IndexPaths, key: &str) -> Option<String> {
+    let conn = Connection::open_with_flags(paths.current_db(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open a new connection");
+    conn.query_row(
+        "SELECT value FROM project_metadata WHERE key = ?1",
+        [key],
+        |row| row.get(0),
+    )
+    .optional()
+    .expect("read a probe row")
+}
+
+/// A child process holding the database open the way [`open_idle_wal_writer`]
+/// does, until told to commit again (`w`) or to close (`q`).
+struct WalHolder {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+}
+
+impl WalHolder {
+    fn spawn(project: &Path) -> Self {
+        let mut child = child_command(project, "hold-idle-wal-writer")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn the WAL holder");
+        let stdin = child.stdin.take().expect("holder stdin");
+        let stdout = child.stdout.take().expect("holder stdout");
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let holder = Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            lines,
+        };
+        holder.expect_line("READY");
+        holder
+    }
+
+    /// Wait for the sentinel line `want`, past the test harness's own lines.
+    fn expect_line(&self, want: &str) {
+        let deadline = deadline();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) if line.trim() == want => return,
+                Ok(_) => {}
+                Err(error) => panic!("the WAL holder sent no {want}: {error}"),
+            }
+        }
+    }
+
+    fn send(&mut self, command: u8) {
+        let stdin = self.stdin.as_mut().expect("holder stdin");
+        stdin.write_all(&[command]).expect("send a holder command");
+        stdin.flush().expect("flush a holder command");
+    }
+
+    fn commit(&mut self) {
+        self.send(b'w');
+        self.expect_line("WROTE");
+    }
+
+    fn close(mut self) {
+        self.send(b'q');
+        self.expect_line("CLOSED");
+        let child = self.child.as_mut().expect("holder child");
+        let status = wait_bounded(child, CHILD_WAIT);
+        assert!(status.success(), "the WAL holder failed: {status}");
+        self.child.take();
+    }
+}
+
+impl Drop for WalHolder {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// A sidecar's length and, on Unix, its inode (0 elsewhere).
+#[derive(Debug, PartialEq, Eq)]
+struct SidecarFile {
+    len: u64,
+    inode: u64,
+}
+
+fn sidecar_file(path: &Path) -> Option<SidecarFile> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(SidecarFile {
+        len: metadata.len(),
+        inode,
+    })
+}
+
+/// The main database file's bytes and its sidecars, at one instant.
+struct DatabaseFiles {
+    main: Vec<u8>,
+    wal: Option<SidecarFile>,
+    shm_inode: Option<u64>,
+}
+
+fn database_files(paths: &IndexPaths) -> DatabaseFiles {
+    let db = paths.current_db();
+    DatabaseFiles {
+        main: std::fs::read(&db).expect("read the main database file"),
+        wal: sidecar_file(&sqlite_sidecar(&db, "-wal")),
+        shm_inode: sidecar_file(&sqlite_sidecar(&db, "-shm")).map(|shm| shm.inode),
+    }
+}
+
+/// Recovery over a database another connection holds open, idle with a row
+/// only its `-wal` carries, must touch nothing; `commit_after` makes that
+/// connection commit [`AFTER_RECOVERY_PROBE`].
+fn assert_recovery_leaves_the_open_database(paths: &IndexPaths, commit_after: impl FnOnce()) {
+    assert_eq!(
+        fresh_probe(paths, HELD_PROBE),
+        Some("committed".to_string()),
+        "the open connection's commit must be readable before the recovery"
+    );
+    let before = database_files(paths);
+    assert!(
+        before.wal.as_ref().is_some_and(|wal| wal.len > 0) && before.shm_inode.is_some(),
+        "the open connection must keep a -wal with frames and a -shm: {:?}, {:?}",
+        before.wal,
+        before.shm_inode
+    );
+
+    let recovered = Store::recover_stale_current_sidecars(paths, deadline(), || false);
+    assert!(
+        matches!(recovered, Ok(false)),
+        "recovery must leave a database another connection has open, and report it did \
+         nothing: {recovered:?}"
+    );
+    let after = database_files(paths);
+    assert!(
+        after.main == before.main,
+        "recovery changed the main database file under an open connection"
+    );
+    assert_eq!(after.wal, before.wal, "recovery changed or removed -wal");
+    assert_eq!(
+        after.shm_inode, before.shm_inode,
+        "recovery removed or replaced -shm"
+    );
+
+    commit_after();
+    assert_eq!(
+        fresh_probe(paths, AFTER_RECOVERY_PROBE),
+        Some("committed".to_string()),
+        "a new connection must read what the open connection committed after the recovery"
+    );
+}
+
+/// Another connection in this process has the database open in WAL mode and
+/// idle, with a committed row only its `-wal` carries, as a live daemon's sync
+/// leaves it. Recovery cannot prove that connection gone, so it reports
+/// `false` and touches nothing: the main file keeps its bytes, `-wal` its
+/// length, both sidecars stay (on Unix with their inodes), and a row that
+/// connection commits afterwards is what a new connection reads.
+#[test]
+fn stale_sidecar_recovery_leaves_a_database_another_connection_has_open() {
+    let project = TempProject::new("recovery-open-here");
+    let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
+    let holder = open_idle_wal_writer(&paths.current_db());
+    assert_recovery_leaves_the_open_database(&paths, || {
+        commit_probe(&holder, AFTER_RECOVERY_PROBE);
+    });
+    drop(holder);
+}
+
+/// The same with that connection in another process.
+#[test]
+fn stale_sidecar_recovery_leaves_a_database_another_process_has_open() {
+    let project = TempProject::new("recovery-open-there");
+    let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
+    let mut holder = WalHolder::spawn(project.path());
+    assert_recovery_leaves_the_open_database(&paths, || holder.commit());
+    holder.close();
+}
+
+/// `-wal` and `-shm` are gone and the main file still says WAL mode (header
+/// bytes 18 and 19 are 2).
+fn assert_folded_in_wal_mode(paths: &IndexPaths) {
+    let db = paths.current_db();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = sqlite_sidecar(&db, suffix);
+        assert!(
+            std::fs::symlink_metadata(&sidecar).is_err(),
+            "recovery left {}",
+            sidecar.display()
+        );
+    }
+    let header = std::fs::read(&db).expect("read the main database file");
+    assert_eq!(
+        header.get(18..20),
+        Some(&[2_u8, 2][..]),
+        "the database must stay in WAL mode"
+    );
+}
+
+/// The row a dead owner left only in its `-wal`, read through the strict gate.
+fn dead_owners_row(paths: &IndexPaths) -> Option<String> {
+    Store::open_for_read(paths, deadline(), || false)
+        .expect("the strict gate admits the recovered namespace")
+        .get_project_metadata("wal_only_probe")
+        .expect("read the dead owner's row")
+}
+
+/// With no connection open, recovery folds a dead owner's log back: it reports
+/// `true`, `-wal` and `-shm` are gone, the database stays in WAL mode, and the
+/// row the log carried is read through the strict gate.
+#[test]
+fn stale_sidecar_recovery_folds_a_dead_owners_log_and_keeps_wal_mode() {
+    let project = TempProject::new("recovery-dead-owner");
+    let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
+    run_crashed_current_writer(project.path());
+    assert!(
+        Store::recover_stale_current_sidecars(&paths, deadline(), || false)
+            .expect("recovery over a dead owner's residue must not error"),
+        "a dead owner's log must be folded"
+    );
+    assert_folded_in_wal_mode(&paths);
+    assert_eq!(dead_owners_row(&paths), Some("committed".to_string()));
+}
+
+/// A connection opened read-only and never queried, the way a Store keeps its
+/// source connection, holds no lock and no WAL state, so it does not stop the
+/// recovery of a dead owner's log.
+#[test]
+fn stale_sidecar_recovery_is_not_blocked_by_a_handle_that_never_read() {
+    let project = TempProject::new("recovery-unread-handle");
+    let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
+    run_crashed_current_writer(project.path());
+    let unread = Connection::open_with_flags(paths.current_db(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open a handle that never reads");
+    assert!(
+        Store::recover_stale_current_sidecars(&paths, deadline(), || false)
+            .expect("recovery over a dead owner's residue must not error"),
+        "a handle that never read must not block the recovery"
+    );
+    assert_folded_in_wal_mode(&paths);
+    drop(unread);
+    assert_eq!(dead_owners_row(&paths), Some("committed".to_string()));
 }

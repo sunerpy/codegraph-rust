@@ -148,8 +148,15 @@ fn clear_stale_daemon_socket_preserves_live_pid_lock() {
     let pid_path = pid_path_of(&project);
     let socket_path = socket_path_of(&project);
 
-    // Our own pid is alive — a live lock must never be cleared.
-    write_lock(&pid_path, process::id(), &socket_path);
+    // Our own pid is alive — a live lock must never be cleared. A daemon
+    // publishes its record after it starts; this one is an hour ahead, so it
+    // postdates this process and names no daemon still starting.
+    let published = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a clock after 1970")
+        .as_millis()
+        + 3_600_000;
+    write_lock_at(&pid_path, process::id(), &socket_path, published);
     {
         let listener =
             std::os::unix::net::UnixListener::bind(&socket_path).expect("bind unix listener");
@@ -203,11 +210,16 @@ fn clear_stale_daemon_socket_removes_recorded_fallback_socket() {
 }
 
 fn write_lock(pid_path: &Path, pid: u32, socket_path: &Path) {
+    write_lock_at(pid_path, pid, socket_path, 1);
+}
+
+/// [`write_lock`], published at `started_at` (epoch milliseconds).
+fn write_lock_at(pid_path: &Path, pid: u32, socket_path: &Path, started_at: u128) {
     let info = DaemonLockInfo {
         pid,
         version: "test".to_string(),
         socket_path: socket_path.to_path_buf(),
-        started_at: 1,
+        started_at,
     };
     fs::create_dir_all(pid_path.parent().expect("pid parent")).expect("create the rendezvous dir");
     fs::write(pid_path, encode_lock_info(&info).expect("serialize lock")).expect("write lock");
@@ -267,4 +279,196 @@ fn pid_path_of(project: &Path) -> PathBuf {
 
 fn socket_path_of(project: &Path) -> PathBuf {
     daemon_socket_path(project).expect("resolve the v2 rendezvous socket identity")
+}
+
+/// On Unix other than Linux and Android a live listener whose accept backlog
+/// is full refuses a connect, the answer a socket nobody listens on gives: the
+/// heal and the start must not take such a listener's socket for a dead one.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+mod full_backlog {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+
+    use codegraph_daemon::{DaemonOptions, StartOrAttach, start_or_attach};
+    use rustix::fd::OwnedFd;
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+
+    use super::*;
+
+    /// How long the listener leaves its full backlog alone before it accepts
+    /// one connection: later than the one probe that took it for dead, and
+    /// 700 ms before the last probe of a one-second window.
+    const ACCEPT_AFTER: Duration = Duration::from_millis(300);
+
+    /// A live listener at `path` whose backlog of one is held full by
+    /// connections it has not accepted, so a non-blocking connect to it is
+    /// refused, until a thread accepts one of them [`ACCEPT_AFTER`] later.
+    struct FullBacklog {
+        listener: Arc<UnixListener>,
+        _waiting: Vec<OwnedFd>,
+        accepter: Option<JoinHandle<()>>,
+    }
+
+    impl FullBacklog {
+        fn bind(path: &Path) -> Self {
+            let address = SocketAddrUnix::new(path).expect("a socket address");
+            let listener = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
+                .expect("a listening socket");
+            rustix::net::bind(&listener, &address).expect("bind the listener");
+            rustix::net::listen(&listener, 1).expect("listen with a backlog of one");
+            let mut waiting = Vec::new();
+            loop {
+                let client = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
+                    .expect("a client socket");
+                rustix::io::ioctl_fionbio(&client, true).expect("a non-blocking client");
+                match rustix::net::connect(&client, &address) {
+                    Ok(()) | Err(Errno::INPROGRESS) => waiting.push(client),
+                    Err(Errno::CONNREFUSED) => break,
+                    Err(other) => panic!("a connect to a listener that never accepts: {other}"),
+                }
+                assert!(waiting.len() < 64, "the backlog never filled");
+            }
+            // The accepter below must find a connection waiting.
+            assert!(!waiting.is_empty(), "the listener queued no connection");
+            let listener = Arc::new(UnixListener::from(listener));
+            let accepting = Arc::clone(&listener);
+            let accepter = thread::spawn(move || {
+                thread::sleep(ACCEPT_AFTER);
+                let _ = accepting.accept();
+            });
+            Self {
+                listener,
+                _waiting: waiting,
+                accepter: Some(accepter),
+            }
+        }
+
+        /// Whether a connection made through `path` still reaches this
+        /// listener, once it has accepted what was queued.
+        fn still_accepts(mut self, path: &Path) -> bool {
+            if let Some(accepter) = self.accepter.take() {
+                let _ = accepter.join();
+            }
+            if self.listener.set_nonblocking(true).is_err() {
+                return false;
+            }
+            while self.listener.accept().is_ok() {}
+            let Ok(_client) = UnixStream::connect(path) else {
+                return false;
+            };
+            self.listener.accept().is_ok()
+        }
+    }
+
+    impl Drop for FullBacklog {
+        fn drop(&mut self) {
+            if let Some(accepter) = self.accepter.take() {
+                let _ = accepter.join();
+            }
+        }
+    }
+
+    /// The inode of the entry at `path` when the entry itself is a socket.
+    fn socket_inode(path: &Path) -> Option<u64> {
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|entry| entry.file_type().is_socket())
+            .map(|entry| entry.ino())
+    }
+
+    fn quiet_options() -> DaemonOptions {
+        DaemonOptions {
+            run_mcp: false,
+            watch: false,
+            ..DaemonOptions::default()
+        }
+    }
+
+    /// A record naming a dead pid does not make the socket of a listener whose
+    /// backlog is full a dead one: the heal leaves the socket where it is, and
+    /// a connection made through it still reaches the listener.
+    #[test]
+    fn the_heal_keeps_the_socket_of_a_listener_with_a_full_backlog() {
+        let project = temp_project("full-backlog-heal");
+        let socket_path = socket_path_of(&project);
+        let listener = FullBacklog::bind(&socket_path);
+        let inode = socket_inode(&socket_path).expect("the listener's socket is bound");
+        write_lock(&pid_path_of(&project), DEAD_PID, &socket_path);
+
+        let _ = clear_stale_daemon_socket(&project);
+
+        let kept = socket_inode(&socket_path);
+        let accepts = listener.still_accepts(&socket_path);
+        let _ = fs::remove_file(&socket_path);
+        let _ = fs::remove_dir_all(&project);
+        assert_eq!(
+            kept,
+            Some(inode),
+            "the heal removed the socket of a live listener whose backlog was full"
+        );
+        assert!(
+            accepts,
+            "a connection through the socket no longer reaches the listener"
+        );
+    }
+
+    /// With no record, as when a running daemon's record is lost, a start does
+    /// not take the socket of a listener whose backlog is full for a dead one:
+    /// it reports the listener and leaves its socket where it is.
+    #[test]
+    fn a_start_keeps_the_socket_of_a_listener_with_a_full_backlog() {
+        let project = temp_project("full-backlog-start");
+        let socket_path = socket_path_of(&project);
+        let listener = FullBacklog::bind(&socket_path);
+        let inode = socket_inode(&socket_path).expect("the listener's socket is bound");
+
+        let outcome = start_or_attach(&project, quiet_options());
+        let kept = socket_inode(&socket_path);
+        let answer = match outcome {
+            Err(err) => format!("{err:#}"),
+            Ok(StartOrAttach::Started(handle)) => {
+                let _ = handle.stop();
+                "a daemon started in place of the listener".to_string()
+            }
+            Ok(StartOrAttach::Attached(_)) => "the start attached to the listener".to_string(),
+        };
+        drop(listener);
+        let _ = fs::remove_file(&socket_path);
+        let _ = fs::remove_dir_all(&project);
+        assert!(
+            answer.contains("already listening"),
+            "the start did not report the listener: {answer}"
+        );
+        assert_eq!(
+            kept,
+            Some(inode),
+            "the start replaced the socket of a live listener whose backlog was full"
+        );
+    }
+
+    /// A socket nobody listens on still goes, but only once it has refused
+    /// every probe of the heal's one-second window.
+    #[test]
+    fn a_dead_socket_is_removed_after_the_window() {
+        let project = temp_project("dead-socket-window");
+        let socket_path = socket_path_of(&project);
+        write_lock(&pid_path_of(&project), DEAD_PID, &socket_path);
+        drop(UnixListener::bind(&socket_path).expect("bind a socket"));
+
+        let started = Instant::now();
+        let healed = clear_stale_daemon_socket(&project);
+        let elapsed = started.elapsed();
+        let left = socket_inode(&socket_path);
+        let _ = fs::remove_file(&socket_path);
+        let _ = fs::remove_dir_all(&project);
+        assert!(healed, "a dead pid's record and a dead socket heal");
+        assert_eq!(left, None, "the dead socket is removed");
+        assert!(
+            elapsed >= Duration::from_millis(750),
+            "the dead socket was removed after {elapsed:?}, before its window could end"
+        );
+    }
 }
