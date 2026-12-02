@@ -99,8 +99,26 @@ pub struct ProcessDescription {
     /// [`classify`] consults it only when neither the executable nor the
     /// arguments are known.
     pub short_name: Option<String>,
-    /// When the process started.
+    /// When the process started, on the wall clock. Linux derives it from the
+    /// boot time, which moves whenever the wall clock is set, so there it can
+    /// drift from the time the process really started; [`Self::boot_start`]
+    /// does not.
     pub started_at: Option<SystemTime>,
+    /// Where the process's start sits on the boot clock (Linux only).
+    pub boot_start: Option<BootStart>,
+}
+
+/// Where a process's start sits on the boot clock: the boot it started in and
+/// the clock ticks after that boot when it started (Linux's `boot_id` and the
+/// start time in `/proc/<pid>/stat`). Within one boot no two processes that
+/// had the same pid started at the same tick, and setting the wall clock
+/// changes neither number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootStart {
+    /// The kernel's `boot_id` for the boot the process started in.
+    pub boot_id: String,
+    /// Clock ticks after that boot when the process started.
+    pub ticks: u64,
 }
 
 impl ProcessDescription {
@@ -109,7 +127,8 @@ impl ProcessDescription {
         let known = self.exe_name.is_some()
             || self.command_line.is_some()
             || self.short_name.is_some()
-            || self.started_at.is_some();
+            || self.started_at.is_some()
+            || self.boot_start.is_some();
         known.then_some(self)
     }
 }
@@ -254,7 +273,7 @@ mod os {
 
     use rustix::fs::{Mode, OFlags};
 
-    use super::{CommandLine, ProcessDescription, file_name};
+    use super::{BootStart, CommandLine, ProcessDescription, file_name};
     use super::{parse_boot_time, parse_cmdline, parse_proc_stat};
 
     /// Read `/proc/<pid>` through one handle on the directory: once the
@@ -275,9 +294,13 @@ mod os {
         let exe_name = rustix::fs::readlinkat(&dir, "exe", Vec::new())
             .ok()
             .map(|target| file_name(&target.to_string_lossy()).to_string());
-        let (short_name, started_at) = match stat {
-            Some((name, ticks)) => (Some(name), start_time(ticks)),
-            None => (None, None),
+        let (short_name, started_at, boot_start) = match stat {
+            Some((name, ticks)) => (
+                Some(name),
+                start_time(ticks),
+                boot_id().map(|boot_id| BootStart { boot_id, ticks }),
+            ),
+            None => (None, None, None),
         };
         ProcessDescription {
             pid,
@@ -285,8 +308,17 @@ mod os {
             command_line: argv.map(CommandLine::Argv),
             short_name,
             started_at,
+            boot_start,
         }
         .known()
+    }
+
+    /// The kernel's id for the running boot, which every process of the boot
+    /// shares.
+    fn boot_id() -> Option<String> {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let id = id.trim();
+        (!id.is_empty()).then(|| id.to_string())
     }
 
     /// The contents of the file `name` in the process directory `dir`.
@@ -446,6 +478,7 @@ fn parse_ps_output(pid: u32, output: &str) -> Option<ProcessDescription> {
         command_line,
         short_name,
         started_at: Some(started_at),
+        boot_start: None,
     }
     .known()
 }
@@ -512,6 +545,7 @@ mod os {
             command_line: None,
             short_name: None,
             started_at: creation_time(&process),
+            boot_start: None,
         }
         .known()
     }
@@ -613,6 +647,7 @@ mod tests {
             command_line,
             short_name: short_name.map(str::to_string),
             started_at: None,
+            boot_start: None,
         }
     }
 
@@ -899,6 +934,29 @@ mod tests {
         #[cfg(any(target_os = "linux", target_os = "android", windows))]
         assert!(description.exe_name.is_some(), "{description:?}");
         assert_eq!(kinds(&description), (CodeGraphServer, CodeGraphServer));
+    }
+
+    /// Linux places this process's start on the boot clock: the running
+    /// boot's id and the start tick in its `stat`, the same at every look.
+    /// Other systems place nothing there.
+    #[test]
+    fn this_process_is_placed_on_the_boot_clock_on_linux_only() {
+        let first = describe(std::process::id(), BUDGET).expect("this process is described");
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let start = first.boot_start.clone().expect("a start on the boot clock");
+            let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+            assert_eq!(start.boot_id, boot_id.trim());
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            assert_eq!(
+                Some(start.ticks),
+                parse_proc_stat(&stat).map(|(_, ticks)| ticks)
+            );
+            let again = describe(std::process::id(), BUDGET).expect("described again");
+            assert_eq!(again.boot_start, Some(start));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert_eq!(first.boot_start, None, "{first:?}");
     }
 
     #[test]

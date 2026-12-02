@@ -3138,7 +3138,10 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
             started_at: http_registry::now_millis(),
             version: VERSION.to_string(),
             log_file: Some(http_log_path(&addr_key).display().to_string()),
-        };
+            boot_id: None,
+            start_ticks: None,
+        }
+        .with_process_start();
         let _ = http_registry::write_entry(&info);
         let _guard = HttpRegistryGuard::new(addr_key);
         return serve_http_impl(project, addr);
@@ -3173,7 +3176,10 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
             started_at: http_registry::now_millis(),
             version: VERSION.to_string(),
             log_file: Some(log_file.display().to_string()),
-        };
+            boot_id: None,
+            start_ticks: None,
+        }
+        .with_process_start();
         http_registry::write_entry(&info).context("writing HTTP registry entry")?;
         println!(
             "started HTTP MCP server on {addr_key} (pid {pid}), logs: {}",
@@ -3192,7 +3198,10 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
         started_at: http_registry::now_millis(),
         version: VERSION.to_string(),
         log_file: None,
-    };
+        boot_id: None,
+        start_ticks: None,
+    }
+    .with_process_start();
     let _ = http_registry::write_entry(&info);
     let _guard = HttpRegistryGuard::new(addr_key);
     match &project {
@@ -10519,6 +10528,8 @@ mod formatter_and_env_tests {
             started_at: 1_700_000_000_000,
             version: VERSION.to_string(),
             log_file: Some("/tmp/x.log".to_string()),
+            boot_id: None,
+            start_ticks: None,
         }]);
     }
 
@@ -10533,6 +10544,8 @@ mod formatter_and_env_tests {
             started_at: 1_700_000_000_000,
             version: VERSION.to_string(),
             log_file: Some("/tmp/y.log".to_string()),
+            boot_id: None,
+            start_ticks: None,
         };
         print_http_conflict(&info);
         let mut env = env_guard();
@@ -10554,6 +10567,8 @@ mod formatter_and_env_tests {
             started_at: 1_700_000_000_000,
             version: VERSION.to_string(),
             log_file: None,
+            boot_id: None,
+            start_ticks: None,
         };
         let runs = Some("sleep 300".to_string());
         let other = http_not_server_message(&info, &NotServer::OtherProgram { runs });

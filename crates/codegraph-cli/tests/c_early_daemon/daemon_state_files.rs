@@ -1686,6 +1686,8 @@ fn http_stop_never_signals_a_process_that_is_not_the_server() {
         started_at: now_millis(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         log_file: None,
+        boot_id: None,
+        start_ticks: None,
     };
     fs::write(&entry, serde_json::to_string_pretty(&info).unwrap()).unwrap();
 

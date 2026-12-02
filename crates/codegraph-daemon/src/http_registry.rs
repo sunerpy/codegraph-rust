@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::lock::what_it_runs;
 use crate::process::is_process_alive;
 use crate::process_identity::{
-    HolderKind, ProcessDescription, ServerRole, classify, describe, lookup_budget,
+    BootStart, HolderKind, ProcessDescription, ServerRole, classify, describe, lookup_budget,
 };
 
 /// Explicit override for the registry directory (highest precedence). Tests set
@@ -68,6 +68,39 @@ pub struct HttpServerInfo {
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub log_file: Option<String>,
+    /// Linux: the `boot_id` of the boot the server's process started in. With
+    /// [`Self::start_ticks`] it places the start on the boot clock, which
+    /// setting the wall clock does not move ([`Self::with_process_start`]).
+    /// Absent on other systems and in entries older builds wrote.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub boot_id: Option<String>,
+    /// Linux: the clock ticks after that boot when the server's process
+    /// started.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub start_ticks: Option<u64>,
+}
+
+impl HttpServerInfo {
+    /// The entry with where its server's process start sits on the boot
+    /// clock, as the OS reports it for `pid` now (Linux; nothing elsewhere).
+    /// A server's entry is written moments after its process started, while
+    /// that process holds the pid, so the start read is the server's own.
+    #[must_use]
+    pub fn with_process_start(mut self) -> Self {
+        let start = describe(self.pid, lookup_budget()).and_then(|known| known.boot_start);
+        self.boot_id = start.as_ref().map(|start| start.boot_id.clone());
+        self.start_ticks = start.map(|start| start.ticks);
+        self
+    }
+
+    /// Where the entry says its server's process start sits on the boot
+    /// clock, when it says.
+    fn boot_start(&self) -> Option<BootStart> {
+        Some(BootStart {
+            boot_id: self.boot_id.clone()?,
+            ticks: self.start_ticks?,
+        })
+    }
 }
 
 /// Resolve the global registry directory (see module docs for precedence).
@@ -248,17 +281,20 @@ pub fn remove_entry(addr: &str) -> bool {
 }
 
 /// How much later than its entry's `started_at` a server's process may have
-/// started and still be that server. Every entry is written after its
-/// server's process started; the slack covers start times the OS reports in
-/// whole seconds (`ps`, and Linux's boot time) and small clock adjustments.
+/// started and still be that server, for an entry or a process off the boot
+/// clock. Every entry is written after its server's process started; the
+/// slack covers start times the OS reports in whole seconds (`ps`, and
+/// Linux's boot time) and small clock adjustments.
 pub const START_SLACK: Duration = Duration::from_secs(2);
 
 /// What the live process an entry names is, as [`entry_holder`] judged it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryHolder {
     /// The server the entry registered, as far as the OS shows: a CodeGraph
-    /// HTTP server that, when the OS reports its start time, started no later
-    /// than [`START_SLACK`] after the entry's `started_at`.
+    /// HTTP server whose start, when both the entry and the OS place it on
+    /// the boot clock, is the one the entry recorded, and otherwise, when the
+    /// OS reports its start time, no later than [`START_SLACK`] after the
+    /// entry's `started_at`.
     Server,
     /// Provably not the server the entry registered.
     NotServer(NotServer),
@@ -273,7 +309,9 @@ pub enum NotServer {
     /// server. `runs` is what the OS says it runs, printable, when it says.
     OtherProgram { runs: Option<String> },
     /// It runs a CodeGraph HTTP server that started at `started_at` (epoch
-    /// milliseconds), later than the entry's server did.
+    /// milliseconds; 0 when the OS gives no time), later than the entry's
+    /// server did: in another boot, at another tick of the same boot, or past
+    /// the slack after the entry's `started_at`.
     StartedLater { started_at: u64 },
 }
 
@@ -292,19 +330,34 @@ fn judge_entry(info: &HttpServerInfo, description: Option<&ProcessDescription>) 
             runs: description.and_then(what_it_runs),
         }),
         HolderKind::CodeGraphServer => {
-            let latest = UNIX_EPOCH
-                .checked_add(Duration::from_millis(info.started_at))
-                .and_then(|recorded| recorded.checked_add(START_SLACK));
-            match (description.and_then(|known| known.started_at), latest) {
-                (Some(started), Some(latest)) if started > latest => {
-                    EntryHolder::NotServer(NotServer::StartedLater {
-                        started_at: millis_since_epoch(started),
-                    })
-                }
-                _ => EntryHolder::Server,
+            let started = description.and_then(|known| known.started_at);
+            let later = match (
+                info.boot_start(),
+                description.and_then(|known| known.boot_start.as_ref()),
+            ) {
+                // One boot and one tick are one process; the wall clock, which
+                // Linux's start times are derived from, has no say.
+                (Some(recorded), Some(running)) => recorded != *running,
+                _ => started_past_slack(info, started),
+            };
+            if later {
+                EntryHolder::NotServer(NotServer::StartedLater {
+                    started_at: started.map_or(0, millis_since_epoch),
+                })
+            } else {
+                EntryHolder::Server
             }
         }
     }
+}
+
+/// Whether `started`, when the OS reports it, is later than [`START_SLACK`]
+/// after the entry's `started_at`.
+fn started_past_slack(info: &HttpServerInfo, started: Option<SystemTime>) -> bool {
+    let latest = UNIX_EPOCH
+        .checked_add(Duration::from_millis(info.started_at))
+        .and_then(|recorded| recorded.checked_add(START_SLACK));
+    matches!((started, latest), (Some(started), Some(latest)) if started > latest)
 }
 
 /// `time` in epoch milliseconds (0 before 1970).
@@ -391,6 +444,8 @@ mod tests {
             started_at: 1_700_000_000_000,
             version: "0.0.0-test".to_string(),
             log_file: Some("/tmp/x.log".to_string()),
+            boot_id: None,
+            start_ticks: None,
         }
     }
 
@@ -432,14 +487,36 @@ mod tests {
             started_at: 1_700_000_000_123,
             version: "1.2.3".to_string(),
             log_file: Some("/state/http/127.0.0.1_19001.log".to_string()),
+            boot_id: Some("0b5d4a4e-4b38-4f4e-9a49-3c7f0e9b8f10".to_string()),
+            start_ticks: Some(123_456),
         };
         let json = serde_json::to_string(&info).unwrap();
         assert!(
             json.contains("\"mode\":\"pinned\""),
             "mode lowercases: {json}"
         );
+        assert!(
+            json.contains("\"bootId\":\"0b5d4a4e-4b38-4f4e-9a49-3c7f0e9b8f10\"")
+                && json.contains("\"startTicks\":123456"),
+            "the boot clock fields are camelCase: {json}"
+        );
         let back: HttpServerInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(info, back);
+    }
+
+    /// An entry an older build wrote has no boot clock fields, and one off
+    /// the boot clock writes none.
+    #[test]
+    fn an_entry_without_boot_clock_fields_reads_and_writes_without_them() {
+        let older =
+            r#"{"pid":7,"addr":"127.0.0.1:1","mode":"global","startedAt":1,"version":"0.56.2"}"#;
+        let info: HttpServerInfo = serde_json::from_str(older).unwrap();
+        assert_eq!((info.boot_id.as_deref(), info.start_ticks), (None, None));
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(
+            !json.contains("bootId") && !json.contains("startTicks"),
+            "{json}"
+        );
     }
 
     #[test]
@@ -684,6 +761,7 @@ mod tests {
             }),
             short_name: None,
             started_at: started_at.map(|millis| UNIX_EPOCH + Duration::from_millis(millis)),
+            boot_start: None,
         }
     }
 
@@ -720,6 +798,122 @@ mod tests {
         // the entry registered.
         let windows = described(&info, "codegraph.exe", None, Some(later));
         assert_eq!(judge_entry(&info, Some(&windows)), reused);
+    }
+
+    /// A boot id for the judgement tests.
+    const BOOT: &str = "6f1d3c1e-2d6b-4a55-8f3e-1b2a3c4d5e6f";
+
+    /// `description` placed on the boot clock at `ticks` of `boot`.
+    fn on_the_boot_clock(
+        mut description: ProcessDescription,
+        boot: &str,
+        ticks: u64,
+    ) -> ProcessDescription {
+        description.boot_start = Some(BootStart {
+            boot_id: boot.to_string(),
+            ticks,
+        });
+        description
+    }
+
+    /// [`recorded`], with its server's start at tick 4200 of [`BOOT`].
+    fn recorded_on_the_boot_clock() -> HttpServerInfo {
+        let mut info = recorded();
+        info.boot_id = Some(BOOT.to_string());
+        info.start_ticks = Some(4_200);
+        info
+    }
+
+    /// When the entry and the OS both place the start on the boot clock, the
+    /// boot and the tick decide. A wall clock set an hour forward since the
+    /// server registered, which moves the start time Linux reports, leaves it
+    /// the server; another tick or another boot is another process.
+    #[test]
+    fn a_start_on_the_boot_clock_is_judged_by_its_boot_and_tick() {
+        let info = recorded_on_the_boot_clock();
+        let judged = |boot: &str, ticks: u64, started: u64| {
+            let running = described(&info, "codegraph", Some(HTTP_SERVER), Some(started));
+            judge_entry(&info, Some(&on_the_boot_clock(running, boot, ticks)))
+        };
+        assert_eq!(
+            judged(BOOT, 4_200, RECORDED + 3_600_000),
+            EntryHolder::Server
+        );
+        assert_eq!(judged(BOOT, 4_200, RECORDED), EntryHolder::Server);
+        let later = EntryHolder::NotServer(NotServer::StartedLater {
+            started_at: RECORDED,
+        });
+        assert_eq!(judged(BOOT, 4_201, RECORDED), later);
+        assert_eq!(judged("another-boot", 4_200, RECORDED), later);
+        let untimed = on_the_boot_clock(
+            described(&info, "codegraph", Some(HTTP_SERVER), None),
+            BOOT,
+            9_000,
+        );
+        assert_eq!(
+            judge_entry(&info, Some(&untimed)),
+            EntryHolder::NotServer(NotServer::StartedLater { started_at: 0 })
+        );
+    }
+
+    /// An entry or a process off the boot clock is judged by the wall clock:
+    /// an entry an older build wrote, or a system with no boot clock.
+    #[test]
+    fn an_entry_or_a_process_off_the_boot_clock_is_judged_by_the_wall_clock() {
+        let late = RECORDED + u64::try_from(START_SLACK.as_millis()).unwrap() + 1;
+        let later = EntryHolder::NotServer(NotServer::StartedLater { started_at: late });
+        let older = recorded();
+        let running = on_the_boot_clock(
+            described(&older, "codegraph", Some(HTTP_SERVER), Some(late)),
+            BOOT,
+            4_200,
+        );
+        assert_eq!(judge_entry(&older, Some(&running)), later);
+        let stamped = recorded_on_the_boot_clock();
+        let off_clock = described(&stamped, "codegraph", Some(HTTP_SERVER), Some(late));
+        assert_eq!(judge_entry(&stamped, Some(&off_clock)), later);
+        let on_time = described(&stamped, "codegraph", Some(HTTP_SERVER), Some(RECORDED));
+        assert_eq!(judge_entry(&stamped, Some(&on_time)), EntryHolder::Server);
+    }
+
+    /// The OS's own answers on Linux: an entry this process registered with
+    /// its start on the boot clock stays its server though its `startedAt` is
+    /// years older than the process, as a wall clock set forward since the
+    /// registration makes it look. Without those fields the same entry is a
+    /// server that started later.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_linux_entry_on_the_boot_clock_outlasts_a_wall_clock_set_forward() {
+        let mut stamped =
+            sample("127.0.0.1:19050", std::process::id(), HttpMode::Global).with_process_start();
+        assert!(
+            stamped.boot_id.is_some() && stamped.start_ticks.is_some(),
+            "{stamped:?}"
+        );
+        stamped.started_at = RECORDED;
+        assert_eq!(entry_holder(&stamped), EntryHolder::Server);
+        let unstamped = HttpServerInfo {
+            boot_id: None,
+            start_ticks: None,
+            ..stamped
+        };
+        assert!(
+            matches!(
+                entry_holder(&unstamped),
+                EntryHolder::NotServer(NotServer::StartedLater { .. })
+            ),
+            "{:?}",
+            entry_holder(&unstamped)
+        );
+    }
+
+    /// Other systems register no start on the boot clock.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[test]
+    fn other_systems_register_no_start_on_the_boot_clock() {
+        let stamped =
+            sample("127.0.0.1:19051", std::process::id(), HttpMode::Global).with_process_start();
+        assert_eq!((stamped.boot_id, stamped.start_ticks), (None, None));
     }
 
     #[test]

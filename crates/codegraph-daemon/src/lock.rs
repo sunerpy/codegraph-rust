@@ -2945,6 +2945,7 @@ mod owner_tests {
                 )),
                 short_name: None,
                 started_at: None,
+                boot_start: None,
             };
             self.descriptions.insert(pid, description);
             self.alive(pid)
@@ -3191,6 +3192,7 @@ mod owner_tests {
                 command_line: Some(CommandLine::Argv(vec!["/sbin/init".to_string()])),
                 short_name: Some("systemd".to_string()),
                 started_at: None,
+                boot_start: None,
             },
         );
         assert_eq!(
@@ -3365,6 +3367,7 @@ mod owner_tests {
             command_line: Some(CommandLine::Joined("codegraph serve --mcp".to_string())),
             short_name: None,
             started_at: None,
+            boot_start: None,
         };
         assert_eq!(
             what_it_runs(&joined).as_deref(),
