@@ -17,8 +17,10 @@
 //! stored size and modification time would keep B's rows, so only a rebuild
 //! drops them. A function counts as served when its signature marker reaches
 //! an output: `search` repeats the query in every answer, so the name proves
-//! nothing. Every run disables the daemon and the watcher and keeps the MCP
-//! registries inside the test's own directory.
+//! nothing. Every run keeps the MCP registries inside the test's own directory
+//! and disables the daemon and the watcher, except the cold session of the last
+//! test: it runs in the default daemon mode, and the test stops the daemon its
+//! session started.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -239,8 +241,28 @@ fn graph_differs(expected: &CanonicalDb, actual: &CanonicalDb, what: &str) -> Op
 
 /// The `namespace_binding` a database snapshot records.
 fn database_binding(snapshot: &Path) -> Option<String> {
-    rusqlite::Connection::open(snapshot)
-        .expect("open the snapshot")
+    recorded_binding(&rusqlite::Connection::open(snapshot).expect("open the snapshot"))
+}
+
+/// The `namespace_binding` in `project`'s own database file while a daemon
+/// serves it, read with `immutable=1`, which takes no lock and leaves no
+/// `-wal` or `-shm` behind. A rebuild writes the binding before its
+/// checkpoint, so the main file holds it.
+fn live_database_binding(project: &Path) -> Option<String> {
+    let uri = format!(
+        "{}?immutable=1",
+        sqlite_file_uri(&index_paths(project).current_db())
+    );
+    let connection = rusqlite::Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .expect("open the index database immutably");
+    recorded_binding(&connection)
+}
+
+fn recorded_binding(connection: &rusqlite::Connection) -> Option<String> {
+    connection
         .query_row(
             "SELECT value FROM project_metadata WHERE key = 'namespace_binding'",
             [],
@@ -248,6 +270,25 @@ fn database_binding(snapshot: &Path) -> Option<String> {
         )
         .optional()
         .expect("read namespace_binding")
+}
+
+/// `path` as an absolute SQLite `file:` URI: a Windows verbatim prefix (`\\?\`)
+/// is dropped and every byte outside the unreserved set is percent-encoded.
+fn sqlite_file_uri(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    let mut uri = String::from("file://");
+    if !text.starts_with('/') {
+        uri.push('/');
+    }
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~:".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
 }
 
 /// Deletes the extraction stamp row from `project`'s own database. Closing the
@@ -320,10 +361,8 @@ fn unbind_state_slot(project: &Path) -> (u64, Option<String>) {
     (record.sequence, carried)
 }
 
-/// `serve --mcp` over stdio, pinned to an unindexed directory of the sandbox,
-/// so it runs no catch-up sync or watcher: each call names its project with
-/// `projectPath` and is answered from that project's index as it stands. Its
-/// stderr goes to a file, which no full pipe can stall.
+/// `serve --mcp` over stdio. Its stderr goes to a file, which no full pipe can
+/// stall, and its stdout is read on a thread, so every wait is bounded.
 struct McpSession {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -334,13 +373,42 @@ struct McpSession {
 }
 
 impl McpSession {
+    /// A session pinned to an unindexed directory of the sandbox, so it runs
+    /// no catch-up sync or watcher: each call names its project with
+    /// `projectPath` and is answered from that project's index as it stands.
     fn start(sandbox: &Sandbox) -> Self {
         let host = sandbox.base.join("host");
         fs::create_dir_all(&host).expect("create the unindexed host directory");
-        let stderr_log = sandbox.scratch("serve-stderr");
-        let mut child = codegraph(sandbox)
+        let mut command = codegraph(sandbox);
+        command
             .args(["serve", "--mcp", "--no-watch", "--path"])
-            .arg(&host)
+            .arg(&host);
+        Self::spawn(sandbox, command)
+    }
+
+    /// A cold `serve --mcp --path <project>` in the default daemon mode, with
+    /// no daemon running for `project`: it answers its tool calls in-process
+    /// and starts the project's daemon, which is what keeps the index live.
+    /// The daemon inherits the short idle timeout, so one a failed test left
+    /// behind exits soon after the session.
+    fn cold(sandbox: &Sandbox, project: &Path) -> Self {
+        let mut command = codegraph(sandbox);
+        command
+            .args(["serve", "--mcp", "--path"])
+            .arg(project)
+            .env_remove("CODEGRAPH_NO_DAEMON")
+            .env_remove("CODEGRAPH_NO_WATCH")
+            .env_remove("CODEGRAPH_DAEMON_INTERNAL")
+            .env("CODEGRAPH_DAEMON_RETRY_MS", "200")
+            .env("CODEGRAPH_DAEMON_RETRY_MAX_MS", "1000")
+            .env("CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS", "5000")
+            .env("CODEGRAPH_WATCH_DEBOUNCE_MS", "100");
+        Self::spawn(sandbox, command)
+    }
+
+    fn spawn(sandbox: &Sandbox, mut command: Command) -> Self {
+        let stderr_log = sandbox.scratch("serve-stderr");
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(fs::File::create(&stderr_log).expect("create the serve stderr log"))
@@ -794,6 +862,160 @@ fn init_rebuilds_a_replaced_database() {
             "`codegraph init` must rebuild the index:\n{}",
             init.report()
         ));
+    }
+    assert_no_problems(&problems);
+}
+
+// ---- The daemon's upgrade path ---------------------------------------------
+
+/// Upper bound for the daemon a cold session starts to rebuild the replaced
+/// database and serve it: the spawn, a rebuild of one file, the startup gate,
+/// and slack for a loaded runner.
+const REBUILT_WITHIN: Duration = Duration::from_secs(60);
+/// Pause between two searches while the daemon rebuilds.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Milliseconds since the Unix epoch, the clock a daemon stamps its record
+/// with.
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis()
+}
+
+/// The daemon `project`'s record names, when that process is alive and answers
+/// as itself at the rendezvous the record names.
+fn serving_daemon(project: &Path) -> Option<codegraph_daemon::DaemonLockInfo> {
+    let record = codegraph_daemon::daemon_pid_path(project).ok()?;
+    let info = codegraph_daemon::decode_lock_info(&fs::read_to_string(record).ok()?)?;
+    let answers = info.pid > 0
+        && codegraph_daemon::is_process_alive(info.pid)
+        && codegraph_daemon::recorded_socket_path(project)
+            .ok()
+            .and_then(|socket| codegraph_daemon::attach_to_daemon(&socket).ok())
+            .is_some_and(|client| client.hello["pid"].as_u64() == Some(u64::from(info.pid)));
+    answers.then_some(info)
+}
+
+/// `check` until it gives a value, for at most `within`.
+fn poll_for<T>(within: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(value) = check() {
+            return Some(value);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Stops the daemon `pid`, which [`serving_daemon`] named for `project`: a
+/// drain on its control channel, then a terminate signal. Returns the miss
+/// when it does not exit.
+fn stop_daemon(project: &Path, pid: u32) -> Option<String> {
+    let identity = index_paths(project).project_identity().to_string();
+    let _ = codegraph_daemon::request_daemon_shutdown(project, &identity);
+    let gone = || (!codegraph_daemon::is_process_alive(pid)).then_some(());
+    if poll_for(WAIT, gone).is_some() {
+        return None;
+    }
+    let _ = codegraph_daemon::terminate_pid(pid);
+    poll_for(WAIT, gone)
+        .is_none()
+        .then(|| format!("the daemon {pid} this test started did not stop"))
+}
+
+/// Project B's database renamed over project A's, then a cold `serve --mcp`
+/// session in the default daemon mode. The session answers in-process and
+/// leaves the index to the daemon it starts, so every tool call refuses the
+/// replaced database until that daemon rebuilds it. The upgrade the daemon
+/// runs before its startup gate must rebuild it, as it upgrades an outdated
+/// index, and the daemon then serves: within [`REBUILT_WITHIN`]
+/// `codegraph_search` serves A's function and never B's, the state slot names
+/// the binding the rebuilt database records, and the daemon serving A is one
+/// this session started.
+#[test]
+fn a_cold_session_in_daemon_mode_rebuilds_a_replaced_database() {
+    let sandbox = Sandbox::new("daemon");
+    let (a, b) = two_projects(&sandbox);
+    swap_database(&b, &a);
+    let record = codegraph_daemon::daemon_pid_path(&a).expect("the daemon record's path");
+    assert!(
+        fs::symlink_metadata(&record).is_err(),
+        "no daemon may have served project A before the session"
+    );
+    let started = now_millis();
+    let mut session = McpSession::cold(&sandbox, &a);
+
+    let mut problems = Vec::new();
+    let deadline = Instant::now() + REBUILT_WITHIN;
+    let (mut answers, mut refusals, mut swap_served) = (0_usize, 0_usize, false);
+    let unserved = loop {
+        let answer = session.call("codegraph_search", json!({ "query": HOME_SYMBOL }));
+        answers += 1;
+        swap_served |= answer.contains(SWAP_SIGIL);
+        if answer.contains(HOME_SIGIL) {
+            break None;
+        }
+        if answer.to_lowercase().contains("replaced") && answer.contains(RECOVERY) {
+            refusals += 1;
+        }
+        if Instant::now() >= deadline {
+            break Some(answer);
+        }
+        std::thread::sleep(POLL);
+    };
+    match &unserved {
+        Some(last) => problems.push(format!(
+            "within {REBUILT_WITHIN:?} `codegraph_search` never served project A's function; \
+             {refusals} of its {answers} answers refused the database as replaced and named \
+             `{RECOVERY}`, the last:\n{last}\ndaemon.log:\n{}\nsession stderr:\n{}",
+            fs::read_to_string(index_paths(&a).daemon_log()).unwrap_or_default(),
+            session.stderr()
+        )),
+        None => {
+            let answer = session.call("codegraph_search", json!({ "query": SWAP_SYMBOL }));
+            swap_served |= answer.contains(SWAP_SIGIL);
+        }
+    }
+    if swap_served {
+        problems.push("`codegraph_search` served project B's function".to_string());
+    }
+
+    // A served session waits for the daemon; an unserved one reports it as is.
+    let within = if unserved.is_none() {
+        REBUILT_WITHIN
+    } else {
+        Duration::ZERO
+    };
+    let daemon = poll_for(within, || serving_daemon(&a));
+    match &daemon {
+        Some(info) if info.started_at >= started => {}
+        Some(info) => problems.push(format!(
+            "the daemon serving project A (pid {}) was started at {} ms, before the session at \
+             {started} ms",
+            info.pid, info.started_at
+        )),
+        None => problems.push(format!(
+            "no daemon serves project A; its record is {:?}",
+            fs::read_to_string(&record).ok()
+        )),
+    }
+    let bound = slot_binding(&authoritative_slot(&a));
+    let recorded = live_database_binding(&a);
+    if bound.is_none() || bound != recorded {
+        problems.push(format!(
+            "the state slot names databaseBinding {bound:?}, the database records \
+             namespace_binding {recorded:?}"
+        ));
+    }
+
+    session.finish();
+    if let Some(info) = daemon {
+        problems.extend(stop_daemon(&a, info.pid));
     }
     assert_no_problems(&problems);
 }
