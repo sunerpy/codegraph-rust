@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::schema::BASE_SCHEMA;
 
@@ -157,13 +157,7 @@ struct Migration {
 pub fn ensure_schema_and_migrations(conn: &mut Connection) -> Result<(), MigrationError> {
     // A newer codegraph's database is refused before anything below writes to
     // it: no table, no migration, no ANALYZE (OD-19).
-    let current = get_current_version(conn)?;
-    if current > CURRENT_SCHEMA_VERSION {
-        return Err(MigrationError::NewerSchema {
-            found: current,
-            supported: CURRENT_SCHEMA_VERSION,
-        });
-    }
+    let current = supported_version(conn)?;
     if current == 0 {
         initialize_fresh_schema(conn)?;
     }
@@ -253,8 +247,31 @@ fn initialize_fresh_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-fn run_pending_migrations(conn: &mut Connection) -> rusqlite::Result<()> {
-    let current = get_current_version(conn)?;
+/// The recorded schema version, refused when a newer codegraph wrote it.
+fn supported_version(conn: &Connection) -> Result<i64, MigrationError> {
+    let found = get_current_version(conn)?;
+    if found > CURRENT_SCHEMA_VERSION {
+        return Err(MigrationError::NewerSchema {
+            found,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    Ok(found)
+}
+
+/// Applies the migrations newer than the recorded version, each in its own
+/// `BEGIN IMMEDIATE` transaction.
+///
+/// Codegraph's own writers migrate only under the exclusive `IndexLease`, so
+/// they never race here; a writer outside that protocol can. It may hold
+/// SQLite's write lock with a migration applied and recorded but not yet
+/// committed. The version read before the loop only picks the candidates.
+/// Each candidate reads it again once it holds the write lock, so a
+/// migration that writer committed meanwhile is skipped instead of failing
+/// on its `schema_versions` row, and a schema it moved past this binary's
+/// is refused.
+fn run_pending_migrations(conn: &mut Connection) -> Result<(), MigrationError> {
+    let mut current = supported_version(conn)?;
     let mut pending = MIGRATIONS
         .iter()
         .copied()
@@ -263,7 +280,16 @@ fn run_pending_migrations(conn: &mut Connection) -> rusqlite::Result<()> {
     pending.sort_by_key(|migration| migration.version);
 
     for migration in pending {
-        let tx = conn.transaction()?;
+        if migration.version <= current {
+            continue;
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        current = supported_version(&tx)?;
+        if migration.version <= current {
+            // Applied by the other writer while this one waited for the lock.
+            tx.rollback()?;
+            continue;
+        }
         let already_applied = match migration.adds_column {
             Some((table, column)) => table_has_column(&tx, table, column)?,
             None => false,
@@ -273,6 +299,7 @@ fn run_pending_migrations(conn: &mut Connection) -> rusqlite::Result<()> {
         }
         record_migration(&tx, migration.version, migration.description)?;
         tx.commit()?;
+        current = migration.version;
     }
 
     Ok(())
