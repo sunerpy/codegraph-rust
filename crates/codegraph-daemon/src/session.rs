@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::Result;
-#[cfg(unix)]
-use interprocess::local_socket::traits::Stream as _;
+use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
@@ -22,8 +20,8 @@ use crate::transport::{AsyncStream, Shared, Stream};
 /// before writing its hello) makes the proxy's `read_line` block forever —
 /// which surfaces to an MCP host such as Kiro as a 60s "connection timed out"
 /// on the `initialize` handshake. On timeout the hello read returns `Err`,
-/// which `spawn_or_proxy` maps to direct serving.
-#[cfg(unix)]
+/// which `spawn_or_proxy` maps to direct serving. It bounds the whole hello,
+/// not each read.
 pub const DAEMON_HELLO_TIMEOUT_MS: u64 = 2000;
 
 /// Hard cap on the OPTIONAL client-hello line length (mirrors colby
@@ -362,6 +360,10 @@ pub struct DaemonHello<'a> {
     pub pid: u32,
     pub socket_path: String,
     pub protocol: u8,
+    /// The full physical identity of the project this daemon serves
+    /// (`IndexPaths::project_identity`). A client attaches only when it equals
+    /// the identity it computes for its own project.
+    pub project_identity: &'a str,
 }
 
 /// Serve one async session over the daemon's tokio local-socket `stream`
@@ -377,9 +379,11 @@ pub struct DaemonHello<'a> {
 /// rmcp serve. On non-unix no handle is recorded (no `SHUT_RDWR`), so the
 /// half-dead-peer force-close reap is unix-only; ordinary disconnects still reap
 /// via async EOF everywhere.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_session_async(
     stream: AsyncStream,
     project_root: PathBuf,
+    project_identity: Arc<str>,
     socket_path: String,
     registry: SessionRegistry,
     run_mcp: bool,
@@ -401,6 +405,7 @@ pub(crate) async fn serve_session_async(
         pid: std::process::id(),
         socket_path,
         protocol: 1,
+        project_identity: &project_identity,
     };
     let hello_line = format!("{}\n", serde_json::to_string(&hello)?);
     send.write_all(hello_line.as_bytes()).await?;
@@ -671,20 +676,108 @@ fn read_first_line_bounded<R: BufRead>(reader: &mut R, max: usize) -> Vec<u8> {
     buf
 }
 
+/// Read the daemon's one-line hello from a freshly connected `stream` and
+/// parse it as JSON.
+///
+/// The read is bounded twice. It takes at most [`MAX_HELLO_LINE_BYTES`] plus
+/// the newline, and it ends [`DAEMON_HELLO_TIMEOUT_MS`] after it starts, however
+/// the bytes trickle in: a peer that sends one byte at a time without a newline
+/// cannot keep it going. Bytes are read one at a time, so nothing after the
+/// newline is taken off the stream.
+///
+/// On Unix each read waits first, in poll(2), for at most what is left of the
+/// deadline, and reads only once the socket has a byte or its end to give. A
+/// receive timeout would have to be set again before each read, and macOS
+/// refuses to set a socket option (EINVAL) once the peer has closed, though
+/// the hello it wrote is still there to read. A Windows pipe has no receive
+/// timeout, so a worker reads from a clone of the handle while this thread
+/// waits on a channel until the deadline; a peer that never answers strands
+/// that worker until the pipe closes, and never this thread.
 pub fn read_daemon_hello(stream: &mut Stream) -> Result<serde_json::Value> {
-    #[cfg(unix)]
-    let _ = stream.set_recv_timeout(Some(std::time::Duration::from_millis(
-        DAEMON_HELLO_TIMEOUT_MS,
-    )));
-    let result = (|| {
-        let mut reader = BufReader::new(&*stream);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        Ok(serde_json::from_str(line.trim())?)
-    })();
-    #[cfg(unix)]
-    let _ = stream.set_recv_timeout(None);
-    result
+    let deadline = Instant::now() + std::time::Duration::from_millis(DAEMON_HELLO_TIMEOUT_MS);
+    let line = read_hello_line(stream, deadline)?;
+    let line = std::str::from_utf8(&line).context("the daemon hello is not UTF-8")?;
+    Ok(serde_json::from_str(line.trim())?)
+}
+
+#[cfg(unix)]
+fn read_hello_line(stream: &Stream, deadline: Instant) -> Result<Vec<u8>> {
+    // The only variant on Unix, so a new one fails to compile here.
+    let Stream::UdSocket(socket) = stream;
+    read_bounded_hello_line(&mut &*stream, || wait_readable(socket, deadline))
+}
+
+/// Wait until `socket` has a byte, or its end, to read, or until `deadline`.
+/// A socket that has neither by then is `TimedOut`; an interrupted wait is
+/// `Interrupted`, which the reader retries with what is left.
+#[cfg(unix)]
+fn wait_readable(socket: &impl std::os::fd::AsFd, deadline: Instant) -> std::io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    let timeout = Timespec::try_from(left)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mut fds = [PollFd::new(socket, PollFlags::IN)];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(0) => Err(std::io::ErrorKind::TimedOut.into()),
+        Ok(_) => Ok(()),
+        Err(rustix::io::Errno::INTR) => Err(std::io::ErrorKind::Interrupted.into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn read_hello_line(stream: &Stream, deadline: Instant) -> Result<Vec<u8>> {
+    use interprocess::TryClone as _;
+
+    let clone = stream
+        .try_clone()
+        .context("cloning the daemon connection to read its hello")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("codegraph-daemon-hello".to_string())
+        .spawn(move || {
+            let _ = tx.send(read_bounded_hello_line(&mut &clone, || Ok(())));
+        })
+        .context("starting the daemon hello reader")?;
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        Err(_) => bail!("no daemon hello within {DAEMON_HELLO_TIMEOUT_MS} ms"),
+    }
+}
+
+/// Read one line, one byte at a time, and return it without its `\n` (which
+/// is consumed). `before_read` runs ahead of each read; an error from it ends
+/// the read. Refuses a line of more than [`MAX_HELLO_LINE_BYTES`] plus the
+/// newline, and a peer that closes before the newline.
+fn read_bounded_hello_line<R: std::io::Read>(
+    reader: &mut R,
+    mut before_read: impl FnMut() -> std::io::Result<()>,
+) -> Result<Vec<u8>> {
+    let mut line = Vec::with_capacity(256);
+    let mut byte = [0_u8; 1];
+    while line.len() <= MAX_HELLO_LINE_BYTES {
+        let read = before_read().and_then(|()| reader.read(&mut byte));
+        match read {
+            Ok(0) => bail!("the daemon closed the connection before its hello ended"),
+            Ok(_) if byte[0] == b'\n' => return Ok(line),
+            Ok(_) => line.push(byte[0]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                bail!("no daemon hello within {DAEMON_HELLO_TIMEOUT_MS} ms")
+            }
+            Err(error) => return Err(anyhow::Error::new(error).context("reading the daemon hello")),
+        }
+    }
+    bail!("the daemon hello is longer than {MAX_HELLO_LINE_BYTES} bytes")
 }
 
 #[cfg(test)]
@@ -1076,5 +1169,204 @@ mod hello_timeout_tests {
         drop(stream);
         let _ = acceptor.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hello_bound_tests {
+    use std::io::{Read as _, Write as _};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use interprocess::local_socket::traits::Listener as _;
+
+    use super::{DAEMON_HELLO_TIMEOUT_MS, MAX_HELLO_LINE_BYTES, read_daemon_hello};
+    use crate::transport::{Rendezvous, Stream, bind, connect};
+
+    /// How long a test waits for a hello read that a bounded reader gives up
+    /// well before.
+    const READ_BOUND: Duration = Duration::from_secs(6);
+
+    /// A short socket path under the temp dir on Unix, a bare pipe name on
+    /// Windows. The returned directory, if any, is the caller's to remove.
+    fn scratch_rendezvous(label: &str) -> (Rendezvous, Option<std::path::PathBuf>) {
+        let unique = format!(
+            "{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("cg-hello-{unique}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            (Rendezvous::from_socket_path(dir.join("h.sock")), Some(dir))
+        }
+        #[cfg(windows)]
+        {
+            (
+                Rendezvous::from_socket_path(format!("codegraph-hello-test-{unique}")),
+                None,
+            )
+        }
+    }
+
+    /// A listener that runs `script` on its first connection, and a client
+    /// connected to it.
+    fn scripted_peer(
+        label: &str,
+        script: impl FnOnce(Stream) + Send + 'static,
+    ) -> (Stream, thread::JoinHandle<()>, Option<std::path::PathBuf>) {
+        let (rendezvous, dir) = scratch_rendezvous(label);
+        let listener = bind(&rendezvous).expect("bind a scratch listener");
+        let peer = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok(stream) => return script(stream),
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let client = connect(&rendezvous).expect("connect to the scratch listener");
+        (client, peer, dir)
+    }
+
+    /// `read_daemon_hello` on a worker, so a reader that never gives up fails
+    /// the test instead of hanging it.
+    fn read_hello_bounded(
+        mut client: Stream,
+    ) -> (Option<anyhow::Result<serde_json::Value>>, Duration, Stream) {
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        thread::spawn(move || {
+            let result = read_daemon_hello(&mut client);
+            let _ = tx.send((result, client));
+        });
+        match rx.recv_timeout(READ_BOUND) {
+            Ok((result, client)) => (Some(result), started.elapsed(), client),
+            Err(_) => panic!(
+                "read_daemon_hello did not return within {READ_BOUND:?}: it waits on a hello \
+                 that never ends"
+            ),
+        }
+    }
+
+    #[test]
+    fn a_hello_that_never_ends_is_given_up_within_its_deadline() {
+        // Unix: one byte without a newline every 300 ms, so every single read
+        // returns inside any per-read timeout. Windows: nothing at all.
+        let (client, peer, dir) = scripted_peer("endless", |stream| {
+            let mut writer = &stream;
+            let until = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < until {
+                if cfg!(unix)
+                    && writer
+                        .write_all(b"x")
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(300));
+            }
+        });
+        let (result, elapsed, client) = read_hello_bounded(client);
+        let result = result.expect("the read returned");
+        assert!(
+            result.is_err(),
+            "a hello that never ends is not a hello: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(DAEMON_HELLO_TIMEOUT_MS + 1500),
+            "the hello read gives up near its deadline, not when the peer stops ({elapsed:?})"
+        );
+        drop(client);
+        let _ = peer.join();
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A daemon may write its hello and close at once, and the hello is still
+    /// there to read. The reader must not need to change the closed socket's
+    /// options first: macOS refuses to set one (EINVAL) once the peer is gone
+    /// (run 46809061884).
+    #[cfg(unix)]
+    #[test]
+    fn a_hello_written_before_the_peer_closed_is_still_read() {
+        let hello = serde_json::json!({ "codegraph": env!("CARGO_PKG_VERSION"), "protocol": 1 });
+        let expected = hello.clone();
+        let (client, peer, dir) = scripted_peer("closed", move |stream| {
+            let mut writer = &stream;
+            let _ = writeln!(writer, "{hello}").and_then(|()| writer.flush());
+        });
+        // The peer has written its hello and closed before the first read.
+        let _ = peer.join();
+        let (result, _, client) = read_hello_bounded(client);
+        let read = result
+            .expect("the read returned")
+            .expect("a hello written before the peer closed is read");
+        assert_eq!(read, expected);
+        drop(client);
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_hello_longer_than_its_cap_is_refused() {
+        // Valid JSON of this build, padded past the cap: only the length is wrong.
+        let hello = serde_json::json!({
+            "codegraph": env!("CARGO_PKG_VERSION"),
+            "protocol": 1,
+            "pad": "x".repeat(MAX_HELLO_LINE_BYTES),
+        });
+        let (client, peer, dir) = scripted_peer("long", move |stream| {
+            let mut writer = &stream;
+            let _ = writeln!(writer, "{hello}").and_then(|()| writer.flush());
+            // Hold the connection open past the client's read.
+            thread::sleep(Duration::from_secs(3));
+        });
+        let (result, _, client) = read_hello_bounded(client);
+        let result = result.expect("the read returned");
+        assert!(
+            result.is_err(),
+            "a hello line longer than {MAX_HELLO_LINE_BYTES} bytes is refused: {result:?}"
+        );
+        drop(client);
+        let _ = peer.join();
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn the_hello_read_leaves_the_bytes_after_it_on_the_stream() {
+        let hello = serde_json::json!({ "codegraph": "0.0.0-any", "protocol": 1 });
+        let (client, peer, dir) = scripted_peer("exact", move |stream| {
+            let mut writer = &stream;
+            // One write: the hello and the next line arrive together.
+            let _ = write!(writer, "{hello}\nnext\n").and_then(|()| writer.flush());
+            thread::sleep(Duration::from_secs(3));
+        });
+        let (result, _, client) = read_hello_bounded(client);
+        let hello_read = result
+            .expect("the read returned")
+            .expect("a whole hello parses");
+        assert_eq!(hello_read["codegraph"], "0.0.0-any");
+        let mut next = [0_u8; 5];
+        (&client)
+            .read_exact(&mut next)
+            .expect("the next line is still on the stream");
+        assert_eq!(&next, b"next\n");
+        drop(client);
+        let _ = peer.join();
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

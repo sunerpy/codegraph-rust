@@ -12,6 +12,7 @@ mod lease_keeper;
 mod lock;
 pub mod mcp_registry;
 mod paths;
+mod peer;
 mod process;
 mod project_service;
 pub mod proxy;
@@ -37,8 +38,9 @@ pub use control::{
 };
 pub use install::{CODEGRAPH_DAEMON_INSTALL_CHECK_MS, InstallIdentity, install_check_interval};
 pub use lease_keeper::{
-    CODEGRAPH_DAEMON_RETRY_MAX_MS, CODEGRAPH_DAEMON_RETRY_MS, DaemonRetryPolicy,
-    SessionLeaseKeeper, keep_session_attached,
+    CODEGRAPH_DAEMON_RETRY_MAX_MS, CODEGRAPH_DAEMON_RETRY_MS, DaemonRetryPolicy, InProcessWriter,
+    READ_ONLY_SESSION_NOTICE, SessionLeaseKeeper, UNPROVEN_RENDEZVOUS_NOTICE,
+    keep_session_attached,
 };
 pub use lock::{
     AcquireResult, DaemonLockInfo, PidRecord, clear_stale_daemon_lock, clear_stale_daemon_socket,
@@ -66,6 +68,12 @@ pub use spawn::{
     spawn_detached_daemon_for_project_service, spawn_detached_http,
 };
 use tracing::{debug, info, warn};
+/// The descriptor of this user's daemon pipe, exported for tests whose
+/// stand-in pipe must pass a client's check like this user's daemon.
+#[cfg(all(windows, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use transport::daemon_pipe_descriptor;
+pub use transport::{ConnectError, is_unproven};
 pub use writer_lock::{
     WriterAcquireResult, WriterLockGuard, WriterLockInfo, clear_stale_writer_lock,
     decode_writer_lock_info, read_writer_lock, try_acquire_writer_lock, writer_lock_held_message,
@@ -73,8 +81,9 @@ pub use writer_lock::{
 };
 
 use crate::lock::{cleanup_owned_lock, cleanup_owned_rendezvous, rewrite_lock_socket_path};
+use crate::peer::PeerCheck;
 use crate::session::{ControlHandle, ShutdownRequest, serve_session_async};
-use crate::transport::{AsyncListener, Rendezvous, bind_tokio, connect};
+use crate::transport::{AsyncListener, AsyncStream, Rendezvous, bind_tokio, connect};
 
 const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -455,20 +464,53 @@ pub fn run_foreground_gated(
     }
 }
 
-/// Whether a daemon could be listening at the recorded rendezvous
-/// `socket_path` now. On Unix that is its socket file existing. On Windows the
-/// record holds a bare pipe name with no file behind it, so only connecting
-/// can tell; the probe's connection is dropped at once and its session ends.
-pub fn rendezvous_accepts(socket_path: &Path) -> bool {
+/// What [`probe_rendezvous`] found at a recorded rendezvous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RendezvousProbe {
+    /// A daemon could be listening there now.
+    Accepts,
+    /// Something listens there that is not proven to run as this user, or that
+    /// kept every pipe instance busy for as long as a client waits (only a
+    /// Windows probe connects, so only a Windows probe finds this).
+    Unproven,
+    /// Nothing listens there.
+    Absent,
+}
+
+/// What listens at the recorded rendezvous `socket_path` now. On Unix that is
+/// its socket file existing. On Windows the record holds a bare pipe name with
+/// no file behind it, so only connecting can tell; the probe checks who
+/// listens before anything else and drops the connection at once, which ends
+/// its session without a byte sent.
+pub fn probe_rendezvous(socket_path: &Path) -> RendezvousProbe {
     #[cfg(unix)]
     {
-        socket_path.exists()
+        if socket_path.exists() {
+            RendezvousProbe::Accepts
+        } else {
+            RendezvousProbe::Absent
+        }
     }
     #[cfg(windows)]
     {
-        !socket_path.as_os_str().is_empty()
-            && connect(&Rendezvous::from_socket_path(socket_path)).is_ok()
+        if socket_path.as_os_str().is_empty() {
+            return RendezvousProbe::Absent;
+        }
+        match connect(&Rendezvous::from_socket_path(socket_path)) {
+            Ok(_) => RendezvousProbe::Accepts,
+            Err(ConnectError::Unproven(reason)) => {
+                tracing::debug!(%reason, "the daemon rendezvous is held by an unproven process");
+                RendezvousProbe::Unproven
+            }
+            Err(ConnectError::Io(_)) => RendezvousProbe::Absent,
+        }
     }
+}
+
+/// Whether a daemon of this user could be listening at the recorded rendezvous
+/// `socket_path` now: [`probe_rendezvous`] found [`RendezvousProbe::Accepts`].
+pub fn rendezvous_accepts(socket_path: &Path) -> bool {
+    probe_rendezvous(socket_path) == RendezvousProbe::Accepts
 }
 
 pub fn attach_to_daemon(socket_path: &Path) -> Result<DaemonClient> {
@@ -676,6 +718,20 @@ struct OwnRendezvous {
     tombstone: PathBuf,
 }
 
+/// Whether the process that connected `stream` is proven to run as this user.
+fn client_is_this_user(stream: &AsyncStream) -> bool {
+    match peer::check_client(stream) {
+        PeerCheck::ThisUser { pid } => {
+            debug!(?pid, "daemon client runs as this user");
+            true
+        }
+        PeerCheck::OtherUser(reason) | PeerCheck::Unknown(reason) => {
+            debug!(%reason, "closing a daemon connection not proven to come from this user");
+            false
+        }
+    }
+}
+
 /// Async accept loop (the fully-async session model). A `tokio::select!` races
 /// `listener.accept()` against a lifecycle-check interval; each accepted
 /// connection is served on a `tokio::spawn`ed [`serve_session_async`] task
@@ -733,6 +789,7 @@ async fn run_accept_loop_async(
     // data-request shared lease.
     let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<ShutdownRequest>();
     let control = ControlHandle::new(&project_identity, control_tx);
+    let hello_identity: Arc<str> = Arc::from(project_identity.as_str());
     let mut pending_shutdown: Option<ShutdownRequest> = None;
 
     // Tick cadence for lifecycle checks: the client-sweep interval clamped to a
@@ -750,9 +807,14 @@ async fn run_accept_loop_async(
         }
         tokio::select! {
             accepted = listener.accept() => match accepted {
+                // Checked before the hello: a client not proven to run as this
+                // user is closed unanswered, and does not count as the first
+                // connection the startup backstop waits for.
+                Ok(stream) if !client_is_this_user(&stream) => drop(stream),
                 Ok(stream) => {
                     first_connection_seen = true;
                     let session_project = project_root.clone();
+                    let session_identity = Arc::clone(&hello_identity);
                     let session_socket = socket_display.clone();
                     let session_registry = registry.clone();
                     let run_mcp = options.run_mcp;
@@ -764,6 +826,7 @@ async fn run_accept_loop_async(
                         if let Err(err) = serve_session_async(
                             stream,
                             session_project,
+                            session_identity,
                             session_socket,
                             session_registry,
                             run_mcp,

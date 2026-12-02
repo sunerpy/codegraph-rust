@@ -606,6 +606,31 @@ in every request's `_meta`; the proxy forwards its `tools/list`, like every
 other request, and the daemon's handler answers it with
 `resultType: "complete"`.
 
+A session attaches only to a daemon it can prove: one that runs as the same
+operating-system user, read from the connection's peer credentials (the pipe's
+owner on Windows), and whose hello names this project's identity. A daemon of
+the session's own version whose hello names no project predates that check and
+counts as an older release. Only a stdio session that finds such a daemon
+already running for the project it resolved at startup replaces it; an explicit
+`projectPath` call leaves it running (see below). On Windows a daemon of
+v0.56.2 or earlier that runs elevated leaves its pipe to the Administrators
+group, so until that daemon exits a session cannot prove it: the session does
+not replace it and serves in-process, as below. A daemon in
+turn serves only clients of its own user. When the process at the project's
+rendezvous is not proven, the session sends it nothing, leaves the rendezvous
+and its record in place, neither polls it nor starts a daemon to compete for
+it, and serves in-process. stderr says so:
+`[CodeGraph MCP] The process at this project's daemon rendezvous is not proven to run as this user for this project; serving in-process.`
+If the project's writer slot is free, no process of this user is writing the
+index, so the session takes the slot and runs the watcher and catch-up itself.
+If the slot is taken, most likely by this user's own daemon, the session serves
+reads without auto-sync and says so on stderr
+(`Serving reads in-process without auto-sync: …`). A cold-start session decides
+the same way the first time its lease connection meets an unproven rendezvous,
+trying the writer slot up to three times on its retry backoff, since the
+daemon it just started holds the slot until its bind fails. The checks are in
+[`architecture.md`](architecture.md#daemon-and-watch-lifecycle).
+
 The daemon runs a file watcher (`codegraph-watch`) that live-reindexes changed
 files. Events are debounced (default ~2 s; tunable via
 `CODEGRAPH_WATCH_DEBOUNCE_MS`) so a burst of saves triggers one incremental
@@ -703,7 +728,16 @@ the other keeps live sync active. Each session retains at most 32 explicit
 projects. A retained service is re-checked on every call: if its daemon has
 exited, or the project's index was removed or re-created since the service
 attached, the stale connection is released and the next call attaches and
-catches up again instead of answering without live synchronization. This never
+catches up again instead of answering without live synchronization. When the
+rendezvous of an explicit project is not proven (see above), its calls are
+answered directly without live services for the rest of the session (on
+Streamable HTTP, until the server exits), and no daemon is started or attached
+for that project again in the meantime. When an explicit project's daemon is
+another build (another version or protocol, or the server's own version with a
+hello that names no project), it is neither attached nor replaced: until that
+daemon exits, every call with that `projectPath` returns the `isError` result
+`Failed to prepare live synchronization for <project>: shared daemon at <rendezvous> has an incompatible version/protocol: <hello>`
+instead of its answer. This never
 creates an index, selects a default, or eagerly watches all discovered
 children. `CODEGRAPH_NO_DAEMON=1` explicitly opts out of this lazy daemon-backed
 lifecycle; `--no-watch` still permits the first catch-up but disables later

@@ -9,6 +9,13 @@
 //! index was re-created) it starts or re-attaches a daemon with backoff:
 //! `CODEGRAPH_DAEMON_RETRY_MS` (default 5000, `0` disables retrying), doubling
 //! up to `CODEGRAPH_DAEMON_RETRY_MAX_MS` (default 300000).
+//!
+//! A rendezvous whose process is not proven to be this user's daemon for the
+//! project is never attached again: the keeper instead asks the session to
+//! take the writer slot in-process, at most [`IN_PROCESS_WRITER_TRIES`] times
+//! on the same backoff (a daemon just spawned holds the slot until it fails to
+//! bind and exits), and the session serves reads without auto-sync if it never
+//! gets the slot.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -33,6 +40,29 @@ pub const CODEGRAPH_DAEMON_RETRY_MAX_MS: &str = "CODEGRAPH_DAEMON_RETRY_MAX_MS";
 
 const DEFAULT_DAEMON_RETRY_MS: u64 = 5_000;
 const DEFAULT_DAEMON_RETRY_MAX_MS: u64 = 300_000;
+
+/// How many times a session whose daemon rendezvous is unproven tries to take
+/// the writer slot itself.
+pub const IN_PROCESS_WRITER_TRIES: u32 = 3;
+
+/// The stderr notice of a session that serves reads while another process owns
+/// the project's writer slot (upstream's `readOnlyFallback`).
+pub const READ_ONLY_SESSION_NOTICE: &str = "Serving reads in-process without auto-sync";
+
+/// The stderr line of a session that does not attach because the process at
+/// its project's daemon rendezvous is not proven to be this user's daemon for
+/// the project.
+pub const UNPROVEN_RENDEZVOUS_NOTICE: &str = "The process at this project's daemon rendezvous is \
+     not proven to run as this user for this project; serving in-process.";
+
+/// What a session's attempt to take the writer slot in-process came to.
+pub enum InProcessWriter {
+    /// This process took the writer slot and runs the project's watcher and
+    /// catch-up; the value holds them until the session ends.
+    Started(Box<dyn Send>),
+    /// The slot stays with another process, for the reason given.
+    NotTaken(String),
+}
 
 /// How often a held lease is checked for liveness. The check reads the daemon's
 /// pid record and stats the index database, so it is cheap.
@@ -116,10 +146,16 @@ pub struct SessionLeaseKeeper {
 
 /// Keep this session attached to the daemon it has just spawned for
 /// `project_root`, and start or re-attach one with backoff whenever the lease
-/// is lost. The work runs on a background thread; the returned keeper must stay
-/// alive for the session.
+/// is lost. Once the rendezvous turns out unproven, `in_process` is asked
+/// instead, up to [`IN_PROCESS_WRITER_TRIES`] times, to take the writer slot
+/// for this process. The work runs on a background thread; the returned keeper
+/// must stay alive for the session, and it holds what `in_process` started.
 #[must_use]
-pub fn keep_session_attached(project_root: PathBuf, no_watch: bool) -> SessionLeaseKeeper {
+pub fn keep_session_attached(
+    project_root: PathBuf,
+    no_watch: bool,
+    in_process: impl FnMut() -> InProcessWriter + Send + 'static,
+) -> SessionLeaseKeeper {
     let (stop, stopped) = mpsc::channel::<()>();
     let policy = DaemonRetryPolicy::from_env();
     // The install this session runs. Once it is replaced or removed, the
@@ -142,6 +178,7 @@ pub fn keep_session_attached(project_root: PathBuf, no_watch: bool) -> SessionLe
                 ProjectDaemonLease::is_live,
                 |delay| wait_unless_stopped(&stopped, delay),
                 || own_install_unchanged(install.as_ref()),
+                in_process,
             );
         });
     if let Err(error) = spawned {
@@ -174,8 +211,9 @@ fn wait_unless_stopped(stopped: &mpsc::Receiver<()>, delay: Duration) -> bool {
 
 /// The keeper loop, with every effect injected so the backoff is unit-testable:
 /// `attach` acquires a lease, `is_live` checks a held one, `wait` sleeps for
-/// the given delay and returns `false` when the keeper should stop, and
-/// `may_retry` is asked before every retry.
+/// the given delay and returns `false` when the keeper should stop,
+/// `may_retry` is asked before every retry, and `in_process` takes the writer
+/// slot once the rendezvous is unproven.
 fn run_keeper<L>(
     policy: DaemonRetryPolicy,
     liveness_poll: Duration,
@@ -183,6 +221,7 @@ fn run_keeper<L>(
     is_live: impl Fn(&L) -> bool,
     mut wait: impl FnMut(Duration) -> bool,
     mut may_retry: impl FnMut() -> bool,
+    in_process: impl FnMut() -> InProcessWriter,
 ) {
     let mut mode = Attach::JustSpawned;
     let mut delay = policy.base;
@@ -209,6 +248,14 @@ fn run_keeper<L>(
                     info!("shared daemon lease lost; retrying is disabled");
                 }
             }
+            // Asking again will not change who listens there, and nothing may
+            // be sent to it or started against it: serve in-process instead.
+            Err(error) if crate::is_unproven(&error) => {
+                info!(?mode, error = %format!("{error:#}"), "the daemon rendezvous is unproven");
+                // stdout carries JSON-RPC only; MCP hosts log stderr.
+                eprintln!("[CodeGraph MCP] {UNPROVEN_RENDEZVOUS_NOTICE}");
+                return run_in_process(policy, liveness_poll, wait, may_retry, in_process);
+            }
             Err(error) => {
                 debug!(?mode, error = %format!("{error:#}"), "no shared daemon lease");
             }
@@ -218,6 +265,42 @@ fn run_keeper<L>(
         }
         delay = policy.next(delay);
         mode = Attach::StartIfAbsent;
+    }
+}
+
+/// Take the writer slot for this process, at most [`IN_PROCESS_WRITER_TRIES`]
+/// times on the keeper's backoff, and hold what that started until the keeper
+/// stops; a slot that stays taken leaves the session read-only, which it says
+/// once.
+fn run_in_process(
+    policy: DaemonRetryPolicy,
+    liveness_poll: Duration,
+    mut wait: impl FnMut(Duration) -> bool,
+    mut may_retry: impl FnMut() -> bool,
+    mut in_process: impl FnMut() -> InProcessWriter,
+) {
+    let mut delay = policy.base;
+    for attempt in 1..=IN_PROCESS_WRITER_TRIES {
+        match in_process() {
+            InProcessWriter::Started(held) => {
+                info!(attempt, "took the project's writer slot in-process");
+                while wait(liveness_poll) {}
+                drop(held);
+                return;
+            }
+            InProcessWriter::NotTaken(reason) if attempt == IN_PROCESS_WRITER_TRIES => {
+                info!(%reason, "the writer slot stayed taken; the session serves reads only");
+                eprintln!("[CodeGraph MCP] {READ_ONLY_SESSION_NOTICE}: {reason}.");
+                return;
+            }
+            InProcessWriter::NotTaken(reason) => {
+                debug!(attempt, %reason, "the writer slot is taken");
+            }
+        }
+        if !wait(delay) || !may_retry() {
+            return;
+        }
+        delay = policy.next(delay);
     }
 }
 
@@ -244,6 +327,11 @@ mod tests {
         polls_left: Cell<u32>,
         max_waits: usize,
         may_retry: Cell<bool>,
+        /// Whether a failed attach found an unproven rendezvous.
+        unproven: Cell<bool>,
+        /// Scripted in-process writer tries: `true` takes the slot.
+        writer: RefCell<Vec<bool>>,
+        writer_tries: Cell<u32>,
     }
 
     impl Script {
@@ -255,7 +343,16 @@ mod tests {
                 polls_left: Cell::new(0),
                 max_waits,
                 may_retry: Cell::new(true),
+                unproven: Cell::new(false),
+                writer: RefCell::new(Vec::new()),
+                writer_tries: Cell::new(0),
             }
+        }
+
+        fn unproven_then_writer(mut self, tries: Vec<bool>) -> Self {
+            self.unproven = Cell::new(true);
+            self.writer = RefCell::new(tries.into_iter().rev().collect());
+            self
         }
 
         fn run(&self, policy: DaemonRetryPolicy) {
@@ -269,6 +366,10 @@ mod tests {
                             self.polls_left.set(live_polls);
                             Ok(())
                         }
+                        Some(None) | None if self.unproven.get() => Err(anyhow::Error::new(
+                            crate::ConnectError::Unproven("another user".to_string()),
+                        )
+                        .context("connecting to daemon socket")),
                         Some(None) | None => Err(anyhow!("no daemon")),
                     }
                 },
@@ -283,6 +384,14 @@ mod tests {
                     waits.len() < self.max_waits
                 },
                 || self.may_retry.get(),
+                || {
+                    self.writer_tries.set(self.writer_tries.get() + 1);
+                    if self.writer.borrow_mut().pop() == Some(true) {
+                        InProcessWriter::Started(Box::new(()))
+                    } else {
+                        InProcessWriter::NotTaken("held by the daemon".to_string())
+                    }
+                },
             );
         }
 
@@ -371,6 +480,54 @@ mod tests {
         script.run(DaemonRetryPolicy::from_millis(5_000, 300_000));
         assert_eq!(*script.modes.borrow(), [Attach::JustSpawned]);
         assert_eq!(*script.waits.borrow(), [ms(5_000)]);
+    }
+
+    #[test]
+    fn an_unproven_rendezvous_is_not_attached_again_and_the_slot_is_taken_in_process() {
+        // The second try takes the slot; the keeper then only holds it.
+        let script = Script::new(vec![None, Some(9)], 6).unproven_then_writer(vec![false, true]);
+        script.run(DaemonRetryPolicy::from_millis(5_000, 300_000));
+        assert_eq!(*script.modes.borrow(), [Attach::JustSpawned]);
+        assert_eq!(script.writer_tries.get(), 2);
+        assert_eq!(
+            *script.waits.borrow(),
+            [ms(5_000), POLL, POLL, POLL, POLL, POLL]
+        );
+    }
+
+    #[test]
+    fn an_unproven_rendezvous_tries_the_writer_slot_three_times_on_the_backoff() {
+        let script =
+            Script::new(vec![None], 10).unproven_then_writer(vec![false, false, false, true]);
+        script.run(DaemonRetryPolicy::from_millis(5_000, 300_000));
+        assert_eq!(*script.modes.borrow(), [Attach::JustSpawned]);
+        assert_eq!(script.writer_tries.get(), IN_PROCESS_WRITER_TRIES);
+        assert_eq!(*script.waits.borrow(), [ms(5_000), ms(10_000)]);
+    }
+
+    #[test]
+    fn an_unproven_rendezvous_after_a_lost_lease_is_handled_alike() {
+        let script = Script::new(vec![Some(1), None], 10).unproven_then_writer(vec![true]);
+        script.run(DaemonRetryPolicy::from_millis(5_000, 300_000));
+        assert_eq!(
+            *script.modes.borrow(),
+            [Attach::JustSpawned, Attach::StartIfAbsent]
+        );
+        assert_eq!(script.writer_tries.get(), 1);
+    }
+
+    #[test]
+    fn unproven_is_told_apart_from_other_attach_failures() {
+        let unproven = anyhow::Error::new(crate::ConnectError::Unproven("x".to_string()))
+            .context("connecting")
+            .context("retaining");
+        assert!(crate::is_unproven(&unproven));
+        let refused = anyhow::Error::new(crate::ConnectError::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        )))
+        .context("connecting");
+        assert!(!crate::is_unproven(&refused));
+        assert!(!crate::is_unproven(&anyhow!("no daemon")));
     }
 
     #[test]

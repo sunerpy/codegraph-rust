@@ -4,6 +4,8 @@
 //! Both arms are wired: unix binds a `.sock` filesystem path via
 //! `GenericFilePath`; windows binds a bare `codegraph-<hash16>` namespaced
 //! name via `GenericNamespaced` (interprocess prepends `\\.\pipe\` itself).
+//! A Windows client opens the pipe itself, at the identification level (see
+//! [`connect_unchecked`]).
 
 use std::io;
 #[cfg(unix)]
@@ -13,11 +15,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use interprocess::local_socket::ListenerNonblockingMode;
 use interprocess::local_socket::ListenerOptions;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use interprocess::local_socket::traits::Listener as _;
+#[cfg(unix)]
 use interprocess::local_socket::traits::Stream as _;
 #[cfg(unix)]
 use interprocess::local_socket::{GenericFilePath, ToFsName};
@@ -25,7 +28,9 @@ use interprocess::local_socket::{GenericFilePath, ToFsName};
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-#[cfg(all(test, unix))]
+use crate::peer::{self, PeerCheck};
+
+#[cfg(test)]
 pub use interprocess::local_socket::Listener;
 pub use interprocess::local_socket::Stream;
 
@@ -177,13 +182,24 @@ impl Rendezvous {
     // name avoids double-prefixing (plan decision #8/#9).
     #[cfg(windows)]
     fn name(&self) -> io::Result<interprocess::local_socket::Name<'_>> {
-        let bare = self.socket_path.to_str().ok_or_else(|| {
+        self.bare_pipe_name()?.to_ns_name::<GenericNamespaced>()
+    }
+
+    /// The full path of the Windows pipe, `\\.\pipe\<bare name>`: the path
+    /// interprocess derives from [`Self::name`], for the client's own open.
+    #[cfg(windows)]
+    fn pipe_path(&self) -> io::Result<String> {
+        Ok(format!(r"\\.\pipe\{}", self.bare_pipe_name()?))
+    }
+
+    #[cfg(windows)]
+    fn bare_pipe_name(&self) -> io::Result<&str> {
+        self.socket_path.to_str().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "daemon pipe name is not valid UTF-8",
             )
-        })?;
-        bare.to_ns_name::<GenericNamespaced>()
+        })
     }
 
     #[cfg(unix)]
@@ -247,26 +263,285 @@ fn nonblocking_stream_socket() -> io::Result<rustix::fd::OwnedFd> {
     Ok(socket)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub fn bind(rendezvous: &Rendezvous) -> io::Result<Listener> {
-    let listener = ListenerOptions::new()
-        .name(rendezvous.name()?)
-        .create_sync()?;
+    let listener = listener_options(rendezvous)?.create_sync()?;
+    #[cfg(unix)]
+    make_private(rendezvous)?;
     listener.set_nonblocking(ListenerNonblockingMode::Accept)?;
     Ok(listener)
 }
 
-pub fn connect(rendezvous: &Rendezvous) -> io::Result<Stream> {
+/// Options for a daemon listener at `rendezvous`. On Windows the pipe carries a
+/// descriptor that only this user passes: owner this user, and a protected DACL
+/// with one entry allowing this user. The owner is named because a process
+/// with elevated rights would otherwise give the pipe to the Administrators
+/// group, and a client refuses a pipe another account owns.
+fn listener_options(rendezvous: &Rendezvous) -> io::Result<ListenerOptions<'_>> {
+    let options = ListenerOptions::new().name(rendezvous.name()?);
+    #[cfg(windows)]
+    let options = {
+        use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
+        options.security_descriptor(this_user_only()?)
+    };
+    Ok(options)
+}
+
+/// The SDDL of a descriptor that admits only `sid`.
+#[cfg(windows)]
+fn this_user_only_sddl(sid: &str) -> String {
+    format!("O:{sid}D:P(A;;GA;;;{sid})")
+}
+
+#[cfg(windows)]
+fn this_user_only() -> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor>
+{
+    let sddl = widestring::U16CString::from_str(this_user_only_sddl(&peer::this_user_sid()?))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&sddl)
+}
+
+/// The descriptor a daemon of this user gives its pipe, for a test's stand-in
+/// that a client should check as it checks this user's daemon. Only in a
+/// `test-hooks` build.
+#[cfg(all(windows, feature = "test-hooks"))]
+pub fn daemon_pipe_descriptor()
+-> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    this_user_only()
+}
+
+/// Give the socket just bound at `rendezvous` to this user alone (0600). Until
+/// this runs the mode follows the umask; the daemon's check of each client
+/// covers that window.
+#[cfg(unix)]
+fn make_private(rendezvous: &Rendezvous) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::set_permissions(
+        &rendezvous.socket_path,
+        std::fs::Permissions::from_mode(0o600),
+    )
+}
+
+/// Why [`connect`] handed back no stream.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// Nothing accepted a connection at the rendezvous.
+    Io(io::Error),
+    /// Something holds the rendezvous, but is not proven to be this user's
+    /// daemon for this project: the operating system does not show it running
+    /// as this user (the connection was closed without reading or writing a
+    /// byte), its hello names another project (nothing was written to it), or
+    /// the connect timed out, so nobody could be asked (on Windows, every
+    /// instance of the pipe stayed busy for the whole wait a client allows).
+    Unproven(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::Unproven(reason) => write!(
+                f,
+                "the process at the daemon rendezvous is not proven to be this user's daemon for \
+                 this project: {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => error.source(),
+            Self::Unproven(_) => None,
+        }
+    }
+}
+
+/// Whether `error`, or any error it wraps, is [`ConnectError::Unproven`]: the
+/// attach failed because the process at the rendezvous is not proven to be
+/// this user's daemon for this project, which asking again is not expected to
+/// change.
+#[must_use]
+pub fn is_unproven(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ConnectError>(),
+            Some(ConnectError::Unproven(_))
+        )
+    })
+}
+
+/// Connect to the daemon at `rendezvous`, and keep the connection only if the
+/// listener runs as this user. Every attach goes through here, so no hello is
+/// read from, and no byte written to, a listener of another user. A connect
+/// that times out is unproven too: on Windows, one to a pipe whose every
+/// instance stays busy for the two seconds a client waits (`BUSY_PIPE_WAIT`).
+pub fn connect(rendezvous: &Rendezvous) -> Result<Stream, ConnectError> {
+    let stream = connect_unchecked(rendezvous).map_err(unconnected)?;
+    match peer::check_listener(&stream) {
+        PeerCheck::ThisUser { pid } => {
+            tracing::debug!(?pid, "the daemon rendezvous listener runs as this user");
+            Ok(stream)
+        }
+        PeerCheck::OtherUser(reason) | PeerCheck::Unknown(reason) => {
+            Err(ConnectError::Unproven(reason))
+        }
+    }
+}
+
+/// Why a connect that made no connection failed. One that timed out found the
+/// rendezvous held, but nothing there let this client in within the wait it
+/// allows (on Windows, every instance of the pipe stayed busy), so nobody could
+/// be asked who listens: that is unproven, not a rendezvous where nothing
+/// listens.
+fn unconnected(error: io::Error) -> ConnectError {
+    if error.kind() == io::ErrorKind::TimedOut {
+        ConnectError::Unproven(error.to_string())
+    } else {
+        ConnectError::Io(error)
+    }
+}
+
+/// Connect without asking who listens. Only [`connect`] and tests use it.
+#[cfg(unix)]
+pub(crate) fn connect_unchecked(rendezvous: &Rendezvous) -> io::Result<Stream> {
     Stream::connect(rendezvous.name()?)
 }
 
-/// Bind the async (tokio) daemon listener at `rendezvous`. Mirrors [`bind`] but
-/// produces an [`AsyncListener`] whose `accept().await` yields async streams for
-/// the tokio accept loop. Must be called inside a tokio runtime context.
+/// Connect without asking who listens. Only [`connect`] and tests use it.
+///
+/// The pipe is opened here rather than by interprocess, whose open asks for no
+/// impersonation level and so lets whoever listens at the name act as this
+/// user (`SecurityImpersonation`) before [`connect`] can check who it is. This
+/// open allows identification only: a listener may learn which user connected
+/// but cannot act as that user. It follows interprocess's `Stream::connect` in
+/// read and write access, a byte-mode overlapped handle and blocking, but not
+/// in how long it waits on a busy pipe. interprocess waits for a free instance
+/// with no time limit, so a process that keeps every instance of the pipe taken
+/// would hold the client there for good. This open waits [`BUSY_PIPE_WAIT`] in
+/// all and then fails with [`io::ErrorKind::TimedOut`], which [`connect`]
+/// counts as unproven.
+#[cfg(windows)]
+pub(crate) fn connect_unchecked(rendezvous: &Rendezvous) -> io::Result<Stream> {
+    let path = widestring::U16CString::from_str(rendezvous.pipe_path()?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let handle = pipe_client::open(&path)?;
+    let pipe = interprocess::os::windows::named_pipe::local_socket::Stream::try_from(handle)
+        .map_err(io::Error::from)?;
+    // Nothing was written, so dropping the stream need not wait for the
+    // listener to read; interprocess's own client starts in the same state.
+    pipe.inner().assume_flushed();
+    Ok(Stream::from(pipe))
+}
+
+/// How long, in all, a Windows client waits for a free instance while every
+/// instance of a daemon pipe is busy, on the monotonic clock. A daemon of this
+/// user creates its next instance as soon as it accepts a client, so its pipe
+/// is busy for moments; a pipe still busy after this long is held by a process
+/// that lets nobody in, and may stay so for good. The limit equals the one on
+/// the daemon's hello
+/// ([`DAEMON_HELLO_TIMEOUT_MS`](crate::session::DAEMON_HELLO_TIMEOUT_MS)):
+/// both waits stand between a warm session and its first answer to its MCP
+/// host, and neither should hold the session longer than the other.
+#[cfg(windows)]
+const BUSY_PIPE_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(crate::session::DAEMON_HELLO_TIMEOUT_MS);
+
+/// The `WaitNamedPipeW` time-out, in milliseconds, for the `remaining` part of
+/// a busy-pipe wait. Never 0: that is `NMPWAIT_USE_DEFAULT_WAIT`, the default
+/// the pipe's creator set, which whoever holds the name chooses. Never
+/// `u32::MAX` either: that is `NMPWAIT_WAIT_FOREVER`.
+#[cfg(any(windows, test))]
+fn pipe_wait_millis(remaining: std::time::Duration) -> u32 {
+    const LONGEST: u32 = u32::MAX - 1;
+    u32::try_from(remaining.as_millis()).map_or(LONGEST, |millis| millis.clamp(1, LONGEST))
+}
+
+/// The client open of a daemon pipe, at the identification level.
+#[cfg(windows)]
+mod pipe_client {
+    use std::io;
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use std::ptr::null_mut;
+    use std::time::Instant;
+
+    use widestring::U16CStr;
+    use windows_sys::Win32::Foundation::{
+        ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, FALSE, GENERIC_READ, GENERIC_WRITE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    };
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    use super::{BUSY_PIPE_WAIT, pipe_wait_millis};
+
+    /// Overlapped, as interprocess's streams expect, and naming the
+    /// impersonation level a listener may use: identification.
+    const FLAGS: u32 = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+
+    /// Open the client end of the pipe at `path`. While every instance is
+    /// busy, wait for one to be free and try again, until [`BUSY_PIPE_WAIT`]
+    /// has passed since the call; then fail with [`io::ErrorKind::TimedOut`].
+    pub(super) fn open(path: &U16CStr) -> io::Result<OwnedHandle> {
+        let deadline = Instant::now() + BUSY_PIPE_WAIT;
+        loop {
+            // SAFETY: an FFI call; `path` is NUL-terminated and outlives it.
+            let raw = unsafe {
+                CreateFileW(
+                    path.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    null_mut(),
+                    OPEN_EXISTING,
+                    FLAGS,
+                    null_mut(),
+                )
+            };
+            if raw != INVALID_HANDLE_VALUE {
+                // SAFETY: `CreateFileW` succeeded, so `raw` is a handle nobody else owns.
+                return Ok(unsafe { OwnedHandle::from_raw_handle(raw) });
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
+                return Err(error);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "every instance of the pipe stayed busy for {} ms",
+                        BUSY_PIPE_WAIT.as_millis()
+                    ),
+                ));
+            }
+            // SAFETY: an FFI call; `path` is NUL-terminated and outlives it.
+            if unsafe { WaitNamedPipeW(path.as_ptr(), pipe_wait_millis(remaining)) } == FALSE {
+                let error = io::Error::last_os_error();
+                // A wait that ran out leaves the decision to the deadline above.
+                if error.raw_os_error() != Some(ERROR_SEM_TIMEOUT as i32) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+/// Bind the async (tokio) daemon listener at `rendezvous`, admitting only this
+/// user: a 0600 socket on Unix, a pipe only this user may open on Windows. The
+/// listener yields async streams for the tokio accept loop. Must be called
+/// inside a tokio runtime context. A socket whose mode cannot be set is not
+/// kept: dropping the listener removes it.
 pub fn bind_tokio(rendezvous: &Rendezvous) -> io::Result<AsyncListener> {
-    ListenerOptions::new()
-        .name(rendezvous.name()?)
-        .create_tokio()
+    let listener = listener_options(rendezvous)?.create_tokio()?;
+    #[cfg(unix)]
+    make_private(rendezvous)?;
+    Ok(listener)
 }
 
 #[cfg(all(test, unix))]
@@ -313,5 +588,433 @@ mod tests {
         assert!(!dead_socket_entry(&file), "a regular file is not a socket");
         assert!(!dead_socket_entry(&dir.join("missing.sock")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon socket admits only this user once bound: another user who can
+    /// reach its directory (the shared tmp fallback) cannot connect to it.
+    #[tokio::test]
+    async fn a_bound_daemon_socket_is_private_to_this_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = scratch("private");
+        let socket = dir.join("d.sock");
+        let listener = bind_tokio(&Rendezvous::from_socket_path(&socket)).unwrap();
+        let mode = std::fs::symlink_metadata(&socket)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600, "the bound socket's mode is {mode:o}");
+    }
+}
+
+/// The rules a Windows client follows on a busy pipe, as plain values, so they
+/// are checked on every platform.
+#[cfg(test)]
+mod busy_pipe_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A connect that timed out is unproven, like a listener of another user,
+    /// and never "nothing listens", which a session would heal and retry.
+    #[test]
+    fn a_connect_that_timed_out_is_unproven() {
+        let busy = io::Error::new(
+            io::ErrorKind::TimedOut,
+            "every instance of the pipe stayed busy for 2000 ms",
+        );
+        assert!(
+            matches!(unconnected(busy), ConnectError::Unproven(reason) if reason.contains("busy")),
+            "a timed-out connect is unproven, with its reason"
+        );
+        let wrapped = anyhow::Error::new(unconnected(io::Error::from(io::ErrorKind::TimedOut)))
+            .context("connecting to daemon socket");
+        assert!(is_unproven(&wrapped), "callers see it through context");
+        assert!(
+            matches!(
+                unconnected(io::Error::from(io::ErrorKind::NotFound)),
+                ConnectError::Io(_)
+            ),
+            "a pipe that is not there stays a plain connect error"
+        );
+    }
+
+    /// Each wait on a busy pipe is a real, finite time-out: at least 1 ms,
+    /// since 0 asks for the default the pipe's creator set, and never the
+    /// value that waits forever, however much of the limit is left.
+    #[test]
+    fn a_busy_pipe_wait_is_never_the_creators_default_nor_endless() {
+        assert_eq!(pipe_wait_millis(Duration::ZERO), 1);
+        assert_eq!(pipe_wait_millis(Duration::from_micros(999)), 1);
+        assert_eq!(pipe_wait_millis(Duration::from_millis(1)), 1);
+        assert_eq!(pipe_wait_millis(Duration::from_millis(1999)), 1999);
+        assert_eq!(
+            pipe_wait_millis(Duration::from_millis(u64::from(u32::MAX))),
+            u32::MAX - 1
+        );
+        assert_eq!(pipe_wait_millis(Duration::MAX), u32::MAX - 1);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FALSE, HANDLE, LocalFree, TRUE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf,
+        SE_DACL_PROTECTED, SECURITY_IMPERSONATION_LEVEL, SecurityIdentification, TOKEN_QUERY,
+        TokenImpersonationLevel,
+    };
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+    use super::*;
+
+    /// `ACCESS_ALLOWED_ACE_TYPE` (winnt.h), which windows-sys keeps behind a
+    /// feature this crate does not otherwise need.
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    fn scratch_pipe(label: &str) -> Rendezvous {
+        Rendezvous::from_socket_path(format!(
+            "codegraph-transport-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// What the pipe behind a connected client says about who may use it.
+    struct PipeSecurity {
+        sddl: String,
+        owner: String,
+        protected: bool,
+        /// Each DACL entry: its type and the SID it names.
+        entries: Vec<(u8, String)>,
+    }
+
+    fn pipe_security(client: &Stream) -> PipeSecurity {
+        let Stream::NamedPipe(pipe) = client;
+        let handle = pipe.as_handle().as_raw_handle();
+        let mut owner: PSID = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let wanted = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        // SAFETY: an FFI call; on success `descriptor` is a LocalAlloc block
+        // that `owner` and `dacl` point into, freed at the end.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                wanted,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS, "GetSecurityInfo on the pipe");
+
+        let mut text: windows_sys::core::PWSTR = null_mut();
+        // SAFETY: `descriptor` is valid; on success `text` is a LocalAlloc string.
+        let converted = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                wanted,
+                &mut text,
+                null_mut(),
+            )
+        };
+        assert_ne!(converted, FALSE, "the pipe's descriptor converts to SDDL");
+        // SAFETY: the conversion wrote a NUL-terminated string.
+        let sddl = unsafe { widestring::U16CStr::from_ptr_str(text) }.to_string_lossy();
+        // SAFETY: `text` came from the conversion and is freed once.
+        unsafe { LocalFree(text.cast()) };
+
+        assert!(!owner.is_null(), "the pipe has an owner: {sddl}");
+        // SAFETY: `owner` points into `descriptor`, still alive.
+        let owner_sid = unsafe { peer::sid_string(owner) }.expect("the owner SID as a string");
+
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: `descriptor` is valid; both outputs are plain integers.
+        let read = unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+        assert_ne!(read, FALSE, "the descriptor's control bits");
+
+        assert!(!dacl.is_null(), "the pipe has a DACL: {sddl}");
+        let mut size = ACL_SIZE_INFORMATION::default();
+        // SAFETY: `dacl` points into `descriptor`; `size` is the requested class.
+        let sized = unsafe {
+            GetAclInformation(
+                dacl,
+                (&raw mut size).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        assert_ne!(sized, FALSE, "the DACL's size");
+        let entries = (0..size.AceCount)
+            .map(|index| {
+                let mut ace: *mut std::ffi::c_void = null_mut();
+                // SAFETY: `index` is below the DACL's entry count.
+                let got = unsafe { GetAce(dacl, index, &mut ace) };
+                assert_ne!(got, FALSE, "DACL entry {index}");
+                let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+                // SAFETY: every ACE starts with an `ACE_HEADER`.
+                let kind = unsafe { (*ace).Header.AceType };
+                let sid = if kind == ACCESS_ALLOWED_ACE_TYPE {
+                    // SAFETY: an allowed ACE's SID starts at `SidStart`.
+                    unsafe { peer::sid_string((&raw mut (*ace).SidStart).cast()) }
+                        .expect("the entry's SID as a string")
+                } else {
+                    String::new()
+                };
+                (kind, sid)
+            })
+            .collect();
+        // SAFETY: `descriptor` came from `GetSecurityInfo` and is freed once.
+        unsafe { LocalFree(descriptor) };
+        PipeSecurity {
+            sddl,
+            owner: owner_sid,
+            protected: control & SE_DACL_PROTECTED != 0,
+            entries,
+        }
+    }
+
+    /// The daemon pipe names this user as its owner and allows this user
+    /// alone, through a protected DACL nothing inherited can widen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_daemon_pipe_admits_only_this_user() {
+        let rendezvous = scratch_pipe("admits");
+        let listener = bind_tokio(&rendezvous).expect("bind the daemon pipe");
+        let client = {
+            let rendezvous = rendezvous.clone();
+            tokio::task::spawn_blocking(move || connect_unchecked(&rendezvous))
+        }
+        .await
+        .expect("the connecting task finishes")
+        .expect("this user connects to the daemon pipe");
+        let security = pipe_security(&client);
+        drop(client);
+        drop(listener);
+
+        let me = peer::this_user_sid().expect("this user's SID");
+        let sddl = &security.sddl;
+        assert_eq!(security.owner, me, "the pipe's owner is this user: {sddl}");
+        assert!(security.protected, "the pipe's DACL is protected: {sddl}");
+        assert_eq!(
+            security.entries,
+            vec![(ACCESS_ALLOWED_ACE_TYPE, me)],
+            "the pipe's DACL allows this user and nobody else: {sddl}"
+        );
+    }
+
+    /// While a daemon listens at a pipe name, a second listener cannot bind it:
+    /// the first instance's `FILE_FLAG_FIRST_PIPE_INSTANCE` reserves the name,
+    /// so whoever binds first, a squatter or this user's daemon, keeps it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_listener_cannot_take_a_bound_pipe_name() {
+        let rendezvous = scratch_pipe("second");
+        let first = bind_tokio(&rendezvous).expect("bind the daemon pipe");
+        let second = bind_tokio(&rendezvous);
+        drop(first);
+        assert!(
+            second.is_err(),
+            "a second listener bound a pipe name already in use"
+        );
+    }
+
+    /// The level at which the listener behind `server` may act as its client:
+    /// the listener impersonates the client on this thread, reads the level
+    /// of the token it was given, and reverts before returning.
+    fn impersonation_level_of_client(server: &AsyncStream) -> SECURITY_IMPERSONATION_LEVEL {
+        let AsyncStream::NamedPipe(pipe) = server;
+        let handle = pipe.as_handle().as_raw_handle();
+        // SAFETY: an FFI call on the live server end of a connected pipe.
+        let impersonating = unsafe { ImpersonateNamedPipeClient(handle) };
+        assert_ne!(
+            impersonating,
+            FALSE,
+            "the listener impersonates its client: {}",
+            io::Error::last_os_error()
+        );
+        let mut raw: HANDLE = null_mut();
+        // SAFETY: an FFI call that writes a token handle on success. Opening
+        // as self works at every level, Identification included.
+        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &mut raw) };
+        let open_error = io::Error::last_os_error();
+        // SAFETY: undoes the impersonation above, on the same thread.
+        let reverted = unsafe { RevertToSelf() };
+        assert_ne!(reverted, FALSE, "the listener reverts to itself");
+        assert_ne!(opened, FALSE, "open the impersonation token: {open_error}");
+        // SAFETY: `OpenThreadToken` succeeded, so `raw` is a handle nobody else owns.
+        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut level: SECURITY_IMPERSONATION_LEVEL = -1;
+        let mut length = 0u32;
+        // SAFETY: `level` is a writable cell of the size passed.
+        let read = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenImpersonationLevel,
+                (&raw mut level).cast(),
+                std::mem::size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
+                &mut length,
+            )
+        };
+        assert_ne!(
+            read,
+            FALSE,
+            "read the token's impersonation level: {}",
+            io::Error::last_os_error()
+        );
+        level
+    }
+
+    /// A client opens the daemon pipe at the identification level: whoever
+    /// listens at the name, a squatter included, may learn which user
+    /// connected but cannot act as that user. Without the client's quality
+    /// of service the level is `SecurityImpersonation`. The listener reads a
+    /// byte first, so the check does not depend on whether a listener may
+    /// impersonate before it has read anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listener_can_identify_but_not_impersonate_a_client() {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        use interprocess::local_socket::traits::tokio::Listener as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let rendezvous = scratch_pipe("sqos");
+        let listener = bind_tokio(&rendezvous).expect("bind the daemon pipe");
+        let client = {
+            let rendezvous = rendezvous.clone();
+            tokio::task::spawn_blocking(move || connect(&rendezvous))
+        };
+        let mut server = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("the daemon pipe accepts within 10 s")
+            .expect("accept the client");
+        let client = client
+            .await
+            .expect("the connecting task finishes")
+            .expect("this user connects to the daemon pipe");
+        (&client).write_all(b"?").expect("the client writes a byte");
+        let mut byte = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(10), server.read_exact(&mut byte))
+            .await
+            .expect("the listener reads within 10 s")
+            .expect("the listener reads the client's byte");
+
+        let level = impersonation_level_of_client(&server);
+        drop(client);
+        drop(server);
+        drop(listener);
+        assert_eq!(
+            level, SecurityIdentification,
+            "the listener got the client's token at level {level} \
+             (1 = SecurityIdentification, 2 = SecurityImpersonation)"
+        );
+    }
+
+    /// A pipe whose every instance stays busy, as when the process holding
+    /// the name keeps its only instance taken, is given up once the busy-pipe
+    /// limit has passed and counts as unproven, so a session serves in-process
+    /// rather than wait for a free instance without end. The pipe carries this
+    /// user's daemon descriptor, so only the wait, not the owner check, can
+    /// make the connect unproven. Its creator's default wait is far past the
+    /// limit: a client that asked for the default would wait that long.
+    #[test]
+    fn a_pipe_whose_every_instance_stays_busy_is_unproven_within_the_limit() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use interprocess::os::windows::security_descriptor::AsSecurityDescriptor as _;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        };
+        use windows_sys::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_WAIT,
+        };
+
+        let rendezvous = scratch_pipe("busy");
+        let path = widestring::U16CString::from_str(rendezvous.pipe_path().expect("the pipe path"))
+            .expect("the pipe path in UTF-16");
+        let descriptor = this_user_only().expect("this user's daemon pipe descriptor");
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.as_sd().cast_mut(),
+            bInheritHandle: FALSE,
+        };
+        // SAFETY: an FFI call; `path`, `attributes` and the descriptor it
+        // points to outlive it.
+        let raw = unsafe {
+            CreateNamedPipeW(
+                path.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                512,
+                512,
+                600_000,
+                &attributes,
+            )
+        };
+        assert_ne!(
+            raw,
+            INVALID_HANDLE_VALUE,
+            "create a pipe of one instance: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: `CreateNamedPipeW` succeeded, so `raw` is a handle nobody else owns.
+        let server = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let occupant = connect_unchecked(&rendezvous).expect("take the pipe's only instance");
+
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(connect(&rendezvous));
+        });
+        // Bounded, so a wait without end fails the test instead of hanging it.
+        let outcome = rx.recv_timeout(Duration::from_secs(10));
+        let elapsed = started.elapsed();
+        drop(occupant);
+        drop(server);
+
+        match outcome.expect("a connect to a busy pipe returns within 10 s") {
+            Err(ConnectError::Unproven(reason)) => assert!(
+                reason.contains("busy"),
+                "unproven for another reason than the busy pipe: {reason}"
+            ),
+            Err(ConnectError::Io(error)) => {
+                panic!("a busy pipe counted as one nobody listens at: {error}")
+            }
+            Ok(_) => panic!("connected to a pipe whose only instance was taken"),
+        }
+        assert!(
+            elapsed >= BUSY_PIPE_WAIT,
+            "gave up after {elapsed:?}, before the {BUSY_PIPE_WAIT:?} limit"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "gave up after {elapsed:?}, well past the {BUSY_PIPE_WAIT:?} limit"
+        );
     }
 }
