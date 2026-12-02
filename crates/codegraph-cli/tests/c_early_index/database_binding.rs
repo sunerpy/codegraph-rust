@@ -8,9 +8,9 @@
 //! binding in its database (`namespace_binding`) and in the state slot it
 //! publishes (`databaseBinding`). A database whose binding differs, or that
 //! lost its extraction stamp, is `replaced`: read commands and MCP tools refuse
-//! it and name the recovery, `status` reports it, and `codegraph sync` rebuilds
-//! the index from the project's own files. A slot written before bindings
-//! existed has none; it is served, and the first sync binds it.
+//! it and name the recovery, `status` reports it, and `codegraph sync` (or
+//! `init`) rebuilds the index from the project's own files. A slot written
+//! before bindings existed has none; it is served, and the first sync binds it.
 //!
 //! Projects A and B each hold one file, `src/shared.ts`, with the same length
 //! and modification time and a different function. A sync that trusted the
@@ -759,6 +759,40 @@ fn status_reports_a_replaced_database_and_its_recovery() {
         problems.push(format!(
             "`codegraph sync` must rebuild the index:\n{}",
             sync.report()
+        ));
+    }
+    assert_no_problems(&problems);
+}
+
+/// `codegraph init` over a replaced database rebuilds the index from the
+/// project's own files, as `sync` does: it neither stops at the refusal a read
+/// gets nor keeps the database as an index that is already there.
+#[test]
+fn init_rebuilds_a_replaced_database() {
+    let sandbox = Sandbox::new("init");
+    let (a, b) = two_projects(&sandbox);
+    let own = canonical(&snapshot(&sandbox, &a));
+    swap_database(&b, &a);
+
+    let mut problems = Vec::new();
+    let init = lifecycle(&sandbox, "init", &a, &[]);
+    if init.ok {
+        problems.extend(reported_as_current(&lifecycle(
+            &sandbox,
+            "status",
+            &a,
+            &["--json"],
+        )));
+        problems.extend(serves_home(&search(&sandbox, HOME_SYMBOL, &a)));
+        problems.extend(graph_differs(
+            &own,
+            &canonical(&snapshot(&sandbox, &a)),
+            "after `codegraph init`, project A's graph is not the one its own files give",
+        ));
+    } else {
+        problems.push(format!(
+            "`codegraph init` must rebuild the index:\n{}",
+            init.report()
         ));
     }
     assert_no_problems(&problems);

@@ -32,6 +32,23 @@ fn indexed_project(dir: &TestDir) -> PathBuf {
     project
 }
 
+/// Set the database's extraction stamp to `stamp`, or delete it.
+fn set_extraction_stamp(paths: &IndexPaths, stamp: Option<&str>) {
+    let conn = rusqlite::Connection::open(paths.current_db()).unwrap();
+    let changed = match stamp {
+        Some(stamp) => conn.execute(
+            "UPDATE project_metadata SET value = ?1 WHERE key = 'indexed_with_extraction_version'",
+            [stamp],
+        ),
+        None => conn.execute(
+            "DELETE FROM project_metadata WHERE key = 'indexed_with_extraction_version'",
+            [],
+        ),
+    }
+    .unwrap();
+    assert_eq!(changed, 1, "init recorded the extraction stamp");
+}
+
 /// Record schema `NEWER` in the project's database, checkpointed.
 fn record_newer_schema(paths: &IndexPaths) {
     let db = paths.current_db();
@@ -235,21 +252,14 @@ fn a_tombstoned_index_a_newer_codegraph_wrote_is_discarded_by_uninit() {
 }
 
 /// Where `uninit --force` would fail (a tombstoned newer-schema index whose
-/// extraction stamp is missing), `status` reports the newer schema without
-/// offering it, in JSON and in its human output.
+/// extraction stamp names another version), `status` reports the newer schema
+/// without offering it, in JSON and in its human output.
 #[test]
 fn status_offers_no_uninit_where_uninit_would_fail() {
     let dir = TestDir::new("future-schema-no-discard");
     let project = indexed_project(&dir);
     let paths = index_paths(&project);
-    {
-        let conn = rusqlite::Connection::open(paths.current_db()).unwrap();
-        conn.execute(
-            "DELETE FROM project_metadata WHERE key = 'indexed_with_extraction_version'",
-            [],
-        )
-        .unwrap();
-    }
+    set_extraction_stamp(&paths, Some("1"));
     record_newer_schema(&paths);
     fs::write(paths.tombstone(), b"remove failed").unwrap();
     let before = index_bytes(&paths);
@@ -272,9 +282,50 @@ fn status_offers_no_uninit_where_uninit_would_fail() {
     );
     assert!(
         !cli(&["uninit", "--force", path_str(&project)]).ok,
-        "uninit refuses the missing stamp"
+        "uninit refuses another version's stamp"
     );
     assert_unchanged(&paths, &before, "status and uninit");
+}
+
+/// The same tombstoned newer-schema index with its extraction stamp missing.
+/// Every database an index publishes carries its stamp, so this one is not the
+/// database the index published: `uninit --force` discards it as it discards
+/// any replaced database, `status` offers that without changing a byte, and
+/// `init` then rebuilds the index.
+#[test]
+fn status_offers_uninit_for_a_newer_schema_without_its_stamp() {
+    let dir = TestDir::new("future-schema-no-stamp");
+    let project = indexed_project(&dir);
+    let paths = index_paths(&project);
+    set_extraction_stamp(&paths, None);
+    record_newer_schema(&paths);
+    fs::write(paths.tombstone(), b"remove failed").unwrap();
+    let before = index_bytes(&paths);
+
+    let status = cli(&["status", path_str(&project), "--json"]);
+    assert!(status.ok, "status failed: {}", status.stderr);
+    let json: Value = serde_json::from_str(&status.stdout).expect("status JSON");
+    let detail = json["extractionStatusDetail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains(&format!("schema {NEWER}")) && detail.contains("uninit --force"),
+        "{detail}"
+    );
+    let human = cli(&["status", path_str(&project)]);
+    assert!(
+        human.stdout.contains(&format!("schema {NEWER} is newer"))
+            && human.stdout.contains("codegraph uninit --force"),
+        "{}",
+        human.stdout
+    );
+    assert_unchanged(&paths, &before, "status");
+
+    let uninit = cli(&["uninit", "--force", path_str(&project)]);
+    assert!(uninit.ok, "uninit failed: {}", uninit.stderr);
+    assert!(!paths.current_db().exists());
+    let init = cli(&["init", path_str(&project)]);
+    assert!(init.ok, "init after uninit failed: {}", init.stderr);
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+    assert!(!paths.tombstone().exists(), "init removed the tombstone");
 }
 
 #[test]

@@ -14,8 +14,9 @@
 //! committed `env_link.rb -> /proc/self/environ` must put none of the indexing
 //! process's environment into the index. On Unix, a `codegraph.db` built in
 //! `other/` and renamed over the indexed project's own, with that project's
-//! state slots kept, must serve none of its row outside the root, and a sync
-//! over it must read no control file outside the root. On Linux,
+//! state slots kept as a release before database bindings wrote them, must
+//! serve none of its row outside the root, and a sync over it must read no
+//! control file outside the root. On Linux,
 //! the two combined: the swapped-in database keeps a row in stored form,
 //! `src/env_link.rb`, and the project links that name to `/proc/self/environ`.
 //! Those runs get a cleared environment holding only [`SECRET_VAR`] beside
@@ -652,8 +653,37 @@ fn swapped_sandbox(seed_outside: bool, extra: &[(&str, &str)]) -> Sandbox {
     }
     let staged = repo.join(".codegraph").join(".swap.tmp");
     fs::copy(db(&other), &staged).unwrap();
+    unbind_state_slots(&repo);
     fs::rename(&staged, db(&repo)).unwrap();
     sandbox
+}
+
+/// Drops `databaseBinding` from `repo`'s state slots, as a release before
+/// bindings wrote them; the slot checksum does not cover the field. A database
+/// renamed over the one a bound slot names is refused before any of its rows
+/// is read (`tests/c_early_index/database_binding.rs` covers that). One that
+/// arrives before the first sync binds the slot is served and bound like the
+/// project's own, so its rows must still stay inside the root.
+#[cfg(unix)]
+fn unbind_state_slots(repo: &Path) {
+    let paths = codegraph_core::IndexPaths::resolve(repo, None).unwrap();
+    for slot in paths.state_slots() {
+        let Ok(bytes) = fs::read(&slot) else {
+            continue;
+        };
+        let mut state: Value = serde_json::from_slice(&bytes).unwrap();
+        let fields = state
+            .as_object_mut()
+            .expect("a state slot is a JSON object");
+        if fields.remove("databaseBinding").is_some() {
+            fs::write(&slot, serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+    }
+    assert_eq!(
+        Store::extraction_status(&paths),
+        codegraph_store::ExtractionStatus::Current,
+        "an unbound slot is still Current"
+    );
 }
 
 #[cfg(target_os = "linux")]
