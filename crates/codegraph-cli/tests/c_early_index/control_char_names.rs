@@ -39,6 +39,12 @@
 //! - The heading `callers`, `callees` and `impact` print for a definition, in
 //!   the CLI and in MCP: a Vue component's qualified name starts with its
 //!   stored path ([`COMPONENT`]), so it is escaped there as the path is.
+//! - What `init`, `status`, `sync` and an index upgrade print about a file
+//!   they cannot read, stat or list ([`LOCKED_DIRECTORY`]): a `chmod 000`
+//!   file, a link to a `chmod 000` file outside the project, and a directory
+//!   that cannot be listed or searched; and what an MCP session answers and
+//!   logs about such a file. The error names the path escaped. Root is not
+//!   stopped by `chmod 000`, so these checks are skipped for root.
 //!
 //! A text answer must hold no code point of the escaped set other than the
 //! line feeds and tabs of its own layout, and no raw name; it must show the
@@ -49,6 +55,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -57,6 +64,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codegraph_core::IndexPaths;
+use codegraph_store::{CURRENT_EXTRACTION_VERSION, CURRENT_STORAGE_PROTOCOL, checksum_hex};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
@@ -180,6 +188,13 @@ const OTHER_COMPONENT: &str = "src/other/Button.vue";
 /// The source of both components.
 const COMPONENT_SOURCE: &str = "<template>\n  <button>{{ label }}</button>\n</template>\n<script setup lang=\"ts\">\ndefineProps<{ label: string }>()\n</script>\n";
 
+/// A directory of the unreadable-file projects, holding [`LOCKED_FILE`]; it
+/// is made one that cannot be listed, or one that can be listed but not
+/// searched.
+static LOCKED_DIRECTORY: Name = other("src/k\u{1b}[2Jl", "k\\u{001B}[2Jl");
+/// The source file in [`LOCKED_DIRECTORY`].
+const LOCKED_FILE: &str = "src/k\u{1b}[2Jl/inner.ts";
+
 impl Name {
     /// The stored file name, raw.
     fn file_name(&self) -> &'static str {
@@ -283,6 +298,41 @@ impl Drop for Scratch {
     }
 }
 
+/// Paths whose permissions a test changed, given their old ones back on
+/// drop, so the scratch directory holding them can be removed.
+#[derive(Default)]
+struct Locked(Vec<(PathBuf, u32)>);
+
+impl Locked {
+    /// Give `path` the permission bits `mode`.
+    fn set(&mut self, path: &Path, mode: u32) {
+        let old = fs::metadata(path)
+            .expect("stat a path to lock")
+            .permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("change a mode");
+        self.0.push((path.to_path_buf(), old.mode()));
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        for (path, mode) in self.0.drain(..).rev() {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+        }
+    }
+}
+
+/// Whether permissions stop this process: `chmod 000` does not stop root, so
+/// a check that needs an unreadable file says it is skipped.
+fn permissions_bind() -> bool {
+    // SAFETY: `geteuid` only reads the calling process's effective user id.
+    let root = unsafe { libc::geteuid() } == 0;
+    if root {
+        eprintln!("skipped: running as root, which a `chmod 000` file does not stop");
+    }
+    !root
+}
+
 /// What a finished command printed.
 struct Printed {
     stdout: String,
@@ -318,11 +368,11 @@ impl Project {
         }
     }
 
-    /// The project of [`NAMES`]: create the files, index them, and check that
-    /// the index stores each name exactly.
-    fn indexed() -> Self {
+    /// A project of the files of [`NAMES`] but `skip`, not indexed yet.
+    fn of_names(skip: &[&Name]) -> Self {
         let files: Vec<(&str, String)> = NAMES
             .iter()
+            .filter(|name| !skip.iter().any(|skipped| skipped.stored == name.stored))
             .map(|name| {
                 let source = format!(
                     "export function {}(depth: number): number {{\n  return depth > 0 ? {}(depth - 1) : 0;\n}}\n",
@@ -331,7 +381,13 @@ impl Project {
                 (name.stored, source)
             })
             .collect();
-        let project = Self::new(&files);
+        Self::new(&files)
+    }
+
+    /// The project of [`NAMES`]: create the files, index them, and check that
+    /// the index stores each name exactly.
+    fn indexed() -> Self {
+        let project = Self::of_names(&[]);
         project.run(&["init", project.root_arg()]);
         let mut expected: Vec<String> = NAMES.iter().map(|name| name.stored.to_string()).collect();
         expected.sort();
@@ -651,6 +707,48 @@ script = ExtResource("1")
         let expected = self.run(stored).stdout;
         report.same(&self.describe(given), &answer, &expected);
     }
+
+    /// Put a link at `name` to a new `chmod 000` file outside the project,
+    /// in place of any file there.
+    fn link_unreadable(&self, locked: &mut Locked, name: &Name) {
+        let outside = self.scratch.0.join("outside");
+        fs::create_dir_all(&outside).expect("create a directory outside the project");
+        let secret = outside.join("secret.ts");
+        fs::write(&secret, "export const secret = 1;\n").expect("write the outside file");
+        locked.set(&secret, 0o000);
+        let link = self.root.join(name.stored);
+        let _ = fs::remove_file(&link);
+        symlink(&secret, &link).expect("link to the outside file");
+    }
+
+    /// Mark the index as built by the previous extraction version, so the
+    /// next `sync` upgrades it from source.
+    fn stage_outdated(&self) {
+        let paths = IndexPaths::resolve(&self.root, None).expect("resolve the index paths");
+        let (sequence, phase) = (100, "current");
+        let version = CURRENT_EXTRACTION_VERSION - 1;
+        let identity = paths.project_identity();
+        let checksum = checksum_hex(sequence, CURRENT_STORAGE_PROTOCOL, version, phase, identity);
+        let slot = json!({
+            "sequence": sequence,
+            "storageProtocol": CURRENT_STORAGE_PROTOCOL,
+            "extractionVersion": version,
+            "phase": phase,
+            "projectIdentity": identity,
+            "checksum": checksum,
+        });
+        let [first, second] = paths.state_slots();
+        fs::write(first, format!("{slot}\n")).expect("write the state slot");
+        let _ = fs::remove_file(second);
+    }
+
+    /// Run a command that meets an unreadable `name`, whatever its exit
+    /// status, checked by [`Report::unreadable`].
+    fn unreadable(&self, report: &mut Report, args: &[&str], name: &Name) {
+        let (status, printed) = self.finish(args);
+        let what = format!("{} ({status})", self.describe(args));
+        report.unreadable(&what, &printed, name);
+    }
 }
 
 /// The answers that print a stored name wrongly, reported together, so one
@@ -765,6 +863,39 @@ impl Report {
         self.add(what, &problems, answer);
     }
 
+    /// A command that met an unreadable `name` names it escaped, on standard
+    /// output or error, and never raw. The `Error:` text a failing command
+    /// ends with is one line: it holds no code point of the escaped set at
+    /// all. Standard output passes [`Report::text`].
+    fn unreadable(&mut self, what: &str, printed: &Printed, name: &Name) {
+        let mut problems = Vec::new();
+        if let Some(at) = printed.stderr.rfind("Error: ") {
+            let error = printed.stderr[at..].trim_end_matches('\n');
+            let raw: BTreeSet<String> = error
+                .chars()
+                .filter(|&c| is_escaped(c))
+                .map(|c| format!("U+{:04X}", u32::from(c)))
+                .collect();
+            if !raw.is_empty() {
+                let raw = Vec::from_iter(raw).join(", ");
+                problems.push(format!("the error text holds raw {raw}"));
+            }
+        }
+        for (stream, text) in [("stdout", &printed.stdout), ("stderr", &printed.stderr)] {
+            if text.contains(name.file_name()) {
+                problems.push(format!(
+                    "{stream} holds the raw name {:?}",
+                    name.file_name()
+                ));
+            }
+        }
+        if !printed.stdout.contains(name.escaped) && !printed.stderr.contains(name.escaped) {
+            problems.push(format!("no {}", name.escaped));
+        }
+        self.add(what, &problems, &printed.stderr);
+        self.text(&format!("{what} (stdout)"), &printed.stdout, &[]);
+    }
+
     #[track_caller]
     fn assert_clean(&self, surface: &str) {
         assert!(
@@ -811,6 +942,17 @@ fn json_strings<'a>(value: &'a Value, pointer: String, strings: &mut Vec<(String
         }
         _ => {}
     }
+}
+
+/// The text items of a `tools/call` result, joined by line feeds.
+fn result_text(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A `serve --mcp` session pinned to the project, over line-delimited
@@ -916,13 +1058,34 @@ impl Session {
             "{what}: the call failed: {}",
             excerpt(&answer.to_string())
         );
-        result["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
+        result_text(result)
+    }
+
+    /// The text of a `tools/call` of `tool`, whether or not the call failed.
+    #[track_caller]
+    fn answer(&mut self, tool: &str, arguments: Value) -> String {
+        let answer = self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        result_text(&answer["result"])
+    }
+
+    /// The session's standard error once it holds `marker`; `None` when it
+    /// does not within [`PENDING_WITHIN`].
+    fn stderr_holding(&self, marker: &str) -> Option<String> {
+        let deadline = Instant::now() + PENDING_WITHIN;
+        loop {
+            let stderr = String::from_utf8_lossy(&fs::read(&self.stderr_log).unwrap_or_default())
+                .into_owned();
+            if stderr.contains(marker) {
+                return Some(stderr);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Call `tool` with `name`'s path argument in the printed form (`given`)
@@ -1555,4 +1718,116 @@ fn definition_headings_escape_the_stored_path_a_qualified_name_holds() {
         }
     }
     report.assert_clean("definition headings");
+}
+
+#[test]
+fn cli_errors_name_an_unreadable_file_escaped() {
+    if !permissions_bind() {
+        return;
+    }
+    let mut report = Report::default();
+    let [line_feed, escape, ..] = &NAMES;
+    // `init` meets a `chmod 000` file, and a link to one outside the project.
+    {
+        let project = Project::of_names(&[]);
+        let mut locked = Locked::default();
+        locked.set(&project.root.join(escape.stored), 0o000);
+        project.unreadable(&mut report, &["init", project.root_arg()], escape);
+    }
+    {
+        let project = Project::of_names(&[line_feed]);
+        let mut locked = Locked::default();
+        project.link_unreadable(&mut locked, line_feed);
+        project.unreadable(&mut report, &["init", project.root_arg()], line_feed);
+    }
+    // An indexed file is edited and made `chmod 000`; such a link appears
+    // beside indexed files.
+    {
+        let project = Project::indexed();
+        let root = project.root_arg();
+        let mut locked = Locked::default();
+        project.edit(std::slice::from_ref(escape));
+        locked.set(&project.root.join(escape.stored), 0o000);
+        project.unreadable(&mut report, &["status", root], escape);
+        project.unreadable(&mut report, &["sync", root], escape);
+    }
+    {
+        let project = Project::of_names(&[line_feed]);
+        let root = project.root_arg();
+        project.run(&["init", root]);
+        let mut locked = Locked::default();
+        project.link_unreadable(&mut locked, line_feed);
+        project.unreadable(&mut report, &["status", root], line_feed);
+        project.unreadable(&mut report, &["sync", root], line_feed);
+    }
+    // An indexed directory that cannot be listed, then one that can be
+    // listed but not searched.
+    {
+        let project = Project::of_names(&[]);
+        let root = project.root_arg();
+        let file = project.root.join(LOCKED_FILE);
+        let directory = project.root.join(LOCKED_DIRECTORY.stored);
+        fs::create_dir(&directory).expect("create the directory");
+        fs::write(&file, "export const inner = 1;\n").expect("write the file in it");
+        project.run(&["init", root]);
+        let mut locked = Locked::default();
+        locked.set(&directory, 0o000);
+        project.unreadable(&mut report, &["status", root], &LOCKED_DIRECTORY);
+        project.unreadable(&mut report, &["sync", root], &LOCKED_DIRECTORY);
+        locked.set(&directory, 0o644);
+        project.unreadable(&mut report, &["status", root], &LOCKED_DIRECTORY);
+    }
+    // An index built by the previous extraction version is upgraded from
+    // source, which reads every file.
+    {
+        let project = Project::indexed();
+        project.stage_outdated();
+        let mut locked = Locked::default();
+        locked.set(&project.root.join(escape.stored), 0o000);
+        project.unreadable(&mut report, &["sync", project.root_arg()], escape);
+    }
+    report.assert_clean("errors that name an unreadable file");
+}
+
+#[test]
+fn mcp_errors_name_an_unreadable_file_escaped() {
+    if !permissions_bind() {
+        return;
+    }
+    let mut report = Report::default();
+    let [line_feed, escape, ..] = &NAMES;
+    // An indexed file edited and made `chmod 000`, and a link to such a file
+    // outside the project that appears beside indexed files. The session's
+    // start-up catch-up sync fails on it and logs that.
+    for (name, link) in [(escape, false), (line_feed, true)] {
+        let project = if link {
+            Project::of_names(&[name])
+        } else {
+            Project::indexed()
+        };
+        let mut locked = Locked::default();
+        if link {
+            project.run(&["init", project.root_arg()]);
+            project.link_unreadable(&mut locked, name);
+        } else {
+            project.edit(std::slice::from_ref(name));
+            locked.set(&project.root.join(name.stored), 0o000);
+        }
+        let mut session = Session::start(&project);
+        let answer = session.answer("codegraph_status", json!({}));
+        report.text(
+            &format!("codegraph_status, {} unreadable", name.escaped),
+            &answer,
+            &[name],
+        );
+        let what = format!("session stderr, {} unreadable", name.escaped);
+        match session.stderr_holding("catch-up sync failed") {
+            Some(stderr) => report.stderr(&what, &stderr, &[name]),
+            None => {
+                let problem = "no failed catch-up sync logged".to_string();
+                report.add(&what, &[problem], &session.stderr_tail());
+            }
+        }
+    }
+    report.assert_clean("MCP errors that name an unreadable file");
 }
