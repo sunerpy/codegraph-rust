@@ -203,6 +203,14 @@ fn live_service_root_with(
     }
     let paths = IndexPaths::resolve(project_root, std::env::var("CODEGRAPH_DIR").ok().as_deref())?;
     let project_root = paths.project().to_path_buf();
+    // Judged again on the project every service runs against, in case the
+    // spelling given resolved to a folder the first check did not see.
+    if let Some(reason) = refusal(&project_root) {
+        bail!(
+            "refusing live services for {}: {reason}",
+            project_root.display()
+        );
+    }
     if !paths.current_root().is_dir() || !paths.current_db().is_file() {
         bail!(
             "refusing live services for unindexed project {}; run `codegraph init {}` first",
@@ -473,6 +481,47 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(indexed);
         let _ = std::fs::remove_dir_all(bare);
+    }
+
+    /// The project the index resolves to is judged as well: a spelling the
+    /// guard lets through, here a link, gets no live services when the folder
+    /// it names is refused.
+    #[cfg(unix)]
+    #[test]
+    fn the_project_the_index_resolves_to_is_judged_too() {
+        const REFUSED: &str = "cg-live-refused-project";
+        fn refuse_the_folder(path: &Path) -> Option<String> {
+            (path.file_name() == Some(std::ffi::OsStr::new(REFUSED)))
+                .then(|| "refused for this test".to_string())
+        }
+        let base = std::env::temp_dir().join(format!(
+            "codegraph-project-service-resolved-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = base.join(REFUSED);
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = IndexPaths::resolve(&project, None).unwrap();
+        std::fs::create_dir_all(paths.current_root()).unwrap();
+        std::fs::write(paths.current_db(), b"").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+
+        let outcome = live_service_root_with(&link, refuse_the_folder);
+        let _ = std::fs::remove_dir_all(&base);
+        let message = format!(
+            "{:#}",
+            outcome.expect_err("the folder the link names must be refused")
+        );
+        assert!(
+            message.contains("refusing live services")
+                && message.contains("refused for this test")
+                && !message.contains("codegraph init"),
+            "unexpected error: {message}"
+        );
     }
 
     /// Live services use the shared guard: a folder it refuses whatever
