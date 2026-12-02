@@ -18,9 +18,11 @@
 //! reads a bound slot unchanged, and this one reads that release's slots as
 //! unbound. An unbound `Current` slot is served as before; the first writable
 //! open (an incremental sync, a catch-up) binds it under its exclusive lease:
-//! a new binding into the database, a checkpoint into the main file, then a
-//! `Current -> Current` publication naming it. Read-only opens never write
-//! one.
+//! a new binding into the database, a checkpoint into the main file, a
+//! `Current -> Current` publication naming it, then the removal of the
+//! unbound slot that publication succeeded. Kept, that slot would serve any
+//! database once the bound one is gone; a writable open after a crash
+//! between the two removes it. Read-only opens never write a binding.
 
 /// The `project_metadata` key under which a database records its binding.
 /// Single source of truth for the key spelling.
@@ -525,18 +527,30 @@ mod tests {
     /// Writes slot `index` as a valid `Current` at `sequence` that names no
     /// binding, as a release before bindings wrote one.
     fn write_unbound_current(paths: &IndexPaths, index: usize, sequence: u64) {
+        write_current_slot(paths, index, sequence, CURRENT_EXTRACTION_VERSION, "");
+    }
+
+    /// Writes slot `index` as a valid `Current` at `sequence` and
+    /// `extraction_version`, with `extra` after the six canonical fields.
+    fn write_current_slot(
+        paths: &IndexPaths,
+        index: usize,
+        sequence: u64,
+        extraction_version: u64,
+        extra: &str,
+    ) {
         let identity = paths.project_identity();
         let checksum = checksum_hex(
             sequence,
             CURRENT_STORAGE_PROTOCOL,
-            CURRENT_EXTRACTION_VERSION,
+            extraction_version,
             "current",
             identity,
         );
         let bytes = format!(
             "{{\"sequence\":{sequence},\"storageProtocol\":{CURRENT_STORAGE_PROTOCOL},\
-             \"extractionVersion\":{CURRENT_EXTRACTION_VERSION},\"phase\":\"current\",\
-             \"projectIdentity\":\"{identity}\",\"checksum\":\"{checksum}\"}}"
+             \"extractionVersion\":{extraction_version},\"phase\":\"current\",\
+             \"projectIdentity\":\"{identity}\",\"checksum\":\"{checksum}\"{extra}}}"
         );
         std::fs::write(&paths.state_slots()[index], bytes).expect("write the state slot");
     }
@@ -659,5 +673,40 @@ mod tests {
         }
         problems.extend(served_after_swap(&paths, &other));
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// A sync over a bound slot removes no other slot beside it: not the
+    /// building slot every rebuild leaves, not a `Current` an older extraction
+    /// version wrote, and not a `Current` naming another binding. Were any of
+    /// them authoritative, it would be refused or compared, not served as is.
+    #[test]
+    fn a_sync_keeps_every_other_slot_beside_a_bound_one() {
+        let elsewhere = format!(
+            ",\"databaseBinding\":\"{}\"",
+            generate().expect("draw a binding")
+        );
+        let older = CURRENT_EXTRACTION_VERSION - 1;
+        for (case, beside) in [
+            ("building", None),
+            ("older", Some((older, String::new()))),
+            ("elsewhere", Some((CURRENT_EXTRACTION_VERSION, elsewhere))),
+        ] {
+            let (_project, paths) = indexed(&format!("kept-{case}"));
+            let bound = authority(&paths);
+            let inactive = 1 - usize::from(bound.index);
+            if let Some((extraction_version, extra)) = beside {
+                let sequence = bound.record.sequence.checked_sub(1).expect("an older slot");
+                write_current_slot(&paths, inactive, sequence, extraction_version, &extra);
+                assert_eq!(authority(&paths), bound, "{case}: the bound slot stays");
+                assert_eq!(classify(&paths).status(), &ExtractionStatus::Current);
+            }
+            assert!(
+                matches!(classify(&paths).slot(inactive), SlotOutcome::Valid(_)),
+                "{case}: a valid slot sits beside the bound one"
+            );
+            let slots = slot_bytes(&paths);
+            sync_in_place(&paths);
+            assert_eq!(slot_bytes(&paths), slots, "{case}: the sync changed a slot");
+        }
     }
 }

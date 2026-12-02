@@ -892,6 +892,16 @@ later sync binds it with another new binding. A crash before the publication
 leaves the same state. A read never writes a binding, so an index that is only
 read stays unbound.
 
+The publication goes to the other state slot, so the unbound `current` slot it
+succeeds would stay beside it. Kept, that slot would be authoritative again
+once the bound one is removed, and it would serve whatever database is there
+without the comparison. So the sync removes it under the same lease, right
+after the publication. An index that then loses its bound slot has no state
+slot left: reads and a sync refuse its database, `status` reports it as
+`missing`, and each names `codegraph init`, which rebuilds the index. A crash
+between the publication and the removal leaves both slots, and the next sync
+removes the unbound one before its first change.
+
 Binding trusts the database the index holds when it binds: a database that
 replaced an unbound index's own before that first sync is bound as the
 project's own and served. The binding tells which database a namespace

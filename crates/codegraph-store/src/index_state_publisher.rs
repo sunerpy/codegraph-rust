@@ -20,7 +20,8 @@ use thiserror::Error;
 use crate::file_identity::is_regular;
 use crate::{
     CURRENT_EXTRACTION_VERSION, CURRENT_STORAGE_PROTOCOL, ExtractionStatus, IndexLease,
-    IndexLeaseValidationError, SlotOutcome, StatePhase, StateSlotRecord, checksum_hex, classify,
+    IndexLeaseValidationError, IndexStateClassification, SlotOutcome, StatePhase, StateSlotRecord,
+    checksum_hex, classify,
 };
 
 const TEMP_PREFIX: &str = ".codegraph-index-state-publisher-v2-";
@@ -65,6 +66,8 @@ pub enum StatePublishOperation {
     RenameTemp,
     /// Synchronizing the parent directory after the rename.
     SyncParent,
+    /// Removing the unbound inactive `Current` slot a binding succeeded.
+    RemoveInactiveSlot,
 }
 
 impl fmt::Display for StatePublishOperation {
@@ -77,6 +80,7 @@ impl fmt::Display for StatePublishOperation {
             Self::PrepareInactiveSlot => "prepare inactive state slot",
             Self::RenameTemp => "rename publisher temporary file",
             Self::SyncParent => "synchronize state-slot parent directory",
+            Self::RemoveInactiveSlot => "remove inactive state slot",
         })
     }
 }
@@ -185,6 +189,85 @@ pub(crate) fn bind_current_index_state(
         SlotBinding::Bound(binding),
         &mut NoFault,
     )
+}
+
+/// The binding entry's second step: remove the unbound `Current` slot that
+/// [`bind_current_index_state`] succeeded, which stays beside the bound one
+/// as the inactive slot. Kept, it would be authoritative again once the bound
+/// slot is removed and serve whatever database is there without a comparison.
+/// Removed, a namespace that loses its bound slot has no slot left, and its
+/// database is refused. A missing inactive slot is a state the classifier
+/// accepts and every publication passes through.
+///
+/// Under `lease`, the accepted classification must name such a slot
+/// ([`unbound_current_beside_bound`]); any other namespace is left as it is.
+/// Returns whether a slot was removed.
+pub(crate) fn retire_unbound_current(
+    paths: &IndexPaths,
+    lease: &IndexLease,
+) -> Result<bool, StatePublishError> {
+    lease.validate_exclusive(paths)?;
+    let classification = classify(paths);
+    let Some(index) = unbound_current_beside_bound(&classification) else {
+        return Ok(false);
+    };
+    let slots = paths.state_slots();
+    let target = &slots[index];
+    let parent = target
+        .parent()
+        .ok_or(StatePublishError::ClassifierInvariant {
+            detail: "fixed state slot has no parent directory",
+        })?;
+    let remove_error = |source| io_error(StatePublishOperation::RemoveInactiveSlot, target, source);
+    lease.validate_exclusive(paths)?;
+    match std::fs::symlink_metadata(target) {
+        Ok(metadata) if is_regular(&metadata) => {}
+        Ok(_) => {
+            return Err(StatePublishError::ClassifierInvariant {
+                detail: "inactive fixed slot changed after under-lease classification",
+            });
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(remove_error(source)),
+    }
+    match std::fs::remove_file(target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(remove_error(source)),
+    }
+    sync_parent(parent)?;
+    Ok(true)
+}
+
+/// The inactive slot of a `Current` namespace whose authoritative slot names a
+/// binding, when it is a valid `Current` of this extraction version that names
+/// none: the slot a binding publication succeeded. Of the slots a namespace
+/// can keep beside a bound one, only this one would serve a database without
+/// a comparison were it authoritative. Any other phase or extraction version
+/// is refused or rebuilt, and a slot that names a binding is compared.
+pub(crate) fn unbound_current_beside_bound(
+    classification: &IndexStateClassification,
+) -> Option<usize> {
+    if classification.status() != &ExtractionStatus::Current {
+        return None;
+    }
+    let authority = classification.authoritative()?;
+    authority.record.database_binding.as_ref()?;
+    let inactive = match authority.index {
+        0 => 1,
+        1 => 0,
+        _ => return None,
+    };
+    match classification.slot(inactive) {
+        SlotOutcome::Valid(record)
+            if record.phase == Some(StatePhase::Current)
+                && record.extraction_version == CURRENT_EXTRACTION_VERSION
+                && record.database_binding.is_none() =>
+        {
+            Some(inactive)
+        }
+        _ => None,
+    }
 }
 
 /// The `databaseBinding` a publication writes, and which transitions it may

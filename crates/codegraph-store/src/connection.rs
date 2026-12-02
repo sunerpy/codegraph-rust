@@ -672,9 +672,18 @@ impl Store {
                     lease: Some(lease),
                 };
                 // A slot an older release published names no binding. The
-                // first sync binds it, before its own first change.
-                if purpose == StoreWritePurpose::IncrementalSync && published.is_none() {
-                    store.bind_unbound_current()?;
+                // first sync binds it, before its own first change, and a
+                // sync after a crash that cut the binding short finishes it.
+                if purpose == StoreWritePurpose::IncrementalSync {
+                    if published.is_none() {
+                        store.bind_unbound_current()?;
+                    } else if crate::index_state_publisher::unbound_current_beside_bound(
+                        &classification,
+                    )
+                    .is_some()
+                    {
+                        store.retire_unbound_current()?;
+                    }
                 }
                 Ok(StoreWriteOpen::Current(Box::new(store)))
             }
@@ -994,12 +1003,14 @@ impl Store {
 
     /// Bind the `Current` namespace this writer opened, whose state slot names
     /// no binding (an older release published it): record a new binding, fold
-    /// it into the main database file, then publish `Current` naming it, all
-    /// under the exclusive lease this writer holds and before its first change.
-    /// A new binding every time: one a crash left in the database unpublished
-    /// is never reused. When a connection outside the lease keeps the
-    /// checkpoint from folding the whole log, nothing is published; the slot
-    /// stays unbound, served as before, and the next writable open binds it.
+    /// it into the main database file, publish `Current` naming it, then
+    /// remove the unbound slot that publication succeeded
+    /// ([`Self::retire_unbound_current`]), all under the exclusive lease this
+    /// writer holds and before its first change. A new binding every time: one
+    /// a crash left in the database unpublished is never reused. When a
+    /// connection outside the lease keeps the checkpoint from folding the
+    /// whole log, nothing is published; the slot stays unbound, served as
+    /// before, and the next writable open binds it.
     fn bind_unbound_current(&self) -> Result<()> {
         let binding = database_binding::generate()
             .map_err(|source| StoreError::GenerateNamespaceBinding { source })?;
@@ -1012,6 +1023,20 @@ impl Store {
             return Err(StoreError::CloseNotAuthorized);
         };
         crate::index_state_publisher::bind_current_index_state(paths, lease, &binding)?;
+        self.retire_unbound_current()
+    }
+
+    /// Remove the unbound `Current` slot beside this writer's bound one, the
+    /// slot a binding publication succeeded. Kept, it would serve any
+    /// database once the bound slot is gone. [`Self::bind_unbound_current`]
+    /// removes it right after its publication; a writable open after a crash
+    /// between the two removes it before its first change.
+    fn retire_unbound_current(&self) -> Result<()> {
+        self.validate_state_write_authority()?;
+        let (Some(paths), Some(lease)) = (&self.guarded_paths, &self.lease) else {
+            return Err(StoreError::CloseNotAuthorized);
+        };
+        crate::index_state_publisher::retire_unbound_current(paths, lease)?;
         Ok(())
     }
 
