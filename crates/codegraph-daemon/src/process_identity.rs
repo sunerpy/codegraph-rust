@@ -482,16 +482,19 @@ mod os {
     use std::path::Path;
     use std::time::{Instant, SystemTime};
 
-    use windows_sys::Win32::Foundation::{FALSE, FILETIME};
+    use windows_sys::Win32::Foundation::{FALSE, FILETIME, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
     use super::{ProcessDescription, filetime_to_system_time};
 
     /// Open the process for limited query access, which another user's
     /// process usually refuses, and read its image path and creation time.
+    /// A process that has exited is described as gone, though its pid opens
+    /// for as long as anyone (the console host, an antivirus) still holds a
+    /// handle to it.
     pub(super) fn describe(pid: u32, _deadline: Instant) -> Option<ProcessDescription> {
         // SAFETY: an FFI call; null is failure, anything else a handle owned below.
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
@@ -500,6 +503,9 @@ mod os {
         }
         // SAFETY: `OpenProcess` succeeded, so `raw` is a handle nobody else owns.
         let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if has_exited(&process) {
+            return None;
+        }
         ProcessDescription {
             pid,
             exe_name: image_name(&process),
@@ -508,6 +514,16 @@ mod os {
             started_at: creation_time(&process),
         }
         .known()
+    }
+
+    /// Whether `process` has exited, as `is_process_alive` judges it: an exit
+    /// code other than `STILL_ACTIVE`. A code that cannot be read proves
+    /// nothing.
+    fn has_exited(process: &OwnedHandle) -> bool {
+        let mut code = 0u32;
+        // SAFETY: one writable u32 out-parameter that outlives the call.
+        let read = unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) };
+        read != FALSE && code != STILL_ACTIVE as u32
     }
 
     /// The file name of the image `process` runs.
