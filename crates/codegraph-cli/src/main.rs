@@ -2952,10 +2952,13 @@ fn cmd_serve(
         // Stop-the-bleed home guard: an IDE (e.g. Kiro) launches `serve --mcp`
         // with CWD=$HOME, which would otherwise spawn a daemon and run a
         // home-wide catch-up sync that pegs a CPU indexing the entire home
-        // tree. When the resolved root is too broad ($HOME or filesystem root),
-        // serve tools off any existing index but run NO daemon, watcher, or
-        // catch-up. A real project nested under $HOME is unaffected.
-        if let Some(reason) = codegraph_watch::too_broad_root_reason(&project_root) {
+        // tree. When the resolved root is one no background service may run
+        // against ($HOME, the filesystem root, a folder above $HOME, a WSL
+        // drive root, a system or credential folder), serve tools off any
+        // existing index the MCP layer still opens, but run NO daemon,
+        // watcher, or catch-up, and attach to no daemon already serving it.
+        // A real project nested under $HOME is unaffected.
+        if let Some(reason) = codegraph_watch::live_services_refusal_reason(&project_root) {
             tracing::info!(
                 %reason,
                 "no project root; tools still answer off an existing index if present"
@@ -3015,7 +3018,7 @@ fn cmd_serve(
 /// Register THIS process in the global PID-keyed MCP registry and return the
 /// guard that removes the entry when serving ends (stdin EOF is the ordinary
 /// shutdown path). Registered from all THREE foreground stdio exits — `Direct`,
-/// `SpawnOrProxy`, and the too-broad-root guard's `serve_direct_no_services` —
+/// `SpawnOrProxy`, and the refused-root guard's `serve_direct_no_services` —
 /// the processes a user sees in their process list, and never from `BeDaemon`,
 /// which already holds the per-project `daemon.pid` lock and would otherwise be
 /// counted twice.
@@ -4003,12 +4006,13 @@ fn serve_direct(
         None
     };
     // Watcher startup stays here (pre-handshake). Layer A
-    // (`watch_disabled_reason`) already refuses to walk HOME / the filesystem
-    // root, so a home-rooted launch never exhausts inotify. Restarting the
-    // watcher against a project root adopted later from the `initialize` roots
-    // (Layer B) would require McpServer to own the watcher lifecycle across
-    // crates; it is deferred — the adopted root still serves tools and is
-    // reconciled by the background catch-up sync, just without a live watch.
+    // (`watch_disabled_reason`) already refuses to walk HOME, the filesystem
+    // root or any other refused root, so a home-rooted launch never exhausts
+    // inotify. Restarting the watcher against a project root adopted later
+    // from the `initialize` roots (Layer B) would require McpServer to own the
+    // watcher lifecycle across crates; it is deferred — the adopted root still
+    // serves tools and is reconciled by the background catch-up sync, just
+    // without a live watch.
     // Skipped entirely for a bare serve from an unindexed cwd so the cwd is
     // never self-indexed (keeps it adoptable via roots/list).
     let _watcher = run_services.then(|| start_direct_watcher(project_root, no_watch));
@@ -4016,11 +4020,13 @@ fn serve_direct(
     // on a detached worker thread; `server.run` proceeds immediately so the FIRST
     // tools/call NEVER waits on the reconcile. Bind the flag to keep it alive (a
     // future status surface can read it); it is intentionally never awaited.
-    // Skipped for a too-broad root ($HOME / filesystem root) — `sync_project_once`
-    // there walks the entire home tree and pegs a CPU at 99% — and for a bare
-    // serve from an unindexed cwd, where `Store::open` would otherwise create
-    // `.codegraph/` and race roots adoption (the real project root Zed reports
-    // would then be rejected as "already indexed cwd").
+    // Skipped for a root no background service may run against ($HOME, the
+    // filesystem root, a folder above $HOME, a system or credential folder) —
+    // `sync_project_once` at $HOME walks the entire home tree and pegs a CPU at
+    // 99% — and for a bare serve from an unindexed cwd, where `Store::open`
+    // would otherwise create `.codegraph/` and race roots adoption (the real
+    // project root Zed reports would then be rejected as "already indexed
+    // cwd").
     let _catch_up_done = (run_services && should_run_daemon_services(project_root))
         .then(|| spawn_catch_up(project_root));
     serve_direct_stdio(project, explicit_project_services(no_watch))
@@ -4048,9 +4054,10 @@ fn explicit_project_services(no_watch: bool) -> Option<codegraph_mcp::ProjectSer
 }
 
 /// Serves MCP tools off any existing index WITHOUT starting the watcher,
-/// daemon, or catch-up sync. Used when the resolved root is too broad
-/// ($HOME / filesystem root), where background services would index the whole
-/// home tree.
+/// daemon, or catch-up sync. Used when the resolved root is one no background
+/// service may run against: $HOME or the filesystem root, where background
+/// services would index the whole home tree, a folder above $HOME, a WSL
+/// drive root, or a system or credential folder.
 fn serve_direct_no_services(
     project: Option<PathBuf>,
     _project_root: &Path,
@@ -4073,10 +4080,10 @@ fn serve_direct_no_services(
             reader,
         } => serve_adopted_project(reader, stdout, project_root, no_watch),
         // MCP 2026-07-28: the rmcp handler answers the session, still with no
-        // daemon, watcher or catch-up for the broad root.
+        // daemon, watcher or catch-up for the refused root.
         RunUntilAdoption::Inline { first_line, reader } => server
             .serve_inline(first_line, reader, stdout)
-            .context("serving an MCP 2026-07-28 session at a too-broad root"),
+            .context("serving an MCP 2026-07-28 session at a root without live services"),
     }
 }
 
@@ -4184,11 +4191,13 @@ fn start_daemon_for_adopted_root(project_root: &Path, no_watch: bool) -> Option<
 }
 
 /// Whether daemon-style background services (detached daemon, file watcher,
-/// catch-up sync) may run against `root`. Returns `false` for a too-broad root
-/// ($HOME or the filesystem root); shares the decision with the watcher guard
-/// via `codegraph_watch::too_broad_root_reason`.
+/// catch-up sync) may run against `root`. Returns `false` for a root no index
+/// may be built in ($HOME, the filesystem root, a folder above $HOME, a WSL
+/// drive root, a system or credential folder); shares the decision with the
+/// watcher guard and the daemon via
+/// `codegraph_watch::live_services_refusal_reason`.
 fn should_run_daemon_services(root: &Path) -> bool {
-    codegraph_watch::too_broad_root_reason(root).is_none()
+    codegraph_watch::live_services_refusal_reason(root).is_none()
 }
 
 fn guard_indexable_root(root: &Path) -> Result<()> {
@@ -4857,6 +4866,24 @@ mod serve_mode_tests {
 
         env.assert_intact();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Daemon services use the shared guard, not only the too-broad check: a
+    /// folder it refuses whatever `HOME` is (a system folder on Unix, a UNC
+    /// path on Windows) gets none. `HOME` is not changed.
+    #[test]
+    fn daemon_services_are_refused_where_the_shared_guard_refuses() {
+        // Taken so no other test changes `HOME` underneath this one.
+        let _env = env_guard();
+        let refused = if cfg!(windows) {
+            r"\\127.0.0.1\cg-no-such-share\cg-unc-probe"
+        } else {
+            "/proc"
+        };
+        assert!(
+            !should_run_daemon_services(Path::new(refused)),
+            "{refused} must get no daemon, watcher or catch-up"
+        );
     }
 
     #[test]

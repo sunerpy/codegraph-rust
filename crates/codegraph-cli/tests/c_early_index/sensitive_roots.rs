@@ -11,6 +11,8 @@
 //!   refused and serves nothing from it, with or without the shared daemon;
 //! - a session started in such a folder serves nothing from it, takes no writer
 //!   slot there and starts no daemon for it;
+//! - a folder above `HOME`, as a session's folder or as a `projectPath`, still
+//!   has its index read, but gets no writer slot and no daemon;
 //! - a session does not adopt such a folder that a client names in
 //!   `initialize` or in its `roots/list` answer (Unix);
 //! - `init` refuses such a folder and a folder above `HOME`, and creates no
@@ -100,6 +102,12 @@ impl Fixture {
         self.base.join("plain")
     }
 
+    /// A project whose `home` folder is the home of the sessions that test a
+    /// folder above `HOME`.
+    fn above(&self) -> PathBuf {
+        self.base.join("above")
+    }
+
     /// The home the indexes are built under, where the private home's
     /// folders are ordinary folders.
     fn other_home(&self) -> PathBuf {
@@ -150,6 +158,11 @@ impl Fixture {
     fn index_secret(&self, dir: &Path, symbol: &str, token: &str) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("secret.ts"), secret_source(symbol, token)).unwrap();
+        self.init_elsewhere(dir);
+    }
+
+    /// Index `dir` while `HOME` is the other home.
+    fn init_elsewhere(&self, dir: &Path) {
         let output = self
             .command(&self.plain())
             .env("HOME", self.other_home())
@@ -170,7 +183,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for root in [self.config(), self.tool(), self.ssh()] {
+        for root in [self.config(), self.tool(), self.ssh(), self.above()] {
             stop_daemon(&root);
         }
         let _ = fs::remove_dir_all(&self.base);
@@ -378,6 +391,20 @@ fn writer_slot_held(root: &Path) -> bool {
     }
 }
 
+/// The names in `root`'s index directory. A session that runs nothing for
+/// `root` adds none: no `writer.pid`, no daemon record or socket, and no
+/// `daemon.log` from a daemon it tried to start.
+fn index_entries(root: &Path) -> std::collections::BTreeSet<String> {
+    fs::read_dir(root.join(".codegraph"))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Stop a daemon a session started for `root`, so that no test leaves one
 /// running whatever it found.
 fn stop_daemon(root: &Path) {
@@ -552,6 +579,7 @@ fn a_session_started_in_a_sensitive_folder_has_no_default_project() {
     fixture.index_secret(&config, CONFIG_SYMBOL, CONFIG_TOKEN);
 
     let mut problems = Vec::new();
+    let entries = index_entries(&config);
     // Direct first, as above: the default session's daemon holds the writer
     // slot a direct session takes.
     for direct in [true, false] {
@@ -595,11 +623,100 @@ fn a_session_started_in_a_sensitive_folder_has_no_default_project() {
                 config.display()
             ));
         }
+        let now = index_entries(&config);
+        if now != entries {
+            problems.push(format!(
+                "{mode} session: the index directory went from {entries:?} to {now:?}"
+            ));
+        }
     }
     assert!(
         problems.is_empty(),
         "a session started in {} served it as its project:\n{}",
         config.display(),
+        problems.join("\n")
+    );
+}
+
+/// A folder above `HOME` keeps its index readable, as the home directory
+/// does, but no session runs a daemon, a watcher or a catch-up there: none
+/// takes its writer slot or leaves a daemon for it.
+#[test]
+fn a_folder_above_home_is_served_without_live_services() {
+    let fixture = Fixture::new("above");
+    let above = fixture.above();
+    let home = above.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(above.join("app.ts"), APP_SOURCE).unwrap();
+    fixture.init_elsewhere(&above);
+    let entries = index_entries(&above);
+    let serve = |cwd: &Path, direct: bool| {
+        let mut command = fixture.serve(cwd, direct);
+        command.env("HOME", &home).env("USERPROFILE", &home);
+        command
+    };
+
+    let mut problems = Vec::new();
+    let mut check = |what: &str, session: Session, reply: Option<Value>, served: bool| {
+        match &reply {
+            None => problems.push(format!(
+                "{what}: no answer; stderr:\n{}",
+                session.stderr_text()
+            )),
+            Some(reply) if served && (is_error(reply) || !reply_text(reply).contains("4217")) => {
+                problems.push(format!("{what}: the index was not read:\n{reply}"));
+            }
+            Some(_) => {}
+        }
+        if writer_slot_held(&above) {
+            problems.push(format!(
+                "{what}: the writer slot of {} is held",
+                above.display()
+            ));
+        }
+        session.close();
+        if let Some(pid) = live_daemon(&above) {
+            problems.push(format!("{what}: daemon {pid} runs for {}", above.display()));
+        }
+        let now = index_entries(&above);
+        if now != entries {
+            problems.push(format!(
+                "{what}: the index directory went from {entries:?} to {now:?}"
+            ));
+        }
+        // The next session must not find this one's daemon.
+        stop_daemon(&above);
+    };
+    // Direct first: the default session's daemon holds the writer slot a
+    // direct session takes.
+    for direct in [true, false] {
+        let mode = if direct { "direct" } else { "default" };
+        let mut session =
+            Session::start(serve(&above, direct), fixture.log(&format!("above-{mode}")));
+        session.initialize(json!({}), &[]);
+        let reply = session.call(
+            "codegraph_node",
+            json!({ "symbol": APP_SYMBOL, "includeCode": true }),
+        );
+        check(
+            &format!("{mode} session started there"),
+            session,
+            reply,
+            true,
+        );
+    }
+    // A `projectPath` asks for live services in the default mode.
+    let mut session = Session::start(serve(&fixture.plain(), false), fixture.log("above-path"));
+    session.initialize(json!({}), &[]);
+    let reply = session.call(
+        "codegraph_search",
+        json!({ "query": APP_SYMBOL, "projectPath": above }),
+    );
+    check("projectPath", session, reply, false);
+    assert!(
+        problems.is_empty(),
+        "live services ran in {}, a folder above HOME:\n{}",
+        above.display(),
         problems.join("\n")
     );
 }

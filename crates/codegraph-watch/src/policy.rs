@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use codegraph_core::root_guard::{self, RootRefusal};
+use codegraph_core::root_guard::{self, Refused, RootRefusal};
 use codegraph_extract::{ExtensionOverrides, RootGitignore, detect_language_with};
 
 pub const CODEGRAPH_NO_WATCH: &str = "CODEGRAPH_NO_WATCH";
@@ -310,50 +310,55 @@ fn include_touches_dir(relative: &str, pattern: &str) -> bool {
         || stem.starts_with(&format!("{relative}/"))
 }
 
+/// Why a path cannot be a project root, if it cannot: the shared guard, or a
+/// stand-in a test supplies so it never reads the real `HOME`.
+type RootGuard<'a> = &'a dyn Fn(&Path) -> Option<Refused>;
+
 pub fn watch_disabled_reason(project_root: impl AsRef<Path>, no_watch: bool) -> Option<String> {
+    watch_disabled_reason_with(
+        project_root.as_ref(),
+        no_watch,
+        &root_guard::indexable_root_refusal,
+    )
+}
+
+fn watch_disabled_reason_with(
+    project_root: &Path,
+    no_watch: bool,
+    guard: RootGuard<'_>,
+) -> Option<String> {
     // Port of `upstream sync/watch-policy.ts:77-95`: explicit opt-out
     // wins, force-watch overrides auto detection, WSL /mnt drives are disabled.
     if no_watch || std::env::var(CODEGRAPH_NO_WATCH).as_deref() == Ok("1") {
         return Some("CODEGRAPH_NO_WATCH=1 is set".to_string());
     }
-    // The home/too-broad-root guard sits BEFORE the FORCE_WATCH escape on
-    // purpose. A single global MCP config (e.g. Kiro) launches `serve --mcp`
-    // with no --path and the client's FIRST workspace root as CWD, which often
+    // The refused-root guard sits BEFORE the FORCE_WATCH escape on purpose. A
+    // single global MCP config (e.g. Kiro) launches `serve --mcp` with no
+    // --path and the client's FIRST workspace root as CWD, which often
     // resolves to HOME; a recursive watch there walks every nested project's
-    // node_modules/.venv and exhausts inotify. That is catastrophic regardless
-    // of intent, so FORCE_WATCH (a WSL `/mnt/` escape) must NOT re-enable it.
-    // Tool queries still serve off any existing index; only the watcher stops.
-    if let Some(reason) = home_or_too_broad_root_reason(project_root.as_ref()) {
-        return Some(reason);
+    // node_modules/.venv and exhausts inotify. A folder above HOME is broader
+    // still, and a credential folder is never a project. That holds
+    // regardless of intent, so FORCE_WATCH (a WSL `/mnt/` escape) must NOT
+    // re-enable any of them. Tool queries still serve off any existing index
+    // the MCP layer opens; only the watcher stops. The decision is shared with
+    // the daemon and catch-up guard ([`live_services_refusal_reason`]); the
+    // watcher keeps its own "refusing to watch …" wording.
+    if let Some(refused) = guard(project_root) {
+        return Some(format!(
+            "refusing to watch {}; launch with --path <project> or open the workspace as the working directory",
+            refused_root(project_root, &refused)
+        ));
     }
     if std::env::var("CODEGRAPH_FORCE_WATCH").as_deref() == Ok("1") {
         return None;
     }
-    if codegraph_core::wsl::is_wsl_windows_drive(project_root.as_ref()) {
+    if codegraph_core::wsl::is_wsl_windows_drive(project_root) {
         return Some(
             "project is on a WSL2 /mnt/ drive, where recursive fs.watch is too slow to be reliable"
                 .to_string(),
         );
     }
     None
-}
-
-fn home_or_too_broad_root_reason(project_root: &Path) -> Option<String> {
-    // The watcher keeps its original "refusing to watch …" wording, so its
-    // tests and user-facing messages are unchanged. The home/filesystem-root
-    // DECISION, however, is shared with the daemon/catch-up guard: both wrap
-    // `root_guard::too_broad_refusal` and must agree on what counts as "too
-    // broad to run background services in".
-    too_broad_root(project_root).map(|(kind, resolved)| match kind {
-        RootRefusal::FilesystemRoot => format!(
-            "refusing to watch the filesystem root ({}); launch with --path <project> or open the workspace as the working directory",
-            resolved.display()
-        ),
-        _ => format!(
-            "refusing to watch the home directory ({}); launch with --path <project> or open the workspace as the working directory",
-            resolved.display()
-        ),
-    })
 }
 
 /// Returns `Some(reason)` when `project_root` is too broad to run daemon
@@ -365,27 +370,67 @@ fn home_or_too_broad_root_reason(project_root: &Path) -> Option<String> {
 /// The root is compared as spelled and as its real path, so `~/.`, a
 /// user-supplied `/config/.` and a link to `$HOME` all count as `$HOME`.
 ///
-/// This is the single source of truth shared by the watcher guard
-/// (`watch_disabled_reason`) and the daemon/catch-up guard in the CLI; the
-/// message is phrased generically because it now governs more than the watcher.
+/// [`live_services_refusal_reason`] refuses these roots with the same message
+/// and refuses more; the background services use that one.
 pub fn too_broad_root_reason(project_root: &Path) -> Option<String> {
-    too_broad_root(project_root).map(|(kind, resolved)| match kind {
-        RootRefusal::FilesystemRoot => format!(
-            "launched at the filesystem root ({}); daemon, watcher, and catch-up are disabled — launch with --path <project> or open a project folder",
-            resolved.display()
-        ),
-        _ => format!(
-            "launched at the home directory ({}); daemon, watcher, and catch-up are disabled — launch with --path <project> or open a project folder",
-            resolved.display()
-        ),
-    })
+    root_guard::too_broad_refusal(project_root)
+        .map(|refused| services_refusal(project_root, &refused))
 }
 
-/// The shared decision (`FilesystemRoot` or `HomeDirectory`) and the path the
-/// messages show: the root canonicalized leniently, as they always have.
-fn too_broad_root(project_root: &Path) -> Option<(RootRefusal, PathBuf)> {
-    let refused = root_guard::too_broad_refusal(project_root)?;
-    Some((refused.kind, canonicalize_lenient(project_root)))
+/// Returns `Some(reason)` when no background service may run against
+/// `project_root`: no shared daemon, no watcher and no catch-up sync. That is
+/// every root no index may be built in, as
+/// `codegraph_core::root_guard::indexable_root_refusal` decides: the
+/// filesystem root and `$HOME` (with [`too_broad_root_reason`]'s message), a
+/// folder above `$HOME`, a Windows drive root under WSL, a system folder
+/// itself, a credential folder in `$HOME` or anything below it, and on
+/// Windows a network or device path. Returns `None` for any other project,
+/// including the ones below `$HOME` and in the temporary directory.
+///
+/// This is the single source of truth shared by the watcher guard
+/// ([`watch_disabled_reason`]), the daemon's startup and live-service guards,
+/// and the CLI's serve paths.
+pub fn live_services_refusal_reason(project_root: &Path) -> Option<String> {
+    live_services_refusal_reason_with(project_root, &root_guard::indexable_root_refusal)
+}
+
+fn live_services_refusal_reason_with(project_root: &Path, guard: RootGuard<'_>) -> Option<String> {
+    guard(project_root).map(|refused| services_refusal(project_root, &refused))
+}
+
+fn services_refusal(project_root: &Path, refused: &Refused) -> String {
+    format!(
+        "launched at {}; daemon, watcher, and catch-up are disabled — launch with --path <project> or open a project folder",
+        refused_root(project_root, refused)
+    )
+}
+
+/// What a refused root is and the path shown for it. The filesystem root and
+/// `$HOME` show the root canonicalized leniently, as their messages always
+/// have; the other refusals show the path as the guard spelled it, and the
+/// form it was refused on, without asking the file system again (on Windows a
+/// network path is never resolved).
+fn refused_root(project_root: &Path, refused: &Refused) -> String {
+    let what = match refused.kind {
+        RootRefusal::FilesystemRoot => "the filesystem root",
+        RootRefusal::HomeDirectory => "the home directory",
+        RootRefusal::HomeAncestor => "a folder above the home directory",
+        RootRefusal::WslDriveRoot => "a Windows drive root that WSL mounts",
+        RootRefusal::SensitiveSystem => "a sensitive system directory",
+        RootRefusal::SensitiveHome => "a sensitive directory",
+        RootRefusal::NetworkPath => "a network or device path",
+    };
+    match (refused.kind, &refused.resolved) {
+        (RootRefusal::FilesystemRoot | RootRefusal::HomeDirectory, _) => {
+            format!("{what} ({})", canonicalize_lenient(project_root).display())
+        }
+        (_, Some(resolved)) => format!(
+            "{what} ({}, which resolves to {})",
+            refused.spelled.display(),
+            resolved.display()
+        ),
+        (_, None) => format!("{what} ({})", refused.spelled.display()),
+    }
 }
 
 fn canonicalize_lenient(path: &Path) -> PathBuf {
@@ -496,6 +541,130 @@ mod tests {
         assert!(
             watch_disabled_reason(&project, false).is_none(),
             "a normal project subdir must be watchable"
+        );
+    }
+
+    /// The kinds the shared guard refuses beyond `$HOME` and the filesystem
+    /// root, with the words their messages use.
+    const MORE_REFUSED: [(RootRefusal, &str); 5] = [
+        (
+            RootRefusal::HomeAncestor,
+            "a folder above the home directory",
+        ),
+        (
+            RootRefusal::WslDriveRoot,
+            "a Windows drive root that WSL mounts",
+        ),
+        (RootRefusal::SensitiveSystem, "a sensitive system directory"),
+        (RootRefusal::SensitiveHome, "a sensitive directory"),
+        (RootRefusal::NetworkPath, "a network or device path"),
+    ];
+
+    fn refused(kind: RootRefusal, spelled: &Path, resolved: Option<&Path>) -> Refused {
+        Refused {
+            kind,
+            spelled: spelled.to_path_buf(),
+            resolved: resolved.map(Path::to_path_buf),
+        }
+    }
+
+    #[test]
+    fn every_root_the_guard_refuses_stays_unwatched_even_with_force_watch() {
+        let mut env = env_guard();
+        env.set("CODEGRAPH_FORCE_WATCH", "1");
+        env.remove(CODEGRAPH_NO_WATCH);
+        let root = crate::sync::tests::TestDir::new("watch-policy-refused");
+
+        for (kind, what) in MORE_REFUSED {
+            let refusal = refused(kind, root.path(), None);
+            let reason = watch_disabled_reason_with(root.path(), false, &|_| Some(refusal.clone()));
+            assert_eq!(
+                reason,
+                Some(format!(
+                    "refusing to watch {what} ({}); launch with --path <project> or open the \
+                     workspace as the working directory",
+                    root.path().display()
+                )),
+                "{kind:?} must stop the watcher, FORCE_WATCH or not"
+            );
+        }
+        assert_eq!(
+            watch_disabled_reason_with(root.path(), false, &|_| None),
+            None,
+            "a root the guard lets through is watched"
+        );
+    }
+
+    #[test]
+    fn live_services_refusal_keeps_the_too_broad_words_and_names_the_rest() {
+        let root = crate::sync::tests::TestDir::new("live-services-refused");
+        let shown = canonicalize_lenient(root.path());
+        let tail = "daemon, watcher, and catch-up are disabled — launch with --path <project> or \
+                    open a project folder";
+        for (kind, what) in [
+            (RootRefusal::FilesystemRoot, "the filesystem root"),
+            (RootRefusal::HomeDirectory, "the home directory"),
+        ] {
+            let refusal = refused(kind, Path::new("spelled"), None);
+            assert_eq!(
+                live_services_refusal_reason_with(root.path(), &|_| Some(refusal.clone())),
+                Some(format!("launched at {what} ({}); {tail}", shown.display())),
+                "{kind:?} keeps the message too_broad_root_reason always gave"
+            );
+        }
+        let link = root.path().join("link");
+        let target = root.path().join("target");
+        for (kind, what) in MORE_REFUSED {
+            let refusal = refused(kind, &link, None);
+            assert_eq!(
+                live_services_refusal_reason_with(&link, &|_| Some(refusal.clone())),
+                Some(format!("launched at {what} ({}); {tail}", link.display())),
+            );
+            let refusal = refused(kind, &link, Some(&target));
+            assert_eq!(
+                live_services_refusal_reason_with(&link, &|_| Some(refusal.clone())),
+                Some(format!(
+                    "launched at {what} ({}, which resolves to {}); {tail}",
+                    link.display(),
+                    target.display()
+                )),
+            );
+        }
+        assert_eq!(
+            live_services_refusal_reason_with(root.path(), &|_| None),
+            None
+        );
+    }
+
+    /// A folder the shared guard refuses whatever `HOME` is: a system folder
+    /// on Unix (`/proc`, where nothing can be created), a UNC path on Windows.
+    #[cfg(unix)]
+    const REFUSED_WHATEVER_HOME_IS: &str = "/proc";
+    #[cfg(windows)]
+    const REFUSED_WHATEVER_HOME_IS: &str = r"\\127.0.0.1\cg-no-such-share\cg-unc-probe";
+
+    /// The watcher and the services use the shared guard itself, not only the
+    /// too-broad check. `HOME` is neither changed nor needed.
+    #[test]
+    fn the_watcher_and_the_services_use_the_shared_guard() {
+        let mut env = env_guard();
+        env.set("CODEGRAPH_FORCE_WATCH", "1");
+        env.remove(CODEGRAPH_NO_WATCH);
+        let refused = Path::new(REFUSED_WHATEVER_HOME_IS);
+
+        let watch = watch_disabled_reason(refused, false);
+        assert!(
+            watch
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("refusing to watch ")),
+            "{refused:?} was not refused a watcher: {watch:?}"
+        );
+        let services = live_services_refusal_reason(refused);
+        assert!(
+            services
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("launched at ")),
+            "{refused:?} was not refused live services: {services:?}"
         );
     }
 
