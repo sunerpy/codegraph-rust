@@ -548,8 +548,11 @@ pub fn bind_tokio(rendezvous: &Rendezvous) -> io::Result<AsyncListener> {
 mod tests {
     use super::*;
 
+    /// A directory under `/tmp`, so the sockets a test binds there fit a Unix
+    /// socket address wherever the temporary directory is (macOS allows 104
+    /// bytes and puts it under `/var/folders/...`).
     fn scratch(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = Path::new("/tmp").join(format!(
             "cg-transport-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
