@@ -603,9 +603,11 @@ fn supplemental_watches(dir_links: &[(String, PathBuf)]) -> (Vec<(String, PathBu
     (links, truncated)
 }
 
-/// Map an event a supplemental watch reported under its canonical target
-/// (FSEvents reports real paths) back to the logical path the index uses; the
-/// longest matching target wins, and any other path is returned unchanged.
+/// Map an event a supplemental watch reported under its canonical target back
+/// to the logical path the index uses; the longest matching target wins, and
+/// any other path is returned unchanged. notify 8's FSEvents backend reported
+/// real paths; notify 9 reports every backend's events under the registered
+/// path, so this is a guard that normally leaves the path as it is.
 fn logical_event_path(
     path: &Path,
     project_root: &Path,
@@ -1363,8 +1365,8 @@ impl ProjectWatcher {
             })?;
             // Windows ReadDirectoryChangesW and macOS FSEvents cover descendants
             // with one recursive root watch. Registering every directory separately
-            // is both redundant and expensive on Windows (one 16 KiB buffer plus OS
-            // handles per registration in notify v6). Other targets retain the
+            // is both redundant and expensive on Windows (one 64 KiB buffer plus OS
+            // handles per registration in notify 9). Other targets retain the
             // pruned per-directory NonRecursive strategy that prevents Linux
             // inotify exhaustion.
             let backend = platform_watch_backend();
@@ -1705,11 +1707,12 @@ fn forward_notify(tx: &Sender<LoopMessage>, event: notify::Result<Event>) {
     }
 }
 
-/// Whether an event can mean a file or directory changed. notify 8's inotify
-/// backend also reports every open (`IN_OPEN`) as an access event, which notify
-/// 6 never did. An open changes nothing, and the loop's own directory scans and
-/// the sync's own reads would feed it back as pending changes forever. Only a
-/// close after writing is an access worth a sync.
+/// Whether an event can mean a file or directory changed. notify's default
+/// event kinds still include opens, so its inotify backend reports every open
+/// (`IN_OPEN`) as an access event, which notify 6 never did. An open changes
+/// nothing, and the loop's own directory scans and the sync's own reads would
+/// feed it back as pending changes forever. Only a close after writing is an
+/// access worth a sync.
 fn changes_content(kind: &EventKind) -> bool {
     match kind {
         EventKind::Access(access) => *access == AccessKind::Close(AccessMode::Write),
@@ -2226,8 +2229,9 @@ fn event_loop(ctx: EventLoopCtx) {
                     full_sync_pending = true;
                 }
                 // The backend may have dropped events (upstream #2025's
-                // `filename == null`, an inotify overflow, an FSEvents drop):
-                // only a full scan finds what they would have reported.
+                // `filename == null`, an inotify overflow, an FSEvents drop, a
+                // Windows buffer overflow or unreadable notification): only a
+                // full scan finds what they would have reported.
                 if rescan && runtime_scope.enabled {
                     full_sync_pending = true;
                     begin_lost_event_recovery(
@@ -2281,8 +2285,10 @@ fn event_loop(ctx: EventLoopCtx) {
                 match drift_check_fn() {
                     Ok(Some(detail)) => {
                         // A backend that lost events may also have dropped its
-                        // watch without saying so (notify's Windows backend on an
-                        // unexpected error code): register the root again.
+                        // watch: notify's Windows backend reports a failed read
+                        // and then stops that watch, and the loop only logs the
+                        // error. The sentinel stays the backstop: register the
+                        // root again.
                         rewatch_root(&watcher, &project_root, &on_sync_error);
                         full_sync_pending = true;
                         begin_lost_event_recovery(
@@ -2718,8 +2724,9 @@ mod tests {
     #[test]
     fn only_content_changes_reach_the_loop() {
         use notify::event::{CreateKind, DataChange, ModifyKind};
-        // notify 8 reports every open; an open, a read or a read-only close
-        // changes nothing. A close after writing, and every other kind, can.
+        // notify's default event kinds still include opens; an open, a read or
+        // a read-only close changes nothing. A close after writing, and every
+        // other kind, can.
         for (kind, expected) in [
             (EventKind::Access(AccessKind::Open(AccessMode::Any)), false),
             (EventKind::Access(AccessKind::Read), false),
@@ -3906,6 +3913,33 @@ mod tests {
         assert_eq!(
             classify_notify_error(&notify::Error::new(notify::ErrorKind::WatchNotFound)),
             WatchErrorClass::Other
+        );
+        // What notify 9's backends report besides exhaustion: a missing path
+        // (Windows reported it as Generic before), an opaque backend failure, a
+        // malformed Windows notification, and an FSEvents stream that would not
+        // start. None has an errno the loop can act on.
+        for err in [
+            notify::Error::path_not_found(),
+            notify::Error::generic("backend failure"),
+            notify::Error::io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid directory notification record",
+            )),
+            notify::Error::new(notify::ErrorKind::WatchStartFailed),
+        ] {
+            assert_eq!(
+                classify_notify_error(&err),
+                WatchErrorClass::Other,
+                "{err:?}"
+            );
+        }
+        // The FSEvents root budget and inotify's watch limit share one kind.
+        assert_eq!(
+            classify_notify_error(
+                &notify::Error::new(notify::ErrorKind::MaxFilesWatch)
+                    .add_path(PathBuf::from("/project/linked"))
+            ),
+            WatchErrorClass::Warn
         );
     }
 
@@ -6301,7 +6335,8 @@ mod tests {
     /// What each backend reports for a directory that arrives whole, by notify
     /// kind: inotify's `IN_MOVED_TO` (also Windows' `FILE_ACTION_RENAMED_NEW_NAME`),
     /// inotify's `IN_CREATE` of a directory filled before its watch exists,
-    /// FSEvents' `ItemRenamed` and Windows' `FILE_ACTION_ADDED`.
+    /// FSEvents' `ItemRenamed` and Windows' `FILE_ACTION_ADDED`, which notify 9
+    /// reports as `Create(Folder)` when it can tell and `Create(Any)` otherwise.
     fn w729_arrival_shapes() -> Vec<(&'static str, EventKind)> {
         use notify::event::{CreateKind, ModifyKind, RenameMode};
         vec![
@@ -6309,12 +6344,18 @@ mod tests {
                 "inotify moved-to / windows renamed-new-name",
                 EventKind::Modify(ModifyKind::Name(RenameMode::To)),
             ),
-            ("inotify create", EventKind::Create(CreateKind::Folder)),
+            (
+                "inotify create / windows added",
+                EventKind::Create(CreateKind::Folder),
+            ),
             (
                 "fsevents renamed",
                 EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
             ),
-            ("windows added", EventKind::Create(CreateKind::Any)),
+            (
+                "windows added, kind unknown",
+                EventKind::Create(CreateKind::Any),
+            ),
         ]
     }
 
@@ -7185,5 +7226,112 @@ mod tests {
             synced.lock().unwrap()
         );
         assert_eq!(full_after, full_before, "reading a file runs no full sync");
+    }
+
+    /// The kinds of the events on `rx` that name `path`: read until `quiet`
+    /// after the first one `last` accepts, or for `wait` when none does, and
+    /// whether one did.
+    fn kinds_naming(
+        rx: &mpsc::Receiver<Event>,
+        path: &Path,
+        wait: Duration,
+        quiet: Duration,
+        last: impl Fn(&EventKind) -> bool,
+    ) -> (bool, Vec<EventKind>) {
+        let mut kinds = Vec::new();
+        let mut arrived = false;
+        let mut until = Instant::now() + wait;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            let Ok(event) = rx.recv_timeout(left) else {
+                break;
+            };
+            if !event.paths.iter().any(|named| named == path) {
+                continue;
+            }
+            if !arrived && last(&event.kind) {
+                arrived = true;
+                until = Instant::now() + quiet;
+            }
+            kinds.push(event.kind);
+        }
+        (arrived, kinds)
+    }
+
+    /// The watcher registers a directory it already watches again, with the
+    /// same mode and path: `register_dir_alone` and `register_new_dirs` on the
+    /// per-directory backends, and `rewatch_root`'s unwatch and watch on the
+    /// recursive ones. One watch must stay live: a change arrives once for each
+    /// kind and path, and a single unwatch stops the events. Real backend;
+    /// FSEvents gets up to 5 s to deliver.
+    #[test]
+    fn rewatching_a_watched_directory_keeps_one_watch() {
+        const ARRIVAL: Duration = Duration::from_secs(5);
+        const QUIET: Duration = Duration::from_secs(1);
+        let dir = crate::sync::tests::TestDir::new("watch-rewatch-one");
+        let root = w729_root(dir.path());
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            if let Ok(event) = event {
+                let _ = tx.send(event);
+            }
+        })
+        .expect("the platform watcher starts");
+        let per_dir =
+            watch_registration(platform_watch_backend()) == WatchRegistration::PerDirNonRecursive;
+        let mode = if per_dir {
+            RecursiveMode::NonRecursive
+        } else {
+            RecursiveMode::Recursive
+        };
+        watcher.watch(&root, mode).expect("first watch");
+        if per_dir {
+            watcher.watch(&root, mode).expect("the same watch again");
+        } else {
+            watcher.unwatch(&root).expect("rewatch_root's unwatch");
+            watcher.watch(&root, mode).expect("rewatch_root's watch");
+        }
+        // inotify reports a write as create, open, modify and close-write;
+        // FSEvents and Windows report a new directory once.
+        let change = |name: &str| {
+            if per_dir {
+                let path = root.join(format!("{name}.txt"));
+                fs::write(&path, "x").unwrap();
+                path
+            } else {
+                let path = root.join(name);
+                fs::create_dir(&path).unwrap();
+                path
+            }
+        };
+        let last = |kind: &EventKind| {
+            if per_dir {
+                *kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
+            } else {
+                matches!(kind, EventKind::Create(_))
+            }
+        };
+
+        let first = change("first");
+        let (arrived, kinds) = kinds_naming(&rx, &first, ARRIVAL, QUIET, last);
+        assert!(
+            arrived,
+            "the re-registered watch reports {first:?}: {kinds:?}"
+        );
+        let repeated: Vec<_> = kinds
+            .iter()
+            .filter(|kind| kinds.iter().filter(|other| other == kind).count() > 1)
+            .collect();
+        assert!(
+            repeated.is_empty(),
+            "each kind arrives once for {first:?}: {kinds:?}"
+        );
+
+        watcher.unwatch(&root).expect("one unwatch");
+        let second = change("second");
+        let (_, after) = kinds_naming(&rx, &second, QUIET, QUIET, |_| false);
+        assert!(
+            after.is_empty(),
+            "one unwatch stops the events: {second:?} reported {after:?}"
+        );
     }
 }
