@@ -470,30 +470,3 @@ impl Drop for ProjectDaemon {
         let _ = self.child.wait();
     }
 }
-
-/// On drop, stops the daemon a session started on its own for the project:
-/// asked to drain, then killed if it is still there.
-#[cfg(unix)]
-pub struct SpawnedDaemon(pub PathBuf);
-
-#[cfg(unix)]
-impl Drop for SpawnedDaemon {
-    fn drop(&mut self) {
-        let Some(pid) = daemon_pid(&self.0) else {
-            return;
-        };
-        let _ = codegraph_daemon::request_daemon_shutdown(&self.0, &project_identity(&self.0));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while codegraph_daemon::is_process_alive(pid) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(25));
-        }
-        if codegraph_daemon::is_process_alive(pid)
-            && let Ok(pid) = libc::pid_t::try_from(pid)
-        {
-            // SAFETY: plain kill(2) of the daemon this test's session started.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
-    }
-}

@@ -12,16 +12,17 @@
 //!
 //! In every case `tools/list` and `codegraph_search` are answered after the
 //! adoption, the session keeps running, and `initialize` is answered once.
-//! The `rootUri` case runs with `CODEGRAPH_NO_DAEMON=1` and with the daemon;
-//! the `roots/list` case, where `notifications/initialized` arrives before the
-//! adoption, runs with `CODEGRAPH_NO_DAEMON=1`. `$HOME` is private.
+//! The `rootUri` case runs with `CODEGRAPH_NO_DAEMON=1` and through the
+//! project's running daemon; the `roots/list` case, where
+//! `notifications/initialized` arrives before the adoption, runs with
+//! `CODEGRAPH_NO_DAEMON=1`. `$HOME` is private.
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
 use crate::session_harness::{
-    Scratch, Session, SpawnedDaemon, command, daemon_pid, indexed_mini, initialize_params,
+    ProjectDaemon, Scratch, Session, command, daemon_pid, indexed_mini, initialize_params,
 };
 
 /// `serve --mcp` started the way an IDE starts it at `$HOME`: cwd `$HOME`, no
@@ -96,17 +97,27 @@ fn a_root_uri_project_is_served_after_initialize_through_its_daemon() {
     let scratch = Scratch::new("home-rooturi-daemon");
     let home = scratch.dir("home");
     let project = indexed_mini(&scratch, "project");
-    let _daemon = SpawnedDaemon(project.clone());
+    // Running before the session starts, so the session attaches to it. A
+    // daemon the session spawned itself may not accept yet when the session
+    // stops waiting for it, and the session then serves the project in its
+    // own process, where every check below would pass without the proxy.
+    let daemon = ProjectDaemon::start(&project, &scratch);
     let mut session = session_at_home(&scratch, &home, false, "session");
-    session.also_show(codegraph_daemon::daemon_log_path(&project).unwrap());
+    session.also_show(scratch.path().join("daemon.log"));
     session.request(1, "initialize", initialize_naming(&project));
     session.reply(1);
     session.notify("notifications/initialized");
     serves_the_adopted_project(&mut session);
+    let stderr = session.stderr();
     assert!(
-        daemon_pid(&project).is_some_and(|pid| pid != session.pid()),
-        "no daemon serves the adopted project; stderr:\n{}",
-        session.stderr()
+        stderr.contains("adopted-root: attaching to existing daemon")
+            && !stderr.contains("serving direct"),
+        "the adopted session was not proxied to the daemon:\n{stderr}"
+    );
+    assert_eq!(
+        daemon_pid(&project),
+        Some(daemon.pid()),
+        "another daemon took over the project; stderr:\n{stderr}"
     );
     assert!(session.finish().success());
 }
