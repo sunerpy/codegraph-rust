@@ -14,6 +14,7 @@
 //! something else in between is refused too.
 
 use crate::config::MAX_FILE_SIZE_CEILING;
+use crate::node_id::hash_content;
 use crate::project_path::is_stored_form;
 use std::borrow::Cow;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -49,17 +50,80 @@ pub enum SourceText {
     Oversize(u64),
     /// An MPEG transport stream named `.ts`: video, not source.
     MpegTransportStream,
+    /// A file that is there but could not be read (its mode, a directory's
+    /// on its path, or another process's lock refused it): the kind of the
+    /// error stands in for its content. No reader here returns it; an
+    /// indexing pass records a failed read as it ([`Self::of_failed_read`]),
+    /// so the file keeps a row without content until a read succeeds.
+    Unreadable(io::ErrorKind),
 }
 
 impl SourceText {
+    /// What an indexing pass records of a source file whose read failed with
+    /// `error`: [`Self::Unreadable`] when the file is there but could not be
+    /// read, and `None` when the path names no regular file the scan admits,
+    /// which then has no row, as a deleted file has none: the file is gone
+    /// (removed, or a directory on its path replaced by a file), the path is
+    /// a link that loops, or it is no regular file once opened (refused with
+    /// `InvalidInput` here).
+    pub fn of_failed_read(error: &io::Error) -> Option<Self> {
+        match error.kind() {
+            io::ErrorKind::NotFound
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::InvalidInput => None,
+            _ if is_link_loop(error) => None,
+            kind => Some(Self::Unreadable(kind)),
+        }
+    }
+
     /// What the index hashes for this file: its text within the limit, its
-    /// size stamp over it, and nothing for a file that is not source.
+    /// size stamp over it, and nothing for a file that is not source or was
+    /// not read.
     pub fn hash_input(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::Text(text) => Some(Cow::Borrowed(text)),
             Self::Oversize(size) => Some(Cow::Owned(oversize_stamp(*size))),
-            Self::MpegTransportStream => None,
+            Self::MpegTransportStream | Self::Unreadable(_) => None,
         }
+    }
+
+    /// The content hash the index records for this file: the hash of
+    /// [`Self::hash_input`], and an empty one for a file it could not read,
+    /// which no content hashes to, so the row never passes for the file once
+    /// a read succeeds. `None` for a file that is not source, which has no
+    /// row.
+    pub fn content_hash(&self) -> Option<String> {
+        match self {
+            Self::Unreadable(_) => Some(String::new()),
+            _ => self.hash_input().map(|input| hash_content(&input)),
+        }
+    }
+}
+
+/// The size an index records for a file it could not read
+/// ([`SourceText::Unreadable`]): no file has it, so a sync never takes the
+/// row's stamp for the file's stat and reads the file again.
+pub const UNREADABLE_SIZE: i64 = -1;
+
+/// The modification time an index records beside [`UNREADABLE_SIZE`].
+pub const UNREADABLE_MODIFIED_AT: i64 = 0;
+
+/// Whether `error` reports a link that loops (ELOOP, or Windows'
+/// `ERROR_CANT_RESOLVE_FILENAME`), a kind stable Rust does not name.
+fn is_link_loop(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+        error.raw_os_error() == Some(ERROR_CANT_RESOLVE_FILENAME)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
     }
 }
 
@@ -158,6 +222,21 @@ pub fn is_source_file(path: &Path, relative: &str, max_bytes: u64) -> io::Result
     file.take(MPEG_TS_SNIFF_BYTES as u64)
         .read_to_end(&mut head)?;
     Ok(!is_mpeg_transport_stream(&head))
+}
+
+/// Open the file at `path`, whose `stat` is `metadata`, the way
+/// [`read_source_file`] opens it, and close it unread: whether a read would
+/// get past its open. A change of mode or owner moves neither a file's size
+/// nor its modification time, so a pass that takes an unchanged stat for an
+/// unchanged file asks this first. A file the `stat` shows over the limit is
+/// never opened, as the read stamps it unopened.
+pub fn probe_source_file(path: &Path, metadata: &Metadata, max_bytes: u64) -> io::Result<()> {
+    if metadata.len() > max_bytes.min(MAX_FILE_SIZE_CEILING) {
+        return Ok(());
+    }
+    let file = open_following(path, OpenOptions::new().read(true))?;
+    check_opened_regular(&file)?;
+    Ok(())
 }
 
 /// Open `path` with `options` if it names a regular file, following links as
@@ -1051,6 +1130,108 @@ mod tests {
         assert_eq!(read.unwrap(), SourceText::Oversize(65));
         assert!(is_source.unwrap());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A failed read is recorded as unreadable unless the path names no
+    /// regular file the scan admits: gone, under a file, a looping link, or
+    /// refused as no regular file.
+    #[test]
+    fn a_failed_read_is_unreadable_unless_the_path_names_no_regular_file() {
+        let failed = |kind: io::ErrorKind| SourceText::of_failed_read(&io::Error::from(kind));
+        for gone in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::NotADirectory,
+            io::ErrorKind::InvalidInput,
+        ] {
+            assert_eq!(failed(gone), None, "{gone:?}");
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ResourceBusy,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Other,
+        ] {
+            assert_eq!(failed(kind), Some(SourceText::Unreadable(kind)), "{kind:?}");
+        }
+        let dir = temp_dir("failed-read");
+        let missing = read_source_file(&dir.join("missing.ts"), "missing.ts", 64).unwrap_err();
+        assert_eq!(SourceText::of_failed_read(&missing), None);
+        let folder = dir.join("folder.ts");
+        fs::create_dir(&folder).unwrap();
+        let folder = read_source_file(&folder, "folder.ts", 64).unwrap_err();
+        assert_eq!(SourceText::of_failed_read(&folder), None);
+        fs::write(dir.join("file.ts"), "x").unwrap();
+        let under = dir.join("file.ts").join("under.ts");
+        let under = read_source_file(&under, "file.ts/under.ts", 64).unwrap_err();
+        assert_eq!(SourceText::of_failed_read(&under), None, "{under}");
+        #[cfg(unix)]
+        {
+            let link = dir.join("loop.ts");
+            std::os::unix::fs::symlink(&link, &link).unwrap();
+            let looped = read_source_file(&link, "loop.ts", 64).unwrap_err();
+            assert_eq!(SourceText::of_failed_read(&looped), None, "{looped}");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An unreadable file records no hash input and an empty content hash,
+    /// which no content hashes to; a text and a size stamp record their hash.
+    #[test]
+    fn an_unreadable_file_records_an_empty_content_hash() {
+        let unreadable = SourceText::Unreadable(io::ErrorKind::PermissionDenied);
+        assert_eq!(unreadable.hash_input(), None);
+        assert_eq!(unreadable.content_hash(), Some(String::new()));
+        assert_ne!(hash_content(""), "", "an empty file still hashes");
+        assert_eq!(
+            SourceText::Text(String::new()).content_hash(),
+            Some(hash_content(""))
+        );
+        assert_eq!(
+            SourceText::Oversize(65).content_hash(),
+            Some(hash_content("codegraph:oversize:65"))
+        );
+        assert_eq!(SourceText::MpegTransportStream.content_hash(), None);
+    }
+
+    /// The probe opens a file within the limit the way a read does, so a file
+    /// whose mode denies the read fails it with the read's error; a file over
+    /// the limit is not opened at all.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_opens_a_file_the_way_a_read_does() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("probe");
+        let small = dir.join("small.ts");
+        let big = dir.join("big.ts");
+        fs::write(&small, "a".repeat(64)).unwrap();
+        fs::write(&big, "a".repeat(65)).unwrap();
+        let probe = |path: &Path| probe_source_file(path, &fs::metadata(path).unwrap(), 64);
+        probe(&small).expect("a readable file opens");
+        probe(&big).expect("a file over the limit is not opened");
+        for path in [&small, &big] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let denied = File::open(&small).is_err();
+        let small_probe = probe(&small);
+        let big_probe = probe(&big);
+        let small_read = read_source_file(&small, "small.ts", 64);
+        for path in [&small, &big] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::remove_dir_all(&dir).ok();
+        if !denied {
+            eprintln!("skipped: this process reads a file whatever its mode (root)");
+            return;
+        }
+        let error = small_probe.expect_err("a file whose mode denies the read");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert_eq!(small_read.unwrap_err().kind(), error.kind());
+        big_probe.expect("a file over the limit is not opened, whatever its mode");
+        let pagemap = Path::new("/proc/self/pagemap");
+        if cfg!(target_os = "linux") && pagemap.exists() {
+            let error = probe(pagemap).expect_err("a pseudo filesystem file");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        }
     }
 
     const CEILING: u64 = MAX_FILE_SIZE_CEILING;

@@ -19,12 +19,10 @@ use clap_complete::{Shell, generate};
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::display::{
-    escape_name, escape_node_name, escape_path, node_name, node_qualified_name, path_readings,
-    unescape_name,
+    escape_name, escape_node_name, node_name, node_qualified_name, path_readings, unescape_name,
 };
 use codegraph_core::generated_header::detect_generated_file;
 use codegraph_core::logger::{LoggerConfig, init_logger};
-use codegraph_core::node_id::hash_content;
 use codegraph_core::root_guard::{self, Refused, RootRefusal};
 use codegraph_core::types::{Edge, ExtractionResult, FileRecord, Language, Node, NodeKind};
 use codegraph_daemon::{InProcessWriter, READ_ONLY_SESSION_NOTICE, UNPROVEN_RENDEZVOUS_NOTICE};
@@ -2388,6 +2386,9 @@ fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> 
         }
         if let Some(notice) = outcome.unstorable_notice() {
             eprintln!("warning: {notice}");
+        }
+        if let Some(warning) = unreadable_warning(outcome.unreadable_paths()) {
+            eprintln!("warning: {warning}");
         }
     }
     diagnostic_run.finish_success(json!({
@@ -7367,6 +7368,8 @@ struct IndexSummary {
     edges_created: i64,
     duration_ms: i64,
     warnings: Vec<String>,
+    /// The stored paths of the files that could not be read, sorted.
+    unreadable: Vec<String>,
 }
 
 // Progress is a pure side effect: it only counts/displays and never gates,
@@ -7814,6 +7817,8 @@ fn index_project_inner(
     let mut files_errored = 0;
     let mut files_not_source = 0_u64;
     let mut warnings = Vec::new();
+    // The files that could not be read, in the scan's sorted order.
+    let mut unreadable = Vec::new();
 
     // Stream the graph to the store in capped batches instead of holding the whole
     // project in memory. Equivalence with the all-at-once path is byte-for-byte and
@@ -7942,25 +7947,32 @@ fn index_project_inner(
             let full = project.join(relative);
 
             parse_tracker.stage(index, "read");
+            // A file that is there but cannot be read is recorded with the
+            // failure and no content, and the rest of the project is indexed;
+            // one gone since the scan (or no regular file once opened) is not
+            // recorded, as a sync records neither.
             let (metadata, source) =
-                match codegraph_extract::read_source_file(&full, relative, options.max_file_size)
-                    .with_context(|| format!("reading source file {}", escape_path(&full)))
-                {
-                    Ok(read) => read,
-                    Err(error) => {
-                        parse_tracker.failed(index, &error);
-                        return Err(error);
-                    }
+                match codegraph_extract::read_source_file(&full, relative, options.max_file_size) {
+                    Ok((metadata, source)) => (Some(metadata), source),
+                    Err(error) => match codegraph_extract::SourceText::of_failed_read(&error) {
+                        Some(unreadable) => (None, unreadable),
+                        None => return Ok(None),
+                    },
                 };
             // A file over the limit was never read: its size stamp stands in for
             // its content, in the hash and in the generated-file check. A video
             // clip named `.ts` is not source at all, so it is not recorded.
-            let Some(hash_input) = source.hash_input() else {
+            let Some(content_hash) = source.content_hash() else {
                 return Ok(None);
             };
+            let hash_input = source.hash_input().unwrap_or_default();
             parse_tracker.stage(index, "prepare");
             let language = detect_language_of(relative, &source, &options.extensions);
-            parse_tracker.file_info(index, metadata.len(), language);
+            parse_tracker.file_info(
+                index,
+                metadata.as_ref().map_or(0, fs::Metadata::len),
+                language,
+            );
 
             let result =
                 codegraph_extract::engine::extraction_of(relative, &source, &options, |stage| {
@@ -7968,10 +7980,17 @@ fn index_project_inner(
                 });
             let file = FileRecord {
                 path: relative.clone(),
-                content_hash: hash_content(&hash_input),
+                content_hash,
                 language,
-                size: metadata.len() as i64,
-                modified_at: modified_millis(&metadata),
+                size: metadata
+                    .as_ref()
+                    .map_or(codegraph_core::source_file::UNREADABLE_SIZE, |metadata| {
+                        metadata.len() as i64
+                    }),
+                modified_at: metadata.as_ref().map_or(
+                    codegraph_core::source_file::UNREADABLE_MODIFIED_AT,
+                    modified_millis,
+                ),
                 indexed_at: now_millis(),
                 node_count: result
                     .nodes
@@ -8100,6 +8119,9 @@ fn index_project_inner(
                 files_skipped += 1;
             } else {
                 files_errored += 1;
+            }
+            if codegraph_extract::engine::is_read_failure_row(&file) {
+                unreadable.push(relative.clone());
             }
 
             let persist = (|| -> Result<()> {
@@ -8514,6 +8536,7 @@ fn index_project_inner(
     store.finish()?;
     finish_phase(&pb, "Published index");
     diagnostic_run.phase_end("publish", publish_started.elapsed(), json!({}));
+    unreadable.sort();
     let summary = IndexSummary {
         files_indexed,
         files_skipped,
@@ -8524,6 +8547,7 @@ fn index_project_inner(
         edges_created: after.edge_count - before.edge_count,
         duration_ms: started.elapsed().as_millis() as i64,
         warnings,
+        unreadable,
     };
     diagnostic_run.finish_success(json!({
         "durationMs": summary.duration_ms,
@@ -8896,6 +8920,43 @@ fn print_index_result(result: &IndexSummary) {
     for warning in &result.warnings {
         eprintln!("warning: {}", escape_name(warning));
     }
+    if let Some(warning) = unreadable_warning(&result.unreadable) {
+        eprintln!("warning: {warning}");
+    }
+}
+
+/// How many files [`unreadable_warning`] names before it counts the rest.
+const UNREADABLE_WARNING_NAMES: usize = 5;
+
+/// The warning an index or a sync ends with when it could not read the files
+/// at `paths`, stored paths in sorted order: how many there are, and the first
+/// five, each escaped as text output escapes a stored name. `None` when it
+/// read every file.
+fn unreadable_warning(paths: &[String]) -> Option<String> {
+    let total = paths.len();
+    if total == 0 {
+        return None;
+    }
+    let mut named = paths
+        .iter()
+        .take(UNREADABLE_WARNING_NAMES)
+        .map(|path| escape_name(path))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if total > UNREADABLE_WARNING_NAMES {
+        named.push_str(&format!(
+            " (+{} more)",
+            format_number((total - UNREADABLE_WARNING_NAMES) as i64)
+        ));
+    }
+    Some(if total == 1 {
+        format!("1 file could not be read, so its symbols are missing: {named}")
+    } else {
+        format!(
+            "{} files could not be read, so their symbols are missing: {named}",
+            format_number(total as i64)
+        )
+    })
 }
 
 #[derive(Debug)]
@@ -11877,6 +11938,7 @@ mod formatter_and_env_tests {
             edges_created: 3,
             duration_ms: 1200,
             warnings: vec!["a.cpp: parse produced no symbols (tree has errors)".to_string()],
+            unreadable: Vec::new(),
         });
         print_index_result(&IndexSummary {
             files_indexed: 0,
@@ -11888,6 +11950,7 @@ mod formatter_and_env_tests {
             edges_created: 0,
             duration_ms: 5,
             warnings: Vec::new(),
+            unreadable: Vec::new(),
         });
         print_index_result(&IndexSummary {
             files_indexed: 0,
@@ -11899,6 +11962,7 @@ mod formatter_and_env_tests {
             edges_created: 0,
             duration_ms: 5,
             warnings: Vec::new(),
+            unreadable: Vec::new(),
         });
         print_index_result(&IndexSummary {
             files_indexed: 0,
@@ -11910,6 +11974,7 @@ mod formatter_and_env_tests {
             edges_created: 0,
             duration_ms: 5,
             warnings: Vec::new(),
+            unreadable: Vec::new(),
         });
     }
 

@@ -1697,6 +1697,9 @@ fn fresh_text(project_root: &Path, stored: &FileRecord, max_file_size: u64) -> R
                 Read::Drifted
             }
         }
+        // The reader returns a failed read as an error, read as drifted
+        // above; this is never it.
+        SourceText::Unreadable(_) => Read::Drifted,
     }
 }
 

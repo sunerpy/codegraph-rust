@@ -291,7 +291,7 @@ pub fn detect_language_of(
 ) -> Language {
     match source {
         SourceText::Text(text) => detect_language_for_source(file_path, text, overrides),
-        SourceText::Oversize(_) | SourceText::MpegTransportStream => {
+        SourceText::Oversize(_) | SourceText::MpegTransportStream | SourceText::Unreadable(_) => {
             detect_language_with(file_path, overrides)
         }
     }
@@ -659,8 +659,9 @@ pub fn extract_file_with_options_observer(
 }
 
 /// The extraction result for one file as [`read_source_file`] saw it: a parse
-/// of its text, the size-skip result over the limit, and nothing at all for an
-/// MPEG transport stream, which is not source.
+/// of its text, the size-skip result over the limit, nothing at all for an
+/// MPEG transport stream, which is not source, and the read-failure result
+/// for a file that could not be read.
 pub fn extraction_of(
     relative_path: &str,
     source: &SourceText,
@@ -684,7 +685,47 @@ pub fn extraction_of(
             errors: Vec::new(),
             duration_ms: 0,
         },
+        SourceText::Unreadable(kind) => read_failure_result(*kind),
     }
+}
+
+/// The start of the one error the row of a file the index could not read
+/// records ([`read_failure_result`]).
+const READ_FAILURE_PREFIX: &str = "read failed: ";
+
+/// What extraction makes of a file the index could not read
+/// ([`SourceText::Unreadable`]): no node, and the one error
+/// `read failed: <kind>`, the kind as Rust names it (`PermissionDenied`).
+pub fn read_failure_result(kind: std::io::ErrorKind) -> ExtractionResult {
+    ExtractionResult {
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        unresolved_references: Vec::new(),
+        errors: vec![format!("{READ_FAILURE_PREFIX}{kind:?}")],
+        duration_ms: 0,
+    }
+}
+
+/// Whether `file` is the row of a file the index could not read: its errors
+/// hold the [`read_failure_result`] one.
+pub fn is_read_failure_row(file: &codegraph_core::types::FileRecord) -> bool {
+    file.errors
+        .iter()
+        .any(|error| error.starts_with(READ_FAILURE_PREFIX))
+}
+
+/// Whether `file` is the row a file whose read failed with `kind` gets, so
+/// that recording the failure again would change nothing: the stamp no file
+/// has, an empty content hash, and that failure's error.
+pub fn records_read_failure(
+    file: &codegraph_core::types::FileRecord,
+    kind: std::io::ErrorKind,
+) -> bool {
+    file.size == codegraph_core::source_file::UNREADABLE_SIZE
+        && file.modified_at == codegraph_core::source_file::UNREADABLE_MODIFIED_AT
+        && file.content_hash.is_empty()
+        && file.node_count == 0
+        && file.errors == read_failure_result(kind).errors
 }
 
 pub fn extract_project(

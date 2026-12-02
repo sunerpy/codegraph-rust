@@ -85,7 +85,9 @@ fn may_declare(language: Language) -> bool {
 pub fn row_of(language: Language, source: &SourceText, nodes: &[Node]) -> Option<HeadsRow> {
     match source {
         SourceText::Text(text) => row_of_text(language, text, nodes),
-        SourceText::Oversize(_) | SourceText::MpegTransportStream => None,
+        SourceText::Oversize(_) | SourceText::MpegTransportStream | SourceText::Unreadable(_) => {
+            None
+        }
     }
 }
 

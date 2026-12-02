@@ -31,7 +31,9 @@ use codegraph_resolve::module_surface::{
 use codegraph_store::Store;
 
 /// `source`'s surface, as an index computes it from the text it extracts.
-/// An MPEG transport stream named `.ts` is no source and has none.
+/// An MPEG transport stream named `.ts` is no source and has none, and a file
+/// the index could not read has none either, as one gone since it was indexed
+/// has none when a sync reads the rows again.
 pub fn surface_of(
     relative: &str,
     language: Language,
@@ -40,7 +42,7 @@ pub fn surface_of(
     match source {
         SourceText::Text(text) => module_surface::module_surface(relative, language, Some(text)),
         SourceText::Oversize(_) => module_surface::module_surface(relative, language, None),
-        SourceText::MpegTransportStream => None,
+        SourceText::MpegTransportStream | SourceText::Unreadable(_) => None,
     }
 }
 

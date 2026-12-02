@@ -52,16 +52,18 @@ use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use codegraph_core::IndexPaths;
 use codegraph_core::node_id::hash_content;
 use codegraph_core::project_path::is_stored_form;
 use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_file_nofollow};
-use codegraph_core::{IndexPaths, source_file::is_source_file, source_file::read_source_file};
 use codegraph_extract::ExtractOptions;
 use codegraph_extract::engine::{Membership, scan_membership, scan_project};
 use codegraph_store::{CURRENT_EXTRACTION_VERSION, Store};
 use serde::{Deserialize, Serialize};
 
-use crate::sync::{PendingChanges, modified_millis};
+use crate::sync::{
+    PendingChange, PendingChanges, modified_millis, tracked_change, untracked_is_added,
+};
 
 /// `project_metadata` key holding the git record (one JSON value, so it can
 /// never be read half-written).
@@ -716,28 +718,24 @@ pub(crate) fn git_fast_pending(
         let stored = store.file_by_path(&relative)?;
         match (stored, membership) {
             (None, Membership::Admitted) => {
-                // An untracked video clip named `.ts` is not source sync would add.
-                if is_source_file(&full, &relative, options.max_file_size)? {
+                // As the full inventory decides it: an untracked video clip
+                // named `.ts` is not source sync would add, and a file it
+                // cannot read is added with the failure recorded.
+                if untracked_is_added(&full, &relative, options.max_file_size) {
                     pending.added.push(relative);
                 }
             }
             (None, _) => {}
             (Some(_), _) if membership != Membership::Admitted => pending.removed.push(relative),
             (Some(stored), _) => {
-                let metadata = fs::metadata(&full)?;
-                if stored.size == metadata.len() as i64
-                    && stored.modified_at == modified_millis(&metadata)
-                {
-                    continue;
-                }
-                let (_, source) = read_source_file(&full, &relative, options.max_file_size)?;
-                match source.hash_input() {
-                    // A tracked file that became a video clip leaves the index.
-                    None => pending.removed.push(relative),
-                    Some(input) if stored.content_hash != hash_content(&input) => {
-                        pending.modified.push(relative);
-                    }
-                    Some(_) => {}
+                // git lists a file whose mode changed, so a file that became
+                // unreadable is a candidate: the inventory's own judgement
+                // (an open behind a matching stat, the recorded failure of a
+                // file still unreadable) decides it.
+                match tracked_change(&full, &relative, &stored, options.max_file_size, false) {
+                    Some(PendingChange::Modified) => pending.modified.push(relative),
+                    Some(PendingChange::Removed) => pending.removed.push(relative),
+                    None => {}
                 }
             }
         }

@@ -64,7 +64,9 @@ pub fn row_of(language: Language, source: &SourceText, nodes: &[Node]) -> Option
     }
     match source {
         SourceText::Text(text) => wiring_row(text, nodes),
-        SourceText::Oversize(_) | SourceText::MpegTransportStream => None,
+        SourceText::Oversize(_) | SourceText::MpegTransportStream | SourceText::Unreadable(_) => {
+            None
+        }
     }
 }
 

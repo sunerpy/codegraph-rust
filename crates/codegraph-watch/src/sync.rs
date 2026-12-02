@@ -7,15 +7,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use codegraph_core::IndexPaths;
 use codegraph_core::config::Config;
-use codegraph_core::display::escape_path;
 use codegraph_core::generated_header::{detect_generated_file, is_minifiable_script};
-use codegraph_core::node_id::hash_content;
 use codegraph_core::project_path::is_stored_form;
-use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_to_string, read_stored_source};
+use codegraph_core::source_file::{
+    CONFIG_READ_LIMIT, UNREADABLE_MODIFIED_AT, UNREADABLE_SIZE, probe_source_file,
+    read_regular_to_string, read_stored_source,
+};
 use codegraph_core::types::{FileRecord, Language, Node, NodeKind};
 use codegraph_extract::{
-    ExtensionOverrides, ExtractOptions, SourceText, detect_language_of, extract_file_with_options,
-    is_source_file, read_source_file,
+    ExtensionOverrides, ExtractOptions, SourceText, detect_language_of, is_source_file,
+    read_source_file,
 };
 use codegraph_resolve::ReferenceResolver;
 use codegraph_resolve::framework::FrameworkExtractionContext;
@@ -127,24 +128,59 @@ pub struct SyncOutcome {
     /// What the synthesis stage did, when this sync ran it: which steps ran
     /// and how many kept their recorded output (W9-00 row 27).
     pub synthesis: Option<Box<codegraph_resolve::synthesis::StageStats>>,
-    /// Root-relative entries this sync's scan skipped because the index cannot
+    /// What this sync leaves only to be reported ([`SyncNotices`]). Boxed,
+    /// and `None` when there is nothing, so the outcome stays small.
+    pub notices: Option<Box<SyncNotices>>,
+}
+
+/// What a sync leaves only to be reported, by its caller
+/// ([`SyncOutcome::notices`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SyncNotices {
+    /// Root-relative entries the sync's scan skipped because the index cannot
     /// store their names exactly, sorted (S1b-8). Empty for a sync that did not
-    /// scan. Only reported, by the caller: the CLI on stderr, the daemon and a
-    /// catch-up sync as a warning, the watcher at debug level. Boxed, and
-    /// `None` when there are none, so the outcome stays small.
-    pub unstorable: Option<Box<Vec<PathBuf>>>,
+    /// scan. Reported by the CLI on stderr, the daemon and a catch-up sync as
+    /// a warning, the watcher at debug level.
+    pub unstorable: Vec<PathBuf>,
+    /// Root-relative paths of the files the sync could not read, sorted and
+    /// each once: each holds the row of a file without content (size -1, no
+    /// node), which the next sync reads again. Reported by the CLI on stderr.
+    pub unreadable: Vec<String>,
 }
 
 impl SyncOutcome {
-    /// Records the entries the scan skipped ([`Self::unstorable`]).
+    /// Records the entries the scan skipped ([`SyncNotices::unstorable`]).
     pub(crate) fn set_unstorable(&mut self, unstorable: Vec<PathBuf>) {
-        self.unstorable = (!unstorable.is_empty()).then(|| Box::new(unstorable));
+        if !unstorable.is_empty() {
+            self.notices.get_or_insert_with(Box::default).unstorable = unstorable;
+        }
     }
 
-    /// The one-line hint for [`Self::unstorable`], or `None` when the scan
-    /// skipped no name ([`codegraph_extract::unstorable_notice`]).
+    /// Records that this sync could not read `relative`
+    /// ([`SyncNotices::unreadable`]).
+    pub(crate) fn note_unreadable(&mut self, relative: &str) {
+        let paths = &mut self.notices.get_or_insert_with(Box::default).unreadable;
+        if let Err(at) = paths.binary_search_by(|path| path.as_str().cmp(relative)) {
+            paths.insert(at, relative.to_string());
+        }
+    }
+
+    /// The files this sync could not read ([`SyncNotices::unreadable`]),
+    /// sorted.
+    pub fn unreadable_paths(&self) -> &[String] {
+        self.notices
+            .as_deref()
+            .map_or(&[], |notices| notices.unreadable.as_slice())
+    }
+
+    /// The one-line hint for [`SyncNotices::unstorable`], or `None` when the
+    /// scan skipped no name ([`codegraph_extract::unstorable_notice`]).
     pub fn unstorable_notice(&self) -> Option<String> {
-        codegraph_extract::unstorable_notice(self.unstorable.as_deref().map_or(&[], Vec::as_slice))
+        codegraph_extract::unstorable_notice(
+            self.notices
+                .as_deref()
+                .map_or(&[], |notices| notices.unstorable.as_slice()),
+        )
     }
 }
 
@@ -355,31 +391,16 @@ fn full_inventory(
         );
         let full = project_root.join(&relative);
         let Some(stored) = tracked.get(&relative) else {
-            // An untracked video clip named `.ts` is not source sync would add.
-            if is_source_file(&full, &relative, max_file_size)
-                .with_context(|| format!("read pending source {}", escape_path(&full)))?
-            {
+            if untracked_is_added(&full, &relative, max_file_size) {
                 pending.added.push(relative);
             }
             continue;
         };
-        let metadata =
-            fs::metadata(&full).with_context(|| format!("stat {}", escape_path(&full)))?;
-        if stored.size == metadata.len() as i64
-            && stored.modified_at == modified_millis(&metadata)
-            && !rehash.covers(&relative)
-        {
-            continue;
-        }
-        let (_, source) = read_source_file(&full, &relative, max_file_size)
-            .with_context(|| format!("read pending source {}", escape_path(&full)))?;
-        match source.hash_input() {
-            // A tracked file that became a video clip leaves the index.
-            None => pending.removed.push(relative),
-            Some(hash_input) if stored.content_hash != hash_content(&hash_input) => {
-                pending.modified.push(relative);
-            }
-            Some(_) => {}
+        let reread = rehash.covers(&relative);
+        match tracked_change(&full, &relative, stored, max_file_size, reread) {
+            Some(PendingChange::Modified) => pending.modified.push(relative),
+            Some(PendingChange::Removed) => pending.removed.push(relative),
+            None => {}
         }
     }
     for relative in tracked.keys() {
@@ -392,6 +413,71 @@ fn full_inventory(
     pending.modified.sort();
     pending.removed.sort();
     Ok(pending)
+}
+
+/// What the next sync does with an indexed file it does not keep as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingChange {
+    Modified,
+    Removed,
+}
+
+/// Whether the next sync records the file at `full` (`relative` in the
+/// project), which the index does not hold, as [`sync_one`] decides it: every
+/// source file, and every file it cannot read, whose row records the failure.
+/// An MPEG transport stream named `.ts` is not source, and a path that names
+/// no regular file the scan admits gets no row.
+pub(crate) fn untracked_is_added(full: &Path, relative: &str, max_file_size: u64) -> bool {
+    match is_source_file(full, relative, max_file_size) {
+        Ok(source) => source,
+        Err(error) => SourceText::of_failed_read(&error).is_some(),
+    }
+}
+
+/// What the next sync does with the indexed file at `full` (`relative` in the
+/// project) whose row is `stored`, as [`sync_one`] decides it: `None` when it
+/// keeps the row. A matching stat stands for the content only while the file
+/// still opens the way a read opens it, and never with `reread` (#935). A
+/// stat or read that fails because the path names no regular file removes the
+/// row; any other failure records it, a change unless the row records that
+/// failure already.
+pub(crate) fn tracked_change(
+    full: &Path,
+    relative: &str,
+    stored: &FileRecord,
+    max_file_size: u64,
+    reread: bool,
+) -> Option<PendingChange> {
+    let failed = |error: &std::io::Error| match SourceText::of_failed_read(error) {
+        Some(SourceText::Unreadable(kind))
+            if codegraph_extract::engine::records_read_failure(stored, kind) =>
+        {
+            None
+        }
+        Some(_) => Some(PendingChange::Modified),
+        None => Some(PendingChange::Removed),
+    };
+    let metadata = match fs::metadata(full) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Some(PendingChange::Removed),
+        Err(error) => return failed(&error),
+    };
+    if !reread
+        && stored.size == metadata.len() as i64
+        && stored.modified_at == modified_millis(&metadata)
+        && probe_source_file(full, &metadata, max_file_size).is_ok()
+    {
+        return None;
+    }
+    match read_source_file(full, relative, max_file_size) {
+        Ok((_, source)) => match source.content_hash() {
+            // A tracked file that became a video clip leaves the index.
+            None => Some(PendingChange::Removed),
+            Some(hash) if stored.content_hash != hash => Some(PendingChange::Modified),
+            Some(_) => None,
+        },
+        Err(error) => failed(&error),
+    }
 }
 
 pub fn sync_project_once(project_root: impl AsRef<Path>) -> Result<SyncOutcome> {
@@ -2583,7 +2669,11 @@ fn binding_lane_sites(
                 .map(|names| store.stored_refs_through_names(importer, &names))
                 .transpose()?
         } else {
-            let refs = extract_dependent_refs(project_root, importer, scope, resolver)?;
+            // One gone or unreadable since the check above is skipped too:
+            // its own sync refreshes it.
+            let Some(refs) = extract_dependent_refs(project_root, importer, scope, resolver) else {
+                continue;
+            };
             binding_names_at(&refs, sites).map(|names| {
                 refs.iter()
                     .filter(|reference| {
@@ -2685,9 +2775,10 @@ fn refresh_dependent_refs(
         |relative: &str| stored_refs && !resolver.framework_extraction_reads_other_files(relative);
     // Each dependent's extraction reads only its own file and the project
     // scope, so they run in parallel; the store is updated below in the
-    // dependents' order, the first error in that order stopping it, as one
-    // file after another did.
-    let mut extracted: HashMap<String, Result<Vec<codegraph_core::types::UnresolvedRef>>> =
+    // dependents' order. A dependent that is gone or cannot be read by then
+    // is not extracted (`None`): it is refreshed by its own sync, as one
+    // missing above is.
+    let mut extracted: HashMap<String, Option<Vec<codegraph_core::types::UnresolvedRef>>> =
         dependents
             .iter()
             .filter(|relative| !from_store(relative))
@@ -2711,7 +2802,8 @@ fn refresh_dependent_refs(
         let site_only =
             !fallback_files.contains(&relative) && !receiver_names.contains_key(&relative);
         let (refs, scoped) = match extracted.remove(&relative) {
-            Some(refs) => (refs?, false),
+            Some(Some(refs)) => (refs, false),
+            Some(None) => continue,
             None => match dependent_sites.get(&relative).filter(|_| site_only) {
                 Some(sites) => (store.stored_refs_at_sites(sites)?, true),
                 None => (store.stored_refs_of_file(&relative)?, false),
@@ -2785,13 +2877,19 @@ fn refresh_dependent_refs(
     Ok((refreshed_sites, refreshed_files))
 }
 
+/// The references an extraction of the dependent `relative` makes, framework
+/// ones included; `None` when it is gone or cannot be read, as a missing
+/// file's are none.
 fn extract_dependent_refs(
     project_root: &Path,
     relative: &str,
     scope: &ProjectScope,
     resolver: &ReferenceResolver,
-) -> Result<Vec<codegraph_core::types::UnresolvedRef>> {
-    let result = extract_file_with_options(project_root, relative, &scope.options)?;
+) -> Option<Vec<codegraph_core::types::UnresolvedRef>> {
+    let (_, source) =
+        read_stored_source(project_root, relative, scope.options.max_file_size).ok()?;
+    let result =
+        codegraph_extract::engine::extraction_of(relative, &source, &scope.options, |_| {});
     let framework = resolver.collect_framework_extraction_with(
         &[relative.to_string()],
         &scope.framework,
@@ -2806,7 +2904,7 @@ fn extract_dependent_refs(
     let mut refs = result.unresolved_references;
     refs.extend(framework.unresolved_references);
     refs.retain(|reference| node_ids.contains(reference.from_node_id.as_str()));
-    Ok(refs)
+    Some(refs)
 }
 
 fn reference_matches_site(
@@ -2899,9 +2997,14 @@ fn sync_one(
     force_reextract: bool,
 ) -> Result<bool> {
     let full = project_root.join(relative);
+    let max_file_size = scope.options.max_file_size;
     // One stat serves as both the existence check and the (mtime, size) source.
-    let metadata = match (!force_absent).then(|| fs::metadata(&full)) {
-        Some(Ok(metadata)) if metadata.is_file() => metadata,
+    // A stat refused for a reason other than the path naming no regular file
+    // (a directory on it lost its search permission) leaves a file that is
+    // there but cannot be read: it is recorded so, as a failed read is below.
+    let stat = match (!force_absent).then(|| fs::metadata(&full)) {
+        Some(Ok(metadata)) if metadata.is_file() => Ok(metadata),
+        Some(Err(error)) if SourceText::of_failed_read(&error).is_some() => Err(error),
         _ => {
             return remove_tracked_file(
                 store,
@@ -2922,25 +3025,34 @@ fn sync_one(
     // every new/untracked file, falls through to the content-hash gate below,
     // which stays authoritative — keeping the DB byte-identical to `index
     // --force`. (The equivalence tests edit file content, which changes size
-    // and/or mtime, so they correctly fall through and reindex.)
+    // and/or mtime, so they correctly fall through and reindex.) A change of
+    // mode or owner moves neither, so the file must also still open the way
+    // the read opens it; the row of a file that could not be read has a size
+    // no file has and never matches.
     if !force_reextract
+        && let Ok(metadata) = &stat
         && let Some(file) = &stored
         && file.size == metadata.len() as i64
-        && file.modified_at == modified_millis(&metadata)
+        && file.modified_at == modified_millis(metadata)
         && !rehash.covers(relative)
+        && probe_source_file(&full, metadata, max_file_size).is_ok()
     {
         outcome.files_skipped_unchanged += 1;
         return Ok(false);
     }
 
-    let (metadata, source) =
-        match read_stored_source(project_root, relative, scope.options.max_file_size) {
-            Ok(read) => read,
-            // Not a regular file once opened, or one on a kernel pseudo
-            // filesystem a link leads into: not source, like a path that is
-            // no regular file at all above. The scan never admits such a link,
-            // so a fresh index holds no row for it either.
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+    let read = stat.and_then(|_| read_stored_source(project_root, relative, max_file_size));
+    let (metadata, source) = match read {
+        Ok((metadata, source)) => (Some(metadata), source),
+        Err(error) => match SourceText::of_failed_read(&error) {
+            // The file is there but cannot be read: its row records the
+            // failure, and the next sync reads it again.
+            Some(unreadable) => (None, unreadable),
+            // Gone since the stat, not a regular file once opened, or one on
+            // a kernel pseudo filesystem a link leads into: not source, like
+            // a path that is no regular file at all above. The scan never
+            // admits such a link, so a fresh index holds no row for it either.
+            None => {
                 return remove_tracked_file(
                     store,
                     relative,
@@ -2950,13 +3062,14 @@ fn sync_one(
                     changed_names,
                 );
             }
-            Err(error) => {
-                return Err(error).with_context(|| format!("read {}", escape_path(&full)));
-            }
-        };
+        },
+    };
+    if let SourceText::Unreadable(_) = source {
+        outcome.note_unreadable(relative);
+    }
     // A file that became a video clip named `.ts` is no longer source: it leaves
     // the index like a deletion, and an untracked one is ignored (#1910).
-    let Some(hash_input) = source.hash_input() else {
+    let Some(content_hash) = source.content_hash() else {
         return remove_tracked_file(
             store,
             relative,
@@ -2966,7 +3079,11 @@ fn sync_one(
             changed_names,
         );
     };
-    let content_hash = hash_content(&hash_input);
+    let stamp = metadata
+        .as_ref()
+        .map_or((UNREADABLE_SIZE, UNREADABLE_MODIFIED_AT), |metadata| {
+            (metadata.len() as i64, modified_millis(metadata))
+        });
     let added = stored.is_none();
     let c_family_before = stored
         .as_ref()
@@ -2975,12 +3092,15 @@ fn sync_one(
         .as_ref()
         .is_some_and(|file| crate::cpp_namespace_rows::is_row_file(relative, file.language));
     // Authoritative content gate, port of the upstream hash gate in
-    // `upstream extraction/index.ts:1326-1337,1465-1483`.
-    if !force_reextract
-        && stored
-            .as_ref()
-            .is_some_and(|file| file.content_hash == content_hash)
-    {
+    // `upstream extraction/index.ts:1326-1337,1465-1483`. A file that still
+    // cannot be read is unchanged while its row records the same failure.
+    let unchanged = |file: &FileRecord| match &source {
+        SourceText::Unreadable(kind) => {
+            codegraph_extract::engine::records_read_failure(file, *kind)
+        }
+        _ => file.content_hash == content_hash,
+    };
+    if !force_reextract && stored.as_ref().is_some_and(unchanged) {
         outcome.files_skipped_unchanged += 1;
         return Ok(false);
     }
@@ -3046,7 +3166,7 @@ fn sync_one(
         relative,
         scope,
         changed_names,
-        (&metadata, &source, content_hash),
+        (stamp, &source, content_hash),
     )?;
     if let Some(id) = &file_node
         && store.node_by_id(id)?.is_some() != had_file_node
@@ -3512,13 +3632,15 @@ fn note_python_global_readers(
 }
 
 /// Re-extract `relative` from the bytes `sync_one` already read and hashed, so
-/// the record, its hash and its symbols all describe one read of the file.
+/// the record, its hash and its symbols all describe one read of the file. The
+/// row is stamped `(size, modified_at)`: the stat of that read, or the stamp
+/// of a file that could not be read.
 fn reextract_into_store(
     store: &mut Store,
     relative: &str,
     scope: &ProjectScope,
     changed_names: &mut ChangedNames,
-    (metadata, source, content_hash): (&fs::Metadata, &SourceText, String),
+    ((size, modified_at), source, content_hash): ((i64, i64), &SourceText, String),
 ) -> Result<()> {
     let result = codegraph_extract::engine::extraction_of(relative, source, &scope.options, |_| {});
     let hash_input = source.hash_input().unwrap_or_default();
@@ -3536,8 +3658,8 @@ fn reextract_into_store(
         path: relative.to_string(),
         content_hash,
         language: detect_language_of(relative, source, &scope.options.extensions),
-        size: metadata.len() as i64,
-        modified_at: modified_millis(metadata),
+        size,
+        modified_at,
         indexed_at: now_millis(),
         node_count: result
             .nodes
