@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use codegraph_core::types::{Edge, EdgeKind, Language, Node, NodeKind};
 use codegraph_graph::graph::{
-    Direction, GraphTraverser, TraversalOptions, find_all_definitions, group_definitions,
+    DefinitionGroups, Direction, GraphTraverser, TraversalOptions, find_all_definitions,
+    group_definitions,
 };
 use codegraph_store::Store;
 
@@ -402,6 +403,46 @@ fn definition_groups_keep_overloads_together_and_disclose_filter_fallback() {
     assert_eq!(unaligned.groups[0][0].id, "method:b");
     let unaligned_miss = group_definitions(&nodes, Some("my_b.ts"));
     assert!(unaligned_miss.filtered_out);
+}
+
+/// `src/a\u{000A}b.ts` is how text output prints `src/a<LF>b.ts`; with its
+/// `\` read as a separator it names `src/a/u{000A}b.ts`.
+#[test]
+fn a_printed_file_filter_keeps_the_definitions_of_both_its_readings() {
+    let target = |id: &str, file: &str| {
+        let kind = NodeKind::Function;
+        node(
+            id,
+            kind,
+            "target",
+            "target",
+            file,
+            Language::TypeScript,
+            1,
+            3,
+        )
+    };
+    let real = target("function:real", "src/a\nb.ts");
+    let other = target("function:other", "src/a/u{000A}b.ts");
+    let third = target("function:third", "src/c.ts");
+    let heads = |groups: &DefinitionGroups| {
+        assert!(!groups.filtered_out);
+        groups
+            .groups
+            .iter()
+            .map(|group| group[0].id.clone())
+            .collect::<Vec<_>>()
+    };
+    let printed = "src/a\\u{000A}b.ts";
+    let all = [real.clone(), other.clone(), third.clone()];
+    let both = group_definitions(&all, Some(printed));
+    assert_eq!(heads(&both), ["function:real", "function:other"]);
+    let alone = group_definitions(&[real, third.clone()], Some(printed));
+    assert_eq!(heads(&alone), ["function:real"]);
+    let separated = group_definitions(&[other, third], Some(printed));
+    assert_eq!(heads(&separated), ["function:other"]);
+    let plain = group_definitions(&all, Some("src/a/u{000A}b.ts"));
+    assert_eq!(heads(&plain), ["function:other"]);
 }
 
 #[test]

@@ -14,6 +14,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use codegraph_core::IndexPaths;
 use codegraph_core::config::Config;
+use codegraph_core::display::escape_path;
 use codegraph_extract::ExtensionOverrides;
 use codegraph_extract::engine::{LinkKind, ScanProjectResult};
 
@@ -1416,7 +1417,7 @@ impl ProjectWatcher {
                         // A failure on the root is fatal to coverage; on a subdir we
                         // still degrade (the watch is incomplete and won't recover).
                         WatchErrorClass::Degrade => {
-                            let reason = format!("watch {} failed: {err}", dir.display());
+                            let reason = format!("watch {} failed: {err}", escape_path(dir));
                             if !degraded.is_degraded() {
                                 degraded.mark(reason.clone());
                                 if let Some(cb) = &options.on_degraded {
@@ -1428,7 +1429,7 @@ impl ProjectWatcher {
                         // Warn and keep the watches we did manage to register.
                         WatchErrorClass::Warn => {
                             if let Some(cb) = &options.on_sync_error {
-                                cb(format!("watch {} warning: {err}", dir.display()));
+                                cb(format!("watch {} warning: {err}", escape_path(dir)));
                             }
                         }
                         // A non-recoverable error on the ROOT means we have no watch at
@@ -1437,7 +1438,7 @@ impl ProjectWatcher {
                         WatchErrorClass::Other => {
                             if is_root {
                                 return Err(anyhow::Error::new(err)
-                                    .context(format!("watch {}", dir.display())));
+                                    .context(format!("watch {}", escape_path(dir))));
                             }
                             watch_err.get_or_insert(err);
                         }

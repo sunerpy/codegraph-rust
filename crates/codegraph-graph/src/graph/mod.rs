@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+use codegraph_core::display::path_readings;
 use codegraph_core::project_path::check_within_root;
 use codegraph_core::types::{Edge, EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
@@ -1367,17 +1368,26 @@ pub struct DefinitionGroups {
 }
 
 pub fn group_definitions(nodes: &[Node], file_filter: Option<&str>) -> DefinitionGroups {
+    // The filter keeps a definition in a file any of its readings names
+    // (`path_readings`): a printed path names the file it was printed for,
+    // and with its `\` as a separator perhaps another, and both are kept.
     let wanted = file_filter.map(|value| {
-        value
-            .replace('\\', "/")
-            .trim_start_matches("./")
-            .to_string()
+        path_readings(value)
+            .map(|reading| {
+                reading
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
     });
     let narrowed = wanted.as_deref().map(|wanted| {
         nodes
             .iter()
             .filter(|node| {
-                node.file_path == wanted || node.file_path.ends_with(&format!("/{wanted}"))
+                wanted.iter().any(|wanted| {
+                    node.file_path == *wanted || node.file_path.ends_with(&format!("/{wanted}"))
+                })
             })
             .cloned()
             .collect::<Vec<_>>()

@@ -3,6 +3,7 @@
 pub mod collation;
 pub mod config;
 pub mod deprioritize;
+pub mod display;
 pub mod errors;
 pub mod file_class;
 pub mod generated_header;

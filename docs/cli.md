@@ -1683,6 +1683,36 @@ is colored on a color terminal (not `TERM=dumb`) or under `CLICOLOR_FORCE`, and
 `NO_COLOR` turns that off too. Upstream's `--color` and `--no-color` are not
 flags here: passing either is an argument error.
 
+Text output writes the control characters of a stored file path or file name
+(U+0000-U+001F, U+007F-U+009F, U+061C, U+200E, U+200F, U+2028-U+202E and
+U+2066-U+2069) as `\u{XXXX}`, so `src/a<LF>b.ts` prints as `src/a\u{000A}b.ts`
+and a file name cannot add lines or run an escape sequence in a terminal, while
+symbol names and source text are shown as they are. A qualified name is escaped
+whole, as many start with the stored path: for the Vue component in
+`src/x<LF>y/Button.vue`, the heading of `callers`, `callees` and `impact` names
+it `src/x\u{000A}y/Button.vue::Button`. An error or a warning that names a file
+or directory of the project writes its path the same way, as when `init`,
+`status` or `sync` cannot read a file:
+`Error: read /repo/src/a\u{000A}b.ts: Permission denied (os error 13)`.
+
+A path argument reads that form back, so `node src/a\u{000A}b.ts` reads
+`src/a<LF>b.ts`: the `node` target and its `-f`, the `--file` of `callers`,
+`callees` and `impact`, `files --filter` and `--pattern`, `affected` and its
+`--filter`, `audit --impact`, `--include` and `--exclude`, and a path in an
+`explore` query. Read with its `\` as a separator, the same argument names
+`src/a/u{000A}b.ts`; where that file is stored too, the argument is ambiguous:
+the answer lists both files, and `audit --impact` stops with an error that
+names both.
+
+JSON output keeps the stored name: the `--json` of `search`, `callers`,
+`callees`, `impact`, `files`, `status`, `check` and `audit`, and `affected`,
+`export` and `context --format json`. `node --json` and `explore --json` are
+the exception: they print `{command, query, output, isError}`, where `output`
+is the Markdown `codegraph_node` or `codegraph_explore` returns, escaped as
+text output is, and `query` echoes the argument as given. For a file's exact
+stored path, read `node.filePath` from `search --json` or `path` from
+`files --json`.
+
 ### Output to a closed pipe
 
 On Unix, a command whose stdout reader goes away, as in

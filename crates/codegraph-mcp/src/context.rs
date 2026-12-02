@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+use codegraph_core::display::{escape_name, node_name};
 use codegraph_core::types::{Edge, EdgeKind, Node, NodeKind};
 use codegraph_graph::query::scoring::{extract_search_terms, is_distinctive_identifier};
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
@@ -621,9 +622,9 @@ pub fn format_markdown(context: &TaskContext, is_generated: &dyn Fn(&str) -> boo
             };
             lines.push(format!(
                 "- **{}** ({}) - {}{location}",
-                node.name,
+                node_name(node),
                 node.kind.as_str(),
-                node.file_path
+                escape_name(&node.file_path)
             ));
             if let Some(signature) = node.signature.as_deref().filter(|s| !s.is_empty()) {
                 lines.push(format!("  `{signature}`"));
@@ -655,10 +656,10 @@ pub fn format_markdown(context: &TaskContext, is_generated: &dyn Fn(&str) -> boo
         for (file, members) in by_file {
             let list = members
                 .iter()
-                .map(|node| format!("{}:{}", node.name, node.start_line))
+                .map(|node| format!("{}:{}", node_name(node), node.start_line))
                 .collect::<Vec<_>>()
                 .join(", ");
-            lines.push(format!("- {file}: {list}"));
+            lines.push(format!("- {}: {list}", escape_name(file)));
         }
         lines.push(String::new());
     }
@@ -670,7 +671,9 @@ pub fn format_markdown(context: &TaskContext, is_generated: &dyn Fn(&str) -> boo
         for block in blocks {
             lines.push(format!(
                 "#### {} ({}:{})\n",
-                block.node.name, block.node.file_path, block.node.start_line
+                node_name(&block.node),
+                escape_name(&block.node.file_path),
+                block.node.start_line
             ));
             lines.push(format!("```{}", block.node.language.as_str()));
             lines.push(block.content.clone());
@@ -776,14 +779,18 @@ fn call_paths_section(context: &TaskContext) -> String {
     let name = |id: &str| {
         by_id
             .get(id)
-            .map_or(id.to_string(), |node| node.name.clone())
+            .map_or(id.to_string(), |node| node_name(node).into_owned())
     };
     let mut synthesized: HashMap<(&str, &str), String> = HashMap::new();
     for edge in &context.edges {
         if edge.kind != EdgeKind::Calls {
             continue;
         }
-        if let Some(hop) = describe_synthesized_hop(edge) {
+        if let Some(mut hop) = describe_synthesized_hop(edge) {
+            // The wiring site is a stored path and a line.
+            if let Some(at) = hop.registered_at.as_mut() {
+                *at = escape_name(at).into_owned();
+            }
             synthesized.insert(
                 (edge.source.as_str(), edge.target.as_str()),
                 hop.call_path_label(),
@@ -889,7 +896,7 @@ fn low_confidence_note(entry_points: &[&Node]) -> String {
             "\n- `codegraph_files` a likely area: {}",
             directories
                 .iter()
-                .map(|directory| format!("`{directory}`"))
+                .map(|directory| format!("`{}`", escape_name(directory)))
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -1867,5 +1874,63 @@ mod tests {
             low_confidence_note(&refs)
         );
         assert!(!low_confidence_note(&[]).contains("codegraph_files"));
+    }
+
+    /// The Markdown answer writes a stored path, and a file node's name, with
+    /// its control characters as `\u{XXXX}`: the entry points, the related
+    /// symbols, the code headers, a call path's wiring site and the
+    /// low-confidence directories.
+    #[test]
+    fn markdown_escapes_control_characters_in_stored_paths() {
+        let alpha = function("alpha", "src/a\nb.ts", 1);
+        let beta = function("beta", "src/a\nb.ts", 5);
+        let gamma = function("gamma", "lib/g\u{202e}h/g.ts", 1);
+        let file = node(
+            "file:src/c\u{1b}d.ts",
+            NodeKind::File,
+            "c\u{1b}d.ts",
+            "src/c\u{1b}d.ts",
+            "src/c\u{1b}d.ts",
+            (1, 3),
+            None,
+            false,
+        );
+        let call = |from: &Node, to: &Node, metadata: Option<serde_json::Value>| Edge {
+            id: None,
+            source: from.id.clone(),
+            target: to.id.clone(),
+            kind: EdgeKind::Calls,
+            provenance: metadata.as_ref().map(|_| "heuristic".to_string()),
+            metadata,
+            line: None,
+            col: None,
+        };
+        let wired = serde_json::json!({
+            "synthesizedBy": "callback",
+            "via": "on",
+            "registeredAt": "src/a\nb.ts:2",
+        });
+        let edges = vec![call(&alpha, &beta, None), call(&beta, &gamma, Some(wired))];
+        let nodes = [alpha.clone(), beta, gamma.clone(), file];
+        let mut ctx = context(&nodes, edges, &[&alpha, &gamma]);
+        ctx.code_blocks.push(CodeBlock {
+            node: alpha,
+            content: "1\texport function alpha() {}".to_string(),
+        });
+        ctx.low_confidence = true;
+        let markdown = format_markdown(&ctx, &not_generated);
+        for raw in ["a\nb.ts", "\u{1b}", "\u{202e}"] {
+            assert!(!markdown.contains(raw), "raw {raw:?}: {markdown}");
+        }
+        for shown in [
+            "- **alpha** (function) - src/a\\u{000A}b.ts:1",
+            "- src/a\\u{000A}b.ts: beta:5",
+            "- src/c\\u{001B}d.ts: c\\u{001B}d.ts:1",
+            "#### alpha (src/a\\u{000A}b.ts:1)",
+            "alpha → beta →[callback via `on` @src/a\\u{000A}b.ts:2] gamma",
+            "`src`, `lib/g\\u{202E}h`",
+        ] {
+            assert!(markdown.contains(shown), "no {shown:?}: {markdown}");
+        }
     }
 }

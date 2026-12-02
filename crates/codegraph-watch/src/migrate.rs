@@ -34,6 +34,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use codegraph_core::IndexPaths;
+use codegraph_core::display::escape_path;
 use codegraph_core::generated_header::detect_generated_file;
 use codegraph_core::node_id::hash_content;
 use codegraph_core::types::{Edge, FileRecord, Node, UnresolvedRef};
@@ -135,7 +136,7 @@ pub(crate) fn migrate_project(
         // the oversized-file skip message and the size stamp are byte-identical.
         let (metadata, source) =
             codegraph_extract::read_source_file(&full, relative, options.max_file_size)
-                .with_context(|| format!("reading source file {}", full.display()))?;
+                .with_context(|| format!("reading source file {}", escape_path(&full)))?;
         // A video clip named `.ts` is not source, so it gets no record (#1910).
         let Some(hash_input) = source.hash_input() else {
             on_progress(done + 1, total);

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
+use codegraph_core::display::path_readings;
 use regex::Regex;
 
 const MAX_PREFIX_DROPS: usize = 8;
@@ -82,7 +83,8 @@ pub(crate) type SymbolFiles<'a> = &'a dyn Fn(&str) -> Vec<String>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QuerySetAsideMatch {
-    /// The span as the query wrote it, normalized (`editorOptions.ts`).
+    /// The span as the query wrote it, normalized (`editorOptions.ts`), its
+    /// escapes decoded: shown, it is escaped again.
     pub span: String,
     pub files: Vec<String>,
 }
@@ -194,16 +196,18 @@ pub(crate) fn extract_query_paths_with_probes(
         if !has_slash && !DOTTED_BASENAME.is_match(&stripped) {
             continue;
         }
-        let normalized = normalize_span(&stripped);
-        if normalized.is_empty() {
+        // The span's readings (`path_readings`): a printed path's escapes
+        // decoded and, when it holds any, its `\` as a separator. The span
+        // names every file a reading names; the first reading is the span.
+        let readings: Vec<String> = path_readings(&stripped)
+            .map(|reading| normalize_span(&reading))
+            .filter(|reading| !reading.is_empty())
+            .collect();
+        let Some(normalized) = readings.first().cloned() else {
             continue;
-        }
+        };
         candidates_examined += 1;
-        let resolved = resolve_span(
-            &normalized.to_lowercase(),
-            &lower_to_original,
-            collect_limit,
-        );
+        let resolved = resolve_readings(&readings, &lower_to_original, collect_limit);
         let collected = !resolved.matches.is_empty();
         let pinnable = if collected {
             narrowing.pinnable(&normalized, resolved.matches, &mut set_aside)
@@ -230,8 +234,10 @@ pub(crate) fn extract_query_paths_with_probes(
                 &mut anchors,
             );
         } else if ambiguous
-            || is_clearly_path_shaped(&normalized)
-            || (normalized.contains('/') && exists_on_disk.is_some_and(|probe| probe(&normalized)))
+            || readings.iter().any(|reading| {
+                is_clearly_path_shaped(reading)
+                    || (reading.contains('/') && exists_on_disk.is_some_and(|probe| probe(reading)))
+            })
         {
             consumed.insert(index);
             if unresolved.len() < MAX_UNRESOLVED {
@@ -600,6 +606,37 @@ fn resolve_span(
     }
     SpanResolution {
         matches: Vec::new(),
+        ambiguous: false,
+    }
+}
+
+/// [`resolve_span`] over each reading of a span: the matches of every
+/// reading, in reading order and without repeats, ambiguous when a reading
+/// is. More matches together than a span may pin are left to
+/// [`SymbolNarrowing::pinnable`], as one reading's are.
+fn resolve_readings(
+    readings: &[String],
+    lower_to_original: &BTreeMap<String, String>,
+    max_matches: usize,
+) -> SpanResolution {
+    let ambiguous = SpanResolution {
+        matches: Vec::new(),
+        ambiguous: true,
+    };
+    let mut matches: Vec<String> = Vec::new();
+    for reading in readings {
+        let resolved = resolve_span(&reading.to_lowercase(), lower_to_original, max_matches);
+        if resolved.ambiguous {
+            return ambiguous;
+        }
+        for path in resolved.matches {
+            if !matches.contains(&path) {
+                matches.push(path);
+            }
+        }
+    }
+    SpanResolution {
+        matches,
         ambiguous: false,
     }
 }
@@ -1150,5 +1187,61 @@ mod tests {
         );
         assert_eq!(out.pinned_files, vec!["src/lib/chat-manager.ts"]);
         assert!(asked.is_empty());
+    }
+
+    /// `src/a\u{000A}b.ts` is how text output prints `src/a<LF>b.ts`; with
+    /// its `\` read as a separator it names `src/a/u{000A}b.ts`.
+    const PRINTED: &str = "src/a\\u{000A}b.ts";
+    const REAL: &str = "src/a\nb.ts";
+    const OTHER: &str = "src/a/u{000A}b.ts";
+
+    fn paths(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    #[test]
+    fn a_printed_path_pins_each_file_its_readings_name() {
+        let query = format!("{PRINTED}:1-3 alpha");
+        let alone = extract_query_paths(&query, &paths(&[REAL, "src/c.ts"]), 8);
+        assert_eq!(alone.pinned_files, [REAL]);
+        assert_eq!(alone.line_anchors, [anchor(REAL, 1, 3)]);
+        assert_eq!(alone.stripped_query, "alpha");
+        let separated = extract_query_paths(&query, &paths(&[OTHER]), 8);
+        assert_eq!(separated.pinned_files, [OTHER]);
+        let both = extract_query_paths(&query, &paths(&[OTHER, REAL]), 8);
+        assert_eq!(both.pinned_files, [REAL, OTHER]);
+        assert!(both.line_anchors.is_empty(), "{:?}", both.line_anchors);
+        // A printed path that names no file stays a span, its escapes read.
+        let nowhere = extract_query_paths("see src/zz\\u{000A}q.ts", &paths(&[REAL]), 8);
+        assert!(nowhere.pinned_files.is_empty());
+        assert_eq!(nowhere.unresolved_path_spans, ["src/zz\nq.ts"]);
+    }
+
+    #[test]
+    fn a_printed_path_is_ambiguous_when_its_readings_together_are() {
+        // The separator reading of the basename ends four paths.
+        let printed = "a\\u{000A}b.ts";
+        let mut index = paths(&[REAL]);
+        index.extend(["w", "x", "y", "z"].map(|dir| format!("{dir}/a/u{{000A}}b.ts")));
+        let over = extract_query_paths(printed, &index, 8);
+        assert!(over.pinned_files.is_empty(), "{:?}", over.pinned_files);
+        assert_eq!(over.unresolved_path_spans, ["a\nb.ts"]);
+        // Two files each reading, four together: past the budget of three.
+        let index = paths(&[
+            "p/a\nb.ts",
+            "q/a\nb.ts",
+            "w/a/u{000A}b.ts",
+            "x/a/u{000A}b.ts",
+        ]);
+        let together = extract_query_paths(printed, &index, 8);
+        assert!(
+            together.pinned_files.is_empty(),
+            "{:?}",
+            together.pinned_files
+        );
+        let index = paths(&["p/a\nb.ts", "w/a/u{000A}b.ts", "x/a/u{000A}b.ts"]);
+        let within = extract_query_paths(printed, &index, 8);
+        let expected = ["p/a\nb.ts", "w/a/u{000A}b.ts", "x/a/u{000A}b.ts"];
+        assert_eq!(within.pinned_files, expected);
     }
 }

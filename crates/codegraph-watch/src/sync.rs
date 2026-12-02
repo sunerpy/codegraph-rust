@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use codegraph_core::IndexPaths;
 use codegraph_core::config::Config;
+use codegraph_core::display::escape_path;
 use codegraph_core::generated_header::{detect_generated_file, is_minifiable_script};
 use codegraph_core::node_id::hash_content;
 use codegraph_core::project_path::is_stored_form;
@@ -356,13 +357,14 @@ fn full_inventory(
         let Some(stored) = tracked.get(&relative) else {
             // An untracked video clip named `.ts` is not source sync would add.
             if is_source_file(&full, &relative, max_file_size)
-                .with_context(|| format!("read pending source {}", full.display()))?
+                .with_context(|| format!("read pending source {}", escape_path(&full)))?
             {
                 pending.added.push(relative);
             }
             continue;
         };
-        let metadata = fs::metadata(&full).with_context(|| format!("stat {}", full.display()))?;
+        let metadata =
+            fs::metadata(&full).with_context(|| format!("stat {}", escape_path(&full)))?;
         if stored.size == metadata.len() as i64
             && stored.modified_at == modified_millis(&metadata)
             && !rehash.covers(&relative)
@@ -370,7 +372,7 @@ fn full_inventory(
             continue;
         }
         let (_, source) = read_source_file(&full, &relative, max_file_size)
-            .with_context(|| format!("read pending source {}", full.display()))?;
+            .with_context(|| format!("read pending source {}", escape_path(&full)))?;
         match source.hash_input() {
             // A tracked file that became a video clip leaves the index.
             None => pending.removed.push(relative),
@@ -2949,7 +2951,7 @@ fn sync_one(
                 );
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("read {}", full.display()));
+                return Err(error).with_context(|| format!("read {}", escape_path(&full)));
             }
         };
     // A file that became a video clip named `.ts` is no longer source: it leaves

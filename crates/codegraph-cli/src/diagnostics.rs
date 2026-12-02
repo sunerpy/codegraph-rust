@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Args;
+use codegraph_core::display::escape_name;
 use codegraph_core::managed_file::ensure_real_dir;
 #[cfg(windows)]
 use codegraph_core::managed_file::open_append_regular;
@@ -865,15 +866,25 @@ fn monitor_loop(inner: Arc<TrackerInner>) {
 
         if stalled >= STALLED_PROGRESS_AFTER {
             if let Some((path, stage, elapsed)) = waiting {
-                inner.bar.set_message(format!(
-                    "waiting for {path} — {stage} ({}s)",
-                    elapsed.as_secs()
-                ));
+                inner
+                    .bar
+                    .set_message(waiting_message(&path, stage, elapsed));
             }
         } else if inner.bar.message() != inner.base_message {
             inner.bar.set_message(inner.base_message.clone());
         }
     }
+}
+
+/// The progress-bar message while the file the index waits for is stuck: its
+/// path, escaped as text output writes a stored path, the stage it is in and
+/// how long it has been there.
+fn waiting_message(path: &str, stage: &str, elapsed: Duration) -> String {
+    format!(
+        "waiting for {} — {stage} ({}s)",
+        escape_name(path),
+        elapsed.as_secs()
+    )
 }
 
 fn timestamp() -> String {
@@ -927,6 +938,19 @@ mod tests {
             debug_log: Some(PathBuf::from("out.jsonl")),
         };
         assert!(args.enabled());
+    }
+
+    #[test]
+    fn the_waiting_message_escapes_control_characters_in_the_path() {
+        let elapsed = Duration::from_secs(12);
+        assert_eq!(
+            waiting_message("src/c\u{1b}[2Jd.ts", "tree_sitter_parse", elapsed),
+            "waiting for src/c\\u{001B}[2Jd.ts — tree_sitter_parse (12s)"
+        );
+        assert_eq!(
+            waiting_message("src/App.java", "read", elapsed),
+            "waiting for src/App.java — read (12s)"
+        );
     }
 
     #[test]

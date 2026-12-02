@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use codegraph_core::config::{Config, IndexingConfig};
+use codegraph_core::display::escape_path;
 use codegraph_core::project_path::{is_stored_name, stored_name, stored_relative};
 use codegraph_core::types::{ExtractionResult, Language};
 use rayon::prelude::*;
@@ -653,7 +654,7 @@ pub fn extract_file_with_options_observer(
     })?;
     let full_path = root.join(&relative_path);
     let (_, source) = read_source_file(&full_path, &relative_path, options.max_file_size)
-        .with_context(|| format!("read source file {}", full_path.display()))?;
+        .with_context(|| format!("read source file {}", escape_path(&full_path)))?;
     Ok(extraction_of(&relative_path, &source, options, observer))
 }
 
@@ -699,7 +700,7 @@ pub fn extract_project(
         );
         let full = root.join(relative);
         let (_, source) = read_source_file(&full, relative, options.max_file_size)
-            .with_context(|| format!("read source file {}", full.display()))?;
+            .with_context(|| format!("read source file {}", escape_path(&full)))?;
         Ok(extraction_of(relative, &source, options, |_| {}))
     };
 
@@ -1092,7 +1093,8 @@ impl ScanWalk<'_> {
         above: GitignoreAncestry,
         hops: usize,
     ) -> Result<()> {
-        let entries = fs::read_dir(dir).with_context(|| format!("read dir {}", dir.display()))?;
+        let entries =
+            fs::read_dir(dir).with_context(|| format!("read dir {}", escape_path(dir)))?;
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
@@ -2974,5 +2976,59 @@ mod tests {
         for alias in ["./a/b.cs", "", "."] {
             assert!(extract_file(&project.repo, alias).is_err(), "{alias:?}");
         }
+    }
+
+    /// A file or directory that cannot be read fails the read with an error
+    /// that names its path as text output writes one: a control character of
+    /// the name is written `\u{XXXX}`, so the message cannot run an escape
+    /// sequence in a terminal or add a line.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_names_the_path_escaped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = Contained::new("unreadable");
+        let repo = &project.repo;
+        let name = "src/c\u{1b}[2Jd.ts";
+        touch(repo, name, "export const locked = 1;\n");
+        touch(
+            repo,
+            "src/k\u{1b}[2Jl/inner.ts",
+            "export const inner = 1;\n",
+        );
+        let file = repo.join(name);
+        let directory = repo.join("src/k\u{1b}[2Jl");
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("change a mode")
+        };
+        mode(&file, 0o000);
+        if fs::read(&file).is_ok() {
+            // Running as root: permissions do not apply, nothing to prove.
+            return;
+        }
+        let shown = |error: anyhow::Error| format!("{error:#}");
+        let mut errors = vec![
+            (
+                "extract_file",
+                shown(extract_file(repo, name).expect_err("unreadable")),
+            ),
+            (
+                "extract_project",
+                shown(extract_project(repo, &ExtractOptions::default()).expect_err("unreadable")),
+            ),
+        ];
+        mode(&file, 0o644);
+        mode(&directory, 0o000);
+        let scanned = scan_project(repo, &ExtractOptions::default());
+        mode(&directory, 0o755);
+        errors.push(("scan_project", shown(scanned.expect_err("unlistable"))));
+        let escaped = ["c\\u{001B}[2Jd.ts", "c\\u{001B}[2Jd.ts", "k\\u{001B}[2Jl"];
+        let wrong: Vec<String> = errors
+            .iter()
+            .zip(escaped)
+            .filter(|((_, error), escaped)| !error.contains(escaped) || error.contains('\u{1b}'))
+            .map(|((what, error), _)| format!("{what}: {error:?}"))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
