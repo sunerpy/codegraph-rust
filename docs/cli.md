@@ -1358,7 +1358,9 @@ full reconcile, without RECOVERING, since the tracked files under it may send no
 events of their own. On ReFS, a Dev Drive included, a tree removed with Rust's
 `std::fs::remove_dir_all` reports only its files' removals, so a removal whose
 known directory is gone when the burst settles counts as that directory's
-removal.
+removal. A directory removed that way and replaced by another tree at the
+same path within one burst is not seen as removed; on Windows the syncing
+watcher's idle drift sentinel finds the files it missed.
 
 Four project-control files are recognized before ordinary include/exclude
 filtering: the selected index root's `config.toml` and `codegraph.json`, the
