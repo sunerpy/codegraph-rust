@@ -81,8 +81,15 @@ The server binds `127.0.0.1` only and refuses, before anything else is read:
 
 Every file the API reads goes through one chokepoint that refuses an absolute
 path, a traversal and a symlink that resolves outside the project, and only opens
-files the index names. Sensitive system and home directories are refused as a
-project root. Every response carries `nosniff`, `X-Frame-Options: DENY`,
+files the index names. The project root goes through the check the MCP tools use
+([Sensitive folders](mcp.md#sensitive-folders)) when the viewer opens it and
+again for every file it reads: a system folder itself, a credential or
+configuration folder in the home directory or anything inside one, and on
+Windows a UNC or device path are refused, whether the path names them directly,
+through a link or in another spelling, with the MCP tools' words.
+`codegraph ui` looks for an index at or above the folder it is given and checks
+the root it finds. The home directory and the folders above it are served.
+Every response carries `nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer` and a content security policy that allows only
 the viewer's own scripts and connections.
 
@@ -100,8 +107,10 @@ The source half is the engine's own watcher in observe-only mode
 (`WatchOptions::observe_only`): the same per-platform registration, indexing
 scope, symlink mapping, debounce and degrade latch as `serve`'s watcher, with
 its two sync closures replaced by reporters — it never writes the index.
-`CODEGRAPH_NO_WATCH`, `watch.enabled = false` and a too-broad root turn it off,
-and `hello` says so. The index half is one non-recursive watch on the index
+`CODEGRAPH_NO_WATCH`, `watch.enabled = false` and a root no index may be built
+in (such as `$HOME` or a folder above it;
+[`cli.md`](cli.md#folders-init-and-index-refuse)) turn it off, and `hello` says
+so. The index half is one non-recursive watch on the index
 directory: a settled write (400 ms of quiet, at most 3 s) is followed by one
 revision query, and only a revision that moved becomes an event. Both exist only
 while a browser is subscribed.
@@ -293,6 +302,14 @@ Rust graph holds different facts, the viewer shows what this index holds:
   a Calls row grows a line per condition, and a Called by condition wraps inside
   its card. Upstream cuts a condition at the row's right edge, with no ellipsis,
   and its Calls row prints the whole file path before it.
+- The project-root check is the one every entry point shares, and it refuses
+  more than upstream's `validateProjectPath` (`v1.6.4`): `.kube`, `.docker`,
+  `%SystemRoot%`, a credential folder reached through a bind mount, which only
+  its physical identity gives away, and on Windows every UNC and device path.
+  On Linux it does not ignore case, so `/ETC` is not `/etc`; upstream
+  lower-cases the path on every platform.
+  [KNOWN_DIFFS](upstream-sync/KNOWN_DIFFS.md#project-roots) lists these with
+  the other entry points.
 
 ## Look and themes
 

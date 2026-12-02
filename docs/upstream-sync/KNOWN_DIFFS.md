@@ -1600,3 +1600,48 @@ the directory's real path does not change (`watcher.rs`).
   because a synthesis pass on a small project takes well under a
   millisecond; it does not read colby's variable (`diagnostics.rs`, the
   [CLI reference](../cli.md#index-diagnostics)).
+
+### Project roots
+
+The port checks a project root with one guard (`root_guard.rs`, OD-C15). It
+keeps colby's sensitive-folder refusal (`sensitiveDirectoryRefusal`,
+`src/utils.ts`; v1.6.4 audit rows 66 and 92) and refuses more. The folders and
+how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
+
+- **Init, index and the prompt hook (OD-C26).** colby refuses a sensitive
+  folder as an MCP `projectPath`, as the MCP default project and as the
+  viewer's root. Its `init` and `index` refuse only the home directory, a
+  filesystem root and the folders above the home directory
+  (`unsafeIndexRootReason`, `src/directory.ts`), and its prompt hook does not
+  check. The port's `init`, `index` and `install --init` refuse a sensitive
+  folder as well, and its prompt hook injects nothing when the folder it
+  starts from, or the index it finds above it, is one, without looking above
+  such a folder (`main.rs`).
+- **No `--force` (OD-C26).** colby's `init --force` and `index --force` index
+  the home directory, a filesystem root or a folder above the home directory
+  anyway. The port has no override: `index --force` only rebuilds, and a
+  project at a drive or share root is indexed from a folder below it
+  ([CLI reference](../cli.md#folders-init-and-index-refuse)).
+- **A WSL drive root.** Under WSL the port's `init`, `index`, daemon, watcher
+  and catch-up refuse exactly `/mnt/<letter>`, which colby indexes like any
+  folder; `/mnt/c/proj` is a project in both.
+- **Windows network and device paths.** Every entry the guard covers refuses
+  a path whose spelling or real path is not on a drive letter: a UNC share, a
+  mapped network drive, and a `\\.\` or `\\?\` device or volume path. The
+  spelling is judged before anything asks the share. colby strips a Win32
+  namespace prefix and compares the rest with its lists like any other path.
+- **More folders (OD-C28).** The home set adds `.kube` and `.docker` to
+  colby's `.ssh`, `.gnupg`, `.aws` and `.config`, and the system set adds
+  `%SystemRoot%` and its `System32` when the variable names a drive path.
+- **More ways to match.** The port also compares the home folders by physical
+  identity, which catches a bind mount; resolves a path that does not exist
+  yet through its nearest existing ancestor; and resolves a link followed by
+  `..` as the file system does, where colby folds the `..` first. Each only
+  adds a refusal.
+- **Case on Linux.** colby looks the system folders up lower-cased on every
+  platform, so on Linux `/ETC` is refused as `/etc`. The port ignores case
+  only on Windows and macOS; on Linux `/ETC` is another folder.
+- **The downward scan.** colby checks the one child its scan adopts. The port
+  checks every child it finds: a refused child is neither listed nor adopted,
+  and it still counts, so a second child found beside it is not adopted
+  either (`roots.rs`).
