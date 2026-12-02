@@ -1608,11 +1608,14 @@ runs:
 - the burst named more than 500 paths, as a branch switch or a mass rename does;
 - a directory arrived holding more than 500 files the watcher would hand on;
 - the backend said events may have been dropped: inotify's queue overflowed,
-  FSEvents asked for a rescan, or an event arrived without naming any path;
+  FSEvents asked for a rescan, the Windows change buffer overflowed or held a
+  change record that could not be decoded, or an event arrived without naming
+  any path;
 - on Windows, whose backend can lose events without saying so, an idle watcher
   compares the index with the disk every `CODEGRAPH_WATCH_SENTINEL_MS` (60 s by
   default; `0` turns this off) and found changes no event reported. It also
-  registers its root watch again.
+  registers its root watch again: when a read of directory changes fails, the
+  backend ends that watch and the watcher logs the failure as a warning.
 
 In each case the watcher reports RECOVERING, naming the cause, until that full
 reconcile commits; a reconcile that fails is retried like any other failed sync.
