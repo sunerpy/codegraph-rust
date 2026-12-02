@@ -312,6 +312,13 @@ fn accept_loop(
         };
         match accepted {
             Ok(stream) => {
+                // The listener accepts without blocking. On macOS a socket
+                // accepted from it is non-blocking too (BSD accept keeps the
+                // listening socket's O_NONBLOCK; Linux's does not), and a read
+                // with nothing yet to give would end the connection at once.
+                stream
+                    .set_nonblocking(false)
+                    .expect("a stand-in connection blocks on its reads");
                 let behaviour = behaviour.clone();
                 let listener = Arc::clone(listener);
                 let stop = Arc::clone(stop);
