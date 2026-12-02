@@ -141,9 +141,13 @@ jobs:
     needs: workspace-version
     runs-on: windows-2025
     # The test steps keep their fixtures on the runner's work drive
-    # (runner.temp, D:, a local NVMe disk) instead of the default TMP on C:.
-    # Measured on this runner (2026-12-02, run 46701159477), the
-    # sync-convergence matrix took about 5 minutes there and 14 to 15 on C:.
+    # (runner.temp, D:, a local NVMe disk) instead of the default TMP on C:
+    # when that drive is NTFS. Measured on this runner (2026-12-02, run
+    # 46701159477), the sync-convergence matrix took about 5 minutes there
+    # and 14 to 15 on C:. Some windows-2025 runners format D: as ReFS
+    # instead; there a directory tree removed with std::fs::remove_dir_all
+    # reports only its files' removals to a watcher, two watcher tests fail
+    # (run 46786329545), and the fixtures stay on C:.
     timeout-minutes: 60
     env:
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -187,20 +191,37 @@ jobs:
         with:
           version: "v0.16.0"
 
-      # TMP and TEMP are set per step: the runner context is not available
-      # in a job-level env.
+      # The test steps set TMP and TEMP from this choice: the runner context
+      # is not available in a job-level env. A file system that cannot be
+      # read keeps the default TMP.
+      - name: Choose the drive for the test fixtures
+        id: fixtures
+        shell: pwsh
+        run: |
+          $tmp = $env:TMP
+          try {
+            if ($env:RUNNER_TEMP -notmatch '^([A-Za-z]):') { throw "runner.temp has no drive letter: $env:RUNNER_TEMP" }
+            $drive = $Matches[1]
+            $fs = (Get-Volume -DriveLetter $drive -ErrorAction Stop).FileSystem
+            if ($fs -eq 'NTFS') { $tmp = $env:RUNNER_TEMP }
+            Write-Host "runner.temp is on ${drive}: ($fs); the test fixtures go to $tmp"
+          } catch {
+            Write-Host "::warning::could not read the file system of runner.temp ($($_.Exception.Message)); the test fixtures stay in $tmp"
+          }
+          "tmp=$tmp" | Out-File -Append -Encoding utf8 -FilePath $env:GITHUB_OUTPUT
+
       - name: Run native Windows tests
         env:
-          TMP: ${{ runner.temp }}
-          TEMP: ${{ runner.temp }}
+          TMP: ${{ steps.fixtures.outputs.tmp }}
+          TEMP: ${{ steps.fixtures.outputs.tmp }}
         run: cargo test --workspace --exclude codegraph-bench --locked
 
       # A retained SQLite handle makes the replacement rename fail with a
       # sharing violation, so this remains an explicit native acceptance gate.
       - name: Run long-lived MCP database replacement acceptance
         env:
-          TMP: ${{ runner.temp }}
-          TEMP: ${{ runner.temp }}
+          TMP: ${{ steps.fixtures.outputs.tmp }}
+          TEMP: ${{ steps.fixtures.outputs.tmp }}
         run: cargo test -p codegraph-rs --locked --test batch_m_long_lived_mcp
 
   # FSEvents is the one native-recursive watcher backend no other job runs:
