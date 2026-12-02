@@ -1353,6 +1353,13 @@ runs:
 In each case the watcher reports RECOVERING, naming the cause, until that full
 reconcile commits; a reconcile that fails is retried like any other failed sync.
 
+A watched directory that is removed or moved away also makes the burst run the
+full reconcile, without RECOVERING, since the tracked files under it may send no
+events of their own. On ReFS, a Dev Drive included, a tree removed with Rust's
+`std::fs::remove_dir_all` reports only its files' removals, so a removal whose
+known directory is gone when the burst settles counts as that directory's
+removal.
+
 Four project-control files are recognized before ordinary include/exclude
 filtering: the selected index root's `config.toml` and `codegraph.json`, the
 project-root `.gitignore`, and `.git/info/exclude`. Editing one reloads the

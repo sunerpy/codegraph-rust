@@ -1706,6 +1706,50 @@ fn changes_content(kind: &EventKind) -> bool {
     }
 }
 
+/// Drop from `known_dirs` each known directory that is gone above a pending
+/// path that is gone, with its descendants, and say whether one of them is
+/// watched, so that its removal owes the full sync. ReFS, a Dev Drive
+/// included, reports a directory tree removed with `std::fs::remove_dir_all`
+/// as the removals of its files alone, with no event for the directories
+/// (run 46800335637). The check runs when the batch goes out rather than when
+/// an event arrives: `remove_dir_all` removes the files before their
+/// directories, so a directory may still be there when its first file's event
+/// is read. Where the directories' removals are reported, they have already
+/// left `known_dirs` and this finds nothing.
+fn vanished_known_dirs<'a>(
+    root: &Path,
+    pending: impl IntoIterator<Item = &'a String>,
+    known_dirs: &mut BTreeSet<String>,
+    policy: &WatchPolicy,
+) -> bool {
+    let mut owes_full_sync = false;
+    for relative in pending {
+        if fs::symlink_metadata(root.join(relative)).is_ok() {
+            continue;
+        }
+        // The topmost known directory that is gone: walk up until an
+        // ancestor exists.
+        let mut topmost = None;
+        let mut current = relative.as_str();
+        while let Some((parent, _)) = current.rsplit_once('/') {
+            if fs::symlink_metadata(root.join(parent)).is_ok() {
+                break;
+            }
+            if known_dirs.contains(parent) {
+                topmost = Some(parent.to_string());
+            }
+            current = parent;
+        }
+        let Some(removed) = topmost else {
+            continue;
+        };
+        owes_full_sync |= policy.should_watch_dir(&removed);
+        let descendant_prefix = format!("{removed}/");
+        known_dirs.retain(|known| known != &removed && !known.starts_with(&descendant_prefix));
+    }
+    owes_full_sync
+}
+
 fn classify_removed_directory(
     hint: RemovalHint,
     relative: &str,
@@ -2238,6 +2282,19 @@ fn event_loop(ctx: EventLoopCtx) {
                 }
             }
             None => {
+                // A removal whose known directory is gone stands for that
+                // directory's removal, reported or not (see
+                // `vanished_known_dirs`).
+                if pending.len() <= SCOPED_SYNC_MAX_PENDING
+                    && vanished_known_dirs(
+                        &project_root,
+                        pending.keys(),
+                        &mut known_dirs,
+                        &runtime_scope.policy,
+                    )
+                {
+                    full_sync_pending = true;
+                }
                 // Taken for the attempt; a failed or paused sync puts it back.
                 let mut batch = Some(std::mem::take(&mut pending));
                 let paths = batch
