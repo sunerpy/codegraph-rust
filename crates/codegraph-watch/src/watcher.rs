@@ -1716,36 +1716,43 @@ fn changes_content(kind: &EventKind) -> bool {
 /// directories, so a directory may still be there when its first file's event
 /// is read. Where the directories' removals are reported, they have already
 /// left `known_dirs` and this finds nothing.
+///
+/// Every batch is checked, a burst past [`SCOPED_SYNC_MAX_PENDING`] too: it
+/// runs the full sync anyway, but a directory left known would make a tree
+/// that later arrives at its path look already watched. Each directory is
+/// looked up once however many pending paths sit below it, so a burst costs
+/// one look-up per directory, not per path.
 fn vanished_known_dirs<'a>(
     root: &Path,
     pending: impl IntoIterator<Item = &'a String>,
     known_dirs: &mut BTreeSet<String>,
     policy: &WatchPolicy,
 ) -> bool {
+    let mut present: HashMap<&'a str, bool> = HashMap::new();
     let mut owes_full_sync = false;
     for relative in pending {
-        if fs::symlink_metadata(root.join(relative)).is_ok() {
-            continue;
-        }
         // The topmost known directory that is gone: walk up until an
-        // ancestor exists.
+        // ancestor exists. A path whose parent exists has none.
         let mut topmost = None;
         let mut current = relative.as_str();
         while let Some((parent, _)) = current.rsplit_once('/') {
-            if fs::symlink_metadata(root.join(parent)).is_ok() {
+            let exists = *present
+                .entry(parent)
+                .or_insert_with(|| fs::symlink_metadata(root.join(parent)).is_ok());
+            if exists {
                 break;
             }
             if known_dirs.contains(parent) {
-                topmost = Some(parent.to_string());
+                topmost = Some(parent);
             }
             current = parent;
         }
         let Some(removed) = topmost else {
             continue;
         };
-        owes_full_sync |= policy.should_watch_dir(&removed);
+        owes_full_sync |= policy.should_watch_dir(removed);
         let descendant_prefix = format!("{removed}/");
-        known_dirs.retain(|known| known != &removed && !known.starts_with(&descendant_prefix));
+        known_dirs.retain(|known| known != removed && !known.starts_with(&descendant_prefix));
     }
     owes_full_sync
 }
@@ -2285,15 +2292,25 @@ fn event_loop(ctx: EventLoopCtx) {
                 // A removal whose known directory is gone stands for that
                 // directory's removal, reported or not (see
                 // `vanished_known_dirs`).
-                if pending.len() <= SCOPED_SYNC_MAX_PENDING
-                    && vanished_known_dirs(
-                        &project_root,
-                        pending.keys(),
-                        &mut known_dirs,
-                        &runtime_scope.policy,
-                    )
+                if vanished_known_dirs(
+                    &project_root,
+                    pending.keys(),
+                    &mut known_dirs,
+                    &runtime_scope.policy,
+                ) && !full_sync_pending
                 {
                     full_sync_pending = true;
+                    // A batch that owes the full sync waits the whole debounce
+                    // (`quiet_window`). One found to owe it only now may have
+                    // waited the quick window: wait out the rest first.
+                    let waited =
+                        quiet_window(pending.len(), false, runtime_scope.debounce, quick_window);
+                    let owed =
+                        quiet_window(pending.len(), true, runtime_scope.debounce, quick_window);
+                    if waited < owed {
+                        deadline = Some(Instant::now() + (owed - waited));
+                        continue;
+                    }
                 }
                 // Taken for the attempt; a failed or paused sync puts it back.
                 let mut batch = Some(std::mem::take(&mut pending));

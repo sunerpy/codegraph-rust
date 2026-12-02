@@ -767,7 +767,11 @@ RECOVERING, because the tracked files under it may send no events of their
 own. On ReFS, a Dev Drive included, a tree removed with `std::fs::remove_dir_all`
 reports only its files' removals and none of its directories', so a removal
 whose known directory is gone when the batch goes out counts as that
-directory's removal. A sync re-resolves the references that name what it changed, a
+directory's removal, and the batch waits the whole debounce like any other
+that owes the full reconcile. A directory removed that way and replaced by
+another tree at the same path before the batch goes out is not seen as
+removed; on Windows the syncing watcher's idle drift sentinel finds the files
+it missed. A sync re-resolves the references that name what it changed, a
 qualified one (`User.create`) by its last segment as well (at most 500 per
 segment), and one written with `::` (an Erlang `util::double/1`, a MyBatis
 include's `app.CommonMapper::userColumns`) by the whole qualified name of a node
