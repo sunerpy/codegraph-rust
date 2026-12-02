@@ -3534,6 +3534,159 @@ mod tests {
         );
     }
 
+    /// Feed the `Create(Folder)` shape for `relative`, as a backend reports a
+    /// directory that arrives at that path.
+    fn ingest_created_dir(watcher: &ProjectWatcher, root: &Path, relative: &str) {
+        use notify::event::CreateKind;
+        watcher
+            .ingest_notify_event_for_tests(Ok(Event::new(EventKind::Create(CreateKind::Folder))
+                .add_path(w729_root(root).join(relative))));
+    }
+
+    /// A directory found gone when its batch goes out leaves the known
+    /// directories, so a tree that later arrives at the same path is walked as
+    /// an arrival and its files reach the sync.
+    #[test]
+    fn a_vanished_directory_that_comes_back_is_walked_as_it_arrives() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-vanished-back");
+        fs::create_dir_all(dir.path().join("src/feature")).unwrap();
+        fs::write(
+            dir.path().join("src/feature/mod.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        let (watcher, synced, full, outcomes) = inert_recording_watcher(dir.path());
+
+        fs::remove_dir_all(dir.path().join("src/feature")).unwrap();
+        watcher.ingest_ambiguous_remove_for_tests("src/feature/mod.ts");
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the removal syncs");
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 1);
+
+        fs::create_dir_all(dir.path().join("src/feature")).unwrap();
+        fs::write(
+            dir.path().join("src/feature/new.ts"),
+            "export const z = 1;\n",
+        )
+        .unwrap();
+        ingest_created_dir(&watcher, dir.path(), "src/feature");
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the arrival syncs");
+        watcher.stop();
+
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 1, "a path sync follows");
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![vec!["src/feature/new.ts".to_string()]]
+        );
+    }
+
+    /// A burst past the path ceiling runs the full sync anyway, but a directory
+    /// that vanished in it still leaves the known directories: a tree that
+    /// later arrives at the same path is walked as an arrival.
+    #[test]
+    fn a_directory_that_vanished_in_a_burst_is_forgotten_too() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-vanished-burst");
+        fs::create_dir_all(dir.path().join("src/gen")).unwrap();
+        let count = SCOPED_SYNC_MAX_PENDING + 1;
+        for index in 0..count {
+            fs::write(
+                dir.path().join(format!("src/gen/f{index}.ts")),
+                "export {};\n",
+            )
+            .unwrap();
+        }
+        let (watcher, synced, full, outcomes) = inert_recording_watcher(dir.path());
+
+        fs::remove_dir_all(dir.path().join("src/gen")).unwrap();
+        for index in 0..count {
+            watcher.ingest_ambiguous_remove_for_tests(format!("src/gen/f{index}.ts"));
+        }
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the burst syncs");
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 1);
+
+        fs::create_dir_all(dir.path().join("src/gen")).unwrap();
+        fs::write(dir.path().join("src/gen/index.ts"), "export const n = 1;\n").unwrap();
+        ingest_created_dir(&watcher, dir.path(), "src/gen");
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the arrival syncs");
+        watcher.stop();
+
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 1, "a path sync follows");
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![vec!["src/gen/index.ts".to_string()]]
+        );
+    }
+
+    /// A removal that turns out to stand for a vanished directory only when its
+    /// batch goes out owes the full sync, and a batch that owes one waits the
+    /// whole debounce, as a reported directory removal does, not the quick
+    /// window of a one-file save.
+    #[test]
+    fn a_directory_found_gone_at_dispatch_waits_the_whole_debounce() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-vanished-debounce");
+        fs::create_dir_all(dir.path().join("src/feature")).unwrap();
+        fs::write(
+            dir.path().join("src/feature/mod.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let path_tx = Mutex::new(tx.clone());
+        let full_tx = Mutex::new(tx);
+        let watcher = ProjectWatcher::start(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(1500),
+                inert_for_tests: true,
+                sync_fn: Some(Arc::new(move |paths| {
+                    path_tx
+                        .lock()
+                        .unwrap()
+                        .send(format!("paths {paths:?}"))
+                        .unwrap();
+                    Ok(SyncOutcome::default())
+                })),
+                full_sync_fn: Some(Arc::new(move || {
+                    full_tx.lock().unwrap().send("full".to_string()).unwrap();
+                    Ok(SyncOutcome::default())
+                })),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        fs::remove_dir_all(dir.path().join("src/feature")).unwrap();
+        watcher.ingest_ambiguous_remove_for_tests("src/feature/mod.ts");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(900)).is_err(),
+            "a batch that owes the full sync must not go out in the quick window"
+        );
+        let first = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the batch syncs once the debounce passes");
+        assert_eq!(first, "full");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "one sync only"
+        );
+        watcher.stop();
+    }
+
     #[test]
     fn directory_removal_burst_deduplicates_to_one_full_sync() {
         let _env = crate::test_env::env_guard();
