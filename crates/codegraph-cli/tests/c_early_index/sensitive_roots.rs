@@ -1,5 +1,5 @@
-//! MCP, the prompt hook and `init` keep away from the folders that hold
-//! credentials, and `init` from the folders above `HOME`.
+//! MCP, the prompt hook, `init` and `sync` keep away from the folders that
+//! hold credentials, and `init` and `sync` from the folders above `HOME`.
 //!
 //! Every `codegraph` here runs with a private `HOME` (and `USERPROFILE`). Its
 //! `.config`, `.config/tool` and `.ssh` folders hold indexed sources whose
@@ -15,9 +15,10 @@
 //!   has its index read, but gets no writer slot and no daemon;
 //! - a session does not adopt such a folder that a client names in
 //!   `initialize` or in its `roots/list` answer (Unix);
-//! - `init` refuses such a folder and a folder above `HOME`, and creates no
-//!   index there; `init`, `index` and `install --init` refuse such a folder
-//!   even where an earlier release indexed it, and leave that index as it is;
+//! - `init` and `sync` refuse such a folder and a folder above `HOME`, and
+//!   create no index there; `init`, `index`, `sync` and `install --init`
+//!   refuse such a folder even where an earlier release indexed it, and leave
+//!   that index as it is, and `sync` names `codegraph uninit` to remove it;
 //! - the prompt hook prints nothing for a prompt whose folder is such a folder;
 //! - `status`, a read command and `uninit --force` still work on an index there,
 //!   and ordinary projects below `HOME` or in the temporary directory are
@@ -846,7 +847,7 @@ fn a_home_session_does_not_adopt_a_sensitive_listed_root() {
 }
 
 #[test]
-fn init_refuses_a_sensitive_folder_and_a_folder_above_home() {
+fn init_and_sync_refuse_a_sensitive_folder_and_a_folder_above_home() {
     let fixture = Fixture::new("init");
     let ssh = fixture.ssh();
     fs::create_dir_all(&ssh).unwrap();
@@ -855,33 +856,35 @@ fn init_refuses_a_sensitive_folder_and_a_folder_above_home() {
 
     let mut problems = Vec::new();
     for root in [&ssh, &above_home] {
-        let output = fixture
-            .command(&fixture.plain())
-            .arg("init")
-            .arg(root)
-            .output()
-            .expect("run codegraph init");
-        let created = root.join(".codegraph").exists();
-        let refused = String::from_utf8_lossy(&output.stderr)
-            .to_lowercase()
-            .contains("refusing");
-        if output.status.code() != Some(1) || created || !refused {
-            problems.push(format!(
-                "init {}: index created: {created}; {}",
-                root.display(),
-                describe(&output)
-            ));
+        for subcommand in ["init", "sync"] {
+            let output = fixture
+                .command(&fixture.plain())
+                .arg(subcommand)
+                .arg(root)
+                .output()
+                .expect("run codegraph");
+            let created = root.join(".codegraph").exists();
+            let refused = String::from_utf8_lossy(&output.stderr)
+                .to_lowercase()
+                .contains("refusing");
+            if output.status.code() != Some(1) || created || !refused {
+                problems.push(format!(
+                    "{subcommand} {}: index created: {created}; {}",
+                    root.display(),
+                    describe(&output)
+                ));
+            }
         }
     }
     assert!(
         problems.is_empty(),
-        "init indexed a folder it must refuse:\n{}",
+        "init or sync did not refuse a folder no index may be built in:\n{}",
         problems.join("\n")
     );
 }
 
 #[test]
-fn init_index_and_install_init_refuse_a_sensitive_folder_even_with_an_index() {
+fn init_index_sync_and_install_init_refuse_a_sensitive_folder_even_with_an_index() {
     let fixture = Fixture::new("index");
     let config = fixture.config();
     fixture.index_secret(&config, CONFIG_SYMBOL, CONFIG_TOKEN);
@@ -900,6 +903,8 @@ fn init_index_and_install_init_refuse_a_sensitive_folder_even_with_an_index() {
         (fixture.plain(), vec!["init", shown_config]),
         (fixture.plain(), vec!["index", shown_config]),
         (fixture.plain(), vec!["index", shown_ssh]),
+        (fixture.plain(), vec!["sync", shown_config]),
+        (config.clone(), vec!["sync"]),
         (
             ssh.clone(),
             vec!["install", "--yes", "--target=none", "--init"],
@@ -912,9 +917,12 @@ fn init_index_and_install_init_refuse_a_sensitive_folder_even_with_an_index() {
             .output()
             .expect("run codegraph");
         let stderr = String::from_utf8_lossy(&output.stderr);
+        // `sync` also says how to remove the index an earlier release built.
+        let names_cleanup = args[0] != "sync" || stderr.contains("codegraph uninit");
         if output.status.code() != Some(1)
             || !stderr.contains(SENSITIVE_REFUSAL)
             || stderr.contains("codegraph init")
+            || !names_cleanup
         {
             problems.push(format!(
                 "{} in {}: {}",
