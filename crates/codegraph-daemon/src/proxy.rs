@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 
 use crate::process::{SupervisionState, current_ppid, is_process_alive, supervision_lost_reason};
 use crate::session::read_daemon_hello;
-use crate::transport::{Rendezvous, Shared, Stream, connect};
+use crate::transport::{ConnectError, Rendezvous, Shared, Stream, connect};
 
 /// The wire protocol version the daemon advertises in its hello
 /// (`session.rs` `DaemonHello.protocol`). Proxy and daemon must agree.
@@ -66,8 +66,9 @@ pub enum ProxyOutcome {
     /// Successfully attached to a same-version daemon and piped stdio until one
     /// end closed. The caller should exit cleanly (do NOT also serve direct).
     Proxied,
-    /// The daemon hello did not match this build (version/protocol mismatch).
-    /// The caller should transparently fall back to direct serving.
+    /// The daemon hello did not match this build (version/protocol mismatch,
+    /// or a build of this version that predates `projectIdentity`). The
+    /// caller should transparently fall back to direct serving.
     VersionMismatch,
 }
 
@@ -76,8 +77,10 @@ pub enum ProxyOutcome {
 pub enum DaemonPeer {
     /// The same version and protocol: attach to it.
     Same,
-    /// A plain `X.Y.Z` release older than this plain `X.Y.Z` build. A launcher
-    /// replaces it (upstream #2343).
+    /// A plain `X.Y.Z` release older than this plain `X.Y.Z` build, or a build
+    /// of this version and protocol whose hello names no project: it predates
+    /// `projectIdentity` (v0.56.2 and earlier, or an unreleased build that
+    /// still reports their version). A launcher replaces it (upstream #2343).
     OlderRelease { version: String },
     /// Anything else: a newer release, a prerelease, an unknown version, or
     /// another protocol at the same version. It is never stopped, so two
@@ -95,6 +98,11 @@ fn classify_against(hello: &Value, ours: &str) -> DaemonPeer {
     let version = hello.get("codegraph").and_then(Value::as_str);
     let protocol = hello.get("protocol").and_then(Value::as_u64);
     if version == Some(ours) && protocol == Some(EXPECTED_PROTOCOL) {
+        if hello.get("projectIdentity").is_none() {
+            return DaemonPeer::OlderRelease {
+                version: ours.to_string(),
+            };
+        }
         return DaemonPeer::Same;
     }
     match (
@@ -125,19 +133,36 @@ fn plain_release(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(release)
 }
 
-/// Verify the daemon hello matches THIS build: `codegraph` version equals
-/// `CARGO_PKG_VERSION` and `protocol` equals [`EXPECTED_PROTOCOL`].
+/// Verify the daemon hello matches THIS build and THIS project: `codegraph`
+/// version equals `CARGO_PKG_VERSION`, `protocol` equals [`EXPECTED_PROTOCOL`],
+/// and `projectIdentity` equals `project_identity`, the identity the client
+/// computed for its own project (`IndexPaths::project_identity`).
 ///
-/// Returns `None` on a match (proceed) or `Some(VersionMismatch)` on any
-/// divergence. Exposed (`pub`) so the daemon-crate integration test can assert
-/// the mismatch branch without standing up a real daemon.
-pub fn verify_daemon_hello(hello: &Value) -> Option<ProxyOutcome> {
+/// Returns `Ok(None)` on a match (proceed) and `Ok(Some(VersionMismatch))` when
+/// the version or protocol differs, which [`classify_daemon_hello`] then sorts
+/// for the handover. A hello of this version and protocol without
+/// `projectIdentity` is a mismatch too: the daemon predates the field, and
+/// [`classify_daemon_hello`] sorts it as an older build. One whose
+/// `projectIdentity` names another project is [`ConnectError::Unproven`]: no
+/// daemon of this build serves another project at this project's rendezvous. Exposed (`pub`) so the daemon-crate
+/// integration test can assert each branch without standing up a real daemon.
+pub fn verify_daemon_hello(
+    hello: &Value,
+    project_identity: &str,
+) -> Result<Option<ProxyOutcome>, ConnectError> {
     let version = hello.get("codegraph").and_then(Value::as_str);
     let protocol = hello.get("protocol").and_then(Value::as_u64);
-    if version == Some(env!("CARGO_PKG_VERSION")) && protocol == Some(EXPECTED_PROTOCOL) {
-        None
-    } else {
-        Some(ProxyOutcome::VersionMismatch)
+    if version != Some(env!("CARGO_PKG_VERSION")) || protocol != Some(EXPECTED_PROTOCOL) {
+        return Ok(Some(ProxyOutcome::VersionMismatch));
+    }
+    match hello.get("projectIdentity") {
+        // The connection already proved the daemon runs as this user, at the
+        // rendezvous this client computed for its project.
+        None => Ok(Some(ProxyOutcome::VersionMismatch)),
+        Some(identity) if identity.as_str() == Some(project_identity) => Ok(None),
+        Some(identity) => Err(ConnectError::Unproven(format!(
+            "its hello names project {identity}, not {project_identity}"
+        ))),
     }
 }
 
@@ -149,9 +174,13 @@ pub fn verify_daemon_hello(hello: &Value) -> Option<ProxyOutcome> {
 /// proxy if the host dies without closing stdin. Returns
 /// [`ProxyOutcome::Proxied`] once either stream closes, or
 /// [`ProxyOutcome::VersionMismatch`] if the daemon is the wrong version (caller
-/// falls back to direct).
+/// falls back to direct). `project_identity` is the identity the caller
+/// computed for the project; a listener that is not proven to be this user's
+/// daemon for it, by the operating system or by its hello, is an error that
+/// downcasts to [`ConnectError::Unproven`], and nothing was written to it.
 pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     socket_path: &Path,
+    project_identity: &str,
     host_ppid: Option<u32>,
     host_in: R,
     host_out: W,
@@ -161,13 +190,10 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
         .with_context(|| format!("connecting to daemon socket {}", socket_path.display()))?;
 
     // Consume + DISCARD the daemon hello line. It is NOT JSON-RPC; it must never
-    // reach the host. `read_daemon_hello` builds a throwaway BufReader, reads ONE
-    // line, and drops it — safe here because the daemon sends the hello alone and
-    // only begins forwarding JSON-RPC after the proxy starts writing (T9 will
-    // refactor the daemon side to a single long-lived reader for the client
-    // hello; the proxy does not send one yet).
+    // reach the host. `read_daemon_hello` reads exactly ONE bounded line, byte by
+    // byte, so nothing after it is taken off the stream.
     let hello = read_daemon_hello(&mut stream).context("reading daemon hello")?;
-    if let Some(mismatch) = verify_daemon_hello(&hello) {
+    if let Some(mismatch) = verify_daemon_hello(&hello, project_identity)? {
         return Ok(mismatch);
     }
 
@@ -748,22 +774,35 @@ mod tests {
 
     #[test]
     fn only_an_older_plain_release_is_classified_for_replacement() {
+        // The hello of a daemon of v0.56.2 or earlier, which names no project.
         let hello = |version: Option<&str>, protocol: u64| match version {
             Some(version) => json!({ "codegraph": version, "protocol": protocol }),
             None => json!({ "protocol": protocol }),
         };
+        // Every case but `Same` holds whether the daemon predates
+        // `projectIdentity` or names its project, as a later build does.
+        let assert_either_shape = |predates: Value, ours: &str, want: DaemonPeer| {
+            let mut names = predates.clone();
+            names["projectIdentity"] = json!(IDENTITY);
+            for hello in [predates, names] {
+                assert_eq!(
+                    classify_against(&hello, ours),
+                    want,
+                    "{hello} against {ours}"
+                );
+            }
+        };
         let ours = "0.55.0";
-        assert_eq!(
-            classify_against(&hello(Some(ours), EXPECTED_PROTOCOL), ours),
-            DaemonPeer::Same
-        );
+        let mut same = hello(Some(ours), EXPECTED_PROTOCOL);
+        same["projectIdentity"] = json!(IDENTITY);
+        assert_eq!(classify_against(&same, ours), DaemonPeer::Same);
         for older in ["0.54.0", "0.54.12", "0.0.1"] {
-            assert_eq!(
-                classify_against(&hello(Some(older), EXPECTED_PROTOCOL), ours),
+            assert_either_shape(
+                hello(Some(older), EXPECTED_PROTOCOL),
+                ours,
                 DaemonPeer::OlderRelease {
-                    version: older.to_string()
+                    version: older.to_string(),
                 },
-                "{older}"
             );
         }
         for foreign in [
@@ -777,62 +816,154 @@ mod tests {
             "0.54.x",
             "",
         ] {
-            assert_eq!(
-                classify_against(&hello(Some(foreign), EXPECTED_PROTOCOL), ours),
+            assert_either_shape(
+                hello(Some(foreign), EXPECTED_PROTOCOL),
+                ours,
                 DaemonPeer::Foreign {
-                    version: Some(foreign.to_string())
+                    version: Some(foreign.to_string()),
                 },
-                "{foreign:?}"
             );
         }
-        assert_eq!(
-            classify_against(&hello(None, EXPECTED_PROTOCOL), ours),
-            DaemonPeer::Foreign { version: None }
+        assert_either_shape(
+            hello(None, EXPECTED_PROTOCOL),
+            ours,
+            DaemonPeer::Foreign { version: None },
         );
-        // Another protocol at the same version is never replaced either.
-        assert_eq!(
-            classify_against(&hello(Some(ours), EXPECTED_PROTOCOL + 1), ours),
+        // Another protocol at the same version is never replaced either, even
+        // when its hello names no project.
+        assert_either_shape(
+            hello(Some(ours), EXPECTED_PROTOCOL + 1),
+            ours,
             DaemonPeer::Foreign {
-                version: Some(ours.to_string())
-            }
+                version: Some(ours.to_string()),
+            },
         );
         // A prerelease build never replaces anything.
-        assert_eq!(
-            classify_against(&hello(Some("0.54.0"), EXPECTED_PROTOCOL), "0.55.0-dev"),
+        assert_either_shape(
+            hello(Some("0.54.0"), EXPECTED_PROTOCOL),
+            "0.55.0-dev",
             DaemonPeer::Foreign {
-                version: Some("0.54.0".to_string())
-            }
+                version: Some("0.54.0".to_string()),
+            },
         );
     }
+
+    const IDENTITY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
     fn verify_daemon_hello_accepts_matching_build() {
         let hello = json!({
             "codegraph": env!("CARGO_PKG_VERSION"),
             "protocol": EXPECTED_PROTOCOL,
+            "projectIdentity": IDENTITY,
         });
-        assert_eq!(verify_daemon_hello(&hello), None);
+        assert_eq!(verify_daemon_hello(&hello, IDENTITY).ok(), Some(None));
     }
 
     #[test]
     fn verify_daemon_hello_rejects_version_or_protocol_divergence() {
-        let wrong_version = json!({ "codegraph": "0.0.0-nope", "protocol": EXPECTED_PROTOCOL });
+        let wrong_version = json!({
+            "codegraph": "0.0.0-nope",
+            "protocol": EXPECTED_PROTOCOL,
+            "projectIdentity": IDENTITY,
+        });
         assert_eq!(
-            verify_daemon_hello(&wrong_version),
-            Some(ProxyOutcome::VersionMismatch)
+            verify_daemon_hello(&wrong_version, IDENTITY).ok(),
+            Some(Some(ProxyOutcome::VersionMismatch))
         );
         let wrong_protocol = json!({
             "codegraph": env!("CARGO_PKG_VERSION"),
             "protocol": EXPECTED_PROTOCOL + 1,
+            "projectIdentity": IDENTITY,
         });
         assert_eq!(
-            verify_daemon_hello(&wrong_protocol),
-            Some(ProxyOutcome::VersionMismatch)
+            verify_daemon_hello(&wrong_protocol, IDENTITY).ok(),
+            Some(Some(ProxyOutcome::VersionMismatch))
         );
         let missing_fields = json!({ "unrelated": true });
         assert_eq!(
-            verify_daemon_hello(&missing_fields),
-            Some(ProxyOutcome::VersionMismatch)
+            verify_daemon_hello(&missing_fields, IDENTITY).ok(),
+            Some(Some(ProxyOutcome::VersionMismatch))
+        );
+    }
+
+    #[test]
+    fn verify_daemon_hello_leaves_another_version_to_the_handover_whatever_its_project() {
+        // A daemon of another build may predate `projectIdentity`, or name any
+        // project: `classify_daemon_hello` sorts it, as before.
+        for identity in [None, Some("another-project")] {
+            let mut hello = json!({ "codegraph": "0.0.1", "protocol": EXPECTED_PROTOCOL });
+            if let Some(identity) = identity {
+                hello["projectIdentity"] = json!(identity);
+            }
+            assert_eq!(
+                verify_daemon_hello(&hello, IDENTITY).ok(),
+                Some(Some(ProxyOutcome::VersionMismatch)),
+                "{hello}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_daemon_hello_of_this_build_without_this_project_is_unproven() {
+        let other = "f".repeat(64);
+        for identity in [Value::from(other.as_str()), Value::from(7), Value::Null] {
+            let hello = json!({
+                "codegraph": env!("CARGO_PKG_VERSION"),
+                "protocol": EXPECTED_PROTOCOL,
+                "projectIdentity": identity,
+            });
+            assert!(
+                matches!(
+                    verify_daemon_hello(&hello, IDENTITY),
+                    Err(ConnectError::Unproven(_))
+                ),
+                "a hello of this build that does not name this project is unproven: {hello}"
+            );
+        }
+    }
+
+    /// A daemon of this version that names no project predates
+    /// `projectIdentity`: v0.56.2 and earlier, or an unreleased build that
+    /// still reports their version. It is handed over like an older release.
+    /// One that names a project attaches only when it names this one.
+    #[test]
+    fn a_hello_of_this_version_without_a_project_is_an_older_build() {
+        let ours = env!("CARGO_PKG_VERSION");
+        let without = json!({ "codegraph": ours, "pid": 1, "socketPath": "/s", "protocol": 1 });
+        assert_eq!(
+            verify_daemon_hello(&without, IDENTITY).ok(),
+            Some(Some(ProxyOutcome::VersionMismatch)),
+            "a hello without projectIdentity goes to the handover"
+        );
+        assert_eq!(
+            classify_daemon_hello(&without),
+            DaemonPeer::OlderRelease {
+                version: ours.to_string()
+            },
+            "and the handover replaces it as an older build"
+        );
+
+        let mut equal = without.clone();
+        equal["projectIdentity"] = json!(IDENTITY);
+        assert_eq!(verify_daemon_hello(&equal, IDENTITY).ok(), Some(None));
+        assert_eq!(classify_daemon_hello(&equal), DaemonPeer::Same);
+
+        let mut unequal = without;
+        unequal["projectIdentity"] = json!("f".repeat(64));
+        assert!(
+            matches!(
+                verify_daemon_hello(&unequal, IDENTITY),
+                Err(ConnectError::Unproven(_))
+            ),
+            "a hello naming another project stays unproven"
+        );
+        assert_ne!(
+            classify_daemon_hello(&unequal),
+            DaemonPeer::OlderRelease {
+                version: ours.to_string()
+            },
+            "a hello naming another project is never replaced as an older build"
         );
     }
 
@@ -1243,8 +1374,14 @@ mod tests {
 
         let host_in = std::io::Cursor::new(Vec::<u8>::new());
         let host_out = Vec::<u8>::new();
-        let outcome = run_proxy(&socket_path, Some(std::process::id()), host_in, host_out)
-            .expect("proxy connects and reads the hello");
+        let outcome = run_proxy(
+            &socket_path,
+            "any",
+            Some(std::process::id()),
+            host_in,
+            host_out,
+        )
+        .expect("proxy connects and reads the hello");
         assert_eq!(outcome, ProxyOutcome::VersionMismatch);
 
         let _ = acceptor.join();

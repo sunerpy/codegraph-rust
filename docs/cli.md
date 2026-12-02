@@ -1163,6 +1163,18 @@ When the daemon starts, it detaches from the parent process group (Unix:
 Its stdout and stderr are appended to `.codegraph/daemon.log`. The Unix socket
 is at `.codegraph/daemon.sock`; the pid/lock file lives alongside it.
 
+Sessions and daemons check each other's operating-system user. A session
+attaches only to a daemon that runs as its own user and whose hello names the
+same project; a daemon closes a connection from another user without
+answering. The Unix socket has mode `0600`, and the Windows named pipe admits
+only the daemon's user. A session that cannot prove the process at its
+project's rendezvous sends it nothing, leaves the socket and `daemon.pid` in
+place, and serves in-process after
+`[CodeGraph MCP] The process at this project's daemon rendezvous is not proven to run as this user for this project; serving in-process.`
+on stderr: it takes the writer slot and syncs itself when the slot is free, and
+otherwise serves reads without auto-sync
+([`mcp.md`](mcp.md#daemon--live-watch)). Such a daemon is never asked to drain.
+
 The daemon also takes an OS kernel exclusive lock on `.codegraph/writer.pid`
 before it publishes the rendezvous. That stable file is never unlink/recreated as
 part of ordinary ownership: the lock follows the open handle and is released by
@@ -1193,10 +1205,13 @@ refuses to start when that upgrade fails or the index is otherwise not current,
 logging the reason to `.codegraph/daemon.log`.
 
 A daemon keeps running the code it started with, so after an upgrade the
-project's daemon can be an older build than the session that finds it. A
-session that meets a daemon of another version reads the version from the
-daemon's hello and replaces it only when it is an older plain `X.Y.Z` release:
-it asks the daemon to drain over its control channel, which is bound to this
+project's daemon can be an older build than the session that finds it. A stdio
+session that finds a daemon of another build already running for the project it
+resolved at startup reads the version from the
+daemon's hello and replaces it only when it is an older plain `X.Y.Z` release,
+or of the session's own version with a hello that names no project (it predates
+the project check: v0.56.2 and earlier, or an unreleased build that still
+reports their version): it asks the daemon to drain over its control channel, which is bound to this
 project's identity, so no process is ever signalled by pid, then starts a daemon
 from its own install and attaches to it. Sessions attached to the old daemon end
 when it drains, and their clients reconnect. A daemon of a newer release, a
@@ -1204,9 +1219,13 @@ prerelease or an unknown version is never stopped, so two installs cannot take
 turns replacing each other's daemon. Neither is one that does not answer the
 drain request. In those cases the session serves reads without auto-sync and
 says so on stderr (`Serving reads in-process without auto-sync: …`); the daemon
-keeps the writer slot. Independently, every daemon checks its own executable
-every `CODEGRAPH_DAEMON_INSTALL_CHECK_MS` and drains and exits once the file is
-replaced or removed, so the next session starts one from the current install.
+keeps the writer slot. On Windows a daemon of v0.56.2 or earlier that runs
+elevated is not replaced either: its pipe belongs to the Administrators group,
+so until that daemon exits a session cannot prove it runs as the session's user
+and serves in-process, as described above. Independently, every daemon checks
+its own executable every `CODEGRAPH_DAEMON_INSTALL_CHECK_MS` and drains and
+exits once the file is replaced or removed, so the next session starts one from
+the current install.
 A cold-start session whose own install changed stops starting daemons, keeps
 serving reads, and asks on stderr to be restarted.
 

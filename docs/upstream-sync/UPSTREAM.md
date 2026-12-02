@@ -294,6 +294,31 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-02 — `ff5e73a5` (#3396) PORTED in a KEEP-RUST shape: a session attaches only to a daemon of its own user
+
+Upstream `ff5e73a5` (#3396) makes an MCP session prove its project daemon
+before handing the session over, and `584c03fe` gives the prompt hook the same
+proof. Both commits are on colby `main` after the last discovery boundary
+(`e8ddc4e2`). This change ports their daemon behavior with the operating
+system's peer credentials instead of upstream's key file. It is on the branch
+and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `ff5e73a5` session proof | **PORT**, KEEP-RUST shape | after the hello's version check, the proxy sends a fresh challenge and verifies an HMAC-SHA256 proof under a per-user key in `~/.codegraph/daemon.key`, bound to the listening path | `crates/codegraph-daemon/src/peer.rs`: `transport::connect` checks the listener's user (Unix peer credentials, Windows pipe owner SID) before any byte is sent; the hello carries `projectIdentity` and `verify_daemon_hello` requires this project's | no graph or schema change; the hello gains the additive `projectIdentity` field, read only between same-version builds | `crates/codegraph-cli/tests/c_early_daemon/daemon_identity.rs` (`a_session_sends_nothing_to_a_rendezvous_of_another_user`, `a_hello_of_another_project_is_not_attached`); `proxy` unit tests `verify_daemon_hello_of_this_build_without_this_project_is_unproven` and `verify_daemon_hello_leaves_another_version_to_the_handover_whatever_its_project` |
+| `ff5e73a5` unproven session | **PORT** | an unproven daemon is reported on stderr; the session serves in-process, neither polls it nor spawns a daemon to fight it for the socket | the warm path's `serve_unproven_rendezvous` and the lease keeper take the writer slot in-process when it is free and otherwise serve reads only; the rendezvous and its record are never removed; a replacement keeps the daemon and sends no drain request; an explicit `projectPath` service stays without live services | stderr lines only ([`mcp.md`](../mcp.md#daemon--live-watch)) | `c_early_daemon/daemon_identity.rs` (`a_session_that_cannot_prove_a_running_daemon_still_answers_reads`, `a_cold_session_that_cannot_prove_its_daemon_serves_reads`); `lease_keeper` and `project_service` unit tests for the unproven rendezvous |
+| `584c03fe` daemon half | **PORT** with `ff5e73a5` | the daemon answers a client-hello challenge with the same proof | the same change, plus what upstream does not do: the daemon checks each client's user before its hello and closes an unproven connection, the Unix socket is `0600`, and the Windows pipe has an owner-only protected DACL | none | `c_early_daemon/daemon_identity.rs` (`a_daemon_answers_no_client_of_another_user`); `transport` tests `a_bound_daemon_socket_is_private_to_this_user` (Unix), `the_daemon_pipe_admits_only_this_user` and `a_second_listener_cannot_take_a_bound_pipe_name` (Windows) |
+| `584c03fe` hook half | **N/A** | the prompt hook opens its own daemon connection to send a prompt | Rust's prompt hook explores in its own process and connects to no daemon; `6e4fd767`, which adds that path upstream, stays with the C-late batch | none | — |
+| `1040d09f` (#2795, the 2026-10-22 audit's B 105), hello half | **PORT**; the launcher's polling budget stays with that row | each probe's wait for a daemon hello is capped by the time left | `read_daemon_hello` reads at most `MAX_HELLO_LINE_BYTES` (4096) bytes plus one, byte by byte, within 2 s in total on every platform, Windows included | none | `session::hello_bound_tests` (`a_hello_that_never_ends_is_given_up_within_its_deadline`, `a_hello_longer_than_its_cap_is_refused`, `the_hello_read_leaves_the_bytes_after_it_on_the_stream`); `c_early_daemon/daemon_identity.rs` `a_hello_that_never_ends_is_given_up_within_its_deadline` |
+
+The shape is KEEP-RUST for two reasons. Rust reads the peer's credentials on
+every supported platform, so the kernel vouches for the listener's user without
+a shared secret. A per-user key file would be state outside the selected
+project's index root, which hard invariant 5 of [`AGENTS.md`](../../AGENTS.md)
+rules out. The hello binds to the project's identity, where upstream's proof
+binds to the listening path. The checks are described in
+[`architecture.md`](../architecture.md#daemon-and-watch-lifecycle).
+
 ### 2026-12-01 — #527 PORTED: served source stays inside the project root; stored-form paths KEEP-RUST
 
 Upstream issue [#527](https://github.com/colbymchenry/codegraph/issues/527) was

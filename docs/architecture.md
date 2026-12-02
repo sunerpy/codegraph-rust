@@ -1285,6 +1285,62 @@ executable is replaced or removed. Explicit direct mode
 fast rather than alternating sync mutations. An unindexed explicit path remains
 state-free: only `codegraph init` creates an index namespace.
 
+Every daemon connection checks the operating-system user at the other end
+before any byte moves, in `codegraph-daemon`'s `peer` module. A client checks
+the listener: on Unix the effective uid of the peer credentials must equal its
+own (Linux also reports the peer pid; macOS reports only the uid), and on
+Windows the owner SID of the connected pipe must equal the user SID of the
+client's token, whichever process serves the pipe. A daemon of v0.56.2 or
+earlier creates its pipe with the default descriptor, so when it runs elevated
+the pipe's owner is the Administrators group. Until that daemon exits, a session
+counts its rendezvous as another user's, unproven as described below: the
+session does not replace the daemon, removes nothing, and serves in-process. A
+daemon checks each accepted client the same way, on Windows through the token of
+the client's process, and closes a connection it cannot prove without sending
+its hello; such a connection does not count as the daemon's first client.
+Credentials that cannot be read count as unproven, the same as another user's.
+On Unix the daemon sets its socket to mode `0600` right after binding it and
+gives up that candidate when it cannot. On Windows it creates the pipe with a
+security descriptor whose owner is the daemon's user and whose protected DACL
+allows only that user. That DACL is what keeps other users away from a Windows
+daemon. The daemon's check of a client's token is a second check, because the
+client process id a pipe records names the process that opened the connection,
+which need not be the one using it. The first pipe instance is
+created exclusively (`FILE_FLAG_FIRST_PIPE_INSTANCE`), so a name another process
+holds makes the daemon's bind fail instead of sharing the name. A Windows client
+opens the pipe itself (`CreateFileW` with `SECURITY_SQOS_PRESENT |
+SECURITY_IDENTIFICATION`) rather than through interprocess, whose open sets no
+impersonation level. The listener's token for the client is therefore an
+identification token: before the owner check runs, a listener that took the name
+first can read which user connected but cannot act as that user, even with
+`SeImpersonatePrivilege`. While every instance of the pipe is busy, the client
+waits for a free one for at most 2 s in all, the same bound as on the hello
+(`DAEMON_HELLO_TIMEOUT_MS`); interprocess's own open would wait without limit.
+A rendezvous whose instances stay busy that long is unproven: whoever holds the
+name lets no client in, so nobody can be asked which user it runs as.
+
+The client reads the daemon's hello with bounds: at most `MAX_HELLO_LINE_BYTES`
+(4096) bytes plus one, within `DAEMON_HELLO_TIMEOUT_MS` (2 s) in total, and one
+byte at a time, so nothing after the line is consumed; a hello past either
+bound fails the attach. The hello carries the
+project's `projectIdentity`. A hello of the client's own version and protocol
+attaches only when that identity equals the one the client computes for its
+project; a hello of another version goes to the replacement rules above
+unchanged. So does a hello of the client's own version and protocol without
+`projectIdentity`: its daemon predates the field (v0.56.2 and earlier, or an
+unreleased build that still reports their version) and counts as an older
+release. Only a stdio session that finds such a daemon already running for the
+project it resolved at startup replaces it; while a daemon of another build
+keeps the project, an explicit `projectPath` call for that project fails
+([`mcp.md`](mcp.md#daemon--live-watch)). A rendezvous that fails either check
+is unproven. The client sends it
+nothing more, never removes it or its record, and does not retry the attach. A
+session then serves in-process: with the writer slot free it takes the slot and
+runs the watcher and catch-up itself; with the slot taken, most likely by this
+user's daemon, it serves reads only. A cold-start session's lease keeper tries
+the slot at most three times on its backoff. A replacement keeps an unproven
+daemon and sends it no drain request. See [`mcp.md`](mcp.md#daemon--live-watch).
+
 A daemon publishes its rendezvous record, `daemon.pid`, by writing a regular
 file and renaming it into place, so only a regular file there is a record. Every
 read goes through one classifier in `codegraph-daemon`'s `lock` module. A link
