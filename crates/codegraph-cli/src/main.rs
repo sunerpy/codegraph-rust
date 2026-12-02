@@ -42,6 +42,8 @@ use time::format_description::well_known::Rfc3339;
 
 mod diagnostics;
 mod installer;
+#[cfg(unix)]
+mod sigpipe;
 mod structural_gate;
 mod viewer_gate;
 
@@ -194,6 +196,10 @@ fn cli_main() {
         std::process::exit(1);
     }
     let cli = parse_cli();
+    // A command that writes only to its output and files ends by SIGPIPE once
+    // the reader of its output is gone, instead of panicking on `EPIPE`.
+    #[cfg(unix)]
+    sigpipe::end_by_sigpipe_unless_writing_to_sockets(&cli.command);
     // Process bootstrap has no addressed project yet, so this config is
     // `APP_CONFIG`-or-defaults ONLY and may configure NOTHING but the logger
     // below. Every project operation (index, sync, watch, an MCP request) loads
