@@ -364,6 +364,27 @@ fn socket_inode(path: &Path) -> Option<u64> {
         .map(|metadata| metadata.ino())
 }
 
+/// Wait up to `within` for the daemon `pid` to answer on `socket`, and return
+/// the socket's inode. A daemon publishes its record before it binds its
+/// socket, so a record that names `pid` does not yet show the socket.
+fn wait_for_socket(socket: &Path, pid: u32, within: Duration, when: &str) -> u64 {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(inode) = socket_inode(socket)
+            && codegraph_daemon::attach_to_daemon(socket)
+                .is_ok_and(|client| client.hello["pid"].as_u64() == Some(u64::from(pid)))
+        {
+            return inode;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{when}: the daemon {pid} did not answer on {} within {within:?}",
+            socket.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// A pid no process has.
 fn dead_pid() -> u32 {
     let mut pid = 4_000_000_000u32;
@@ -475,7 +496,7 @@ fn a_replaced_record_never_takes_the_live_daemon_off_its_socket() {
         ColdSession::start_with_idle_timeout(&project, dir.path(), Duration::from_secs(60));
     let first = wait_for_daemon(&project, None, RESTART_WITHIN, "after the cold start");
     let socket = codegraph_daemon::daemon_socket_path(&project).unwrap();
-    let inode = socket_inode(&socket).expect("the daemon serves on the default socket");
+    let inode = wait_for_socket(&socket, first, RESTART_WITHIN, "after the cold start");
     let pid_path = codegraph_daemon::daemon_pid_path(&project).unwrap();
     let sentinel = dir.path().join("outside-sentinel.txt");
     fs::write(&sentinel, b"outside sentinel").unwrap();
