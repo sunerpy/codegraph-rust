@@ -8,7 +8,8 @@ Protocol handshake: `initialize` returns `serverInfo.name: "codegraph"`.
 `CARGO_PKG_VERSION`), so it tracks releases automatically rather than being
 hardcoded.
 
-`protocolVersion` is negotiated, not fixed. The server is built on `rmcp` 3.5.0.
+`protocolVersion` is negotiated, not fixed. The server is built on `rmcp`, with
+its default features off.
 
 - **`initialize`.** It echoes back the revision the client asks for, as long as it
   is one it knows that has an `initialize` handshake: **2024-11-05**,
@@ -43,7 +44,9 @@ reversed, while 2026-07-28 statelessness is mandated and cannot. That transport 
 validates the SEP-2243 standard headers — a request whose `MCP-Protocol-Version`
 is missing, or whose `Mcp-Method`
 or `Mcp-Name` disagrees with the body, is rejected with HTTP 400 and JSON-RPC
-error code `-32020`.
+error code `-32020`. A request body that is not valid JSON-RPC also gets HTTP 400
+with a JSON-RPC error: `-32700` (parse error) when the body is not JSON, or
+`-32600` (invalid request) when it is JSON but not a valid JSON-RPC message.
 
 The server advertises only the **tools** capability, and every tool call returns
 a complete result; it never constructs the task or input-required response forms,
