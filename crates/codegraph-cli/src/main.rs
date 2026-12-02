@@ -1240,22 +1240,68 @@ fn newest_release_version(releases: &self_update::Releases) -> Result<String> {
         .context("the GitHub release listing holds no release")
 }
 
+/// The `self-update` GitHub backend before the per-run choices (confirmation,
+/// release tag). It installs only an archive that matches its entry in the
+/// release's `SHA256SUMS` and the digest GitHub records for it, if any; a
+/// release without `SHA256SUMS`, or without an entry for the archive, fails.
+/// `api_base` replaces `https://api.github.com` and `token` authenticates
+/// every request. The command passes `None` and [`resolve_github_token`]'s
+/// result; tests point `api_base` at a loopback release and pass no token, so
+/// no token comes from the process environment.
+fn self_update_builder(
+    api_base: Option<&str>,
+    token: Option<&str>,
+) -> self_update::backends::github::UpdateBuilder {
+    let mut builder = self_update::backends::github::Update::configure();
+    builder
+        .repo_owner("sunerpy")
+        .repo_name("codegraph-rust")
+        .bin_name("codegraph")
+        .current_version(self_update::cargo_crate_version!())
+        .checksum_from_asset("SHA256SUMS")
+        .verify_release_digest(true)
+        .show_download_progress(true);
+    if let Some(api_base) = api_base {
+        builder.api_base_url(api_base);
+    }
+    // Auth all builders uniformly (self_update ignores GITHUB_TOKEN/GH_TOKEN).
+    if let Some(token) = token {
+        builder.auth_token(token);
+    }
+    builder
+}
+
+/// What `self-update` reports when the install fails. A checksum failure (the
+/// release has no `SHA256SUMS` asset or no entry in it for the archive, or the
+/// archive differs from that entry or from GitHub's digest for it) names
+/// `SHA256SUMS` and refuses the install; any other failure keeps the
+/// rate-limit hint.
+fn self_update_install_error(error: self_update::Error) -> anyhow::Error {
+    let context = match &error {
+        self_update::Error::ChecksumSourceInvalid { .. } => {
+            "no SHA256SUMS digest for the release archive; refusing an unverified install"
+                .to_owned()
+        }
+        self_update::Error::ChecksumMismatch { .. } => {
+            "the release archive does not match its SHA256SUMS entry or GitHub digest; \
+             refusing a corrupted or tampered archive"
+                .to_owned()
+        }
+        _ => format!(
+            "performing the self-update\n\nhint: {}",
+            self_update_rate_limit_hint()
+        ),
+    };
+    anyhow::Error::new(error).context(context)
+}
+
 fn cmd_self_update(check: bool, force: bool, tag: Option<String>) -> Result<()> {
     use self_update::cargo_crate_version;
 
     let configure = || {
-        let mut builder = self_update::backends::github::Update::configure();
-        builder
-            .repo_owner("sunerpy")
-            .repo_name("codegraph-rust")
-            .bin_name("codegraph")
-            .current_version(cargo_crate_version!())
-            .show_download_progress(true)
-            .no_confirm(force);
-        // Auth all builders uniformly (self_update ignores GITHUB_TOKEN/GH_TOKEN).
-        if let Some(token) = resolve_github_token(|k| std::env::var(k).ok()) {
-            builder.auth_token(&token);
-        }
+        let token = resolve_github_token(|k| std::env::var(k).ok());
+        let mut builder = self_update_builder(None, token.as_deref());
+        builder.no_confirm(force);
         builder
     };
 
@@ -1317,12 +1363,7 @@ fn cmd_self_update(check: bool, force: bool, tag: Option<String>) -> Result<()> 
         .build()
         .context("configuring the self-update backend")?;
 
-    let status = updater.update().with_context(|| {
-        format!(
-            "performing the self-update\n\nhint: {}",
-            self_update_rate_limit_hint()
-        )
-    })?;
+    let status = updater.update().map_err(self_update_install_error)?;
     if status.is_updated() {
         println!("Updated codegraph to {}", status.version());
     } else {
@@ -9337,6 +9378,401 @@ mod self_update_tests {
             self_update_rate_limit_hint()
                 .contains("GITHUB_TOKEN=$(gh auth token) codegraph self-update")
         );
+    }
+
+    /// Installs through [`self_update_builder`] from a GitHub release served on
+    /// loopback: the release JSON, this platform's archive holding a fake
+    /// `codegraph`, and the `SHA256SUMS` asset each case publishes. No token
+    /// and a proxy-less client, so neither `GITHUB_TOKEN` nor `HTTP(S)_PROXY`
+    /// reaches the requests, and every request stays on loopback.
+    mod release_install {
+        use super::super::{self_update_builder, self_update_install_error};
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread::JoinHandle;
+        use std::time::Duration;
+
+        const TAG: &str = "v99.0.0";
+        const FAKE_BINARY: &[u8] = b"fake codegraph release binary\n";
+        /// An archive name no platform's release asset has.
+        const OTHER_ARCHIVE: &str = "codegraph-99.0.0-another-target.tar.gz";
+
+        /// Request path to content type and body.
+        type Routes = HashMap<String, (&'static str, Vec<u8>)>;
+
+        /// `codegraph` with the platform's executable suffix: the name
+        /// self_update looks for at the archive root, as the release archives
+        /// store it.
+        fn exe_name() -> String {
+            format!("codegraph{}", std::env::consts::EXE_SUFFIX)
+        }
+
+        #[test]
+        fn an_archive_that_differs_from_its_sha256sums_entry_is_not_installed() {
+            let release = Release::serve(Published::SumsDiffer);
+            let error = release.refused();
+            assert!(error.contains("checksum mismatch"), "{error}");
+            assert!(error.contains(&release.differing_digest), "{error}");
+        }
+
+        #[test]
+        fn a_release_without_sha256sums_is_not_installed() {
+            let error = Release::serve(Published::SumsAbsent).refused();
+            assert!(error.contains("no asset named `SHA256SUMS`"), "{error}");
+        }
+
+        #[test]
+        fn an_archive_without_a_sha256sums_entry_is_not_installed() {
+            let release = Release::serve(Published::SumsWithoutEntry);
+            let error = release.refused();
+            let missing = format!("no entry for `{}`", release.archive_name);
+            assert!(error.contains(&missing), "{error}");
+        }
+
+        #[test]
+        fn an_archive_that_differs_from_its_github_digest_is_not_installed() {
+            let release = Release::serve(Published::DigestDiffers);
+            let error = release.refused();
+            assert!(error.contains("checksum mismatch"), "{error}");
+            assert!(error.contains(&release.differing_digest), "{error}");
+        }
+
+        #[test]
+        fn an_archive_that_matches_its_sha256sums_entry_is_installed() {
+            let release = Release::serve(Published::Matching);
+            let (target, outcome) = release.install();
+            let status = outcome.expect("an archive matching SHA256SUMS installs");
+            assert!(status.is_updated(), "{status}");
+            assert_eq!(status.version(), "99.0.0");
+            let installed = std::fs::read(&target).expect("the installed binary");
+            assert_eq!(installed, FAKE_BINARY);
+        }
+
+        /// What the release publishes to vouch for its archive.
+        #[derive(Clone, Copy)]
+        enum Published {
+            /// `SHA256SUMS` lists the archive's digest, as GitHub records it.
+            Matching,
+            /// `SHA256SUMS` lists a well-formed digest that differs from it.
+            SumsDiffer,
+            /// `SHA256SUMS` lists only another archive.
+            SumsWithoutEntry,
+            /// The release has no `SHA256SUMS` asset.
+            SumsAbsent,
+            /// `SHA256SUMS` matches, but GitHub records a differing digest.
+            DigestDiffers,
+        }
+
+        /// One release of `sunerpy/codegraph-rust` behind a loopback GitHub API.
+        struct Release {
+            dir: assert_fs::TempDir,
+            api_base: String,
+            /// The name of this platform's archive.
+            archive_name: String,
+            /// The well-formed digest, not the archive's, that the `*Differ*`
+            /// cases publish.
+            differing_digest: String,
+            _server: Server,
+        }
+
+        impl Release {
+            /// Serve the release with what `published` describes. Every asset
+            /// carries a GitHub `digest`: its real one, except the archive's
+            /// under [`Published::DigestDiffers`].
+            fn serve(published: Published) -> Self {
+                let dir = assert_fs::TempDir::new().expect("fixture directory");
+                let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+                let addr = listener.local_addr().expect("listener address");
+                let api_base = format!("http://{addr}");
+
+                let (extension, archive) = release_archive(&exe_name(), FAKE_BINARY);
+                let archive_name =
+                    format!("codegraph-99.0.0-{}.{extension}", self_update::get_target());
+                let digest = sha256(dir.path(), &archive_name, &archive);
+                let differing_digest = flip_first_digit(&digest);
+                let recorded = match published {
+                    Published::DigestDiffers => differing_digest.clone(),
+                    _ => digest.clone(),
+                };
+                let mut files = vec![(archive_name.clone(), archive, recorded)];
+                let listed = match published {
+                    Published::SumsAbsent => None,
+                    Published::SumsDiffer => {
+                        Some((differing_digest.as_str(), archive_name.as_str()))
+                    }
+                    Published::SumsWithoutEntry => Some((digest.as_str(), OTHER_ARCHIVE)),
+                    Published::Matching | Published::DigestDiffers => {
+                        Some((digest.as_str(), archive_name.as_str()))
+                    }
+                };
+                if let Some((listed_digest, listed_name)) = listed {
+                    let sums = format!("{listed_digest}  {listed_name}\n").into_bytes();
+                    let sums_digest = sha256(dir.path(), "SHA256SUMS", &sums);
+                    files.push(("SHA256SUMS".to_owned(), sums, sums_digest));
+                }
+
+                let mut routes = Routes::new();
+                let mut assets = Vec::new();
+                for (id, (name, body, digest)) in files.into_iter().enumerate() {
+                    // self_update downloads the API `url`; serve the browser
+                    // URL too so neither choice reaches github.com.
+                    let api = format!("/repos/sunerpy/codegraph-rust/releases/assets/{}", id + 1);
+                    let browser = format!("/sunerpy/codegraph-rust/releases/download/{TAG}/{name}");
+                    assets.push(serde_json::json!({
+                        "name": name,
+                        "url": format!("{api_base}{api}"),
+                        "browser_download_url": format!("{api_base}{browser}"),
+                        "digest": format!("sha256:{digest}"),
+                    }));
+                    routes.insert(api, ("application/octet-stream", body.clone()));
+                    routes.insert(browser, ("application/octet-stream", body));
+                }
+                let release = serde_json::json!({
+                    "tag_name": TAG,
+                    "name": TAG,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "assets": assets,
+                });
+                routes.insert(
+                    format!("/repos/sunerpy/codegraph-rust/releases/tags/{TAG}"),
+                    ("application/json", release.to_string().into_bytes()),
+                );
+                Self {
+                    dir,
+                    api_base,
+                    archive_name,
+                    differing_digest,
+                    _server: Server::start(listener, routes),
+                }
+            }
+
+            /// Update to the release, installing into the fixture directory;
+            /// returns the install path with the outcome.
+            fn install(&self) -> (PathBuf, self_update::Result<self_update::VersionStatus>) {
+                let target = self.dir.path().join(exe_name());
+                // No proxy, so `HTTP(S)_PROXY` cannot route loopback requests elsewhere.
+                let client = self_update::reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("loopback HTTP client");
+                let mut builder = self_update_builder(Some(&self.api_base), None);
+                builder
+                    .reqwest_client(client)
+                    .timeout(Duration::from_secs(30))
+                    .release_tag(TAG)
+                    .bin_install_path(&target)
+                    .no_confirm(true)
+                    .show_output(false)
+                    .show_download_progress(false);
+                let outcome = builder.build().and_then(|updater| updater.update());
+                (target, outcome)
+            }
+
+            /// Update to the release, expecting a refusal that names
+            /// `SHA256SUMS` and installs nothing; returns the error as
+            /// `codegraph self-update` reports it.
+            fn refused(&self) -> String {
+                let (target, outcome) = self.install();
+                let error = outcome.expect_err("the release must not install");
+                let error = format!("{:#}", self_update_install_error(error));
+                assert!(!target.exists(), "{} was installed", target.display());
+                assert!(error.contains("SHA256SUMS"), "{error}");
+                error
+            }
+        }
+
+        /// Answers HTTP/1.1 requests on its listener from fixed routes (404 for
+        /// any other path), one connection at a time, until dropped.
+        struct Server {
+            addr: SocketAddr,
+            stop: Arc<AtomicBool>,
+            thread: Option<JoinHandle<()>>,
+        }
+
+        impl Server {
+            fn start(listener: TcpListener, routes: Routes) -> Self {
+                let addr = listener.local_addr().expect("listener address");
+                let stop = Arc::new(AtomicBool::new(false));
+                let stopping = Arc::clone(&stop);
+                let thread = std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if stopping.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        // A failed exchange fails the update, which the test reports.
+                        if let Ok(stream) = stream {
+                            let _ = respond(stream, &routes);
+                        }
+                    }
+                });
+                Self {
+                    addr,
+                    stop,
+                    thread: Some(thread),
+                }
+            }
+        }
+
+        impl Drop for Server {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                // Wake the blocked accept so the thread sees the flag. If this
+                // connection fails, the thread ends with the test process.
+                if TcpStream::connect_timeout(&self.addr, Duration::from_secs(5)).is_ok()
+                    && let Some(thread) = self.thread.take()
+                {
+                    let _ = thread.join();
+                }
+            }
+        }
+
+        /// Read one request head and answer it with `Connection: close`.
+        fn respond(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+            let mut head = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while head.len() < 64 * 1024 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk)?;
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..read]);
+            }
+            let head = String::from_utf8_lossy(&head);
+            // The request line is `GET <path> HTTP/1.1`.
+            let path = head.split_whitespace().nth(1).unwrap_or_default();
+            let (status, content_type, body) = match routes.get(path) {
+                Some((content_type, body)) => ("200 OK", *content_type, body.as_slice()),
+                None => ("404 Not Found", "text/plain", &[][..]),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
+            stream.write_all(body)?;
+            stream.flush()
+        }
+
+        /// Lowercase hex SHA-256 of `bytes`, hashed from a copy written under `dir`.
+        fn sha256(dir: &Path, name: &str, bytes: &[u8]) -> String {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).expect("write the asset copy");
+            codegraph_bench::graph_diff::sha256_file(&path).expect("hash the asset copy")
+        }
+
+        /// `digest` with its first hex digit changed.
+        fn flip_first_digit(digest: &str) -> String {
+            let first = if digest.starts_with('0') { '1' } else { '0' };
+            format!("{first}{}", &digest[1..])
+        }
+
+        /// The extension and bytes of the archive this platform's release
+        /// ships, with `name` at its root like the published ones: a zip on
+        /// Windows, a tar.gz elsewhere.
+        fn release_archive(name: &str, contents: &[u8]) -> (&'static str, Vec<u8>) {
+            if cfg!(windows) {
+                ("zip", zip_stored(name, contents))
+            } else {
+                ("tar.gz", gzip_stored(&tar(name, contents)))
+            }
+        }
+
+        /// A one-entry ustar archive holding an executable regular file.
+        fn tar(name: &str, contents: &[u8]) -> Vec<u8> {
+            let mut header = [0_u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[100..108].copy_from_slice(b"0000755\0"); // mode
+            header[108..116].copy_from_slice(b"0000000\0"); // uid
+            header[116..124].copy_from_slice(b"0000000\0"); // gid
+            let size = format!("{:011o}\0", contents.len());
+            header[124..136].copy_from_slice(size.as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0"); // mtime
+            header[148..156].copy_from_slice(b"        "); // checksum, summed as spaces
+            header[156] = b'0'; // regular file
+            header[257..265].copy_from_slice(b"ustar\x0000");
+            let checksum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+            header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+            let mut archive = header.to_vec();
+            archive.extend_from_slice(contents);
+            // Pad the data to a whole block, then end with two zero blocks.
+            archive.resize(archive.len().next_multiple_of(512) + 1024, 0);
+            archive
+        }
+
+        /// `data` in a gzip member of stored (uncompressed) deflate blocks.
+        fn gzip_stored(data: &[u8]) -> Vec<u8> {
+            // Magic, deflate, no flags, no mtime, no extra flags, unknown OS.
+            let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+            let mut blocks = data.chunks(usize::from(u16::MAX)).peekable();
+            while let Some(block) = blocks.next() {
+                // BFINAL on the last block; BTYPE 00 is a stored block.
+                out.push(u8::from(blocks.peek().is_none()));
+                let len = u16::try_from(block.len()).expect("a stored block fits u16");
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(!len).to_le_bytes());
+                out.extend_from_slice(block);
+            }
+            out.extend_from_slice(&crc32(data).to_le_bytes());
+            let size = u32::try_from(data.len()).expect("a small archive");
+            out.extend_from_slice(&size.to_le_bytes());
+            out
+        }
+
+        /// A one-entry zip archive whose entry is stored uncompressed.
+        fn zip_stored(name: &str, contents: &[u8]) -> Vec<u8> {
+            let size = u32::try_from(contents.len()).expect("a small entry");
+            let name_len = u16::try_from(name.len()).expect("a short name");
+            // Needs version 2.0; no flags; stored; DOS time 00:00, date 1980-01-01.
+            let mut fields = vec![20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0];
+            fields.extend_from_slice(&crc32(contents).to_le_bytes());
+            fields.extend_from_slice(&size.to_le_bytes()); // compressed
+            fields.extend_from_slice(&size.to_le_bytes()); // uncompressed
+            fields.extend_from_slice(&name_len.to_le_bytes());
+            fields.extend_from_slice(&[0, 0]); // extra field length
+
+            let mut archive = b"PK\x03\x04".to_vec();
+            archive.extend_from_slice(&fields);
+            archive.extend_from_slice(name.as_bytes());
+            archive.extend_from_slice(contents);
+
+            let directory_offset = u32::try_from(archive.len()).expect("a small archive");
+            let mut directory = b"PK\x01\x02".to_vec();
+            directory.extend_from_slice(&[20, 0]); // made by MS-DOS, version 2.0
+            directory.extend_from_slice(&fields);
+            // Comment length, start disk, internal and external attributes,
+            // and the local header's offset (0): all zero.
+            directory.extend_from_slice(&[0; 14]);
+            directory.extend_from_slice(name.as_bytes());
+            let directory_len = u32::try_from(directory.len()).expect("a small directory");
+            archive.extend_from_slice(&directory);
+
+            archive.extend_from_slice(b"PK\x05\x06");
+            // This disk and the directory's disk; one entry here and in total.
+            archive.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+            archive.extend_from_slice(&directory_len.to_le_bytes());
+            archive.extend_from_slice(&directory_offset.to_le_bytes());
+            archive.extend_from_slice(&[0, 0]); // comment length
+            archive
+        }
+
+        /// CRC-32 (IEEE), as gzip and zip record it.
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = u32::MAX;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            !crc
+        }
     }
 }
 
