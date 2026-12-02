@@ -881,14 +881,16 @@ Every place that would serve a folder checks it first:
   folder.
 
 The [prompt hook](#claude-prompt-hook-confidence-tiered-gate) and the
-[viewer](ui.md#boundary) use the same check, and `codegraph init` and
-`codegraph index` refuse these folders
-([`cli.md`](cli.md#folders-init-and-index-refuse)). An index an earlier release
-built in a sensitive folder stays as it is, and no MCP session or daemon serves
-it. `status`, `unlock`, `uninit --force` and the read commands still accept the
-folder, so the index can be removed. The check is about the project root: a
-link inside an ordinary project to a sensitive folder is followed when indexing,
-like any other link ([`SECURITY.md`](../SECURITY.md#security-boundaries)).
+[viewer](ui.md#boundary) use the same check, and `codegraph init`,
+`codegraph index` and `codegraph sync` refuse these folders
+([`cli.md`](cli.md#folders-init-index-and-sync-refuse)). An index an earlier
+release built in a sensitive folder stays as it is: `sync` does not update it
+and names `codegraph uninit --force` instead, and no MCP session or daemon
+serves it. `status`, `unlock`, `uninit --force` and the read commands still
+accept the folder, so the index can be removed. The check is about the project
+root: a link inside an ordinary project to a sensitive folder is followed when
+indexing, like any other link
+([`SECURITY.md`](../SECURITY.md#security-boundaries)).
 
 ---
 

@@ -294,13 +294,14 @@ below remain immutable historical evidence.
 
 ## Sync log
 
-### 2026-12-02 — `5e0c42cb` (#2929) and `e7c9ffd0` (#3012) PORTED: no entry point opens a sensitive folder as a project; `init`, `index` and the prompt hook KEEP-RUST
+### 2026-12-02 — `5e0c42cb` (#2929) and `e7c9ffd0` (#3012) PORTED: no entry point opens a sensitive folder as a project; `init`, `index`, `sync` and the prompt hook KEEP-RUST
 
 The v1.6.4 audit recorded `5e0c42cb` (#2929, row 66) as `PARTIAL`, because only
 the viewer checked for a sensitive folder and it compared the path as spelled,
 and `e7c9ffd0` (#3012, row 92) as `PORT`. This change ports both with one
 guard, `codegraph_core::root_guard`, which every entry point that opens,
-serves, watches or indexes a project now uses. Row 66 is `PORT` from here on.
+serves, watches, indexes or syncs a project now uses. Row 66 is `PORT` from
+here on.
 It is on the branch and unreleased.
 
 | Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
@@ -310,16 +311,16 @@ It is on the branch and unreleased.
 | `5e0c42cb` viewer | **PORT** | `validateProjectPath` runs the refusal before its directory check; `codegraph ui` checks the root it finds, and every file read checks the root again | `validate_project_path` (`crates/codegraph-ui/src/security.rs`) asks the shared guard first; its two refusal texts are now the MCP tools' | none | `codegraph-ui` `security::tests` (`a_link_to_a_system_folder_is_refused_as_that_folder`, `the_viewer_refuses_what_the_guard_refuses_in_the_mcp_words`, macOS `a_system_folder_is_refused_by_its_real_path_in_any_case`, Windows `verbatim_and_device_spellings_of_a_system_folder_are_refused` and `a_network_or_device_path_is_refused`); `cli_ui` unchanged |
 | `e7c9ffd0` default project | **PORT** | the default project gets the `projectPath` refusal wherever it comes from: `rootUri`, `workspaceFolders`, `roots/list`, the launch cwd, `--path`, the up-walk or the down-scan; the session runs with no default and says why, and sub-projects below a refused folder are not listed | `resolve_server_root_with`, `ServerRootDiscovery` and the client-root adoption (`roots.rs`, `server.rs`, `rmcp_handler.rs`): a refused launch folder is neither walked up from nor scanned below, a refused child is neither listed nor adopted, and each refusal is said once on stderr; a session pinned to one project checks it on every call | no-default text and stderr lines ([`mcp.md`](../mcp.md#sensitive-folders)) | `sensitive_roots.rs` (`a_session_started_in_a_sensitive_folder_has_no_default_project`, `a_sensitive_folder_in_the_clients_roots_is_not_adopted`, `a_home_session_does_not_adopt_a_sensitive_root_uri`, `a_home_session_does_not_adopt_a_sensitive_listed_root`); `crates/codegraph-mcp/tests/rmcp_roots.rs` (`rmcp_a_session_in_a_system_folder_has_no_default_project`, `rmcp_a_session_in_a_system_folder_adopts_the_clients_indexed_root`); `roots.rs`, `server.rs` and `rmcp_handler.rs` unit tests |
 | `e7c9ffd0` live services | **PORT** | such a folder is not watched or synced, and no daemon or lock is set up in it | `live_services_refusal_reason` (`crates/codegraph-watch/src/policy.rs`) for `serve --mcp`, the watcher and catch-up; `start_or_attach_gated` (`crates/codegraph-daemon/src/lib.rs`) refuses before the startup gate runs, and `live_service_root` (`project_service.rs`) before the index is resolved; the same refusal covers a folder above `$HOME` and a WSL drive root | stderr lines only | `sensitive_roots.rs` (`a_session_started_in_a_sensitive_folder_has_no_default_project`, `a_folder_above_home_is_served_without_live_services`); unit tests `every_root_the_guard_refuses_stays_unwatched_even_with_force_watch` (watch), `a_refused_root_starts_no_daemon_and_runs_no_gate` and `a_refused_root_is_refused_before_its_index_is_looked_at` (daemon) |
-| `init`, `index`, prompt hook | **KEEP-RUST** | upstream's `init` and `index` refuse the home directory, a filesystem root and the folders above the home directory unless `--force` is given (`unsafeIndexRootReason`, `src/directory.ts`); its prompt hook does not check | `guard_indexable_root` and `prompt_hook_project` (`crates/codegraph-cli/src/main.rs`): `init`, `index` and `install --init` refuse every root `indexable_root_refusal` names, with no override, and the prompt hook injects nothing for a sensitive folder ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#project-roots)) | exit 1 with the refusal; the hook prints nothing | `sensitive_roots.rs` (`init_refuses_a_sensitive_folder_and_a_folder_above_home`, `init_index_and_install_init_refuse_a_sensitive_folder_even_with_an_index`, `the_prompt_hook_is_silent_in_a_sensitive_folder`, `status_reads_and_uninit_still_work_on_an_index_in_a_sensitive_folder`, Windows `a_unc_path_is_refused_as_a_network_path`); `root_refusal_tests` in the `codegraph` binary |
+| `init`, `index`, `sync`, prompt hook | **KEEP-RUST** | upstream's `init` and `index` refuse the home directory, a filesystem root and the folders above the home directory unless `--force` is given (`unsafeIndexRootReason`, `src/directory.ts`); its `sync` (`src/bin/codegraph.ts`) and its prompt hook do not check | `guard_indexable_root`, `sync_project` and `prompt_hook_project` (`crates/codegraph-cli/src/main.rs`): `init`, `index`, `install --init` and `sync` refuse every root `indexable_root_refusal` names, with no override; `sync` checks the folder it is given, or the current one, before it looks for an index, then the project it finds, and its refusal names `codegraph uninit --force`; the prompt hook injects nothing for a sensitive folder ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#project-roots)) | exit 1 with the refusal; the hook prints nothing | `sensitive_roots.rs` (`init_and_sync_refuse_a_sensitive_folder_and_a_folder_above_home`, `init_index_sync_and_install_init_refuse_a_sensitive_folder_even_with_an_index`, `the_prompt_hook_is_silent_in_a_sensitive_folder`, `status_reads_and_uninit_still_work_on_an_index_in_a_sensitive_folder`, Windows `a_unc_path_is_refused_as_a_network_path`); `root_refusal_tests` in the `codegraph` binary (for `sync`, `sync_refuses_what_the_guard_refuses_before_and_after_it_looks` and `sync_uses_the_shared_guard`) |
 
 No graph or stored row changes, and the extraction version does not move: the
-guard refuses to build an index in these folders and keeps MCP sessions, the
-daemon, the watcher and catch-up away from them, and it leaves an existing index
-there as it is. `status`, `unlock`, `uninit --force` and the read commands
-still open it, so it can be removed
-([`cli.md`](../cli.md#folders-init-and-index-refuse)). #935's link following is
-unchanged: a link inside an ordinary project to a sensitive folder is followed
-when indexing.
+guard refuses to build or sync an index in these folders and keeps MCP
+sessions, the daemon, the watcher and catch-up away from them, and it leaves an
+existing index there as it is. `status`, `unlock`, `uninit --force` and the
+read commands still open it, so it can be removed
+([`cli.md`](../cli.md#folders-init-index-and-sync-refuse)). #935's link
+following is unchanged: a link inside an ordinary project to a sensitive folder
+is followed when indexing.
 
 ### 2026-12-01 — #527 PORTED: served source stays inside the project root; stored-form paths KEEP-RUST
 

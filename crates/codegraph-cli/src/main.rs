@@ -1893,12 +1893,41 @@ fn cmd_index(
     Ok(())
 }
 
-fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> Result<()> {
+/// The project `sync` updates: the nearest index at or above the folder named,
+/// or the current one. As `index` does, `sync` refuses that folder before it
+/// looks for an index in or above it, and then the project it finds, with
+/// [`guard_indexable_root`]'s guard and [`sync_refusal_message`]'s words, so
+/// it never opens the database of, or writes anything in, a folder no index
+/// may be built in.
+fn sync_project(path: Option<PathBuf>) -> Result<PathBuf> {
     // Sync must discover authenticated Outdated/Building state so its Store gate
     // can migrate it under one retained exclusive lease. Uninitialized remains
     // discoverable only to reach the typed under-lease rejection; it is never
     // authorized to sync or recreate residue.
-    let project = resolve_required_rebuild_project(path, true)?;
+    sync_project_with(path, &root_guard::indexable_root_refusal, &|path| {
+        resolve_required_rebuild_project(path, true)
+    })
+}
+
+fn sync_project_with(
+    path: Option<PathBuf>,
+    guard: RootGuard<'_>,
+    resolve: &dyn Fn(Option<PathBuf>) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    let refuse = |root: &Path| match guard(root) {
+        Some(refused) => Err(anyhow!("{}", sync_refusal_message(root, &refused))),
+        None => Ok(()),
+    };
+    refuse(&absolute_path(
+        path.as_deref().unwrap_or_else(|| Path::new(".")),
+    ))?;
+    let project = resolve(path)?;
+    refuse(&project)?;
+    Ok(project)
+}
+
+fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> Result<()> {
+    let project = sync_project(path)?;
     let paths = index_paths(&project)?;
     if let Some(reason) = owner_mismatch_only_reason(&paths) {
         bail!("{}", owner_mismatch_recovery_error(&project, &reason));
@@ -4247,12 +4276,14 @@ fn should_run_daemon_services(root: &Path) -> bool {
     codegraph_watch::live_services_refusal_reason(root).is_none()
 }
 
-/// Refuses a root no index may be built in, for `init`, `index` and
-/// `install --init`: everything `codegraph_core::root_guard::indexable_root_refusal`
-/// refuses, which is the filesystem root, `$HOME` and every folder above it,
-/// a Windows drive root under WSL, a system folder itself, a home credential
-/// folder or anything below it, and on Windows a network or device path.
-/// There is no override.
+/// Refuses a root no index may be built in, for `init`, `index`,
+/// `install --init` and `sync`: everything
+/// `codegraph_core::root_guard::indexable_root_refusal` refuses, which is the
+/// filesystem root, `$HOME` and every folder above it, a Windows drive root
+/// under WSL, a system folder itself, a home credential folder or anything
+/// below it, and on Windows a network or device path. There is no override.
+/// `sync` ([`sync_project`]) refuses the same roots and adds how to remove an
+/// index an earlier version built there ([`sync_refusal_message`]).
 fn guard_indexable_root(root: &Path) -> Result<()> {
     guard_indexable_root_with(root, &root_guard::indexable_root_refusal)
 }
@@ -4299,6 +4330,16 @@ fn index_refusal_message(root: &Path, refused: &Refused) -> String {
     };
     format!(
         "refusing to index {}: {reason}. Run `codegraph init`/`index` inside a specific project directory instead.",
+        root.display()
+    )
+}
+
+/// The error `sync` gives for a refused root: the one `index` gives, then how
+/// to remove an index an earlier version built in that root.
+fn sync_refusal_message(root: &Path, refused: &Refused) -> String {
+    format!(
+        "{} If an earlier version built an index there, remove it with `codegraph uninit --force {}`.",
+        index_refusal_message(root, refused),
         root.display()
     )
 }
@@ -5025,8 +5066,9 @@ mod serve_mode_tests {
 #[cfg(test)]
 mod root_refusal_tests {
     use super::{
-        Refused, RootRefusal, guard_indexable_root, guard_indexable_root_with,
-        index_refusal_message, prompt_hook_project, prompt_hook_project_with,
+        Refused, RootRefusal, absolute_path, guard_indexable_root, guard_indexable_root_with,
+        index_refusal_message, prompt_hook_project, prompt_hook_project_with, sync_project,
+        sync_project_with,
     };
     use crate::test_env::env_guard;
     use std::cell::RefCell;
@@ -5169,6 +5211,87 @@ mod root_refusal_tests {
             "Refusing to operate on sensitive system directory"
         };
         assert!(error.contains(expected), "{error}");
+    }
+
+    /// `sync` refuses the folder it is given, or the current one, before it
+    /// looks for an index, then the project it finds, in the words `index`
+    /// uses followed by how to remove an index in the refused folder.
+    #[test]
+    fn sync_refuses_what_the_guard_refuses_before_and_after_it_looks() {
+        // Spelled as `sync` spells them, so the messages compare as text.
+        let found = absolute_path(std::env::temp_dir().join("cg-sync-guard").join("project"));
+        let start = found.join("src");
+        let looked_from = RefCell::new(Vec::new());
+        let resolve = |path: Option<PathBuf>| -> anyhow::Result<PathBuf> {
+            looked_from.borrow_mut().push(path);
+            Ok(found.clone())
+        };
+        let refusing = |refused_path: PathBuf| {
+            move |path: &Path| {
+                (path == refused_path).then(|| {
+                    refused(
+                        RootRefusal::SensitiveHome,
+                        &refused_path.to_string_lossy(),
+                        None,
+                    )
+                })
+            }
+        };
+        let sync = |path: Option<&Path>, refused_path: &Path| {
+            sync_project_with(
+                path.map(Path::to_path_buf),
+                &refusing(refused_path.to_path_buf()),
+                &resolve,
+            )
+        };
+        let words = |root: &Path| {
+            let refused = refused(RootRefusal::SensitiveHome, &root.to_string_lossy(), None);
+            format!(
+                "{} If an earlier version built an index there, remove it with `codegraph uninit --force {}`.",
+                index_refusal_message(root, &refused),
+                root.display()
+            )
+        };
+
+        // The folder named is refused before any index is looked for.
+        let error = sync(Some(&start), &start).expect_err("a refused folder must fail");
+        assert_eq!(error.to_string(), words(&start));
+        // So is the current folder of a bare `sync`.
+        let cwd = absolute_path(std::env::current_dir().unwrap());
+        let error = sync(None, &cwd).expect_err("a refused current folder must fail");
+        assert_eq!(error.to_string(), words(&cwd));
+        assert!(
+            looked_from.borrow().is_empty(),
+            "a refused folder was looked in"
+        );
+        // The project found above an accepted folder is refused too.
+        let error = sync(Some(&start), &found).expect_err("a refused project must fail");
+        assert_eq!(error.to_string(), words(&found));
+        // Otherwise sync updates the project found.
+        let project = sync(None, Path::new("/elsewhere")).expect("an accepted project");
+        assert_eq!(project, found);
+        assert_eq!(*looked_from.borrow(), [Some(start.clone()), None]);
+    }
+
+    /// `sync` uses the shared guard. `HOME` is not changed.
+    #[test]
+    fn sync_uses_the_shared_guard() {
+        // Taken so no other test changes `HOME` underneath this one.
+        let _env = env_guard();
+        let error = sync_project(Some(refused_anywhere().to_path_buf()))
+            .expect_err("the shared guard refuses this folder")
+            .to_string();
+        let expected = if cfg!(windows) {
+            "Refusing to operate on a network or device path"
+        } else {
+            "Refusing to operate on sensitive system directory"
+        };
+        assert!(error.starts_with(expected), "{error}");
+        let cleanup = format!(
+            "`codegraph uninit --force {}`.",
+            absolute_path(refused_anywhere()).display()
+        );
+        assert!(error.ends_with(&cleanup), "{error}");
     }
 
     #[test]

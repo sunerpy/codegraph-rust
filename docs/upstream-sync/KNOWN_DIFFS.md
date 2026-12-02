@@ -1608,23 +1608,27 @@ keeps colby's sensitive-folder refusal (`sensitiveDirectoryRefusal`,
 `src/utils.ts`; v1.6.4 audit rows 66 and 92) and refuses more. The folders and
 how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
 
-- **Init, index and the prompt hook (OD-C26).** colby refuses a sensitive
-  folder as an MCP `projectPath`, as the MCP default project and as the
-  viewer's root. Its `init` and `index` refuse only the home directory, a
-  filesystem root and the folders above the home directory
-  (`unsafeIndexRootReason`, `src/directory.ts`), and its prompt hook does not
-  check. The port's `init`, `index` and `install --init` refuse a sensitive
-  folder as well, and its prompt hook injects nothing when the folder it
-  starts from, or the index it finds above it, is one, without looking above
-  such a folder (`main.rs`).
+- **Init, index, sync and the prompt hook (OD-C26, OD-C48).** colby refuses
+  a sensitive folder as an MCP `projectPath`, as the MCP default project and
+  as the viewer's root. Its `init` and `index` refuse only the home
+  directory, a filesystem root and the folders above the home directory
+  (`unsafeIndexRootReason`, `src/directory.ts`), and its `sync`
+  (`src/bin/codegraph.ts`) and prompt hook do not check. The port's `init`,
+  `index` and `install --init` refuse a sensitive folder as well. Its `sync`
+  checks the folder it is given, or the current one, and the project it
+  finds, refuses every folder `index` refuses, and names
+  `codegraph uninit --force` to remove an index an earlier version built
+  there. Its prompt hook injects nothing when the folder it starts from, or
+  the index it finds above it, is one, without looking above such a folder
+  (`main.rs`).
 - **No `--force` (OD-C26).** colby's `init --force` and `index --force` index
   the home directory, a filesystem root or a folder above the home directory
   anyway. The port has no override: `index --force` only rebuilds, and a
   project at a drive or share root is indexed from a folder below it
-  ([CLI reference](../cli.md#folders-init-and-index-refuse)).
-- **A WSL drive root.** Under WSL the port's `init`, `index`, daemon, watcher
-  and catch-up refuse exactly `/mnt/<letter>`, which colby indexes like any
-  folder; `/mnt/c/proj` is a project in both.
+  ([CLI reference](../cli.md#folders-init-index-and-sync-refuse)).
+- **A WSL drive root.** Under WSL the port's `init`, `index`, `sync`,
+  daemon, watcher and catch-up refuse exactly `/mnt/<letter>`, which colby
+  indexes like any folder; `/mnt/c/proj` is a project in both.
 - **Windows network and device paths.** Every entry the guard covers refuses
   a path whose spelling or real path is not on a drive letter: a UNC share, a
   mapped network drive, and a `\\.\` or `\\?\` device or volume path. The

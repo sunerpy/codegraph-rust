@@ -164,9 +164,9 @@ the query, and absolute, `..`, or symlink-escaping paths are never followed.
 > [Daemon, watch & environment variables](#daemon-watch--environment-variables)
 > for the full env-var reference.
 
-> **`init` / `index` refuse a folder no index may be built in**, such as exactly
-> `$HOME`, the filesystem root or a sensitive folder; see
-> [Folders `init` and `index` refuse](#folders-init-and-index-refuse).
+> **`init`, `index` and `sync` refuse a folder no index may be built in**, such
+> as exactly `$HOME`, the filesystem root or a sensitive folder; see
+> [Folders `init`, `index` and `sync` refuse](#folders-init-index-and-sync-refuse).
 
 > **Unsupported-only projects are explicit.** If discovery sees files but none
 > use a language CodeGraph indexes, `init`/`index` prints the total and the five
@@ -182,11 +182,11 @@ the query, and absolute, `..`, or symlink-escaping paths are never followed.
 > count). `affectedFiles` LISTS the complete affected set — agreeing with
 > `impact` / `audit --impact` — where previously only the count was surfaced.
 
-### Folders `init` and `index` refuse
+### Folders `init`, `index` and `sync` refuse
 
-`codegraph init`, `codegraph index` and the `init` step of
+`codegraph init`, `codegraph index`, `codegraph sync` and the `init` step of
 `codegraph install --init` refuse a folder no index may be built in. They exit 1
-and create nothing there:
+and create or change nothing there:
 
 - the filesystem root (`/`, or a drive root such as `D:\` on Windows) and
   exactly `$HOME`: an index there would be enormous and would make a
@@ -213,19 +213,22 @@ be removed.
 
 `init` checks the folder before it looks for an existing index, so an index an
 earlier version built in such a folder is not reported as already initialized,
-and `--target` writes no agent configuration there. `index` checks the folder
-it is given, or the current one, before it looks for an index in or above it,
-and checks the project it finds as well. A sensitive folder and a network or
-device path get the refusal an MCP tool call gets
+and `--target` writes no agent configuration there. `index` and `sync` check
+the folder they are given, or the current one, before they look for an index in
+or above it, and check the project they find as well. A sensitive folder and a
+network or device path get the refusal an MCP tool call gets
 (`Refusing to operate on sensitive directory: <path>` and its variants),
 followed by one sentence of explanation and no offer of `codegraph init`. The
 other folders get a `refusing to index <path>: …` message; for the filesystem
-root and `$HOME` it is the one they always had.
+root and `$HOME` it is the one they always had. The refusal `sync` gives adds a
+sentence naming `codegraph uninit --force <path>`, with the folder it refused as
+`<path>`, to remove an index an earlier version built there.
 
-An index an earlier version built in such a folder stays as it is. No daemon,
-watcher or catch-up runs for it. MCP sessions and the prompt hook read nothing
-from it when the folder is a sensitive one; for the other folders, sessions
-answer from it without live services ([`mcp.md`](mcp.md#daemon--live-watch)).
+An index an earlier version built in such a folder stays as it is: `sync` does
+not update it, and no daemon, watcher or catch-up runs for it. MCP sessions and
+the prompt hook read nothing from it when the folder is a sensitive one; for the
+other folders, sessions answer from it without live services
+([`mcp.md`](mcp.md#daemon--live-watch)).
 `status`, `unlock`, `uninit` and the read commands (`search -p` and the others)
 still accept the folder. Remove the index with
 `codegraph uninit --force <folder>`;
@@ -1198,8 +1201,8 @@ watch events.
 The launcher selects a mode in this exact order:
 
 1. The resolved root is one no index may be built in
-   ([Folders `init` and `index` refuse](#folders-init-and-index-refuse)) →
-   **no services**: tools answer from an existing index the MCP layer still
+   ([Folders `init`, `index` and `sync` refuse](#folders-init-index-and-sync-refuse))
+   → **no services**: tools answer from an existing index the MCP layer still
    opens, no daemon is spawned or proxied to, and no watcher or catch-up runs
    (see [`mcp.md`](mcp.md#daemon--live-watch) for the client roots it can still
    adopt)
@@ -1407,8 +1410,9 @@ The watcher is also auto-disabled when the resolved project root is one no
 index may be built in: the filesystem root (`/`), the current user's home
 directory (`$HOME`) or a folder above it, a Windows drive root as WSL mounts it
 (exactly `/mnt/<letter>`), or a [sensitive folder](mcp.md#sensitive-folders)
-(see [Folders `init` and `index` refuse](#folders-init-and-index-refuse)). This
-commonly happens when an IDE or agent (e.g. Kiro) launches `codegraph serve
+(see
+[Folders `init`, `index` and `sync` refuse](#folders-init-index-and-sync-refuse)).
+This commonly happens when an IDE or agent (e.g. Kiro) launches `codegraph serve
 --mcp` with no `--path` and its working directory resolves to `$HOME`. In that
 case the watcher is disabled and the reason is logged. Clients that advertise
 MCP roots support are asked for `roots/list`; once the server adopts their first

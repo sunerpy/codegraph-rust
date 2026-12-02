@@ -109,8 +109,8 @@ scope, symlink mapping, debounce and degrade latch as `serve`'s watcher, with
 its two sync closures replaced by reporters — it never writes the index.
 `CODEGRAPH_NO_WATCH`, `watch.enabled = false` and a root no index may be built
 in (such as `$HOME` or a folder above it;
-[`cli.md`](cli.md#folders-init-and-index-refuse)) turn it off, and `hello` says
-so. The index half is one non-recursive watch on the index
+[`cli.md`](cli.md#folders-init-index-and-sync-refuse)) turn it off, and `hello`
+says so. The index half is one non-recursive watch on the index
 directory: a settled write (400 ms of quiet, at most 3 s) is followed by one
 revision query, and only a revision that moved becomes an event. Both exist only
 while a browser is subscribed.

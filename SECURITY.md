@@ -45,7 +45,9 @@ a credential or configuration folder in the home directory (such as `~/.ssh`,
 `~/.aws` or `~/.config`) or anything inside one, and on Windows a UNC or device
 path. MCP tools and sessions, the prompt hook, the viewer and the daemon refuse
 such a folder whether a path names it directly, through a link or in another
-spelling, and `codegraph init` and `codegraph index` build no index in it
+spelling. `codegraph init` and `codegraph index` build no index in it, and
+`codegraph sync` leaves an index an earlier version built there as it is and
+names `codegraph uninit --force` to remove that index
 ([`docs/mcp.md`](docs/mcp.md#sensitive-folders)). The check applies to the
 project root, not to the files a scan reaches through a link: a link inside an
 ordinary project to such a folder is followed when indexing, as the next
