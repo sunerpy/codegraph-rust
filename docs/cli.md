@@ -439,10 +439,11 @@ markers.
 
 Detects your platform, downloads the matching
 `codegraph-<version>-<target>.<ext>` asset from the
-[Releases](https://github.com/sunerpy/codegraph-rust/releases) page, verifies it,
-and atomically replaces the current executable. A plain `self-update` resolves
-the latest release directly and upgrades in one run, regardless of how many
-versions behind you are.
+[Releases](https://github.com/sunerpy/codegraph-rust/releases) page, checks it
+against the same release's `SHA256SUMS` and, when GitHub records one, the
+asset's SHA-256 digest, and only then atomically replaces the current
+executable. A plain `self-update` resolves the latest release directly and
+upgrades in one run, regardless of how many versions behind you are.
 
 ```bash
 codegraph self-update              # update to the latest release
@@ -450,6 +451,15 @@ codegraph self-update --check      # only report whether a newer version exists
 codegraph self-update --force      # reinstall even if already current
 codegraph self-update --tag vX.Y.Z # pin a specific release tag
 ```
+
+The update fails and installs nothing when the release has no `SHA256SUMS`,
+when `SHA256SUMS` has no entry for the archive, or when a digest disagrees with
+the download, so `--tag` fails for releases published before `SHA256SUMS` was
+added. These checks catch an archive corrupted or replaced in transit or on a
+mirror. Both digests are published with the release itself, so a replaced
+release passes them; to check who built an archive, download it and verify its
+build provenance with `gh attestation verify` as shown under
+[Prebuilt archives](../README.md#prebuilt-archives).
 
 If codegraph lives on a root-owned path (e.g. `/usr/local/bin`), run with
 appropriate privileges. Windows assets are `.zip`; if `self-update` cannot fetch

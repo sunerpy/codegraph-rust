@@ -1241,10 +1241,13 @@ fn newest_release_version(releases: &self_update::Releases) -> Result<String> {
 }
 
 /// The `self-update` GitHub backend before the per-run choices (confirmation,
-/// release tag). `api_base` replaces `https://api.github.com` and `token`
-/// authenticates every request. The command passes `None` and
-/// [`resolve_github_token`]'s result; tests point `api_base` at a loopback
-/// release and pass no token, so no token comes from the process environment.
+/// release tag). It installs only an archive that matches its entry in the
+/// release's `SHA256SUMS` and the digest GitHub records for it, if any; a
+/// release without `SHA256SUMS`, or without an entry for the archive, fails.
+/// `api_base` replaces `https://api.github.com` and `token` authenticates
+/// every request. The command passes `None` and [`resolve_github_token`]'s
+/// result; tests point `api_base` at a loopback release and pass no token, so
+/// no token comes from the process environment.
 fn self_update_builder(
     api_base: Option<&str>,
     token: Option<&str>,
@@ -1255,6 +1258,8 @@ fn self_update_builder(
         .repo_name("codegraph-rust")
         .bin_name("codegraph")
         .current_version(self_update::cargo_crate_version!())
+        .checksum_from_asset("SHA256SUMS")
+        .verify_release_digest(true)
         .show_download_progress(true);
     if let Some(api_base) = api_base {
         builder.api_base_url(api_base);
@@ -1264,6 +1269,30 @@ fn self_update_builder(
         builder.auth_token(token);
     }
     builder
+}
+
+/// What `self-update` reports when the install fails. A checksum failure (the
+/// release has no `SHA256SUMS` asset or no entry in it for the archive, or the
+/// archive differs from that entry or from GitHub's digest for it) names
+/// `SHA256SUMS` and refuses the install; any other failure keeps the
+/// rate-limit hint.
+fn self_update_install_error(error: self_update::Error) -> anyhow::Error {
+    let context = match &error {
+        self_update::Error::ChecksumSourceInvalid { .. } => {
+            "no SHA256SUMS digest for the release archive; refusing an unverified install"
+                .to_owned()
+        }
+        self_update::Error::ChecksumMismatch { .. } => {
+            "the release archive does not match its SHA256SUMS entry or GitHub digest; \
+             refusing a corrupted or tampered archive"
+                .to_owned()
+        }
+        _ => format!(
+            "performing the self-update\n\nhint: {}",
+            self_update_rate_limit_hint()
+        ),
+    };
+    anyhow::Error::new(error).context(context)
 }
 
 fn cmd_self_update(check: bool, force: bool, tag: Option<String>) -> Result<()> {
@@ -1334,12 +1363,7 @@ fn cmd_self_update(check: bool, force: bool, tag: Option<String>) -> Result<()> 
         .build()
         .context("configuring the self-update backend")?;
 
-    let status = updater.update().with_context(|| {
-        format!(
-            "performing the self-update\n\nhint: {}",
-            self_update_rate_limit_hint()
-        )
-    })?;
+    let status = updater.update().map_err(self_update_install_error)?;
     if status.is_updated() {
         println!("Updated codegraph to {}", status.version());
     } else {
@@ -9358,11 +9382,11 @@ mod self_update_tests {
 
     /// Installs through [`self_update_builder`] from a GitHub release served on
     /// loopback: the release JSON, this platform's archive holding a fake
-    /// `codegraph`, and a `SHA256SUMS` asset. No token and a proxy-less client,
-    /// so neither `GITHUB_TOKEN` nor `HTTP(S)_PROXY` reaches the requests, and
-    /// every request stays on loopback.
+    /// `codegraph`, and the `SHA256SUMS` asset each case publishes. No token
+    /// and a proxy-less client, so neither `GITHUB_TOKEN` nor `HTTP(S)_PROXY`
+    /// reaches the requests, and every request stays on loopback.
     mod release_install {
-        use super::super::self_update_builder;
+        use super::super::{self_update_builder, self_update_install_error};
         use std::collections::HashMap;
         use std::io::{Read, Write};
         use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -9374,6 +9398,8 @@ mod self_update_tests {
 
         const TAG: &str = "v99.0.0";
         const FAKE_BINARY: &[u8] = b"fake codegraph release binary\n";
+        /// An archive name no platform's release asset has.
+        const OTHER_ARCHIVE: &str = "codegraph-99.0.0-another-target.tar.gz";
 
         /// Request path to content type and body.
         type Routes = HashMap<String, (&'static str, Vec<u8>)>;
@@ -9387,19 +9413,37 @@ mod self_update_tests {
 
         #[test]
         fn an_archive_that_differs_from_its_sha256sums_entry_is_not_installed() {
-            let release = Release::serve(false);
-            let (target, outcome) = release.install();
-            let error = outcome
-                .expect_err("an archive whose SHA256SUMS entry differs must not install")
-                .to_string();
+            let release = Release::serve(Published::SumsDiffer);
+            let error = release.refused();
             assert!(error.contains("checksum mismatch"), "{error}");
-            assert!(error.contains(&release.listed_digest), "{error}");
-            assert!(!target.exists(), "{} was installed", target.display());
+            assert!(error.contains(&release.differing_digest), "{error}");
+        }
+
+        #[test]
+        fn a_release_without_sha256sums_is_not_installed() {
+            let error = Release::serve(Published::SumsAbsent).refused();
+            assert!(error.contains("no asset named `SHA256SUMS`"), "{error}");
+        }
+
+        #[test]
+        fn an_archive_without_a_sha256sums_entry_is_not_installed() {
+            let release = Release::serve(Published::SumsWithoutEntry);
+            let error = release.refused();
+            let missing = format!("no entry for `{}`", release.archive_name);
+            assert!(error.contains(&missing), "{error}");
+        }
+
+        #[test]
+        fn an_archive_that_differs_from_its_github_digest_is_not_installed() {
+            let release = Release::serve(Published::DigestDiffers);
+            let error = release.refused();
+            assert!(error.contains("checksum mismatch"), "{error}");
+            assert!(error.contains(&release.differing_digest), "{error}");
         }
 
         #[test]
         fn an_archive_that_matches_its_sha256sums_entry_is_installed() {
-            let release = Release::serve(true);
+            let release = Release::serve(Published::Matching);
             let (target, outcome) = release.install();
             let status = outcome.expect("an archive matching SHA256SUMS installs");
             assert!(status.is_updated(), "{status}");
@@ -9408,20 +9452,38 @@ mod self_update_tests {
             assert_eq!(installed, FAKE_BINARY);
         }
 
+        /// What the release publishes to vouch for its archive.
+        #[derive(Clone, Copy)]
+        enum Published {
+            /// `SHA256SUMS` lists the archive's digest, as GitHub records it.
+            Matching,
+            /// `SHA256SUMS` lists a well-formed digest that differs from it.
+            SumsDiffer,
+            /// `SHA256SUMS` lists only another archive.
+            SumsWithoutEntry,
+            /// The release has no `SHA256SUMS` asset.
+            SumsAbsent,
+            /// `SHA256SUMS` matches, but GitHub records a differing digest.
+            DigestDiffers,
+        }
+
         /// One release of `sunerpy/codegraph-rust` behind a loopback GitHub API.
         struct Release {
             dir: assert_fs::TempDir,
             api_base: String,
-            /// The digest `SHA256SUMS` lists for the archive.
-            listed_digest: String,
+            /// The name of this platform's archive.
+            archive_name: String,
+            /// The well-formed digest, not the archive's, that the `*Differ*`
+            /// cases publish.
+            differing_digest: String,
             _server: Server,
         }
 
         impl Release {
-            /// Serve the release. `SHA256SUMS` lists the archive's own digest
-            /// when `sums_match`, and otherwise a well-formed digest that
-            /// differs from it. Each asset carries its real GitHub `digest`.
-            fn serve(sums_match: bool) -> Self {
+            /// Serve the release with what `published` describes. Every asset
+            /// carries a GitHub `digest`: its real one, except the archive's
+            /// under [`Published::DigestDiffers`].
+            fn serve(published: Published) -> Self {
                 let dir = assert_fs::TempDir::new().expect("fixture directory");
                 let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
                 let addr = listener.local_addr().expect("listener address");
@@ -9431,20 +9493,30 @@ mod self_update_tests {
                 let archive_name =
                     format!("codegraph-99.0.0-{}.{extension}", self_update::get_target());
                 let digest = sha256(dir.path(), &archive_name, &archive);
-                let listed_digest = if sums_match {
-                    digest.clone()
-                } else {
-                    flip_first_digit(&digest)
+                let differing_digest = flip_first_digit(&digest);
+                let recorded = match published {
+                    Published::DigestDiffers => differing_digest.clone(),
+                    _ => digest.clone(),
                 };
-                let sums = format!("{listed_digest}  {archive_name}\n").into_bytes();
-                let sums_digest = sha256(dir.path(), "SHA256SUMS", &sums);
+                let mut files = vec![(archive_name.clone(), archive, recorded)];
+                let listed = match published {
+                    Published::SumsAbsent => None,
+                    Published::SumsDiffer => {
+                        Some((differing_digest.as_str(), archive_name.as_str()))
+                    }
+                    Published::SumsWithoutEntry => Some((digest.as_str(), OTHER_ARCHIVE)),
+                    Published::Matching | Published::DigestDiffers => {
+                        Some((digest.as_str(), archive_name.as_str()))
+                    }
+                };
+                if let Some((listed_digest, listed_name)) = listed {
+                    let sums = format!("{listed_digest}  {listed_name}\n").into_bytes();
+                    let sums_digest = sha256(dir.path(), "SHA256SUMS", &sums);
+                    files.push(("SHA256SUMS".to_owned(), sums, sums_digest));
+                }
 
                 let mut routes = Routes::new();
                 let mut assets = Vec::new();
-                let files = [
-                    (archive_name, archive, digest),
-                    ("SHA256SUMS".to_owned(), sums, sums_digest),
-                ];
                 for (id, (name, body, digest)) in files.into_iter().enumerate() {
                     // self_update downloads the API `url`; serve the browser
                     // URL too so neither choice reaches github.com.
@@ -9472,7 +9544,8 @@ mod self_update_tests {
                 Self {
                     dir,
                     api_base,
-                    listed_digest,
+                    archive_name,
+                    differing_digest,
                     _server: Server::start(listener, routes),
                 }
             }
@@ -9497,6 +9570,18 @@ mod self_update_tests {
                     .show_download_progress(false);
                 let outcome = builder.build().and_then(|updater| updater.update());
                 (target, outcome)
+            }
+
+            /// Update to the release, expecting a refusal that names
+            /// `SHA256SUMS` and installs nothing; returns the error as
+            /// `codegraph self-update` reports it.
+            fn refused(&self) -> String {
+                let (target, outcome) = self.install();
+                let error = outcome.expect_err("the release must not install");
+                let error = format!("{:#}", self_update_install_error(error));
+                assert!(!target.exists(), "{} was installed", target.display());
+                assert!(error.contains("SHA256SUMS"), "{error}");
+                error
             }
         }
 
