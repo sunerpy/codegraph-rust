@@ -3182,6 +3182,44 @@ mod owner_tests {
         );
     }
 
+    /// A CodeGraph server that started later than its record was published
+    /// is not the daemon that published it: the OS gave the dead daemon's
+    /// pid to another CodeGraph process. The record is stale. One that
+    /// started no later than the slack after it is that daemon, unresponsive.
+    #[test]
+    fn a_codegraph_server_that_started_after_its_record_is_not_its_daemon() {
+        let argv = [
+            "/opt/bin/codegraph",
+            "serve",
+            "--mcp",
+            "--path",
+            "/elsewhere",
+        ];
+        let published = NOW - 60_000;
+        let judged = |after_ms: u128| {
+            let mut script =
+                Script::new(record_of(OTHER_PID, published)).running(OTHER_PID, "codegraph", &argv);
+            let started = u64::try_from(published + after_ms).unwrap();
+            script.descriptions.get_mut(&OTHER_PID).unwrap().started_at =
+                Some(UNIX_EPOCH + Duration::from_millis(started));
+            judge(&script)
+        };
+        for after_ms in [0, 1_000, 2_000] {
+            let owner = judged(after_ms);
+            assert!(
+                matches!(owner, DaemonOwner::Unresponsive(_)),
+                "started {after_ms} ms after its record: {owner:?}"
+            );
+        }
+        for after_ms in [2_001, 30_000] {
+            let owner = judged(after_ms);
+            assert!(
+                matches!(owner, DaemonOwner::Stale(_)),
+                "started {after_ms} ms after its record: {owner:?}"
+            );
+        }
+    }
+
     /// Nothing the OS says is no evidence: the record stays.
     #[test]
     fn a_process_the_os_does_not_describe_is_unresponsive() {
@@ -3406,6 +3444,18 @@ mod owner_tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+        let _ = fs::remove_dir_all(&project);
+    }
+
+    /// A record naming the process that judges it, published long before
+    /// this process started: the dead daemon's pid is now this one's. The
+    /// record is stale, so nobody is told to stop this process.
+    #[test]
+    fn a_record_naming_this_process_from_before_it_started_is_stale() {
+        let project = project("before");
+        write_record(&project, process::id(), 1);
+        let owner = daemon_owner(&project).unwrap();
+        assert!(matches!(owner, DaemonOwner::Stale(_)), "{owner:?}");
         let _ = fs::remove_dir_all(&project);
     }
 
