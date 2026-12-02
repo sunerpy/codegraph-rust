@@ -2973,9 +2973,15 @@ mod owner_tests {
     }
 
     /// A fresh project with its rendezvous directory, its path short enough
-    /// for an in-root socket.
+    /// for an in-root socket and the test sockets beside it: a runner's
+    /// `TMPDIR` (macOS's is under /var/folders) can leave no room for a socket
+    /// address, so Unix takes /tmp.
     fn project(label: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
+        #[cfg(unix)]
+        let parent = PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let parent = std::env::temp_dir();
+        let base = parent.join(format!(
             "cg-owner-{label}-{}-{}",
             process::id(),
             now_millis()
