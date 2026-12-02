@@ -872,6 +872,9 @@ its extraction stamp, bound or not, since every database a full index publishes
 carries one. A database without the `project_metadata` table, such as another
 tool's SQLite file, records neither row and is replaced the same way; any other
 failure to read either row is an error, and the open fails.
+The comparison reads the main database file's bytes only, so a `-wal` or `-shm`
+beside a replaced database, as a process killed with it open leaves them, does
+not change the answer, and the rebuild that recovers it removes them.
 
 No command serves a replaced database. Reads and MCP tools refuse it, naming
 the reason and `codegraph sync`; `status` reports it as `replaced`
