@@ -16,12 +16,20 @@
 //! Only after every one of those steps succeeded may the rebuild atomically
 //! publish `phase=current`, naming that binding; it then removes a tombstone
 //! only for an explicit, successful `init`. Because nothing else removes it,
-//! every other rebuild (a reindex, the migration a sync escalates to) refuses a
-//! namespace holding the tombstone before step 3: it would publish Current under
-//! a tombstone, which no read accepts. Any earlier fault leaves the namespace
-//! `Building` (or `Missing`, before the first publication), fail-closed and
-//! unreadable. The handle's `Drop` is emergency best-effort only: it can never
-//! publish `Current`, because no publication call exists on that path.
+//! every other rebuild (a reindex, an automatic initialization, the migration a
+//! sync escalates to) refuses a namespace holding the tombstone before step 3:
+//! it would publish Current under a tombstone, which no read accepts. Any
+//! earlier fault leaves the namespace `Building` (or `Missing`, before the
+//! first publication), fail-closed and unreadable. The handle's `Drop` is
+//! emergency best-effort only: it can never publish `Current`, because no
+//! publication call exists on that path.
+//!
+//! An automatic initialization (the `init` an MCP session starts when the user
+//! turned it on) goes past step 2 only for a namespace classified `Missing`.
+//! Another process may have built the namespace since the session looked: a
+//! `Current` one, corroborated the way an incremental sync corroborates it, is
+//! reported as [`RebuildError::AlreadyCurrent`] and left as it is, and every
+//! other state is refused with its own error before step 3.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -46,13 +54,21 @@ use crate::{
 ///
 /// The distinction is narrow and load-bearing: only an explicit, fully
 /// successful `init` may remove an existing tombstone, so only an explicit
-/// `init` may rebuild while one exists.
+/// `init` may rebuild while one exists. An automatic initialization builds
+/// only a namespace that is still missing once its lease is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RebuildKind {
     /// `codegraph init` — an explicit initialization/recovery rebuild.
     ExplicitInit,
     /// `codegraph index` / forced migration — an ordinary destructive rebuild.
     Reindex,
+    /// The `codegraph init` an MCP session starts when automatic
+    /// initialization is on. Like a reindex, it refuses the tombstone and an
+    /// uninitialized namespace and never removes another owner's state slots.
+    /// Beyond that it builds only a `Missing` namespace, reports a corroborated
+    /// `Current` one as [`RebuildError::AlreadyCurrent`], and refuses every
+    /// other state, all before any byte changes.
+    AutoInit,
 }
 
 /// Deterministic finalization boundaries. Private: production always uses the
@@ -187,6 +203,24 @@ pub enum RebuildError {
         /// Resolved current root.
         path: PathBuf,
     },
+    /// An automatic initialization found the namespace built: another process
+    /// finished it after the session looked. Nothing was changed.
+    #[error("index namespace {path} is already current")]
+    AlreadyCurrent {
+        /// Resolved current root.
+        path: PathBuf,
+    },
+    /// An automatic initialization reached a namespace that is neither missing
+    /// nor current. Nothing was changed.
+    #[error(
+        "automatic initialization builds only a missing index; index namespace {path} is {status}"
+    )]
+    AutoInitRequiresMissing {
+        /// Resolved current root.
+        path: PathBuf,
+        /// The classification accepted under the held lease.
+        status: crate::ExtractionStatus,
+    },
     /// The tombstone path could not be inspected under the lease.
     #[error("cannot inspect the uninitialized tombstone {path}: {source}")]
     InspectTombstone {
@@ -258,7 +292,9 @@ pub struct ActiveFullRebuild {
 
 /// Acquire the single outer exclusive lease, optionally normalize an explicit
 /// init's all-`OwnerMismatch` slots to `Missing`, classify under that same lease,
-/// publish `phase=building`, and remove the previous database files.
+/// publish `phase=building`, and remove the previous database files. An
+/// automatic initialization returns after classification unless it found
+/// `Missing` (see [`RebuildKind::AutoInit`]).
 pub fn begin_full_rebuild(
     paths: &IndexPaths,
     kind: RebuildKind,
@@ -275,7 +311,7 @@ fn begin_full_rebuild_with(
     cancelled: impl FnMut() -> bool,
     fault: &mut impl RebuildFault,
 ) -> Result<FullRebuild, RebuildError> {
-    let lease = acquire_outer_exclusive(paths, deadline, cancelled)?;
+    let lease = acquire_outer_exclusive(paths, kind, deadline, cancelled)?;
     // Before any byte changes, including an explicit init's removal of a
     // copied project's state slots (OD-19).
     refuse_newer_schema_database(paths, &lease)?;
@@ -286,10 +322,12 @@ fn begin_full_rebuild_with(
     // Classification happens through the state gate under the already-held
     // exclusive capability. Future and every Corrupt shape except the explicit
     // init normalization above are refused before any byte changes.
-    let authorized = if kind == RebuildKind::ExplicitInit {
-        Store::open_for_explicit_init_rebuild(paths, lease.clone())?
-    } else {
-        Store::open_for_write(paths, lease.clone(), StoreWritePurpose::FullRebuild)?
+    let authorized = match kind {
+        RebuildKind::ExplicitInit => Store::open_for_explicit_init_rebuild(paths, lease.clone())?,
+        RebuildKind::Reindex => {
+            Store::open_for_write(paths, lease.clone(), StoreWritePurpose::FullRebuild)?
+        }
+        RebuildKind::AutoInit => Store::open_for_auto_init_rebuild(paths, lease.clone())?,
     };
     let authorization = match authorized {
         StoreWriteOpen::FullRebuildRequired(authorization) => authorization,
@@ -310,8 +348,42 @@ fn begin_full_rebuild_with(
     if kind != RebuildKind::ExplicitInit {
         refuse_tombstoned_namespace(paths, &lease)?;
     }
+    if kind == RebuildKind::AutoInit {
+        refuse_auto_init_unless_missing(paths, authorization.status())?;
+    }
 
     begin_from_authorization(paths, lease, kind, authorization, fault)
+}
+
+/// An automatic initialization builds only a namespace the gate under its
+/// lease classified `Missing`. A `Current` one, which that gate already
+/// corroborated, is another process's finished build: it is reported, not
+/// rebuilt. Every other state is refused before `phase=building` is published.
+fn refuse_auto_init_unless_missing(
+    paths: &IndexPaths,
+    status: &crate::ExtractionStatus,
+) -> Result<(), RebuildError> {
+    let path = paths.current_root().to_path_buf();
+    match status {
+        crate::ExtractionStatus::Missing => Ok(()),
+        crate::ExtractionStatus::Current => Err(RebuildError::AlreadyCurrent { path }),
+        other => Err(RebuildError::AutoInitRequiresMissing {
+            path,
+            status: other.clone(),
+        }),
+    }
+}
+
+/// The residue beside `Missing` state that the gate under the lease refuses
+/// for an automatic initialization: a database file or sidecar an explicit
+/// `init` would replace, and the tombstone only an explicit `init` removes.
+/// Checked before a lockless takeover creates the permanent lock, so this
+/// refusal changes nothing; the gate checks both again under the lease.
+fn refuse_auto_init_residue(paths: &IndexPaths) -> Result<(), RebuildError> {
+    if let Some(path) = first_existing_database_artifact(paths)? {
+        return Err(StoreError::MissingStateWithDatabase { path }.into());
+    }
+    refuse_tombstone(paths)
 }
 
 /// Refuse, before a migration reads anything of the project, a namespace the
@@ -334,6 +406,11 @@ pub fn refuse_tombstoned_before_rebuild(
 /// the retained exclusive lease, before `phase=building` is published.
 fn refuse_tombstoned_namespace(paths: &IndexPaths, lease: &IndexLease) -> Result<(), RebuildError> {
     lease.validate_exclusive(paths)?;
+    refuse_tombstone(paths)
+}
+
+/// The tombstone check itself; it creates and writes nothing.
+fn refuse_tombstone(paths: &IndexPaths) -> Result<(), RebuildError> {
     let path = paths.tombstone();
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -870,8 +947,14 @@ fn checkpoint(
 /// because creating the file does not yet possess its kernel lock, the recovery
 /// arm re-asserts Missing while holding the returned lease before authorizing
 /// any state publication or database mutation.
+///
+/// An automatic initialization refuses residue before it creates the lock, and
+/// at the re-assertion also accepts `Current`: a builder that took the new
+/// lock first has finished the namespace, and the gate under this lease
+/// corroborates it and reports it already current.
 fn acquire_outer_exclusive(
     paths: &IndexPaths,
+    kind: RebuildKind,
     deadline: Instant,
     cancelled: impl FnMut() -> bool,
 ) -> Result<IndexLease, RebuildError> {
@@ -884,9 +967,14 @@ fn acquire_outer_exclusive(
             // A newer codegraph's database stops the rebuild before the lock
             // exists; the check is repeated under the lease (OD-19).
             newer_schema_check(paths)?;
+            if kind == RebuildKind::AutoInit {
+                refuse_auto_init_residue(paths)?;
+            }
             let lease = IndexLease::create_exclusive_in_existing_root(paths, deadline, cancelled)?;
             let status = Store::extraction_status(paths);
-            if status != crate::ExtractionStatus::Missing {
+            let accepted = status == crate::ExtractionStatus::Missing
+                || (kind == RebuildKind::AutoInit && status == crate::ExtractionStatus::Current);
+            if !accepted {
                 return Err(RebuildError::LocklessTakeoverStateChanged {
                     path: paths
                         .permanent_lock()
@@ -2191,5 +2279,543 @@ mod tests {
             },
             "refusing a second writer must never publish Current"
         );
+    }
+
+    type NamespaceSnapshot =
+        std::collections::BTreeMap<std::ffi::OsString, (crate::PathIdentity, Option<Vec<u8>>)>;
+
+    /// Every entry of the index root by name: its identity and, except for the
+    /// permanent lock (a held lease may lock its bytes) and the sidecars a
+    /// live reader owns, its bytes. A refused or already-current automatic
+    /// initialization must leave all of it as it was.
+    fn namespace_snapshot(paths: &IndexPaths) -> NamespaceSnapshot {
+        let db = paths.current_db();
+        let identity_only = [
+            paths.permanent_lock(),
+            database_sidecar_path(&db, "-wal"),
+            database_sidecar_path(&db, "-shm"),
+        ];
+        std::fs::read_dir(paths.current_root())
+            .expect("list the index root")
+            .map(|entry| {
+                let path = entry.expect("read an index root entry").path();
+                let identity = crate::PathIdentity::of(&path)
+                    .unwrap_or_else(|error| panic!("identify {}: {error}", path.display()));
+                let bytes = (!identity_only.contains(&path)).then(|| {
+                    std::fs::read(&path)
+                        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+                });
+                let name = path
+                    .file_name()
+                    .expect("an entry has a name")
+                    .to_os_string();
+                (name, (identity, bytes))
+            })
+            .collect()
+    }
+
+    /// Make the first state slot a checksum-valid Current record that `owner`
+    /// published and remove the second, as a copy of another project's index
+    /// leaves it.
+    fn stage_current_slot_owned_by(paths: &IndexPaths, owner: &str) {
+        let sequence = 50;
+        let record = serde_json::json!({
+            "sequence": sequence,
+            "storageProtocol": crate::CURRENT_STORAGE_PROTOCOL,
+            "extractionVersion": CURRENT_EXTRACTION_VERSION,
+            "phase": "current",
+            "projectIdentity": owner,
+            "checksum": crate::checksum_hex(
+                sequence,
+                crate::CURRENT_STORAGE_PROTOCOL,
+                CURRENT_EXTRACTION_VERSION,
+                "current",
+                owner,
+            ),
+        });
+        std::fs::write(
+            &paths.state_slots()[0],
+            serde_json::to_vec(&record).expect("serialize the staged slot"),
+        )
+        .expect("stage the first state slot");
+        let _ = std::fs::remove_file(&paths.state_slots()[1]);
+    }
+
+    /// Parks a rebuild at each named checkpoint, still holding its exclusive
+    /// lease, until the test releases it. A release that never comes fails the
+    /// rebuild instead of hanging the test.
+    struct PauseAt {
+        checkpoints: &'static [RebuildCheckpoint],
+        reached: std::sync::mpsc::Sender<RebuildCheckpoint>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl RebuildFault for PauseAt {
+        fn at(&mut self, checkpoint: RebuildCheckpoint) -> io::Result<()> {
+            if self.checkpoints.contains(&checkpoint) {
+                self.reached.send(checkpoint).map_err(io::Error::other)?;
+                self.release
+                    .recv_timeout(Duration::from_secs(60))
+                    .map_err(io::Error::other)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Both Missing shapes: no index root at all, and the empty root a failed
+    /// daemon start leaves, which the rebuild gives its permanent lock.
+    #[test]
+    fn auto_init_builds_a_missing_namespace_and_publishes_current() {
+        for empty_root in [false, true] {
+            let project = TempProject::new("auto-init-missing");
+            let paths = project.paths();
+            if empty_root {
+                std::fs::create_dir(paths.current_root()).expect("stage the empty root");
+            }
+            assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Missing);
+
+            let rebuild = begin_full_rebuild(&paths, RebuildKind::AutoInit, deadline(), || false)
+                .unwrap_or_else(|error| {
+                    panic!("empty_root={empty_root}: auto-init must build Missing: {error}")
+                });
+            assert_eq!(rebuild.kind(), RebuildKind::AutoInit);
+            assert_eq!(
+                Store::extraction_status(&paths),
+                ExtractionStatus::Building {
+                    built: CURRENT_EXTRACTION_VERSION
+                },
+                "empty_root={empty_root}"
+            );
+            let rebuild = rebuild.open_store().expect("open the auto-init writer");
+            build_graph(&rebuild);
+            rebuild.finish().expect("finish the auto-init rebuild");
+
+            assert_eq!(
+                Store::extraction_status(&paths),
+                ExtractionStatus::Current,
+                "empty_root={empty_root}"
+            );
+            assert!(paths.permanent_lock().is_file());
+            assert!(!paths.tombstone().exists(), "auto-init writes no tombstone");
+            assert!(sidecars(&paths).is_empty(), "{:?}", sidecars(&paths));
+            let store = Store::open_for_read(&paths, deadline(), || false)
+                .expect("the auto-init index is readable through the state gate");
+            assert_eq!(
+                store
+                    .get_project_metadata("indexed_with_version")
+                    .expect("read the built row"),
+                Some("test".to_string())
+            );
+        }
+    }
+
+    /// Another process built the namespace between the session's look and this
+    /// rebuild's lease: the answer is AlreadyCurrent, not a refusal, and no
+    /// byte changes. A live reader's `-wal`/`-shm` do not change the answer.
+    #[test]
+    fn auto_init_reports_a_current_namespace_already_current_and_changes_nothing() {
+        let project = TempProject::new("auto-init-current");
+        let paths = project.paths();
+        run_successful_rebuild(&paths, RebuildKind::ExplicitInit);
+        assert!(sidecars(&paths).is_empty(), "{:?}", sidecars(&paths));
+        let before = namespace_snapshot(&paths);
+        let error = begin_full_rebuild(&paths, RebuildKind::AutoInit, deadline(), || false)
+            .expect_err("auto-init must not rebuild a Current namespace");
+        assert!(
+            matches!(error, RebuildError::AlreadyCurrent { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            namespace_snapshot(&paths),
+            before,
+            "auto-init changed bytes"
+        );
+
+        // An MCP session holds a reader open for its whole life; reading
+        // through it keeps a write-ahead log and shared memory beside the
+        // database.
+        let reader =
+            rusqlite::Connection::open(paths.current_db()).expect("open a live reader connection");
+        reader
+            .query_row("SELECT count(*) FROM project_metadata", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("read through the live reader");
+        assert!(
+            !sidecars(&paths).is_empty(),
+            "the live reader must keep a sidecar beside the database"
+        );
+        let before = namespace_snapshot(&paths);
+        // A reindex's gate refuses those sidecars; auto-init corroborates the
+        // database the way an incremental sync does.
+        let reindex = begin_full_rebuild(&paths, RebuildKind::Reindex, deadline(), || false)
+            .expect_err("a reindex refuses a Current database with sidecars");
+        assert!(
+            matches!(
+                reindex,
+                RebuildError::Store(StoreError::CurrentWithDatabaseSidecar { .. })
+            ),
+            "unexpected reindex error: {reindex}"
+        );
+        let error = begin_full_rebuild(&paths, RebuildKind::AutoInit, deadline(), || false)
+            .expect_err("auto-init must not rebuild a Current namespace a reader has open");
+        assert!(
+            matches!(error, RebuildError::AlreadyCurrent { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            namespace_snapshot(&paths),
+            before,
+            "auto-init changed bytes beside a live reader"
+        );
+        drop(reader);
+        assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+    }
+
+    /// The lockless takeover creates the permanent lock before it holds the
+    /// lock's kernel lock. Another builder that takes the lock in between and
+    /// publishes Current leaves auto-init nothing to build; every other rebuild
+    /// still refuses the changed state.
+    #[test]
+    fn auto_init_lockless_takeover_that_finds_current_reports_already_current() {
+        for kind in [RebuildKind::AutoInit, RebuildKind::Reindex] {
+            let project = TempProject::new("auto-init-lockless-current");
+            let paths = project.paths();
+            std::fs::create_dir(paths.current_root()).expect("stage the empty root");
+            let mut built = None;
+            let outcome = begin_full_rebuild(&paths, kind, deadline(), || {
+                // The first check after the permanent lock exists comes before
+                // this rebuild's first attempt to lock it.
+                if built.is_none() && paths.permanent_lock().exists() {
+                    run_successful_rebuild(&paths, RebuildKind::AutoInit);
+                    built = Some(namespace_snapshot(&paths));
+                }
+                false
+            });
+            let built =
+                built.expect("another builder ran between lock creation and the kernel lock");
+            let error = outcome.expect_err("the namespace another builder built is not rebuilt");
+            match kind {
+                RebuildKind::AutoInit => assert!(
+                    matches!(error, RebuildError::AlreadyCurrent { .. }),
+                    "unexpected auto-init error: {error}"
+                ),
+                _ => assert!(
+                    matches!(
+                        error,
+                        RebuildError::LocklessTakeoverStateChanged {
+                            status: ExtractionStatus::Current,
+                            ..
+                        }
+                    ),
+                    "unexpected {kind:?} error: {error}"
+                ),
+            }
+            assert_eq!(namespace_snapshot(&paths), built, "{kind:?} changed bytes");
+        }
+    }
+
+    /// `uninit --force` leaves the tombstone so nothing but an explicit `init`
+    /// brings the index back; auto-init is not that `init`.
+    #[test]
+    fn auto_init_refuses_the_uninit_tombstone_and_keeps_it() {
+        let project = TempProject::new("auto-init-tombstone");
+        let paths = project.paths();
+        run_successful_rebuild(&paths, RebuildKind::ExplicitInit);
+        crate::uninit::uninit_index(&paths, deadline(), || false).expect("uninit the index");
+        assert_eq!(
+            Store::extraction_status(&paths),
+            ExtractionStatus::Uninitialized
+        );
+        assert!(paths.tombstone().exists());
+        let before = namespace_snapshot(&paths);
+        let error = begin_full_rebuild(&paths, RebuildKind::AutoInit, deadline(), || false)
+            .expect_err("auto-init must refuse an uninitialized namespace");
+        assert!(
+            matches!(
+                error,
+                RebuildError::UninitializedRequiresExplicitInit { .. }
+            ),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            namespace_snapshot(&paths),
+            before,
+            "auto-init changed bytes"
+        );
+
+        // An init after the uninit that stopped once it published building
+        // leaves that phase beside the tombstone.
+        let interrupted = begin_full_rebuild_with(
+            &paths,
+            RebuildKind::ExplicitInit,
+            deadline(),
+            || false,
+            &mut FailAt(RebuildCheckpoint::BuildingPublished),
+        )
+        .expect_err("the injected fault interrupts the init");
+        assert!(
+            matches!(interrupted, RebuildError::Interrupted { .. }),
+            "{interrupted}"
+        );
+        assert!(matches!(
+            Store::extraction_status(&paths),
+            ExtractionStatus::Building { .. }
+        ));
+        let before = namespace_snapshot(&paths);
+        let error = begin_full_rebuild(&paths, RebuildKind::AutoInit, deadline(), || false)
+            .expect_err("auto-init must refuse a namespace under the tombstone");
+        assert!(
+            matches!(error, RebuildError::TombstoneRequiresExplicitInit { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            namespace_snapshot(&paths),
+            before,
+            "auto-init changed bytes"
+        );
+        assert!(paths.tombstone().exists(), "the tombstone stays");
+    }
+
+    /// A build that did not finish is either running or left behind; either
+    /// way auto-init leaves it to the process that owns it or to an explicit
+    /// `init`. That holds for a first build and for a reindex of a Current
+    /// index stopped before its database was removed.
+    #[test]
+    fn auto_init_refuses_an_interrupted_build_before_changing_a_byte() {
+        for over_current in [false, true] {
+            let project = TempProject::new("auto-init-building");
+            let paths = project.paths();
+            let kind = if over_current {
+                run_successful_rebuild(&paths, RebuildKind::ExplicitInit);
+                RebuildKind::Reindex
+            } else {
+                RebuildKind::ExplicitInit
+            };
+            let interrupted = begin_full_rebuild_with(
+                &paths,
+                kind,
+                deadline(),
+                || false,
+                &mut FailAt(RebuildCheckpoint::BuildingPublished),
+            )
+            .expect_err("the injected fault interrupts the build");
+            assert!(
+                matches!(interrupted, RebuildError::Interrupted { .. }),
+                "{interrupted}"
+            );
+            assert_eq!(
+                paths.current_db().exists(),
+                over_current,
+                "the interrupted reindex keeps the database it was replacing"
+            );
+            let before = namespace_snapshot(&paths);
+            let error = begin_full_rebuild(&paths, RebuildKind::AutoInit, deadline(), || false)
+                .expect_err("auto-init must refuse a Building namespace");
+            assert!(
+                matches!(
+                    error,
+                    RebuildError::AutoInitRequiresMissing {
+                        status: ExtractionStatus::Building {
+                            built: CURRENT_EXTRACTION_VERSION
+                        },
+                        ..
+                    }
+                ),
+                "over_current={over_current}: unexpected error: {error}"
+            );
+            assert_eq!(
+                namespace_snapshot(&paths),
+                before,
+                "over_current={over_current}: auto-init changed bytes"
+            );
+        }
+    }
+
+    /// The state of a moved or copied project names another owner. An
+    /// explicit `init` removes those slots and rebuilds; auto-init leaves them.
+    #[test]
+    fn auto_init_refuses_owner_mismatched_state_that_explicit_init_replaces() {
+        let project = TempProject::new("auto-init-owner-mismatch");
+        let paths = project.paths();
+        run_successful_rebuild(&paths, RebuildKind::ExplicitInit);
+        let foreign_owner = "b".repeat(paths.project_identity().len());
+        stage_current_slot_owned_by(&paths, &foreign_owner);
+        assert!(matches!(
+            Store::extraction_status(&paths),
+            ExtractionStatus::Corrupt {
+                reason: CorruptReason::OwnerMismatch { .. }
+            }
+        ));
+        let before = namespace_snapshot(&paths);
+        let error = begin_full_rebuild(&paths, RebuildKind::AutoInit, deadline(), || false)
+            .expect_err("auto-init must refuse another owner's state");
+        assert!(
+            matches!(
+                error,
+                RebuildError::Store(StoreError::StateRejected {
+                    status: ExtractionStatus::Corrupt {
+                        reason: CorruptReason::OwnerMismatch { .. }
+                    }
+                })
+            ),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            namespace_snapshot(&paths),
+            before,
+            "auto-init removed or changed another owner's state"
+        );
+
+        run_successful_rebuild(&paths, RebuildKind::ExplicitInit);
+        assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+    }
+
+    /// Missing state beside residue is not an empty namespace: a database file
+    /// an explicit `init` would replace, or the tombstone. Auto-init refuses
+    /// it, and in a root without its permanent lock it refuses before it
+    /// creates the lock, so the refusal leaves the root as it found it.
+    #[test]
+    fn auto_init_refuses_residue_beside_missing_state_before_creating_the_lock() {
+        for (shape, with_lock, residue) in [
+            ("locked root, stray database", true, "database"),
+            ("lockless root, stray database", false, "database"),
+            ("lockless root, tombstone", false, "tombstone"),
+        ] {
+            let project = TempProject::new("auto-init-residue");
+            let paths = project.paths();
+            if with_lock {
+                drop(
+                    IndexLease::create_exclusive(&paths, deadline(), || false)
+                        .expect("stage a locked empty namespace"),
+                );
+            } else {
+                std::fs::create_dir(paths.current_root()).expect("stage the empty root");
+            }
+            let (path, bytes): (PathBuf, &[u8]) = if residue == "database" {
+                (paths.current_db(), b"not this namespace's database")
+            } else {
+                (paths.tombstone(), b"uninitialized")
+            };
+            std::fs::write(&path, bytes).expect("stage the residue");
+            assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Missing);
+            let before = namespace_snapshot(&paths);
+
+            let error = begin_full_rebuild(&paths, RebuildKind::AutoInit, deadline(), || false)
+                .expect_err("auto-init must refuse residue beside Missing state");
+            if residue == "database" {
+                assert!(
+                    matches!(
+                        error,
+                        RebuildError::Store(StoreError::MissingStateWithDatabase { .. })
+                    ),
+                    "{shape}: unexpected error: {error}"
+                );
+            } else {
+                assert!(
+                    matches!(error, RebuildError::TombstoneRequiresExplicitInit { .. }),
+                    "{shape}: unexpected error: {error}"
+                );
+            }
+            assert_eq!(
+                namespace_snapshot(&paths),
+                before,
+                "{shape}: auto-init changed the root"
+            );
+        }
+    }
+
+    /// Two sessions that both found the namespace Missing each start an
+    /// auto-init. The second waits for the lease the first holds while it
+    /// builds, then finds Current: the namespace is built exactly once.
+    #[test]
+    fn concurrent_auto_inits_of_one_missing_namespace_build_it_exactly_once() {
+        use std::sync::mpsc;
+
+        let wait = Duration::from_secs(60);
+        let project = TempProject::new("auto-init-concurrent");
+        let paths = project.paths();
+        let (reached_tx, reached) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let first_paths = paths.clone();
+        let first = std::thread::spawn(move || {
+            let mut pause = PauseAt {
+                checkpoints: &[
+                    RebuildCheckpoint::BuildingPublished,
+                    RebuildCheckpoint::AfterTombstoneRemoval,
+                ],
+                reached: reached_tx,
+                release: release_rx,
+            };
+            let rebuild = begin_full_rebuild_with(
+                &first_paths,
+                RebuildKind::AutoInit,
+                deadline(),
+                || false,
+                &mut pause,
+            )?;
+            let rebuild = rebuild.open_store()?;
+            build_graph(&rebuild);
+            rebuild.finish_with(&mut pause)
+        });
+        assert_eq!(
+            reached
+                .recv_timeout(wait)
+                .expect("the first auto-init publishes building"),
+            RebuildCheckpoint::BuildingPublished
+        );
+
+        let (waiting_tx, waiting) = mpsc::channel();
+        let second_paths = paths.clone();
+        let second = std::thread::spawn(move || {
+            let mut checks = 0_u32;
+            let lease_deadline = Instant::now() + wait;
+            begin_full_rebuild(&second_paths, RebuildKind::AutoInit, lease_deadline, || {
+                // Acquisition checks once on entry and once before each
+                // attempt; its third check follows an attempt that found the
+                // lock held.
+                checks += 1;
+                if checks == 3 {
+                    let _ = waiting_tx.send(());
+                }
+                false
+            })
+            .map(|_| ())
+        });
+        waiting
+            .recv_timeout(wait)
+            .expect("the second auto-init waits for the first's lease");
+        release.send(()).expect("let the first auto-init build");
+        assert_eq!(
+            reached
+                .recv_timeout(wait)
+                .expect("the first auto-init publishes current"),
+            RebuildCheckpoint::AfterTombstoneRemoval
+        );
+        assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+        let built = namespace_snapshot(&paths);
+        release
+            .send(())
+            .expect("let the first auto-init release its lease");
+
+        first
+            .join()
+            .expect("join the first auto-init")
+            .expect("the first auto-init builds the namespace");
+        let error = second
+            .join()
+            .expect("join the second auto-init")
+            .expect_err("the second auto-init must not build again");
+        assert!(
+            matches!(error, RebuildError::AlreadyCurrent { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            namespace_snapshot(&paths),
+            built,
+            "the namespace was built more than once"
+        );
+        Store::open_for_read(&paths, deadline(), || false)
+            .expect("the namespace the first auto-init built is readable");
     }
 }
