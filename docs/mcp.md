@@ -882,10 +882,11 @@ path and by its own real path. The home folders are compared by physical
 identity too (device and inode; volume serial number and file id on Windows), so
 an alias that no spelling matches, such as a bind mount, is refused. Paths
 compare by whole components (`/a/bc` is not inside `/a/b`), ignoring case on
-Windows and macOS. On Windows `\\?\C:\x` and `\\.\C:\x` compare as `C:\x`, and a
-network or device spelling is refused before anything asks the share. The home
-folders' real paths and identities are read again after two seconds, the system
-folders' once per process.
+Windows and macOS. On Windows `\\?\C:\x`, `\\.\C:\x` and the NT-namespace
+`\??\C:\x` compare as `C:\x`, and a network or device spelling, `\??\UNC\…`
+included, is refused before anything asks the share. The home folders' real
+paths and identities are read again after two seconds, the system folders' once
+per process.
 
 Every place that would serve a folder checks it first:
 
