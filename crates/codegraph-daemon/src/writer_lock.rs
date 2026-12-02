@@ -107,6 +107,79 @@ pub fn read_writer_lock(project_root: &Path) -> Option<WriterLockInfo> {
     }
 }
 
+/// Whether a live writer holds the project's writer slot now: another handle
+/// holds the kernel lock of `writer.pid`. The entry is opened read-only as
+/// itself, never through a link and without waiting on what it is, and is
+/// never created. A missing entry, one that is no regular file, or one that
+/// cannot be opened or locked shows no holder. Finding the slot free takes the
+/// lock for a moment, as [`read_writer_lock`] does.
+pub(crate) fn writer_slot_held(project_root: &Path) -> bool {
+    let Ok(path) = writer_pid_path(project_root) else {
+        return false;
+    };
+    let is_plain_file = fs::symlink_metadata(&path)
+        .is_ok_and(|entry| entry.file_type().is_file() && !is_reparse_point(&entry));
+    if !is_plain_file {
+        return false;
+    }
+    let Ok(file) = open_entry_read_only(&path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
+/// Open the entry at `path` itself for reading: on Unix with `O_NOFOLLOW`, so
+/// a link swapped in is refused, and `O_NONBLOCK`, so a FIFO does not wait.
+#[cfg(unix)]
+fn open_entry_read_only(path: &Path) -> std::io::Result<File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)
+}
+
+/// Open the entry at `path` itself for reading: a link or junction opens as
+/// itself (`FILE_FLAG_OPEN_REPARSE_POINT`) and then is no regular file.
+#[cfg(windows)]
+fn open_entry_read_only(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Whether Windows marks the entry a reparse point (a link or a junction).
+fn is_reparse_point(entry: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        entry.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        false
+    }
+}
+
 /// Try once to claim long-lived writer ownership. The current index root must
 /// already exist; this API never initializes a project or creates `.codegraph`.
 pub fn try_acquire_writer_lock(
@@ -396,5 +469,47 @@ mod tests {
         assert!(try_acquire_writer_lock(&root, "direct").is_err());
         assert!(!root.join(".codegraph").exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_held_slot_is_seen_held_and_a_free_one_free() {
+        let root = project("held");
+        let path = writer_pid_path(&root).unwrap();
+        assert!(!writer_slot_held(&root), "no writer.pid holds nothing");
+        assert!(!path.exists(), "asking never creates writer.pid");
+
+        let guard = match try_acquire_writer_lock(&root, "daemon").unwrap() {
+            WriterAcquireResult::Acquired(guard) => guard,
+            other => panic!("unexpected acquisition result: {other:?}"),
+        };
+        assert!(writer_slot_held(&root), "a live writer holds the slot");
+        drop(guard);
+        assert!(!writer_slot_held(&root), "a released slot is free");
+        match try_acquire_writer_lock(&root, "direct").unwrap() {
+            WriterAcquireResult::Acquired(_) => {}
+            other => panic!("asking left the slot locked: {other:?}"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A link at `writer.pid` is not followed, even to a file a writer holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_slot_shows_no_holder() {
+        let root = project("held-link");
+        let other = project("held-link-target");
+        let guard = match try_acquire_writer_lock(&other, "daemon").unwrap() {
+            WriterAcquireResult::Acquired(guard) => guard,
+            other => panic!("unexpected acquisition result: {other:?}"),
+        };
+        let path = writer_pid_path(&root).unwrap();
+        std::os::unix::fs::symlink(guard.path(), &path).unwrap();
+        assert!(
+            !writer_slot_held(&root),
+            "the slot was judged through a link"
+        );
+        drop(guard);
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(other);
     }
 }

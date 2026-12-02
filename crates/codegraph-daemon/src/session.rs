@@ -694,7 +694,17 @@ fn read_first_line_bounded<R: BufRead>(reader: &mut R, max: usize) -> Vec<u8> {
 /// waits on a channel until the deadline; a peer that never answers strands
 /// that worker until the pipe closes, and never this thread.
 pub fn read_daemon_hello(stream: &mut Stream) -> Result<serde_json::Value> {
-    let deadline = Instant::now() + std::time::Duration::from_millis(DAEMON_HELLO_TIMEOUT_MS);
+    read_daemon_hello_until(
+        stream,
+        Instant::now() + std::time::Duration::from_millis(DAEMON_HELLO_TIMEOUT_MS),
+    )
+}
+
+/// [`read_daemon_hello`], given up at `deadline` instead.
+pub(crate) fn read_daemon_hello_until(
+    stream: &mut Stream,
+    deadline: Instant,
+) -> Result<serde_json::Value> {
     let line = read_hello_line(stream, deadline)?;
     let line = std::str::from_utf8(&line).context("the daemon hello is not UTF-8")?;
     Ok(serde_json::from_str(line.trim())?)

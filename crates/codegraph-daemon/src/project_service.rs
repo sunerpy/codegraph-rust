@@ -108,8 +108,8 @@ fn service_or_unavailable(
 pub fn retain_project_daemon(project_root: &Path, no_watch: bool) -> Result<ProjectDaemonLease> {
     let project_root = live_service_root(project_root)?;
 
-    if !daemon_owner_live(&project_root) {
-        // Liveness-gated cleanup only; a live owner's rendezvous is never
+    if may_start_daemon(&project_root)? {
+        // Owner-gated cleanup only; a live owner's rendezvous is never
         // removed. Several racing sessions may all spawn children, but the
         // daemon pid lock and writer.pid converge them onto exactly one owner.
         let _ = crate::clear_stale_daemon_socket(&project_root);
@@ -144,7 +144,7 @@ pub fn retain_project_daemon_passive(
     no_watch: bool,
 ) -> Result<ProjectDaemonLease> {
     let project_root = live_service_root(project_root)?;
-    if !daemon_owner_live(&project_root) {
+    if may_start_daemon(&project_root)? {
         let _ = crate::clear_stale_daemon_socket(&project_root);
         let executable = std::env::current_exe().context("resolving codegraph executable")?;
         crate::spawn_detached_daemon(&executable, &project_root, no_watch)
@@ -184,8 +184,17 @@ fn live_service_root(project_root: &Path) -> Result<PathBuf> {
     Ok(project_root)
 }
 
-fn daemon_owner_live(project_root: &Path) -> bool {
-    daemon_owner_pid(project_root).is_some()
+/// Whether this session should start the project's daemon: only when its
+/// record is stale or absent and no daemon of the project answers. A record
+/// naming a process that may be a CodeGraph daemon but does not answer is an
+/// error that says how to clear it, not a reason to wait for the connect
+/// budget; any other owner is attached to.
+fn may_start_daemon(project_root: &Path) -> Result<bool> {
+    match crate::daemon_owner(project_root)? {
+        crate::DaemonOwner::Stale(_) | crate::DaemonOwner::Absent => Ok(true),
+        crate::DaemonOwner::Unresponsive(owner) => bail!("{}", owner.message()),
+        _ => Ok(false),
+    }
 }
 
 /// The live daemon owner's pid recorded in the project's `daemon.pid`.
@@ -386,7 +395,10 @@ mod tests {
         );
 
         assert_eq!(daemon_owner_pid(&a), None);
-        assert!(!daemon_owner_live(&a));
+        assert!(
+            may_start_daemon(&a).unwrap(),
+            "B's live daemon must not count as A's owner"
+        );
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
     }

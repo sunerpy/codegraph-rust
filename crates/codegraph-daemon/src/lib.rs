@@ -44,7 +44,8 @@ pub use lease_keeper::{
     keep_session_attached,
 };
 pub use lock::{
-    AcquireResult, DaemonLockInfo, PidRecord, clear_stale_daemon_lock, clear_stale_daemon_socket,
+    AcquireResult, DaemonLockInfo, DaemonOwner, PidRecord, StaleReason, StaleRecord,
+    UnresponsiveOwner, clear_stale_daemon_lock, clear_stale_daemon_socket, daemon_owner,
     decode_lock_info, encode_lock_info, live_daemon_owner, read_pid_record, recorded_socket_path,
     try_acquire_daemon_lock, unlock_project,
 };
@@ -401,16 +402,39 @@ fn start_or_attach_once(
                 if let Ok(client) = attach_to_daemon(&socket_path) {
                     return Ok(Attempt::Done(StartOrAttach::Attached(client)));
                 }
-                if !clear_stale_daemon_lock(&pid_path, Some(info.pid)) {
-                    bail!("daemon already running for this project (pid {})", info.pid);
-                }
-                return Ok(Attempt::Cleared { pid_path });
             }
-            if !clear_stale_daemon_lock(&pid_path, None) {
-                bail!(
+            // Nothing attached at the record's rendezvous: who owns it decides
+            // whether the record goes, and only a stale one does.
+            let cannot_clear = || {
+                anyhow::anyhow!(
                     "daemon lock exists but could not be cleared: {}",
                     pid_path.display()
-                );
+                )
+            };
+            match daemon_owner(project_root)? {
+                DaemonOwner::Absent => {}
+                DaemonOwner::Stale(stale) if stale.clear() => {}
+                DaemonOwner::Stale(_)
+                | DaemonOwner::Starting { pid: None }
+                | DaemonOwner::Unreadable { .. } => return Err(cannot_clear()),
+                DaemonOwner::Live { pid } | DaemonOwner::Starting { pid: Some(pid) } => {
+                    bail!("daemon already running for this project (pid {pid})")
+                }
+                DaemonOwner::Busy { .. } => {
+                    let writer_path = writer_pid_path(project_root)?;
+                    bail!(
+                        "{}",
+                        writer_lock_held_message(
+                            read_writer_lock(project_root).as_ref(),
+                            &writer_path
+                        )
+                    );
+                }
+                DaemonOwner::Unproven { reason } => {
+                    return Err(anyhow::Error::new(ConnectError::Unproven(reason))
+                        .context("not starting another daemon for this project"));
+                }
+                DaemonOwner::Unresponsive(owner) => bail!("{}", owner.message()),
             }
             Ok(Attempt::Cleared { pid_path })
         }

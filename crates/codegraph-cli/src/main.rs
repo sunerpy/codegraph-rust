@@ -1618,26 +1618,24 @@ const STALE_SIDECAR_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration:
 /// Whether this project's PREVIOUS rendezvous owner may still be running.
 ///
 /// Read-only by construction: unlike `clear_stale_daemon_lock`, which removes a
-/// stale record as a side effect, the startup gate must only OBSERVE liveness —
+/// stale record as a side effect, the startup gate must only OBSERVE the owner —
 /// the record is the single-instance exclusion `try_acquire_daemon_lock` claims
 /// moments later, so removing it here would open a double-start window.
 ///
-/// Fail-closed: any entry that is not a decoded record (an unreadable, empty
-/// or invalid file, a link, a FIFO) is reported as LIVE. An empty record is an
-/// in-flight `create_new` placeholder whose rename has not landed, exactly as
-/// the daemon lock layer already treats it; the start path removes the other
-/// kinds as stale and runs this gate again.
+/// Not live only when no daemon of the project answers and the record is gone,
+/// or [`codegraph_daemon::daemon_owner`] proves it stale by its pid: dead, or
+/// running another program. Fail-closed otherwise: any entry that is not a
+/// decoded record (an unreadable, empty or invalid file, a link, a FIFO) is
+/// reported as LIVE. An empty record is an in-flight `create_new` placeholder
+/// whose rename has not landed, exactly as the daemon lock layer already treats
+/// it; the start path removes the other kinds as stale and runs this gate again.
 fn previous_daemon_owner_may_be_live(project_root: &Path) -> bool {
-    let Ok(pid_path) = codegraph_daemon::daemon_pid_path(project_root) else {
-        return true;
-    };
-    match codegraph_daemon::read_pid_record(&pid_path) {
-        codegraph_daemon::PidRecord::Missing => false,
-        record @ codegraph_daemon::PidRecord::Record { .. } => record.live_owner().is_some(),
-        codegraph_daemon::PidRecord::NotRegular
-        | codegraph_daemon::PidRecord::Unreadable
-        | codegraph_daemon::PidRecord::Empty
-        | codegraph_daemon::PidRecord::Invalid => true,
+    match codegraph_daemon::daemon_owner(project_root) {
+        Ok(codegraph_daemon::DaemonOwner::Absent) => false,
+        Ok(codegraph_daemon::DaemonOwner::Stale(stale)) => {
+            stale.reason() == codegraph_daemon::StaleReason::NoRecord
+        }
+        _ => true,
     }
 }
 
@@ -2083,7 +2081,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     let wal_size = Store::wal_size_bytes_for_path(&db)?;
     let legacy_index_paths: Vec<PathBuf> = Vec::new();
     let legacy_index_present = false;
-    let daemon_running = daemon_already_running(&project);
+    let daemon_running = daemon_answers(&project);
     let daemon_pid_path = codegraph_daemon::daemon_pid_path(&project)?;
     let daemon_socket_path = codegraph_daemon::recorded_socket_path(&project)?;
     let daemon_log_path = codegraph_daemon::daemon_log_path(&project)?;
@@ -4347,7 +4345,11 @@ fn serve_spawn_or_proxy(
         rendezvous = %describe_rendezvous(project_root),
         "serve_spawn_or_proxy: begin"
     );
-    match cold_start_action(daemon_already_running(project_root)) {
+    let owner = codegraph_daemon::daemon_owner(project_root).ok();
+    let may_be_running = owner
+        .as_ref()
+        .is_some_and(codegraph_daemon::DaemonOwner::may_be_running);
+    match cold_start_action(may_be_running) {
         ColdStartAction::ProxyToRunningDaemon => {
             tracing::debug!("serve_spawn_or_proxy: attaching to existing daemon (warm)");
             match proxy_to_running_daemon(project_root) {
@@ -4370,7 +4372,16 @@ fn serve_spawn_or_proxy(
                 WarmAttach::Unproven => {
                     return serve_unproven_rendezvous(project, project_root, no_watch);
                 }
-                WarmAttach::Unavailable => {}
+                WarmAttach::Unavailable => {
+                    // A record no daemon answers for, naming a process that may
+                    // be one, keeps every daemon out: say so, and how to clear it.
+                    if let Some(codegraph_daemon::DaemonOwner::Unresponsive(holder)) = &owner {
+                        eprintln!(
+                            "[CodeGraph MCP] {READ_ONLY_SESSION_NOTICE}: {}",
+                            holder.message()
+                        );
+                    }
+                }
             }
             // A failed transport attach does not grant a second watcher. Keep the
             // request path available as a read-only direct session while the live
@@ -4698,26 +4709,38 @@ fn spawn_shared_daemon_best_effort(project_root: &Path, no_watch: bool) -> bool 
 }
 
 /// Self-heal a project's stale daemon artifacts on a failed proxy attach when
-/// the recorded pid is not alive (Fix A): removes the dead daemon's leftover
-/// `daemon.sock` + pid lock so the NEXT `serve --mcp` spawns a fresh daemon
-/// instead of re-attaching to a socket that never answers. Liveness-gated — a
-/// LIVE daemon's artifacts are preserved — so it is safe on any attach failure;
-/// the current request still falls back to DIRECT serving regardless.
+/// the record names no daemon (Fix A): removes the leftover `daemon.sock` + pid
+/// lock of a dead daemon, or of a pid since given to another program, so the
+/// NEXT `serve --mcp` spawns a fresh daemon instead of re-attaching to a socket
+/// that never answers. Owner-gated — the artifacts of a daemon that answers, or
+/// of a process that may be one, are preserved — so it is safe on any attach
+/// failure; the current request still falls back to DIRECT serving regardless.
 fn heal_stale_daemon_if_dead(project_root: &Path) {
     if codegraph_daemon::clear_stale_daemon_socket(project_root) {
-        tracing::debug!("cleared stale daemon artifacts (dead pid) so the next start spawns fresh");
+        tracing::debug!("cleared stale daemon artifacts so the next start spawns fresh");
     }
 }
 
-/// Whether this project's own `daemon.pid` names a live daemon. A link, even
-/// to another project's live record, names no daemon of this project.
+/// Whether a daemon of this project may be running, so a session attaches to
+/// it instead of starting one: every owner but a stale or absent record. A
+/// link, even to another project's live record, names no daemon of this
+/// project, and neither does a pid given to another program.
 fn daemon_already_running(project_root: &Path) -> bool {
-    codegraph_daemon::live_daemon_owner(project_root).is_some()
+    codegraph_daemon::daemon_owner(project_root).is_ok_and(|owner| owner.may_be_running())
+}
+
+/// Whether a daemon of this user answers for this project now, as `status`
+/// reports it.
+fn daemon_answers(project_root: &Path) -> bool {
+    matches!(
+        codegraph_daemon::daemon_owner(project_root),
+        Ok(codegraph_daemon::DaemonOwner::Live { .. })
+    )
 }
 
 #[cfg(all(test, unix))]
 mod daemon_record_tests {
-    use super::{daemon_already_running, previous_daemon_owner_may_be_live};
+    use super::{daemon_already_running, previous_daemon_owner_may_be_live, unlock_daemon_record};
     use crate::test_env::env_guard;
     use std::path::{Path, PathBuf};
 
@@ -4781,6 +4804,43 @@ mod daemon_record_tests {
         );
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// `unlock` leaves a record naming a CodeGraph process that does not
+    /// answer (this one), says which and how to clear it, and reports nothing
+    /// once there is no record.
+    #[test]
+    fn unlock_keeps_a_record_of_an_unresponsive_codegraph_process_and_says_why() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let project = temp_project("unlock-kept");
+        let pid_path = codegraph_daemon::daemon_pid_path(&project).unwrap();
+        std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+        let record = codegraph_daemon::DaemonLockInfo {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: codegraph_daemon::daemon_socket_path(&project).unwrap(),
+            started_at: 1,
+        };
+        let bytes = codegraph_daemon::encode_lock_info(&record).unwrap();
+        std::fs::write(&pid_path, &bytes).unwrap();
+
+        let (removed, kept) = unlock_daemon_record(&project).unwrap();
+        assert!(!removed, "a record of a CodeGraph process was removed");
+        let kept = kept.expect("unlock says why it kept the record");
+        let pid = std::process::id();
+        for part in [
+            format!("Process {pid} runs a CodeGraph server"),
+            format!("kill {pid}"),
+            format!("delete {}", pid_path.display()),
+        ] {
+            assert!(kept.contains(&part), "{part:?} is missing: {kept}");
+        }
+        assert_eq!(std::fs::read_to_string(&pid_path).unwrap(), bytes);
+
+        std::fs::remove_file(&pid_path).unwrap();
+        assert_eq!(unlock_daemon_record(&project).unwrap(), (false, None));
+        let _ = std::fs::remove_dir_all(&project);
     }
 }
 
@@ -5085,17 +5145,69 @@ mod prompt_hook_output_tests {
     }
 }
 
+/// What `unlock` did with the project's daemon record: whether it removed it,
+/// and why it left one in place. Only a record no daemon answers for, whose pid
+/// is dead or runs another program, or an entry that is no record at all, is
+/// removed; a dangling link is an entry too.
+fn unlock_daemon_record(project: &Path) -> Result<(bool, Option<String>)> {
+    use codegraph_daemon::DaemonOwner;
+
+    let kept = |why: String| {
+        Ok((
+            false,
+            Some(format!("Left the daemon record in place: {why}")),
+        ))
+    };
+    match codegraph_daemon::daemon_owner(project)? {
+        DaemonOwner::Absent => Ok((false, None)),
+        DaemonOwner::Stale(stale) if stale.clear() => Ok((true, None)),
+        DaemonOwner::Stale(stale) => {
+            let record = codegraph_daemon::daemon_pid_path(project)?;
+            // Not removed: either it cannot be (a directory there), or another
+            // process replaced it after it was judged. Only the first is ours
+            // to report as stale.
+            let again = codegraph_daemon::daemon_owner(project)?;
+            let why = if again == DaemonOwner::Stale(stale) {
+                "names no daemon but could not be removed; delete it."
+            } else {
+                "changed while unlock checked it; run `codegraph unlock` again."
+            };
+            Ok((
+                false,
+                Some(format!("The daemon record {} {why}", record.display())),
+            ))
+        }
+        DaemonOwner::Live { pid } => kept(format!(
+            "a CodeGraph daemon (pid {pid}) serves this project."
+        )),
+        DaemonOwner::Busy { pid } => kept(format!(
+            "it names process {pid}, and a live CodeGraph writer holds this project."
+        )),
+        DaemonOwner::Starting { pid: Some(pid) } => kept(format!(
+            "a CodeGraph daemon (pid {pid}) is starting for this project."
+        )),
+        DaemonOwner::Starting { pid: None } => {
+            kept("a CodeGraph daemon is publishing it.".to_string())
+        }
+        DaemonOwner::Unproven { reason } => kept(format!(
+            "the process at this project's daemon rendezvous is not proven to be this user's \
+             daemon for it ({reason})."
+        )),
+        DaemonOwner::Unresponsive(holder) => Ok((false, Some(holder.message()))),
+        DaemonOwner::Unreadable { pid_path } => kept(format!(
+            "{} cannot be read; delete it if no CodeGraph daemon serves this project.",
+            pid_path.display()
+        )),
+    }
+}
+
 fn cmd_unlock(path: Option<PathBuf>) -> Result<()> {
     let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
     index_paths(&start)?;
     let project = resolve_project_path_optional(&start);
     warn_ancestor_index_retarget(&start, &project);
     let paths = index_paths(&project)?;
-    let daemon_lock = codegraph_daemon::daemon_pid_path(&project)?;
-    // `symlink_metadata`, not `exists`: a dangling link is an entry too, and
-    // unlock removes it.
-    let daemon_removed =
-        fs::symlink_metadata(&daemon_lock).is_ok() && codegraph_daemon::unlock_project(&project);
+    let (daemon_removed, daemon_kept) = unlock_daemon_record(&project)?;
     let lock = paths.current_root().join("codegraph.lock");
     let mut lock_removed = false;
     if lock.exists() {
@@ -5104,8 +5216,11 @@ fn cmd_unlock(path: Option<PathBuf>) -> Result<()> {
     }
     if lock_removed || daemon_removed {
         println!("Removed lock file. You can now run indexing again.");
-    } else {
+    } else if daemon_kept.is_none() {
         println!("No lock file found - nothing to do");
+    }
+    if let Some(kept) = daemon_kept {
+        println!("{kept}");
     }
 
     if matches!(
