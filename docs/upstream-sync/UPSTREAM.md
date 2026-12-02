@@ -14,31 +14,39 @@
   as the 2026-10-22 CLOSEOUT entry below lists. The official codegraph-rs
   `v0.55.0` binaries passed the black-box acceptance in the 2026-10-22 release
   entry, and the `v0.56.0` binaries in the 2026-11-26 release entry. The
-  `main` commits after `b635dd46` are audited but open, as the next bullet
-  says.
-- **Last discovery audit:** colby `main` at
+  `main` commits after `b635dd46` are audited but open, as the next two
+  bullets say.
+- **Last discovery audit:** colby `v1.6.4` at
+  `461a5d87a873a4932997cd9a49042ab30e45a675` (2026-11-20), audited on
+  2026-11-28 in [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md):
+  324 commits from the previous boundary, none of them merges, through the
+  `v1.6.3` (`ef4bd058`) and `v1.6.4` tags. It has 174 `PORT`, 66 `PARTIAL`, 8
+  `DEFER`, 9 `ALREADY-HAVE`, 63 `N/A` and 4 `KEEP-RUST` rows. 182 go to B, 22
+  to C-early, 41 to C-late and one to `v0.56.2`, with the regular-file half of
+  a second; 78 need nothing, among them `77ee3484` (#2969), whose port shipped
+  in `v0.56.1` (A10, #358). Upstream `d2facd72` (#3351), a workspaces entry
+  outside the project, is the former A1b item, in B. The audit's re-run of the
+  2026-10-22 pass B `ALREADY-HAVE` rows with their commits' own fixtures (X25)
+  makes five of them `PARTIAL` rows for B, and commits of the range supersede
+  nine of that audit's open rows in whole or in part.
+- **Previous discovery boundary:** colby `main` at
   `e8ddc4e2be02578d735c350df55f1769b7d6978a` (2026-10-22), audited on
   2026-10-22 in
   [`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md): 225
-  commits from the previous boundary, none of them merges and no new upstream
-  tag. Its `DEFER` rows landed in the follow-up pull request #338 except A 106
-  (#2762, `OWNER-EXCLUDED` with VB.NET) and B 60 and B 98 (#2575, #2785, left
-  for the next round, OD-B55). 180 of its 183 `PORT` and `PARTIAL` rows wait for
-  the next program, which moves the extraction version again (OD-A1 in that
-  file): #338 landed B 17 (#2420, OD-B1) and A 56 and A 57 (OD-B7) whole. B 84
-  is among the 180 with its Go half landed, and so are B 29, B 31 and A 109 with
-  parts landed; that file's "Follow-up pull request status" section says which.
-  The older gaps G19–G25 wait with the rows that need them; G18's Go part
-  landed with #338 (OD-B7).
-- **Previous discovery boundary:** colby `main` at
-  `b635dd467f0578926a9c01a37b9d28d2b26689f1` (the 2026-10-10 audit,
-  [`V1_6_2_AUDIT_2026-10-10.md`](V1_6_2_AUDIT_2026-10-10.md)).
+  commits from the boundary before it, `b635dd46` (the 2026-10-10 audit,
+  [`V1_6_2_AUDIT_2026-10-10.md`](V1_6_2_AUDIT_2026-10-10.md)), none of them
+  merges and no new upstream tag. Its `DEFER` rows landed in the follow-up pull
+  request #338 except A 106 (#2762, `OWNER-EXCLUDED` with VB.NET) and B 60 and
+  B 98 (#2575, #2785, left for the next round, OD-B55). 180 of its 183 `PORT`
+  and `PARTIAL` rows wait for the next program, which moves the extraction
+  version again (OD-A1 in that file): #338 landed B 17 (#2420, OD-B1) and A 56
+  and A 57 (OD-B7) whole. B 84 is among the 180 with its Go half landed, and so
+  are B 29, B 31 and A 109 with parts landed; that file's "Follow-up pull
+  request status" section says which. The older gaps G19–G25 wait with the rows
+  that need them; G18's Go part landed with #338 (OD-B7).
 - **Next discovery starts here:**
-  `e8ddc4e2be02578d735c350df55f1769b7d6978a..origin/main`. Do not re-triage the
-  audited range. Four commits in it already have rows: `329dd12f` (#3215) and
-  `3ee59947` (#3180), both PARTIAL, in the 2026-12-01 entry below, and
-  `ff5e73a5` (#3396), PORT, and `584c03fe`, PORT for its daemon half and N/A
-  for its hook half, in the 2026-12-02 entry below.
+  `461a5d87a873a4932997cd9a49042ab30e45a675..origin/main`. Do not re-triage the
+  audited ranges.
 - **Shipped in codegraph-rs `v0.55.0`, 2026-10-22:** #322, the 2026-10-10
   audit's rows under waves W0 to W6 and W10 of its program, with extraction
   version 22. The audit's `LANDED` rows name the commits and #322. See the
@@ -377,6 +385,49 @@ changes the graph, and the extraction version does not move.
     `an_oversize_file_is_stamped_without_being_opened` in `codegraph-core`.
   - Row-shape half, N/A. Reading `node:sqlite` rows as arrays is a
     TypeScript-only mechanism with no Rust counterpart.
+
+### 2026-11-28 — `e8ddc4e2..461a5d87` AUDITED (v1.6.4)
+
+- **Range:** colby `main` of 2026-10-22 (`e8ddc4e2`) to colby `v1.6.4`
+  (`461a5d87`, tagged 2026-11-20): 324 commits, none of them merges; the first
+  239 are the `v1.6.3` release (`ef4bd058`, tagged 2026-11-17). Classified
+  against codegraph-rs `v0.56.0` (`73c8dd3`, extraction version 23, schema 10),
+  with every fixture run on the released `0.56.0` binary. The row-by-row ledger
+  is [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md).
+- **Method:** six groups by area, each classified and then verified by a pass
+  that re-ran every `ALREADY-HAVE`, `KEEP-RUST` and `N/A` row with the commit's
+  own upstream test fixture where one exists; a row with none, as most `N/A`
+  rows are, was checked against the commit's file list and the Rust source.
+  The verification changed 13 dispositions. An `ALREADY-HAVE` row stands only
+  on its commit's own fixture, not on a probe of the shapes it names.
+- **Findings:** 174 `PORT`, 66 `PARTIAL`, 8 `DEFER`, 9 `ALREADY-HAVE`, 63 `N/A`
+  and 4 `KEEP-RUST`. Most of the range continues upstream's per-language
+  precision work: Rust module paths and receiver chains, C and C++ member type
+  references, Go and Kotlin receiver typing, Java overloads chosen by argument
+  types, C# extension methods, JS/TS receivers bound by scope, Python module
+  resolution, and PHP and Ruby receiver ancestry. 180 rows change the stored
+  graph.
+- **Routes:** 182 rows go to B, 22 to C-early, 41 to C-late and one to
+  `v0.56.2`, with the regular-file half of a second; 78 need nothing.
+  `77ee3484` (#2969) already shipped in `v0.56.1` as A10 (#358). The owner's
+  decisions of 2026-11-27 and 2026-11-28 place the rows that `v0.56.2` and
+  C-early take (OD-C13, OD-C15, OD-C19) and keep `d2facd72` (#3351, the former
+  A1b item) in B. New frameworks, passes and commands wait for the owner's
+  scope decision, which the audit file lists.
+- **Earlier audits:** re-run with their commits' own fixtures, five of the ten
+  `ALREADY-HAVE` rows of the 2026-10-22 audit's pass B are `PARTIAL` (B 9,
+  B 61, B 66, B 82 and B 85, for B). Commits of this range supersede A 58, A 64,
+  A 80, A 116, B 70, B 71, B 73, B 75 and B 78 of that audit in whole or in
+  part. Upstream #1802's Java field-initializer walks (`9181dd1e`, in `v1.6.1`)
+  are missing here (GAP-JAVA-FIELD-INIT, for B).
+- **KNOWN_DIFFS.md:** the entries whose colby side changed say so and name
+  their audit rows, among them C# extension methods (colby resolves them now)
+  and nested receivers (colby keeps a Kotlin receiver chain of up to four
+  segments whole, and a Python chain whole since #1926). 'Sync lanes' records
+  row 78's framework-change difference, where the port is the side a fresh
+  index agrees with. No new behavior is assumed to follow.
+- **Not changed:** the tracked release stays `v1.6.2`; the discovery boundary
+  moves to `461a5d87`.
 
 ### 2026-11-26 — `v0.56.0` RELEASED: #338 shipped
 

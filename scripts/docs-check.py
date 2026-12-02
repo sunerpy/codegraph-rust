@@ -215,7 +215,7 @@ def main() -> int:
                 fail(f"{path.relative_to(ROOT)} references retired {retired}")
 
     upstream = read("docs/upstream-sync/UPSTREAM.md")
-    if "e8ddc4e2be02578d735c350df55f1769b7d6978a..origin/main" not in upstream:
+    if "461a5d87a873a4932997cd9a49042ab30e45a675..origin/main" not in upstream:
         fail("upstream ledger does not carry the audited next-discovery boundary")
     if "Tracked colby release:** `v1.6.2`" not in upstream:
         fail("upstream ledger tracked release changed without a new formal tag")

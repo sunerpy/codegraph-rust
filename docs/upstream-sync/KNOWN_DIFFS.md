@@ -159,8 +159,11 @@ pre-existing grammar-modeling divergences ORTHOGONAL to function_ref:
   procedure's node-stack scope. A `@Handler` callback inside a procedure body is
   therefore attributed to the FILE node rather than the enclosing procedure
   (colby attributes it to the procedure). This is the same pre-existing
-  body-resolution limitation that already leaves regular Pascal in-body `calls`
-  edges unextracted in BOTH engines — orthogonal to function_ref.
+  body-resolution limitation that leaves the port's regular Pascal in-body
+  `calls` edges unextracted — orthogonal to function_ref. colby left them
+  unextracted too at 1.0.1, but it now walks a routine's body under the routine
+  (G19 of the 2026-10-22 audit; rows 3 and 8 of
+  [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md)).
 
 Neither is a Tier-3 allowlist rule on the validated mini golden (mini is
 TS/Python with no callbacks); they are recorded here as scoped follow-ups.
@@ -235,11 +238,17 @@ confined to `codegraph_explore` and `codegraph_status`.
   colby checkpointed its WAL before the capture (0.14 vs 0.15 MB). Every other
   status line — counts, backend, journal mode, nodes-by-kind, languages — is
   byte-identical.
-- **`codegraph_status` daemon-only sections are omitted.** The `Pending sync:`
-  watcher section (`tools.ts:2936-2944`) and the git-worktree-mismatch warning
-  (`tools.ts:2889-2891`) require the live file watcher / git probe; a static
-  index has neither, so the port omits them (colby also omits them when there is
-  nothing pending — which is the indexed-and-quiescent steady state).
+- **`codegraph_status` omits the git-worktree-mismatch warning.** This entry
+  once omitted the `Pending sync:` watcher section (`tools.ts:2936-2944`) and
+  the warning (`tools.ts:2889-2891`) because a static index has no live file
+  watcher and no git probe. That reason no longer holds: the MCP server runs a
+  live watcher, `codegraph_status` renders a `Pending sync:` section, and the
+  git probe is ported (`detect_worktree_index_mismatch`,
+  `crates/codegraph-watch/src/worktree.rs`). No surface calls the probe, so
+  neither `codegraph_status`, the read tools nor CLI `status` warn about a
+  worktree that another checkout's index serves (rows 76 and 129 of
+  [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md), `PORT` for
+  C-late).
 
 These are Tier-2 text-formatting differences (identical input schemas; equal
 output structure), not Tier-3 allowlist rules: they do not change a value the
@@ -369,28 +378,61 @@ difference of mechanism alone, which gives colby's result (one scan in place
 of a regex compiled per name, a per-pass memo, a pattern rewritten for Rust's
 regex engine), is not listed.
 
+Where colby's side of an entry changed in upstream's `v1.6.4` range, the entry
+says so and names the rows of
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md) that found it
+("v1.6.4 audit row N"). The port's side is described as at `v0.56.0`; where
+the audit found an entry's account of it out of date, as for
+`codegraph_status`'s worktree warning under Task 22, the entry was rewritten
+to match.
+
 ### Resolution
 
 - **Receiver words (#226, OD-8).** A method call on a receiver nothing types
   binds a single or best candidate only when the receiver shares a word with
   the owner, where colby guesses. For the untyped-receiver languages (Ruby,
   CFML, Objective-C, PHP) colby's owner-word rule also admits one
-  (`name_matcher.rs`).
+  (`name_matcher.rs`). Since `7cceba52` colby also declines a standard-library
+  method's guess (`setdefault`, `getOrElse`, `put` on a `var`) unless the
+  receiver names the owner, in Python, Scala and Java as in Go, Rust, Kotlin,
+  C#, VB.NET and Dart; for other names it still guesses (v1.6.4 audit row 77).
 - **Nested receivers (#1496, G14, OD-8).** A call down a longer chain
-  (`a.b.c()`, and TS/JS `this.a.b.m()`) keeps its last receiver segment (`b.c`)
-  where colby records the bare `c`. Scala, Swift and Go read colby's link back
-  from the source and hold the result to colby's chain rule (`scala_scope.rs`,
-  `swift_scope.rs`, `go_packages.rs`).
+  (`a.b.c()` outside TS/JS, and TS/JS `this.a.b.m()`) keeps its last receiver
+  segment (`b.c`, `b.m`) where colby records the bare method name. A TS/JS
+  chain rooted at a name (`holder.values.get()`) is no difference: both engines
+  keep it whole (v1.6.4 audit row 53). Scala, Swift and Go read colby's link
+  back from the source and hold the result to colby's chain rule
+  (`scala_scope.rs`, `swift_scope.rs`, `go_packages.rs`). For Kotlin and Python
+  colby's side has changed: since `01e0ac3a` (v1.6.4 audit row 88) colby keeps
+  a Kotlin receiver chain of up to four segments whole (`KOTLIN_RECEIVER_CHAIN`
+  in `tree-sitter.ts`), and since #1926 (`642c7bb3`, before the v1.6.4 range;
+  B 72 of the 2026-10-22 audit) it keeps a Python chain whole, as rows 191 and
+  200 found. For those chains the port's kept `b.c` is the side that guesses.
+  A TS/JS chain rooted at `this` still gets colby's bare name.
 - **Rust calls that lost their receiver (P15, the Rust half of #2167, OD-8).** A
   call the extractor recorded under a bare name binds only a same-named method,
   never through a `use`, a fuzzy guess or a std method's name; a bare `Ok`,
   `Err`, `Some` or `None` is the prelude's unless a `use` in scope imports a
-  project variant (`name_matcher.rs`, `rust_lexical.rs`).
+  project variant (`name_matcher.rs`, `rust_lexical.rs`). Since `v1.6.4` the
+  difference runs both ways: colby reads more Rust receivers, from the source
+  text at a bare-named call's column (`8fdc8a1e`, v1.6.4 audit row 26) and
+  from the chain a reference keeps (`9c4794d6`, `2b5adb3a`; rows 38 and 231),
+  and it refuses two guesses the port still makes, a self-less associated
+  function reached through method syntax and a by-name guess into an `impl` of
+  an outside trait unless the receiver is named after the type (`be3a0e08`,
+  row 273).
 - **Untyped Python method values (#2218, OD-8).** `self.store.fetch` stays
   unresolved even when one project method bears the name (`member_value.rs`).
 - **C# extension methods (W3-05c, owner 2026-10-11, OD-8).** A call on an
   outside type reaches the one project extension method in scope that takes it
-  as `this`; colby resolves no extension method (`csharp_extensions.rs`).
+  as `this` (`csharp_extensions.rs`). colby resolved no extension method when
+  this was decided; since `092e6cf8` (#3170), `73d57959` (#3313) and `70decd12`
+  (#3390) it resolves them, tiered by the `this` type (the receiver's own type,
+  then a base or interface the project declares, then `object` or the method's
+  type parameter), with the argument fit and the `out`/`ref` arguments choosing
+  an overload. The premise of this entry no longer holds; the port's rule covers
+  outside and keyword-typed receivers and wants one candidate (v1.6.4 audit rows
+  202, 229 and 288, `PARTIAL`).
 - **A test's NestJS bootstrap (W7-02b).** A `NestFactory.create` in a test
   file (an e2e spec) with no `src/` segment above it belongs to the directory
   above its test folder, else the one holding it, and within one app the
@@ -707,9 +749,11 @@ regex engine), is not listed.
   line's controller, Play takes the one whose file shares the most directories
   with the routes file, and answers nothing when two share as many, or when
   the action it picks is in another code family than the reference. colby
-  takes the first class in its store's order whose file has the action: in
-  play-samples, whose projects each hold a `HomeController`, that links most
-  projects' routes to one project's controller (`frameworks/play.rs`).
+  takes the first class in its store's order whose file has the action (since
+  `4c572e07`, the first class or object whose own member is the action; v1.6.4
+  audit row 59): in play-samples, whose projects each hold a `HomeController`,
+  that links most projects' routes to one project's controller
+  (`frameworks/play.rs`).
 - **Play reads only routes lines (W7-19c).** Play resolves a reference only
   when a routes file makes it, and such a reference takes no other strategy's
   answer: a line Play answers nothing for stays unresolved. colby also guesses
@@ -718,7 +762,10 @@ regex engine), is not listed.
   `play-scala-websocket-example` to Java methods of
   `play-java-websocket-example`, and `play-scala-tls-example`'s `GET /`, whose
   three nearest `HomeController`s tie, to `play-scala-anorm-example`'s
-  (`frameworks/play.rs`, `resolver.rs`).
+  (`frameworks/play.rs`, `resolver.rs`). Since `4c572e07` colby's guess in code
+  takes the caller's language first, then the caller's own file and the
+  overload the arguments fit, so the Scala-to-Java example predates it; colby
+  still claims a `Controller.action` in code (v1.6.4 audit row 59).
 - **Laravel and Drupal take one candidate (W7-19d).** Where colby takes the
   first of several candidates in its store's order, Laravel and Drupal take
   the only one and answer nothing for several: a `Controller@action`'s
@@ -742,11 +789,13 @@ regex engine), is not listed.
   and `hook_X` past the name prefilter wherever they are written, so every
   PHP `use Foo\Bar;` reaches its resolvers, and Drupal's namespaced-class
   rule links it at `0.85` to any project class `Bar`, in any namespace,
-  which no sync then revisits when such a class comes or goes. Laravel
-  claims only a Laravel route's references, Drupal only a routing file's
-  and the `hook_X` names, and Drupal's handler rules answer only a routing
-  file's references; a `use` import stays import resolution's
-  (`frameworks/laravel.rs`, `frameworks/drupal.rs`, `resolver.rs`).
+  which no sync then revisits when such a class comes or goes (since
+  `a2870563` the rule asks the named namespace first and keeps that fallback;
+  v1.6.4 audit row 162). Laravel claims only a Laravel route's references,
+  Drupal only a routing file's and the `hook_X` names, and Drupal's handler
+  rules answer only a routing file's references; a `use` import stays import
+  resolution's (`frameworks/laravel.rs`, `frameworks/drupal.rs`,
+  `resolver.rs`).
 - **A Drupal routing handler is Drupal's alone (W7-19d).** A routing file's
   reference takes no other strategy's answer, so a handler Drupal answers
   nothing for stays unresolved. colby lets the other strategies answer it:
@@ -817,19 +866,20 @@ regex engine), is not listed.
   declaration rather than the file when one written on the file's first line
   (a `const`, an `enum`, a field) has an id sorting before `file:`
   (`frameworks/rust.rs`).
-- **A Cargo workspace's crates (W7-19h).** The crates the Rust module rule
-  reads come from members inside the project: a member that is an absolute
-  path or leaves the root once normalized, and a glob whose static prefix
-  does, is neither read nor listed, where colby reads its manifest and then
-  finds no indexed crate root there. A glob member's walk lists each
-  directory's subdirectories sorted by name, where colby's come in the
-  filesystem's order. A name two members give (both their names, or one's
+- **A Cargo workspace's crates (W7-19h).** The crates the Rust module rule reads
+  come from members inside the project: a member that is an absolute path or
+  leaves the root once normalized, and a glob whose static prefix does, is
+  neither read nor listed. colby read such a member's manifest and then found no
+  indexed crate root there; since `7021de5c` (#3025) it refuses them too, so
+  this part is no longer a difference (v1.6.4 audit row 116). A glob member's
+  walk lists each directory's subdirectories sorted by name, where colby's come
+  in the filesystem's order. A name two members give (both their names, or one's
   name and the other's `_` alias) names neither, where colby's later member
   takes it; Cargo itself refuses two packages of one name. A glob reads `*`,
   `?`, `[…]` (`[!…]` and `[^…]` negated), `{a,b}` and `**`, the part of
-  picomatch a Cargo workspace writes; any other form (a leading `!`, an
-  extglob, a group, an escape, a POSIX class, a brace without a comma)
-  expands to nothing (`frameworks/cargo_workspace.rs`).
+  picomatch a Cargo workspace writes; any other form (a leading `!`, an extglob,
+  a group, an escape, a POSIX class, a brace without a comma) expands to nothing
+  (`frameworks/cargo_workspace.rs`).
 - **The bridge a name means (W7-21).** Where colby takes the first of the
   sorted candidates, the bridges answer only through the sole one and nothing
   when there are several, without trying the next: the Swift–Objective-C
@@ -842,7 +892,9 @@ regex engine), is not listed.
   sole one" counts distinct nodes, so two entries that reach one method are
   one candidate, and a `0.6` answer names the module of that node's first
   entry. The platform preference (Objective-C, then Swift, then any) is no
-  ambiguity and is colby's. colby's `localeCompare` order of the candidates
+  ambiguity and is colby's. colby's order of the candidates (`localeCompare`;
+  `7ff2841e` changed only the React Native bridge's, which now sorts an
+  `RCT_EXTERN` class's Swift methods by UTF-16 code unit, v1.6.4 audit row 65)
   plays no part (`frameworks/swift_objc.rs`, `frameworks/react_native.rs`,
   `frameworks/expo_modules.rs`, `synthesis/react_native.rs`). Two answers
   colby gives are withheld besides (OD-B28). The Swift–Objective-C and React
@@ -971,7 +1023,11 @@ regex engine), is not listed.
   name is the one function or method of that name in the registering file,
   nothing when it has several and the enclosing function when it has none. colby takes the first of `getNodesByName`, the one of the file
   first by path. The passes otherwise walk colby's orders (`synthesis/stage.rs`,
-  `synthesis/callback.rs`, `synthesis/go_dispatch.rs`).
+  `synthesis/callback.rs`, `synthesis/go_dispatch.rs`). For the emitter, since
+  `ddac1222` (#3362) colby takes a handler only from the registration's own
+  scope or the file's imports, never a namesake in another file, where the port
+  falls back to the project's one function of that name (v1.6.4 audit row 282);
+  colby's gin and React Native passes are unchanged.
 - **The handler a registry maps (W7-14d).** An object-registry handler named
   `h` follows the same rule within the first kind that has a node `h`
   (function, else class or struct, else method): the one of the registry's
@@ -1255,17 +1311,27 @@ typealiases and receiver files, Ruby and PHP ancestries, CFML component files,
 Swift's `declarationFor` and Objective-C supertypes. C/C++ namespace aliases,
 openers, closers and macro aliases take the first definition in path order
 (colby takes the last macro alias and closer), and same-named aliases from two
-`#if` branches the first in byte order of path (colby sorts with
-`localeCompare`). Java's ancestor walk (#2236) reads each type once, at the
-nearest level, where colby memoises a type at the depth it was first asked for
-and so depends on resolution order; a Lua module member is memoised per lookup
-depth for the same reason (`lua_scope.rs`).
+`#if` branches the first in byte order of path (colby sorted with
+`localeCompare`; since `7ff2841e` it sorts by UTF-16 code unit, which agrees
+with byte order for paths in the Basic Multilingual Plane, v1.6.4 audit row
+65). Java's ancestor walk (#2236) reads each type once, at the nearest level,
+where colby memoised a type at the depth it was first asked for and so depended
+on resolution order; a Lua module member is memoised per lookup depth for the
+same reason (`lua_scope.rs`). Since `v1.6.4` colby walks Java and C# ancestors
+to the top and memoises only finished answers (`fab65e9d`, row 213), and
+follows a Lua re-export chain to its end (`329dd12f`, row 225), so neither
+depends on resolution order any more; the port's walks stop at four ancestor
+levels and three re-export hops.
 
 ### The source as written
 
 - **Java anonymous classes.** `new LinkedTreeMapIterator<…>() { … }` has the
   type it instantiates as its supertype, so its body's calls reach the base's
-  methods; colby reads only the declaration's head (`java_scope.rs`).
+  methods; colby reads only the declaration's head (`java_scope.rs`). Since
+  `v1.6.4` colby keeps an anonymous class's written supertype path
+  (`25144678`) and walks an anonymous class's resolved supertypes from its body
+  (`25776014`), so this description of colby is probably out of date; the
+  v1.6.4 audit (rows 112 and 81) did not confirm it on upstream.
 - **Solidity `is` clauses.** A `//` comment drops only the rest of its line;
   colby joins the lines first, so a comment in a head drops the bases below it
   (`solidity_scope.rs`).
@@ -1288,7 +1354,10 @@ depth for the same reason (`lua_scope.rs`).
   extraction gives it: a simple name is read as written, through the routes
   file's `use` imports and namespace as colby reads it, and a namespaced one
   (a string handler without `@`, relative to the controllers root) reaches
-  no class (`php_scope.rs`).
+  no class (`php_scope.rs`). The name meant is colby's extraction before
+  `8fb8b91d` (#3337), which reads an `X::class` handler through the routes
+  file's `use` imports, aliases and namespace as PHP resolves it (v1.6.4 audit
+  row 263).
 - **Dart libraries.** Only an indexed file's directives are read, a URI whose
   path leaves the project names nothing, an export chain is followed at most 64
   libraries deep (colby recurses without a bound), and a field's initializer is
@@ -1404,6 +1473,17 @@ both. ASP.NET's route names (W7-19f) need none either: every sync recomputes
 a constant route's and an endpoint group's names from their qualified
 names, and a route whose constant or group head went away gets its file's
 name back (`frameworks/aspnet.rs`), where colby's sync keeps the old name.
+
+A framework that arrives or goes needs no lane either: a sync whose detection
+finds another framework set than the index's re-extracts and re-resolves every
+file, so it ends where a fresh index does (`sync.rs`, `control_inputs.rs`).
+colby's sync detects again when what detection read has changed (`31ec9082`,
+#2941), but leaves the files indexed before the change as they were and
+records `frameworksChangedSinceIndex`, so that `status` recommends
+`codegraph index`; in its manifest case `src/server.js` keeps no route until
+then. The port keeps no such record because it leaves no file behind. Here
+the port is the stronger side, the one a fresh index agrees with (v1.6.4
+audit row 78).
 
 Outside import resolution, a few readers still probe or read a file the
 index does not hold, so a file that comes or goes without changing the index

@@ -11,10 +11,17 @@
 //!   the corpus, indexed by an untimed `init`; a comment line is appended to
 //!   the first `N` indexed files that take a line comment (in path order), or
 //!   to `<path>`, before every `<binary> sync <project>`, of which one untimed
-//!   warm-up sync comes first and the rest are timed. At the end of the cell
-//!   every edited file is set to its original text plus one final comment, an
-//!   untimed sync indexes that, and the synced graph must equal a fresh
-//!   `init` of the same source, or the harness stops.
+//!   warm-up sync comes first and the rest are timed. A timed sync's comment
+//!   is labelled with the binary's attempt number in four digits, and each
+//!   attempt first cuts the files back to their length after the last valid
+//!   sync, so a void run's comment is replaced rather than kept: every binary
+//!   syncs files of the same size in each run. Sync-edit runs from before the
+//!   four-digit labels edited files that differ by a few bytes per comment
+//!   line, so absolute times across that change are not byte-for-byte
+//!   comparable; ratios between the arms of one session are. At the
+//!   end of the cell every edited file is set to its original text plus one
+//!   final comment, an untimed sync indexes that, and the synced graph must
+//!   equal a fresh `init` of the same source, or the harness stops.
 //!
 //! Every child runs with `RAYON_NUM_THREADS=<threads>` (removed for the
 //! `default` cell), `CODEGRAPH_NO_DAEMON=1`, `CODEGRAPH_NO_WATCH=1` and
@@ -53,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -682,6 +689,10 @@ pub fn run_ab_with_probe(config: &AbConfig, probe: Option<&mut dyn LoadProbe>) -
     })
 }
 
+/// The attempts a cell may give one binary stay under this, so that a sync
+/// edit's four-digit attempt label has one width.
+const MAX_ATTEMPTS: usize = 10_000;
+
 fn validate(config: &AbConfig) -> Result<()> {
     if config.runs < 2 {
         bail!(
@@ -716,6 +727,23 @@ fn validate(config: &AbConfig) -> Result<()> {
         && (guard.logical_cpus == 0 || guard.max_attempts_factor == 0)
     {
         bail!("the load guard needs a CPU count and at least one attempt per run");
+    }
+    // A sync edit's label is the attempt number in four digits, so that every
+    // attempt appends a comment of the same length.
+    let factor = config
+        .load_guard
+        .as_ref()
+        .map_or(1, |guard| guard.max_attempts_factor);
+    if config
+        .runs
+        .checked_mul(factor)
+        .is_none_or(|attempts| attempts >= MAX_ATTEMPTS)
+    {
+        bail!(
+            "--runs ({}) times the load guard's attempts per run ({factor}) must stay under \
+             {MAX_ATTEMPTS}: a cell numbers its attempts in four digits",
+            config.runs
+        );
     }
     Ok(())
 }
@@ -893,6 +921,12 @@ impl Session<'_, '_> {
                         let void = sample.void.is_some();
                         series[arm].push(sample);
                         if !void {
+                            // A void run's comment is taken back by the next
+                            // attempt's stage; a valid one's stays. The
+                            // warm-up run is never void.
+                            if let Some(sync) = &mut syncs[arm] {
+                                sync.commit()?;
+                            }
                             break;
                         }
                     }
@@ -1078,18 +1112,18 @@ impl Session<'_, '_> {
         }
         let (_, graph) = load_graph(&db)?;
         let edits = select_edits(&graph.files, &self.config.op, &project)?;
-        let mut sync = SyncArm {
-            dir,
-            project,
-            edits,
-        };
-        sync.append("warm-up")?;
+        let mut sync = SyncArm::new(dir, project, edits);
+        sync.stage("warm-up")?;
         let stdout = run_untimed(binary, "sync", &sync.project, threads, &sync.dir, timeout)?;
         check_reindexed(binary, &stdout, sync.edits.len())?;
+        sync.commit()?;
         Ok((sync, copied))
     }
 
-    /// One timed sync after another comment line in every edited file.
+    /// One timed sync after another comment line in every edited file. The
+    /// label is the arm's attempt number, four digits wide, so every attempt
+    /// stages a comment of the same length ([`validate`] keeps the attempts
+    /// under 10,000).
     fn timed_sync(
         &mut self,
         arm: usize,
@@ -1099,7 +1133,7 @@ impl Session<'_, '_> {
         attempt: usize,
     ) -> Result<TimedRun> {
         let binary = self.binaries[arm];
-        sync.append(&attempt.to_string())?;
+        sync.stage(&format!("{attempt:04}"))?;
         let stdout = sync.dir.join(format!("sync-{attempt}.stdout"));
         let stderr = sync.dir.join(format!("sync-{attempt}.stderr"));
         let mut command = codegraph_command(
@@ -1282,6 +1316,9 @@ struct SyncArm {
     dir: PathBuf,
     project: PathBuf,
     edits: Vec<EditTarget>,
+    /// Each edited file's length after the last valid sync: the length
+    /// [`SyncArm::stage`] cuts it back to before it appends a comment.
+    committed: Vec<u64>,
 }
 
 /// A file the sync runs edit.
@@ -1293,6 +1330,19 @@ struct EditTarget {
 }
 
 impl SyncArm {
+    fn new(dir: PathBuf, project: PathBuf, edits: Vec<EditTarget>) -> Self {
+        let committed = edits
+            .iter()
+            .map(|edit| edit.original.len() as u64)
+            .collect();
+        Self {
+            dir,
+            project,
+            edits,
+            committed,
+        }
+    }
+
     fn relative_paths(&self) -> Vec<String> {
         self.edits
             .iter()
@@ -1300,16 +1350,34 @@ impl SyncArm {
             .collect()
     }
 
-    /// Append one comment line, `<comment>codegraph-bench sync-edit <label>`,
-    /// to every edited file.
-    fn append(&mut self, label: &str) -> Result<()> {
-        for edit in &self.edits {
+    /// Cut every edited file back to its committed length, which takes back
+    /// the comment a void run's stage appended (and does nothing otherwise),
+    /// then append one comment line, `<comment>codegraph-bench sync-edit
+    /// <label>`. A run after a void one so syncs a file of the void run's
+    /// size, with a different last line.
+    fn stage(&mut self, label: &str) -> Result<()> {
+        for (edit, &committed) in self.edits.iter().zip(&self.committed) {
             let mut file = OpenOptions::new()
-                .append(true)
+                .write(true)
                 .open(&edit.full)
                 .with_context(|| format!("opening {} to edit it", edit.full.display()))?;
+            file.set_len(committed)
+                .with_context(|| format!("cutting {} back", edit.full.display()))?;
+            file.seek(SeekFrom::End(0))
+                .with_context(|| format!("seeking to the end of {}", edit.full.display()))?;
             write!(file, "\n{}{SYNC_EDIT_MARK} {label}\n", edit.comment)
                 .with_context(|| format!("editing {}", edit.full.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Keep the comments the last stage appended: record every edited
+    /// file's length after a valid sync.
+    fn commit(&mut self) -> Result<()> {
+        for (edit, committed) in self.edits.iter().zip(&mut self.committed) {
+            *committed = fs::metadata(&edit.full)
+                .with_context(|| format!("reading the size of {}", edit.full.display()))?
+                .len();
         }
         Ok(())
     }
@@ -2666,22 +2734,39 @@ mod tests {
         let named = AbOp::SyncEditFile {
             path: "c.ts".to_string(),
         };
-        let mut sync = SyncArm {
-            dir: project.to_path_buf(),
-            project: project.to_path_buf(),
-            edits: select_edits(&rows, &named, project).unwrap(),
-        };
+        let mut sync = SyncArm::new(
+            project.to_path_buf(),
+            project.to_path_buf(),
+            select_edits(&rows, &named, project).unwrap(),
+        );
         for missing in ["a.json", "d.ts"] {
             let op = AbOp::SyncEditFile {
                 path: missing.to_string(),
             };
             assert!(select_edits(&rows, &op, project).is_err(), "{missing}");
         }
-        sync.append("warm-up").unwrap();
-        sync.append("2").unwrap();
+        sync.stage("warm-up").unwrap();
+        sync.commit().unwrap();
+        sync.stage("0002").unwrap();
+        let staged = "let c = 1;\n// codegraph-bench sync-edit warm-up\n\n// codegraph-bench sync-edit 0002\n";
+        assert_eq!(fs::read_to_string(project.join("c.ts")).unwrap(), staged);
+        // A stage without a commit (a void run) is taken back by the next
+        // one: the file keeps its length and changes its last line.
+        sync.stage("0003").unwrap();
+        let restaged = fs::read_to_string(project.join("c.ts")).unwrap();
         assert_eq!(
-            fs::read_to_string(project.join("c.ts")).unwrap(),
-            "let c = 1;\n// codegraph-bench sync-edit warm-up\n\n// codegraph-bench sync-edit 2\n"
+            restaged,
+            "let c = 1;\n// codegraph-bench sync-edit warm-up\n\n// codegraph-bench sync-edit 0003\n"
+        );
+        assert_eq!(restaged.len(), staged.len());
+        assert_ne!(restaged, staged);
+        sync.commit().unwrap();
+        sync.stage("0004").unwrap();
+        assert!(
+            fs::read_to_string(project.join("c.ts"))
+                .unwrap()
+                .ends_with("sync-edit 0003\n\n// codegraph-bench sync-edit 0004\n"),
+            "a committed stage stays"
         );
         sync.write_final().unwrap();
         assert_eq!(

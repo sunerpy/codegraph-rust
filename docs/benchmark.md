@@ -188,19 +188,34 @@ With `--op init`, for each corpus, thread count, and run, the harness:
 
 With `--op sync-edit:<N>` or `--op sync-edit:1:<path>`, each binary of a cell
 gets its own copy of the corpus, indexed by an untimed `init`. The edit
-appends one line, `<comment>codegraph-bench sync-edit <run>`, to each edited
+appends one line, `<comment>codegraph-bench sync-edit <label>`, to each edited
 file: the first `N` indexed files in path order whose language takes a line
 comment (`//` for the C family, JavaScript, TypeScript, Rust, Go, Java, Kotlin,
 Swift, Dart, Scala, and Solidity; `#` for Python, Ruby, R, Nix, YAML,
 Terraform, properties, and GDScript; `--` for Lua; `%` for Erlang), or the one
-indexed file `<path>`. One untimed warm-up sync comes first; then each run
-appends another line and times `<binary> sync <project>`, recording what an
-`init` run records except the graph. Every sync must print
+indexed file `<path>`. One untimed warm-up sync comes first, labelled
+`warm-up`; then each attempt appends another line, labelled with the binary's
+attempt number in the cell in four digits (`0001`, `0002`, ...), and times
+`<binary> sync <project>`, recording what an `init` run records except the
+graph. Before it appends, an attempt cuts each edited file back to its length
+after the last valid sync, so the line a void run appended (see
+[Load guard](#load-guard)) is taken back: the run after a void one syncs a
+file of the void run's size with a different last line, and every binary
+syncs files of the same size in each run, however many of its runs were void.
+A cell's runs times the attempts allowed per run must stay under 10,000, or
+the harness stops before it times anything. Every sync must print
 `Synced: <n> reindexed` with `<n>` the number of edited files. At the end of
 the cell each edited file is set to its original text plus one final comment
 line, an untimed sync indexes that, and the synced graph must equal a fresh
 `init` of the same source by the same binary. That graph is the cell's graph
 for the comparisons below.
+
+The labels were once the bare attempt number, and a void run's line stayed in
+the file. The files a harness from before the four-digit labels edited
+therefore differ from today's by a few bytes per comment line, and absolute
+sync-edit times taken across that change, a frozen single-file
+`typescript-large` method among them, are not byte-for-byte comparable. Ratios
+between the arms of one session are unaffected.
 
 Run `r` of a cell starts with arm `r mod n` of its `n` binaries, the baseline
 first and then the candidates in order: with one candidate, even runs time the
@@ -234,8 +249,9 @@ is void and runs again:
   less the child's own (`wait4`) and the harness's, divided by the run's wall
   time, is its foreign load. Above 0.5 CPU (threads covering every CPU) or 2
   CPUs (fewer threads) the run is void: it stays in the report with the reason
-  and runs again at once. A warm-up is never void. Each binary of a cell runs
-  at most twice the requested runs.
+  and runs again at once, on a sync edit with its comment line replaced. A
+  warm-up is never void. Each binary of a cell runs at most twice the
+  requested runs.
 
 The start check's load limit and the two foreign-CPU limits are
 defaults; the `--guard-*` options above set them for a session, and the
