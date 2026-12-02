@@ -3,4 +3,5 @@
 //! test files are modules of a few targets instead of one binary each.
 
 mod database_binding;
+mod init_lifecycle;
 mod sensitive_roots;
