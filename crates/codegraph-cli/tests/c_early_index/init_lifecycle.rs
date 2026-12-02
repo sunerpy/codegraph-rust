@@ -7,8 +7,8 @@
 //!   lease timeout. The test plays that process: it takes the exclusive lease,
 //!   publishes `building`, and keeps the lease while `codegraph` runs.
 //! - When no process holds the lease any more (on Unix: the build was an
-//!   `init` killed with SIGKILL), the next `init` says that the previous build
-//!   did not finish, then rebuilds the index.
+//!   `init` killed with SIGKILL), the next `init` says on stderr that the
+//!   previous build did not finish, then rebuilds the index.
 //!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own
 //! and no daemon.
@@ -281,8 +281,8 @@ fn install_init_answers_at_once_while_another_process_rebuilds_the_index() {
     drop(lease);
 }
 
-/// The line `init` prints before it rebuilds an index whose previous build did
-/// not finish.
+/// The line `init` prints on stderr before it rebuilds an index whose previous
+/// build did not finish.
 #[cfg(unix)]
 fn unfinished_note(project: &Path) -> String {
     format!(
@@ -388,9 +388,14 @@ fn init_after_a_killed_init_says_the_previous_build_did_not_finish_and_rebuilds(
         next.stderr
     );
     assert_eq!(
-        next.stdout.lines().next(),
+        next.stderr.lines().next(),
         Some(unfinished_note(&project).as_str()),
-        "init must first say that the previous build did not finish:\n{}",
+        "init must first say on stderr that the previous build did not finish:\n{}",
+        next.stderr
+    );
+    assert!(
+        !next.stdout.contains("did not finish"),
+        "the note goes to stderr only:\n{}",
         next.stdout
     );
     assert!(
