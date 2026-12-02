@@ -524,6 +524,105 @@ mod tests {
         assert_eq!(replaced(&paths), None, "a null binding is an unbound slot");
     }
 
+    /// Writes another tool's SQLite database, one table of its own and no
+    /// `project_metadata`, over the index's database file in place.
+    fn overwrite_with_another_database(paths: &IndexPaths) {
+        let other = paths.project().join("other.db");
+        let conn = Connection::open(&other).expect("create the other database");
+        conn.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+            .expect("fill the other database");
+        conn.close().expect("close the other database");
+        std::fs::copy(&other, paths.current_db()).expect("write it over the index's database");
+        std::fs::remove_file(&other).expect("remove the other database");
+        assert_no_sidecars(&paths.current_db());
+    }
+
+    /// A database without `project_metadata`, the table that holds the stamp
+    /// and the binding, records neither, so it is `Replaced` as a database
+    /// without those rows is: `BindingMissing` under a bound slot and
+    /// `StampMissing` under an unbound one, whether the table was dropped or
+    /// another tool's database took the file's place. A sync and a reindex
+    /// rebuild it, and `uninit --force` discards it.
+    #[test]
+    fn a_database_without_its_metadata_table_is_replaced() {
+        let (_project, paths) = indexed("dropped-table");
+        alter_database(&paths, "DROP TABLE project_metadata;");
+        assert_eq!(replaced(&paths), Some(ReplacedReason::BindingMissing));
+        let status = Store::open_for_status(&paths, deadline(), || false).expect("status");
+        assert_eq!(
+            status.status,
+            Some(ExtractionStatus::Replaced {
+                reason: ReplacedReason::BindingMissing
+            })
+        );
+        drop(status);
+        rewrite_binding(&paths, "");
+        assert_eq!(
+            replaced(&paths),
+            Some(ReplacedReason::StampMissing),
+            "the database an unbound slot names has no stamp without the table"
+        );
+        let opened = Store::open_for_write(
+            &paths,
+            exclusive(&paths),
+            StoreWritePurpose::IncrementalSync,
+        )
+        .expect("a sync opens it for a rebuild");
+        let StoreWriteOpen::FullRebuildRequired(authorization) = opened else {
+            panic!("a sync rebuilds it: {opened:?}");
+        };
+        resume_full_rebuild(&paths, authorization)
+            .expect("the sync's rebuild accepts it")
+            .open_store()
+            .expect("open the rebuild target")
+            .finish()
+            .expect("finish the rebuild");
+        assert_eq!(replaced(&paths), None, "the rebuilt index is served");
+
+        let (_project, paths) = indexed("other-tool");
+        overwrite_with_another_database(&paths);
+        assert_eq!(replaced(&paths), Some(ReplacedReason::BindingMissing));
+        rebuild(&paths, RebuildKind::Reindex);
+        assert_eq!(replaced(&paths), None, "the reindexed index is served");
+        overwrite_with_another_database(&paths);
+        rewrite_binding(&paths, "");
+        assert_eq!(replaced(&paths), Some(ReplacedReason::StampMissing));
+        uninit_index(&paths, deadline(), || false).expect("uninit discards it");
+        assert!(!paths.current_db().exists());
+    }
+
+    /// Only a missing table reads as missing rows. A `project_metadata` the
+    /// read fails on, here one without a `value` column, fails the open with
+    /// the read's error, bound slot or not: the database is not called
+    /// replaced, and nothing serves it.
+    #[test]
+    fn a_metadata_table_the_read_fails_on_is_an_error() {
+        let (_project, paths) = indexed("unreadable-table");
+        alter_database(
+            &paths,
+            "DROP TABLE project_metadata; CREATE TABLE project_metadata (key TEXT PRIMARY KEY);",
+        );
+        let error = Store::open_for_read(&paths, deadline(), || false)
+            .expect_err("a database whose binding cannot be read is not served");
+        assert!(
+            matches!(error, StoreError::ReadNamespaceBinding { .. }),
+            "{error:?}"
+        );
+        let error = Store::open_for_status(&paths, deadline(), || false)
+            .expect_err("status fails closed on it too");
+        assert!(
+            matches!(error, StoreError::ReadNamespaceBinding { .. }),
+            "{error:?}"
+        );
+        rewrite_binding(&paths, "");
+        let error = Store::open_for_read(&paths, deadline(), || false)
+            .expect_err("a database whose stamp cannot be read is not served");
+        assert!(
+            matches!(error, StoreError::ReadExtractionStamp { .. }),
+            "{error:?}"
+        );
+    }
+
     /// Writes slot `index` as a valid `Current` at `sequence` that names no
     /// binding, as a release before bindings wrote one.
     fn write_unbound_current(paths: &IndexPaths, index: usize, sequence: u64) {

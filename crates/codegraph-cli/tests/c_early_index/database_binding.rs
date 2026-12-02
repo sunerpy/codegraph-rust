@@ -7,12 +7,13 @@
 //! slots kept, was served as the project's index. Each index records a random
 //! binding in its database (`namespace_binding`) and in the state slot it
 //! publishes (`databaseBinding`). A database whose binding differs, or that
-//! lost its extraction stamp, is `replaced`: read commands and MCP tools refuse
-//! it and name the recovery, `status` reports it, and `codegraph sync` (or
-//! `init`) rebuilds the index from the project's own files. A slot written
-//! before bindings existed has none; it is served, and the first sync binds it
-//! without leaving an unbound slot that would serve a database swapped in
-//! later.
+//! lost its extraction stamp, is `replaced`, and so is one without the table
+//! that holds both, such as another tool's database: read commands and MCP
+//! tools refuse it and name the recovery, `status` reports it, and
+//! `codegraph sync` (or `init`) rebuilds the index from the project's own
+//! files. A slot written before bindings existed has none; it is served, and
+//! the first sync binds it without leaving an unbound slot that would serve a
+//! database swapped in later.
 //!
 //! Projects A and B each hold one file, `src/shared.ts`, with the same length
 //! and modification time and a different function. A sync that trusted the
@@ -1027,6 +1028,123 @@ fn init_after_removing_a_corrupt_slot_rebuilds_a_swapped_database() {
     fs::remove_file(&bound.path).expect("remove the corrupt state slot");
     problems.extend(init_restores(&sandbox, &a, &own));
     assert_no_problems(&problems);
+}
+
+// ---- A database without the metadata table ---------------------------------
+
+/// Drops `project_metadata`, the table that holds the extraction stamp and the
+/// binding, from `project`'s own database, if it is there. Closing the
+/// connection folds the change into the main file and removes the sidecars.
+fn drop_metadata_table(_sandbox: &Sandbox, project: &Path) {
+    let connection = rusqlite::Connection::open(index_paths(project).current_db())
+        .expect("open the index database");
+    connection
+        .execute_batch("DROP TABLE IF EXISTS project_metadata;")
+        .expect("drop project_metadata");
+    connection.close().expect("close the index database");
+    assert_no_sidecars(project);
+}
+
+/// Writes another tool's SQLite database, one table of its own and no
+/// `project_metadata`, over `project`'s own database file in place.
+fn overwrite_with_another_database(sandbox: &Sandbox, project: &Path) {
+    let other = sandbox.scratch("other.db");
+    let connection = rusqlite::Connection::open(&other).expect("create the other database");
+    connection
+        .execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+        .expect("fill the other database");
+    connection.close().expect("close the other database");
+    fs::copy(&other, index_paths(project).current_db()).expect("write it over the index");
+    assert_no_sidecars(project);
+}
+
+/// `codegraph <verb> <a> <extra>…` must rebuild project A's own graph from A's
+/// files: `status` reports a current index and `search` serves A's function.
+fn rebuilt_by(
+    sandbox: &Sandbox,
+    a: &Path,
+    own: &CanonicalDb,
+    verb: &str,
+    extra: &[&str],
+) -> Vec<String> {
+    let run = lifecycle(sandbox, verb, a, extra);
+    if !run.ok {
+        return vec![format!(
+            "`{}` must rebuild the index:\n{}",
+            run.what,
+            run.report()
+        )];
+    }
+    let mut problems = Vec::new();
+    problems.extend(reported_as_current(&lifecycle(
+        sandbox,
+        "status",
+        a,
+        &["--json"],
+    )));
+    problems.extend(serves_home(&search(sandbox, HOME_SYMBOL, a)));
+    problems.extend(graph_differs(
+        own,
+        &canonical(&snapshot(sandbox, a)),
+        &format!(
+            "after `{}`, project A's graph is not the one its own files give",
+            run.what
+        ),
+    ));
+    problems
+}
+
+/// Every command over project A's index once `break_index` left its database
+/// without `project_metadata`. Such a database records neither the stamp nor
+/// the binding, so it is `replaced` like one that lost those rows, not an
+/// error every command stops at: `status` reports it and a read refuses it,
+/// both naming `codegraph sync`; `sync`, `index --force` and `init` rebuild
+/// A's own graph; and `uninit --force` discards it, after which `init`
+/// rebuilds the index. Each command meets a database broken anew.
+fn without_its_metadata_table(label: &str, break_index: fn(&Sandbox, &Path)) {
+    let sandbox = Sandbox::new(label);
+    let a = indexed_project(&sandbox, "a", HOME_SYMBOL, HOME_SIGIL);
+    let own = canonical(&snapshot(&sandbox, &a));
+
+    let mut problems = Vec::new();
+    break_index(&sandbox, &a);
+    problems.extend(reported_as_replaced(&lifecycle(
+        &sandbox,
+        "status",
+        &a,
+        &["--json"],
+    )));
+    problems.extend(refused_as_replaced(&search(&sandbox, HOME_SYMBOL, &a)));
+    problems.extend(rebuilt_by(&sandbox, &a, &own, "sync", &[]));
+    break_index(&sandbox, &a);
+    problems.extend(rebuilt_by(&sandbox, &a, &own, "index", &["--force"]));
+    break_index(&sandbox, &a);
+    problems.extend(init_restores(&sandbox, &a, &own));
+    break_index(&sandbox, &a);
+    let uninit = lifecycle(&sandbox, "uninit", &a, &["--force"]);
+    if uninit.ok && !index_paths(&a).current_db().exists() {
+        problems.extend(init_restores(&sandbox, &a, &own));
+    } else {
+        problems.push(format!(
+            "`{}` must discard the index:\n{}",
+            uninit.what,
+            uninit.report()
+        ));
+    }
+    assert_no_problems(&problems);
+}
+
+/// `DROP TABLE project_metadata` on project A's own database, the connection
+/// then closed, as another tool or a hand edit can leave it.
+#[test]
+fn a_database_that_lost_its_metadata_table_is_replaced() {
+    without_its_metadata_table("dropped-table", drop_metadata_table);
+}
+
+/// Another tool's SQLite database in place of project A's own.
+#[test]
+fn another_tools_database_in_its_place_is_replaced() {
+    without_its_metadata_table("other-tool", overwrite_with_another_database);
 }
 
 // ---- The daemon's upgrade path ---------------------------------------------
