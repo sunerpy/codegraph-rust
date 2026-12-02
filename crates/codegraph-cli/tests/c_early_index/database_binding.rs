@@ -931,9 +931,9 @@ fn stop_daemon(project: &Path, pid: u32) -> Option<String> {
 /// Project B's database renamed over project A's, then a cold `serve --mcp`
 /// session in the default daemon mode. The session answers in-process and
 /// leaves the index to the daemon it starts, so every tool call refuses the
-/// replaced database until that daemon rebuilds it. The upgrade the daemon
-/// runs before its startup gate must rebuild it, as it upgrades an outdated
-/// index, and the daemon then serves: within [`REBUILT_WITHIN`]
+/// replaced database until that daemon rebuilds it. The daemon's startup gate
+/// refuses the replaced database, so the daemon must rebuild it, as it
+/// upgrades an outdated index, and then serve: within [`REBUILT_WITHIN`]
 /// `codegraph_search` serves A's function and never B's, the state slot names
 /// the binding the rebuilt database records, and the daemon serving A is one
 /// this session started.

@@ -12923,9 +12923,11 @@ pub(crate) mod tests {
         built
     }
 
-    /// The upgrade a daemon runs before its startup gate rebuilds an index an
-    /// older extraction version built and one whose database is not the one
-    /// its state slot published, and leaves every other namespace as it is.
+    /// The upgrade a daemon runs before it serves (ahead of its startup gate
+    /// for an outdated index, after the gate refused a replaced database)
+    /// rebuilds an index an older extraction version built and one whose
+    /// database is not the one its state slot published, and leaves every
+    /// other namespace as it is.
     mod daemon_upgrade {
         use super::*;
         use codegraph_store::{
