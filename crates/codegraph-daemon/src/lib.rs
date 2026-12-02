@@ -346,6 +346,13 @@ pub fn start_or_attach(
 /// concurrent `uninit --force` can never interleave its own exclusive-lease work
 /// between validation and publication. A refused gate publishes nothing at all.
 ///
+/// Before the gate, a root no daemon may serve is refused: the filesystem
+/// root, the home directory or a folder above it, a WSL drive root, a system
+/// folder, a credential folder in the home directory or anything below it,
+/// and on Windows a network or device path
+/// ([`codegraph_watch::live_services_refusal_reason`]). Such a root gets no
+/// daemon, watcher or catch-up, and nothing is published for it.
+///
 /// A socket at one of the project's bind candidates is confirmed dead or not
 /// before the claim, holding nothing, and the bind under the claim removes only
 /// a socket confirmed so (see [`start_or_attach_gated_with`]).
@@ -354,8 +361,31 @@ pub fn start_or_attach_gated(
     options: DaemonOptions,
     gate: Option<StartupGate<'_>>,
 ) -> Result<StartOrAttach> {
-    start_or_attach_gated_with(
+    start_or_attach_guarded(
         project_root.as_ref(),
+        options,
+        gate,
+        codegraph_watch::live_services_refusal_reason,
+    )
+}
+
+/// [`start_or_attach_gated`] with the root guard given: `refusal` says why
+/// no daemon may serve a root, if none may.
+fn start_or_attach_guarded(
+    project_root: &Path,
+    options: DaemonOptions,
+    gate: Option<StartupGate<'_>>,
+    refusal: fn(&Path) -> Option<String>,
+) -> Result<StartOrAttach> {
+    if let Some(reason) = refusal(project_root) {
+        bail!(
+            "refusing to start a daemon for {}: {reason}. This daemon did not publish a pid or \
+             socket.",
+            project_root.display()
+        );
+    }
+    start_or_attach_gated_with(
+        project_root,
         options,
         gate,
         transport::DEAD_SOCKET_WINDOW,
@@ -1594,6 +1624,68 @@ mod tests {
         );
         handle.stop().expect("stop the daemon");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A root the guard refuses gets no daemon: the gate never runs, and no
+    /// pid record, writer slot or socket is published for it.
+    #[test]
+    fn a_refused_root_starts_no_daemon_and_runs_no_gate() {
+        let root = temp_root("refused");
+        let gate_ran = AtomicBool::new(false);
+        let gate = |_: &Path| -> Result<StartupAuthorization> {
+            gate_ran.store(true, Ordering::SeqCst);
+            Ok(Box::new(()))
+        };
+        let error = start_or_attach_guarded(&root, quiet_options(), Some(&gate), |_| {
+            Some("refused for this test".to_string())
+        })
+        .expect_err("a refused root must not start a daemon");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("refusing to start a daemon")
+                && message.contains("refused for this test"),
+            "unexpected error: {message}"
+        );
+        assert!(!gate_ran.load(Ordering::SeqCst), "the gate ran");
+        for published in [
+            daemon_pid_path(&root).unwrap(),
+            writer_pid_path(&root).unwrap(),
+            paths::rendezvous_dir(&root).unwrap(),
+        ] {
+            assert!(
+                !published.exists(),
+                "{} exists for a refused root",
+                published.display()
+            );
+        }
+
+        let StartOrAttach::Started(handle) =
+            start_or_attach_guarded(&root, quiet_options(), Some(&gate), |_| None)
+                .expect("a root the guard lets through starts")
+        else {
+            panic!("a fresh project must start a daemon");
+        };
+        assert!(gate_ran.load(Ordering::SeqCst), "the gate did not run");
+        handle.stop().expect("stop the daemon");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A folder the shared guard refuses whatever `HOME` is: a system folder
+    /// on Unix (`/proc`, where nothing can be created), a UNC path on Windows.
+    #[cfg(unix)]
+    const REFUSED_WHATEVER_HOME_IS: &str = "/proc";
+    #[cfg(windows)]
+    const REFUSED_WHATEVER_HOME_IS: &str = r"\\127.0.0.1\cg-no-such-share\cg-unc-probe";
+
+    /// The startup gate uses the shared guard, not only the gate it is given.
+    #[test]
+    fn the_startup_gate_uses_the_shared_guard() {
+        let error = start_or_attach_gated(REFUSED_WHATEVER_HOME_IS, quiet_options(), None)
+            .expect_err("a refused folder must not get a daemon");
+        assert!(
+            format!("{error:#}").starts_with("refusing to start a daemon for"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[test]

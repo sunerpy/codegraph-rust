@@ -40,6 +40,19 @@ and fail closed on unsafe stale source or inconsistent state. These properties d
 not make untrusted repositories safe to execute: do not run project scripts,
 build hooks, or generated binaries merely to index source.
 
+CodeGraph does not open a sensitive folder as a project: a system folder itself,
+a credential or configuration folder in the home directory (such as `~/.ssh`,
+`~/.aws` or `~/.config`) or anything inside one, and on Windows a UNC or device
+path. MCP tools and sessions, the prompt hook, the viewer and the daemon refuse
+such a folder whether a path names it directly, through a link or in another
+spelling. `codegraph init` and `codegraph index` build no index in it, and
+`codegraph sync` leaves an index an earlier version built there as it is and
+names `codegraph uninit --force` to remove that index
+([`docs/mcp.md`](docs/mcp.md#sensitive-folders)). The check applies to the
+project root, not to the files a scan reaches through a link: a link inside an
+ordinary project to such a folder is followed when indexing, as the next
+paragraph describes.
+
 Source that CodeGraph returns to MCP, HTTP and CLI clients is limited to files
 inside the project root. A stored path must stay inside the root lexically, and
 the file it names must resolve inside the root through the links on disk; a file

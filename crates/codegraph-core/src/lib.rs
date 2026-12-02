@@ -11,6 +11,7 @@ pub mod logger;
 pub mod managed_file;
 pub mod node_id;
 pub mod project_path;
+pub mod root_guard;
 pub mod source_file;
 #[cfg(all(test, unix))]
 mod test_fifo;

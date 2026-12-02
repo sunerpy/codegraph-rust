@@ -584,6 +584,10 @@ A file whose source is not served because it lies outside the project root is
 not an error: the view says so in an ordinary result
 ([Source outside the project root](#source-outside-the-project-root)).
 
+A `projectPath` in a [sensitive folder](#sensitive-folders) is refused with the
+same `isError` result, `Error: Refusing to operate on …`, before any index is
+opened.
+
 ---
 
 ## Daemon & live watch
@@ -672,13 +676,17 @@ unresponsive one is left alone, and the session then serves reads without
 auto-sync and says so on stderr. When `CODEGRAPH_NO_DAEMON=1` is used, the foreground
 process owns this writer lock; a second direct server for the same project exits
 with actionable guidance. Read-only/no-default sessions take no writer lock.
-When the resolved root is exactly `$HOME` or the filesystem root (`/`), the
-server first disables the daemon, the file watcher, AND catch-up sync — not just
-the watcher. This happens when an IDE or agent (e.g. Kiro) launches
+When the resolved root is one no index may be built in, the server first
+disables the daemon, the file watcher, AND catch-up sync — not just the watcher.
+Those roots are exactly `$HOME` or the filesystem root (`/`), a folder above
+`$HOME` (`/home`, `/Users`, `C:\Users`), a Windows drive root as WSL mounts it
+(exactly `/mnt/<letter>`), and every [sensitive folder](#sensitive-folders).
+The common case is an IDE or agent (e.g. Kiro) that launches
 `codegraph serve --mcp` with no `--path` and its CWD is the home directory;
 without the guard, the server would spawn a daemon that indexes the entire home
 tree and peg a CPU at 99%. In this initial safe mode the server still answers the
-handshake, but it will not start background services against `$HOME`. If the
+handshake, but it will not start background services against such a root,
+attach to a daemon already running for it, or take its writer slot. If the
 client advertises MCP roots support, the server sends `roots/list`, adopts the
 first indexed root from the client's response, starts or attaches to that root's
 shared project daemon, then proxies the current stdio session to that daemon.
@@ -692,8 +700,9 @@ lifecycle has no roots, so the session never adopts the client's workspace: its
 tools list `projectPath` as required, and a call that passes one still gets that
 project's shared daemon and watcher (see below). `CODEGRAPH_FORCE_WATCH` does **not**
 override this guard (it only overrides the WSL2 `/mnt/` disable). A real project
-nested under `$HOME` (e.g. `~/projects/myapp`) is unaffected and gets the full
-daemon, watcher, and catch-up. To guarantee per-project services for clients that
+nested under `$HOME` outside the sensitive folders (e.g. `~/projects/myapp`) is
+unaffected and gets the full daemon, watcher, and catch-up. To guarantee
+per-project services for clients that
 do not support roots, pin the root via `--path <project>` in the client's MCP
 config args (e.g. a workspace-level `.kiro/settings/mcp.json`), or open the
 project folder as the working directory.
@@ -774,6 +783,9 @@ The stdio server resolves a default project from these sources:
    advertises `capabilities.roots`, the server sends a `roots/list` request and
    adopts the first indexed root from the response.
 
+A [sensitive folder](#sensitive-folders) is never the default project, whichever
+source names it.
+
 If all sources yield nothing, the server serves the full tool list with
 `projectPath` marked required. This is the case for roots-less clients that use
 a fixed launch directory not inside any project — for example, 通义灵码/Lingma
@@ -804,11 +816,16 @@ project's shared daemon/watcher as described above. Query routing therefore does
 not imply default selection, while synchronization no longer depends on having a
 default project.
 
-> **Note:** the home-directory / filesystem-root guard (see [Daemon & live watch]
-> above) also skips the normal watcher and catch-up sync **against those broad
-> roots**. A real indexed project nested under `$HOME` (e.g.
-> `~/projects/myapp`) is unaffected: find-up/default adoption or an explicit
-> `projectPath` gives that project its own daemon and watcher.
+> **Note:** the guard on roots no index may be built in (see
+> [Daemon & live watch](#daemon--live-watch) above) also skips the normal
+> watcher and catch-up sync **against those roots**. An explicit `projectPath`
+> naming one that is not a sensitive folder, such as `$HOME` or a folder above
+> it, is answered from its existing index only under `CODEGRAPH_NO_DAEMON=1`;
+> otherwise its live services are refused, and the call returns
+> `Failed to prepare live synchronization for <root>: refusing live services for <root>: …`.
+> A real indexed project nested under `$HOME` (e.g. `~/projects/myapp`) is
+> unaffected: find-up/default adoption or an explicit `projectPath` gives that
+> project its own daemon and watcher.
 
 The daemon exits automatically after all clients disconnect and an idle timeout
 elapses. Logs are appended to `.codegraph/daemon.log`. A stale lock (e.g. after
@@ -827,6 +844,94 @@ To disable the daemon entirely and run the MCP server in the foreground, set
 clients should leave daemon mode enabled and proxy to the shared process. For the
 full set of env-var knobs — timeouts, sweep intervals, watch settings — see
 [`docs/cli.md`](cli.md).
+
+### Sensitive folders
+
+CodeGraph never opens a sensitive folder as a project. These are refused:
+
+- **A system folder itself:** on Linux and macOS `/`, `/etc`, `/usr`, `/bin`,
+  `/sbin`, `/var`, `/tmp`, `/dev`, `/proc`, `/sys`, `/root`, `/boot`, `/lib`,
+  `/lib64` and `/opt`; on Windows `C:\`, `C:\Windows` and
+  `C:\Windows\System32`, plus `%SystemRoot%` and its `System32` when the
+  variable names a drive path. A folder below one of them, such as `/tmp/proj`
+  or `/opt/app`, is an ordinary project.
+- **A credential or configuration folder in the home directory, or anything
+  inside one:** `.ssh`, `.gnupg`, `.aws`, `.config`, `.kube` and `.docker` in
+  `$HOME` (`%USERPROFILE%` on Windows; when the variable is unset or empty, the
+  home the system records for the account). `~/.config/nvim` is refused too, and
+  no setting allows it.
+- **On Windows, a path that is not on a drive letter:** a UNC share
+  (`\\server\share\…`, `\\localhost\C$\…`, `\\wsl$\…`, `\\wsl.localhost\…`), a
+  mapped network drive, whose real path is a share, and a device or volume path
+  (`\\.\UNC\…`, `\\?\GLOBALROOT\…`, `\\?\Volume{…}\…`). A share can lead back
+  to any local folder, and the path alone does not show which, so the host and
+  share names make no difference.
+
+The home directory itself is not a sensitive folder. It and the folders above it
+get no background services (see [Daemon & live watch](#daemon--live-watch)).
+
+A path is compared in two forms. One is the path as spelled, made absolute
+against the current directory with `.` and `..` folded, without asking the file
+system. The other is the folder it really names: its real path, or for a path
+that does not exist yet, the real path of its nearest existing ancestor with the
+rest appended. So a link to `~/.config` is refused, and so is the dotfiles
+checkout that a linked `~/.ssh` points into. The system folders are also
+compared by their own real paths (macOS keeps `/etc`, `/tmp` and `/var` under
+`/private`), and each home folder as spelled, under the home directory's real
+path and by its own real path. The home folders are compared by physical
+identity too (device and inode; volume serial number and file id on Windows), so
+an alias that no spelling matches, such as a bind mount, is refused. Paths
+compare by whole components (`/a/bc` is not inside `/a/b`), ignoring case on
+Windows and macOS. On Windows `\\?\C:\x`, `\\.\C:\x` and the NT-namespace
+`\??\C:\x` compare as `C:\x`, a drive designator that is not a letter (`+:\…`,
+which `subst` can define) is a device path, and a network or device spelling,
+`\??\UNC\…` included, is refused before anything asks the share. The home folders' real
+paths and identities are read again after two seconds, the system folders' once
+per process.
+
+Every place that would serve a folder checks it first:
+
+- **`projectPath`:** each candidate is checked, in the order they are tried,
+  before it is probed. A refused candidate ahead of an indexed one ends the call
+  with an `isError` result:
+  `Error: Refusing to operate on sensitive directory: <path>`, with
+  `sensitive system directory` for a system folder and, on Windows,
+  `a network or device path` for a path off the drive letters. When another
+  form of the path decided, `(resolves to <real path>)` follows. No index is
+  opened and no live service is prepared. The text does not offer
+  `codegraph init`, which refuses the folder too.
+- **The default project:** a session has none when its launch folder (the cwd or
+  `--path`) is sensitive, when the walk up from it lands on a sensitive folder,
+  or when the downward scan finds only sensitive folders. A refused launch
+  folder is neither walked up from nor scanned below. A refused child is neither
+  listed nor adopted, and it still counts, so another child found beside it is
+  listed but not adopted. A workspace root the client reports in `initialize`
+  (`rootUri`, `rootPath`, `workspaceFolders`) or in its `roots/list` answer is
+  not adopted when it is sensitive. stderr says each refusal once, ending
+  ``No default project; pass `projectPath` per call.`` or, for a client's root,
+  `The client's workspace root is not adopted as the default project.`
+  `tools/list` marks `projectPath` required, and a call without it gets
+  success-shaped text that starts with `No default project:` and names the
+  refusal. A session that refused its own folder still adopts an ordinary
+  indexed root the client reports, even when the folder came from `--path`.
+- **Sessions pinned to one project** (the daemon's sessions and
+  `serve --http --path`): the project is checked on every call, and the HTTP
+  server also says it once at startup. A refused `--path` is pinned as given,
+  so the server does not walk up from it to an index above it.
+- **Background services:** no daemon, watcher or catch-up runs for a sensitive
+  folder.
+
+The [prompt hook](#claude-prompt-hook-confidence-tiered-gate) and the
+[viewer](ui.md#boundary) use the same check, and `codegraph init`,
+`codegraph index` and `codegraph sync` refuse these folders
+([`cli.md`](cli.md#folders-init-index-and-sync-refuse)). An index an earlier
+release built in a sensitive folder stays as it is: `sync` does not update it
+and names `codegraph uninit --force` instead, and no MCP session or daemon
+serves it. `status`, `unlock`, `uninit --force` and the read commands still
+accept the folder, so the index can be removed. The check is about the project
+root: a link inside an ordinary project to a sensitive folder is followed when
+indexing, like any other link
+([`SECURITY.md`](../SECURITY.md#security-boundaries)).
 
 ---
 
@@ -865,6 +970,10 @@ telemetry or tracking of any kind**. Set `CODEGRAPH_NO_PROMPT_HOOK=1` (or
 `CODEGRAPH_PROMPT_HOOK=0`) to disable the hook without editing the config. Every
 failure path — kill-switch, non-matching prompt, no index, engine error — exits 0
 with no output; the hook is degradable by contract and never breaks the prompt.
+It is silent the same way when the folder it starts from (the payload's `cwd`,
+else `--path`, else the process cwd), or the index it finds above that folder,
+is a [sensitive folder](#sensitive-folders); it does not look above such a
+folder.
 Host-generated task completions and subagent hand-backs are also discarded
 before classification when the whole prompt is a `<task-notification>` or an
 `<agent-message …>` envelope; the same text inside a real user discussion does

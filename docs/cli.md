@@ -164,11 +164,9 @@ the query, and absolute, `..`, or symlink-escaping paths are never followed.
 > [Daemon, watch & environment variables](#daemon-watch--environment-variables)
 > for the full env-var reference.
 
-> **`init` / `index` refuse a too-broad root.** Running `codegraph init` or
-> `codegraph index` against exactly `$HOME` or the filesystem root (`/`) is
-> rejected with an error instead of building a home-wide index — that index
-> would be enormous and would make a home-launched `serve --mcp` peg a CPU. Run
-> these commands inside a specific project directory.
+> **`init`, `index` and `sync` refuse a folder no index may be built in**, such
+> as exactly `$HOME`, the filesystem root or a sensitive folder; see
+> [Folders `init`, `index` and `sync` refuse](#folders-init-index-and-sync-refuse).
 
 > **Unsupported-only projects are explicit.** If discovery sees files but none
 > use a language CodeGraph indexes, `init`/`index` prints the total and the five
@@ -183,6 +181,58 @@ the query, and absolute, `..`, or symlink-escaping paths are never followed.
 > `affectedFiles ⊇ affectedTests`), and `totalDependentsTraversed` (the traversal
 > count). `affectedFiles` LISTS the complete affected set — agreeing with
 > `impact` / `audit --impact` — where previously only the count was surfaced.
+
+### Folders `init`, `index` and `sync` refuse
+
+`codegraph init`, `codegraph index`, `codegraph sync` and the `init` step of
+`codegraph install --init` refuse a folder no index may be built in. They exit 1
+and create or change nothing there:
+
+- the filesystem root (`/`, or a drive root such as `D:\` on Windows) and
+  exactly `$HOME`: an index there would be enormous and would make a
+  home-launched `serve --mcp` peg a CPU;
+- a folder above `$HOME`, such as `/home`, `/Users` or `C:\Users`;
+- under WSL, a Windows drive root as WSL mounts it, exactly `/mnt/<letter>`
+  (`/mnt/c/proj` is fine);
+- a [sensitive folder](mcp.md#sensitive-folders): a system folder itself, such
+  as `/etc`, `/tmp` or `C:\Windows` (`/tmp/proj` is fine), and a credential or
+  configuration folder in the home directory (`.ssh`, `.gnupg`, `.aws`,
+  `.config`, `.kube`, `.docker`) or anything inside one, whether the path names
+  it directly, through a link or in another spelling.
+
+There is no override, and `index --force` is refused the same way. Run these
+commands inside a specific project directory.
+
+On Windows, CodeGraph also refuses a project whose path, or real path, is a UNC
+or device path: `\\server\share\…`, `\\localhost\C$\…`, `\\wsl$\…`, a mapped
+network drive, `\\?\GLOBALROOT\…`. A share can lead back to any local folder,
+and the path alone does not show which. Keep the project on a local drive; for
+a project inside WSL, run CodeGraph inside WSL. `status`, `uninit` and the read
+commands still accept such a path, so an index built by an earlier version can
+be removed.
+
+`init` checks the folder before it looks for an existing index, so an index an
+earlier version built in such a folder is not reported as already initialized,
+and `--target` writes no agent configuration there. `index` and `sync` check
+the folder they are given, or the current one, before they look for an index in
+or above it, and check the project they find as well. A sensitive folder and a
+network or device path get the refusal an MCP tool call gets
+(`Refusing to operate on sensitive directory: <path>` and its variants),
+followed by one sentence of explanation and no offer of `codegraph init`. The
+other folders get a `refusing to index <path>: …` message; for the filesystem
+root and `$HOME` it is the one they always had. The refusal `sync` gives adds a
+sentence naming `codegraph uninit --force <path>`, with the folder it refused as
+`<path>`, to remove an index an earlier version built there.
+
+An index an earlier version built in such a folder stays as it is: `sync` does
+not update it, and no daemon, watcher or catch-up runs for it. MCP sessions and
+the prompt hook read nothing from it when the folder is a sensitive one; for the
+other folders, sessions answer from it without live services
+([`mcp.md`](mcp.md#daemon--live-watch)).
+`status`, `unlock`, `uninit` and the read commands (`search -p` and the others)
+still accept the folder. Remove the index with
+`codegraph uninit --force <folder>`;
+[After `uninit --force`](#after-uninit---force) says what it leaves behind.
 
 ---
 
@@ -1250,6 +1300,10 @@ upward probe runs on each relevant request and the bounded child scan runs at
 most once every five seconds, allowing an index created after startup to be
 adopted.
 
+A [sensitive folder](mcp.md#sensitive-folders) is never the default project. A
+launch directory that is one is neither walked up from nor scanned below, and
+neither the walk nor the scan adopts one; stderr says why once.
+
 The first call for an explicit path to an **existing** index lazily starts or
 attaches that project's shared daemon, retains one connection for the MCP
 session, and waits for catch-up before returning the tool result. Subsequent
@@ -1264,12 +1318,18 @@ watch events.
 
 The launcher selects a mode in this exact order:
 
-1. `CODEGRAPH_NO_DAEMON=1` is set → **Direct** (foreground, no daemon ever spawned)
-2. No `.codegraph/` directory in the project → **Direct read-only/no-services**
+1. The resolved root is one no index may be built in
+   ([Folders `init`, `index` and `sync` refuse](#folders-init-index-and-sync-refuse))
+   → **no services**: tools answer from an existing index the MCP layer still
+   opens, no daemon is spawned or proxied to, and no watcher or catch-up runs
+   (see [`mcp.md`](mcp.md#daemon--live-watch) for the client roots it can still
+   adopt)
+2. `CODEGRAPH_NO_DAEMON=1` is set → **Direct** (foreground, no daemon ever spawned)
+3. No `.codegraph/` directory in the project → **Direct read-only/no-services**
    for that launch root (an explicit `--path` pins queries but never creates
    index state; a later per-call path to a different existing index may still
    acquire its own lazy shared-daemon services)
-3. Otherwise → **SpawnOrProxy**: spawn a new shared detached daemon, or proxy to one already running
+4. Otherwise → **SpawnOrProxy**: spawn a new shared detached daemon, or proxy to one already running
 
 > `CODEGRAPH_DAEMON_INTERNAL=1` is **internal-only** — it is set automatically on
 > the daemon child process by the spawner. Do not set it yourself.
@@ -1558,9 +1618,13 @@ re-checks the current scope, so an old event cannot re-add a newly excluded
 file. Invalid TOML keeps the last valid runtime scope and reports the error;
 malformed JSON retains the existing tolerant empty-override behavior.
 
-The watcher is also auto-disabled when the resolved project root is the
-filesystem root (`/`) or the current user's home directory (`$HOME`). This
-commonly happens when an IDE or agent (e.g. Kiro) launches `codegraph serve
+The watcher is also auto-disabled when the resolved project root is one no
+index may be built in: the filesystem root (`/`), the current user's home
+directory (`$HOME`) or a folder above it, a Windows drive root as WSL mounts it
+(exactly `/mnt/<letter>`), or a [sensitive folder](mcp.md#sensitive-folders)
+(see
+[Folders `init`, `index` and `sync` refuse](#folders-init-index-and-sync-refuse)).
+This commonly happens when an IDE or agent (e.g. Kiro) launches `codegraph serve
 --mcp` with no `--path` and its working directory resolves to `$HOME`. In that
 case the watcher is disabled and the reason is logged. Clients that advertise
 MCP roots support are asked for `roots/list`; once the server adopts their first
@@ -1574,11 +1638,11 @@ WSL2 `/mnt/` disable).
 Three escape hatches:
 
 - `CODEGRAPH_FORCE_WATCH=1` — override the WSL2 `/mnt/` auto-disable only. Does
-  **not** override the home/root guard or an explicit `CODEGRAPH_NO_WATCH=1`.
+  **not** override the root guard above or an explicit `CODEGRAPH_NO_WATCH=1`.
 - `CODEGRAPH_NO_WATCH=1` (or `serve --no-watch`) — disable watching entirely.
   `--no-watch` and `CODEGRAPH_NO_WATCH=1` are fully equivalent.
-- `--path <project>` — pin to a specific project root, avoiding the home/root
-  guard entirely.
+- `--path <project>` — pin to a specific project root, avoiding the root guard
+  entirely.
 
 ### Environment variable reference
 
@@ -2067,7 +2131,10 @@ character. A prompt that is entirely a host envelope, past leading and trailing
 whitespace, is skipped before index work: a `<task-notification>` task completion
 or an `<agent-message …>` subagent hand-back. A real prompt that mentions either
 tag, or adds a question after the envelope, is not suppressed. If no index is
-found or no query is provided, the hook exits cleanly and silently.
+found or no query is provided, the hook exits cleanly and silently. It is
+silent too when the folder it starts from, or the index it finds above it, is a
+[sensitive folder](mcp.md#sensitive-folders), and it does not look above such a
+folder.
 
 `codegraph install --prompt-hook` writes a `UserPromptSubmit` hook into Claude
 Code's config that calls `codegraph prompt-hook` before each prompt. This is

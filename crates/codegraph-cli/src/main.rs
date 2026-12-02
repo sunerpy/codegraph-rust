@@ -21,6 +21,7 @@ use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::generated_header::detect_generated_file;
 use codegraph_core::logger::{LoggerConfig, init_logger};
 use codegraph_core::node_id::hash_content;
+use codegraph_core::root_guard::{self, Refused, RootRefusal};
 use codegraph_core::types::{Edge, ExtractionResult, FileRecord, Language, Node, NodeKind};
 use codegraph_daemon::{InProcessWriter, READ_ONLY_SESSION_NOTICE, UNPROVEN_RENDEZVOUS_NOTICE};
 use codegraph_extract::{ExtractOptions, detect_language_of};
@@ -1448,7 +1449,8 @@ fn is_agent_message_wrapper(prompt: &str) -> bool {
 /// Input: an explicit `--query`/positional arg (raw-string path) wins; else
 /// stdin is parsed as the `{prompt,cwd}` JSON payload, falling back to treating
 /// the raw stdin as the literal query. Project resolution: payload `.cwd` →
-/// `--path` → cwd. Honors the `CODEGRAPH_NO_PROMPT_HOOK`/`CODEGRAPH_PROMPT_HOOK`
+/// `--path` → cwd; a system or credential folder gets nothing
+/// ([`prompt_hook_project`]). Honors the `CODEGRAPH_NO_PROMPT_HOOK`/`CODEGRAPH_PROMPT_HOOK`
 /// kill-switch. Degradable by contract: every failure path exits 0 silently.
 fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
     if matches!(std::env::var("CODEGRAPH_NO_PROMPT_HOOK"), Ok(v) if v == "1")
@@ -1504,7 +1506,9 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         Some(c) if !c.trim().is_empty() => absolute_path(PathBuf::from(c)),
         _ => absolute_path(path.unwrap_or_else(|| PathBuf::from("."))),
     };
-    let project = resolve_project_path_optional(&start);
+    let Some(project) = prompt_hook_project(&start) else {
+        return Ok(());
+    };
     if !is_initialized(&project) {
         return Ok(());
     }
@@ -1575,6 +1579,39 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Why a path cannot be a project root, if it cannot: one of the shared
+/// guards in `codegraph_core::root_guard`, or a stand-in a test supplies so it
+/// never reads the real `HOME`.
+type RootGuard<'a> = &'a dyn Fn(&Path) -> Option<Refused>;
+
+/// The project the prompt hook reads for a prompt typed in `start`: the
+/// nearest indexed folder at or above it. `None` when `start`, or the folder
+/// found above it, is one CodeGraph never opens as a project (a system folder
+/// itself, a home credential folder or anything below it, on Windows a network
+/// or device path): the hook then injects nothing. A refused `start` is not
+/// walked up from, just as an MCP session started there gets no default
+/// project. `$HOME` and the folders above it are not refused here; the
+/// filesystem root is, as a system folder.
+fn prompt_hook_project(start: &Path) -> Option<PathBuf> {
+    prompt_hook_project_with(
+        start,
+        &root_guard::sensitive_refusal,
+        &resolve_project_path_optional,
+    )
+}
+
+fn prompt_hook_project_with(
+    start: &Path,
+    guard: RootGuard<'_>,
+    resolve: &dyn Fn(&Path) -> PathBuf,
+) -> Option<PathBuf> {
+    if guard(start).is_some() {
+        return None;
+    }
+    let project = resolve(start);
+    guard(&project).is_none().then_some(project)
+}
+
 fn cmd_init(
     path: Option<PathBuf>,
     target: &str,
@@ -1582,12 +1619,16 @@ fn cmd_init(
     diagnostics: DiagnosticArgs,
 ) -> Result<()> {
     let project = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    // A root no index may be built in is refused before its index is looked
+    // at: an index an earlier release built there is not reported as
+    // initialized, no agent config is written there, and on Windows a network
+    // path is refused before anything asks the share.
+    guard_indexable_root(&project)?;
     if explicit_init_observes_readable_current(&project)? {
         println!("Already initialized in {}", project.display());
         println!("Use \"codegraph index\" to re-index or \"codegraph sync\" to update");
         return installer::run_install_local_targets(project, target);
     }
-    guard_indexable_root(&project)?;
     // The rebuild layer creates the current root and its permanent lock under the
     // one outer exclusive lease; pre-creating it here would produce a lockless
     // namespace that acquisition then refuses.
@@ -2052,6 +2093,12 @@ fn cmd_index(
     // An explicit path is the project to rebuild, not a hint to search upward.
     // A bare `codegraph index` keeps the convenient cwd-to-ancestor discovery.
     let allow_ancestor = path.is_none();
+    // The folder named (or the current one) is refused before any index is
+    // looked for in or above it, as `init` refuses it; the project found is
+    // checked again below.
+    guard_indexable_root(&absolute_path(
+        path.as_deref().unwrap_or_else(|| Path::new(".")),
+    ))?;
     let project = resolve_required_rebuild_project(path, allow_ancestor)?;
     guard_indexable_root(&project)?;
     let paths = index_paths(&project)?;
@@ -2081,12 +2128,41 @@ fn cmd_index(
     Ok(())
 }
 
-fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> Result<()> {
+/// The project `sync` updates: the nearest index at or above the folder named,
+/// or the current one. As `index` does, `sync` refuses that folder before it
+/// looks for an index in or above it, and then the project it finds, with
+/// [`guard_indexable_root`]'s guard and [`sync_refusal_message`]'s words, so
+/// it never opens the database of, or writes anything in, a folder no index
+/// may be built in.
+fn sync_project(path: Option<PathBuf>) -> Result<PathBuf> {
     // Sync must discover authenticated Outdated/Building state so its Store gate
     // can migrate it under one retained exclusive lease. Uninitialized remains
     // discoverable only to reach the typed under-lease rejection; it is never
     // authorized to sync or recreate residue.
-    let project = resolve_required_rebuild_project(path, true)?;
+    sync_project_with(path, &root_guard::indexable_root_refusal, &|path| {
+        resolve_required_rebuild_project(path, true)
+    })
+}
+
+fn sync_project_with(
+    path: Option<PathBuf>,
+    guard: RootGuard<'_>,
+    resolve: &dyn Fn(Option<PathBuf>) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    let refuse = |root: &Path| match guard(root) {
+        Some(refused) => Err(anyhow!("{}", sync_refusal_message(root, &refused))),
+        None => Ok(()),
+    };
+    refuse(&absolute_path(
+        path.as_deref().unwrap_or_else(|| Path::new(".")),
+    ))?;
+    let project = resolve(path)?;
+    refuse(&project)?;
+    Ok(project)
+}
+
+fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> Result<()> {
+    let project = sync_project(path)?;
     let paths = index_paths(&project)?;
     if let Some(reason) = owner_mismatch_only_reason(&paths) {
         bail!("{}", owner_mismatch_recovery_error(&project, &reason));
@@ -3250,6 +3326,33 @@ fn emit_serve_startup_debug(
     );
 }
 
+/// The default project `serve --mcp` starts with, from its launch folder
+/// `search_from` and the stdio resolver's `resolution` of it: the root the
+/// resolver found (a usable ancestor, or exactly one indexed sub-project).
+/// A launch folder the root guard refused is kept as given: the MCP layer
+/// refuses it again and the session has no default project, so no ancestor
+/// is walked up to and nothing at or above the folder is probed. Otherwise
+/// `lifecycle` walks up for an interrupted or outdated index, which the
+/// resolver does not count as usable; a refused root it lands on is refused
+/// again where the session starts.
+fn serve_default_root(
+    search_from: &Path,
+    resolution: &codegraph_mcp::ServerRootResolution,
+    lifecycle: impl FnOnce(&Path) -> PathBuf,
+) -> PathBuf {
+    if let Some(root) = &resolution.root {
+        return root.clone();
+    }
+    let launch_folder_refused = resolution
+        .refusal
+        .as_ref()
+        .is_some_and(|refused| refused.spelled == resolution.search_from);
+    if launch_folder_refused {
+        return search_from.to_path_buf();
+    }
+    lifecycle(search_from)
+}
+
 fn cmd_serve(
     path: Option<PathBuf>,
     mcp: bool,
@@ -3273,12 +3376,8 @@ fn cmd_serve(
     }
     let explicit_path = path.is_some();
     let search_from = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
-    // Preserve the existing lifecycle-root fallback for interrupted/outdated
-    // indexes, but prefer the shared stdio resolver when it finds a usable
-    // ancestor or exactly one indexed child workspace project.
-    let lifecycle_root = resolve_project_path_optional(&search_from);
     let resolution = codegraph_mcp::resolve_server_root(&search_from, true);
-    let project_root = resolution.root.clone().unwrap_or(lifecycle_root);
+    let project_root = serve_default_root(&search_from, &resolution, resolve_project_path_optional);
     if resolution.via_subproject_scan {
         let relative = project_root
             .strip_prefix(&resolution.search_from)
@@ -3294,10 +3393,13 @@ fn cmd_serve(
         // Stop-the-bleed home guard: an IDE (e.g. Kiro) launches `serve --mcp`
         // with CWD=$HOME, which would otherwise spawn a daemon and run a
         // home-wide catch-up sync that pegs a CPU indexing the entire home
-        // tree. When the resolved root is too broad ($HOME or filesystem root),
-        // serve tools off any existing index but run NO daemon, watcher, or
-        // catch-up. A real project nested under $HOME is unaffected.
-        if let Some(reason) = codegraph_watch::too_broad_root_reason(&project_root) {
+        // tree. When the resolved root is one no background service may run
+        // against ($HOME, the filesystem root, a folder above $HOME, a WSL
+        // drive root, a system or credential folder), serve tools off any
+        // existing index the MCP layer still opens, but run NO daemon,
+        // watcher, or catch-up, and attach to no daemon already serving it.
+        // A real project nested under $HOME is unaffected.
+        if let Some(reason) = codegraph_watch::live_services_refusal_reason(&project_root) {
             tracing::info!(
                 %reason,
                 "no project root; tools still answer off an existing index if present"
@@ -3350,7 +3452,7 @@ fn cmd_serve(
 /// Register THIS process in the global PID-keyed MCP registry and return the
 /// guard that removes the entry when serving ends (stdin EOF is the ordinary
 /// shutdown path). Registered from all THREE foreground stdio exits — `Direct`,
-/// `SpawnOrProxy`, and the too-broad-root guard's `serve_direct_no_services` —
+/// `SpawnOrProxy`, and the refused-root guard's `serve_direct_no_services` —
 /// the processes a user sees in their process list, and never from `BeDaemon`,
 /// which already holds the per-project `daemon.pid` lock and would otherwise be
 /// counted twice.
@@ -3431,6 +3533,15 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
     let addr_key = addr.to_string();
 
     let (project, mode) = match path {
+        // A folder the root guard refuses is pinned as given: the server says
+        // so once at startup and refuses it on every call. Nothing walks up
+        // from it or asks the file system about it first, so an index above
+        // it is not served and a network path is not touched.
+        Some(raw)
+            if codegraph_core::root_guard::sensitive_refusal(&absolute_path(&raw)).is_some() =>
+        {
+            (Some(absolute_path(raw)), HttpMode::Pinned)
+        }
         Some(raw) => {
             let project = resolve_project_path_optional(&absolute_path(raw));
             let db = db_path(&project)?;
@@ -4401,10 +4512,12 @@ fn serve_direct(
 ) -> Result<()> {
     let run_services = should_run_serve_services(explicit_path, project_root);
     // The watcher and the catch-up run with the writer slot (see
-    // `start_direct_writer`). Both are skipped for a too-broad root ($HOME /
-    // filesystem root), which gets no writer slot either, and for a bare serve
-    // from an unindexed cwd, so the cwd is never self-indexed (keeps it
-    // adoptable via roots/list).
+    // `start_direct_writer`). Both are skipped for a root no background
+    // service may run against ($HOME, the filesystem root, a folder above
+    // $HOME, a system or credential folder), which gets no writer slot either
+    // — `sync_project_once` at $HOME walks the entire home tree and pegs a CPU
+    // at 99% — and for a bare serve from an unindexed cwd, so the cwd is never
+    // self-indexed (keeps it adoptable via roots/list).
     let writer = if run_services && should_run_daemon_services(project_root) {
         match codegraph_daemon::try_acquire_writer_lock(project_root, "direct")? {
             codegraph_daemon::WriterAcquireResult::Acquired(guard) => {
@@ -4420,7 +4533,7 @@ fn serve_direct(
     } else {
         None
     };
-    // A too-broad root still asks for its watcher, which Layer A
+    // A refused root still asks for its watcher, which Layer A
     // (`watch_disabled_reason`) refuses, saying why.
     let _watcher = (run_services && writer.is_none())
         .then(|| start_direct_watcher(project_root, no_watch, None));
@@ -4463,12 +4576,13 @@ fn start_direct_writer(
         })
     };
     // Watcher startup stays here (pre-handshake). Layer A
-    // (`watch_disabled_reason`) already refuses to walk HOME / the filesystem
-    // root, so a home-rooted launch never exhausts inotify. Restarting the
-    // watcher against a project root adopted later from the `initialize` roots
-    // (Layer B) would require McpServer to own the watcher lifecycle across
-    // crates; it is deferred — the adopted root still serves tools and is
-    // reconciled by the background catch-up sync, just without a live watch.
+    // (`watch_disabled_reason`) already refuses to walk HOME, the filesystem
+    // root or any other refused root, so a home-rooted launch never exhausts
+    // inotify. Restarting the watcher against a project root adopted later
+    // from the `initialize` roots (Layer B) would require McpServer to own the
+    // watcher lifecycle across crates; it is deferred — the adopted root still
+    // serves tools and is reconciled by the background catch-up sync, just
+    // without a live watch.
     let watcher = Arc::new(std::sync::Mutex::new(start_direct_watcher(
         project_root,
         no_watch,
@@ -4530,9 +4644,10 @@ fn explicit_project_services(no_watch: bool) -> Option<codegraph_mcp::ProjectSer
 }
 
 /// Serves MCP tools off any existing index WITHOUT starting the watcher,
-/// daemon, or catch-up sync. Used when the resolved root is too broad
-/// ($HOME / filesystem root), where background services would index the whole
-/// home tree.
+/// daemon, or catch-up sync. Used when the resolved root is one no background
+/// service may run against: $HOME or the filesystem root, where background
+/// services would index the whole home tree, a folder above $HOME, a WSL
+/// drive root, or a system or credential folder.
 fn serve_direct_no_services(
     project: Option<PathBuf>,
     _project_root: &Path,
@@ -4555,10 +4670,10 @@ fn serve_direct_no_services(
             reader,
         } => serve_adopted_project(reader, stdout, project_root, no_watch),
         // MCP 2026-07-28: the rmcp handler answers the session, still with no
-        // daemon, watcher or catch-up for the broad root.
+        // daemon, watcher or catch-up for the refused root.
         RunUntilAdoption::Inline { first_line, reader } => server
             .serve_inline(first_line, reader, stdout)
-            .context("serving an MCP 2026-07-28 session at a too-broad root"),
+            .context("serving an MCP 2026-07-28 session at a root without live services"),
     }
 }
 
@@ -4679,21 +4794,81 @@ fn start_daemon_for_adopted_root(project_root: &Path, no_watch: bool) -> Option<
 }
 
 /// Whether daemon-style background services (detached daemon, file watcher,
-/// catch-up sync) may run against `root`. Returns `false` for a too-broad root
-/// ($HOME or the filesystem root); shares the decision with the watcher guard
-/// via `codegraph_watch::too_broad_root_reason`.
+/// catch-up sync) may run against `root`. Returns `false` for a root no index
+/// may be built in ($HOME, the filesystem root, a folder above $HOME, a WSL
+/// drive root, a system or credential folder); shares the decision with the
+/// watcher guard and the daemon via
+/// `codegraph_watch::live_services_refusal_reason`.
 fn should_run_daemon_services(root: &Path) -> bool {
-    codegraph_watch::too_broad_root_reason(root).is_none()
+    codegraph_watch::live_services_refusal_reason(root).is_none()
 }
 
+/// Refuses a root no index may be built in, for `init`, `index`,
+/// `install --init` and `sync`: everything
+/// `codegraph_core::root_guard::indexable_root_refusal` refuses, which is the
+/// filesystem root, `$HOME` and every folder above it, a Windows drive root
+/// under WSL, a system folder itself, a home credential folder or anything
+/// below it, and on Windows a network or device path. There is no override.
+/// `sync` ([`sync_project`]) refuses the same roots and adds how to remove an
+/// index an earlier version built there ([`sync_refusal_message`]).
 fn guard_indexable_root(root: &Path) -> Result<()> {
-    if let Some(reason) = codegraph_watch::too_broad_root_reason(root) {
-        bail!(
-            "refusing to index {}: {reason}. Run `codegraph init`/`index` inside a specific project directory instead.",
-            root.display()
-        );
+    guard_indexable_root_with(root, &root_guard::indexable_root_refusal)
+}
+
+fn guard_indexable_root_with(root: &Path, guard: RootGuard<'_>) -> Result<()> {
+    match guard(root) {
+        Some(refused) => bail!("{}", index_refusal_message(root, &refused)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The error `init` and `index` give for a refused root. The filesystem root
+/// and `$HOME` keep the words they always had. A system or credential folder
+/// and a network path get the refusal an MCP tool call gets for them, which
+/// does not offer `codegraph init`.
+fn index_refusal_message(root: &Path, refused: &Refused) -> String {
+    let refusal = codegraph_mcp::refusal_message(refused);
+    let it_is = |what: &str| match &refused.resolved {
+        Some(resolved) => format!("it is {what} (resolves to {})", resolved.display()),
+        None => format!("it is {what}"),
+    };
+    let reason = match refused.kind {
+        RootRefusal::SensitiveHome => {
+            return format!(
+                "{refusal}. CodeGraph never indexes a credential or configuration folder in the home directory, or anything inside one."
+            );
+        }
+        RootRefusal::SensitiveSystem => {
+            return format!(
+                "{refusal}. CodeGraph never indexes a system folder itself; index a project folder inside it instead."
+            );
+        }
+        RootRefusal::NetworkPath => {
+            return format!(
+                "{refusal}. Keep the project on a local drive; for a project inside WSL, run CodeGraph inside WSL."
+            );
+        }
+        RootRefusal::FilesystemRoot => codegraph_watch::too_broad_root_reason(root)
+            .unwrap_or_else(|| it_is("the filesystem root")),
+        RootRefusal::HomeDirectory => codegraph_watch::too_broad_root_reason(root)
+            .unwrap_or_else(|| it_is("the home directory")),
+        RootRefusal::HomeAncestor => it_is("a folder above the home directory"),
+        RootRefusal::WslDriveRoot => it_is("a Windows drive root that WSL mounts"),
+    };
+    format!(
+        "refusing to index {}: {reason}. Run `codegraph init`/`index` inside a specific project directory instead.",
+        root.display()
+    )
+}
+
+/// The error `sync` gives for a refused root: the one `index` gives, then how
+/// to remove an index an earlier version built in that root.
+fn sync_refusal_message(root: &Path, refused: &Refused) -> String {
+    format!(
+        "{} If an earlier version built an index there, remove it with `codegraph uninit --force {}`.",
+        index_refusal_message(root, refused),
+        root.display()
+    )
 }
 
 /// Spawn a ONE-SHOT background catch-up sync that absorbs edits made while the
@@ -5529,11 +5704,69 @@ pub fn select_serve_mode(
 mod serve_mode_tests {
     use super::{
         ColdStartAction, ServeMode, cold_start_action, debug_enabled, effective_log_level,
-        emit_serve_startup_debug, guard_indexable_root, select_serve_mode,
+        emit_serve_startup_debug, guard_indexable_root, select_serve_mode, serve_default_root,
         should_run_daemon_services, should_run_serve_services,
     };
     use crate::test_env::env_guard;
-    use std::path::Path;
+    use codegraph_core::root_guard::{Refused, RootRefusal};
+    use codegraph_mcp::ServerRootResolution;
+    use std::path::{Path, PathBuf};
+
+    /// A resolution of `search_from` that found no root, refused as
+    /// `refused` (spelled as given) when that is `Some`.
+    fn unresolved(
+        search_from: &Path,
+        refused: Option<(&Path, RootRefusal)>,
+    ) -> ServerRootResolution {
+        ServerRootResolution {
+            search_from: search_from.to_path_buf(),
+            root: None,
+            via_subproject_scan: false,
+            candidates: Vec::new(),
+            scan_truncated: false,
+            refusal: refused.map(|(spelled, kind)| Refused {
+                kind,
+                spelled: spelled.to_path_buf(),
+                resolved: None,
+            }),
+        }
+    }
+
+    /// A refused launch folder is kept as given and never walked up from, so
+    /// an index above it is not adopted and the folder is not probed. A
+    /// refused root found above an ordinary folder, or no root at all, keeps
+    /// the walk up for an interrupted or outdated index.
+    #[test]
+    fn a_refused_launch_folder_is_kept_as_given_and_never_walked_up_from() {
+        let refused = Path::new("/home/u/.config/tool");
+        for kind in [RootRefusal::SensitiveHome, RootRefusal::NetworkPath] {
+            let resolution = unresolved(refused, Some((refused, kind)));
+            let root = serve_default_root(refused, &resolution, |_| {
+                panic!("walked up from a refused launch folder")
+            });
+            assert_eq!(root, refused);
+        }
+        let ordinary = Path::new("/srv/project/sub");
+        let landed = unresolved(
+            ordinary,
+            Some((Path::new("/"), RootRefusal::FilesystemRoot)),
+        );
+        assert_eq!(
+            serve_default_root(ordinary, &landed, |_| PathBuf::from("/")),
+            PathBuf::from("/")
+        );
+        let none = unresolved(ordinary, None);
+        assert_eq!(
+            serve_default_root(ordinary, &none, |start| start.join("lifecycle")),
+            ordinary.join("lifecycle")
+        );
+        let mut found = unresolved(ordinary, None);
+        found.root = Some(PathBuf::from("/srv/project"));
+        assert_eq!(
+            serve_default_root(ordinary, &found, |_| panic!("walked up past a found root")),
+            PathBuf::from("/srv/project")
+        );
+    }
 
     #[test]
     fn debug_enabled_honors_truthy_values_only() {
@@ -5664,6 +5897,24 @@ mod serve_mode_tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Daemon services use the shared guard, not only the too-broad check: a
+    /// folder it refuses whatever `HOME` is (a system folder on Unix, a UNC
+    /// path on Windows) gets none. `HOME` is not changed.
+    #[test]
+    fn daemon_services_are_refused_where_the_shared_guard_refuses() {
+        // Taken so no other test changes `HOME` underneath this one.
+        let _env = env_guard();
+        let refused = if cfg!(windows) {
+            r"\\127.0.0.1\cg-no-such-share\cg-unc-probe"
+        } else {
+            "/proc"
+        };
+        assert!(
+            !should_run_daemon_services(Path::new(refused)),
+            "{refused} must get no daemon, watcher or catch-up"
+        );
+    }
+
     #[test]
     fn guard_indexable_root_rejects_home_and_root_allows_nested_project() {
         let mut env = env_guard();
@@ -5704,6 +5955,275 @@ mod serve_mode_tests {
             emit_serve_startup_debug(&root, false, true, &mode);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod root_refusal_tests {
+    use super::{
+        Refused, RootRefusal, absolute_path, guard_indexable_root, guard_indexable_root_with,
+        index_refusal_message, prompt_hook_project, prompt_hook_project_with, sync_project,
+        sync_project_with,
+    };
+    use crate::test_env::env_guard;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    const INSTEAD: &str =
+        "Run `codegraph init`/`index` inside a specific project directory instead.";
+
+    fn refused(kind: RootRefusal, spelled: &str, resolved: Option<&str>) -> Refused {
+        Refused {
+            kind,
+            spelled: PathBuf::from(spelled),
+            resolved: resolved.map(PathBuf::from),
+        }
+    }
+
+    /// A folder the shared guards refuse whatever `HOME` is: a system folder
+    /// on Unix, a UNC path on Windows.
+    fn refused_anywhere() -> &'static Path {
+        Path::new(if cfg!(windows) {
+            r"\\127.0.0.1\cg-no-such-share\cg-unc-probe"
+        } else {
+            "/proc"
+        })
+    }
+
+    /// A sensitive folder and a network path get the refusal an MCP tool call
+    /// gets, and are not offered `codegraph init`.
+    #[test]
+    fn init_and_index_give_a_sensitive_folder_the_mcp_refusal() {
+        let cases = [
+            (
+                refused(RootRefusal::SensitiveHome, "/home/u/.ssh", None),
+                "Refusing to operate on sensitive directory: /home/u/.ssh. ",
+            ),
+            (
+                refused(
+                    RootRefusal::SensitiveHome,
+                    "/links/keys",
+                    Some("/home/u/.ssh"),
+                ),
+                "Refusing to operate on sensitive directory: /links/keys (resolves to /home/u/.ssh). ",
+            ),
+            (
+                refused(RootRefusal::SensitiveSystem, "/etc", None),
+                "Refusing to operate on sensitive system directory: /etc. ",
+            ),
+            (
+                refused(
+                    RootRefusal::NetworkPath,
+                    "Z:/proj",
+                    Some("//server/share/proj"),
+                ),
+                "Refusing to operate on a network or device path: Z:/proj (resolves to //server/share/proj). ",
+            ),
+        ];
+        for (refused, starts) in cases {
+            let message = index_refusal_message(&refused.spelled, &refused);
+            assert!(message.starts_with(starts), "{message}");
+            assert!(
+                message.starts_with(&codegraph_mcp::refusal_message(&refused)),
+                "{message}"
+            );
+            assert!(!message.contains("codegraph init"), "{message}");
+        }
+    }
+
+    #[test]
+    fn init_and_index_name_a_folder_above_home_and_a_wsl_drive_root() {
+        let cases = [
+            (
+                refused(RootRefusal::HomeAncestor, "/home", None),
+                "/home",
+                "it is a folder above the home directory",
+            ),
+            (
+                refused(RootRefusal::HomeAncestor, "/links/up", Some("/home")),
+                "/links/up",
+                "it is a folder above the home directory (resolves to /home)",
+            ),
+            (
+                refused(RootRefusal::WslDriveRoot, "/mnt/c", None),
+                "/mnt/c",
+                "it is a Windows drive root that WSL mounts",
+            ),
+        ];
+        for (refused, root, reason) in cases {
+            assert_eq!(
+                index_refusal_message(Path::new(root), &refused),
+                format!("refusing to index {root}: {reason}. {INSTEAD}")
+            );
+        }
+    }
+
+    /// The filesystem root keeps the words `init` always gave it.
+    #[test]
+    fn init_and_index_keep_the_filesystem_root_words() {
+        // Taken so no other test changes `HOME` underneath this one.
+        let _env = env_guard();
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let reason =
+            codegraph_watch::too_broad_root_reason(root).expect("the filesystem root is too broad");
+        let refused = refused(RootRefusal::FilesystemRoot, &root.to_string_lossy(), None);
+        assert_eq!(
+            index_refusal_message(root, &refused),
+            format!("refusing to index {}: {reason}. {INSTEAD}", root.display())
+        );
+    }
+
+    #[test]
+    fn init_and_index_refuse_what_the_guard_refuses() {
+        let project = Path::new("/work/project");
+        let guard = |path: &Path| {
+            (path == project).then(|| refused(RootRefusal::HomeAncestor, "/work/project", None))
+        };
+        let error = guard_indexable_root_with(project, &guard)
+            .expect_err("a refused root must fail")
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "refusing to index /work/project: it is a folder above the home directory. {INSTEAD}"
+            )
+        );
+        assert!(guard_indexable_root_with(&project.join("app"), &guard).is_ok());
+    }
+
+    /// `init`, `index` and `install --init` use the shared guard, not only the
+    /// too-broad check. `HOME` is not changed.
+    #[test]
+    fn init_and_index_use_the_shared_guard() {
+        // Taken so no other test changes `HOME` underneath this one.
+        let _env = env_guard();
+        let error = guard_indexable_root(refused_anywhere())
+            .expect_err("the shared guard refuses this folder")
+            .to_string();
+        let expected = if cfg!(windows) {
+            "Refusing to operate on a network or device path"
+        } else {
+            "Refusing to operate on sensitive system directory"
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+
+    /// `sync` refuses the folder it is given, or the current one, before it
+    /// looks for an index, then the project it finds, in the words `index`
+    /// uses followed by how to remove an index in the refused folder.
+    #[test]
+    fn sync_refuses_what_the_guard_refuses_before_and_after_it_looks() {
+        // Spelled as `sync` spells them, so the messages compare as text.
+        let found = absolute_path(std::env::temp_dir().join("cg-sync-guard").join("project"));
+        let start = found.join("src");
+        let looked_from = RefCell::new(Vec::new());
+        let resolve = |path: Option<PathBuf>| -> anyhow::Result<PathBuf> {
+            looked_from.borrow_mut().push(path);
+            Ok(found.clone())
+        };
+        let refusing = |refused_path: PathBuf| {
+            move |path: &Path| {
+                (path == refused_path).then(|| {
+                    refused(
+                        RootRefusal::SensitiveHome,
+                        &refused_path.to_string_lossy(),
+                        None,
+                    )
+                })
+            }
+        };
+        let sync = |path: Option<&Path>, refused_path: &Path| {
+            sync_project_with(
+                path.map(Path::to_path_buf),
+                &refusing(refused_path.to_path_buf()),
+                &resolve,
+            )
+        };
+        let words = |root: &Path| {
+            let refused = refused(RootRefusal::SensitiveHome, &root.to_string_lossy(), None);
+            format!(
+                "{} If an earlier version built an index there, remove it with `codegraph uninit --force {}`.",
+                index_refusal_message(root, &refused),
+                root.display()
+            )
+        };
+
+        // The folder named is refused before any index is looked for.
+        let error = sync(Some(&start), &start).expect_err("a refused folder must fail");
+        assert_eq!(error.to_string(), words(&start));
+        // So is the current folder of a bare `sync`.
+        let cwd = absolute_path(std::env::current_dir().unwrap());
+        let error = sync(None, &cwd).expect_err("a refused current folder must fail");
+        assert_eq!(error.to_string(), words(&cwd));
+        assert!(
+            looked_from.borrow().is_empty(),
+            "a refused folder was looked in"
+        );
+        // The project found above an accepted folder is refused too.
+        let error = sync(Some(&start), &found).expect_err("a refused project must fail");
+        assert_eq!(error.to_string(), words(&found));
+        // Otherwise sync updates the project found.
+        let project = sync(None, Path::new("/elsewhere")).expect("an accepted project");
+        assert_eq!(project, found);
+        assert_eq!(*looked_from.borrow(), [Some(start.clone()), None]);
+    }
+
+    /// `sync` uses the shared guard. `HOME` is not changed.
+    #[test]
+    fn sync_uses_the_shared_guard() {
+        // Taken so no other test changes `HOME` underneath this one.
+        let _env = env_guard();
+        let error = sync_project(Some(refused_anywhere().to_path_buf()))
+            .expect_err("the shared guard refuses this folder")
+            .to_string();
+        let expected = if cfg!(windows) {
+            "Refusing to operate on a network or device path"
+        } else {
+            "Refusing to operate on sensitive system directory"
+        };
+        assert!(error.starts_with(expected), "{error}");
+        let cleanup = format!(
+            "`codegraph uninit --force {}`.",
+            absolute_path(refused_anywhere()).display()
+        );
+        assert!(error.ends_with(&cleanup), "{error}");
+    }
+
+    #[test]
+    fn the_prompt_hook_reads_no_project_the_guard_refuses() {
+        let start = Path::new("/work/project/src");
+        let above = PathBuf::from("/work/project");
+        let resolved = RefCell::new(Vec::new());
+        let resolve = |path: &Path| {
+            resolved.borrow_mut().push(path.to_path_buf());
+            above.clone()
+        };
+        let refusing = |refused_path: &'static str| {
+            move |path: &Path| {
+                (path == Path::new(refused_path))
+                    .then(|| refused(RootRefusal::SensitiveHome, refused_path, None))
+            }
+        };
+
+        // A refused start is not walked up from.
+        let from_start = prompt_hook_project_with(start, &refusing("/work/project/src"), &resolve);
+        assert_eq!(from_start, None);
+        assert!(resolved.borrow().is_empty(), "a refused start was resolved");
+        // The folder found above an accepted start is checked too.
+        let from_above = prompt_hook_project_with(start, &refusing("/work/project"), &resolve);
+        assert_eq!(from_above, None);
+        // Otherwise the hook reads the folder found.
+        let read = prompt_hook_project_with(start, &refusing("/elsewhere"), &resolve);
+        assert_eq!(read, Some(above.clone()));
+        assert_eq!(*resolved.borrow(), [start, start].map(Path::to_path_buf));
+    }
+
+    /// The prompt hook uses the shared guard. `HOME` is not changed.
+    #[test]
+    fn the_prompt_hook_uses_the_shared_guard() {
+        // Taken so no other test changes `HOME` underneath this one.
+        let _env = env_guard();
+        assert_eq!(prompt_hook_project(refused_anywhere()), None);
     }
 }
 
@@ -9101,10 +9621,17 @@ fn cmd_ui(
         },
     };
     let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    // A folder the root guard refuses is refused as given, before anything
+    // is probed or walked up from: an index above it is not shown for it,
+    // and a network path is not touched.
+    if let Some(refused) = codegraph_core::root_guard::sensitive_refusal(&start) {
+        ui_refusal(codegraph_mcp::refusal_message(&refused));
+    }
     let indexed = codegraph_ui::find_indexed_root(&start);
     let project = indexed.clone().unwrap_or_else(|| start.clone());
     // The same sensitive-directory refusal the MCP entry points use, before
-    // anything opens: `codegraph ui /etc` is turned away here.
+    // anything opens: `codegraph ui /etc` is turned away here, and so is an
+    // index found above an ordinary folder in a refused one.
     if let Err(reason) = codegraph_ui::security::validate_project_path(&project) {
         ui_refusal(reason);
     }

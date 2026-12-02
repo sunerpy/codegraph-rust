@@ -179,22 +179,42 @@ pub fn attach_project_daemon_passive(project_root: &Path) -> Result<ProjectDaemo
     connect_project_daemon_bounded(project_root)
 }
 
-/// Resolve `project_root` to its index's project and refuse an unindexed or
-/// too-broad root before any process or sync action, so no live-service path
-/// ever creates `.codegraph`.
+/// Resolve `project_root` to its index's project and refuse an unindexed root,
+/// or one no background service may run against, before any process or sync
+/// action, so no live-service path ever creates `.codegraph`.
 fn live_service_root(project_root: &Path) -> Result<PathBuf> {
+    live_service_root_with(project_root, codegraph_watch::live_services_refusal_reason)
+}
+
+/// [`live_service_root`] with the root guard given: `refusal` says why no
+/// background service may run against a root, if none may.
+fn live_service_root_with(
+    project_root: &Path,
+    refusal: fn(&Path) -> Option<String>,
+) -> Result<PathBuf> {
+    // Judged before the index is resolved: a refused root is not probed, and
+    // is not told to run `codegraph init`, which refuses it too. The guard
+    // compares the real path as well, which is the project `resolve` yields.
+    if let Some(reason) = refusal(project_root) {
+        bail!(
+            "refusing live services for {}: {reason}",
+            project_root.display()
+        );
+    }
     let paths = IndexPaths::resolve(project_root, std::env::var("CODEGRAPH_DIR").ok().as_deref())?;
     let project_root = paths.project().to_path_buf();
+    // Judged again on the project every service runs against, in case the
+    // spelling given resolved to a folder the first check did not see.
+    if let Some(reason) = refusal(&project_root) {
+        bail!(
+            "refusing live services for {}: {reason}",
+            project_root.display()
+        );
+    }
     if !paths.current_root().is_dir() || !paths.current_db().is_file() {
         bail!(
             "refusing live services for unindexed project {}; run `codegraph init {}` first",
             project_root.display(),
-            project_root.display()
-        );
-    }
-    if let Some(reason) = codegraph_watch::too_broad_root_reason(&project_root) {
-        bail!(
-            "refusing live services for {}: {reason}",
             project_root.display()
         );
     }
@@ -415,6 +435,112 @@ mod tests {
         assert!(error.to_string().contains("unindexed project"));
         assert!(!root.join(".codegraph").exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A root the guard refuses gets no live services, indexed or not, and
+    /// is not told to run `codegraph init`.
+    #[test]
+    fn a_refused_root_is_refused_before_its_index_is_looked_at() {
+        let fresh = |label: &str| {
+            let root = std::env::temp_dir().join(format!(
+                "codegraph-project-service-refused-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            root
+        };
+        let refuse = |_: &Path| Some("refused for this test".to_string());
+        let indexed = fresh("indexed");
+        let paths = IndexPaths::resolve(&indexed, None).unwrap();
+        std::fs::create_dir_all(paths.current_root()).unwrap();
+        std::fs::write(paths.current_db(), b"").unwrap();
+        let bare = fresh("bare");
+
+        for root in [&indexed, &bare] {
+            let message = format!(
+                "{:#}",
+                live_service_root_with(root, refuse).expect_err("a refused root must fail")
+            );
+            assert!(
+                message.contains("refusing live services")
+                    && message.contains("refused for this test")
+                    && !message.contains("codegraph init"),
+                "unexpected error for {}: {message}",
+                root.display()
+            );
+        }
+        assert!(!bare.join(".codegraph").exists());
+        assert_eq!(
+            live_service_root_with(&indexed, |_| None).unwrap(),
+            paths.project(),
+            "an indexed root the guard lets through is served"
+        );
+        let _ = std::fs::remove_dir_all(indexed);
+        let _ = std::fs::remove_dir_all(bare);
+    }
+
+    /// The project the index resolves to is judged as well: a spelling the
+    /// guard lets through, here a link, gets no live services when the folder
+    /// it names is refused.
+    #[cfg(unix)]
+    #[test]
+    fn the_project_the_index_resolves_to_is_judged_too() {
+        const REFUSED: &str = "cg-live-refused-project";
+        fn refuse_the_folder(path: &Path) -> Option<String> {
+            (path.file_name() == Some(std::ffi::OsStr::new(REFUSED)))
+                .then(|| "refused for this test".to_string())
+        }
+        let base = std::env::temp_dir().join(format!(
+            "codegraph-project-service-resolved-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = base.join(REFUSED);
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = IndexPaths::resolve(&project, None).unwrap();
+        std::fs::create_dir_all(paths.current_root()).unwrap();
+        std::fs::write(paths.current_db(), b"").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+
+        let outcome = live_service_root_with(&link, refuse_the_folder);
+        let _ = std::fs::remove_dir_all(&base);
+        let message = format!(
+            "{:#}",
+            outcome.expect_err("the folder the link names must be refused")
+        );
+        assert!(
+            message.contains("refusing live services")
+                && message.contains("refused for this test")
+                && !message.contains("codegraph init"),
+            "unexpected error: {message}"
+        );
+    }
+
+    /// Live services use the shared guard: a folder it refuses whatever
+    /// `HOME` is (a system folder on Unix, a UNC path on Windows) is refused
+    /// as such, not as an unindexed project.
+    #[test]
+    fn live_services_use_the_shared_guard() {
+        let refused = if cfg!(windows) {
+            r"\\127.0.0.1\cg-no-such-share\cg-unc-probe"
+        } else {
+            "/proc"
+        };
+        let error = live_service_root(Path::new(refused)).expect_err("must be refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with("refusing live services for")
+                && !message.contains("codegraph init"),
+            "unexpected error: {message}"
+        );
     }
 
     #[cfg(unix)]

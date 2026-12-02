@@ -16,6 +16,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use codegraph_core::root_guard::{self, Refused};
+
 /// Host names that mean "this machine", stored without IPv6 brackets.
 const LOOPBACK_HOSTNAMES: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
@@ -216,59 +218,27 @@ impl std::fmt::Display for PathRefusal {
 
 impl std::error::Error for PathRefusal {}
 
-/// Sensitive system directories a viewer must never serve from, as upstream's
-/// `validateProjectPath` lists them.
-const SENSITIVE_PATHS: [&str; 18] = [
-    "/",
-    "/etc",
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/var",
-    "/tmp",
-    "/dev",
-    "/proc",
-    "/sys",
-    "/root",
-    "/boot",
-    "/lib",
-    "/lib64",
-    "/opt",
-    "c:\\",
-    "c:\\windows",
-    "c:\\windows\\system32",
-];
+/// Which folders the viewer refuses as a root; handed in so a test can answer.
+type Guard = fn(&Path) -> Option<Refused>;
 
-/// Home subdirectories that hold credentials.
-const SENSITIVE_HOME_DIRS: [&str; 4] = [".ssh", ".gnupg", ".aws", ".config"];
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+/// Upstream `validateProjectPath`: `Err` when the root is, or is inside, a
+/// folder CodeGraph never opens as a project, or is not an accessible
+/// directory. The first half is the guard the MCP entry points use
+/// ([`root_guard::sensitive_refusal`]), and the refusal is in their words: a
+/// system folder itself, or a credential folder in the home directory or
+/// anything below it, whether the path names it directly, through a link, under
+/// a `\\?\` prefix or in another case where the file system ignores case; and on
+/// Windows a network or device path, refused before anything asks the share.
+pub fn validate_project_path(root: &Path) -> Result<(), PathRefusal> {
+    validate_project_path_with(root, root_guard::sensitive_refusal)
 }
 
-/// Upstream `validateProjectPath`: `Err` when the root is a sensitive system or
-/// credential directory, or is not an accessible directory.
-pub fn validate_project_path(root: &Path) -> Result<(), PathRefusal> {
+fn validate_project_path_with(root: &Path, guard: Guard) -> Result<(), PathRefusal> {
+    if let Some(refused) = guard(root) {
+        return Err(PathRefusal(codegraph_mcp::refusal_message(&refused)));
+    }
     let resolved = absolute_lexical(root);
     let shown = resolved.display().to_string();
-    let lower = shown.to_lowercase();
-    if SENSITIVE_PATHS.contains(&shown.as_str()) || SENSITIVE_PATHS.contains(&lower.as_str()) {
-        return Err(PathRefusal(format!(
-            "Refusing to operate on sensitive system directory: {shown}"
-        )));
-    }
-    if let Some(home) = home_dir() {
-        for dir in SENSITIVE_HOME_DIRS {
-            let sensitive = home.join(dir);
-            if resolved == sensitive || resolved.starts_with(&sensitive) {
-                return Err(PathRefusal(format!(
-                    "Refusing to operate on sensitive directory: {shown}"
-                )));
-            }
-        }
-    }
     match std::fs::metadata(&resolved) {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => Err(PathRefusal(format!("Path is not a directory: {shown}"))),
@@ -522,8 +492,7 @@ mod tests {
         assert!(validate_project_path(dir.path()).is_ok());
     }
 
-    // The list stores the Windows entries lower case and the check compares the
-    // lower-cased path too, so any spelling is refused.
+    // The guard ignores case on Windows, so any spelling is refused.
     #[cfg(windows)]
     #[test]
     fn blocks_windows_system_directories_regardless_of_case() {
@@ -535,5 +504,147 @@ mod tests {
                 refusal.0
             );
         }
+    }
+
+    /// A root that is a link to a system folder is that folder: refused when
+    /// the viewer opens it and on every read, naming what the link resolves to.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_system_folder_is_refused_as_that_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("settings");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        let refusal = validate_project_path(&link).expect_err("a link to /etc is /etc");
+        let named = format!(
+            "Refusing to operate on sensitive system directory: {} (resolves to ",
+            link.display()
+        );
+        assert!(refusal.0.starts_with(&named), "{}", refusal.0);
+        let read = resolve_project_file(&link, "hosts").expect_err("every read checks the root");
+        assert_eq!(read, refusal);
+    }
+
+    /// macOS keeps `/etc`, `/tmp` and `/var` under `/private`, and APFS
+    /// ignores case: those spellings of a system folder are refused too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_system_folder_is_refused_by_its_real_path_in_any_case() {
+        for root in [
+            "/private/etc",
+            "/PRIVATE/ETC",
+            "/private/tmp",
+            "/Private/Var",
+        ] {
+            let refusal = validate_project_path(Path::new(root)).expect_err(root);
+            assert!(
+                refusal.0.contains("sensitive system directory"),
+                "{root}: {}",
+                refusal.0
+            );
+        }
+    }
+
+    /// `\\?\` and `\\.\` spell a drive path as well, in any case.
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_and_device_spellings_of_a_system_folder_are_refused() {
+        for root in [
+            r"\\?\C:\Windows",
+            r"\\?\c:\WINDOWS\system32",
+            r"\\.\C:\Windows",
+            r"\\?\C:\",
+        ] {
+            let refusal = validate_project_path(Path::new(root)).expect_err(root);
+            assert!(
+                refusal.0.contains("sensitive system directory"),
+                "{root}: {}",
+                refusal.0
+            );
+        }
+    }
+
+    /// A UNC or device path is refused when the viewer opens it and on every
+    /// read, before anything asks the share whether it exists.
+    #[cfg(windows)]
+    #[test]
+    fn a_network_or_device_path_is_refused() {
+        for root in [
+            r"\\127.0.0.1\cg-no-such-share\cg-unc-probe",
+            r"\\?\UNC\127.0.0.1\cg-no-such-share\cg-unc-probe",
+            "//127.0.0.1/cg-no-such-share/cg-unc-probe",
+            r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\cg-no-such-share",
+        ] {
+            let refusal = validate_project_path(Path::new(root)).expect_err(root);
+            assert!(
+                refusal
+                    .0
+                    .starts_with("Refusing to operate on a network or device path: "),
+                "{root}: {}",
+                refusal.0
+            );
+            let read = resolve_project_file(Path::new(root), "a.rs").expect_err(root);
+            assert_eq!(read, refusal, "{root}");
+        }
+    }
+
+    /// The viewer refuses whatever the guard refuses, in the words of the MCP
+    /// entry points, before it asks whether the root exists.
+    #[test]
+    fn the_viewer_refuses_what_the_guard_refuses_in_the_mcp_words() {
+        use codegraph_core::root_guard::RootRefusal;
+
+        fn refused(path: &Path, kind: RootRefusal, resolved: Option<PathBuf>) -> Option<Refused> {
+            Some(Refused {
+                kind,
+                spelled: path.to_path_buf(),
+                resolved,
+            })
+        }
+        fn credential(path: &Path) -> Option<Refused> {
+            let real = PathBuf::from("real").join(".ssh");
+            refused(path, RootRefusal::SensitiveHome, Some(real))
+        }
+        fn system(path: &Path) -> Option<Refused> {
+            refused(path, RootRefusal::SensitiveSystem, None)
+        }
+        fn network(path: &Path) -> Option<Refused> {
+            refused(path, RootRefusal::NetworkPath, None)
+        }
+        fn nothing(_: &Path) -> Option<Refused> {
+            None
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let shown = missing.display();
+        let real = PathBuf::from("real").join(".ssh");
+        let cases: [(Guard, String); 4] = [
+            (
+                credential,
+                format!(
+                    "Refusing to operate on sensitive directory: {shown} (resolves to {})",
+                    real.display()
+                ),
+            ),
+            (
+                system,
+                format!("Refusing to operate on sensitive system directory: {shown}"),
+            ),
+            (
+                network,
+                format!("Refusing to operate on a network or device path: {shown}"),
+            ),
+            (
+                nothing,
+                format!("Path does not exist or is not accessible: {shown}"),
+            ),
+        ];
+        for (guard, expected) in cases {
+            assert_eq!(
+                validate_project_path_with(&missing, guard),
+                Err(PathRefusal(expected))
+            );
+        }
+        assert_eq!(validate_project_path_with(dir.path(), nothing), Ok(()));
     }
 }

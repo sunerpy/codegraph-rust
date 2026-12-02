@@ -56,7 +56,8 @@ pub use git_pending::test_hooks as git_pending_hooks;
 pub use git_pending::{GIT_PENDING_KEY, GitIndexCapture, PendingSource, scope_fingerprint};
 pub use link_state::{FOLLOWED_LINKS_KEY, record_followed_links};
 pub use policy::{
-    CODEGRAPH_NO_WATCH, TooBroadRoot, WatchPolicy, too_broad_root_reason, watch_disabled_reason,
+    CODEGRAPH_NO_WATCH, WatchPolicy, live_services_refusal_reason, too_broad_root_reason,
+    watch_disabled_reason,
 };
 pub use sync::{
     OutdatedUpgrade, PendingChanges, SyncCancellation, SyncOutcome, SyncTimings,
