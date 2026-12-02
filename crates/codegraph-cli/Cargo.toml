@@ -51,6 +51,14 @@ time = { workspace = true }
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
 
+# `signal` restores the default SIGPIPE disposition for the commands that write
+# only to their output and files (src/sigpipe.rs). The tests use it too:
+# `setrlimit`, `wait4`, `mkfifo` and `kill` for tests/cli_non_regular_inputs.rs,
+# which caps and measures each child it runs on its own, and `wait4` and
+# `setrlimit` for the child-process memory checks (max_file_size_ceiling.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rusqlite = { workspace = true }
 codegraph-bench = { path = "../codegraph-bench" }
@@ -65,9 +73,3 @@ assert_fs = { workspace = true }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 interprocess = { workspace = true }
-
-# `setrlimit`, `wait4`, `mkfifo` and `kill` for tests/cli_non_regular_inputs.rs,
-# which caps and measures each child it runs on its own, and `wait4` and
-# `setrlimit` for the child-process memory checks (max_file_size_ceiling.rs).
-[target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"

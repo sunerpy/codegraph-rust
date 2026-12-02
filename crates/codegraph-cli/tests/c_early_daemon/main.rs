@@ -4,3 +4,8 @@
 
 mod daemon_identity;
 mod daemon_state_files;
+#[cfg(unix)]
+mod mcp_home_adoption;
+mod mcp_stdout_closed;
+mod mcp_tool_arguments;
+mod session_harness;

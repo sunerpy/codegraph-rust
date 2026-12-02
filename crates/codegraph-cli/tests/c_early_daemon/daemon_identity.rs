@@ -1222,9 +1222,8 @@ fn a_cold_session_that_cannot_prove_its_daemon_serves_reads() {
 
 /// A session at a too-broad root that adopts `project` from the client's
 /// roots, with the stand-in at `project`'s rendezvous: what it answers a
-/// search with afterwards, and its stderr. The adopted project is served by a
-/// new MCP session, which still waits for its own `initialize` (PR-SESS (d)
-/// replays the first one instead; drop the second `initialize` then).
+/// search with afterwards, and its stderr. The server for the adopted project
+/// reads the client's `initialize` again, so the client sends no second one.
 #[cfg(unix)]
 fn search_after_adoption(
     dir: &TestDir,
@@ -1247,7 +1246,9 @@ fn search_after_adoption(
         "result": { "roots": [{ "uri": format!("file://{}", project.display()), "name": "p" }] }
     }));
 
-    session.handshake();
+    let id = session.request("tools/list", json!({}));
+    let response = session.answer(id);
+    assert!(response["result"]["tools"].is_array(), "{response}");
     let text = session.search(SYMBOL);
     let stderr = session.stderr();
     session.close();

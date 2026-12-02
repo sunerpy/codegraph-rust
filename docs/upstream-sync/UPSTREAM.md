@@ -294,6 +294,56 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-02 — `e4314919` (#3060) and `fd57eaaa` (#3071) PORTED: a session whose host stops reading ends; tool call arguments must be an object
+
+The v1.6.4 audit recorded `e4314919` (#3060, row 122) as `PORT` and `fd57eaaa`
+(#3071, row 131) as `PARTIAL`. A Rust stdio session whose host stopped reading
+its output kept running until stdin closed, and a direct session held the
+project's writer slot that long. In every session rmcp serves, a `tools/call`
+whose `arguments` is not an object ran no tool but was answered with method not
+found (`-32601`, message `tools/call`), and `""` got the same answer; the
+hand-rolled server handed any value to the tool. This change ports both. Row
+131 is `PORT` from here on. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `e4314919` direct session | **PORT** | `treatStdoutFailureAsShutdown` (`src/mcp/stdout-teardown.ts`), wired into the direct-mode transport, runs the owner's shutdown at most once on a stdout `'error'`: the engine stops, the writer lock is released and the process exits 0; backpressure is left alone | `BrokenPipeAwareWriter` (`crates/codegraph-mcp/src/host_output.rs`) cancels the rmcp serve loop at the first write `output_reader_gone` names: `EPIPE`, a reset or aborted connection, and on Windows `ERROR_BROKEN_PIPE`, `ERROR_NO_DATA` and `ERROR_PIPE_NOT_CONNECTED`; `serve_stdio_rmcp_with_project_services` (`rmcp_handler.rs`) then returns without waiting for the stdin read in flight, so `serve_direct` releases the writer slot, the watcher and the catch-up, and the process exits 0 | exit status and stderr only; no graph or schema change ([`mcp.md`](../mcp.md#when-a-stdio-session-ends)) | `crates/codegraph-cli/tests/c_early_daemon/mcp_stdout_closed.rs` (`a_direct_session_whose_host_stops_reading_exits_and_frees_the_writer_slot`); `host_output` unit tests in `codegraph-mcp` (`a_write_to_a_pipe_whose_read_end_closed_means_the_reader_is_gone`, `other_write_failures_leave_the_session_running`, Windows `the_windows_pipe_errors_mean_the_reader_is_gone`) |
+| `e4314919` proxied session | **PORT** | the local-handshake proxy (`src/mcp/proxy.ts`) takes the same guard; its shutdown closes only this session's daemon connection, and the daemon answers its other clients | `run_proxy` (`crates/codegraph-daemon/src/proxy.rs`): when either pump's write to the host fails that way, `end_after_host_stopped_reading` stops the pumps, half-closes this session's daemon connection and exits 0, since nothing can interrupt the read on the host's stdin; the daemon and its sessions are unchanged | same | `mcp_stdout_closed.rs` (`a_proxied_session_whose_host_stops_reading_exits_and_the_daemon_serves_on`, Unix only); `proxy` unit tests (`a_host_whose_reader_is_gone_is_told_apart_from_other_write_failures`, `pump_host_to_daemon_reports_a_host_that_stopped_reading`, `pump_daemon_to_host_reports_a_host_that_stopped_reading`) |
+| `fd57eaaa` rmcp sessions | **PORT** (was `PARTIAL`) | `toolCallArguments()` (`src/mcp/session.ts`) answers anything but an object with `-32602`, `Tool arguments must be an object`, and runs no tool; missing, `null` or another empty value means no arguments; the proxy's in-process fallback (`src/mcp/proxy.ts`) reads them the same way | `CodeGraphHandler::on_custom_request` (`crates/codegraph-mcp/src/rmcp_handler.rs`) takes the `tools/call` that rmcp cannot read as `CallToolRequestParams`: `unread_tool_call` answers `arguments` that is not an object with `-32602`, `tools/call arguments must be an object`, and dispatches a call whose `arguments` is `""` again through rmcp without it; that one handler serves direct and daemon sessions, adopted sessions and Streamable HTTP | a JSON-RPC error where `-32601` was; new structural golden `reference/golden/mcp/error_non_object_arguments.json` ([`equivalence.md`](../equivalence.md#v0563-regeneration-log)) | `crates/codegraph-mcp/tests/rmcp_tool_arguments.rs` (`an_rmcp_session_answers_non_object_arguments_with_invalid_params`, `the_blocking_session_adapter_answers_non_object_arguments_with_invalid_params`, `an_rmcp_session_answers_empty_string_arguments_as_none`); `crates/codegraph-cli/tests/c_early_daemon/mcp_tool_arguments.rs` (direct, proxied on Unix, HTTP); `protocol::tests` and `unread_tool_call_tests` in `codegraph-mcp` |
+| `fd57eaaa` hand-rolled server | **PORT** (was `PARTIAL`) | as above | `McpServer::handle_tools_call` (`crates/codegraph-mcp/src/server.rs`), which serves a session launched at `$HOME` or a filesystem root until it adopts a project, checks the name, then the arguments (`tool_call_arguments`, `protocol.rs`), then whether the tool exists, in `session.ts`'s order | same | `rmcp_tool_arguments.rs` (`the_hand_rolled_server_answers_non_object_arguments_with_invalid_params`) |
+
+Two differences from upstream are deliberate. Upstream reads
+`params.arguments || {}`, so every falsy value, `0` and `false` included, means
+no arguments; here only a missing member, `null`, `""` and `{}` do, and `0` and
+`false` get `-32602` (`any_other_value_is_not_arguments`). The message names
+the method, `tools/call arguments must be an object`, where upstream's is
+`Tool arguments must be an object`
+([`mcp.md`](../mcp.md#error-channels)). Upstream's stdin-teardown twin (#799)
+and its Windows worker-crash concern are Node-only, as the audit notes.
+
+Upstream wires its guard into the direct-mode transport and the proxy. A Rust
+session launched at `$HOME` or another root no index may be built in answers
+through the hand-rolled server until it adopts a project, and the first reply
+it cannot write ends it with status 1. Once it serves the adopted project in
+its own process, or answers a 2026-07-28 client, it runs on the blocking
+session adapter (`serve_handler_blocking` in
+`crates/codegraph-mcp/src/rmcp_session.rs`), which reports no write failure to
+the serve loop, so a host that stops reading does not end it before stdin
+closes. Such a session holds no writer slot.
+
+The same change fixes two Rust defects that the audit's probes found and that
+have no upstream row. On Unix, a command that writes only to its output and
+files ends by `SIGPIPE` once its stdout reader is gone, instead of panicking
+with exit status 101 (`crates/codegraph-cli/src/sigpipe.rs`,
+[`cli.md`](../cli.md#output-to-a-closed-pipe)); Windows is unchanged. A session
+launched at `$HOME` that adopts the project its client names now hands the
+server that takes it over the `initialize` and `notifications/initialized` it
+already answered, and drops that server's second reply
+(`crates/codegraph-mcp/src/handover.rs`). That server had waited for an
+`initialize` of its own, so no tool call after the adoption got a result
+(`c_early_daemon/mcp_home_adoption.rs`, Unix only;
+[`mcp.md`](../mcp.md#daemon--live-watch)).
+
 ### 2026-12-02 — `fd2c36b3` (#3336) PORTED: `init` says when a build is running elsewhere or did not finish
 
 The v1.6.4 audit recorded `fd2c36b3` (#3336, row 255) as `PARTIAL`. The Rust

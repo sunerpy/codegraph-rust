@@ -18,6 +18,27 @@ pub mod error_codes {
     pub const INTERNAL_ERROR: i64 = -32603;
 }
 
+/// The invalid-params message for a `tools/call` whose `arguments` is not an
+/// object (see [`tool_call_arguments`]).
+pub const TOOL_ARGUMENTS_NOT_OBJECT: &str = "tools/call arguments must be an object";
+
+/// The arguments a `tools/call` passes in its `arguments` member: the object
+/// itself, or an empty one when there are none (the member is missing, `null`,
+/// or `""`, which some clients send for no arguments).
+///
+/// `None` when the member is any other value (a string, number, boolean or
+/// array). Such a call is malformed, the client's to fix: every server answers
+/// it with invalid params ([`TOOL_ARGUMENTS_NOT_OBJECT`]) and runs no tool, as
+/// upstream does (#2981).
+pub fn tool_call_arguments(arguments: Option<&Value>) -> Option<serde_json::Map<String, Value>> {
+    match arguments {
+        None | Some(Value::Null) => Some(serde_json::Map::new()),
+        Some(Value::String(text)) if text.is_empty() => Some(serde_json::Map::new()),
+        Some(Value::Object(arguments)) => Some(arguments.clone()),
+        Some(_) => None,
+    }
+}
+
 /// An incoming JSON-RPC message. Requests carry an `id`; notifications omit it.
 ///
 /// Mirrors `JsonRpcRequest` (`transport.ts:23-28`); `id` and `params` are
@@ -141,6 +162,55 @@ impl ToolResult {
             }],
             is_error: Some(true),
             not_found: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn missing_null_and_empty_string_arguments_are_none() {
+        for arguments in [None, Some(Value::Null), Some(json!(""))] {
+            assert_eq!(
+                tool_call_arguments(arguments.as_ref()),
+                Some(serde_json::Map::new()),
+                "{arguments:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_object_is_the_arguments() {
+        let arguments = json!({ "query": "add", "limit": 3 });
+        assert_eq!(
+            tool_call_arguments(Some(&arguments)),
+            arguments.as_object().cloned()
+        );
+        assert_eq!(
+            tool_call_arguments(Some(&json!({}))),
+            Some(serde_json::Map::new())
+        );
+    }
+
+    #[test]
+    fn any_other_value_is_not_arguments() {
+        let malformed = [
+            json!("alpha"),
+            json!(" "),
+            json!(42),
+            json!(0),
+            json!(true),
+            json!(false),
+            json!([]),
+            json!([1]),
+            json!([{ "query": "q" }]),
+        ];
+        for arguments in malformed {
+            assert_eq!(tool_call_arguments(Some(&arguments)), None, "{arguments}");
         }
     }
 }

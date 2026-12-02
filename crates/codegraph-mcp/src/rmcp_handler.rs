@@ -26,15 +26,16 @@ use std::time::Duration;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
-    Implementation, InitializeResult, JsonObject, ListToolsResult, MetaObject,
-    PaginatedRequestParams, ProtocolVersion, RequestMetaObject, ServerCapabilities, ServerConfig,
-    Tool,
+    CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest,
+    ContentBlock, CustomRequest, CustomResult, ErrorCode, ErrorData, Implementation,
+    InitializeResult, JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams,
+    ProtocolVersion, RequestMetaObject, ServerCapabilities, ServerConfig, ServerResult, Tool,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use serde_json::{Value, json};
 
 use crate::engine::CodeGraphEngine;
+use crate::host_output::BrokenPipeAwareWriter;
 use crate::instructions::server_instructions;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::ToolResult;
@@ -719,6 +720,92 @@ impl ServerHandler for CodeGraphHandler {
         );
         Ok(tool_result_to_call_result(&result).into())
     }
+
+    /// rmcp reads a request it has no typed form for, which includes a
+    /// `tools/call` whose params do not fit [`CallToolRequestParams`], as a
+    /// [`CustomRequest`], and answers it with "method not found" by default.
+    /// A `tools/call` whose `arguments` is not an object is a malformed call:
+    /// it gets invalid params and runs no tool. One whose `arguments` is `""`
+    /// is served as the same call without arguments. Every other request
+    /// keeps rmcp's default answer.
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        match unread_tool_call(&request) {
+            UnreadToolCall::NotAnObject => Err(ErrorData::invalid_params(
+                crate::protocol::TOOL_ARGUMENTS_NOT_OBJECT,
+                None,
+            )),
+            UnreadToolCall::WithoutArguments(params) => {
+                // Through the dispatch a call rmcp read goes through, so the
+                // answer is the one that call gets: the same result, shaped
+                // for the peer's protocol version.
+                let call = ClientRequest::CallToolRequest(CallToolRequest::new(params));
+                let result = dispatch_request(self, call, context).await?;
+                serde_json::to_value(result)
+                    .map(CustomResult::new)
+                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+            }
+            UnreadToolCall::Other => Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                request.method,
+                None,
+            )),
+        }
+    }
+}
+
+/// rmcp's dispatch of `request` to `handler`, as a boxed future of a named
+/// type. That dispatch is what calls [`ServerHandler::on_custom_request`]; the
+/// method can call it in turn only through a signature like this one, since
+/// typing its future must not need the type of the dispatch's future.
+fn dispatch_request<'a>(
+    handler: &'a CodeGraphHandler,
+    request: ClientRequest,
+    context: RequestContext<RoleServer>,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<ServerResult, ErrorData>> + Send + 'a>> {
+    Box::pin(rmcp::Service::<RoleServer>::handle_request(
+        handler, request, context,
+    ))
+}
+
+/// A [`CustomRequest`] read as a `tools/call` rmcp could not read.
+#[derive(Debug, PartialEq)]
+enum UnreadToolCall {
+    /// It names a tool, but its `arguments` is not an object.
+    NotAnObject,
+    /// Its `arguments` is `""`; these are its params without it.
+    WithoutArguments(CallToolRequestParams),
+    /// Any other request.
+    Other,
+}
+
+/// Classify `request`: a `tools/call` naming a tool is judged by its
+/// `arguments` ([`crate::protocol::tool_call_arguments`]), in the order the
+/// hand-rolled server checks a call (name, then arguments, then the tool).
+fn unread_tool_call(request: &CustomRequest) -> UnreadToolCall {
+    if request.method != "tools/call" {
+        return UnreadToolCall::Other;
+    }
+    let Some(Value::Object(params)) = &request.params else {
+        return UnreadToolCall::Other;
+    };
+    if !params.get("name").is_some_and(Value::is_string) {
+        return UnreadToolCall::Other;
+    }
+    let arguments = params.get("arguments");
+    if crate::protocol::tool_call_arguments(arguments).is_none() {
+        return UnreadToolCall::NotAnObject;
+    }
+    if arguments.and_then(Value::as_str) != Some("") {
+        return UnreadToolCall::Other;
+    }
+    let mut params = params.clone();
+    params.remove("arguments");
+    serde_json::from_value(Value::Object(params))
+        .map_or(UnreadToolCall::Other, UnreadToolCall::WithoutArguments)
 }
 
 /// Serve `CodeGraphHandler` over stdio via rmcp, building a multi-thread tokio
@@ -732,6 +819,13 @@ pub fn serve_stdio_rmcp(project: Option<PathBuf>) -> anyhow::Result<()> {
     serve_stdio_rmcp_with_project_services(project, None)
 }
 
+/// [`serve_stdio_rmcp`] with `project_services` for per-call projects.
+///
+/// The session also ends when the host stops reading: the first write its
+/// closed stdout rejects ([`crate::output_reader_gone`]) cancels the serve
+/// loop, and the function returns `Ok` without waiting for the stdin read in
+/// flight, which only the host can end. The caller then releases what the
+/// session held (a direct session's writer slot) as after stdin EOF.
 pub fn serve_stdio_rmcp_with_project_services(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
@@ -741,12 +835,18 @@ pub fn serve_stdio_rmcp_with_project_services(
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async move {
+    let host_stopped_reading = tokio_util::sync::CancellationToken::new();
+    let reader_gone = host_stopped_reading.clone();
+    let served = runtime.block_on(async move {
         let cwd = std::env::current_dir().ok();
         let handler =
             CodeGraphHandler::serve_with_roots_and_project_services(project, cwd, project_services);
+        let (stdin, stdout) = rmcp::transport::stdio();
+        let stdout = BrokenPipeAwareWriter::new(stdout, reader_gone.clone());
+        // A child token: the running service cancels its own token when it
+        // drops, so only the writer can cancel `host_stopped_reading`.
         let running = handler
-            .serve(rmcp::transport::stdio())
+            .serve_with_ct((stdin, stdout), reader_gone.child_token())
             .await
             .map_err(|e| anyhow::anyhow!("rmcp stdio serve failed: {e}"))?;
         running
@@ -754,7 +854,16 @@ pub fn serve_stdio_rmcp_with_project_services(
             .await
             .map_err(|e| anyhow::anyhow!("rmcp stdio serve join failed: {e}"))?;
         Ok::<(), anyhow::Error>(())
-    })
+    });
+    if !host_stopped_reading.is_cancelled() {
+        return served;
+    }
+    tracing::info!("the MCP host stopped reading this session's output; the session ends");
+    // Tokio's stdin reads on a blocking-pool thread that cancellation cannot
+    // interrupt. Dropping the runtime would wait for that read, i.e. for input
+    // the host may never send; leave the thread to the process exit instead.
+    runtime.shutdown_background();
+    Ok(())
 }
 
 /// axum middleware logging one line per HTTP request at debug level: method,
@@ -1710,5 +1819,75 @@ mod lifecycle_tests {
         assert!(!request_declares_protocol_version(
             &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         ));
+    }
+}
+
+#[cfg(test)]
+mod unread_tool_call_tests {
+    use super::*;
+
+    fn custom(method: &str, params: Option<Value>) -> CustomRequest {
+        CustomRequest::new(method, params)
+    }
+
+    fn tools_call(params: Value) -> UnreadToolCall {
+        unread_tool_call(&custom("tools/call", Some(params)))
+    }
+
+    #[test]
+    fn a_call_naming_a_tool_with_non_object_arguments_is_not_an_object() {
+        for arguments in [json!("alpha"), json!(42), json!(true), json!([1])] {
+            for name in ["codegraph_explore", "not_a_tool"] {
+                let params = json!({ "name": name, "arguments": arguments });
+                assert_eq!(
+                    tools_call(params.clone()),
+                    UnreadToolCall::NotAnObject,
+                    "{params}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_string_arguments_are_the_call_without_them() {
+        let read = tools_call(json!({ "name": "codegraph_status", "arguments": "" }));
+        assert_eq!(
+            read,
+            UnreadToolCall::WithoutArguments(CallToolRequestParams::new("codegraph_status"))
+        );
+    }
+
+    #[test]
+    fn every_other_request_keeps_the_default_answer() {
+        let others = [
+            custom(
+                "codegraph/unknown",
+                Some(json!({ "name": "x", "arguments": "alpha" })),
+            ),
+            custom("tools/call", None),
+            custom("tools/call", Some(json!(["codegraph_status"]))),
+            // No tool name: the arguments are not judged.
+            custom("tools/call", Some(json!({ "arguments": "alpha" }))),
+            custom(
+                "tools/call",
+                Some(json!({ "name": 7, "arguments": "alpha" })),
+            ),
+            // Arguments rmcp could read: the call failed on something else.
+            custom(
+                "tools/call",
+                Some(json!({ "name": "x", "arguments": {}, "requestState": 1 })),
+            ),
+            custom(
+                "tools/call",
+                Some(json!({ "name": "x", "arguments": "", "requestState": 1 })),
+            ),
+        ];
+        for request in others {
+            assert_eq!(
+                unread_tool_call(&request),
+                UnreadToolCall::Other,
+                "{request:?}"
+            );
+        }
     }
 }

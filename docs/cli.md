@@ -1683,6 +1683,19 @@ is colored on a color terminal (not `TERM=dumb`) or under `CLICOLOR_FORCE`, and
 `NO_COLOR` turns that off too. Upstream's `--color` and `--no-color` are not
 flags here: passing either is an argument error.
 
+### Output to a closed pipe
+
+On Unix, a command whose stdout reader goes away, as in
+`codegraph search add | head -1`, ends at its next write by `SIGPIPE`, without a
+message, the way a Unix filter does (bash and zsh report status 141). `serve`,
+`ui`, `self-update` and `uninit` also write to sockets, so they keep ignoring
+`SIGPIPE`: a peer that goes away stays a write error they report or recover
+from instead of ending the process. Once the reader of their own stdout is
+gone, these four stop with `failed printing to stdout` on stderr and exit status
+101; an MCP stdio session ends on its own instead
+([`mcp.md`](mcp.md#when-a-stdio-session-ends)). Windows has no `SIGPIPE`, so
+there every other command stops that way too.
+
 ### Custom extension mapping (`.codegraph/codegraph.json`)
 
 Place a `codegraph.json` inside the `.codegraph/` directory of any project to
