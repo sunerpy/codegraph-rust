@@ -31,6 +31,11 @@
 //!   ([`COLLAPSED`], [`UNSUPPORTED`]): the warning for a file that parses to
 //!   nothing, the files missing their symbols, and the extensions skipped in a
 //!   project with no supported file.
+//! - A path argument given the escaped form a text answer printed: it names
+//!   the file it was printed for, as the stored name does. Read with its `\`
+//!   as a separator, `src/a\u{000A}b.ts` is `src/a/u{000A}b.ts`; where that
+//!   file exists too ([`DECOY`]), an answer names the file the path was
+//!   printed for or lists both, and never the other file alone.
 //!
 //! A text answer must hold no code point of the escaped set other than the
 //! line feeds and tabs of its own layout, and no raw name; it must show the
@@ -42,7 +47,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -145,6 +150,21 @@ static NAMES: [Name; 4] = [
     },
 ];
 
+/// The decoy project's file a printed path is taken for.
+const DECOY_REAL: &str = "src/a\nb.ts";
+/// How text output prints [`DECOY_REAL`].
+const DECOY_PRINTED: &str = "src/a\\u{000A}b.ts";
+/// The file [`DECOY_PRINTED`] names when its `\` is read as a separator; its
+/// stored and printed names are the same.
+const DECOY: &str = "src/a/u{000A}b.ts";
+
+/// The Godot decoy project's resource a printed path is taken for, how text
+/// output prints it, and the resource that printed form names with its `\`
+/// read as a separator.
+const GODOT_DECOY_REAL: &str = "res/d\ne.tres";
+const GODOT_DECOY_PRINTED: &str = "res/d\\u{000A}e.tres";
+const GODOT_DECOY: &str = "res/d/u{000A}e.tres";
+
 impl Name {
     /// The stored file name, raw.
     fn file_name(&self) -> &'static str {
@@ -152,6 +172,30 @@ impl Name {
             .rsplit_once('/')
             .map_or(self.stored, |(_, name)| name)
     }
+
+    /// The stored path as text output prints it: the file name escaped, in
+    /// its directory, whose name holds no control character.
+    fn printed(&self) -> String {
+        match self.stored.rsplit_once('/') {
+            Some((directory, _)) => format!("{directory}/{}", self.escaped),
+            None => self.escaped.to_string(),
+        }
+    }
+}
+
+/// Whether `answer`, given [`DECOY_PRINTED`] in the decoy project, names the
+/// file the path was printed for, by its code or its callers and callees, or
+/// lists both files by path; the decoy's code may show only beside the real
+/// file's.
+fn names_the_file_or_both(answer: &str) -> bool {
+    let real = answer.contains("realCallee") || answer.contains("realCaller");
+    let decoy = answer.contains("decoyCallee") || answer.contains("decoyCaller");
+    let listed = |path: &str| {
+        answer
+            .lines()
+            .any(|line| line.trim().trim_start_matches("- ") == path)
+    };
+    real || (!decoy && listed(DECOY_PRINTED) && listed(DECOY))
 }
 
 /// The file whose function calls the function of `NAMES[index]`.
@@ -328,6 +372,49 @@ script = ExtResource("1")
         project
     }
 
+    /// The decoy project, indexed: [`DECOY_REAL`] and [`DECOY`] each define
+    /// `target`, the first with `realCallee` and `realCaller` beside it, the
+    /// second with `decoyCallee` and `decoyCaller`.
+    fn decoy() -> Self {
+        let source = |callee: &str, caller: &str, value: u32| {
+            format!(
+                "export function target(): number {{\n  return {callee}();\n}}\nexport function {callee}(): number {{\n  return {value};\n}}\nexport function {caller}(): number {{\n  return target();\n}}\n"
+            )
+        };
+        let project = Self::new(&[
+            (DECOY_REAL, source("realCallee", "realCaller", 1111)),
+            (DECOY, source("decoyCallee", "decoyCaller", 2222)),
+        ]);
+        project.run(&["init", project.root_arg()]);
+        let mut expected = vec![DECOY_REAL.to_string(), DECOY.to_string()];
+        expected.sort();
+        assert_eq!(project.stored_paths(), expected, "the index stores both");
+        project
+    }
+
+    /// A Godot project holding [`GODOT_DECOY_REAL`] and [`GODOT_DECOY`],
+    /// indexed.
+    fn godot_decoy() -> Self {
+        let resource = "[gd_resource type=\"Resource\" format=3]\n\n[resource]\n".to_string();
+        let project = Self::new(&[
+            (
+                "project.godot",
+                "config_version=5\n\n[application]\n\nconfig/name=\"Decoy\"\n".to_string(),
+            ),
+            (GODOT_DECOY_REAL, resource.clone()),
+            (GODOT_DECOY, resource),
+        ]);
+        project.run(&["init", project.root_arg()]);
+        let stored = project.stored_paths();
+        for path in [GODOT_DECOY_REAL, GODOT_DECOY] {
+            assert!(
+                stored.iter().any(|stored| stored == path),
+                "the index stores {path:?}: {stored:?}"
+            );
+        }
+        project
+    }
+
     /// The index stores each of `names` exactly.
     #[track_caller]
     fn assert_stores(&self, names: &[Name]) {
@@ -395,10 +482,24 @@ script = ExtResource("1")
         command
     }
 
-    /// Run `codegraph <args>`; it must exit 0 within [`ANSWER_WITHIN`]. Its
-    /// output goes to files, so no pipe fills while it runs.
+    /// Run `codegraph <args>`; it must exit 0 within [`ANSWER_WITHIN`].
     #[track_caller]
     fn run(&self, args: &[&str]) -> Printed {
+        let what = self.describe(args);
+        let (status, printed) = self.finish(args);
+        assert!(
+            status.success(),
+            "{what}: {status}\nstdout: {}\nstderr: {}",
+            excerpt(&printed.stdout),
+            excerpt(&printed.stderr)
+        );
+        printed
+    }
+
+    /// Run `codegraph <args>` to its end within [`ANSWER_WITHIN`]. Its output
+    /// goes to files, so no pipe fills while it runs.
+    #[track_caller]
+    fn finish(&self, args: &[&str]) -> (ExitStatus, Printed) {
         let what = self.describe(args);
         let serial = self.runs.fetch_add(1, Ordering::Relaxed);
         let stdout_path = self.scratch.0.join(format!("run-{serial}.stdout"));
@@ -431,13 +532,7 @@ script = ExtResource("1")
             stdout: read(&stdout_path),
             stderr: read(&stderr_path),
         };
-        assert!(
-            status.success(),
-            "{what}: {status}\nstdout: {}\nstderr: {}",
-            excerpt(&printed.stdout),
-            excerpt(&printed.stderr)
-        );
-        printed
+        (status, printed)
     }
 
     /// `codegraph <args>` for a report: the project as `<project>`, control
@@ -518,6 +613,29 @@ script = ExtResource("1")
         report.json(&what, &printed.stdout, expected, markdown);
         report.stderr(&what, &printed.stderr, &[]);
     }
+
+    /// Run a text command whose path argument `name` takes the printed form
+    /// in `given` and the stored one in `stored`: the first must answer as
+    /// text, and as the second does once the second's echo of the argument
+    /// is printed too.
+    fn reads_back(&self, report: &mut Report, given: &[&str], stored: &[&str], name: &Name) {
+        let answer = self.run(given).stdout;
+        let expected = self
+            .run(stored)
+            .stdout
+            .replace(name.stored, &name.printed());
+        let what = self.describe(given);
+        report.text(&what, &answer, &[]);
+        report.same(&what, &answer, &expected);
+    }
+
+    /// [`Project::reads_back`] for a JSON command, which answers with the
+    /// stored name either way.
+    fn reads_back_json(&self, report: &mut Report, given: &[&str], stored: &[&str]) {
+        let answer = self.run(given).stdout;
+        let expected = self.run(stored).stdout;
+        report.same(&self.describe(given), &answer, &expected);
+    }
 }
 
 /// The answers that print a stored name wrongly, reported together, so one
@@ -591,6 +709,30 @@ impl Report {
                 .map(|name| format!("no string {:?}", name.stored)),
         );
         self.add(what, &problems, answer);
+    }
+
+    /// `answer` is `expected`.
+    fn same(&mut self, what: &str, answer: &str, expected: &str) {
+        if answer != expected {
+            let problem = format!("answers otherwise than {}", excerpt(expected));
+            self.add(what, &[problem], answer);
+        }
+    }
+
+    /// `answer` holds `needle`.
+    fn require(&mut self, what: &str, answer: &str, needle: &str) {
+        if !answer.contains(needle) {
+            self.add(what, &[format!("no {needle:?}")], answer);
+        }
+    }
+
+    /// `answer`, given [`DECOY_PRINTED`] in the decoy project, passes
+    /// [`names_the_file_or_both`].
+    fn decoy(&mut self, what: &str, answer: &str) {
+        if !names_the_file_or_both(answer) {
+            let problem = format!("names neither {DECOY_PRINTED} nor both files");
+            self.add(what, &[problem], answer);
+        }
     }
 
     #[track_caller]
@@ -751,6 +893,27 @@ impl Session {
             .filter_map(|item| item["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Call `tool` with `name`'s path argument in the printed form (`given`)
+    /// and in the stored one (`stored`): the first must answer as text, and
+    /// as the second does once the second's echo of the argument is printed
+    /// too.
+    fn reads_back(
+        &mut self,
+        report: &mut Report,
+        tool: &str,
+        given: Value,
+        stored: Value,
+        name: &Name,
+    ) {
+        let what = format!("{tool} {}", excerpt(&given.to_string()));
+        let answer = self.call(tool, given);
+        let expected = self
+            .call(tool, stored)
+            .replace(name.stored, &name.printed());
+        report.text(&what, &answer, &[]);
+        report.same(&what, &answer, &expected);
     }
 
     /// `codegraph_status` once it lists every file as modified. The session's
@@ -1091,4 +1254,198 @@ fn index_messages_escape_control_characters_in_stored_names() {
         report.add(&what, &[format!("no {extension}")], &printed);
     }
     report.assert_clean("index messages");
+}
+
+#[test]
+fn cli_path_arguments_read_printed_paths_back() {
+    let project = Project::indexed();
+    let root = project.root_arg();
+    let mut report = Report::default();
+    let flat = ["files", "-p", root, "--format", "flat"];
+    let listing = project.text(&mut report, &flat, &all_names());
+    for name in &NAMES {
+        let function = name.function;
+        let printed = name.printed();
+        let given = printed.as_str();
+        let stored = name.stored;
+        report.require("codegraph files --format flat", &listing, given);
+        let search = project.run(&["search", function, "-p", root]).stdout;
+        report.require(&format!("codegraph search {function}"), &search, given);
+        let (given_range, stored_range) = (format!("{given}:1-2"), format!("{stored}:1-2"));
+        for (given, stored) in [
+            (given, stored),
+            (given_range.as_str(), stored_range.as_str()),
+        ] {
+            let read = |path| ["node", path, "-p", root];
+            project.reads_back(&mut report, &read(given), &read(stored), name);
+        }
+        let pin = |path| ["node", function, "-f", path, "-p", root];
+        project.reads_back(&mut report, &pin(given), &pin(stored), name);
+        for command in ["callers", "callees", "impact"] {
+            let narrowed = |path| [command, function, "--file", path, "-p", root];
+            project.reads_back(&mut report, &narrowed(given), &narrowed(stored), name);
+        }
+        for flag in ["--filter", "--pattern"] {
+            let listed = |path| ["files", "-p", root, flag, path, "--format", "flat"];
+            project.reads_back(&mut report, &listed(given), &listed(stored), name);
+        }
+        let affected = |path| ["affected", path, "-p", root];
+        project.reads_back_json(&mut report, &affected(given), &affected(stored));
+        let tests = |glob| ["affected", stored, "-p", root, "--filter", glob];
+        project.reads_back_json(&mut report, &tests(given), &tests(stored));
+        for query in [given, given_range.as_str()] {
+            let answer = project.text(&mut report, &["explore", query, "-p", root], &[name]);
+            let what = format!("codegraph explore {query}");
+            report.require(&what, &answer, "1 file pinned from the query.");
+        }
+    }
+    // A printed path that names no file is shown as the query wrote it.
+    let nowhere = "src/zz\\u{000A}q.ts";
+    let answer = project.text(&mut report, &["explore", nowhere, "-p", root], &[]);
+    let what = format!("codegraph explore {nowhere}");
+    report.require(&what, &answer, &format!("`{nowhere}`"));
+    report.assert_clean("CLI path arguments");
+}
+
+#[test]
+fn mcp_path_arguments_read_printed_paths_back() {
+    let project = Project::indexed();
+    let mut session = Session::start(&project);
+    let mut report = Report::default();
+    for name in &NAMES {
+        let function = name.function;
+        let printed = name.printed();
+        let given = printed.as_str();
+        let stored = name.stored;
+        let search = session.call("codegraph_search", json!({ "query": function }));
+        report.require(&format!("codegraph_search {function}"), &search, given);
+        let (given_range, stored_range) = (format!("{given}:1-2"), format!("{stored}:1-2"));
+        for (given, stored) in [
+            (given, stored),
+            (given_range.as_str(), stored_range.as_str()),
+        ] {
+            let read = |path| json!({ "file": path });
+            session.reads_back(
+                &mut report,
+                "codegraph_node",
+                read(given),
+                read(stored),
+                name,
+            );
+        }
+        let pin = |path| json!({ "symbol": function, "file": path, "includeCode": true });
+        session.reads_back(&mut report, "codegraph_node", pin(given), pin(stored), name);
+        for tool in ["codegraph_callers", "codegraph_callees", "codegraph_impact"] {
+            let narrowed = |path| json!({ "symbol": function, "file": path });
+            session.reads_back(&mut report, tool, narrowed(given), narrowed(stored), name);
+        }
+        for field in ["path", "pattern"] {
+            let listed = |path| json!({ field: path, "format": "flat" });
+            session.reads_back(
+                &mut report,
+                "codegraph_files",
+                listed(given),
+                listed(stored),
+                name,
+            );
+        }
+        for query in [given, given_range.as_str()] {
+            let answer = session.call("codegraph_explore", json!({ "query": query }));
+            let what = format!("codegraph_explore {query}");
+            report.text(&what, &answer, &[name]);
+            report.require(&what, &answer, "1 file pinned from the query.");
+        }
+    }
+    report.assert_clean("MCP path arguments");
+}
+
+#[test]
+fn a_printed_path_never_names_a_decoy_alone() {
+    let project = Project::decoy();
+    let root = project.root_arg();
+    let mut report = Report::default();
+    let search = project.run(&["search", "realCallee", "-p", root]).stdout;
+    report.require("codegraph search realCallee", &search, DECOY_PRINTED);
+    let range = format!("{DECOY_PRINTED}:1-3");
+    let cli: [&[&str]; 8] = [
+        &["node", DECOY_PRINTED],
+        &["node", &range],
+        &["node", "target", "-f", DECOY_PRINTED],
+        &["callers", "target", "--file", DECOY_PRINTED],
+        &["callees", "target", "--file", DECOY_PRINTED],
+        &["impact", "target", "--file", DECOY_PRINTED],
+        &["explore", &range],
+        &["explore", DECOY_PRINTED],
+    ];
+    for command in cli {
+        let args = [command, &["-p", root]].concat();
+        let answer = project.run(&args).stdout;
+        let what = project.describe(&args);
+        report.text(&what, &answer, &[]);
+        report.decoy(&what, &answer);
+    }
+    let mut session = Session::start(&project);
+    let narrowed = json!({ "symbol": "target", "file": DECOY_PRINTED });
+    let mcp = [
+        ("codegraph_node", json!({ "file": DECOY_PRINTED })),
+        ("codegraph_node", json!({ "file": range })),
+        (
+            "codegraph_node",
+            json!({ "symbol": "target", "file": DECOY_PRINTED, "includeCode": true }),
+        ),
+        ("codegraph_callers", narrowed.clone()),
+        ("codegraph_callees", narrowed.clone()),
+        ("codegraph_impact", narrowed),
+        ("codegraph_explore", json!({ "query": range })),
+        ("codegraph_explore", json!({ "query": DECOY_PRINTED })),
+    ];
+    for (tool, arguments) in mcp {
+        let what = format!("{tool} {}", excerpt(&arguments.to_string()));
+        let answer = session.call(tool, arguments);
+        report.text(&what, &answer, &[]);
+        report.decoy(&what, &answer);
+    }
+    report.assert_clean("a printed path beside a decoy");
+}
+
+#[test]
+fn audit_path_arguments_read_printed_paths_back() {
+    let project = Project::godot();
+    let root = project.root_arg();
+    let mut report = Report::default();
+    let data = &GODOT[0];
+    let printed = data.printed();
+    let given = printed.as_str();
+    let resources: Vec<&Name> = GODOT.iter().collect();
+    let orphans = project.text(&mut report, &["audit", "-p", root, "--orphans"], &resources);
+    report.require("codegraph audit --orphans", &orphans, given);
+    let impact = |path| ["audit", "-p", root, "--impact", path];
+    project.text(&mut report, &impact(given), &[data]);
+    let impact_json = |path| ["audit", "-p", root, "--impact", path, "--json"];
+    project.reads_back_json(&mut report, &impact_json(given), &impact_json(data.stored));
+    for flag in ["--include", "--exclude"] {
+        let kept = |path| ["audit", "-p", root, "--orphans", flag, path];
+        project.reads_back(&mut report, &kept(given), &kept(data.stored), data);
+    }
+
+    // Beside the resource the printed path names with its `\` read as a
+    // separator, `--impact` names neither alone: it stops, naming both.
+    let decoy = Project::godot_decoy();
+    let root = decoy.root_arg();
+    for json in [false, true] {
+        let mut args = vec!["audit", "-p", root, "--impact", GODOT_DECOY_PRINTED];
+        if json {
+            args.push("--json");
+        }
+        let what = decoy.describe(&args);
+        let (status, printed) = decoy.finish(&args);
+        if status.success() {
+            report.add(&what, &["exits 0".to_string()], &printed.stdout);
+        }
+        report.stderr(&what, &printed.stderr, &[]);
+        for path in [GODOT_DECOY_PRINTED, GODOT_DECOY] {
+            report.require(&format!("{what} (stderr)"), &printed.stderr, path);
+        }
+    }
+    report.assert_clean("audit path arguments");
 }
