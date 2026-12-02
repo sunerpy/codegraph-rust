@@ -7,3 +7,5 @@ mod control_char_names;
 mod database_binding;
 mod init_lifecycle;
 mod sensitive_roots;
+#[cfg(unix)]
+mod unreadable_source;

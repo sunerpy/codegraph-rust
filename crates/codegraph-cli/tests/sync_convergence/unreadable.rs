@@ -1,0 +1,794 @@
+//! A file the index cannot read, through both drivers and a fresh index.
+//!
+//! Reading a file can fail for a reason other than its absence: here its
+//! mode, or its directory's, denies the read. A fresh `init` and every sync
+//! record such a file as one error row whose stamp matches no file on disk
+//! (size -1, modification time 0, an empty content hash), with the language
+//! its path gives, the error `read failed: <kind>`, and no node; the next
+//! sync reads it again. A permission change moves neither a file's size nor
+//! its modification time, so a sync skips a stored file whose stat matches
+//! only once it has opened it the way it reads it, and the pending-change
+//! inventory, full or through git, counts such a file as modified. A file
+//! over `max_file_size` is stamped from its stat alone and never opened.
+//!
+//! Each case changes the permissions of an indexed tree, brings a `cli` tree
+//! (`codegraph sync`) and a `watch` tree (`codegraph_watch::sync_changed_paths`
+//! handed the changed path) up to date, and compares each with a fresh
+//! `init` of the same disk state, as [`run_case`](super::run_case) does: every
+//! canonical row and the metadata rows the matrix compares. Unix only, where
+//! `chmod` changes what a reader may open; root may open anything, so each
+//! case says so and checks nothing when run as root.
+
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
+
+use codegraph_bench::oracle::{canonicalize_db, diff_canonical};
+use codegraph_store::Store;
+use codegraph_watch::{PendingChanges, PendingSource};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+
+use super::{comparable_rows, readable_difference};
+use crate::support::{self, Graph};
+
+/// A module whose function the other file calls.
+const A_TS: &str = "export function foo(): number {\n  return 1;\n}\n";
+/// Imports and calls [`A_TS`]'s function.
+const B_TS: &str =
+    "import { foo } from \"./a\";\n\nexport function bar(): number {\n  return foo() + 1;\n}\n";
+/// A module in a subdirectory, which [`USES_SUB`] calls.
+const SUB_TS: &str = "export function inner(): number {\n  return 3;\n}\n";
+const USES_SUB: &str = "import { inner } from \"./sub/c\";\n\nexport function outer(): number {\n  return inner();\n}\n";
+/// An index root configuration whose `max_file_size` keeps [`BIG_TS`] out
+/// of extraction and [`SMALL_TS`] in.
+const SIZE_LIMIT_CONFIG: &str = "[app]\nname = \"matrix\"\n\n[indexing]\nmax_file_size = 120\n";
+const BIG_TS: &str = "// A file over the index root's max_file_size is recorded by its size alone, without being read.\nexport function big(): number {\n  return 9;\n}\n";
+const SMALL_TS: &str = "export function small(): number {\n  return 1;\n}\n";
+
+/// The `errors` of the row a denied read leaves.
+const DENIED: &str = "read failed: PermissionDenied";
+
+/// The metadata rows [`run_case`](super::run_case) compares beside the
+/// canonical rows, by key prefix.
+const METADATA_PREFIXES: &[&str] = &[
+    "js_module_surface",
+    "cpp_type_surface",
+    "cpp_namespace_surface",
+    "java_type_heads",
+    "kotlin_surface",
+    "scala_surface",
+    "csharp_surface",
+    "member_surface",
+    "ruby_heads",
+    "cfml_heads",
+    "solidity_heads",
+    "swift_heads",
+    "objc_heads",
+    "go_heads",
+    "php_heads",
+    "lua_module",
+    "dart_heads",
+    "dart_library",
+    "shopify_themes",
+    "class_heads",
+    "control_inputs",
+    "frameworks_",
+    "dart_pubspec",
+    "synthesis_unindexed_inputs",
+    "synthesis_pass",
+    "play_routes",
+    "laravel_routes",
+    "drupal_refs",
+    "vapor_routes",
+    "rust_crate_roots",
+    "rn_bridge",
+    "binding_facts",
+    "lua_loaders",
+];
+
+/// Repository-locating variables git exports to its hooks: a test repository
+/// must not inherit the one a pre-push hook runs in.
+const GIT_LOCAL_ENV: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// Whether a file's mode can keep this process from reading it: not when it
+/// runs as root. Prints why a case checks nothing.
+fn modes_apply(case: &str) -> bool {
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!(
+            "[{case}] skipped: running as root, whom no file mode keeps out, so no file can be \
+             made unreadable"
+        );
+        return false;
+    }
+    true
+}
+
+/// A project tree in a temporary directory of its own. Every mode it changes
+/// is put back before the directory is removed, latest first, so a
+/// directory without its search bit is removed too.
+struct Tree {
+    label: &'static str,
+    root: PathBuf,
+    /// Each entry whose mode changed, with the mode it had.
+    modes: Vec<(PathBuf, u32)>,
+    _dir: assert_fs::TempDir,
+}
+
+impl Tree {
+    /// `files` written under a root directory called `label`, each stamped
+    /// with [`support::base_mtime`]; nothing indexed yet.
+    #[track_caller]
+    fn new(label: &'static str, files: &[(&str, &str)]) -> Self {
+        let dir = assert_fs::TempDir::new().expect("create a temporary project directory");
+        let root = dir.path().join(label);
+        fs::create_dir_all(&root).unwrap_or_else(|err| panic!("create {}: {err}", root.display()));
+        for &(path, contents) in files {
+            support::write_file(&root, path, contents, support::base_mtime());
+        }
+        Self {
+            label,
+            root,
+            modes: Vec::new(),
+            _dir: dir,
+        }
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.root.join(support::checked_relative(relative))
+    }
+
+    /// Sets the permission bits of `relative`, a file or a directory.
+    #[track_caller]
+    fn chmod(&mut self, relative: &str, mode: u32) {
+        let path = self.path(relative);
+        let before = fs::symlink_metadata(&path)
+            .unwrap_or_else(|err| panic!("stat {}: {err}", path.display()))
+            .permissions()
+            .mode()
+            & 0o7777;
+        self.modes.push((path.clone(), before));
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+            .unwrap_or_else(|err| panic!("chmod {mode:o} {}: {err}", path.display()));
+    }
+
+    /// Writes `contents` to `relative` with the modification time of edit
+    /// `generation` ([`support::edit_mtime`]).
+    #[track_caller]
+    fn write(&self, relative: &str, contents: &str, generation: u32) {
+        support::write_file(
+            &self.root,
+            relative,
+            contents,
+            support::edit_mtime(generation),
+        );
+    }
+
+    /// Makes the tree a git repository whose one commit holds every file,
+    /// with the index directory excluded and no line-ending or case
+    /// conversion, which would keep the git fast path off.
+    #[track_caller]
+    fn commit_all(&self) {
+        self.git(&["init", "-q", "."]);
+        let info = self.root.join(".git/info");
+        fs::create_dir_all(&info).expect("create .git/info");
+        fs::write(info.join("exclude"), ".codegraph/\n").expect("write .git/info/exclude");
+        for (key, value) in [
+            ("core.autocrlf", "false"),
+            ("core.ignorecase", "false"),
+            ("core.precomposeunicode", "false"),
+        ] {
+            self.git(&["config", key, value]);
+        }
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "init"]);
+    }
+
+    #[track_caller]
+    fn git(&self, args: &[&str]) {
+        let mut command = Command::new("git");
+        for name in GIT_LOCAL_ENV {
+            command.env_remove(name);
+        }
+        let output = command
+            .args([
+                "-c",
+                "user.name=cg",
+                "-c",
+                "user.email=cg@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&self.root)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} in {}: {}",
+            self.root.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Runs `codegraph init`, which must exit 0.
+    #[track_caller]
+    fn init(&self) {
+        support::codegraph(&self.root, [OsStr::new("init"), self.root.as_os_str()]);
+    }
+
+    /// The `cli` driver: `codegraph sync`, which must exit 0.
+    #[track_caller]
+    fn cli_sync(&self) {
+        support::codegraph(&self.root, [OsStr::new("sync"), self.root.as_os_str()]);
+    }
+
+    /// The `watch` driver: the in-process sync of exactly `changed`.
+    #[track_caller]
+    fn watch_sync(&self, changed: &[&str]) {
+        codegraph_watch::sync_changed_paths(
+            &self.root,
+            self.db(),
+            changed.iter().map(|path| self.path(path)),
+        )
+        .unwrap_or_else(|err| panic!("[{}] watcher-path sync of {changed:?}: {err:#}", self.label));
+    }
+
+    /// What `codegraph status --json` reports pending, as added, modified
+    /// and removed paths; the index must be current.
+    #[track_caller]
+    fn status_pending(&self) -> PendingChanges {
+        let output = support::codegraph(
+            &self.root,
+            [
+                OsStr::new("status"),
+                self.root.as_os_str(),
+                OsStr::new("--json"),
+            ],
+        );
+        let status: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|err| panic!("[{}] status --json is not JSON: {err}", self.label));
+        assert_eq!(
+            status["extractionStatus"], "current",
+            "[{}] status --json: {status:#}",
+            self.label
+        );
+        let paths = |key: &str| -> Vec<String> {
+            status["pendingChanges"][key]
+                .as_array()
+                .unwrap_or_else(|| panic!("[{}] no pendingChanges.{key}: {status:#}", self.label))
+                .iter()
+                .map(|path| path.as_str().expect("a pending path").to_string())
+                .collect()
+        };
+        PendingChanges {
+            added: paths("addedPaths"),
+            modified: paths("modifiedPaths"),
+            removed: paths("removedPaths"),
+        }
+    }
+
+    /// The pending changes the index reports in-process, and which
+    /// computation answered; the full inventory must agree.
+    #[track_caller]
+    fn pending(&self) -> (PendingChanges, PendingSource) {
+        let paths = support::index_paths(&self.root);
+        let store =
+            Store::open_for_read(&paths, Instant::now() + Duration::from_secs(30), || false)
+                .unwrap_or_else(|err| panic!("[{}] open the index for reading: {err}", self.label));
+        let detailed = codegraph_watch::pending_project_changes_detailed(&self.root, &store)
+            .unwrap_or_else(|err| panic!("[{}] pending changes: {err:#}", self.label));
+        let full = codegraph_watch::pending_full_inventory(&self.root, &store)
+            .unwrap_or_else(|err| panic!("[{}] full inventory: {err:#}", self.label));
+        assert_eq!(
+            detailed.0, full,
+            "[{}] the {:?} answer differs from the full inventory",
+            self.label, detailed.1
+        );
+        detailed
+    }
+
+    fn db(&self) -> PathBuf {
+        support::db_path(&self.root)
+    }
+
+    #[track_caller]
+    fn graph(&self) -> Graph {
+        Graph::load(&self.db())
+    }
+
+    /// The stored row of `path`, read through an immutable connection.
+    #[track_caller]
+    fn file_row(&self, path: &str) -> Option<FileStamp> {
+        let db = self.db();
+        let conn = Connection::open_with_flags(
+            immutable_uri(&db),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap_or_else(|err| panic!("open {}: {err}", db.display()));
+        let row = conn.query_row(
+            "SELECT size, modified_at, content_hash, language, node_count, errors, generated, \
+             (SELECT count(*) FROM nodes WHERE nodes.file_path = files.path) \
+             FROM files WHERE path = ?1",
+            [path],
+            |row| {
+                Ok(FileStamp {
+                    size: row.get(0)?,
+                    modified_at: row.get(1)?,
+                    content_hash: row.get(2)?,
+                    language: row.get(3)?,
+                    node_count: row.get(4)?,
+                    errors: row
+                        .get::<_, Option<String>>(5)?
+                        .map(|text| serde_json::from_str(&text).expect("errors is JSON")),
+                    generated: row.get(6)?,
+                    nodes: row.get(7)?,
+                })
+            },
+        );
+        match row {
+            Ok(stamp) => Some(stamp),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(err) => panic!("read the row of {path} in {}: {err}", db.display()),
+        }
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        for (path, mode) in self.modes.iter().rev() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+        }
+    }
+}
+
+/// One stored file row, with the number of nodes the file holds.
+#[derive(Debug, PartialEq)]
+struct FileStamp {
+    size: i64,
+    modified_at: i64,
+    content_hash: String,
+    language: String,
+    node_count: i64,
+    errors: Option<Value>,
+    generated: bool,
+    nodes: i64,
+}
+
+impl FileStamp {
+    /// The row of a TypeScript file whose read `error` denied: a stamp no
+    /// file on disk matches, and no node.
+    fn read_failed(error: &str) -> Self {
+        Self {
+            size: -1,
+            modified_at: 0,
+            content_hash: String::new(),
+            language: "typescript".to_string(),
+            node_count: 0,
+            errors: Some(json!([error])),
+            generated: false,
+            nodes: 0,
+        }
+    }
+}
+
+/// The `file:` URI of `db` that opens it with `immutable=1`: no lock, and no
+/// `-wal` or `-shm` beside it, which the CLI would refuse.
+fn immutable_uri(db: &Path) -> String {
+    let mut uri = String::from("file:");
+    for byte in db.to_str().expect("a UTF-8 index path").bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("write to a String");
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
+}
+
+/// `relative`'s size and modification time in `tree`.
+#[track_caller]
+fn stat_of(tree: &Tree, relative: &str) -> (u64, SystemTime) {
+    let metadata = fs::metadata(tree.path(relative))
+        .unwrap_or_else(|err| panic!("[{}] stat {relative}: {err}", tree.label));
+    (
+        metadata.len(),
+        metadata.modified().expect("a modification time"),
+    )
+}
+
+/// The file at `relative` must refuse this process a read: what the case's
+/// mode change is for.
+#[track_caller]
+fn assert_unreadable(tree: &Tree, relative: &str) {
+    match fs::File::open(tree.path(relative)) {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+        other => panic!(
+            "[{}] {relative} must refuse a read once its mode changed: {other:?}",
+            tree.label
+        ),
+    }
+}
+
+/// The row of `path` in each of `trees` must be `expected`.
+#[track_caller]
+fn assert_rows(case: &str, trees: &[&Tree], path: &str, expected: &FileStamp) {
+    for tree in trees {
+        assert_eq!(
+            tree.file_row(path).as_ref(),
+            Some(expected),
+            "[{case}] the {} index's row of {path}",
+            tree.label
+        );
+    }
+}
+
+/// Changes as `pending` lists them.
+fn changes(added: &[&str], modified: &[&str], removed: &[&str]) -> PendingChanges {
+    let owned = |paths: &[&str]| paths.iter().map(|path| (*path).to_string()).collect();
+    PendingChanges {
+        added: owned(added),
+        modified: owned(modified),
+        removed: owned(removed),
+    }
+}
+
+/// What `cli` and `watch` report pending before they sync: `expected`, from
+/// `codegraph status --json` and in-process, where `source` must answer.
+#[track_caller]
+fn assert_pending(
+    case: &str,
+    cli: &Tree,
+    watch: &Tree,
+    expected: &PendingChanges,
+    source: PendingSource,
+) {
+    assert_eq!(
+        &cli.status_pending(),
+        expected,
+        "[{case}] what codegraph status --json reports pending"
+    );
+    let (pending, answered) = watch.pending();
+    assert_eq!(
+        answered, source,
+        "[{case}] which computation answered (a system or global git attributes file keeps \
+         the git fast path off)"
+    );
+    assert_eq!(
+        &pending, expected,
+        "[{case}] the in-process pending changes"
+    );
+}
+
+/// Each synced tree must equal `fresh`, an index of the same disk state built
+/// by `init`: every canonical row ([`canonicalize_db`]) and every metadata
+/// row of [`METADATA_PREFIXES`]. Each then reports nothing pending.
+#[track_caller]
+fn assert_converges(case: &str, fresh: &Tree, synced: &[&Tree]) {
+    let fresh_graph = fresh.graph();
+    let expected = canonicalize_db(&fresh.db()).expect("canonicalize the fresh index");
+    let mut divergent = Vec::new();
+    for tree in synced {
+        let actual = canonicalize_db(&tree.db()).expect("canonicalize the synced index");
+        if let Err(diff) = diff_canonical(&expected, &actual, None) {
+            divergent.push(format!(
+                "=== {} driver: {} canonical difference(s) from a fresh index\n{}{diff}",
+                tree.label,
+                diff.entries().len(),
+                readable_difference(&fresh_graph, &tree.graph()),
+            ));
+        }
+        for prefix in METADATA_PREFIXES {
+            let fresh_rows = comparable_rows(&fresh.db(), prefix);
+            let rows = comparable_rows(&tree.db(), prefix);
+            if rows != fresh_rows {
+                divergent.push(format!(
+                    "=== {} driver: the {prefix} rows differ from a fresh index\n\
+                     synced: {rows:#?}\nfresh: {fresh_rows:#?}",
+                    tree.label
+                ));
+            }
+        }
+    }
+    assert!(
+        divergent.is_empty(),
+        "[{case}] a sync diverges from a fresh index\n{}\n=== fresh index\n{}",
+        divergent.join("\n"),
+        fresh_graph.report(),
+    );
+    for tree in synced {
+        let (pending, _) = tree.pending();
+        assert!(
+            pending.is_empty(),
+            "[{case}] the {} index still reports pending changes after its sync: {pending:?}",
+            tree.label
+        );
+    }
+}
+
+/// `edge` of the probe notation must be in `graph`.
+#[track_caller]
+fn assert_edge(case: &str, label: &str, graph: &Graph, (source, kind, target): (&str, &str, &str)) {
+    assert!(
+        !graph.edges_matching(source, kind, target).is_empty(),
+        "[{case}] the {label} index has no {source} -[{kind}]-> {target}\n{}",
+        graph.report()
+    );
+}
+
+/// The call [`B_TS`] makes into [`A_TS`].
+const BAR_CALLS_FOO: (&str, &str, &str) = ("function bar", "calls", "function foo");
+
+/// A file that cannot be read appears beside an indexed one that imports it:
+/// the inventory counts it added, and each sync records the error row a
+/// fresh index records.
+#[test]
+fn an_unreadable_file_appears() {
+    const CASE: &str = "an_unreadable_file_appears";
+    if !modes_apply(CASE) {
+        return;
+    }
+    let mut cli = Tree::new("cli", &[("src/b.ts", B_TS)]);
+    let mut watch = Tree::new("watch", &[("src/b.ts", B_TS)]);
+    for tree in [&mut cli, &mut watch] {
+        tree.init();
+        tree.write("src/a.ts", A_TS, 1);
+        tree.chmod("src/a.ts", 0o000);
+        assert_unreadable(tree, "src/a.ts");
+    }
+    let added = changes(&["src/a.ts"], &[], &[]);
+    assert_pending(CASE, &cli, &watch, &added, PendingSource::FullInventory);
+    cli.cli_sync();
+    watch.watch_sync(&["src/a.ts"]);
+
+    let mut fresh = Tree::new("fresh", &[("src/a.ts", A_TS), ("src/b.ts", B_TS)]);
+    fresh.chmod("src/a.ts", 0o000);
+    fresh.init();
+    let error_row = FileStamp::read_failed(DENIED);
+    assert_rows(CASE, &[&fresh, &cli, &watch], "src/a.ts", &error_row);
+    assert_converges(CASE, &fresh, &[&cli, &watch]);
+}
+
+/// A file indexed while it could not be read becomes readable, its size and
+/// modification time as they were (a mode change moves neither): its error
+/// row matches no stat, so the inventory counts it modified and each sync
+/// reads it, as a fresh index of the readable tree does.
+#[test]
+fn an_unreadable_file_becomes_readable() {
+    const CASE: &str = "an_unreadable_file_becomes_readable";
+    if !modes_apply(CASE) {
+        return;
+    }
+    let files = [("src/a.ts", A_TS), ("src/b.ts", B_TS)];
+    let mut cli = Tree::new("cli", &files);
+    let mut watch = Tree::new("watch", &files);
+    for tree in [&mut cli, &mut watch] {
+        tree.chmod("src/a.ts", 0o000);
+        assert_unreadable(tree, "src/a.ts");
+        tree.init();
+    }
+    assert_rows(
+        CASE,
+        &[&cli, &watch],
+        "src/a.ts",
+        &FileStamp::read_failed(DENIED),
+    );
+    for tree in [&mut cli, &mut watch] {
+        let before = stat_of(tree, "src/a.ts");
+        tree.chmod("src/a.ts", 0o644);
+        assert_eq!(
+            stat_of(tree, "src/a.ts"),
+            before,
+            "[{CASE}] the mode change keeps the size and modification time"
+        );
+    }
+    let modified = changes(&[], &["src/a.ts"], &[]);
+    assert_pending(CASE, &cli, &watch, &modified, PendingSource::FullInventory);
+    cli.cli_sync();
+    watch.watch_sync(&["src/a.ts"]);
+
+    let fresh = Tree::new("fresh", &files);
+    fresh.init();
+    assert_edge(CASE, "fresh", &fresh.graph(), BAR_CALLS_FOO);
+    assert_converges(CASE, &fresh, &[&cli, &watch]);
+}
+
+fn git_available() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// A file indexed readable stops being readable, its size and modification
+/// time unchanged: the inventory counts it modified, the git fast path
+/// answering when `git` makes each tree a repository whose commit holds the
+/// file, and each sync replaces the file's nodes with the error row a fresh
+/// index of the same disk state records.
+fn file_becomes_unreadable(case: &str, git: bool) {
+    if !modes_apply(case) {
+        return;
+    }
+    if git && !git_available() {
+        eprintln!("[{case}] skipped: no git");
+        return;
+    }
+    let files = [("src/a.ts", A_TS), ("src/b.ts", B_TS)];
+    let mut cli = Tree::new("cli", &files);
+    let mut watch = Tree::new("watch", &files);
+    for tree in [&mut cli, &mut watch] {
+        if git {
+            tree.commit_all();
+        }
+        tree.init();
+        assert_edge(case, tree.label, &tree.graph(), BAR_CALLS_FOO);
+        let before = stat_of(tree, "src/a.ts");
+        tree.chmod("src/a.ts", 0o000);
+        assert_unreadable(tree, "src/a.ts");
+        assert_eq!(
+            stat_of(tree, "src/a.ts"),
+            before,
+            "[{case}] the mode change keeps the size and modification time"
+        );
+    }
+    let source = if git {
+        PendingSource::GitFastPath
+    } else {
+        PendingSource::FullInventory
+    };
+    let modified = changes(&[], &["src/a.ts"], &[]);
+    assert_pending(case, &cli, &watch, &modified, source);
+    cli.cli_sync();
+    watch.watch_sync(&["src/a.ts"]);
+
+    let mut fresh = Tree::new("fresh", &files);
+    fresh.chmod("src/a.ts", 0o000);
+    fresh.init();
+    let error_row = FileStamp::read_failed(DENIED);
+    assert_rows(case, &[&fresh, &cli, &watch], "src/a.ts", &error_row);
+    assert_converges(case, &fresh, &[&cli, &watch]);
+}
+
+#[test]
+fn a_file_becomes_unreadable_with_its_stat_unchanged() {
+    file_becomes_unreadable("a_file_becomes_unreadable_with_its_stat_unchanged", false);
+}
+
+#[test]
+fn a_committed_file_becomes_unreadable_with_its_stat_unchanged() {
+    file_becomes_unreadable(
+        "a_committed_file_becomes_unreadable_with_its_stat_unchanged",
+        true,
+    );
+}
+
+/// `dir` must still list `name` while a stat of the entry is refused: what
+/// taking a directory's search bit away leaves.
+#[track_caller]
+fn assert_listed_but_not_stated(tree: &Tree, dir: &str, name: &str) {
+    let listed = fs::read_dir(tree.path(dir))
+        .unwrap_or_else(|err| panic!("[{}] list {dir}: {err}", tree.label))
+        .map(|entry| entry.expect("a directory entry").file_name())
+        .collect::<Vec<_>>();
+    assert!(
+        listed.iter().any(|entry| entry == name),
+        "[{}] {dir} lists {listed:?}, not {name}",
+        tree.label
+    );
+    match fs::metadata(tree.path(dir).join(name)) {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+        other => panic!(
+            "[{}] a stat of {dir}/{name} must be refused: {other:?}",
+            tree.label
+        ),
+    }
+}
+
+/// An indexed file's directory loses its search bit: the directory still
+/// lists the file, but a stat of it is refused as a read is. The inventory
+/// counts the file modified, and each sync (the in-process one handed the
+/// file's path) records the error row a fresh index records, where a stat
+/// that fails for a reason other than absence once removed the row.
+#[test]
+fn a_directory_loses_its_search_permission() {
+    const CASE: &str = "a_directory_loses_its_search_permission";
+    if !modes_apply(CASE) {
+        return;
+    }
+    let files = [("src/sub/c.ts", SUB_TS), ("src/uses.ts", USES_SUB)];
+    let mut cli = Tree::new("cli", &files);
+    let mut watch = Tree::new("watch", &files);
+    for tree in [&mut cli, &mut watch] {
+        tree.init();
+        let call = ("function outer", "calls", "function inner");
+        assert_edge(CASE, tree.label, &tree.graph(), call);
+        tree.chmod("src/sub", 0o644);
+        assert_listed_but_not_stated(tree, "src/sub", "c.ts");
+    }
+    let modified = changes(&[], &["src/sub/c.ts"], &[]);
+    assert_pending(CASE, &cli, &watch, &modified, PendingSource::FullInventory);
+    cli.cli_sync();
+    watch.watch_sync(&["src/sub/c.ts"]);
+
+    let mut fresh = Tree::new("fresh", &files);
+    fresh.chmod("src/sub", 0o644);
+    fresh.init();
+    let error_row = FileStamp::read_failed(DENIED);
+    assert_rows(CASE, &[&fresh, &cli, &watch], "src/sub/c.ts", &error_row);
+    assert_converges(CASE, &fresh, &[&cli, &watch]);
+}
+
+/// A file over `max_file_size` stops being readable, its stat unchanged. A
+/// file over the limit is recorded by its size alone and never opened, so
+/// nothing is pending, each sync keeps its row, and a fresh index records
+/// the same row whether its read would be denied or not.
+#[test]
+fn an_oversize_file_that_becomes_unreadable_is_never_opened() {
+    const CASE: &str = "an_oversize_file_that_becomes_unreadable_is_never_opened";
+    if !modes_apply(CASE) {
+        return;
+    }
+    assert!(BIG_TS.len() > 120 && SMALL_TS.len() <= 120);
+    let files = [
+        (".codegraph/config.toml", SIZE_LIMIT_CONFIG),
+        ("src/big.ts", BIG_TS),
+        ("src/small.ts", SMALL_TS),
+    ];
+    let mut cli = Tree::new("cli", &files);
+    let mut watch = Tree::new("watch", &files);
+    for tree in [&mut cli, &mut watch] {
+        tree.init();
+        let before = stat_of(tree, "src/big.ts");
+        tree.chmod("src/big.ts", 0o000);
+        assert_unreadable(tree, "src/big.ts");
+        assert_eq!(
+            stat_of(tree, "src/big.ts"),
+            before,
+            "[{CASE}] the mode change keeps the size and modification time"
+        );
+    }
+    let nothing = PendingChanges::default();
+    assert_pending(CASE, &cli, &watch, &nothing, PendingSource::FullInventory);
+    cli.cli_sync();
+    watch.watch_sync(&["src/big.ts"]);
+
+    let mut fresh = Tree::new("fresh", &files);
+    fresh.chmod("src/big.ts", 0o000);
+    fresh.init();
+    let oversize = format!("File exceeds max size ({} > 120): src/big.ts", BIG_TS.len());
+    for tree in [&fresh, &cli, &watch] {
+        let row = tree
+            .file_row("src/big.ts")
+            .unwrap_or_else(|| panic!("[{CASE}] the {} index has no src/big.ts", tree.label));
+        assert_eq!(
+            (row.size, row.node_count, row.nodes, row.errors),
+            (BIG_TS.len() as i64, 0, 0, Some(json!([oversize]))),
+            "[{CASE}] the {} index's row of src/big.ts is its size stamp",
+            tree.label
+        );
+    }
+    assert_converges(CASE, &fresh, &[&cli, &watch]);
+}
