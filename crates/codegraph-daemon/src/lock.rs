@@ -315,10 +315,14 @@ pub(crate) enum StaleHealCheckpoint {
     /// the namespace is momentarily unowned and open to any starter. The socket
     /// has not been touched.
     StaleRecordCleared,
+    /// The window that confirms the socket dead is over, whatever it found,
+    /// and still NOTHING is claimed. The socket has not been touched.
+    SocketConfirmed,
     /// This cleaner WON the heal claim — its own pid record is published, so
     /// every starter now reports `Taken`. The socket has not been touched.
     HealClaimHeld,
-    /// The stale socket is gone; the heal claim is STILL published and still ours.
+    /// The socket confirmed dead is gone, if it was; the heal claim is STILL
+    /// published and still ours.
     SocketRemoved,
 }
 
@@ -347,40 +351,57 @@ pub(crate) enum StaleHealCheckpoint {
 /// that, because an unlink performed while owning nothing is unsafe in either
 /// order.
 ///
-/// So the sequence is claim-then-clean, and every step after the liveness gate is
-/// conditional on WINNING the claim:
+/// So the sequence is confirm, claim, then clean, and the unlink is conditional
+/// on WINNING the claim:
 ///
 /// 1. read the RECORDED socket (the record is the only place a fallback path is
 ///    written down; a path that is not one of the project's candidates names
 ///    no socket to remove), then remove the stale record — owner-gated, so a
 ///    live owner's namespace is never entered;
-/// 2. re-claim the pid record via [`try_acquire_daemon_lock`], i.e. with the very
+/// 2. confirm the socket dead while holding NOTHING
+///    ([`crate::transport::confirm_dead_socket`]): the entry itself must be a
+///    socket that keeps its device and inode and refuses every probe of a
+///    window. Outside Linux and Android a live listener whose accept backlog
+///    is full refuses a connect too, so there the window takes about a second,
+///    and a claim held across it would keep every starter waiting that long.
+///    A start that claims and binds meanwhile replaces the entry, which ends
+///    the window, and holds the record that step 3 then fails to claim;
+/// 3. re-claim the pid record via [`try_acquire_daemon_lock`], i.e. with the very
 ///    same `create_new` token a starter uses. LOSING this claim means a
 ///    replacement (or a competing cleaner) now owns the namespace, so this cleaner
-///    returns `false` and touches NOTHING — that is what closes the window rather
+///    returns `false` and touches NOTHING — that is what closes the race rather
 ///    than narrowing it;
-/// 3. unlink the stale socket while the claim excludes every starter, so no
-///    process can have bound that path in the meantime, and only if it is a
-///    socket that refuses a connection ([`crate::transport::dead_socket_entry`]);
-/// 4. release the claim last, re-corroborated against our own pid
+/// 4. unlink the socket while the claim excludes every starter, so no process
+///    can have bound that path in the meantime, and only when it is still the
+///    socket step 2 confirmed (same device and inode) and refuses one more
+///    connect ([`crate::transport::remove_confirmed_dead`]); nothing sleeps
+///    under the claim;
+/// 5. release the claim last, re-corroborated against our own pid
 ///    ([`cleanup_owned_lock`]).
 ///
 /// An ABSENT pid record is treated as an unowned namespace when no daemon of the
-/// project answers: step 2 then claims it, so the socket is still only ever
+/// project answers: step 3 then claims it, so the socket is still only ever
 /// removed under a held claim. A crash mid-heal leaves a record naming this
 /// now-dead process and no socket — exactly the self-healing residue the next
 /// heal clears.
 ///
 /// On Windows the recorded "socket path" is a bare namespaced pipe name rather
-/// than a filesystem entry, so step 3 removes nothing (a pipe disappears with
-/// its owning process); steps 1, 2 and 4 operate on the real pid file and are
+/// than a filesystem entry, so steps 2 and 4 do nothing (a pipe disappears with
+/// its owning process); steps 1, 3 and 5 operate on the real pid file and are
 /// what carry the exclusion there.
 pub fn clear_stale_daemon_socket(project_root: &Path) -> bool {
-    clear_stale_daemon_socket_with(project_root, |_| {})
+    clear_stale_daemon_socket_with(
+        project_root,
+        crate::transport::DEAD_SOCKET_WINDOW,
+        thread::sleep,
+        |_| {},
+    )
 }
 
 fn clear_stale_daemon_socket_with(
     project_root: &Path,
+    window: crate::transport::DeadSocketWindow,
+    mut sleep: impl FnMut(Duration),
     mut checkpoint: impl FnMut(StaleHealCheckpoint),
 ) -> bool {
     let Ok(pid_path) = daemon_pid_path(project_root) else {
@@ -404,6 +425,18 @@ fn clear_stale_daemon_socket_with(
     }
     checkpoint(StaleHealCheckpoint::StaleRecordCleared);
 
+    // A record replaced under a live daemon names a dead pid while that daemon
+    // still serves on the socket, so the socket must prove dead itself: over a
+    // window of probes that may sleep, so before any claim. Windows has no
+    // socket file to remove.
+    #[cfg(unix)]
+    let confirmed = socket_path
+        .as_deref()
+        .and_then(|path| crate::transport::confirm_dead_socket(path, window, &mut sleep));
+    #[cfg(not(unix))]
+    let _ = (socket_path, window, &mut sleep);
+    checkpoint(StaleHealCheckpoint::SocketConfirmed);
+
     // Become the owner before deleting anything in the namespace. A lost claim
     // means somebody else owns it now; their socket is not ours to unlink.
     let claim_pid = match try_acquire_daemon_lock(project_root) {
@@ -425,18 +458,13 @@ fn clear_stale_daemon_socket_with(
     };
     checkpoint(StaleHealCheckpoint::HealClaimHeld);
 
-    // Under the claim no starter can have bound this path. That alone does not
-    // make it stale: a record replaced under a live daemon names a dead pid while
-    // that daemon still serves on the socket. So only a socket that refuses a
-    // connection goes. Windows has no socket file to remove.
+    // Under the claim no starter can have bound this path. The socket goes only
+    // when it is still the one confirmed dead and refuses once more; nothing
+    // waits here.
     #[cfg(unix)]
-    if let Some(socket_path) = &socket_path
-        && crate::transport::dead_socket_entry(socket_path)
-    {
-        let _ = fs::remove_file(socket_path);
+    if let Some(confirmed) = &confirmed {
+        let _ = crate::transport::remove_confirmed_dead(confirmed);
     }
-    #[cfg(not(unix))]
-    let _ = socket_path;
     checkpoint(StaleHealCheckpoint::SocketRemoved);
 
     // Release the claim last, re-corroborated against our pid.
@@ -1783,16 +1811,21 @@ mod tests {
         fs::write(&socket, b"stale").unwrap();
 
         let mut replacement_ran = false;
-        let healed = clear_stale_daemon_socket_with(&base, |checkpoint| {
-            if checkpoint != StaleHealCheckpoint::StaleRecordCleared {
-                return;
-            }
-            // A replacement start wins the freed namespace here: it claims the
-            // record with its own LIVE pid and binds the same socket path.
-            replacement_ran = true;
-            publish_record(&pid_path, process::id(), &socket);
-            fs::write(&socket, b"live-replacement").unwrap();
-        });
+        let healed = clear_stale_daemon_socket_with(
+            &base,
+            crate::transport::DEAD_SOCKET_WINDOW,
+            thread::sleep,
+            |checkpoint| {
+                if checkpoint != StaleHealCheckpoint::StaleRecordCleared {
+                    return;
+                }
+                // A replacement start wins the freed namespace here: it claims the
+                // record with its own LIVE pid and binds the same socket path.
+                replacement_ran = true;
+                publish_record(&pid_path, process::id(), &socket);
+                fs::write(&socket, b"live-replacement").unwrap();
+            },
+        );
 
         assert!(replacement_ran, "the replacement ran at the checkpoint");
         assert!(
@@ -1834,31 +1867,37 @@ mod tests {
 
         let mut competing_start = None;
         let mut saw_socket_removed = false;
-        let healed = clear_stale_daemon_socket_with(&base, |checkpoint| match checkpoint {
-            StaleHealCheckpoint::HealClaimHeld => {
-                let claim = read_pid_record_tolerant(&pid_path)
-                    .info()
-                    .cloned()
-                    .expect("the heal claim is published");
-                assert_eq!(
-                    claim.pid,
-                    process::id(),
-                    "the heal claim must name this cleaner"
-                );
-                assert_socket_file_present(&socket, "the socket is untouched under the claim");
-                competing_start =
-                    Some(try_acquire_daemon_lock(&base).expect("competing start under the claim"));
-            }
-            StaleHealCheckpoint::SocketRemoved => {
-                saw_socket_removed = true;
-                assert_socket_file_absent(&socket, "the stale socket is gone at this boundary");
-                assert!(
-                    pid_path.exists(),
-                    "the heal claim must STILL be published while the socket is unlinked"
-                );
-            }
-            StaleHealCheckpoint::StaleRecordCleared => {}
-        });
+        let healed = clear_stale_daemon_socket_with(
+            &base,
+            crate::transport::DEAD_SOCKET_WINDOW,
+            thread::sleep,
+            |checkpoint| match checkpoint {
+                StaleHealCheckpoint::HealClaimHeld => {
+                    let claim = read_pid_record_tolerant(&pid_path)
+                        .info()
+                        .cloned()
+                        .expect("the heal claim is published");
+                    assert_eq!(
+                        claim.pid,
+                        process::id(),
+                        "the heal claim must name this cleaner"
+                    );
+                    assert_socket_file_present(&socket, "the socket is untouched under the claim");
+                    competing_start = Some(
+                        try_acquire_daemon_lock(&base).expect("competing start under the claim"),
+                    );
+                }
+                StaleHealCheckpoint::SocketRemoved => {
+                    saw_socket_removed = true;
+                    assert_socket_file_absent(&socket, "the stale socket is gone at this boundary");
+                    assert!(
+                        pid_path.exists(),
+                        "the heal claim must STILL be published while the socket is unlinked"
+                    );
+                }
+                StaleHealCheckpoint::StaleRecordCleared | StaleHealCheckpoint::SocketConfirmed => {}
+            },
+        );
 
         match competing_start.expect("a competing start ran under the claim") {
             AcquireResult::Taken { existing, .. } => {
@@ -1918,12 +1957,17 @@ mod tests {
         assert!(!pid_path.exists(), "precondition: no record at all");
 
         let mut claim_held_with_socket_present = false;
-        let healed = clear_stale_daemon_socket_with(&base, |checkpoint| {
-            if checkpoint == StaleHealCheckpoint::HealClaimHeld {
-                claim_held_with_socket_present =
-                    record_names(&pid_path, process::id()) && socket_file_present(&socket);
-            }
-        });
+        let healed = clear_stale_daemon_socket_with(
+            &base,
+            crate::transport::DEAD_SOCKET_WINDOW,
+            thread::sleep,
+            |checkpoint| {
+                if checkpoint == StaleHealCheckpoint::HealClaimHeld {
+                    claim_held_with_socket_present =
+                        record_names(&pid_path, process::id()) && socket_file_present(&socket);
+                }
+            },
+        );
 
         assert!(
             claim_held_with_socket_present,
@@ -2028,6 +2072,297 @@ mod tests {
         assert_entry_absent(&pid_path, "the replaced record and the heal claim are gone");
         drop(live);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The window of Unix other than Linux and Android, injected so the heal
+    /// probes and sleeps the same on every platform.
+    #[cfg(unix)]
+    const FIVE_PROBES: crate::transport::DeadSocketWindow = crate::transport::DeadSocketWindow {
+        probes: 5,
+        interval: Duration::from_millis(250),
+    };
+
+    /// A heal's checkpoints and sleeps, in the order they came.
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HealStep {
+        At(StaleHealCheckpoint),
+        Slept(Duration),
+    }
+
+    /// Fails when the record at `pid_path` names this process: a heal that
+    /// sleeps then holds its claim.
+    #[cfg(unix)]
+    fn assert_no_claim_held(pid_path: &Path) {
+        assert!(
+            !record_names(pid_path, process::id()),
+            "a sleep came while this process held the claim"
+        );
+    }
+
+    #[cfg(unix)]
+    fn quiet_options() -> crate::DaemonOptions {
+        crate::DaemonOptions {
+            run_mcp: false,
+            watch: false,
+            ..crate::DaemonOptions::default()
+        }
+    }
+
+    /// The heal confirms the socket dead before it claims anything: every
+    /// sleep of the window comes between clearing the stale record and the
+    /// claim, none after it, and the dead socket is removed under the claim.
+    #[cfg(unix)]
+    #[test]
+    fn the_heal_confirms_before_its_claim_and_never_waits_under_it() {
+        use HealStep::{At, Slept};
+        use StaleHealCheckpoint::{
+            HealClaimHeld, SocketConfirmed, SocketRemoved, StaleRecordCleared,
+        };
+
+        let base = temp_base("heal-window");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let socket = socket_path_of(&base);
+        publish_record(&pid_path, dead_pid(), &socket);
+        publish_socket_file(&socket);
+
+        let steps = std::cell::RefCell::new(Vec::new());
+        let healed = clear_stale_daemon_socket_with(
+            &base,
+            FIVE_PROBES,
+            |pause| {
+                assert_no_claim_held(&pid_path);
+                steps.borrow_mut().push(Slept(pause));
+            },
+            |checkpoint| steps.borrow_mut().push(At(checkpoint)),
+        );
+
+        let pause = Slept(Duration::from_millis(250));
+        assert_eq!(
+            steps.into_inner(),
+            [
+                At(StaleRecordCleared),
+                pause,
+                pause,
+                pause,
+                pause,
+                At(SocketConfirmed),
+                At(HealClaimHeld),
+                At(SocketRemoved),
+            ]
+        );
+        assert!(healed, "a dead pid's record and a dead socket heal");
+        assert_socket_file_absent(&socket, "the dead socket is removed");
+        assert_entry_absent(&pid_path, "the heal claim is released");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A start that comes while the heal holds its claim is told a daemon runs
+    /// for the project, the answer it got before the heal confirmed a socket
+    /// over a window. The heal does not sleep after its claim, removes the
+    /// dead socket and leaves a namespace the next start claims.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_during_the_heal_claim_is_told_a_daemon_runs() {
+        let base = temp_base("heal-claim-start");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let socket = socket_path_of(&base);
+        publish_record(&pid_path, dead_pid(), &socket);
+        publish_socket_file(&socket);
+
+        let claimed = std::cell::Cell::new(false);
+        let mut start = None;
+        let healed = clear_stale_daemon_socket_with(
+            &base,
+            FIVE_PROBES,
+            |_| {
+                assert!(!claimed.get(), "the heal slept after its claim");
+                assert_no_claim_held(&pid_path);
+            },
+            |checkpoint| {
+                if checkpoint == StaleHealCheckpoint::HealClaimHeld {
+                    claimed.set(true);
+                    start = Some(crate::start_or_attach(&base, quiet_options()));
+                }
+            },
+        );
+
+        let answer = match start.expect("a start ran under the heal claim") {
+            Err(err) => format!("{err:#}"),
+            Ok(crate::StartOrAttach::Started(handle)) => {
+                let _ = handle.stop();
+                "a daemon started under the heal claim".to_string()
+            }
+            Ok(crate::StartOrAttach::Attached(_)) => "the start attached".to_string(),
+        };
+        assert!(
+            answer.contains("daemon already running for this project"),
+            "unexpected answer to a start under the heal claim: {answer}"
+        );
+        assert!(healed, "the heal still heals");
+        assert_socket_file_absent(&socket, "the dead socket is removed");
+        assert_entry_absent(&pid_path, "the heal claim is released");
+        let AcquireResult::Acquired { .. } =
+            try_acquire_daemon_lock(&base).expect("a claim after the heal")
+        else {
+            panic!("the namespace the heal left cannot be claimed");
+        };
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A start that wins the namespace while the heal confirms (it claims the
+    /// record and binds a live listener in place of the dead socket) keeps its
+    /// socket and its record: the window sees another inode and confirms
+    /// nothing, and the heal loses its claim.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_during_the_heal_window_keeps_its_socket() {
+        let base = temp_base("heal-window-start");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let socket = socket_path_of(&base);
+        publish_record(&pid_path, dead_pid(), &socket);
+        publish_socket_file(&socket);
+
+        let mut started = None;
+        let healed = clear_stale_daemon_socket_with(
+            &base,
+            FIVE_PROBES,
+            |_| {
+                assert!(
+                    started.is_none(),
+                    "the heal went on confirming a socket that was replaced"
+                );
+                assert_no_claim_held(&pid_path);
+                // The start: its claim, the dead socket moved aside so that its
+                // inode stays taken, and a live listener in its place.
+                publish_record(&pid_path, process::id(), &socket);
+                fs::rename(&socket, socket.with_extension("moved")).unwrap();
+                let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+                let inode = socket_inode(&socket).expect("the live listener is bound");
+                started = Some((listener, inode, fs::read(&pid_path).unwrap()));
+            },
+            |_| {},
+        );
+
+        let (listener, inode, record) = started.expect("the start ran in the window");
+        let kept = socket_inode(&socket);
+        let accepts = std::os::unix::net::UnixStream::connect(&socket).is_ok();
+        let left = fs::read(&pid_path).ok();
+        drop(listener);
+        let _ = fs::remove_dir_all(&base);
+        assert!(!healed, "a heal that lost the namespace healed something");
+        assert_eq!(kept, Some(inode), "the start's socket was removed");
+        assert!(
+            accepts,
+            "the start's listener no longer accepts connections"
+        );
+        assert_eq!(left, Some(record), "the start's record was changed");
+    }
+
+    /// A socket that replaced the confirmed one after the window and before
+    /// the claim is not the socket confirmed dead: the heal leaves it, and
+    /// still releases its claim.
+    #[cfg(unix)]
+    #[test]
+    fn the_heal_keeps_a_socket_replaced_after_its_window() {
+        let base = temp_base("heal-after-window");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let socket = socket_path_of(&base);
+        publish_record(&pid_path, dead_pid(), &socket);
+        publish_socket_file(&socket);
+
+        let mut replacement = None;
+        let healed = clear_stale_daemon_socket_with(
+            &base,
+            FIVE_PROBES,
+            |_| assert_no_claim_held(&pid_path),
+            |checkpoint| {
+                if checkpoint == StaleHealCheckpoint::SocketConfirmed {
+                    // Moved aside, the confirmed socket's inode stays taken, so
+                    // the new socket cannot reuse it.
+                    fs::rename(&socket, socket.with_extension("moved")).unwrap();
+                    publish_socket_file(&socket);
+                    replacement = socket_inode(&socket);
+                }
+            },
+        );
+
+        let left = socket_inode(&socket);
+        let record_gone = fs::symlink_metadata(&pid_path).is_err();
+        let _ = fs::remove_dir_all(&base);
+        assert!(
+            replacement.is_some(),
+            "the socket was replaced after the window"
+        );
+        assert_eq!(
+            left, replacement,
+            "the heal removed a socket it did not confirm dead"
+        );
+        assert!(healed, "the heal releases its claim as usual");
+        assert!(record_gone, "the heal claim is released");
+    }
+
+    /// On Linux a listener whose accept backlog is full makes a connect wait
+    /// (`EAGAIN`) rather than refuse it: it is never confirmed dead, and the
+    /// heal leaves its socket where it is.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_live_listener_with_a_full_backlog_is_not_dead_on_linux() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+
+        let base = temp_base("heal-full-backlog");
+        create_rendezvous_dir(&base);
+        let pid_path = pid_path_of(&base);
+        let socket = socket_path_of(&base);
+        let address = SocketAddrUnix::new(&socket).unwrap();
+        let nonblocking = || {
+            rustix::net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap()
+        };
+        let listener = nonblocking();
+        rustix::net::bind(&listener, &address).unwrap();
+        rustix::net::listen(&listener, 1).unwrap();
+        let mut waiting = Vec::new();
+        loop {
+            let client = nonblocking();
+            match rustix::net::connect(&client, &address) {
+                Ok(()) => waiting.push(client),
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(other) => panic!("a connect to a listener that never accepts: {other}"),
+            }
+            assert!(waiting.len() < 64, "the backlog never filled");
+        }
+        let inode = socket_inode(&socket).expect("the listener is bound");
+        publish_record(&pid_path, dead_pid(), &socket);
+
+        let confirmed = crate::transport::confirm_dead_socket(
+            &socket,
+            crate::transport::DEAD_SOCKET_WINDOW,
+            thread::sleep,
+        );
+        let _ = clear_stale_daemon_socket(&base);
+        let kept = socket_inode(&socket);
+        drop(waiting);
+        drop(listener);
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(
+            confirmed, None,
+            "a listener with a full backlog was confirmed dead"
+        );
+        assert_eq!(
+            kept,
+            Some(inode),
+            "the heal removed the socket of a listener with a full backlog"
+        );
     }
 
     /// A recorded socket path that is not one of this project's own candidates

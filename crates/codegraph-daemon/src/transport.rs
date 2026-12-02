@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 #[cfg(test)]
 use interprocess::local_socket::ListenerNonblockingMode;
@@ -206,25 +207,173 @@ impl Rendezvous {
     }
 }
 
-/// Whether the entry at `path` is provably a socket nobody listens on: the
-/// entry itself (not what a link names) is a socket, and a non-blocking
-/// connect to it is refused. Anything else — a successful connect, a full
-/// backlog on Linux (`EAGAIN`), a permission error, a path too long for an
-/// address, any other error — may be a live listener, so the answer is
-/// `false` and the caller leaves the entry alone. A probe that reaches a live
-/// daemon only opens a session it closes at once.
-///
-/// On macOS a listener whose accept backlog is full also refuses the connect
-/// (`ECONNREFUSED`), so there such a live socket reads as dead.
+/// One probe of a socket entry in a [`DeadSocketWindow`].
 #[cfg(unix)]
-pub(crate) fn dead_socket_entry(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt as _;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    /// The entry is still the socket the window began with, and a
+    /// non-blocking connect to it was refused.
+    Refused,
+    /// Anything else.
+    NotRefused,
+}
 
-    let is_socket =
-        std::fs::symlink_metadata(path).is_ok_and(|entry| entry.file_type().is_socket());
-    if !is_socket {
-        return false;
+/// How many probes of a socket entry, how far apart, must all be refused
+/// before the entry counts as a socket nobody listens on.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "Windows has no socket entry to probe")
+)]
+pub(crate) struct DeadSocketWindow {
+    pub(crate) probes: u32,
+    pub(crate) interval: Duration,
+}
+
+/// Whether a live listener whose accept backlog is full refuses a connect,
+/// the answer a socket nobody listens on gives: on every Unix but Linux and
+/// Android (measured on macOS). Linux makes the connect wait (`EAGAIN`).
+const A_FULL_BACKLOG_REFUSES: bool = cfg!(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android"))
+));
+
+/// How a socket entry is probed before it counts as dead.
+///
+/// Linux and Android: once, as a live listener there never refuses a connect.
+///
+/// Other Unix: five times, 250 ms apart, one second in all. A live listener's
+/// backlog stays full only for as long as it accepts nothing, and a daemon
+/// accepts on every event and wakes at least every 250 ms. So only a listener
+/// that accepts nothing for the whole second, its backlog full all along, is
+/// taken for dead; no new connection reaches it then either.
+///
+/// Windows probes nothing: no cleanup removes a pipe.
+pub(crate) const DEAD_SOCKET_WINDOW: DeadSocketWindow = if A_FULL_BACKLOG_REFUSES {
+    DeadSocketWindow {
+        probes: 5,
+        interval: Duration::from_millis(250),
     }
+} else {
+    DeadSocketWindow {
+        probes: 1,
+        interval: Duration::ZERO,
+    }
+};
+
+/// A socket entry that refused every probe of a [`DeadSocketWindow`], and
+/// the device and inode it had at every probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "Windows has no socket entry to confirm dead")
+)]
+pub(crate) struct ConfirmedDead {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+/// Whether `probe` answers [`Probe::Refused`] on every one of
+/// `window.probes` attempts (at least one), with `sleep(window.interval)`
+/// between two attempts. The first [`Probe::NotRefused`] answers `false` at
+/// once; no sleep follows the last probe.
+#[cfg(unix)]
+pub(crate) fn confirm_dead(
+    mut probe: impl FnMut() -> Probe,
+    window: DeadSocketWindow,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    for attempt in 0..window.probes.max(1) {
+        if attempt > 0 {
+            sleep(window.interval);
+        }
+        if probe() == Probe::NotRefused {
+            return false;
+        }
+    }
+    true
+}
+
+/// Run `window` against the entry at `path`: [`Some`] when, at every probe,
+/// the entry itself (not what a link names) is a socket with the device and
+/// inode it had when the window began, and a non-blocking connect to it is
+/// refused. An entry that is missing or is no socket answers [`None`] with no
+/// probe. Any other answer to a connect may be a live listener's and ends the
+/// window with [`None`]: a connect that goes through (a live daemon then sees
+/// a session close at once), one that would wait, a permission error, a path
+/// too long for an address, any other error. So does an entry replaced
+/// during the window.
+///
+/// The caller must hold no claim on the project's rendezvous: outside Linux
+/// and Android the window sleeps for most of a second
+/// ([`DEAD_SOCKET_WINDOW`]), and a claim would hold off every start that
+/// long.
+#[cfg(unix)]
+pub(crate) fn confirm_dead_socket(
+    path: &Path,
+    window: DeadSocketWindow,
+    sleep: impl FnMut(Duration),
+) -> Option<ConfirmedDead> {
+    let (dev, ino) = socket_identity(path)?;
+    let confirmed = ConfirmedDead {
+        path: path.to_path_buf(),
+        dev,
+        ino,
+    };
+    confirm_dead(|| confirmed.probe(), window, sleep).then_some(confirmed)
+}
+
+/// Under a claim: remove the entry `confirmed` names when it is still a
+/// socket with the same device and inode and one more non-blocking connect
+/// to it is refused. Never sleeps. `true` when the entry was removed.
+#[cfg(unix)]
+pub(crate) fn remove_confirmed_dead(confirmed: &ConfirmedDead) -> bool {
+    confirmed.probe() == Probe::Refused && std::fs::remove_file(&confirmed.path).is_ok()
+}
+
+#[cfg(unix)]
+impl ConfirmedDead {
+    /// The path of the socket entry confirmed dead.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the entry at the path is still the socket confirmed dead: a
+    /// socket with the same device and inode. Nothing connects to it.
+    pub(crate) fn still_there(&self) -> bool {
+        socket_identity(&self.path) == Some((self.dev, self.ino))
+    }
+
+    /// One probe: refused when the entry is the confirmed socket both before
+    /// and after a non-blocking connect is refused, so that the refusal came
+    /// from this socket.
+    fn probe(&self) -> Probe {
+        if self.still_there() && connect_refused(&self.path) && self.still_there() {
+            Probe::Refused
+        } else {
+            Probe::NotRefused
+        }
+    }
+}
+
+/// The device and inode of the entry at `path` when the entry itself, not
+/// what a link names, is a socket.
+#[cfg(unix)]
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|entry| entry.file_type().is_socket())
+        .map(|entry| (entry.dev(), entry.ino()))
+}
+
+/// Whether a non-blocking connect to `path` is refused. A path that is no
+/// socket address, a probe socket that cannot be made, and every other
+/// answer are not.
+#[cfg(unix)]
+fn connect_refused(path: &Path) -> bool {
     let Ok(address) = rustix::net::SocketAddrUnix::new(path) else {
         return false;
     };
@@ -634,33 +783,199 @@ mod tests {
         dir
     }
 
-    /// Only a socket entry that refuses a connection is dead: a listening
-    /// socket, a link to a dead socket, a regular file and a missing path are
-    /// all left alone.
+    /// The window of Unix other than Linux and Android, injected so a test
+    /// sees the same probes and sleeps on every platform.
+    const FIVE_PROBES: DeadSocketWindow = DeadSocketWindow {
+        probes: 5,
+        interval: Duration::from_millis(250),
+    };
+
+    /// A sleep for a window that must not run.
+    fn never_sleeps(pause: Duration) {
+        panic!("a probe that should end the window at once slept {pause:?}");
+    }
+
+    /// [`confirm_dead`] over `answers`, one per probe asked: the verdict, how
+    /// many probes were asked and every sleep, in order.
+    fn run_window(window: DeadSocketWindow, answers: &[Probe]) -> (bool, usize, Vec<Duration>) {
+        let mut asked = 0;
+        let mut slept = Vec::new();
+        let dead = confirm_dead(
+            || {
+                let answer = answers[asked];
+                asked += 1;
+                answer
+            },
+            window,
+            |pause| slept.push(pause),
+        );
+        (dead, asked, slept)
+    }
+
+    /// Five refusals confirm a socket dead, with a 250 ms sleep between two
+    /// probes and none after the last.
+    #[test]
+    fn a_window_is_dead_when_every_probe_is_refused() {
+        assert_eq!(
+            run_window(FIVE_PROBES, &[Probe::Refused; 5]),
+            (true, 5, vec![Duration::from_millis(250); 4])
+        );
+    }
+
+    /// The first probe that is not refused ends the window: nothing more is
+    /// probed and nothing more slept. A window of no probes still asks one.
+    #[test]
+    fn a_window_ends_at_the_first_probe_not_refused() {
+        assert_eq!(
+            run_window(
+                FIVE_PROBES,
+                &[Probe::Refused, Probe::Refused, Probe::NotRefused]
+            ),
+            (false, 3, vec![Duration::from_millis(250); 2])
+        );
+        assert_eq!(
+            run_window(FIVE_PROBES, &[Probe::NotRefused]),
+            (false, 1, Vec::new())
+        );
+        let none = DeadSocketWindow {
+            probes: 0,
+            interval: Duration::from_millis(250),
+        };
+        assert_eq!(
+            run_window(none, &[Probe::NotRefused]),
+            (false, 1, Vec::new())
+        );
+    }
+
+    /// Linux and Android probe once; other Unix five times, 250 ms apart.
+    #[test]
+    fn the_window_is_one_probe_only_where_a_full_backlog_waits() {
+        let (probes, interval) = (DEAD_SOCKET_WINDOW.probes, DEAD_SOCKET_WINDOW.interval);
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            assert_eq!(probes, 1);
+        } else {
+            assert_eq!((probes, interval), (5, Duration::from_millis(250)));
+        }
+    }
+
+    /// Only a socket entry that refuses every probe is confirmed dead, with the
+    /// device and inode of the entry, and is then removed. A listening socket,
+    /// a link to a dead socket, a regular file and a missing path are not, and
+    /// none of them runs a window.
     #[test]
     fn only_a_socket_that_refuses_a_connection_is_dead() {
+        use std::os::unix::fs::MetadataExt as _;
+
         let dir = scratch("dead-socket");
         let dead = dir.join("dead.sock");
         drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
-        assert!(
-            dead_socket_entry(&dead),
+        let mut slept = Vec::new();
+        let confirmed = confirm_dead_socket(&dead, FIVE_PROBES, |pause| slept.push(pause));
+        let entry = std::fs::symlink_metadata(&dead).unwrap();
+        assert_eq!(
+            confirmed,
+            Some(ConfirmedDead {
+                path: dead.clone(),
+                dev: entry.dev(),
+                ino: entry.ino(),
+            }),
             "a socket nobody listens on is dead"
         );
+        assert_eq!(slept.len(), 4, "every probe of the window was refused");
 
         let live = dir.join("live.sock");
         let listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
-        assert!(!dead_socket_entry(&live), "a listening socket is not dead");
+        let at_live = confirm_dead_socket(&live, FIVE_PROBES, never_sleeps);
         drop(listener);
+        assert_eq!(at_live, None, "a listening socket is not dead");
 
         let link = dir.join("link.sock");
         std::os::unix::fs::symlink(&dead, &link).unwrap();
-        assert!(!dead_socket_entry(&link), "a link is not a socket entry");
-
+        assert_eq!(
+            confirm_dead_socket(&link, FIVE_PROBES, never_sleeps),
+            None,
+            "a link is not a socket entry"
+        );
         let file = dir.join("file.sock");
         std::fs::write(&file, b"not a socket").unwrap();
-        assert!(!dead_socket_entry(&file), "a regular file is not a socket");
-        assert!(!dead_socket_entry(&dir.join("missing.sock")));
+        assert_eq!(
+            confirm_dead_socket(&file, FIVE_PROBES, never_sleeps),
+            None,
+            "a regular file is not a socket"
+        );
+        let missing = dir.join("missing.sock");
+        assert_eq!(
+            confirm_dead_socket(&missing, FIVE_PROBES, never_sleeps),
+            None
+        );
+
+        let confirmed = confirmed.expect("the dead socket was confirmed");
+        assert!(
+            remove_confirmed_dead(&confirmed),
+            "the confirmed socket is removed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&dead).is_err(),
+            "the dead socket is gone"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bind a socket at `path` and drop its listener: a socket nobody
+    /// listens on.
+    fn dead_socket_at(path: &Path) {
+        drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+    }
+
+    /// Put another dead socket at `path`, moving the one there aside first so
+    /// that its inode stays taken and cannot come back as the new one's.
+    fn replace_with_another_dead_socket(path: &Path) {
+        std::fs::rename(path, path.with_extension("moved")).unwrap();
+        dead_socket_at(path);
+    }
+
+    /// A socket confirmed dead and then replaced by another, dead too, is not
+    /// the socket confirmed: it is left where it is.
+    #[test]
+    fn a_socket_replaced_after_its_confirmation_is_not_removed() {
+        let dir = scratch("replaced-after");
+        let path = dir.join("d.sock");
+        dead_socket_at(&path);
+        let confirmed =
+            confirm_dead_socket(&path, FIVE_PROBES, |_| {}).expect("the dead socket is confirmed");
+        replace_with_another_dead_socket(&path);
+        let replacement = socket_identity(&path).expect("the replacement is a socket");
+
+        let removed = remove_confirmed_dead(&confirmed);
+        let left = socket_identity(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !removed,
+            "a socket that replaced the confirmed one was removed"
+        );
+        assert_eq!(left, Some(replacement), "the replacement is still there");
+    }
+
+    /// A window that sees two sockets at the path confirms neither: the entry
+    /// replaced in the first sleep ends it.
+    #[test]
+    fn a_socket_replaced_during_the_window_is_not_dead() {
+        let dir = scratch("replaced-during");
+        let path = dir.join("d.sock");
+        dead_socket_at(&path);
+        let mut replaced = false;
+        let confirmed = confirm_dead_socket(&path, FIVE_PROBES, |_| {
+            if !replaced {
+                replaced = true;
+                replace_with_another_dead_socket(&path);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(replaced, "the window slept at least once");
+        assert_eq!(
+            confirmed, None,
+            "a window that saw two sockets confirmed one dead"
+        );
     }
 
     /// Nobody listens where there is no entry, at a socket that refuses a

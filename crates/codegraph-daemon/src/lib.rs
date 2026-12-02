@@ -89,7 +89,9 @@ use crate::lock::{cleanup_owned_lock, cleanup_owned_rendezvous, rewrite_lock_soc
 use crate::peer::PeerCheck;
 use crate::self_check::{OwnRecord, SelfCheck};
 use crate::session::{ControlHandle, ShutdownRequest, serve_session_async};
-use crate::transport::{AsyncListener, AsyncStream, Rendezvous, bind_tokio, connect};
+use crate::transport::{
+    AsyncListener, AsyncStream, ConfirmedDead, DeadSocketWindow, Rendezvous, bind_tokio, connect,
+};
 
 const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -343,15 +345,51 @@ pub fn start_or_attach(
 /// held until the socket is bound and the chosen rendezvous persisted, so a
 /// concurrent `uninit --force` can never interleave its own exclusive-lease work
 /// between validation and publication. A refused gate publishes nothing at all.
+///
+/// A socket at one of the project's bind candidates is confirmed dead or not
+/// before the claim, holding nothing, and the bind under the claim removes only
+/// a socket confirmed so (see [`start_or_attach_gated_with`]).
 pub fn start_or_attach_gated(
     project_root: impl AsRef<Path>,
     options: DaemonOptions,
     gate: Option<StartupGate<'_>>,
 ) -> Result<StartOrAttach> {
-    let project_root = project_root.as_ref().to_path_buf();
+    start_or_attach_gated_with(
+        project_root.as_ref(),
+        options,
+        gate,
+        transport::DEAD_SOCKET_WINDOW,
+        thread::sleep,
+    )
+}
+
+/// [`start_or_attach_gated`] with the window that confirms a socket dead, and
+/// what sleeps between its probes, given.
+///
+/// Before each claim, and before the gate, the candidates are confirmed when
+/// no live pid owns the record. A record naming a live pid probes nothing:
+/// that claim is `Taken`, and the start attaches or reports the owner. The
+/// confirmations are kept from one claim to the next, so a crash's residue (a
+/// dead pid's record and its socket) costs one window although the record is
+/// cleared between the claim that finds it and the claim that binds.
+fn start_or_attach_gated_with(
+    project_root: &Path,
+    options: DaemonOptions,
+    gate: Option<StartupGate<'_>>,
+    window: DeadSocketWindow,
+    mut sleep: impl FnMut(Duration),
+) -> Result<StartOrAttach> {
+    let mut confirmed: Vec<ConfirmedDead> = Vec::new();
     let mut retries = 0;
     loop {
-        match start_or_attach_once(&project_root, &options, gate)? {
+        #[cfg(unix)]
+        if live_daemon_owner(project_root).is_none() {
+            confirm_dead_candidates(project_root, &mut confirmed, window, &mut sleep)?;
+        }
+        // Windows has no socket entry to confirm, so none ever is.
+        #[cfg(not(unix))]
+        let _ = (window, &mut sleep, &mut confirmed);
+        match start_or_attach_once(project_root, &options, gate, &confirmed)? {
             Attempt::Done(outcome) => return Ok(outcome),
             // A stale record was cleared; claim again, a bounded number of times.
             Attempt::Cleared { .. } if retries < START_RETRY_LIMIT => retries += 1,
@@ -362,6 +400,33 @@ pub fn start_or_attach_gated(
             ),
         }
     }
+}
+
+/// Bring `confirmed` up to date for `project_root`'s socket candidates, the
+/// chain a bind tries: a confirmation whose candidate is still the same socket
+/// stays and runs no window; one whose entry is gone, is no socket or is
+/// another socket goes; a candidate that is a socket with no confirmation runs
+/// `window` and is kept when it proves dead. No claim may be held.
+#[cfg(unix)]
+fn confirm_dead_candidates(
+    project_root: &Path,
+    confirmed: &mut Vec<ConfirmedDead>,
+    window: DeadSocketWindow,
+    sleep: &mut impl FnMut(Duration),
+) -> Result<()> {
+    let candidates = socket_candidate_chain(project_root, daemon_socket_path(project_root)?)?;
+    confirmed.retain(|dead| {
+        candidates.iter().any(|candidate| candidate == dead.path()) && dead.still_there()
+    });
+    for candidate in &candidates {
+        if confirmed.iter().any(|dead| dead.path() == candidate) {
+            continue;
+        }
+        if let Some(dead) = transport::confirm_dead_socket(candidate, window, &mut *sleep) {
+            confirmed.push(dead);
+        }
+    }
+    Ok(())
 }
 
 /// How often [`start_or_attach_gated`] clears a stale record and claims again
@@ -381,6 +446,7 @@ fn start_or_attach_once(
     project_root: &Path,
     options: &DaemonOptions,
     gate: Option<StartupGate<'_>>,
+    confirmed: &[ConfirmedDead],
 ) -> Result<Attempt> {
     let authorization = match gate {
         Some(gate) => Some(gate(project_root)?),
@@ -394,6 +460,7 @@ fn start_or_attach_once(
                 info.socket_path,
                 options.clone(),
                 authorization,
+                confirmed,
             )?;
             Ok(Attempt::Done(StartOrAttach::Started(handle)))
         }
@@ -546,6 +613,7 @@ fn start_with_lock(
     socket_path: PathBuf,
     options: DaemonOptions,
     authorization: Option<StartupAuthorization>,
+    confirmed: &[ConfirmedDead],
 ) -> Result<DaemonHandle> {
     let rendezvous_dir = paths::rendezvous_dir(&project_root)?;
     fs::create_dir_all(&rendezvous_dir)
@@ -576,18 +644,19 @@ fn start_with_lock(
         .enable_all()
         .build()
         .context("building daemon tokio runtime")?;
-    let (listener, socket_path) =
-        match runtime.block_on(async { bind_with_fallback(&project_root, socket_path) }) {
-            Ok(bound) => bound,
-            Err(err) => {
-                // Another daemon serves this project; leave it its rendezvous so
-                // the project never has two, and withdraw our claim.
-                if err.downcast_ref::<AlreadyListening>().is_some() {
-                    cleanup_owned_lock(&pid_path, std::process::id());
-                }
-                return Err(err);
+    let (listener, socket_path) = match runtime
+        .block_on(async { bind_with_fallback(&project_root, socket_path, confirmed) })
+    {
+        Ok(bound) => bound,
+        Err(err) => {
+            // Another daemon serves this project; leave it its rendezvous so
+            // the project never has two, and withdraw our claim.
+            if err.downcast_ref::<AlreadyListening>().is_some() {
+                cleanup_owned_lock(&pid_path, std::process::id());
             }
-        };
+            return Err(err);
+        }
+    };
     // The bind-fallback may have selected a candidate other than the one
     // recorded at acquire time; persist the CHOSEN socket so a client reading
     // the lock attaches to the socket actually bound (f83a1ec / D-Daemon).
@@ -668,16 +737,25 @@ fn socket_candidate_chain(_project_root: &Path, preferred: PathBuf) -> Result<Ve
 /// recorded; it is tried first, then any remaining
 /// [`daemon_socket_candidates`] in order. Returns the async listener plus the
 /// socket that actually bound. Errors when EVERY candidate fails, and at once,
-/// with [`AlreadyListening`], when a candidate is a socket that still accepts
-/// connections: that is another daemon's rendezvous, never replaced. Must be
-/// called inside a tokio runtime context (the async listener requires it).
-fn bind_with_fallback(project_root: &Path, preferred: PathBuf) -> Result<(AsyncListener, PathBuf)> {
+/// with [`AlreadyListening`], when a candidate is a socket that may still be a
+/// listener's: one not in `confirmed`, the sockets this start confirmed dead
+/// before its claim, or one that no longer is the socket confirmed or no
+/// longer refuses a connect. That may be another daemon's rendezvous, never
+/// replaced. Must be called inside a tokio runtime context (the async listener
+/// requires it).
+fn bind_with_fallback(
+    project_root: &Path,
+    preferred: PathBuf,
+    confirmed: &[ConfirmedDead],
+) -> Result<(AsyncListener, PathBuf)> {
     let candidates = socket_candidate_chain(project_root, preferred)?;
+    #[cfg(not(unix))]
+    let _ = confirmed;
 
     let mut last_err = None;
     for socket_path in candidates {
         #[cfg(unix)]
-        if !clear_bind_candidate(&socket_path) {
+        if !clear_bind_candidate(&socket_path, confirmed) {
             return Err(AlreadyListening(socket_path).into());
         }
         let rendezvous = Rendezvous::from_socket_path(&socket_path);
@@ -694,12 +772,14 @@ fn bind_with_fallback(project_root: &Path, preferred: PathBuf) -> Result<(AsyncL
 }
 
 /// Make room to bind the candidate `socket_path`, or report (`false`) that a
-/// socket there still accepts connections. A link (dangling or not) is never a
-/// live daemon's socket and goes itself; a socket goes only when nobody listens
-/// on it; any other entry but a directory cannot be a listener and goes; a
-/// directory is left for the bind to fail on.
+/// socket there may still be a listener's. A link (dangling or not) is never a
+/// live daemon's socket and goes itself; a socket goes only when `confirmed`
+/// holds it, confirmed dead before the claim, and it is still that socket and
+/// refuses one more connect ([`transport::remove_confirmed_dead`]); any other
+/// entry but a directory cannot be a listener and goes; a directory is left for
+/// the bind to fail on. Nothing here waits: this runs under the claim.
 #[cfg(unix)]
-fn clear_bind_candidate(socket_path: &Path) -> bool {
+fn clear_bind_candidate(socket_path: &Path, confirmed: &[ConfirmedDead]) -> bool {
     use std::os::unix::fs::FileTypeExt as _;
 
     let Ok(entry) = fs::symlink_metadata(socket_path) else {
@@ -707,17 +787,19 @@ fn clear_bind_candidate(socket_path: &Path) -> bool {
     };
     let file_type = entry.file_type();
     if file_type.is_socket() {
-        if !transport::dead_socket_entry(socket_path) {
-            return false;
-        }
-    } else if file_type.is_dir() {
+        return confirmed
+            .iter()
+            .find(|dead| dead.path() == socket_path)
+            .is_some_and(transport::remove_confirmed_dead);
+    }
+    if file_type.is_dir() {
         return true;
     }
     let _ = fs::remove_file(socket_path);
     true
 }
 
-/// A candidate socket that still accepts connections: another daemon serves
+/// A candidate socket that may still be a listener's: another daemon may serve
 /// there, and this one neither replaces it nor tries another candidate.
 #[derive(Debug)]
 struct AlreadyListening(PathBuf);
@@ -1587,7 +1669,7 @@ mod tests {
         create_rendezvous_dir(&root);
         let preferred = socket_path_of(&root);
         let (_listener, bound) =
-            bind_with_fallback(&root, preferred.clone()).expect("preferred socket must bind");
+            bind_with_fallback(&root, preferred.clone(), &[]).expect("preferred socket must bind");
         assert_eq!(bound, preferred, "the preferred candidate binds first");
         #[cfg(unix)]
         if let Some(stale) = Rendezvous::from_socket_path(&bound).cleanup_path() {
@@ -1608,8 +1690,8 @@ mod tests {
     async fn a_bound_rendezvous_accepts() {
         let root = temp_root("accepts-bound");
         create_rendezvous_dir(&root);
-        let (_listener, bound) =
-            bind_with_fallback(&root, socket_path_of(&root)).expect("the preferred socket binds");
+        let (_listener, bound) = bind_with_fallback(&root, socket_path_of(&root), &[])
+            .expect("the preferred socket binds");
         assert!(
             rendezvous_accepts(&bound),
             "a bound rendezvous is found, by file on Unix and by connecting on Windows"
@@ -1697,6 +1779,15 @@ mod tests {
         root
     }
 
+    /// What a start confirms dead at `socket` before its claim: the
+    /// production window, slept for real.
+    #[cfg(unix)]
+    fn confirmed_by_a_start(socket: &Path) -> Vec<transport::ConfirmedDead> {
+        transport::confirm_dead_socket(socket, transport::DEAD_SOCKET_WINDOW, thread::sleep)
+            .into_iter()
+            .collect()
+    }
+
     /// The in-root and tmp socket candidates; the test project comes from
     /// [`short_root`], so its path is short enough for both.
     #[cfg(unix)]
@@ -1730,6 +1821,7 @@ mod tests {
             socket.clone(),
             quiet_options(),
             None,
+            &[],
         )
         .expect_err("a start that finds the writer lock held must fail");
         assert!(
@@ -1758,7 +1850,8 @@ mod tests {
         let live = std::os::unix::net::UnixListener::bind(&in_root).expect("bind a live socket");
         let inode = socket_inode(&in_root).expect("the live socket is bound");
 
-        let result = bind_with_fallback(&root, in_root.clone());
+        let confirmed = confirmed_by_a_start(&in_root);
+        let result = bind_with_fallback(&root, in_root.clone(), &confirmed);
         let bound = result.as_ref().map(|(_, bound)| bound.clone());
         assert!(
             matches!(&result, Err(err) if err.to_string().contains("already listening")),
@@ -1794,11 +1887,195 @@ mod tests {
             "precondition: a dead socket"
         );
 
-        let (_listener, bound) =
-            bind_with_fallback(&root, in_root.clone()).expect("a dead socket is replaced");
+        let confirmed = confirmed_by_a_start(&in_root);
+        let (_listener, bound) = bind_with_fallback(&root, in_root.clone(), &confirmed)
+            .expect("a dead socket is replaced");
         assert_eq!(bound, in_root);
         let _ = fs::remove_file(&bound);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The window of Unix other than Linux and Android, injected so a start
+    /// probes and sleeps the same on every platform.
+    #[cfg(unix)]
+    const FIVE_PROBES: DeadSocketWindow = DeadSocketWindow {
+        probes: 5,
+        interval: Duration::from_millis(250),
+    };
+
+    /// Fails when the record at `pid_path` names this process: a start that
+    /// sleeps then holds its claim.
+    #[cfg(unix)]
+    fn assert_no_claim_held(pid_path: &Path) {
+        let record = fs::read_to_string(pid_path)
+            .ok()
+            .and_then(|raw| decode_lock_info(&raw));
+        assert!(
+            record.is_none_or(|info| info.pid != std::process::id()),
+            "a sleep came while this process held the claim"
+        );
+    }
+
+    /// A socket the start did not confirm dead before its claim is never
+    /// removed under it, dead though it is: the bind reports a listener.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_never_removes_a_socket_it_did_not_confirm() {
+        let root = temp_root("bind-unconfirmed");
+        create_rendezvous_dir(&root);
+        let socket = socket_path_of(&root);
+        drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind a socket"));
+        let inode = socket_inode(&socket).expect("precondition: a dead socket");
+
+        let result = bind_with_fallback(&root, socket.clone(), &[]);
+        let refused = matches!(&result, Err(err) if err.to_string().contains("already listening"));
+        let bound = result.map(|(_, bound)| bound).ok();
+        let kept = socket_inode(&socket);
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            refused,
+            "a socket nobody confirmed dead was replaced; bound {bound:?}"
+        );
+        assert_eq!(kept, Some(inode), "the unconfirmed socket was removed");
+    }
+
+    /// A socket that replaced the one the start confirmed dead is not that
+    /// socket: the bind reports a listener and leaves it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_keeps_a_socket_replaced_after_its_confirmation() {
+        let root = temp_root("bind-replaced");
+        create_rendezvous_dir(&root);
+        let socket = socket_path_of(&root);
+        drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind a socket"));
+        let confirmed = confirmed_by_a_start(&socket);
+        assert_eq!(
+            confirmed.len(),
+            1,
+            "precondition: the dead socket is confirmed"
+        );
+        // Moved aside, the confirmed socket's inode stays taken, so the new
+        // socket cannot reuse it.
+        let moved = socket.with_extension("moved");
+        fs::rename(&socket, &moved).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind another socket"));
+        let replacement = socket_inode(&socket).expect("the replacement is a socket");
+
+        let result = bind_with_fallback(&root, socket.clone(), &confirmed);
+        let refused = matches!(&result, Err(err) if err.to_string().contains("already listening"));
+        let bound = result.map(|(_, bound)| bound).ok();
+        let kept = socket_inode(&socket);
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_file(&moved);
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            refused,
+            "a socket that replaced the confirmed one was replaced; bound {bound:?}"
+        );
+        assert_eq!(
+            kept,
+            Some(replacement),
+            "a socket that replaced the confirmed one was removed"
+        );
+    }
+
+    /// A start with no record confirms the dead socket at its candidate before
+    /// it claims, sleeping only then, and binds a new socket in its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_confirms_before_its_claim() {
+        let root = temp_root("start-confirms");
+        create_rendezvous_dir(&root);
+        let pid_path = pid_path_of(&root);
+        let socket = socket_path_of(&root);
+        drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind a socket"));
+        let dead = socket_inode(&socket).expect("precondition: a dead socket");
+        // A second link, where one to a socket can be made, keeps the dead
+        // socket's inode taken, so the daemon's socket cannot reuse it.
+        let kept = socket.with_extension("kept");
+        let _ = fs::hard_link(&socket, &kept);
+
+        let mut slept = Vec::new();
+        let outcome =
+            start_or_attach_gated_with(&root, quiet_options(), None, FIVE_PROBES, |pause| {
+                assert_no_claim_held(&pid_path);
+                slept.push(pause);
+            });
+        let StartOrAttach::Started(handle) = outcome.expect("a start over a dead socket") else {
+            panic!("a project with no record must start a daemon");
+        };
+        let bound = handle.socket_path().to_path_buf();
+        let inode = socket_inode(&bound);
+        let answers = attach_to_daemon(&bound).is_ok();
+        handle.stop().expect("stop the daemon");
+        let _ = fs::remove_file(&kept);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            slept,
+            [Duration::from_millis(250); 4],
+            "the dead socket's window ran once, before the claim"
+        );
+        assert_eq!(bound, socket, "the daemon binds where the dead socket was");
+        assert!(
+            inode.is_some_and(|inode| inode != dead),
+            "the daemon's socket is not a new one"
+        );
+        assert!(answers, "the daemon does not answer at its socket");
+    }
+
+    /// A crash's residue, a dead pid's record and its socket, costs one
+    /// window: the first claim finds the record and clears it, the second
+    /// claims and binds, and the socket confirmed before the first claim is
+    /// not confirmed again.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_confirms_a_crash_residue_once() {
+        let root = temp_root("start-residue");
+        create_rendezvous_dir(&root);
+        let pid_path = pid_path_of(&root);
+        let socket = socket_path_of(&root);
+        let mut dead_pid = 999_999u32;
+        while is_process_alive(dead_pid) {
+            dead_pid -= 1;
+        }
+        let residue = DaemonLockInfo {
+            pid: dead_pid,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: socket.clone(),
+            started_at: 1,
+        };
+        fs::write(&pid_path, encode_lock_info(&residue).unwrap()).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind a socket"));
+
+        let attempts = AtomicUsize::new(0);
+        let count_attempts = |_: &Path| -> Result<StartupAuthorization> {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(()))
+        };
+        let gate: StartupGate<'_> = &count_attempts;
+        let mut slept = Vec::new();
+        let outcome =
+            start_or_attach_gated_with(&root, quiet_options(), Some(gate), FIVE_PROBES, |pause| {
+                assert_no_claim_held(&pid_path);
+                slept.push(pause);
+            });
+        let StartOrAttach::Started(handle) = outcome.expect("a start over a crash's residue")
+        else {
+            panic!("a crash's residue must yield a freshly started daemon");
+        };
+        handle.stop().expect("stop the daemon");
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the first claim clears the residue's record, the second binds"
+        );
+        assert_eq!(
+            slept,
+            [Duration::from_millis(250); 4],
+            "the residue's socket was confirmed dead more than once"
+        );
     }
 
     /// A link at the in-root socket path, dangling here, is never a live
