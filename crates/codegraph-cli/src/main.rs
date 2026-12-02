@@ -19,7 +19,8 @@ use clap_complete::{Shell, generate};
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::display::{
-    escape_name, escape_node_name, node_name, node_qualified_name, path_readings, unescape_name,
+    escape_name, escape_node_name, escape_path, node_name, node_qualified_name, path_readings,
+    unescape_name,
 };
 use codegraph_core::generated_header::detect_generated_file;
 use codegraph_core::logger::{LoggerConfig, init_logger};
@@ -7943,7 +7944,7 @@ fn index_project_inner(
             parse_tracker.stage(index, "read");
             let (metadata, source) =
                 match codegraph_extract::read_source_file(&full, relative, options.max_file_size)
-                    .with_context(|| format!("reading source file {}", full.display()))
+                    .with_context(|| format!("reading source file {}", escape_path(&full)))
                 {
                     Ok(read) => read,
                     Err(error) => {

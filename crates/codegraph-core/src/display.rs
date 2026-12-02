@@ -7,11 +7,14 @@
 //! terminal, or reorders the text a reader sees. Every text output therefore
 //! writes a stored path, the name of a file node (the last segment of its
 //! path) and any qualified name, which often holds the stored path, through
-//! [`escape_name`]. JSON output carries the stored name, and symbol names,
-//! signatures, docstrings and source text are content, written as they are.
-//! A path argument reads the escaped form back ([`path_readings`]).
+//! [`escape_name`], and an error or a warning that names a file of the
+//! project writes its full path through [`escape_path`]. JSON output carries
+//! the stored name, and symbol names, signatures, docstrings and source text
+//! are content, written as they are. A path argument reads the escaped form
+//! back ([`path_readings`]).
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use crate::types::{Node, NodeKind};
 
@@ -58,6 +61,20 @@ pub fn escape_name(name: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(escaped)
+}
+
+/// `path` as text output writes it: [`escape_name`] of the whole path. A
+/// file or directory of the project has its stored path in its full one, so
+/// an error or a warning that names it, say one that could not read it,
+/// writes the path through this rather than [`Path::display`]. A path that
+/// is not valid Unicode is shown first as [`Path::display`] shows it, with
+/// U+FFFD for what does not decode. A path that holds nothing to escape
+/// comes back borrowed.
+pub fn escape_path(path: &Path) -> Cow<'_, str> {
+    match path.to_string_lossy() {
+        Cow::Borrowed(text) => escape_name(text),
+        Cow::Owned(text) => Cow::Owned(escape_name(&text).into_owned()),
+    }
 }
 
 /// The length of an escape: `\u{`, four hex digits and `}`.
@@ -248,6 +265,36 @@ mod tests {
             assert!(matches!(escape_name(name), Cow::Borrowed(_)), "{name:?}");
         }
         assert_eq!(escape_name("a\\\nb"), "a\\\\u{000A}b");
+    }
+
+    #[test]
+    fn a_path_is_escaped_whole_as_a_name_is() {
+        for (path, shown) in [
+            ("/p/src/c\u{1b}[2Jd.ts", "/p/src/c\\u{001B}[2Jd.ts"),
+            ("/p/x\ny/a\u{202e}b.ts", "/p/x\\u{000A}y/a\\u{202E}b.ts"),
+        ] {
+            assert_eq!(escape_path(Path::new(path)), shown, "{path:?}");
+        }
+        for path in ["/p/src/日本語.ts", "C:\\p\\src\\a.ts", ""] {
+            let shown = escape_path(Path::new(path));
+            assert!(matches!(shown, Cow::Borrowed(_)), "{path:?}: {shown:?}");
+            assert_eq!(shown, path);
+        }
+    }
+
+    /// A Unix path need not be valid Unicode: it is shown as `Path::display`
+    /// shows it, and what it holds of the escaped set is escaped all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_unicode_is_shown_as_display_shows_it_escaped() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"/p/\xffa\x1bb\n.ts"));
+        assert_eq!(path.display().to_string(), "/p/\u{fffd}a\u{1b}b\n.ts");
+        assert_eq!(escape_path(path), "/p/\u{fffd}a\\u{001B}b\\u{000A}.ts");
+        let plain = Path::new(OsStr::from_bytes(b"/p/\xffa.ts"));
+        assert_eq!(escape_path(plain), "/p/\u{fffd}a.ts");
     }
 
     #[test]

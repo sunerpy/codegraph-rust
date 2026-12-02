@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use codegraph_core::config::{Config, IndexingConfig};
+use codegraph_core::display::escape_path;
 use codegraph_core::project_path::{is_stored_name, stored_name, stored_relative};
 use codegraph_core::types::{ExtractionResult, Language};
 use rayon::prelude::*;
@@ -653,7 +654,7 @@ pub fn extract_file_with_options_observer(
     })?;
     let full_path = root.join(&relative_path);
     let (_, source) = read_source_file(&full_path, &relative_path, options.max_file_size)
-        .with_context(|| format!("read source file {}", full_path.display()))?;
+        .with_context(|| format!("read source file {}", escape_path(&full_path)))?;
     Ok(extraction_of(&relative_path, &source, options, observer))
 }
 
@@ -699,7 +700,7 @@ pub fn extract_project(
         );
         let full = root.join(relative);
         let (_, source) = read_source_file(&full, relative, options.max_file_size)
-            .with_context(|| format!("read source file {}", full.display()))?;
+            .with_context(|| format!("read source file {}", escape_path(&full)))?;
         Ok(extraction_of(relative, &source, options, |_| {}))
     };
 
@@ -1092,7 +1093,8 @@ impl ScanWalk<'_> {
         above: GitignoreAncestry,
         hops: usize,
     ) -> Result<()> {
-        let entries = fs::read_dir(dir).with_context(|| format!("read dir {}", dir.display()))?;
+        let entries =
+            fs::read_dir(dir).with_context(|| format!("read dir {}", escape_path(dir)))?;
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
