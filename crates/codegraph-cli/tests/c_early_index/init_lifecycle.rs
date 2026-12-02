@@ -9,6 +9,10 @@
 //! - When no process holds the lease any more (on Unix: the build was an
 //!   `init` killed with SIGKILL), the next `init` says on stderr that the
 //!   previous build did not finish, then rebuilds the index.
+//! - A `codegraph sync` of such an index after `uninit --force`, which only
+//!   `init` may rebuild, refuses before it reads the project, so an `init`
+//!   started meanwhile rebuilds the index rather than answering that another
+//!   process is rebuilding it (Unix).
 //!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own
 //! and no daemon.
@@ -407,4 +411,179 @@ fn init_after_a_killed_init_says_the_previous_build_did_not_finish_and_rebuilds(
     assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
     Store::open_for_read(&paths, Instant::now() + LEASE_WAIT, || false)
         .expect("the rebuilt index is readable");
+}
+
+/// Make `project` a git work tree with one commit, so a full build or sync
+/// captures git before it scans.
+#[cfg(unix)]
+fn commit_all(project: &Path) {
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=CodeGraph Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "corpus",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(project)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", project)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}: {status}");
+    }
+}
+
+/// A `git` for one process: it marks `marker` and waits three seconds before
+/// `git status`, then runs the real git. A command that runs `git status`
+/// under the index lease holds the lease that long.
+#[cfg(unix)]
+fn slow_git_status(dir: &Path, marker: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("find git")
+            .stdout,
+    )
+    .expect("UTF-8 git path");
+    let real = real.trim();
+    assert!(!real.is_empty(), "git must be on PATH");
+    fs::create_dir_all(dir).unwrap();
+    let script = dir.join("git");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = status ]; then\n    : > '{}'\n    \
+             sleep 3\n    break\n  fi\ndone\nexec '{}' \"$@\"\n",
+            marker.display(),
+            real
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&script);
+    dir.to_path_buf()
+}
+
+/// Run a just-written executable once (`--version`, which marks nothing),
+/// retrying while the kernel reports it busy: another thread of this test
+/// binary may fork while the script is still open for writing, and the child
+/// holds the inherited descriptor until it execs.
+#[cfg(unix)]
+fn wait_until_executable(script: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match Command::new(script)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let _ = child.wait();
+                return;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("cannot run {}: {error}", script.display()),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn init_rebuilds_an_uninitialized_index_while_a_sync_refuses_it() {
+    let fixture = Fixture::new("tombstone-sync");
+    let project = fixture.project();
+    write_corpus(&project, KILLED_INIT_FILES);
+    commit_all(&project);
+    let paths = fixture.paths();
+    let project_arg = project.to_str().expect("UTF-8 project path");
+
+    // An index removed with `uninit --force`, then an `init` that did not
+    // finish: `building` beside the tombstone, which only `init` removes.
+    let built = run(fixture.command(&fixture.base, &["init", project_arg]));
+    assert!(built.status.success(), "{}", built.stderr);
+    let removed = run(fixture.command(&fixture.base, &["uninit", "--force", project_arg]));
+    assert!(removed.status.success(), "{}", removed.stderr);
+    let first = fixture
+        .command(&fixture.base, &["init", project_arg])
+        .spawn()
+        .expect("spawn the init to kill");
+    kill_while_building(first, &paths);
+    assert!(
+        paths.tombstone().exists(),
+        "the killed init must leave the tombstone"
+    );
+
+    let marker = fixture.base.join("git-status-started");
+    let slow_git = slow_git_status(&fixture.base.join("slow-git"), &marker);
+    let mut sync = fixture.command(&fixture.base, &["sync", project_arg]);
+    sync.env(
+        "PATH",
+        format!(
+            "{}:{}",
+            slow_git.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    );
+    let sync_started = Instant::now();
+    let mut sync = sync.spawn().expect("spawn sync");
+    // The sync either reaches `git status`, holding the lease, or ends first.
+    while !marker.exists() && sync.try_wait().expect("poll sync").is_none() {
+        assert!(
+            sync_started.elapsed() < RUN_WATCHDOG,
+            "sync neither ran git nor ended"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let init = run(fixture.command(&fixture.base, &["init", project_arg]));
+    let sync = finish(sync, sync_started);
+
+    assert!(
+        init.status.success(),
+        "init must rebuild the index while the sync refuses it: {}\nstdout:\n{}\nstderr:\n{}",
+        init.status,
+        init.stdout,
+        init.stderr
+    );
+    assert_eq!(
+        init.stderr.lines().next(),
+        Some(unfinished_note(&project).as_str()),
+        "{}",
+        init.stderr
+    );
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+    assert!(!paths.tombstone().exists(), "init removes the tombstone");
+    assert!(
+        !marker.exists(),
+        "the sync must refuse before it runs git status"
+    );
+    assert!(
+        sync.status.code() == Some(1)
+            && sync
+                .stderr
+                .contains("only an explicit `init` may rebuild it"),
+        "the sync must refuse the uninitialized index: {}\nstderr:\n{}",
+        sync.status,
+        sync.stderr
+    );
 }
