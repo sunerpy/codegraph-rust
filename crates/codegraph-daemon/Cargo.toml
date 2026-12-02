@@ -44,7 +44,7 @@ tokio = { version = "1", features = [
 
 # Unix process introspection (getppid, signal-0 liveness) + socket half-close
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["event", "net"] }
 
 # Windows process introspection (OpenProcess + GetExitCodeProcess liveness),
 # the user behind a pipe peer (pipe owner, process token), the daemon pipe's

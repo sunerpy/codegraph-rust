@@ -6,8 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
-#[cfg(unix)]
-use interprocess::local_socket::traits::Stream as _;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
@@ -687,11 +685,14 @@ fn read_first_line_bounded<R: BufRead>(reader: &mut R, max: usize) -> Vec<u8> {
 /// cannot keep it going. Bytes are read one at a time, so nothing after the
 /// newline is taken off the stream.
 ///
-/// On Unix every read carries a receive timeout of what is left of the
-/// deadline. A Windows pipe has no receive timeout, so a worker reads from a
-/// clone of the handle while this thread waits on a channel until the
-/// deadline; a peer that never answers strands that worker until the pipe
-/// closes, and never this thread.
+/// On Unix each read waits first, in poll(2), for at most what is left of the
+/// deadline, and reads only once the socket has a byte or its end to give. A
+/// receive timeout would have to be set again before each read, and macOS
+/// refuses to set a socket option (EINVAL) once the peer has closed, though
+/// the hello it wrote is still there to read. A Windows pipe has no receive
+/// timeout, so a worker reads from a clone of the handle while this thread
+/// waits on a channel until the deadline; a peer that never answers strands
+/// that worker until the pipe closes, and never this thread.
 pub fn read_daemon_hello(stream: &mut Stream) -> Result<serde_json::Value> {
     let deadline = Instant::now() + std::time::Duration::from_millis(DAEMON_HELLO_TIMEOUT_MS);
     let line = read_hello_line(stream, deadline)?;
@@ -701,15 +702,31 @@ pub fn read_daemon_hello(stream: &mut Stream) -> Result<serde_json::Value> {
 
 #[cfg(unix)]
 fn read_hello_line(stream: &Stream, deadline: Instant) -> Result<Vec<u8>> {
-    let result = read_bounded_hello_line(&mut &*stream, || {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        stream.set_recv_timeout(Some(left))
-    });
-    let _ = stream.set_recv_timeout(None);
-    result
+    // The only variant on Unix, so a new one fails to compile here.
+    let Stream::UdSocket(socket) = stream;
+    read_bounded_hello_line(&mut &*stream, || wait_readable(socket, deadline))
+}
+
+/// Wait until `socket` has a byte, or its end, to read, or until `deadline`.
+/// A socket that has neither by then is `TimedOut`; an interrupted wait is
+/// `Interrupted`, which the reader retries with what is left.
+#[cfg(unix)]
+fn wait_readable(socket: &impl std::os::fd::AsFd, deadline: Instant) -> std::io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    let timeout = Timespec::try_from(left)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mut fds = [PollFd::new(socket, PollFlags::IN)];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(0) => Err(std::io::ErrorKind::TimedOut.into()),
+        Ok(_) => Ok(()),
+        Err(rustix::io::Errno::INTR) => Err(std::io::ErrorKind::Interrupted.into()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(windows)]
@@ -1269,6 +1286,32 @@ mod hello_bound_tests {
         );
         drop(client);
         let _ = peer.join();
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A daemon may write its hello and close at once, and the hello is still
+    /// there to read. The reader must not need to change the closed socket's
+    /// options first: macOS refuses to set one (EINVAL) once the peer is gone
+    /// (run 46809061884).
+    #[cfg(unix)]
+    #[test]
+    fn a_hello_written_before_the_peer_closed_is_still_read() {
+        let hello = serde_json::json!({ "codegraph": env!("CARGO_PKG_VERSION"), "protocol": 1 });
+        let expected = hello.clone();
+        let (client, peer, dir) = scripted_peer("closed", move |stream| {
+            let mut writer = &stream;
+            let _ = writeln!(writer, "{hello}").and_then(|()| writer.flush());
+        });
+        // The peer has written its hello and closed before the first read.
+        let _ = peer.join();
+        let (result, _, client) = read_hello_bounded(client);
+        let read = result
+            .expect("the read returned")
+            .expect("a hello written before the peer closed is read");
+        assert_eq!(read, expected);
+        drop(client);
         if let Some(dir) = dir {
             let _ = std::fs::remove_dir_all(dir);
         }
