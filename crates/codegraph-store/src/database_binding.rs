@@ -58,10 +58,11 @@ mod tests {
     use crate::connection::{SqliteImage, deserialize_read_only};
     use crate::index_state_publisher::bind_current_index_state;
     use crate::{
-        AuthoritativeSlot, EXTRACTION_VERSION_KEY, ExtractionStatus, IndexLease, RebuildKind,
-        ReplacedReason, StatePhase, StatePublishError, Store, StoreError, StoreWriteOpen,
-        StoreWritePurpose, begin_full_rebuild, classify, publish_index_state, resume_full_rebuild,
-        uninit_index,
+        AuthoritativeSlot, CURRENT_EXTRACTION_VERSION, CURRENT_STORAGE_PROTOCOL,
+        EXTRACTION_VERSION_KEY, ExtractionStatus, IndexLease, RebuildKind, ReplacedReason,
+        SlotOutcome, StatePhase, StatePublishError, Store, StoreError, StoreWriteOpen,
+        StoreWritePurpose, begin_full_rebuild, checksum_hex, classify, publish_index_state,
+        resume_full_rebuild, uninit_index,
     };
 
     struct TempProject(PathBuf);
@@ -519,5 +520,144 @@ mod tests {
         rewrite_binding(&paths, ",\"databaseBinding\":null");
         assert_eq!(authority(&paths).record.database_binding, None);
         assert_eq!(replaced(&paths), None, "a null binding is an unbound slot");
+    }
+
+    /// Writes slot `index` as a valid `Current` at `sequence` that names no
+    /// binding, as a release before bindings wrote one.
+    fn write_unbound_current(paths: &IndexPaths, index: usize, sequence: u64) {
+        let identity = paths.project_identity();
+        let checksum = checksum_hex(
+            sequence,
+            CURRENT_STORAGE_PROTOCOL,
+            CURRENT_EXTRACTION_VERSION,
+            "current",
+            identity,
+        );
+        let bytes = format!(
+            "{{\"sequence\":{sequence},\"storageProtocol\":{CURRENT_STORAGE_PROTOCOL},\
+             \"extractionVersion\":{CURRENT_EXTRACTION_VERSION},\"phase\":\"current\",\
+             \"projectIdentity\":\"{identity}\",\"checksum\":\"{checksum}\"}}"
+        );
+        std::fs::write(&paths.state_slots()[index], bytes).expect("write the state slot");
+    }
+
+    /// The slots holding a valid `Current` that names no binding: each would
+    /// serve any database without a comparison once it is the only slot.
+    fn unbound_current_slots(paths: &IndexPaths) -> Vec<usize> {
+        let classification = classify(paths);
+        (0..2)
+            .filter(|&index| {
+                matches!(
+                    classification.slot(index),
+                    SlotOutcome::Valid(record)
+                        if record.phase == Some(StatePhase::Current)
+                            && record.database_binding.is_none()
+                )
+            })
+            .collect()
+    }
+
+    /// One incremental sync that changes no row.
+    fn sync_in_place(paths: &IndexPaths) {
+        let opened =
+            Store::open_for_write(paths, exclusive(paths), StoreWritePurpose::IncrementalSync)
+                .expect("open the index for a sync");
+        let StoreWriteOpen::Current(store) = opened else {
+            panic!("a Current index is synced in place: {opened:?}");
+        };
+        store.finish_current_mutation().expect("finish the sync");
+    }
+
+    /// Renames a copy of `other`'s database over `paths`' own, removes
+    /// `paths`' authoritative slot, and reports how the opens served the
+    /// database no remaining slot published: a read and a status probe must
+    /// refuse it, and a sync must not open it as the index.
+    fn served_after_swap(paths: &IndexPaths, other: &IndexPaths) -> Vec<String> {
+        let staged = paths.current_db().with_file_name(".swap.tmp");
+        std::fs::copy(other.current_db(), &staged).expect("stage the other database");
+        std::fs::rename(&staged, paths.current_db()).expect("rename it over this one's");
+        std::fs::remove_file(authority(paths).path).expect("remove the authoritative slot");
+
+        let mut served = Vec::new();
+        match Store::open_for_read(paths, deadline(), || false) {
+            Err(
+                StoreError::MissingStateWithDatabase { .. }
+                | StoreError::StateRejected {
+                    status: ExtractionStatus::Replaced { .. },
+                },
+            ) => {}
+            Ok(_) => served.push("a read served it".to_string()),
+            Err(error) => served.push(format!("a read failed for another reason: {error}")),
+        }
+        if let Ok(status) = Store::open_for_status(paths, deadline(), || false)
+            && status.store().is_some()
+        {
+            served.push(format!("status reports it as {:?}", status.status));
+        }
+        if let Ok(StoreWriteOpen::Current(_)) =
+            Store::open_for_write(paths, exclusive(paths), StoreWritePurpose::IncrementalSync)
+        {
+            served.push("a sync opened it as the index".to_string());
+        }
+        served
+    }
+
+    /// The first sync binds a slot a release before bindings published and
+    /// leaves no unbound `Current` slot beside the bound one, which would
+    /// serve a database swapped in after the sync once the bound slot is
+    /// removed.
+    #[test]
+    fn the_first_sync_leaves_no_unbound_slot_to_fall_back_on() {
+        let (_home, paths) = indexed("fallback");
+        let (_other, other) = indexed("fallback-other");
+        // A release before bindings: a building slot and an unbound current.
+        rewrite_binding(&paths, "");
+        assert_eq!(
+            unbound_current_slots(&paths),
+            [usize::from(authority(&paths).index)]
+        );
+
+        sync_in_place(&paths);
+        assert!(
+            authority(&paths).record.database_binding.is_some(),
+            "the first sync binds the slot"
+        );
+        let mut problems = Vec::new();
+        let left = unbound_current_slots(&paths);
+        if !left.is_empty() {
+            problems.push(format!("the sync left an unbound Current in slot {left:?}"));
+        }
+        problems.extend(served_after_swap(&paths, &other));
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// A crash after the binding publication, before the unbound slot it
+    /// succeeded is dealt with, leaves both slots `Current`. The next sync
+    /// finishes the binding, so no unbound slot is left to serve a database
+    /// swapped in after it.
+    #[test]
+    fn a_sync_finishes_a_binding_a_crash_cut_short() {
+        let (_home, paths) = indexed("crash");
+        let (_other, other) = indexed("crash-other");
+        let bound = authority(&paths);
+        assert!(bound.record.database_binding.is_some());
+        let inactive = 1 - usize::from(bound.index);
+        let older = bound.record.sequence.checked_sub(1).expect("an older slot");
+        write_unbound_current(&paths, inactive, older);
+        assert_eq!(
+            authority(&paths),
+            bound,
+            "the bound slot stays authoritative"
+        );
+        assert_eq!(unbound_current_slots(&paths), [inactive]);
+
+        sync_in_place(&paths);
+        let mut problems = Vec::new();
+        let left = unbound_current_slots(&paths);
+        if !left.is_empty() {
+            problems.push(format!("the sync left an unbound Current in slot {left:?}"));
+        }
+        problems.extend(served_after_swap(&paths, &other));
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }

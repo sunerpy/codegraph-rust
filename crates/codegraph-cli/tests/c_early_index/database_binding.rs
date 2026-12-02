@@ -10,7 +10,9 @@
 //! lost its extraction stamp, is `replaced`: read commands and MCP tools refuse
 //! it and name the recovery, `status` reports it, and `codegraph sync` (or
 //! `init`) rebuilds the index from the project's own files. A slot written
-//! before bindings existed has none; it is served, and the first sync binds it.
+//! before bindings existed has none; it is served, and the first sync binds it
+//! without leaving an unbound slot that would serve a database swapped in
+//! later.
 //!
 //! Projects A and B each hold one file, `src/shared.ts`, with the same length
 //! and modification time and a different function. A sync that trusted the
@@ -863,6 +865,167 @@ fn init_rebuilds_a_replaced_database() {
             init.report()
         ));
     }
+    assert_no_problems(&problems);
+}
+
+// ---- The slot a binding succeeds -------------------------------------------
+
+/// Renames B's database over A's and removes A's authoritative state slot, the
+/// bound one, as two pulls do when one writes tracked files over ignored ones
+/// and a later one deletes a file: no slot left published B's database.
+fn swap_and_remove_the_bound_slot(b: &Path, a: &Path) {
+    swap_database(b, a);
+    fs::remove_file(authoritative_slot(a).path).expect("remove A's authoritative state slot");
+}
+
+/// The miss when `run`, a read of project A, exited 0 or served B's function.
+fn serves_the_swap(run: &Run) -> Option<String> {
+    let output = format!("{}{}", run.stdout, run.stderr);
+    (run.ok || output.contains(SWAP_SIGIL)).then(|| {
+        format!(
+            "{} must refuse the swapped-in database:\n{}",
+            run.what,
+            run.report()
+        )
+    })
+}
+
+/// Each way A's index is opened over the database swapped in after A was
+/// bound: `search`, `status` and MCP `codegraph_search` must refuse it, and a
+/// sync must not take it as A's own.
+fn swapped_database_is_served(sandbox: &Sandbox, a: &Path) -> Vec<String> {
+    let mut served = Vec::new();
+    served.extend(serves_the_swap(&search(sandbox, SWAP_SYMBOL, a)));
+    let status = lifecycle(sandbox, "status", a, &["--json"]);
+    if reported_as_current(&status).is_none() {
+        served.push(format!(
+            "{} must not report the swapped-in database as current:\n{}",
+            status.what,
+            status.report()
+        ));
+    }
+    let mut mcp = McpSession::start(sandbox);
+    let answer = mcp.call(
+        "codegraph_search",
+        json!({ "query": SWAP_SYMBOL, "projectPath": path_str(a) }),
+    );
+    mcp.finish();
+    if answer.contains(SWAP_SIGIL) {
+        served.push(format!(
+            "MCP codegraph_search served the swapped-in database:\n{answer}"
+        ));
+    }
+    let sync = lifecycle(sandbox, "sync", a, &[]);
+    served.extend(
+        serves_the_swap(&search(sandbox, SWAP_SYMBOL, a))
+            .map(|miss| format!("after {}:\n{}\n{miss}", sync.what, sync.report())),
+    );
+    served
+}
+
+/// `codegraph init`, the recovery for a database no state slot published,
+/// rebuilds project A's own graph from A's files.
+fn init_restores(sandbox: &Sandbox, a: &Path, own: &CanonicalDb) -> Vec<String> {
+    let init = lifecycle(sandbox, "init", a, &[]);
+    if !init.ok {
+        return vec![format!(
+            "`codegraph init` must rebuild the index:\n{}",
+            init.report()
+        )];
+    }
+    let mut problems = Vec::new();
+    problems.extend(reported_as_current(&lifecycle(
+        sandbox,
+        "status",
+        a,
+        &["--json"],
+    )));
+    problems.extend(serves_home(&search(sandbox, HOME_SYMBOL, a)));
+    problems.extend(graph_differs(
+        own,
+        &canonical(&snapshot(sandbox, a)),
+        "after `codegraph init`, project A's graph is not the one its own files give",
+    ));
+    problems
+}
+
+/// An index built before bindings holds a building slot and an unbound current
+/// one. Its first sync binds it and must leave no unbound slot behind: once
+/// the bound slot is removed, that slot would serve a database swapped in
+/// after the sync, and the next sync would bind it as the project's own.
+#[test]
+fn the_first_sync_leaves_no_unbound_slot_to_fall_back_on() {
+    let sandbox = Sandbox::new("fallback");
+    let (a, b) = two_projects(&sandbox);
+    unbind_state_slot(&a);
+    let own = canonical(&snapshot(&sandbox, &a));
+    let sync = lifecycle(&sandbox, "sync", &a, &[]);
+    assert!(sync.ok, "{}", sync.report());
+    assert!(
+        slot_binding(&authoritative_slot(&a)).is_some(),
+        "the first sync binds the index"
+    );
+
+    swap_and_remove_the_bound_slot(&b, &a);
+    let mut problems = swapped_database_is_served(&sandbox, &a);
+    problems.extend(init_restores(&sandbox, &a, &own));
+    assert_no_problems(&problems);
+}
+
+/// A crash after the first sync's binding publication, before the unbound
+/// slot it succeeded is dealt with, leaves that slot beside the bound one. The
+/// next sync finishes the binding: a database swapped in after it is not
+/// served once the bound slot is removed.
+#[test]
+fn a_sync_finishes_a_binding_a_crash_cut_short() {
+    let sandbox = Sandbox::new("crash");
+    let (a, b) = two_projects(&sandbox);
+    unbind_state_slot(&a);
+    let unbound = authoritative_slot(&a);
+    let unbound_bytes = fs::read(&unbound.path).expect("read the unbound state slot");
+    let own = canonical(&snapshot(&sandbox, &a));
+    let sync = lifecycle(&sandbox, "sync", &a, &[]);
+    assert!(sync.ok, "{}", sync.report());
+    // What the crash leaves: the bound slot, and the unbound one it succeeded.
+    fs::write(&unbound.path, &unbound_bytes).expect("restore the unbound state slot");
+    let bound = authoritative_slot(&a);
+    assert!(
+        bound.index != unbound.index && slot_binding(&bound).is_some(),
+        "the bound slot stays authoritative"
+    );
+    let sync = lifecycle(&sandbox, "sync", &a, &[]);
+    assert!(sync.ok, "{}", sync.report());
+
+    swap_and_remove_the_bound_slot(&b, &a);
+    let mut problems = swapped_database_is_served(&sandbox, &a);
+    problems.extend(init_restores(&sandbox, &a, &own));
+    assert_no_problems(&problems);
+}
+
+/// A pull that writes B's database and garbage over the bound state slot makes
+/// `status` report `corrupt`, and `cli.md` says to remove that entry and run
+/// `codegraph init`. That init must rebuild A's index from A's files, not keep
+/// the swapped-in database as an index already there.
+#[test]
+fn init_after_removing_a_corrupt_slot_rebuilds_a_swapped_database() {
+    let sandbox = Sandbox::new("corrupt");
+    let (a, b) = two_projects(&sandbox);
+    unbind_state_slot(&a);
+    let own = canonical(&snapshot(&sandbox, &a));
+    let sync = lifecycle(&sandbox, "sync", &a, &[]);
+    assert!(sync.ok, "{}", sync.report());
+    let bound = authoritative_slot(&a);
+    assert!(
+        slot_binding(&bound).is_some(),
+        "the first sync binds the index"
+    );
+
+    swap_database(&b, &a);
+    fs::write(&bound.path, "not json").expect("write garbage over the bound state slot");
+    let mut problems = Vec::new();
+    problems.extend(serves_the_swap(&search(&sandbox, SWAP_SYMBOL, &a)));
+    fs::remove_file(&bound.path).expect("remove the corrupt state slot");
+    problems.extend(init_restores(&sandbox, &a, &own));
     assert_no_problems(&problems);
 }
 
