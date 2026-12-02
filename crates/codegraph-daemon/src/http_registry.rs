@@ -6,6 +6,9 @@
 //! projects, so its lifecycle cannot live inside any single `.codegraph/`. This
 //! module owns a GLOBAL state directory with one JSON file per running server,
 //! plus liveness-gated self-healing (a dead pid's entry is pruned on read).
+//! A live pid is not proof either: once its server is gone the OS can give the
+//! pid to another program, so what the OS says the process is decides whether
+//! it is the server an entry registered ([`entry_holder`]).
 //!
 //! Registry directory resolution (dependency-light, no `dirs` crate):
 //!   1. `CODEGRAPH_HTTP_REGISTRY_DIR` (explicit override — used by tests and
@@ -16,12 +19,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::lock::what_it_runs;
 use crate::process::is_process_alive;
+use crate::process_identity::{
+    HolderKind, ProcessDescription, ServerRole, classify, describe, lookup_budget,
+};
 
 /// Explicit override for the registry directory (highest precedence). Tests set
 /// this to an isolated temp dir so they never touch a developer's real state.
@@ -238,6 +245,94 @@ pub fn live_entry_for(addr: &str) -> Option<HttpServerInfo> {
 pub fn remove_entry(addr: &str) -> bool {
     let path = registry_file(&registry_dir(), addr);
     fs::remove_file(path).is_ok()
+}
+
+/// How much later than its entry's `started_at` a server's process may have
+/// started and still be that server. Every entry is written after its
+/// server's process started; the slack covers start times the OS reports in
+/// whole seconds (`ps`, and Linux's boot time) and small clock adjustments.
+pub const START_SLACK: Duration = Duration::from_secs(2);
+
+/// What the live process an entry names is, as [`entry_holder`] judged it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryHolder {
+    /// The server the entry registered, as far as the OS shows: a CodeGraph
+    /// HTTP server that, when the OS reports its start time, started no later
+    /// than [`START_SLACK`] after the entry's `started_at`.
+    Server,
+    /// Provably not the server the entry registered.
+    NotServer(NotServer),
+    /// The OS said nothing about the process. Never evidence either way.
+    Unknown,
+}
+
+/// Why the process an entry names is not the server the entry registered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotServer {
+    /// It runs another program, or CodeGraph in a role other than an HTTP
+    /// server. `runs` is what the OS says it runs, printable, when it says.
+    OtherProgram { runs: Option<String> },
+    /// It runs a CodeGraph HTTP server that started at `started_at` (epoch
+    /// milliseconds), later than the entry's server did.
+    StartedLater { started_at: u64 },
+}
+
+/// What the live process `info` names is: what the OS says about it, within
+/// [`lookup_budget`], judged against the entry.
+#[must_use]
+pub fn entry_holder(info: &HttpServerInfo) -> EntryHolder {
+    judge_entry(info, describe(info.pid, lookup_budget()).as_ref())
+}
+
+/// [`entry_holder`] for a process the OS described as `description`.
+fn judge_entry(info: &HttpServerInfo, description: Option<&ProcessDescription>) -> EntryHolder {
+    match classify(description, ServerRole::Http) {
+        HolderKind::Unknown => EntryHolder::Unknown,
+        HolderKind::Other => EntryHolder::NotServer(NotServer::OtherProgram {
+            runs: description.and_then(what_it_runs),
+        }),
+        HolderKind::CodeGraphServer => {
+            let latest = UNIX_EPOCH
+                .checked_add(Duration::from_millis(info.started_at))
+                .and_then(|recorded| recorded.checked_add(START_SLACK));
+            match (description.and_then(|known| known.started_at), latest) {
+                (Some(started), Some(latest)) if started > latest => {
+                    EntryHolder::NotServer(NotServer::StartedLater {
+                        started_at: millis_since_epoch(started),
+                    })
+                }
+                _ => EntryHolder::Server,
+            }
+        }
+    }
+}
+
+/// `time` in epoch milliseconds (0 before 1970).
+fn millis_since_epoch(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
+/// The entries of servers that may be running: [`live_entries`] without those
+/// whose process is provably not the server they registered
+/// ([`EntryHolder::NotServer`]). Such an entry stays on disk until
+/// `http stop` removes it; one whose process the OS says nothing about is kept
+/// in the list.
+#[must_use]
+pub fn running_entries() -> Vec<HttpServerInfo> {
+    running_among(live_entries(), entry_holder)
+}
+
+/// The `entries` that `judge` does not find provably held by another process.
+fn running_among(
+    entries: Vec<HttpServerInfo>,
+    judge: impl Fn(&HttpServerInfo) -> EntryHolder,
+) -> Vec<HttpServerInfo> {
+    entries
+        .into_iter()
+        .filter(|info| !matches!(judge(info), EntryHolder::NotServer(_)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -547,5 +642,200 @@ mod tests {
             }
         }
         drop(guard);
+    }
+
+    /// When the entries of the judgement tests say their server started.
+    const RECORDED: u64 = 1_700_000_000_000;
+
+    /// What a background HTTP server runs (`spawn_detached_http`).
+    const HTTP_SERVER: &[&str] = &[
+        "/usr/local/bin/codegraph",
+        "serve",
+        "--http",
+        "--http-addr",
+        "127.0.0.1:19030",
+    ];
+
+    /// An entry recorded at [`RECORDED`], naming a pid that is not this
+    /// process's: judging an entry never checks the pid's liveness.
+    fn recorded() -> HttpServerInfo {
+        let pid = std::process::id().wrapping_add(1).max(1);
+        let mut info = sample("127.0.0.1:19030", pid, HttpMode::Global);
+        info.started_at = RECORDED;
+        info
+    }
+
+    /// What the OS says about the process `info` names.
+    fn described(
+        info: &HttpServerInfo,
+        exe: &str,
+        argv: Option<&[&str]>,
+        started_at: Option<u64>,
+    ) -> ProcessDescription {
+        ProcessDescription {
+            pid: info.pid,
+            exe_name: Some(exe.to_string()),
+            command_line: argv.map(|argv| {
+                crate::process_identity::CommandLine::Argv(
+                    argv.iter()
+                        .map(|argument| (*argument).to_string())
+                        .collect(),
+                )
+            }),
+            short_name: None,
+            started_at: started_at.map(|millis| UNIX_EPOCH + Duration::from_millis(millis)),
+        }
+    }
+
+    #[test]
+    fn a_codegraph_http_server_that_started_before_its_entry_is_the_server() {
+        let info = recorded();
+        for started in [Some(RECORDED - 10_000), Some(RECORDED), None] {
+            let description = described(&info, "codegraph", Some(HTTP_SERVER), started);
+            assert_eq!(
+                judge_entry(&info, Some(&description)),
+                EntryHolder::Server,
+                "started at {started:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_that_started_later_than_its_entry_allows_is_another_process() {
+        let info = recorded();
+        let slack = u64::try_from(START_SLACK.as_millis()).unwrap();
+        let within = described(
+            &info,
+            "codegraph",
+            Some(HTTP_SERVER),
+            Some(RECORDED + slack),
+        );
+        assert_eq!(judge_entry(&info, Some(&within)), EntryHolder::Server);
+        let later = RECORDED + slack + 1;
+        let reused = EntryHolder::NotServer(NotServer::StartedLater { started_at: later });
+        let after = described(&info, "codegraph", Some(HTTP_SERVER), Some(later));
+        assert_eq!(judge_entry(&info, Some(&after)), reused);
+        // Windows reports no arguments, so any codegraph process passes for
+        // an HTTP server there; its start time still tells it from the one
+        // the entry registered.
+        let windows = described(&info, "codegraph.exe", None, Some(later));
+        assert_eq!(judge_entry(&info, Some(&windows)), reused);
+    }
+
+    #[test]
+    fn a_pid_that_runs_another_program_or_role_is_not_the_server() {
+        let info = recorded();
+        let sleeper = described(&info, "sleep", Some(&["sleep", "300"]), Some(RECORDED));
+        assert_eq!(
+            judge_entry(&info, Some(&sleeper)),
+            EntryHolder::NotServer(NotServer::OtherProgram {
+                runs: Some("sleep 300".to_string())
+            })
+        );
+        let daemon_argv: &[&str] = &["codegraph", "serve", "--mcp", "--path", "/p"];
+        let daemon = described(&info, "codegraph", Some(daemon_argv), Some(RECORDED));
+        assert_eq!(
+            judge_entry(&info, Some(&daemon)),
+            EntryHolder::NotServer(NotServer::OtherProgram {
+                runs: Some("codegraph serve --mcp --path /p".to_string())
+            })
+        );
+    }
+
+    #[test]
+    fn a_pid_the_os_says_nothing_about_is_unknown() {
+        assert_eq!(judge_entry(&recorded(), None), EntryHolder::Unknown);
+    }
+
+    #[test]
+    fn an_entry_dated_past_what_the_clock_holds_is_judged_without_overflow() {
+        let mut info = recorded();
+        info.started_at = u64::MAX;
+        let description = described(&info, "codegraph", Some(HTTP_SERVER), Some(RECORDED));
+        assert_eq!(judge_entry(&info, Some(&description)), EntryHolder::Server);
+    }
+
+    #[test]
+    fn only_a_pid_provably_held_by_another_process_leaves_the_running_list() {
+        let entries = ["127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4"]
+            .map(|addr| sample(addr, 7, HttpMode::Global))
+            .to_vec();
+        let running = running_among(entries, |info| match info.addr.as_str() {
+            "127.0.0.1:1" => EntryHolder::Server,
+            "127.0.0.1:2" => EntryHolder::Unknown,
+            "127.0.0.1:3" => EntryHolder::NotServer(NotServer::OtherProgram { runs: None }),
+            _ => EntryHolder::NotServer(NotServer::StartedLater { started_at: 1 }),
+        });
+        let addrs: Vec<&str> = running.iter().map(|info| info.addr.as_str()).collect();
+        assert_eq!(addrs, ["127.0.0.1:1", "127.0.0.1:2"]);
+    }
+
+    /// A live process that is not CodeGraph, ended when dropped.
+    struct Unrelated(std::process::Child);
+
+    impl Unrelated {
+        fn start() -> Self {
+            #[cfg(unix)]
+            let mut command = std::process::Command::new("sleep");
+            #[cfg(unix)]
+            command.arg("60");
+            #[cfg(windows)]
+            let mut command = std::process::Command::new("ping");
+            #[cfg(windows)]
+            command.args(["-n", "60", "127.0.0.1"]);
+            let child = command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("start an unrelated process");
+            Self(child)
+        }
+    }
+
+    impl Drop for Unrelated {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn running_entries_leave_out_a_pid_given_to_another_process_and_keep_its_entry() {
+        let _reg = TempRegistry::new("running");
+        let unrelated = Unrelated::start();
+        // This process, as a server registered just now.
+        let mut server = sample("127.0.0.1:19040", std::process::id(), HttpMode::Global);
+        server.started_at = now_millis();
+        write_entry(&server).unwrap();
+        // Another program at the pid of a gone server.
+        let mut other = sample("127.0.0.1:19041", unrelated.0.id(), HttpMode::Global);
+        other.started_at = now_millis();
+        write_entry(&other).unwrap();
+        // An entry recorded long before this process started.
+        let older = sample("127.0.0.1:19042", std::process::id(), HttpMode::Global);
+        write_entry(&older).unwrap();
+
+        assert_eq!(entry_holder(&server), EntryHolder::Server);
+        assert!(
+            matches!(
+                entry_holder(&other),
+                EntryHolder::NotServer(NotServer::OtherProgram { runs: Some(_) })
+            ),
+            "{:?}",
+            entry_holder(&other)
+        );
+        assert!(
+            matches!(
+                entry_holder(&older),
+                EntryHolder::NotServer(NotServer::StartedLater { .. })
+            ),
+            "{:?}",
+            entry_holder(&older)
+        );
+        let addrs: Vec<String> = running_entries().into_iter().map(|i| i.addr).collect();
+        assert_eq!(addrs, ["127.0.0.1:19040"]);
+        assert_eq!(read_entry("127.0.0.1:19041"), Some(other));
+        assert_eq!(read_entry("127.0.0.1:19042"), Some(older));
     }
 }

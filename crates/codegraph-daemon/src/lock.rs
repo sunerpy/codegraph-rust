@@ -894,7 +894,7 @@ fn judge_record(probe: &impl OwnerProbe, record: PidRecord) -> DaemonOwner {
 
 /// What `description` says its process runs, printable: its arguments, or
 /// else its executable's or its short name.
-fn what_it_runs(description: &ProcessDescription) -> Option<String> {
+pub(crate) fn what_it_runs(description: &ProcessDescription) -> Option<String> {
     let runs = match &description.command_line {
         Some(CommandLine::Argv(argv)) if !argv.is_empty() => argv.join(" "),
         Some(CommandLine::Joined(line)) if !line.is_empty() => line.clone(),

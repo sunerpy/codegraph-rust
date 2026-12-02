@@ -3327,10 +3327,12 @@ fn serve_http_impl(default_project: Option<PathBuf>, addr: std::net::SocketAddr)
     .context("serving MCP over streamable-HTTP")
 }
 
-/// `codegraph http list`: prune dead entries, then print a table of the live
-/// background HTTP MCP servers (ADDR | PID | MODE | PROJECT | STARTED | LOG).
+/// `codegraph http list`: prune dead entries, then print a table of the
+/// background HTTP MCP servers that may be running (ADDR | PID | MODE |
+/// PROJECT | STARTED | LOG). An entry whose pid now runs another program is
+/// left out.
 fn cmd_http_list() -> Result<()> {
-    let servers = codegraph_daemon::http_registry::live_entries();
+    let servers = codegraph_daemon::http_registry::running_entries();
     print_http_table(&servers);
     Ok(())
 }
@@ -3338,7 +3340,7 @@ fn cmd_http_list() -> Result<()> {
 /// `codegraph http status [<addr>]`: with an addr, print detail for that one
 /// server; without, behave like `list` plus a running-count note.
 fn cmd_http_status(addr: Option<String>) -> Result<()> {
-    let servers = codegraph_daemon::http_registry::live_entries();
+    let servers = codegraph_daemon::http_registry::running_entries();
     match addr {
         Some(addr) => match servers.iter().find(|info| info.addr == addr) {
             Some(info) => {
@@ -3364,17 +3366,34 @@ fn cmd_http_status(addr: Option<String>) -> Result<()> {
 
 /// `codegraph http stop <addr>`: find the live server on `addr`, send it a
 /// graceful terminate (SIGTERM on unix / TerminateProcess on windows), wait
-/// briefly, and remove its registry entry.
+/// briefly, and remove its registry entry. The signal goes only to a pid the
+/// OS shows running that server: a pid that runs another program gets no
+/// signal and loses its entry, and one the OS says nothing about gets no
+/// signal and keeps its entry.
 fn cmd_http_stop(addr: &str) -> Result<()> {
+    use codegraph_daemon::http_registry::{self, EntryHolder};
+
     let addr_key = resolve_http_addr(addr)
         .map(|resolved| resolved.to_string())
         .unwrap_or_else(|_| addr.to_string());
-    let info = codegraph_daemon::http_registry::live_entry_for(&addr_key)
-        .or_else(|| codegraph_daemon::http_registry::live_entry_for(addr));
+    let info =
+        http_registry::live_entry_for(&addr_key).or_else(|| http_registry::live_entry_for(addr));
     let Some(info) = info else {
         println!("No HTTP MCP server running on {addr}.");
         return Ok(());
     };
+    match http_registry::entry_holder(&info) {
+        EntryHolder::Server => {}
+        EntryHolder::NotServer(why) => {
+            http_registry::remove_entry(&info.addr);
+            println!("{}", http_not_server_message(&info, &why));
+            return Ok(());
+        }
+        EntryHolder::Unknown => {
+            println!("{}", http_unknown_holder_message(&info));
+            return Ok(());
+        }
+    }
     let delivered = codegraph_daemon::terminate_pid(info.pid);
     for _ in 0..50 {
         if !codegraph_daemon::is_process_alive(info.pid) {
@@ -3395,6 +3414,54 @@ fn cmd_http_stop(addr: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// What `http stop` reports after removing the entry `info`, whose pid is not
+/// the server the entry registered, without signalling that pid.
+fn http_not_server_message(
+    info: &codegraph_daemon::http_registry::HttpServerInfo,
+    why: &codegraph_daemon::http_registry::NotServer,
+) -> String {
+    use codegraph_daemon::http_registry::NotServer;
+
+    let (pid, addr) = (info.pid, &info.addr);
+    let what = match why {
+        NotServer::OtherProgram { runs: Some(runs) } => {
+            format!("runs `{runs}`, which is not a CodeGraph HTTP server")
+        }
+        NotServer::OtherProgram { runs: None } => "is not a CodeGraph HTTP server".to_string(),
+        NotServer::StartedLater { started_at } => format!(
+            "started {}, after the server on {addr} was registered ({}), so it is not that server",
+            format_started_at(*started_at),
+            format_started_at(info.started_at),
+        ),
+    };
+    format!(
+        "Process {pid} {what}; it was sent no signal. Removed the stale registry entry for \
+         {addr}, which named it."
+    )
+}
+
+/// What `http stop` reports when the OS says nothing about the pid the entry
+/// `info` names: no signal went out and the entry stays, so say how to stop
+/// the process by hand.
+fn http_unknown_holder_message(info: &codegraph_daemon::http_registry::HttpServerInfo) -> String {
+    let (pid, addr) = (info.pid, &info.addr);
+    let entry = codegraph_daemon::http_registry::registry_file(
+        &codegraph_daemon::http_registry::registry_dir(),
+        addr,
+    );
+    let stop = if cfg!(windows) {
+        format!("taskkill /PID {pid} /F")
+    } else {
+        format!("kill {pid}")
+    };
+    format!(
+        "CodeGraph could not tell what process {pid} runs, so it was sent no signal and the \
+         registry entry for {addr} was kept. If it is the CodeGraph HTTP server on {addr}, stop \
+         it with `{stop}`; if it is not, delete {}.",
+        entry.display()
+    )
 }
 
 /// `codegraph mcp list`: prune dead entries, then report the live FOREGROUND
@@ -10468,6 +10535,63 @@ mod formatter_and_env_tests {
         let dir = tmp("noteothers");
         env.set("CODEGRAPH_HTTP_REGISTRY_DIR", &dir);
         note_other_running_servers("127.0.0.1:1234");
+        env.assert_intact();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_stop_says_why_it_sent_no_signal_and_how_to_stop_by_hand() {
+        use codegraph_daemon::http_registry::{HttpMode, HttpServerInfo, NotServer};
+        let info = HttpServerInfo {
+            pid: 4321,
+            addr: "127.0.0.1:9998".to_string(),
+            mode: HttpMode::Global,
+            project: None,
+            started_at: 1_700_000_000_000,
+            version: VERSION.to_string(),
+            log_file: None,
+        };
+        let runs = Some("sleep 300".to_string());
+        let other = http_not_server_message(&info, &NotServer::OtherProgram { runs });
+        assert!(
+            other
+                .starts_with("Process 4321 runs `sleep 300`, which is not a CodeGraph HTTP server")
+                && other.contains("no signal")
+                && other.contains("Removed the stale registry entry for 127.0.0.1:9998"),
+            "{other}"
+        );
+        let unnamed = http_not_server_message(&info, &NotServer::OtherProgram { runs: None });
+        assert!(
+            unnamed.starts_with("Process 4321 is not a CodeGraph HTTP server"),
+            "{unnamed}"
+        );
+        let started_at = 1_700_000_100_000;
+        let later = http_not_server_message(&info, &NotServer::StartedLater { started_at });
+        assert!(
+            later.contains(&format_started_at(started_at))
+                && later.contains(&format_started_at(info.started_at))
+                && later.contains("it is not that server")
+                && later.contains("Removed the stale registry entry"),
+            "{later}"
+        );
+
+        let mut env = env_guard();
+        let dir = tmp("httpunknown");
+        env.set("CODEGRAPH_HTTP_REGISTRY_DIR", &dir);
+        let unknown = http_unknown_holder_message(&info);
+        let stop = if cfg!(windows) {
+            "`taskkill /PID 4321 /F`"
+        } else {
+            "`kill 4321`"
+        };
+        let entry = codegraph_daemon::http_registry::registry_file(&dir, &info.addr);
+        assert!(
+            unknown.contains("what process 4321 runs")
+                && unknown.contains("entry for 127.0.0.1:9998 was kept")
+                && unknown.contains(stop)
+                && unknown.contains(&entry.display().to_string()),
+            "{unknown}"
+        );
         env.assert_intact();
         let _ = fs::remove_dir_all(&dir);
     }
