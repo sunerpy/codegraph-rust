@@ -774,24 +774,35 @@ mod tests {
 
     #[test]
     fn only_an_older_plain_release_is_classified_for_replacement() {
+        // The hello of a daemon of v0.56.2 or earlier, which names no project.
         let hello = |version: Option<&str>, protocol: u64| match version {
-            Some(version) => {
-                json!({ "codegraph": version, "protocol": protocol, "projectIdentity": IDENTITY })
+            Some(version) => json!({ "codegraph": version, "protocol": protocol }),
+            None => json!({ "protocol": protocol }),
+        };
+        // Every case but `Same` holds whether the daemon predates
+        // `projectIdentity` or names its project, as a later build does.
+        let assert_either_shape = |predates: Value, ours: &str, want: DaemonPeer| {
+            let mut names = predates.clone();
+            names["projectIdentity"] = json!(IDENTITY);
+            for hello in [predates, names] {
+                assert_eq!(
+                    classify_against(&hello, ours),
+                    want,
+                    "{hello} against {ours}"
+                );
             }
-            None => json!({ "protocol": protocol, "projectIdentity": IDENTITY }),
         };
         let ours = "0.55.0";
-        assert_eq!(
-            classify_against(&hello(Some(ours), EXPECTED_PROTOCOL), ours),
-            DaemonPeer::Same
-        );
+        let mut same = hello(Some(ours), EXPECTED_PROTOCOL);
+        same["projectIdentity"] = json!(IDENTITY);
+        assert_eq!(classify_against(&same, ours), DaemonPeer::Same);
         for older in ["0.54.0", "0.54.12", "0.0.1"] {
-            assert_eq!(
-                classify_against(&hello(Some(older), EXPECTED_PROTOCOL), ours),
+            assert_either_shape(
+                hello(Some(older), EXPECTED_PROTOCOL),
+                ours,
                 DaemonPeer::OlderRelease {
-                    version: older.to_string()
+                    version: older.to_string(),
                 },
-                "{older}"
             );
         }
         for foreign in [
@@ -805,31 +816,35 @@ mod tests {
             "0.54.x",
             "",
         ] {
-            assert_eq!(
-                classify_against(&hello(Some(foreign), EXPECTED_PROTOCOL), ours),
+            assert_either_shape(
+                hello(Some(foreign), EXPECTED_PROTOCOL),
+                ours,
                 DaemonPeer::Foreign {
-                    version: Some(foreign.to_string())
+                    version: Some(foreign.to_string()),
                 },
-                "{foreign:?}"
             );
         }
-        assert_eq!(
-            classify_against(&hello(None, EXPECTED_PROTOCOL), ours),
-            DaemonPeer::Foreign { version: None }
+        assert_either_shape(
+            hello(None, EXPECTED_PROTOCOL),
+            ours,
+            DaemonPeer::Foreign { version: None },
         );
-        // Another protocol at the same version is never replaced either.
-        assert_eq!(
-            classify_against(&hello(Some(ours), EXPECTED_PROTOCOL + 1), ours),
+        // Another protocol at the same version is never replaced either, even
+        // when its hello names no project.
+        assert_either_shape(
+            hello(Some(ours), EXPECTED_PROTOCOL + 1),
+            ours,
             DaemonPeer::Foreign {
-                version: Some(ours.to_string())
-            }
+                version: Some(ours.to_string()),
+            },
         );
         // A prerelease build never replaces anything.
-        assert_eq!(
-            classify_against(&hello(Some("0.54.0"), EXPECTED_PROTOCOL), "0.55.0-dev"),
+        assert_either_shape(
+            hello(Some("0.54.0"), EXPECTED_PROTOCOL),
+            "0.55.0-dev",
             DaemonPeer::Foreign {
-                version: Some("0.54.0".to_string())
-            }
+                version: Some("0.54.0".to_string()),
+            },
         );
     }
 

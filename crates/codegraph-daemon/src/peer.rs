@@ -489,10 +489,62 @@ mod tests {
         }
     }
 
-    /// A daemon of v0.56.2 or earlier creates its pipe without a descriptor.
-    /// Elevated, as on GitHub's Windows runners, it leaves the pipe to the
-    /// Administrators group; the client still proves the listener through the
-    /// token of the pipe's server process.
+    /// The owner this process gives an object it creates without a
+    /// descriptor, its token's default owner (`TOKEN_OWNER`), in string form:
+    /// this user, or the Administrators group for an elevated process unless
+    /// policy makes the creator the owner.
+    #[cfg(windows)]
+    fn default_owner_sid() -> String {
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+
+        use windows_sys::Win32::Foundation::{FALSE, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_OWNER, TOKEN_QUERY, TokenOwner,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut raw: HANDLE = std::ptr::null_mut();
+        // SAFETY: the current-process pseudo-handle needs no closing; on
+        // success `raw` is a token handle.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) };
+        assert_ne!(opened, FALSE, "open this process's token");
+        // SAFETY: `OpenProcessToken` succeeded, so `raw` is a handle nobody else owns.
+        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut length = 0u32;
+        // SAFETY: a size query; with no buffer it writes only `length`.
+        unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenOwner,
+                std::ptr::null_mut(),
+                0,
+                &mut length,
+            )
+        };
+        assert_ne!(length, 0, "the size of the token's default owner");
+        let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+        // SAFETY: `buffer` holds at least `length` writable bytes.
+        let filled = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenOwner,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &mut length,
+            )
+        };
+        assert_ne!(filled, FALSE, "read the token's default owner");
+        // SAFETY: the filled buffer starts with a `TOKEN_OWNER`, whose SID
+        // lives in the same buffer.
+        let owner = unsafe { (*buffer.as_ptr().cast::<TOKEN_OWNER>()).Owner };
+        // SAFETY: `owner` points into `buffer`, alive for the call.
+        unsafe { sid_string(owner) }.expect("the default owner's SID in string form")
+    }
+
+    /// A daemon of v0.56.2 or earlier creates its pipe without a descriptor,
+    /// so its token's default owner owns the pipe: elevated, as on GitHub's
+    /// Windows runners, that is the Administrators group. The client still
+    /// proves the listener through the token of the pipe's server process.
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pipe_of_this_user_without_a_descriptor_runs_as_this_user() {
@@ -525,11 +577,22 @@ mod tests {
             .expect("connect to the pipe");
 
         let Stream::NamedPipe(pipe) = &client;
-        // Not asserted: a process that is not elevated owns the pipe itself,
-        // and the check then never needs the server process.
-        eprintln!(
-            "the default pipe's owner is this user: {:?}",
-            windows::pipe_owner_is_this_user(pipe.as_handle())
+        let me = this_user_sid().expect("this user's SID");
+        let owner = default_owner_sid();
+        // Which branch the check takes: a pipe this user owns never needs its
+        // server process.
+        assert_eq!(
+            windows::pipe_owner_is_this_user(pipe.as_handle()).expect("read the pipe's owner"),
+            owner == me,
+            "the pipe is owned by this process's default owner {owner}; this user is {me}"
+        );
+        // The fallback for a pipe another account owns, on any host.
+        assert_eq!(
+            server_identity(pipe.as_handle()),
+            PeerCheck::ThisUser {
+                pid: Some(std::process::id())
+            },
+            "the server process of a pipe this process serves runs as this user"
         );
         assert_eq!(
             check_listener_with(&client, PeerOverride::Actual),
@@ -539,6 +602,21 @@ mod tests {
             "a pipe this user serves runs as this user, whoever owns it"
         );
         drop(accepted);
+    }
+
+    /// The System process (pid 4) runs as SYSTEM: opening it is denied without
+    /// `SeDebugPrivilege`, an error, and where it opens, its token names
+    /// SYSTEM. Only a check that answers before it compares calls it this
+    /// user, unless this user is SYSTEM.
+    #[cfg(windows)]
+    #[test]
+    fn the_system_process_is_not_this_user() {
+        const SYSTEM: &str = "S-1-5-18";
+        let me = this_user_sid().expect("this user's SID");
+        assert!(
+            me == SYSTEM || !matches!(windows::process_is_this_user(4), Ok(true)),
+            "the System process is not this user {me}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -652,11 +730,11 @@ mod tests {
         // The account next to this user's in the same domain or machine.
         let (domain, rid) = me.rsplit_once('-').unwrap();
         let neighbour = format!("{domain}-{}", rid.parse::<u32>().unwrap().wrapping_add(1));
-        for other in ["S-1-5-32-544", "S-1-5-18", "S-1-1-0", neighbour.as_str()] {
-            let other = Sid::parse(other);
+        for text in ["S-1-5-32-544", "S-1-5-18", "S-1-1-0", neighbour.as_str()] {
+            let other = Sid::parse(text);
             // SAFETY: both SIDs live until the end of this iteration.
             let same = unsafe { windows::sids_match(other.0, own.0) };
-            assert!(!same, "{other:?} is not this user {me}", other = other.0);
+            assert!(!same, "{text} is not this user {me}");
         }
     }
 
