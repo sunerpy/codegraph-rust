@@ -642,6 +642,11 @@ fn file_becomes_unreadable(case: &str, git: bool) {
     for tree in [&mut cli, &mut watch] {
         if git {
             tree.commit_all();
+            // git compares a staged file's change time to the second, so it
+            // misses a mode change in the second it staged the file; a file
+            // touched since it was staged is read by every `git status`,
+            // which then lists it once the read is refused.
+            tree.write("src/a.ts", A_TS, 1);
         }
         tree.init();
         assert_edge(case, tree.label, &tree.graph(), BAR_CALLS_FOO);
