@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use codegraph_core::IndexPaths;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::proxy::verify_daemon_hello;
 use crate::session::read_daemon_hello;
-use crate::transport::{Rendezvous, Stream, connect};
+use crate::transport::{Rendezvous, Stream, connect_reporting_pid};
 
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const CONNECT_BUDGET: Duration = Duration::from_secs(8);
@@ -32,33 +32,50 @@ const CONNECT_RESULT_MARGIN: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 pub struct ProjectDaemonLease {
     _stream: Mutex<Stream>,
-    project_root: PathBuf,
-    /// The daemon owner recorded when the lease attached.
-    daemon_pid: Option<u32>,
-    /// The index database the lease attached to, and its identity then.
-    db_path: PathBuf,
-    db_identity: Option<codegraph_store::PathIdentity>,
+    daemon: AttachedDaemon,
 }
 
 impl ProjectDaemonLease {
     #[must_use]
     pub fn project_root(&self) -> &Path {
-        &self.project_root
+        &self.daemon.project_root
     }
 }
 
 impl codegraph_mcp::ProjectService for ProjectDaemonLease {
-    /// Live while the attached daemon still owns the project and the index
-    /// database is the same file it was: a daemon crash, an `uninit`, or a
-    /// re-created index each make the retained connection meaningless.
+    /// See [`AttachedDaemon::is_live`].
     fn is_live(&self) -> bool {
-        let owner_unchanged = self
-            .daemon_pid
-            .is_some_and(|pid| daemon_owner_pid(&self.project_root) == Some(pid));
+        self.daemon.is_live()
+    }
+}
+
+/// The daemon a lease attached to, and the index it served then.
+#[derive(Debug)]
+struct AttachedDaemon {
+    project_root: PathBuf,
+    /// The daemon's pid by its hello, which on Linux is also the pid the
+    /// kernel reported for the process listening at the rendezvous; never the
+    /// pid the record named, which a pull may have replaced before the attach.
+    pid: u32,
+    /// The index database the lease attached to, and its identity then.
+    db_path: PathBuf,
+    db_identity: Option<codegraph_store::PathIdentity>,
+}
+
+impl AttachedDaemon {
+    /// Live while the daemon runs, the project's record still names it, and
+    /// the index database is the same file it was: a daemon crash, a record
+    /// naming another process, an `uninit`, or a re-created index each make the
+    /// retained connection meaningless. A record naming another process makes
+    /// the session attach afresh, which then attaches to whichever daemon
+    /// answers for the project or starts one.
+    fn is_live(&self) -> bool {
+        let daemon_runs = crate::is_process_alive(self.pid);
+        let record_names_it = recorded_daemon_pid(&self.project_root) == Some(self.pid);
         let index_unchanged = self.db_identity.is_some_and(|identity| {
             codegraph_store::PathIdentity::of(&self.db_path).ok() == Some(identity)
         });
-        owner_unchanged && index_unchanged
+        daemon_runs && record_names_it && index_unchanged
     }
 }
 
@@ -197,9 +214,55 @@ fn may_start_daemon(project_root: &Path) -> Result<bool> {
     }
 }
 
-/// The live daemon owner's pid recorded in the project's `daemon.pid`.
-fn daemon_owner_pid(project_root: &Path) -> Option<u32> {
-    crate::live_daemon_owner(project_root).map(|info| info.pid)
+/// The pid the project's `daemon.pid` names, alive or not; `None` when it is
+/// no record (missing, a link or another kind of entry, or not a record).
+fn recorded_daemon_pid(project_root: &Path) -> Option<u32> {
+    let pid_path = crate::daemon_pid_path(project_root).ok()?;
+    crate::lock::read_pid_record_tolerant(&pid_path)
+        .info()
+        .map(|info| info.pid)
+}
+
+/// Whether a lease checks the pid a daemon's hello names against the pid the
+/// kernel reports for the process listening at the rendezvous. Linux does: its
+/// socket credentials name the process that called `listen(2)`. Elsewhere the
+/// hello's pid is taken once the connection proved that the listener runs as
+/// this user.
+const LISTENER_PID_CHECKED: bool = cfg!(target_os = "linux");
+
+/// The pid of the daemon whose `hello` a lease read, once
+/// [`verify_daemon_hello`] accepted it. When `checked`, it must be
+/// `listener_pid`, the pid the kernel reported for the listener: a hello
+/// naming another process, or a listener the kernel shows no pid for (one in
+/// another pid namespace), is no proven daemon of this project, and nothing is
+/// written to it.
+fn daemon_pid_of(
+    hello: &Value,
+    listener_pid: Option<u32>,
+    checked: bool,
+) -> Result<u32, crate::ConnectError> {
+    let pid = hello
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|&pid| pid > 0);
+    let Some(pid) = pid else {
+        return Err(crate::ConnectError::Unproven(
+            "its hello names no pid".to_string(),
+        ));
+    };
+    if !checked || listener_pid == Some(pid) {
+        return Ok(pid);
+    }
+    Err(crate::ConnectError::Unproven(match listener_pid {
+        Some(listener) => {
+            format!("its hello names pid {pid}, but the process listening there is pid {listener}")
+        }
+        None => format!(
+            "its hello names pid {pid}, but the operating system shows no pid for the process \
+             listening there"
+        ),
+    }))
 }
 
 /// Cross-platform bounded connect/hello. Named-pipe reads have no portable
@@ -241,8 +304,8 @@ fn connect_project_daemon_until(
             }
         };
         let rendezvous = Rendezvous::from_socket_path(&socket_path);
-        match connect(&rendezvous) {
-            Ok(mut stream) => {
+        match connect_reporting_pid(&rendezvous) {
+            Ok((mut stream, listener_pid)) => {
                 let hello = read_daemon_hello(&mut stream).with_context(|| {
                     format!("reading shared daemon hello at {}", socket_path.display())
                 })?;
@@ -264,6 +327,13 @@ fn connect_project_daemon_until(
                         )));
                     }
                 }
+                let pid =
+                    daemon_pid_of(&hello, listener_pid, LISTENER_PID_CHECKED).map_err(|error| {
+                        anyhow::Error::new(error).context(format!(
+                            "reading shared daemon hello at {}",
+                            socket_path.display()
+                        ))
+                    })?;
                 let client_hello = json!({ "hostPid": std::process::id() }).to_string();
                 writeln!(&mut stream, "{client_hello}")
                     .context("sending retained project-service client hello")?;
@@ -278,10 +348,12 @@ fn connect_project_daemon_until(
                 .unwrap_or_default();
                 return Ok(ProjectDaemonLease {
                     _stream: Mutex::new(stream),
-                    project_root: project_root.to_path_buf(),
-                    daemon_pid: daemon_owner_pid(project_root),
-                    db_identity: codegraph_store::PathIdentity::of(&db_path).ok(),
-                    db_path,
+                    daemon: AttachedDaemon {
+                        project_root: project_root.to_path_buf(),
+                        pid,
+                        db_identity: codegraph_store::PathIdentity::of(&db_path).ok(),
+                        db_path,
+                    },
                 });
             }
             // Who listens there will not change by asking again: give up at
@@ -394,12 +466,251 @@ mod tests {
             "precondition: the link resolves to B's record"
         );
 
-        assert_eq!(daemon_owner_pid(&a), None);
+        assert_eq!(recorded_daemon_pid(&a), None);
         assert!(
             may_start_daemon(&a).unwrap(),
             "B's live daemon must not count as A's owner"
         );
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// A daemon hello of this build naming `pid`.
+    fn hello_naming(pid: &Value) -> Value {
+        json!({ "codegraph": env!("CARGO_PKG_VERSION"), "pid": pid, "protocol": 1 })
+    }
+
+    #[test]
+    fn a_lease_takes_the_pid_its_hello_names_once_the_listener_is_that_pid() {
+        let hello = hello_naming(&json!(4242));
+        // Where the listener's pid is not checked, the hello's word is taken.
+        for listener in [None, Some(4242), Some(77)] {
+            assert_eq!(
+                daemon_pid_of(&hello, listener, false).ok(),
+                Some(4242),
+                "{listener:?}"
+            );
+        }
+        // Where it is, the listener must be the process the hello names.
+        assert_eq!(daemon_pid_of(&hello, Some(4242), true).ok(), Some(4242));
+        for listener in [Some(77), None] {
+            let error = daemon_pid_of(&hello, listener, true).unwrap_err();
+            assert!(
+                matches!(&error, crate::ConnectError::Unproven(reason) if reason.contains("4242")),
+                "{listener:?}: {error:?}"
+            );
+        }
+        // A hello naming no pid a process can have is no daemon's anywhere.
+        let mut no_pid = hello.clone();
+        no_pid.as_object_mut().unwrap().remove("pid");
+        let unusable = [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!("4242"),
+            json!(1_u64 << 32),
+        ];
+        let hellos = unusable.iter().map(hello_naming).chain([no_pid]);
+        for hello in hellos {
+            for checked in [false, true] {
+                assert!(
+                    matches!(
+                        daemon_pid_of(&hello, Some(4242), checked),
+                        Err(crate::ConnectError::Unproven(_))
+                    ),
+                    "{hello} (checked: {checked})"
+                );
+            }
+        }
+        assert_eq!(LISTENER_PID_CHECKED, cfg!(target_os = "linux"));
+    }
+
+    /// A project with its index folder and an index database file; the root
+    /// and the database's path.
+    fn lease_project(label: &str) -> (PathBuf, PathBuf) {
+        // A runner's TMPDIR (macOS's is under /var/folders) can leave no room
+        // for a socket in the index folder: Unix takes /tmp.
+        #[cfg(unix)]
+        let parent = PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let parent = std::env::temp_dir();
+        let root = parent.join(format!(
+            "cg-lease-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let pid_path = crate::daemon_pid_path(&root).unwrap();
+        std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+        let db = IndexPaths::resolve(&root, std::env::var("CODEGRAPH_DIR").ok().as_deref())
+            .unwrap()
+            .current_db();
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&db, b"").unwrap();
+        (root, db)
+    }
+
+    /// Publish a record naming `pid` at the project's default rendezvous.
+    fn publish(root: &Path, pid: u32) {
+        let record = crate::DaemonLockInfo {
+            pid,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: crate::daemon_socket_path(root).unwrap(),
+            started_at: 1,
+        };
+        std::fs::write(
+            crate::daemon_pid_path(root).unwrap(),
+            crate::encode_lock_info(&record).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// The pid of a process that has exited.
+    fn exited_pid() -> u32 {
+        #[cfg(unix)]
+        let mut command = std::process::Command::new("true");
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "exit"]);
+            command
+        };
+        let mut child = command.spawn().expect("run a process that exits");
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn a_lease_is_live_while_its_daemon_runs_and_the_record_names_it() {
+        let (root, db) = lease_project("live");
+        let pid_path = crate::daemon_pid_path(&root).unwrap();
+        let this = std::process::id();
+        let exited = exited_pid();
+        let attached = |pid| AttachedDaemon {
+            project_root: root.clone(),
+            pid,
+            db_path: db.clone(),
+            db_identity: codegraph_store::PathIdentity::of(&db).ok(),
+        };
+        let lease = attached(this);
+        publish(&root, this);
+        assert!(lease.is_live(), "its daemon runs and the record names it");
+        publish(&root, exited);
+        assert!(!lease.is_live(), "the record names another process");
+        std::fs::remove_file(&pid_path).unwrap();
+        assert!(!lease.is_live(), "there is no record");
+        publish(&root, this);
+        assert!(lease.is_live(), "the record names its daemon again");
+
+        publish(&root, exited);
+        assert!(
+            !attached(exited).is_live(),
+            "the record names the daemon, which does not run"
+        );
+
+        publish(&root, this);
+        let staged = db.with_extension("replacement");
+        std::fs::write(&staged, b"").unwrap();
+        std::fs::rename(&staged, &db).unwrap();
+        assert!(!lease.is_live(), "the index database is another file now");
+        assert!(attached(this).is_live(), "a lease on the new file is live");
+        std::fs::remove_file(&db).unwrap();
+        assert!(!lease.is_live(), "the index database is gone");
+        assert!(
+            !attached(this).is_live(),
+            "no database was there to attach to"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// How long a test attach may take.
+    #[cfg(unix)]
+    const ATTACH_WITHIN: Duration = Duration::from_secs(5);
+
+    /// A stand-in daemon listening at `socket`: it sends a hello naming `pid`
+    /// and the project `identity` to its first client and, once that client
+    /// lets go, hands back what the client wrote.
+    #[cfg(unix)]
+    fn stand_in(socket: &Path, pid: u32, identity: &str) -> std::thread::JoinHandle<Vec<u8>> {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let mut hello = hello_naming(&json!(pid));
+        hello["projectIdentity"] = json!(identity);
+        let line = format!("{hello}\n");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(line.as_bytes()).unwrap();
+            let mut written = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stream, &mut written);
+            written
+        })
+    }
+
+    /// A pull replaced the record of the daemon a session attaches to with one
+    /// naming another live process. The lease is the daemon's whose hello the
+    /// connection read: it is not live while the record names the other
+    /// process, and it is once the daemon's own record is back. A hello naming
+    /// another process than the one listening is no proven daemon on Linux,
+    /// which reports the listener's pid; elsewhere the hello's word is taken.
+    #[cfg(unix)]
+    #[test]
+    fn a_lease_is_the_daemon_its_hello_names_not_the_one_the_record_names() {
+        use codegraph_mcp::ProjectService as _;
+
+        let (root, _db) = lease_project("hello");
+        let socket = crate::daemon_socket_path(&root).unwrap();
+        let identity = crate::paths::index_paths(&root)
+            .unwrap()
+            .project_identity()
+            .to_string();
+        let this = std::process::id();
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("start a process that is no daemon");
+        publish(&root, other.id());
+
+        let daemon = stand_in(&socket, this, &identity);
+        let lease = connect_project_daemon_until(&root, ATTACH_WITHIN)
+            .expect("attach to the daemon that answers");
+        assert_eq!(lease.daemon.pid, this, "the daemon its hello names");
+        assert!(!lease.is_live(), "the record names another process");
+        publish(&root, this);
+        assert!(lease.is_live(), "the daemon's own record is back");
+        drop(lease);
+        let written = String::from_utf8(daemon.join().unwrap()).unwrap();
+        assert!(written.contains("hostPid"), "the client hello: {written:?}");
+        std::fs::remove_file(&socket).unwrap();
+
+        let daemon = stand_in(&socket, other.id(), &identity);
+        let attached = connect_project_daemon_until(&root, ATTACH_WITHIN);
+        #[cfg(target_os = "linux")]
+        {
+            let error = attached.expect_err("a hello naming another process than the listener");
+            assert!(crate::is_unproven(&error), "{error:#}");
+            assert!(
+                format!("{error:#}")
+                    .contains(&format!("the process listening there is pid {this}")),
+                "{error:#}"
+            );
+            assert!(
+                daemon.join().unwrap().is_empty(),
+                "nothing is written to it"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let lease = attached.expect("the hello's word is taken");
+            assert_eq!(lease.daemon.pid, other.id());
+            drop(lease);
+            daemon.join().unwrap();
+        }
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

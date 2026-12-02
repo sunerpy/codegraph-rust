@@ -11,7 +11,8 @@
 //! - a record naming a live process that is not CodeGraph is stale: a session
 //!   starts a daemon that keeps the index live, and `unlock` clears it, while
 //!   the record of a running daemon is left alone;
-//! - a session's lease ends when its daemon dies, whatever the record names;
+//! - a session's lease ends when its daemon dies, whatever the record names,
+//!   also when the daemon could not publish its own record again;
 //! - startup recovery never removes the SQLite sidecars of a database that a
 //!   live daemon serves and another connection has open;
 //! - a daemon exits once its project is gone, and keeps running when the
@@ -942,14 +943,66 @@ fn unlock_leaves_the_record_of_a_running_daemon() {
 #[cfg(unix)]
 const RESTART_WITHIN: Duration = Duration::from_secs(10);
 
+/// Whether a daemon can publish its own record over one a pull planted.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum Republish {
+    /// It can, and does once it sees that the record names a process that is
+    /// no daemon of the project.
+    Allowed,
+    /// The index folder is read-only from the pull until the daemon dies, so
+    /// the planted record stays: the lease can tell that its daemon died only
+    /// from the daemon's own pid.
+    Blocked,
+}
+
+/// Keeps a folder read-only until dropped, then gives it its mode back.
+#[cfg(unix)]
+struct ReadOnly {
+    path: PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl ReadOnly {
+    /// `None` when this process writes into a read-only folder anyway (root).
+    fn set(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(path).unwrap().permissions().mode();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+        let guard = Self {
+            path: path.to_path_buf(),
+            mode,
+        };
+        let probe = path.join("read-only.probe");
+        if File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
 /// A cold session keeps a lease on the daemon it started. A pull replaces the
 /// record with one naming a live process that is not CodeGraph, the session
 /// attaches to its daemon again, and then the daemon dies. The lease ends with
 /// the daemon, whatever the record names: within 10 s the session has a new
-/// daemon, and the next edit is synced.
+/// daemon, and the next edit is synced. In the second case the daemon cannot
+/// publish its own record again before it dies, so the record names the other
+/// process all along.
 #[cfg(unix)]
-#[test]
-fn a_lease_ends_when_its_daemon_dies_whatever_the_record_says() {
+#[rstest]
+#[case::republished(Republish::Allowed)]
+#[case::record_kept(Republish::Blocked)]
+fn a_lease_ends_when_its_daemon_dies_whatever_the_record_says(#[case] republish: Republish) {
     let dir = TestDir::new("lease");
     let project = indexed_project(&dir);
     let idle = Duration::from_secs(2);
@@ -988,7 +1041,31 @@ fn a_lease_ends_when_its_daemon_dies_whatever_the_record_says() {
 
     let mut foreign = Foreign::start();
     plant_record(&project, &record_naming(&project, foreign.pid()));
+    let read_only = match republish {
+        Republish::Allowed => None,
+        Republish::Blocked => {
+            let read_only = ReadOnly::set(record_path(&project).parent().unwrap());
+            if read_only.is_none() {
+                eprintln!(
+                    "this process writes into read-only folders, so the daemon can still \
+                     publish its record"
+                );
+            }
+            read_only
+        }
+    };
     held("after the record was replaced", &session);
+    if let Some(read_only) = read_only {
+        assert_eq!(
+            recorded_pid(&project),
+            Some(foreign.pid()),
+            "precondition: the daemon {first} could not publish its record over the planted one"
+        );
+        // A stopped daemon cannot publish its record once the folder is
+        // writable again, and it dies stopped.
+        signal(first, libc::SIGSTOP);
+        drop(read_only);
+    }
     signal(first, libc::SIGKILL);
     assert!(
         poll_until(READY_WITHIN, || !codegraph_daemon::is_process_alive(first)),

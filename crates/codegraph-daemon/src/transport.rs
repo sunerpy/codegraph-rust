@@ -379,11 +379,21 @@ pub fn is_unproven(error: &anyhow::Error) -> bool {
 /// that times out is unproven too: on Windows, one to a pipe whose every
 /// instance stays busy for the two seconds a client waits (`BUSY_PIPE_WAIT`).
 pub fn connect(rendezvous: &Rendezvous) -> Result<Stream, ConnectError> {
+    connect_reporting_pid(rendezvous).map(|(stream, _)| stream)
+}
+
+/// [`connect`], also handing back the pid the operating system reports for
+/// the process listening at `rendezvous`: Linux and Windows report one, other
+/// platforms none, and Linux none for a process it does not show here (another
+/// pid namespace).
+pub(crate) fn connect_reporting_pid(
+    rendezvous: &Rendezvous,
+) -> Result<(Stream, Option<u32>), ConnectError> {
     let stream = connect_unchecked(rendezvous).map_err(unconnected)?;
     match peer::check_listener(&stream) {
         PeerCheck::ThisUser { pid } => {
             tracing::debug!(?pid, "the daemon rendezvous listener runs as this user");
-            Ok(stream)
+            Ok((stream, pid))
         }
         PeerCheck::OtherUser(reason) | PeerCheck::Unknown(reason) => {
             Err(ConnectError::Unproven(reason))
