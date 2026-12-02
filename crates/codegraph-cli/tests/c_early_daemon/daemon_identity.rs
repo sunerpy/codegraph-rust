@@ -692,6 +692,9 @@ impl Daemon {
             .env_remove("CODEGRAPH_DIR")
             .env_remove("CODEGRAPH_NO_DAEMON")
             .env_remove(PEER_IDENTITY_ENV)
+            // Its log is read at the default level whatever the test run
+            // sets; `envs` can still set one.
+            .env_remove("RUST_LOG")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(scratch.join("daemon.log")).unwrap());
@@ -1003,6 +1006,31 @@ impl Drop for SpawnedDaemon<'_> {
     }
 }
 
+/// The daemon that took the project from the stand-in, once it serves: a live
+/// process other than this test, whose pid the stand-in's record named, has
+/// claimed `daemon.pid`, and its recorded rendezvous accepts. `None` when none
+/// serves within [`READY_WITHIN`]. A session whose short poll found no socket
+/// answers in-process and attaches later, so the search can finish first.
+///
+/// It never reads the writer slot, which a daemon takes before it binds: a
+/// read that finds the slot free locks it for a moment, and a daemon trying
+/// for the slot then gives up.
+fn wait_for_serving_daemon(project: &Path) -> Option<u32> {
+    let deadline = Instant::now() + READY_WITHIN;
+    loop {
+        if let Some(pid) = daemon_pid(project).filter(|&pid| pid != std::process::id())
+            && codegraph_daemon::recorded_socket_path(project)
+                .is_ok_and(|socket| codegraph_daemon::rendezvous_accepts(&socket))
+        {
+            return Some(pid);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Until v0.56.3 changes the version, a build of main reports the version of
 /// v0.56.2, whose daemon sends no `projectIdentity`. Such a daemon of this user
 /// is an older build: the session asks it to drain and attaches to the daemon
@@ -1027,7 +1055,8 @@ fn a_daemon_of_this_version_that_names_no_project_is_handed_over() {
     let mut session = Session::start(&project, dir.path(), None);
     session.handshake();
     let text = session.search(SYMBOL);
-    let daemon = daemon_pid(&project);
+    let daemon = wait_for_serving_daemon(&project);
+    // The daemon serves, so it holds the writer slot.
     let writer = writer_pid(&project);
     let stderr = session.stderr();
     session.close();
@@ -1051,10 +1080,10 @@ fn a_daemon_of_this_version_that_names_no_project_is_handed_over() {
         !stderr.contains(UNPROVEN_NOTICE) && !stderr.contains(READ_ONLY_NOTICE),
         "an older build of this user is neither unproven nor kept:\n{stderr}"
     );
-    let daemon = daemon.filter(|&pid| pid != std::process::id());
     assert!(
         daemon.is_some(),
-        "the session started a daemon in place of the older build; stderr:\n{stderr}"
+        "no daemon took the older build's place and served within {READY_WITHIN:?}; \
+         stderr:\n{stderr}"
     );
     assert_eq!(
         writer, daemon,
