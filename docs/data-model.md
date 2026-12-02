@@ -870,11 +870,12 @@ carries one.
 
 No command serves a replaced database. Reads and MCP tools refuse it, naming
 the reason and `codegraph sync`; `status` reports it as `replaced`
-([`cli.md`](cli.md#codegraph-status--a-replaced-database)); a daemon does not
-start on it. A sync rebuilds it from the project's files under the sync's
-exclusive lease, the way it migrates an outdated index, and `index` and `init`
-rebuild it too; none of its rows reaches the new index. A rebuild still refuses
-one that records a newer schema, as
+([`cli.md`](cli.md#codegraph-status--a-replaced-database)). A sync rebuilds it
+from the project's files under the sync's exclusive lease, the way it migrates
+an outdated index, and `index` and `init` rebuild it too; none of its rows
+reaches the new index. A daemon whose startup check finds one rebuilds it the
+same way before it serves, and a daemon whose rebuild fails does not start. A
+rebuild still refuses one that records a newer schema, as
 [Initialization and migration](#initialization-and-migration) describes.
 `uninit --force` discards any replaced database.
 

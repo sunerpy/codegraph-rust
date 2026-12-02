@@ -520,25 +520,33 @@ fn sync_project_once_with_scope(
 /// What [`upgrade_outdated_index_once`] found under its exclusive lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutdatedUpgrade {
-    /// A complete index an older extraction version built, rebuilt from source
-    /// into the current namespace.
+    /// A complete index an older extraction version built, or a current one
+    /// whose database is not the one its state slot published, rebuilt from
+    /// source into the current namespace.
     Upgraded(SyncOutcome),
-    /// Any other namespace, left untouched; the text says why.
+    /// Any other namespace, left untouched; the text says why. A current
+    /// index whose state slot names no binding yet is bound on the way, as its
+    /// first sync binds it.
     Skipped(String),
 }
 
-/// Rebuild a complete index an older extraction version built, and nothing
-/// else: the upgrade a daemon runs before its startup gate.
+/// Rebuild a complete index an older extraction version built, or a current
+/// index whose database is not the one its state slot published, and nothing
+/// else: the upgrade a daemon runs before it serves, ahead of its startup gate
+/// for an outdated index and after the gate refused a replaced database.
 ///
 /// The state gate classifies an older version's `building` and `current`
 /// phases as `Outdated` (its `uninitialized` one is `Uninitialized`), and
 /// `codegraph sync` migrates both. An automatic upgrade must not undo an older
 /// `uninit --force` or recreate a database someone removed, so this takes
 /// ONE exclusive lease, reclassifies under it, and requires an `Outdated`
-/// status whose authoritative slot records the `current` phase, no
-/// uninitialized tombstone, and the database file. Only then does it run the
-/// migration `sync` runs, under the same lease, so no writer can change the
-/// namespace between the check and the rebuild.
+/// status whose authoritative slot records the `current` phase, or a `Current`
+/// status, with no uninitialized tombstone and the database file. Only then
+/// does it open the namespace as `codegraph sync` opens it, under the same
+/// lease, so no writer can change the namespace between the check and the
+/// rebuild. That open reads a `Current` namespace's database: one that is not
+/// the database the slot published is rebuilt, as an `Outdated` namespace is
+/// migrated, and the one it published is left as it is.
 pub fn upgrade_outdated_index_once(project_root: impl AsRef<Path>) -> Result<OutdatedUpgrade> {
     let project_root = project_root.as_ref();
     let paths = index_paths(project_root)?;
@@ -549,21 +557,36 @@ pub fn upgrade_outdated_index_once(project_root: impl AsRef<Path>) -> Result<Out
         Instant::now() + SYNC_LEASE_TIMEOUT,
         || false,
     )?;
-    if let Some(reason) = not_a_complete_outdated_index(&paths)? {
+    if let Some(reason) = not_an_index_to_upgrade(&paths)? {
         return Ok(OutdatedUpgrade::Skipped(reason));
     }
     match Store::open_for_write(&paths, lease, StoreWritePurpose::IncrementalSync)? {
-        StoreWriteOpen::FullRebuildRequired(authorization) => crate::migrate::migrate_project(
-            project_root,
-            &paths,
-            authorization,
-            &scope,
-            started,
-            |_, _| {},
-        )
-        .map(OutdatedUpgrade::Upgraded),
+        StoreWriteOpen::FullRebuildRequired(authorization)
+            if matches!(
+                authorization.status(),
+                ExtractionStatus::Outdated { .. } | ExtractionStatus::Replaced { .. }
+            ) =>
+        {
+            crate::migrate::migrate_project(
+                project_root,
+                &paths,
+                authorization,
+                &scope,
+                started,
+                |_, _| {},
+            )
+            .map(OutdatedUpgrade::Upgraded)
+        }
+        // The database is the one the `Current` namespace published, so
+        // nothing is rebuilt. The open bound the slot if it named no binding.
+        StoreWriteOpen::Current(store) => {
+            store.finish_current_mutation()?;
+            Ok(OutdatedUpgrade::Skipped(
+                "the current index's database is the one its state slot published".to_string(),
+            ))
+        }
         // The check above held this lease, so the gate classifies the same
-        // `Outdated` namespace; any other answer is refused, not written.
+        // namespace; any other answer is refused, not written.
         _ => bail!(
             "the index state gate did not authorize upgrading {}",
             paths.current_root().display()
@@ -571,20 +594,25 @@ pub fn upgrade_outdated_index_once(project_root: impl AsRef<Path>) -> Result<Out
     }
 }
 
-/// Why the namespace is not a complete index an older extraction version
-/// built, or `None` when it is.
-fn not_a_complete_outdated_index(paths: &IndexPaths) -> Result<Option<String>> {
+/// Why the namespace is neither a complete index an older extraction version
+/// built nor a current one, or `None` when it is either. Whether a current
+/// index's database is the one its state slot published only a read of the
+/// database tells: the write open after this check does it.
+fn not_an_index_to_upgrade(paths: &IndexPaths) -> Result<Option<String>> {
     let classification = classify(paths);
-    if !matches!(classification.status(), ExtractionStatus::Outdated { .. }) {
-        return Ok(Some(format!("index state is {}", classification.status())));
-    }
-    let record = classification.authoritative().map(|slot| &slot.record);
-    if record.and_then(|record| record.phase) != Some(StatePhase::Current) {
-        return Ok(Some(format!(
-            "the outdated index records phase {}, not {}",
-            record.map_or("unknown", |record| record.phase_raw.as_str()),
-            StatePhase::Current.as_wire()
-        )));
+    match classification.status() {
+        ExtractionStatus::Outdated { .. } => {
+            let record = classification.authoritative().map(|slot| &slot.record);
+            if record.and_then(|record| record.phase) != Some(StatePhase::Current) {
+                return Ok(Some(format!(
+                    "the outdated index records phase {}, not {}",
+                    record.map_or("unknown", |record| record.phase_raw.as_str()),
+                    StatePhase::Current.as_wire()
+                )));
+            }
+        }
+        ExtractionStatus::Current => {}
+        status => return Ok(Some(format!("index state is {status}"))),
     }
     match fs::symlink_metadata(paths.tombstone()) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

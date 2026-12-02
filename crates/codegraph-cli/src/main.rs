@@ -1749,6 +1749,10 @@ fn recover_dead_owner_sidecars(paths: &codegraph_core::IndexPaths, project_root:
 /// window between validation and publication for another writer to reclassify.
 /// A refusal therefore proves only that this daemon published no pid or socket;
 /// the detached parent may already have opened the project-local log redirect.
+///
+/// A database that is not the one the `Current` namespace published is
+/// refused with the typed [`ReplacedDatabaseRefusal`], the one refusal a
+/// starting daemon answers by rebuilding ([`run_daemon_behind_its_gate`]).
 fn authorize_daemon_startup(project_root: &Path) -> Result<codegraph_daemon::StartupAuthorization> {
     let paths = index_paths(project_root)?;
     recover_dead_owner_sidecars(&paths, project_root);
@@ -1759,6 +1763,12 @@ fn authorize_daemon_startup(project_root: &Path) -> Result<codegraph_daemon::Sta
     ) {
         Ok(store) => Ok(Box::new(store)),
         Err(error) => {
+            let replaced = match &error {
+                codegraph_store::StoreError::StateRejected {
+                    status: ExtractionStatus::Replaced { reason },
+                } => Some(*reason),
+                _ => None,
+            };
             // Re-read the observed markers for the operator-facing message only.
             // The refusal itself is already decided by the gate above.
             let status = Store::extraction_status(&paths);
@@ -1767,7 +1777,7 @@ fn authorize_daemon_startup(project_root: &Path) -> Result<codegraph_daemon::Sta
             } else {
                 "absent"
             };
-            bail!(
+            let refusal = format!(
                 "refusing to start a daemon for {}: {error}; index state is {status} and its \
                  uninitialized tombstone is {tombstone}. This daemon did not publish a pid or \
                  socket; a detached parent may already have opened {}. Run `codegraph status \
@@ -1775,9 +1785,108 @@ fn authorize_daemon_startup(project_root: &Path) -> Result<codegraph_daemon::Sta
                 project_root.display(),
                 paths.daemon_log().display(),
                 project_root.display()
-            )
+            );
+            Err(match replaced {
+                Some(reason) => anyhow::Error::new(ReplacedDatabaseRefusal { reason, refusal }),
+                None => anyhow!(refusal),
+            })
         }
     }
+}
+
+/// The startup gate's refusal of a database that is not the one its `Current`
+/// namespace published. Its text is the gate's refusal; its type is what a
+/// starting daemon recognizes, so no message text decides the rebuild.
+#[derive(Debug)]
+struct ReplacedDatabaseRefusal {
+    reason: codegraph_store::ReplacedReason,
+    refusal: String,
+}
+
+impl std::fmt::Display for ReplacedDatabaseRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.refusal)
+    }
+}
+
+impl std::error::Error for ReplacedDatabaseRefusal {}
+
+/// Run this project's daemon behind its startup gate.
+///
+/// Only the gate's own read of the database finds one that is not the one the
+/// `Current` namespace published, so the daemon answers that refusal: it
+/// rebuilds the database as it upgrades an outdated index, then asks the gate
+/// once more. The gate runs before the daemon claims `daemon.pid`, so the
+/// rebuild runs before anything is claimed or published. The second answer
+/// stands: a refusal of any kind stops the daemon, as a failed rebuild does.
+/// A healthy index takes the gate's one shared lease and nothing more.
+fn run_daemon_behind_its_gate(project_root: &Path) -> Result<()> {
+    let gate = |root: &Path| authorize_daemon_startup(root);
+    let options = codegraph_daemon::DaemonOptions {
+        run_mcp: true,
+        host_pid: codegraph_daemon::host_pid_from_env(),
+        ..Default::default()
+    };
+    answer_a_replaced_database_once(
+        || codegraph_daemon::run_foreground_gated(project_root, options.clone(), Some(&gate)),
+        |reason| rebuild_replaced_database_for_daemon(project_root, reason),
+    )
+}
+
+/// `serve`; when its gate refuses a replaced database, `rebuild` it and
+/// `serve` once more, and that second run's result is the answer. A failed
+/// rebuild is the answer itself, so nothing it left is served.
+fn answer_a_replaced_database_once(
+    mut serve: impl FnMut() -> Result<()>,
+    rebuild: impl FnOnce(codegraph_store::ReplacedReason) -> Result<()>,
+) -> Result<()> {
+    let refused = match serve() {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let Some(refusal) = refused.downcast_ref::<ReplacedDatabaseRefusal>() else {
+        return Err(refused);
+    };
+    rebuild(refusal.reason)?;
+    serve()
+}
+
+/// Rebuild the database the startup gate refused as replaced, through the
+/// upgrade an outdated index gets: one exclusive lease, the checks under it,
+/// and a rebuild only while the namespace is still a `Current` one whose
+/// database is not the one it published. A failed rebuild stops the daemon,
+/// as a failed upgrade does: whatever it left is not served by this daemon.
+fn rebuild_replaced_database_for_daemon(
+    project_root: &Path,
+    reason: codegraph_store::ReplacedReason,
+) -> Result<()> {
+    tracing::info!(
+        project = %project_root.display(),
+        %reason,
+        "rebuilding a replaced index database before serving it"
+    );
+    match codegraph_watch::upgrade_outdated_index_once(project_root) {
+        Ok(codegraph_watch::OutdatedUpgrade::Upgraded(outcome)) => tracing::info!(
+            project = %project_root.display(),
+            files = outcome.files_reindexed,
+            "rebuilt the replaced database from the project's files"
+        ),
+        Ok(codegraph_watch::OutdatedUpgrade::Skipped(reason)) => tracing::info!(
+            project = %project_root.display(),
+            %reason,
+            "left the index to the startup gate"
+        ),
+        Err(error) => {
+            return Err(error.context(format!(
+                "refusing to start a daemon for {}: could not rebuild its replaced database. \
+                 This daemon did not publish a pid or socket. Run `codegraph status \"{}\"` for \
+                 recovery guidance",
+                project_root.display(),
+                project_root.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Upgrade an index an older extraction version built, before a daemon's
@@ -1836,6 +1945,77 @@ fn upgrade_outdated_index_for_daemon(project_root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod daemon_gate_tests {
+    use super::*;
+    use codegraph_store::ReplacedReason;
+    use std::cell::Cell;
+
+    /// A daemon run whose gate refuses a replaced database `refusals` times
+    /// and then serves, so a daemon that kept asking would stop and answer
+    /// `Ok`, never hang a test. `runs` counts the runs.
+    fn refused_then_served(runs: &Cell<usize>, refusals: usize) -> impl FnMut() -> Result<()> {
+        move || {
+            runs.set(runs.get() + 1);
+            if runs.get() > refusals {
+                return Ok(());
+            }
+            Err(anyhow::Error::new(ReplacedDatabaseRefusal {
+                reason: ReplacedReason::BindingMismatch,
+                refusal: "refusing to start a daemon: replaced".to_string(),
+            }))
+        }
+    }
+
+    /// The gate is asked once more after the rebuild, and its second refusal
+    /// stands.
+    #[test]
+    fn a_replaced_database_is_rebuilt_once_and_the_gate_asked_once_more() {
+        let (runs, rebuilds) = (Cell::new(0), Cell::new(0));
+        let answer = answer_a_replaced_database_once(refused_then_served(&runs, 2), |reason| {
+            assert_eq!(reason, ReplacedReason::BindingMismatch);
+            rebuilds.set(rebuilds.get() + 1);
+            Ok(())
+        });
+        assert_eq!((runs.get(), rebuilds.get()), (2, 1));
+        let error = answer.expect_err("the second refusal stands");
+        assert!(error.downcast_ref::<ReplacedDatabaseRefusal>().is_some());
+    }
+
+    /// A failed rebuild is the answer: the gate is not asked again, so nothing
+    /// the rebuild left is served.
+    #[test]
+    fn a_failed_rebuild_is_the_answer() {
+        let runs = Cell::new(0);
+        let answer = answer_a_replaced_database_once(refused_then_served(&runs, 1), |_| {
+            Err(anyhow!("the rebuild failed"))
+        });
+        assert_eq!(runs.get(), 1);
+        assert_eq!(
+            answer.expect_err("a failed rebuild").to_string(),
+            "the rebuild failed"
+        );
+    }
+
+    /// Any other refusal, matched by type and never by its text, and a served
+    /// run are answers as they are.
+    #[test]
+    fn any_other_answer_is_kept_as_it_is() {
+        let runs = Cell::new(0);
+        let answer = answer_a_replaced_database_once(
+            || {
+                runs.set(runs.get() + 1);
+                Err(anyhow!("index state replaced: an untyped refusal"))
+            },
+            |_| panic!("only the typed refusal is rebuilt"),
+        );
+        assert_eq!(runs.get(), 1);
+        assert!(answer.is_err());
+        let served = answer_a_replaced_database_once(|| Ok(()), |_| panic!("nothing to rebuild"));
+        assert!(served.is_ok());
+    }
 }
 
 /// Ask this project's daemon (if any) to stop accepting, cancel its watcher lease
@@ -3147,20 +3327,13 @@ fn cmd_serve(
                 // publication, so a concurrent `uninit --force` cannot interleave.
                 // An index an older extraction version built is upgraded first:
                 // the gate admits only `Current`, and nothing else upgrades it.
-                // A failed upgrade stops this daemon before the gate.
+                // A failed upgrade stops this daemon before the gate. A database
+                // the namespace did not publish only the gate's own read finds,
+                // so that refusal is answered by a rebuild and one more gate.
                 upgrade_outdated_index_for_daemon(&project_root)
                     .context("running as detached MCP daemon")?;
-                let gate = |root: &Path| authorize_daemon_startup(root);
-                return codegraph_daemon::run_foreground_gated(
-                    &project_root,
-                    codegraph_daemon::DaemonOptions {
-                        run_mcp: true,
-                        host_pid: codegraph_daemon::host_pid_from_env(),
-                        ..Default::default()
-                    },
-                    Some(&gate),
-                )
-                .context("running as detached MCP daemon");
+                return run_daemon_behind_its_gate(&project_root)
+                    .context("running as detached MCP daemon");
             }
             ServeMode::SpawnOrProxy => {
                 let _registry = register_stdio_mcp_process(project.as_deref(), explicit_path);

@@ -18,9 +18,9 @@
 //! drops them. A function counts as served when its signature marker reaches
 //! an output: `search` repeats the query in every answer, so the name proves
 //! nothing. Every run keeps the MCP registries inside the test's own directory
-//! and disables the daemon and the watcher, except the cold session of the last
-//! test: it runs in the default daemon mode, and the test stops the daemon its
-//! session started.
+//! and disables the daemon and the watcher, except the cold sessions of the
+//! last two tests: they run in the default daemon mode, and each test stops any
+//! daemon its session started.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -1016,6 +1016,88 @@ fn a_cold_session_in_daemon_mode_rebuilds_a_replaced_database() {
     session.finish();
     if let Some(info) = daemon {
         problems.extend(stop_daemon(&a, info.pid));
+    }
+    assert_no_problems(&problems);
+}
+
+/// What a daemon whose rebuild of a replaced database failed logs.
+const FAILED_REBUILD: &str = "could not rebuild its replaced database";
+
+/// `project`'s database and both state slots, byte for byte (`None` for an
+/// absent file).
+fn namespace_bytes(project: &Path) -> Vec<Option<Vec<u8>>> {
+    let paths = index_paths(project);
+    let [slot0, slot1] = paths.state_slots();
+    [paths.current_db(), slot0, slot1]
+        .iter()
+        .map(|path| fs::read(path).ok())
+        .collect()
+}
+
+/// A failed rebuild is a failed migration, as for an outdated index: the
+/// daemon claims and publishes nothing, and nothing changes. Here project A's
+/// config cannot be parsed, so the rebuild that follows the startup gate's
+/// refusal fails before it takes the index lease. The daemon logs the failed
+/// rebuild; its record never appears, and a daemon claims the record before it
+/// publishes a rendezvous; no daemon serves A; a tool call does not serve B's
+/// function; and A's database and state slots keep their bytes.
+#[test]
+fn a_daemon_whose_rebuild_fails_still_refuses_the_replaced_database() {
+    let sandbox = Sandbox::new("daemon-failed");
+    let (a, b) = two_projects(&sandbox);
+    swap_database(&b, &a);
+    let log_path = index_paths(&a).daemon_log();
+    let record = codegraph_daemon::daemon_pid_path(&a).expect("the daemon record's path");
+    assert!(
+        fs::symlink_metadata(&record).is_err(),
+        "no daemon may have served project A before the session"
+    );
+    fs::write(index_paths(&a).config_toml(), "[indexing\n").expect("break the config");
+    let before = namespace_bytes(&a);
+    let mut session = McpSession::cold(&sandbox, &a);
+
+    let mut problems = Vec::new();
+    let mut claimed = false;
+    let daemon_log = || fs::read_to_string(&log_path).unwrap_or_default();
+    let failed = poll_for(REBUILT_WITHIN, || {
+        claimed |= fs::symlink_metadata(&record).is_ok();
+        daemon_log().contains(FAILED_REBUILD).then_some(())
+    });
+    if failed.is_none() {
+        problems.push(format!(
+            "within {REBUILT_WITHIN:?} no daemon logged `{FAILED_REBUILD}`; daemon.log:\n{}\n\
+             session stderr:\n{}",
+            daemon_log(),
+            session.stderr()
+        ));
+    }
+    let answer = session.call("codegraph_search", json!({ "query": SWAP_SYMBOL }));
+    if answer.contains(SWAP_SIGIL) {
+        problems.push(format!(
+            "`codegraph_search` served project B's function:\n{answer}"
+        ));
+    }
+
+    session.finish();
+    if let Some(info) = serving_daemon(&a) {
+        problems.push(format!(
+            "a daemon (pid {}) serves the replaced database",
+            info.pid
+        ));
+        problems.extend(stop_daemon(&a, info.pid));
+    }
+    claimed |= fs::symlink_metadata(&record).is_ok();
+    if claimed {
+        problems.push(format!(
+            "a daemon whose rebuild failed claimed project A's record: {:?}\ndaemon.log:\n{}",
+            fs::read_to_string(&record).ok(),
+            daemon_log()
+        ));
+    }
+    if namespace_bytes(&a) != before {
+        problems.push(
+            "a failed rebuild must leave the database and the state slots as they were".to_string(),
+        );
     }
     assert_no_problems(&problems);
 }

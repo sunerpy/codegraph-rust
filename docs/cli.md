@@ -1191,14 +1191,17 @@ the database and names the same `codegraph sync` recovery.
 No command serves it. `search` and the other reads exit 1 naming the state, its
 reason and `codegraph sync`; MCP tools answer
 `Failed to open project at <path>: …` with the same text; the viewer answers
-`index-unusable`. A daemon does not start on it and logs why to
-`.codegraph/daemon.log`, so in the default daemon mode tool calls keep
-answering with the refusal until the index is rebuilt.
+`index-unusable`.
 
 Every sync rebuilds it from the project's files, the way it migrates an
 outdated index: `codegraph sync`, the catch-up of a session run with
-`CODEGRAPH_NO_DAEMON=1`, and a watcher's sync. `codegraph index` and
-`codegraph init` rebuild it as well, and `uninit --force` discards it.
+`CODEGRAPH_NO_DAEMON=1`, and a watcher's sync. In the default daemon mode a
+starting daemon that finds it rebuilds it the same way before it serves. Until
+that rebuild finishes, a tool call may answer with the refusal, wait for the
+rebuild, or fail; a later call succeeds once it is done. A daemon whose rebuild
+fails does not start and logs why to `.codegraph/daemon.log`, and tool calls
+are still refused. `codegraph index` and `codegraph init` rebuild it as well,
+and `uninit --force` discards it.
 
 ---
 
@@ -1328,9 +1331,10 @@ index is gone, and `CODEGRAPH_DAEMON_RETRY_MS=0` turns the retries off.
 
 A daemon serves only a current index. Before it publishes its socket it upgrades
 a complete index an older extraction version built, as
-[Extraction-version upgrades](#extraction-version-upgrades) describes. It
-refuses to start when that upgrade fails or the index is otherwise not current,
-logging the reason to `.codegraph/daemon.log`.
+[Extraction-version upgrades](#extraction-version-upgrades) describes, and
+rebuilds a [replaced](#codegraph-status--a-replaced-database) database from the
+project's files. It refuses to start when either fails or the index is
+otherwise not current, logging the reason to `.codegraph/daemon.log`.
 
 A daemon keeps running the code it started with, so after an upgrade the
 project's daemon can be an older build than the session that finds it. A stdio
@@ -1860,8 +1864,9 @@ with this binary's extraction stamp or a
 [replaced](#codegraph-status--a-replaced-database) one. The newer schema is
 reported before a leftover uninit tombstone, whose `init` recovery would refuse
 such an index. Without a tombstone, a replaced database is reported as replaced
-whatever schema it records; the rebuild that its `codegraph sync` recovery runs
-refuses a newer one the same way and offers `uninit --force`.
+whatever schema it records; the rebuild that its `codegraph sync` recovery or a
+starting daemon runs refuses a newer one the same way and offers
+`uninit --force`.
 
 ### Files codegraph reads from the project and index directory
 
