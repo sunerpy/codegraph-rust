@@ -16,17 +16,19 @@
 //! against the current directory with `.` and `..` folded, without asking the
 //! file system. The real form is the folder the path really names: its
 //! `fs::canonicalize`, or for a path that does not exist yet, the real path of
-//! its nearest existing ancestor with the rest appended. On Windows both forms
-//! are compared in their plain spelling (`\\?\C:\x` and `\\.\C:\x` are `C:\x`,
-//! `\\?\UNC\server\share` is `\\server\share`), and a path whose either form is
-//! not on a drive letter (UNC, device and volume names) is refused as a network
-//! or device path; the lexical form is judged before the file system is asked
-//! anything. Paths compare component by component, ignoring case on Windows
+//! its nearest existing ancestor with the rest appended. On Windows an
+//! NT-namespace path (`\??\C:\x`) is read as the `\\?\` path it names, both
+//! forms are compared in their plain spelling (`\\?\C:\x` and `\\.\C:\x` are
+//! `C:\x`, `\\?\UNC\server\share` is `\\server\share`), and a path whose either
+//! form is not on a drive letter (UNC, device and volume names) is refused as a
+//! network or device path; the lexical form is judged before the file system is
+//! asked anything. Paths compare component by component, ignoring case on Windows
 //! and macOS, whose file systems ignore it by default. The home credential
 //! folders are also compared by physical identity, which catches an alias whose
 //! spelling matches none of them (a bind mount). Every comparison can only add
 //! a refusal.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -543,12 +545,35 @@ fn push_new<T: PartialEq>(items: &mut Vec<T>, item: T) {
 }
 
 /// `path` made absolute against `cwd`, nothing folded. Unchanged when it is
-/// already absolute or there is no current directory.
+/// already absolute or there is no current directory, except that on Windows
+/// an NT-namespace path is first read as the `\\?\` path it names.
 fn joined(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    let path = nt_as_verbatim(path);
     match cwd {
-        Some(cwd) if !path.is_absolute() => cwd.join(path),
-        _ => path.to_path_buf(),
+        Some(cwd) if !path.is_absolute() => cwd.join(&path),
+        _ => path.into_owned(),
     }
+}
+
+/// `\??\x` as `\\?\x`. Win32 opens both as they are, so they name the same
+/// object, but `Path` finds no prefix in the first and would join it to the
+/// current drive. Any other path is returned as it is.
+#[cfg(windows)]
+fn nt_as_verbatim(path: &Path) -> Cow<'_, Path> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    if !path.as_os_str().as_encoded_bytes().starts_with(br"\??\") {
+        return Cow::Borrowed(path);
+    }
+    let mut verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    verbatim.extend(path.as_os_str().encode_wide().skip(4));
+    Cow::Owned(PathBuf::from(OsString::from_wide(&verbatim)))
+}
+
+/// Only Windows has NT-namespace paths.
+#[cfg(not(windows))]
+fn nt_as_verbatim(path: &Path) -> Cow<'_, Path> {
+    Cow::Borrowed(path)
 }
 
 /// `path` with `.` dropped and `..` folded lexically; `..` at the root stays
@@ -1250,9 +1275,12 @@ mod tests {
             (r"C:\USERS\U\.SSH", SensitiveHome),
             (r"c:\users\u\.config\nvim", SensitiveHome),
             (r"\\.\C:\Users\u\.aws", SensitiveHome),
+            (r"\??\C:\Users\u\.ssh", SensitiveHome),
+            (r"\??\c:\users\u\.config\tool", SensitiveHome),
             (r"\\?\C:\Windows", SensitiveSystem),
             (r"C:\WINDOWS\system32", SensitiveSystem),
             (r"\\.\C:\Windows", SensitiveSystem),
+            (r"\??\C:\Windows\System32", SensitiveSystem),
         ] {
             assert_eq!(setup.kind(path, Check::Sensitive), Some(kind), "{path}");
         }
@@ -1281,6 +1309,10 @@ mod tests {
             r"\\.\UNC\localhost\C$\x",
             r"\\?\GLOBALROOT\Device\Mup\localhost\C$\x",
             r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x",
+            r"\??\UNC\localhost\C$\Users\u\.ssh",
+            r"\??\GLOBALROOT\Device\Mup\localhost\C$\x",
+            r"\??\Volume{00000000-0000-0000-0000-000000000000}\x",
+            r"\??\",
         ] {
             for check in [Check::Sensitive, Check::Indexable] {
                 let kind = setup
@@ -1320,6 +1352,7 @@ mod tests {
             r"C:\proj",
             r"\\?\C:\proj",
             r"\\.\C:\proj",
+            r"\??\C:\proj",
             r"c:\PROJ",
             r"C:\Users\u\projects\app",
             r"C:\Users\u\AppData\Local\Temp\app",
