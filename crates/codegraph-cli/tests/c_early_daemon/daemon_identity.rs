@@ -215,7 +215,9 @@ enum Behaviour {
 type SharedListener = Arc<Mutex<Option<Listener>>>;
 
 /// Another user's process at the project's rendezvous, with a record that
-/// names a live pid (this test process) so a session takes the warm path.
+/// names a live pid (this test process). A session takes the warm path for
+/// what answers there: a listener not proven to be this user's, or a hello.
+/// A stand-in whose hello never ends also needs the writer slot held.
 struct StandIn {
     socket: PathBuf,
     /// `None` once a drain closed it.
@@ -957,6 +959,14 @@ fn a_hello_that_never_ends_is_given_up_within_its_deadline() {
     let dir = TestDir::new("endless");
     let project = indexed_project(&dir);
     let _stand_in = StandIn::start(&project, Behaviour::EndlessHello);
+    // A daemon stuck in its hello still holds the project's writer slot. That,
+    // and not its record's live pid (this test, which is not CodeGraph), is
+    // what makes a session take it for a running daemon and attach.
+    let codegraph_daemon::WriterAcquireResult::Acquired(_writer_slot) =
+        codegraph_daemon::try_acquire_writer_lock(&project, "daemon").unwrap()
+    else {
+        panic!("the stand-in takes the project's free writer slot");
+    };
 
     let mut session = Session::start_with(&project, dir.path(), None, &[DEBUG_LOG]);
     let id = session.request("initialize", Session::initialize_params());

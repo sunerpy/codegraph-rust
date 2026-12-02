@@ -29,6 +29,9 @@ type SyncFn = Arc<dyn Fn(Vec<String>) -> Result<SyncOutcome> + Send + Sync>;
 /// or cannot be expressed as a path list (see [`RemovalHint`]).
 type FullSyncFn = Arc<dyn Fn() -> Result<SyncOutcome> + Send + Sync>;
 type NoticeCallback = Arc<dyn Fn(String) + Send + Sync>;
+/// Asked before each sync: whether this process still owns the project's
+/// writer slot.
+type WriterGate = Arc<dyn Fn() -> bool + Send + Sync>;
 /// The drift sentinel's check: `Some(detail)` when the disk holds changes the
 /// index never recorded, `None` when it is current or cannot be read right now.
 type DriftCheckFn = Arc<dyn Fn() -> Result<Option<String>> + Send + Sync>;
@@ -1000,6 +1003,10 @@ pub struct WatchOptions {
     /// Called for a non-degrading watch/sync error (e.g. inotify watch-count
     /// exhaustion). May fire more than once; the watcher keeps running.
     pub on_sync_error: Option<NoticeCallback>,
+    /// Asked before each sync. `false` means this process no longer owns the
+    /// project's writer slot: the watcher stops for good, without syncing.
+    /// `None` (the default) syncs unasked.
+    pub writer_gate: Option<WriterGate>,
     /// The addressed project's `config.toml` indexing scope. Threaded into the
     /// [`WatchPolicy`] and default sync functions so watcher scope matches scan.
     pub ignore_dirs: Vec<String>,
@@ -1125,6 +1132,7 @@ impl Default for WatchOptions {
             on_sync_complete: None,
             on_degraded: None,
             on_sync_error: None,
+            writer_gate: None,
             ignore_dirs: indexing.ignore_dirs,
             ignore_paths: indexing.ignore_paths,
             include: indexing.include,
@@ -1445,6 +1453,7 @@ impl ProjectWatcher {
         let on_sync_complete = options.on_sync_complete.clone();
         let on_degraded = options.on_degraded.clone();
         let on_sync_error = options.on_sync_error.clone();
+        let writer_gate = options.writer_gate.clone();
         let loop_degraded = Arc::clone(&degraded);
         let loop_watcher = Arc::clone(&watcher);
         let finished = Arc::new(AtomicBool::new(false));
@@ -1461,6 +1470,7 @@ impl ProjectWatcher {
                 on_sync_complete,
                 on_degraded,
                 on_sync_error,
+                writer_gate,
                 degraded: loop_degraded,
                 watcher: loop_watcher,
                 known_dirs,
@@ -1716,36 +1726,43 @@ fn changes_content(kind: &EventKind) -> bool {
 /// directories, so a directory may still be there when its first file's event
 /// is read. Where the directories' removals are reported, they have already
 /// left `known_dirs` and this finds nothing.
+///
+/// Every batch is checked, a burst past [`SCOPED_SYNC_MAX_PENDING`] too: it
+/// runs the full sync anyway, but a directory left known would make a tree
+/// that later arrives at its path look already watched. Each directory is
+/// looked up once however many pending paths sit below it, so a burst costs
+/// one look-up per directory, not per path.
 fn vanished_known_dirs<'a>(
     root: &Path,
     pending: impl IntoIterator<Item = &'a String>,
     known_dirs: &mut BTreeSet<String>,
     policy: &WatchPolicy,
 ) -> bool {
+    let mut present: HashMap<&'a str, bool> = HashMap::new();
     let mut owes_full_sync = false;
     for relative in pending {
-        if fs::symlink_metadata(root.join(relative)).is_ok() {
-            continue;
-        }
         // The topmost known directory that is gone: walk up until an
-        // ancestor exists.
+        // ancestor exists. A path whose parent exists has none.
         let mut topmost = None;
         let mut current = relative.as_str();
         while let Some((parent, _)) = current.rsplit_once('/') {
-            if fs::symlink_metadata(root.join(parent)).is_ok() {
+            let exists = *present
+                .entry(parent)
+                .or_insert_with(|| fs::symlink_metadata(root.join(parent)).is_ok());
+            if exists {
                 break;
             }
             if known_dirs.contains(parent) {
-                topmost = Some(parent.to_string());
+                topmost = Some(parent);
             }
             current = parent;
         }
         let Some(removed) = topmost else {
             continue;
         };
-        owes_full_sync |= policy.should_watch_dir(&removed);
+        owes_full_sync |= policy.should_watch_dir(removed);
         let descendant_prefix = format!("{removed}/");
-        known_dirs.retain(|known| known != &removed && !known.starts_with(&descendant_prefix));
+        known_dirs.retain(|known| known != removed && !known.starts_with(&descendant_prefix));
     }
     owes_full_sync
 }
@@ -1833,6 +1850,7 @@ struct EventLoopCtx {
     on_sync_complete: Option<SyncCallback>,
     on_degraded: Option<NoticeCallback>,
     on_sync_error: Option<NoticeCallback>,
+    writer_gate: Option<WriterGate>,
     degraded: Arc<DegradedState>,
     watcher: SharedWatcher,
     known_dirs: BTreeSet<String>,
@@ -1861,6 +1879,7 @@ fn event_loop(ctx: EventLoopCtx) {
         on_sync_complete,
         on_degraded,
         on_sync_error,
+        writer_gate,
         degraded,
         watcher,
         mut known_dirs,
@@ -2282,18 +2301,39 @@ fn event_loop(ctx: EventLoopCtx) {
                 }
             }
             None => {
+                // A process that lost the project's writer slot writes no more:
+                // stop watching for good.
+                if let Some(gate) = &writer_gate
+                    && !gate()
+                {
+                    tracing::info!("watcher stopping: this process no longer owns the writer slot");
+                    if let Ok(mut guard) = watcher.lock() {
+                        let _ = guard.take();
+                    }
+                    break;
+                }
                 // A removal whose known directory is gone stands for that
                 // directory's removal, reported or not (see
                 // `vanished_known_dirs`).
-                if pending.len() <= SCOPED_SYNC_MAX_PENDING
-                    && vanished_known_dirs(
-                        &project_root,
-                        pending.keys(),
-                        &mut known_dirs,
-                        &runtime_scope.policy,
-                    )
+                if vanished_known_dirs(
+                    &project_root,
+                    pending.keys(),
+                    &mut known_dirs,
+                    &runtime_scope.policy,
+                ) && !full_sync_pending
                 {
                     full_sync_pending = true;
+                    // A batch that owes the full sync waits the whole debounce
+                    // (`quiet_window`). One found to owe it only now may have
+                    // waited the quick window: wait out the rest first.
+                    let waited =
+                        quiet_window(pending.len(), false, runtime_scope.debounce, quick_window);
+                    let owed =
+                        quiet_window(pending.len(), true, runtime_scope.debounce, quick_window);
+                    if waited < owed {
+                        deadline = Some(Instant::now() + (owed - waited));
+                        continue;
+                    }
                 }
                 // Taken for the attempt; a failed or paused sync puts it back.
                 let mut batch = Some(std::mem::take(&mut pending));
@@ -3534,6 +3574,159 @@ mod tests {
         );
     }
 
+    /// Feed the `Create(Folder)` shape for `relative`, as a backend reports a
+    /// directory that arrives at that path.
+    fn ingest_created_dir(watcher: &ProjectWatcher, root: &Path, relative: &str) {
+        use notify::event::CreateKind;
+        watcher
+            .ingest_notify_event_for_tests(Ok(Event::new(EventKind::Create(CreateKind::Folder))
+                .add_path(w729_root(root).join(relative))));
+    }
+
+    /// A directory found gone when its batch goes out leaves the known
+    /// directories, so a tree that later arrives at the same path is walked as
+    /// an arrival and its files reach the sync.
+    #[test]
+    fn a_vanished_directory_that_comes_back_is_walked_as_it_arrives() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-vanished-back");
+        fs::create_dir_all(dir.path().join("src/feature")).unwrap();
+        fs::write(
+            dir.path().join("src/feature/mod.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        let (watcher, synced, full, outcomes) = inert_recording_watcher(dir.path());
+
+        fs::remove_dir_all(dir.path().join("src/feature")).unwrap();
+        watcher.ingest_ambiguous_remove_for_tests("src/feature/mod.ts");
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the removal syncs");
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 1);
+
+        fs::create_dir_all(dir.path().join("src/feature")).unwrap();
+        fs::write(
+            dir.path().join("src/feature/new.ts"),
+            "export const z = 1;\n",
+        )
+        .unwrap();
+        ingest_created_dir(&watcher, dir.path(), "src/feature");
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the arrival syncs");
+        watcher.stop();
+
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 1, "a path sync follows");
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![vec!["src/feature/new.ts".to_string()]]
+        );
+    }
+
+    /// A burst past the path ceiling runs the full sync anyway, but a directory
+    /// that vanished in it still leaves the known directories: a tree that
+    /// later arrives at the same path is walked as an arrival.
+    #[test]
+    fn a_directory_that_vanished_in_a_burst_is_forgotten_too() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-vanished-burst");
+        fs::create_dir_all(dir.path().join("src/gen")).unwrap();
+        let count = SCOPED_SYNC_MAX_PENDING + 1;
+        for index in 0..count {
+            fs::write(
+                dir.path().join(format!("src/gen/f{index}.ts")),
+                "export {};\n",
+            )
+            .unwrap();
+        }
+        let (watcher, synced, full, outcomes) = inert_recording_watcher(dir.path());
+
+        fs::remove_dir_all(dir.path().join("src/gen")).unwrap();
+        for index in 0..count {
+            watcher.ingest_ambiguous_remove_for_tests(format!("src/gen/f{index}.ts"));
+        }
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the burst syncs");
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 1);
+
+        fs::create_dir_all(dir.path().join("src/gen")).unwrap();
+        fs::write(dir.path().join("src/gen/index.ts"), "export const n = 1;\n").unwrap();
+        ingest_created_dir(&watcher, dir.path(), "src/gen");
+        watcher.flush_for_tests();
+        outcomes
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the arrival syncs");
+        watcher.stop();
+
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 1, "a path sync follows");
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![vec!["src/gen/index.ts".to_string()]]
+        );
+    }
+
+    /// A removal that turns out to stand for a vanished directory only when its
+    /// batch goes out owes the full sync, and a batch that owes one waits the
+    /// whole debounce, as a reported directory removal does, not the quick
+    /// window of a one-file save.
+    #[test]
+    fn a_directory_found_gone_at_dispatch_waits_the_whole_debounce() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-vanished-debounce");
+        fs::create_dir_all(dir.path().join("src/feature")).unwrap();
+        fs::write(
+            dir.path().join("src/feature/mod.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let path_tx = Mutex::new(tx.clone());
+        let full_tx = Mutex::new(tx);
+        let watcher = ProjectWatcher::start(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(1500),
+                inert_for_tests: true,
+                sync_fn: Some(Arc::new(move |paths| {
+                    path_tx
+                        .lock()
+                        .unwrap()
+                        .send(format!("paths {paths:?}"))
+                        .unwrap();
+                    Ok(SyncOutcome::default())
+                })),
+                full_sync_fn: Some(Arc::new(move || {
+                    full_tx.lock().unwrap().send("full".to_string()).unwrap();
+                    Ok(SyncOutcome::default())
+                })),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        fs::remove_dir_all(dir.path().join("src/feature")).unwrap();
+        watcher.ingest_ambiguous_remove_for_tests("src/feature/mod.ts");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(900)).is_err(),
+            "a batch that owes the full sync must not go out in the quick window"
+        );
+        let first = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the batch syncs once the debounce passes");
+        assert_eq!(first, "full");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "one sync only"
+        );
+        watcher.stop();
+    }
+
     #[test]
     fn directory_removal_burst_deduplicates_to_one_full_sync() {
         let _env = crate::test_env::env_guard();
@@ -4027,6 +4220,80 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("one pending file syncs after the quick window");
         assert_eq!(paths, vec!["src/alpha.ts".to_string()]);
+        watcher.stop();
+    }
+
+    /// A watcher whose sync reports each call's paths on a channel and that
+    /// asks a gate answering `owns_slot` before each sync, counting the asks.
+    fn gated_watcher(
+        dir: &crate::sync::tests::TestDir,
+        owns_slot: bool,
+    ) -> (
+        ProjectWatcher,
+        mpsc::Receiver<Vec<String>>,
+        Arc<AtomicUsize>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let sync_fn: SyncFn = Arc::new(move |paths| {
+            tx.lock().unwrap().send(paths).unwrap();
+            Ok(SyncOutcome::default())
+        });
+        let asked = Arc::new(AtomicUsize::new(0));
+        let gate_asked = Arc::clone(&asked);
+        let watcher = ProjectWatcher::start(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_secs(30),
+                inert_for_tests: true,
+                sync_fn: Some(sync_fn),
+                writer_gate: Some(Arc::new(move || {
+                    gate_asked.fetch_add(1, Ordering::SeqCst);
+                    owns_slot
+                })),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        (watcher, rx, asked)
+    }
+
+    // A writer that owns the slot syncs each batch, and is asked first.
+    #[test]
+    fn a_gated_watcher_syncs_while_its_writer_owns_the_slot() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-gate-open");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let (watcher, synced, asked) = gated_watcher(&dir, true);
+        watcher.ingest_event_for_tests("src/alpha.ts");
+        let paths = synced
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the batch syncs");
+        assert_eq!(paths, vec!["src/alpha.ts".to_string()]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(!watcher.is_finished());
+        watcher.stop();
+    }
+
+    // A writer that lost the slot syncs nothing more: the watcher stops.
+    #[test]
+    fn a_gated_watcher_stops_without_syncing_once_its_writer_lost_the_slot() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-gate-closed");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let (watcher, synced, asked) = gated_watcher(&dir, false);
+        watcher.ingest_event_for_tests("src/alpha.ts");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !watcher.is_finished() {
+            assert!(Instant::now() < deadline, "the watcher kept running");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            synced.try_recv().is_err(),
+            "a batch synced past a closed gate"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
         watcher.stop();
     }
 

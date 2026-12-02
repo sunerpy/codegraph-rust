@@ -65,7 +65,9 @@ pub enum StoreWritePurpose {
     /// namespace, so the sidecar-free artifact shape the read gate requires is
     /// restored instead of the namespace staying permanently unreadable. Only
     /// [`Store::recover_stale_current_sidecars`] issues this purpose, and only
-    /// `Current` may authorize it.
+    /// `Current` may authorize it. Before anything is written its connection
+    /// proves no other one has the database open; while another may, the
+    /// open fails with [`StoreError::DatabaseInUse`] and nothing has changed.
     StaleSidecarRecovery,
 }
 
@@ -289,14 +291,13 @@ pub enum StoreError {
         #[source]
         source: rusqlite::Error,
     },
-    #[error("write-ahead log {path} still holds {remaining} bytes after a truncating checkpoint")]
-    WalNotFolded { path: PathBuf, remaining: u64 },
-    #[error("failed to remove the checkpointed SQLite sidecar {path}: {source}")]
-    RemoveSidecar {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
+    /// A stale-sidecar recovery's connection could not prove itself the only
+    /// one with the database open, so it folded nothing and closed: nothing
+    /// was changed.
+    #[error(
+        "another connection may have SQLite database {path} open ({reason}); its write-ahead log was left as it is"
+    )]
+    DatabaseInUse { path: PathBuf, reason: String },
     #[error("failed to stamp extraction version in SQLite database {path}: {source}")]
     StampExtractionVersion {
         path: PathBuf,
@@ -536,7 +537,8 @@ impl Store {
                 // `corroborate_current_database_options`); the stamp still comes
                 // from the checkpointed main-file bytes. Stale-sidecar recovery
                 // exists precisely BECAUSE sidecars are present, so it tolerates
-                // them for the same reason — and folds them away afterwards.
+                // them for the same reason — and, once its connection proves no
+                // other one has the database open, folds them away.
                 let (corroboration, source_conn) = corroborate_current_database_options(
                     paths,
                     true,
@@ -567,6 +569,20 @@ impl Store {
                     path: db_path.clone(),
                     source,
                 })?;
+                // Before anything is written: a recovery folds a log only on a
+                // connection proven the only one with the database open. While
+                // another may have it open, this connection closes (leaving
+                // the log and the shared memory to that one) and nothing has
+                // changed.
+                if purpose == StoreWritePurpose::StaleSidecarRecovery
+                    && let Err(reason) = prove_sole_connection(&conn)
+                {
+                    drop(conn);
+                    return Err(StoreError::DatabaseInUse {
+                        path: db_path,
+                        reason,
+                    });
+                }
                 // A Current index this binary did not build may be a schema
                 // behind (an extraction-version-22 index is schema 9 or later,
                 // so this is v10's DDL at most): migrate it under the same
@@ -699,8 +715,8 @@ impl Store {
     }
 
     /// Fold a DEAD previous owner's leftover write-ahead log back into the main
-    /// database file of an otherwise fully corroborated `Current` namespace and
-    /// remove the checkpointed `-wal`/`-shm` sidecars, so the sidecar-free
+    /// database file of an otherwise fully corroborated `Current` namespace,
+    /// so SQLite removes the `-wal`/`-shm` sidecars and the sidecar-free
     /// artifact shape [`Self::open_for_read`] requires is restored.
     ///
     /// A daemon SIGKILLed with an open SQLite connection leaves un-checkpointed
@@ -712,23 +728,40 @@ impl Store {
     /// main-file extraction stamp) is corroborated first, and the caller then
     /// re-enters the UNCHANGED strict read path.
     ///
-    /// Reports `Ok(false)` — touching nothing — when there is nothing to
+    /// The lease excludes cooperating writers only, not a live daemon that is
+    /// merely idle or any other connection, so the fold runs on a connection
+    /// that first proves itself the only one with the database open (see
+    /// `prove_sole_connection`) and keeps that proof until it closes. SQLite
+    /// removes `-wal` and `-shm` itself in that close; nothing is removed by
+    /// path. Callers should still rule out a live previous RENDEZVOUS owner
+    /// first, which spares a live daemon the attempt.
+    ///
+    /// Reports `Ok(false)` — changing nothing — when there is nothing to
     /// recover (no sidecar), when the namespace is not a tombstone-free
-    /// `Current`, or when the bounded exclusive acquisition loses to a LIVE
+    /// `Current`, when the bounded exclusive acquisition loses to a LIVE
     /// holder (a running daemon or a long-lived MCP reader legitimately owns
-    /// those sidecars). Callers must additionally prove the previous RENDEZVOUS
-    /// owner is not alive before calling: the lease excludes concurrent
-    /// cooperating writers, not a live daemon that is merely idle.
+    /// those sidecars), or when another connection may have the database open.
+    /// It also reports `Ok(false)`, the log folded, when a sidecar is still
+    /// there after the close: one SQLite kept, or one a connection opened since.
     ///
     /// A leftover rollback `-journal` is deliberately NOT unlinked here: the
     /// write-capable open below is what lets SQLite itself replay and retire a
     /// hot journal, and unlinking one by hand would discard committed pages.
-    /// `-shm` carries no durable content (it is a derived shared-memory index),
-    /// so it is removed once the log is proven folded.
     pub fn recover_stale_current_sidecars(
         paths: &IndexPaths,
         deadline: Instant,
         cancelled: impl FnMut() -> bool,
+    ) -> Result<bool> {
+        Self::recover_stale_current_sidecars_with(paths, deadline, cancelled, || {})
+    }
+
+    /// [`Self::recover_stale_current_sidecars`], calling `after_close` once
+    /// the recovering connection has closed, before the sidecars are looked at.
+    fn recover_stale_current_sidecars_with(
+        paths: &IndexPaths,
+        deadline: Instant,
+        cancelled: impl FnMut() -> bool,
+        after_close: impl FnOnce(),
     ) -> Result<bool> {
         if Self::extraction_status(paths) != ExtractionStatus::Current {
             return Ok(false);
@@ -750,16 +783,21 @@ impl Store {
             paths,
             lease.clone(),
             StoreWritePurpose::StaleSidecarRecovery,
-        )? {
-            StoreWriteOpen::Current(store) => store,
-            other => {
+        ) {
+            Ok(StoreWriteOpen::Current(store)) => store,
+            Err(StoreError::DatabaseInUse { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+            Ok(other) => {
                 unreachable!("stale sidecar recovery returned unexpected Store open: {other:?}")
             }
         };
         store.finish_current_mutation()?;
-        remove_checkpointed_sidecars(paths, &lease)?;
+        after_close();
+        // A check after the close, never a removal: a sidecar still there is
+        // one SQLite kept or one another connection opened since.
+        let folded_away = first_existing_database_sidecar(paths)?.is_none();
         drop(lease);
-        Ok(true)
+        Ok(folded_away)
     }
 
     /// Explicit fallible completion of ONE state-gated incremental mutation of a
@@ -1303,33 +1341,32 @@ pub(crate) fn first_existing_database_artifact(paths: &IndexPaths) -> Result<Opt
     Ok(None)
 }
 
-/// Remove the `-wal`/`-shm` pair AFTER the log is proven folded into the main
-/// file. A closing SQLite connection normally unlinks both itself, so this is
-/// usually a no-op; it exists so the post-recovery artifact shape is guaranteed
-/// rather than dependent on SQLite's cleanup succeeding.
+/// Prove `conn`, which opened a WAL database in the normal locking mode, the
+/// only connection that has the database open, and keep that so until it
+/// closes: switch it to the exclusive locking mode and run one empty write
+/// transaction, which in WAL mode takes the main file's EXCLUSIVE lock and
+/// holds it from then on. Fails at once, without waiting, while any other
+/// connection may have the database open; the error says why.
 ///
-/// A `-wal` that still carries bytes is refused instead of deleted: deleting an
-/// un-checkpointed log discards committed transactions.
-fn remove_checkpointed_sidecars(paths: &IndexPaths, lease: &IndexLease) -> Result<()> {
-    let db = paths.current_db();
-    let wal = database_sidecar_path(&db, "-wal");
-    if let Some(remaining) = artifact_len(&wal)?
-        && remaining > 0
-    {
-        return Err(StoreError::WalNotFolded {
-            path: wal,
-            remaining,
-        });
+/// Every connection that has read a WAL database holds the main file's
+/// SHARED lock until it closes, so getting EXCLUSIVE proves none does, and no
+/// other connection's log or shared memory can be folded or removed under it.
+/// SQLite takes the same lock when the last connection closes to decide that
+/// it may fold the log and remove `-wal` and `-shm`. The locking mode changes
+/// only after the WAL is open: set before, SQLite keeps the WAL index in heap
+/// memory and never removes `-shm` on close. A connection that opened the
+/// database but never read it holds no lock, and has no WAL state to lose.
+fn prove_sole_connection(conn: &Connection) -> std::result::Result<(), String> {
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .map_err(|error| error.to_string())?;
+    let mode: String = conn
+        .query_row("PRAGMA locking_mode=EXCLUSIVE", [], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if !mode.eq_ignore_ascii_case("exclusive") {
+        return Err(format!("SQLite kept the {mode} locking mode"));
     }
-    for path in [wal, database_sidecar_path(&db, "-shm")] {
-        lease.validate_exclusive(paths)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => return Err(StoreError::RemoveSidecar { path, source }),
-        }
-    }
-    Ok(())
+    conn.execute_batch("BEGIN IMMEDIATE; COMMIT;")
+        .map_err(|error| error.to_string())
 }
 
 /// Append SQLite's sidecar suffix to the native database pathname without a
@@ -1996,5 +2033,87 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A `Current` namespace in a new temp project (removed on drop).
+    struct CurrentProject {
+        base: PathBuf,
+        paths: IndexPaths,
+    }
+
+    impl CurrentProject {
+        fn new(label: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "codegraph-conn-{label}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&base).unwrap();
+            let paths = IndexPaths::resolve(&base.canonicalize().unwrap(), None).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let initial = IndexLease::create_exclusive(&paths, deadline, || false).unwrap();
+            let fixture = Store::open(&paths.current_db()).unwrap();
+            fixture
+                .set_project_metadata(
+                    EXTRACTION_VERSION_KEY,
+                    &CURRENT_EXTRACTION_VERSION.to_string(),
+                )
+                .unwrap();
+            fixture.restore_default_pragmas().unwrap();
+            drop(fixture);
+            let identity = paths.project_identity();
+            let protocol = crate::CURRENT_STORAGE_PROTOCOL;
+            let state = serde_json::json!({
+                "sequence": 1,
+                "storageProtocol": protocol,
+                "extractionVersion": CURRENT_EXTRACTION_VERSION,
+                "phase": "current",
+                "projectIdentity": identity,
+                "checksum": crate::checksum_hex(
+                    1, protocol, CURRENT_EXTRACTION_VERSION, "current", identity,
+                ),
+            });
+            std::fs::write(&paths.state_slots()[0], serde_json::to_vec(&state).unwrap()).unwrap();
+            drop(initial);
+            Self { base, paths }
+        }
+    }
+
+    impl Drop for CurrentProject {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// The recovery removes nothing by path: a sidecar still there after its
+    /// connection closed (here a `-shm` that `after_close` writes, as a
+    /// connection opened since would) is left as it is, and the recovery
+    /// reports that the namespace is not free of sidecars.
+    #[test]
+    fn a_recovery_leaves_a_sidecar_that_appears_after_its_close() {
+        let project = CurrentProject::new("recovery-after-close");
+        let db = project.paths.current_db();
+        let shm = database_sidecar_path(&db, "-shm");
+        std::fs::write(database_sidecar_path(&db, "-wal"), b"").unwrap();
+        std::fs::write(&shm, b"").unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+
+        let mut gone_at_close = None;
+        let recovered = Store::recover_stale_current_sidecars_with(
+            &project.paths,
+            deadline,
+            || false,
+            || {
+                gone_at_close = Some(!shm.exists());
+                std::fs::write(&shm, b"a connection opened since").unwrap();
+            },
+        );
+        assert!(matches!(recovered, Ok(false)), "{recovered:?}");
+        assert_eq!(gone_at_close, Some(true), "SQLite kept -shm at the close");
+        assert_eq!(
+            std::fs::read(&shm).unwrap(),
+            b"a connection opened since",
+            "the recovery removed a sidecar by path"
+        );
     }
 }

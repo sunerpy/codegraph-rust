@@ -14,7 +14,9 @@
 //! - `daemon.pid`, `config.toml` or `writer.pid` replaced by a link after
 //!   indexing hangs no command and no session; a `daemon.pid` link settles
 //!   back to a regular record, never leads a session to another project's
-//!   daemon, and is removed by `unlock`.
+//!   daemon, and is removed by `unlock`; a `writer.pid` link is replaced by a
+//!   regular file, while a `writer.pid` directory stops a direct session with
+//!   an error naming it.
 //!
 //! `/dev/zero` and `/proc` cases run in the child only, and only on Linux,
 //! where the address-space cap holds: in the test process, or without the
@@ -1313,21 +1315,63 @@ fn a_project_config_linked_to_dev_zero_is_reported() {
     assert_a_project_config_link_is_reported("/dev/zero");
 }
 
-/// Guard: after a clean index, `writer.pid` is replaced by a link to
-/// `target`. `status`, `search` and `sync` still succeed, and a direct
-/// session, which needs the writer lock, exits on its own within
-/// [`ANSWER_WITHIN`] with an error naming `writer.pid`.
+/// `status`, `search` and `sync` of `project`, whose `writer.pid` is `what`,
+/// all succeed.
 #[track_caller]
-fn assert_a_writer_pid_link_fails_closed(target: &'static str) {
-    let scratch = Scratch::new();
-    let project = indexed_project(&scratch, "subject");
-    place(&project, ".codegraph/writer.pid", Special::Link(target));
-    let what = format!(".codegraph/writer.pid linked to {target}");
-    for args in status_search_sync(&project) {
+fn assert_commands_succeed_with(scratch: &Scratch, project: &Path, what: &str) {
+    for args in status_search_sync(project) {
         let run_what = format!("{} with {what}", args[0]);
         let command = command(scratch.path(), &args);
         run(command, Input::Silent, scratch.path(), &run_what).assert_success();
     }
+}
+
+/// Guard: after a clean index, `writer.pid` is replaced by a link to
+/// `target`. `status`, `search` and `sync` still succeed, and a direct
+/// session, which needs the writer lock, replaces the link itself with a
+/// regular file: it never hangs, reads within bounds, and exits at the end
+/// of its input.
+#[track_caller]
+fn assert_a_writer_pid_link_is_repaired(target: &'static str) {
+    let scratch = Scratch::new();
+    let project = indexed_project(&scratch, "subject");
+    let writer = place(&project, ".codegraph/writer.pid", Special::Link(target));
+    let what = format!(".codegraph/writer.pid linked to {target}");
+    assert_commands_succeed_with(&scratch, &project, &what);
+    let session_what = format!("a direct session with {what}");
+    Session::spawn(scratch.path(), &project, Mode::Direct, &session_what).assert_never_hangs();
+    let entry = fs::symlink_metadata(&writer).expect("writer.pid after the session");
+    assert!(
+        entry.file_type().is_file(),
+        "{session_what}: writer.pid is still not a regular file: {:?}",
+        entry.file_type()
+    );
+}
+
+#[test]
+fn a_writer_pid_linked_to_stdin_is_repaired() {
+    assert_a_writer_pid_link_is_repaired("/dev/stdin");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writer_pid_linked_to_dev_zero_is_repaired() {
+    assert_a_writer_pid_link_is_repaired("/dev/zero");
+}
+
+/// Guard: after a clean index, `writer.pid` is replaced by a directory, which
+/// a rename cannot replace. `status`, `search` and `sync` still succeed, and a
+/// direct session, which needs the writer lock, exits on its own within
+/// [`ANSWER_WITHIN`] with an error naming `writer.pid`; the directory stays.
+#[test]
+fn a_writer_pid_directory_fails_closed() {
+    let scratch = Scratch::new();
+    let project = indexed_project(&scratch, "subject");
+    let writer = project.join(".codegraph/writer.pid");
+    let _ = fs::remove_file(&writer);
+    fs::create_dir(&writer).unwrap();
+    let what = ".codegraph/writer.pid as a directory";
+    assert_commands_succeed_with(&scratch, &project, what);
     let session_what = format!("a direct session with {what}");
     let mut session = Session::spawn(scratch.path(), &project, Mode::Direct, &session_what);
     assert!(
@@ -1340,17 +1384,10 @@ fn assert_a_writer_pid_link_fails_closed(target: &'static str) {
         "{session_what}: the error must name writer.pid\nstderr:\n{}",
         session.stderr()
     );
-}
-
-#[test]
-fn a_writer_pid_linked_to_stdin_fails_closed() {
-    assert_a_writer_pid_link_fails_closed("/dev/stdin");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_writer_pid_linked_to_dev_zero_fails_closed() {
-    assert_a_writer_pid_link_fails_closed("/dev/zero");
+    assert!(
+        fs::symlink_metadata(&writer).unwrap().is_dir(),
+        "{session_what}: the directory at writer.pid was replaced"
+    );
 }
 
 /// A new project `name` in the scratch directory defining only the function

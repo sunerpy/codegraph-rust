@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::Command;
@@ -108,11 +108,20 @@ pub fn cold_mode_supported() -> bool {
         .is_ok()
 }
 
+/// Whether [`evict_path_from_cache`] can drop clean pages on this platform.
+/// Only Linux and Android have `posix_fadvise(POSIX_FADV_DONTNEED)`; macOS and
+/// Windows have no equivalent here, so eviction there only syncs files.
+pub const USERSPACE_EVICTION_SUPPORTED: bool =
+    cfg!(any(target_os = "linux", target_os = "android"));
+
 /// Best-effort userspace page-cache eviction for when `/proc/sys/vm/drop_caches`
 /// is not writable (unprivileged container). Recursively walks `dir`, syncs each
-/// regular file to flush dirty pages, then advises the kernel to drop its clean
-/// pages via `posix_fadvise(POSIX_FADV_DONTNEED)`. No root required. Per-file
-/// errors are ignored — this only sharpens "cold" measurements, never correctness.
+/// regular file to flush dirty pages, then, on Linux and Android only, advises
+/// the kernel to drop its clean pages via `posix_fadvise(POSIX_FADV_DONTNEED)`.
+/// No root required. Other platforms (macOS, Windows) have no `posix_fadvise`,
+/// so there it only syncs and evicts nothing; see [`USERSPACE_EVICTION_SUPPORTED`].
+/// Per-file errors are ignored: this only sharpens "cold" measurements, never
+/// correctness.
 pub fn evict_path_from_cache(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -126,14 +135,14 @@ pub fn evict_path_from_cache(dir: &Path) {
             // SAFETY: `posix_fadvise` only reads kernel page-cache state for the
             // given valid borrowed fd; it mutates no Rust memory and the fd
             // outlives the call. A non-zero return is advisory and ignored.
-            #[cfg(unix)]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             unsafe {
                 libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
             }
-            // On non-Unix targets there is no `posix_fadvise`; eviction is a
-            // best-effort Unix optimization, so this arm is a no-op (the file is
-            // still synced above). The bind silences the unused-variable warning.
-            #[cfg(not(unix))]
+            // Elsewhere this arm is a no-op (the file is still synced above):
+            // macOS's libc has no `posix_fadvise`, and Windows has no libc here.
+            // The bind silences the unused-variable warning.
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let _ = &file;
         }
     }

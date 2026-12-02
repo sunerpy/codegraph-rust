@@ -1656,29 +1656,38 @@ fn cmd_uninit(path: Option<PathBuf>, force: bool) -> Result<()> {
 /// of stalling behind a long-lived MCP reader's shared lease.
 const STALE_SIDECAR_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Whether this project's PREVIOUS rendezvous owner may still be running.
+/// Whether this project's PREVIOUS rendezvous owner, or another writer of the
+/// project, may still be running.
 ///
 /// Read-only by construction: unlike `clear_stale_daemon_lock`, which removes a
-/// stale record as a side effect, the startup gate must only OBSERVE liveness —
+/// stale record as a side effect, the startup gate must only OBSERVE the owner —
 /// the record is the single-instance exclusion `try_acquire_daemon_lock` claims
 /// moments later, so removing it here would open a double-start window.
 ///
-/// Fail-closed: any entry that is not a decoded record (an unreadable, empty
-/// or invalid file, a link, a FIFO) is reported as LIVE. An empty record is an
-/// in-flight `create_new` placeholder whose rename has not landed, exactly as
-/// the daemon lock layer already treats it; the start path removes the other
-/// kinds as stale and runs this gate again.
+/// Not live only when all three hold: no process holds the writer slot
+/// (`writer.pid` is missing, or its lock is free); nothing listens at any of
+/// the project's rendezvous candidates (each is missing or refuses a
+/// connection; one that accepts counts, proven or not); and no daemon of the
+/// project answers while the record is gone, or
+/// [`codegraph_daemon::daemon_owner`] proves it stale by its pid: dead, or
+/// running another program. Fail-closed otherwise: a `writer.pid` that is no
+/// regular file or cannot be locked, and any record entry that is not a
+/// decoded record (an unreadable, empty or invalid file, a link, a FIFO), are
+/// reported as LIVE. An empty record is an in-flight `create_new` placeholder
+/// whose rename has not landed, exactly as the daemon lock layer already treats
+/// it; the start path removes the other kinds as stale and runs this gate again.
 fn previous_daemon_owner_may_be_live(project_root: &Path) -> bool {
-    let Ok(pid_path) = codegraph_daemon::daemon_pid_path(project_root) else {
+    if !codegraph_daemon::writer_slot_free(project_root)
+        || !codegraph_daemon::nobody_listens(project_root)
+    {
         return true;
-    };
-    match codegraph_daemon::read_pid_record(&pid_path) {
-        codegraph_daemon::PidRecord::Missing => false,
-        record @ codegraph_daemon::PidRecord::Record { .. } => record.live_owner().is_some(),
-        codegraph_daemon::PidRecord::NotRegular
-        | codegraph_daemon::PidRecord::Unreadable
-        | codegraph_daemon::PidRecord::Empty
-        | codegraph_daemon::PidRecord::Invalid => true,
+    }
+    match codegraph_daemon::daemon_owner(project_root) {
+        Ok(codegraph_daemon::DaemonOwner::Absent) => false,
+        Ok(codegraph_daemon::DaemonOwner::Stale(stale)) => {
+            stale.reason() == codegraph_daemon::StaleReason::NoRecord
+        }
+        _ => true,
     }
 }
 
@@ -1689,16 +1698,20 @@ fn previous_daemon_owner_may_be_live(project_root: &Path) -> bool {
 /// write-ahead log behind, and the sidecar-freedom clause of the `Current` read
 /// contract then refuses EVERY later daemon start until `codegraph init` is
 /// re-run. The remedy is recovery, not permission: fold that log back into the
-/// main database under an exclusive lease and delete the checkpointed sidecars,
-/// then let the UNCHANGED gate decide. Nothing is relaxed — the gate below still
-/// demands sidecar-freedom, and a namespace this repair cannot fix is still
-/// refused.
+/// main database under an exclusive lease, so SQLite removes the checkpointed
+/// sidecars as it closes, then let the UNCHANGED gate decide. Nothing is
+/// relaxed — the gate below still demands sidecar-freedom, and a namespace this
+/// repair cannot fix is still refused.
 ///
-/// Both guards must hold: the rendezvous owner is provably not alive AND the
+/// Both guards must hold: nothing of the project is provably left running (no
+/// writer holds its slot, nothing listens at its rendezvous candidates, and the
+/// previous owner is gone; see [`previous_daemon_owner_may_be_live`]) AND the
 /// exclusive lease is obtainable within a short bound, so a live daemon's or a
-/// live MCP reader's sidecars are never folded underneath them. A failure here is
-/// swallowed to a log line: recovery is opportunistic, and the authoritative
-/// verdict is always the gate's.
+/// live MCP reader's sidecars are never folded underneath them. Under that lease
+/// the store proves no other SQLite connection has the database open before it
+/// folds anything, and removes nothing itself. A failure here is swallowed to a
+/// log line: recovery is opportunistic, and the authoritative verdict is always
+/// the gate's.
 fn recover_dead_owner_sidecars(paths: &codegraph_core::IndexPaths, project_root: &Path) {
     if previous_daemon_owner_may_be_live(project_root) {
         return;
@@ -2159,7 +2172,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     let wal_size = Store::wal_size_bytes_for_path(&db)?;
     let legacy_index_paths: Vec<PathBuf> = Vec::new();
     let legacy_index_present = false;
-    let daemon_running = daemon_already_running(&project);
+    let daemon_running = daemon_answers(&project);
     let daemon_pid_path = codegraph_daemon::daemon_pid_path(&project)?;
     let daemon_socket_path = codegraph_daemon::recorded_socket_path(&project)?;
     let daemon_log_path = codegraph_daemon::daemon_log_path(&project)?;
@@ -3204,7 +3217,10 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
             started_at: http_registry::now_millis(),
             version: VERSION.to_string(),
             log_file: Some(http_log_path(&addr_key).display().to_string()),
-        };
+            boot_id: None,
+            start_ticks: None,
+        }
+        .with_process_start();
         let _ = http_registry::write_entry(&info);
         let _guard = HttpRegistryGuard::new(addr_key);
         return serve_http_impl(project, addr);
@@ -3239,7 +3255,10 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
             started_at: http_registry::now_millis(),
             version: VERSION.to_string(),
             log_file: Some(log_file.display().to_string()),
-        };
+            boot_id: None,
+            start_ticks: None,
+        }
+        .with_process_start();
         http_registry::write_entry(&info).context("writing HTTP registry entry")?;
         println!(
             "started HTTP MCP server on {addr_key} (pid {pid}), logs: {}",
@@ -3258,7 +3277,10 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
         started_at: http_registry::now_millis(),
         version: VERSION.to_string(),
         log_file: None,
-    };
+        boot_id: None,
+        start_ticks: None,
+    }
+    .with_process_start();
     let _ = http_registry::write_entry(&info);
     let _guard = HttpRegistryGuard::new(addr_key);
     match &project {
@@ -3393,10 +3415,12 @@ fn serve_http_impl(default_project: Option<PathBuf>, addr: std::net::SocketAddr)
     .context("serving MCP over streamable-HTTP")
 }
 
-/// `codegraph http list`: prune dead entries, then print a table of the live
-/// background HTTP MCP servers (ADDR | PID | MODE | PROJECT | STARTED | LOG).
+/// `codegraph http list`: prune dead entries, then print a table of the
+/// background HTTP MCP servers that may be running (ADDR | PID | MODE |
+/// PROJECT | STARTED | LOG). An entry whose pid now runs another program is
+/// left out.
 fn cmd_http_list() -> Result<()> {
-    let servers = codegraph_daemon::http_registry::live_entries();
+    let servers = codegraph_daemon::http_registry::running_entries();
     print_http_table(&servers);
     Ok(())
 }
@@ -3404,7 +3428,7 @@ fn cmd_http_list() -> Result<()> {
 /// `codegraph http status [<addr>]`: with an addr, print detail for that one
 /// server; without, behave like `list` plus a running-count note.
 fn cmd_http_status(addr: Option<String>) -> Result<()> {
-    let servers = codegraph_daemon::http_registry::live_entries();
+    let servers = codegraph_daemon::http_registry::running_entries();
     match addr {
         Some(addr) => match servers.iter().find(|info| info.addr == addr) {
             Some(info) => {
@@ -3430,17 +3454,34 @@ fn cmd_http_status(addr: Option<String>) -> Result<()> {
 
 /// `codegraph http stop <addr>`: find the live server on `addr`, send it a
 /// graceful terminate (SIGTERM on unix / TerminateProcess on windows), wait
-/// briefly, and remove its registry entry.
+/// briefly, and remove its registry entry. The signal goes only to a pid the
+/// OS shows running that server: a pid that runs another program gets no
+/// signal and loses its entry, and one the OS says nothing about gets no
+/// signal and keeps its entry.
 fn cmd_http_stop(addr: &str) -> Result<()> {
+    use codegraph_daemon::http_registry::{self, EntryHolder};
+
     let addr_key = resolve_http_addr(addr)
         .map(|resolved| resolved.to_string())
         .unwrap_or_else(|_| addr.to_string());
-    let info = codegraph_daemon::http_registry::live_entry_for(&addr_key)
-        .or_else(|| codegraph_daemon::http_registry::live_entry_for(addr));
+    let info =
+        http_registry::live_entry_for(&addr_key).or_else(|| http_registry::live_entry_for(addr));
     let Some(info) = info else {
         println!("No HTTP MCP server running on {addr}.");
         return Ok(());
     };
+    match http_registry::entry_holder(&info) {
+        EntryHolder::Server => {}
+        EntryHolder::NotServer(why) => {
+            http_registry::remove_entry(&info.addr);
+            println!("{}", http_not_server_message(&info, &why));
+            return Ok(());
+        }
+        EntryHolder::Unknown => {
+            println!("{}", http_unknown_holder_message(&info));
+            return Ok(());
+        }
+    }
     let delivered = codegraph_daemon::terminate_pid(info.pid);
     for _ in 0..50 {
         if !codegraph_daemon::is_process_alive(info.pid) {
@@ -3461,6 +3502,54 @@ fn cmd_http_stop(addr: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// What `http stop` reports after removing the entry `info`, whose pid is not
+/// the server the entry registered, without signalling that pid.
+fn http_not_server_message(
+    info: &codegraph_daemon::http_registry::HttpServerInfo,
+    why: &codegraph_daemon::http_registry::NotServer,
+) -> String {
+    use codegraph_daemon::http_registry::NotServer;
+
+    let (pid, addr) = (info.pid, &info.addr);
+    let what = match why {
+        NotServer::OtherProgram { runs: Some(runs) } => {
+            format!("runs `{runs}`, which is not a CodeGraph HTTP server")
+        }
+        NotServer::OtherProgram { runs: None } => "is not a CodeGraph HTTP server".to_string(),
+        NotServer::StartedLater { started_at } => format!(
+            "started {}, after the server on {addr} was registered ({}), so it is not that server",
+            format_started_at(*started_at),
+            format_started_at(info.started_at),
+        ),
+    };
+    format!(
+        "Process {pid} {what}; it was sent no signal. Removed the stale registry entry for \
+         {addr}, which named it."
+    )
+}
+
+/// What `http stop` reports when the OS says nothing about the pid the entry
+/// `info` names: no signal went out and the entry stays, so say how to stop
+/// the process by hand.
+fn http_unknown_holder_message(info: &codegraph_daemon::http_registry::HttpServerInfo) -> String {
+    let (pid, addr) = (info.pid, &info.addr);
+    let entry = codegraph_daemon::http_registry::registry_file(
+        &codegraph_daemon::http_registry::registry_dir(),
+        addr,
+    );
+    let stop = if cfg!(windows) {
+        format!("taskkill /PID {pid} /F")
+    } else {
+        format!("kill {pid}")
+    };
+    format!(
+        "CodeGraph could not tell what process {pid} runs, so it was sent no signal and the \
+         registry entry for {addr} was kept. If it is the CodeGraph HTTP server on {addr}, stop \
+         it with `{stop}`; if it is not, delete {}.",
+        entry.display()
+    )
 }
 
 /// `codegraph mcp list`: prune dead entries, then report the live FOREGROUND
@@ -4069,9 +4158,18 @@ fn serve_direct(
     explicit_path: bool,
 ) -> Result<()> {
     let run_services = should_run_serve_services(explicit_path, project_root);
-    let _writer_guard = if run_services && should_run_daemon_services(project_root) {
+    // The watcher and the catch-up run with the writer slot (see
+    // `start_direct_writer`). Both are skipped for a root no background
+    // service may run against ($HOME, the filesystem root, a folder above
+    // $HOME, a system or credential folder), which gets no writer slot either
+    // — `sync_project_once` at $HOME walks the entire home tree and pegs a CPU
+    // at 99% — and for a bare serve from an unindexed cwd, so the cwd is never
+    // self-indexed (keeps it adoptable via roots/list).
+    let writer = if run_services && should_run_daemon_services(project_root) {
         match codegraph_daemon::try_acquire_writer_lock(project_root, "direct")? {
-            codegraph_daemon::WriterAcquireResult::Acquired(guard) => Some(guard),
+            codegraph_daemon::WriterAcquireResult::Acquired(guard) => {
+                Some(start_direct_writer(project_root, guard, no_watch))
+            }
             codegraph_daemon::WriterAcquireResult::Taken { pid_path, existing } => {
                 bail!(
                     "{}",
@@ -4082,6 +4180,48 @@ fn serve_direct(
     } else {
         None
     };
+    // A refused root still asks for its watcher, which Layer A
+    // (`watch_disabled_reason`) refuses, saying why.
+    let _watcher = (run_services && writer.is_none())
+        .then(|| start_direct_watcher(project_root, no_watch, None));
+    serve_direct_stdio(project, explicit_project_services(no_watch))
+}
+
+/// What a direct writer runs while it holds the project's writer slot: the
+/// watcher and the catch-up sync. The slot is checked before each watcher
+/// sync and every [`codegraph_daemon::WRITER_SLOT_CHECK_INTERVAL`]. Once it is
+/// lost (another process holds the file `writer.pid` names now, or the file
+/// stayed missing for the grace period), both stop, the lock is released, and
+/// the session goes on serving reads, saying why on stderr.
+struct DirectWriter {
+    // Dropped first, so no check runs while the watcher stops.
+    _monitor: codegraph_daemon::WriterSlotMonitor,
+    /// Taken out and stopped once the slot is lost.
+    _watcher: Arc<std::sync::Mutex<Option<codegraph_watch::ProjectWatcher>>>,
+    _catch_up_done: Arc<AtomicBool>,
+}
+
+/// Start what a direct writer runs with `guard`, the project's writer slot.
+fn start_direct_writer(
+    project_root: &Path,
+    guard: codegraph_daemon::WriterLockGuard,
+    no_watch: bool,
+) -> DirectWriter {
+    let slot = Arc::new(codegraph_daemon::WriterSlotKeeper::new(guard));
+    // Shared by the watcher's syncs and the catch-up, so a lost slot refuses
+    // their queued lease loops and interrupts a running one.
+    let cancel = codegraph_watch::SyncCancellation::new();
+    let gate: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let slot = Arc::clone(&slot);
+        let cancel = cancel.clone();
+        Arc::new(move || {
+            let held = slot.still_held();
+            if !held {
+                cancel.cancel();
+            }
+            held
+        })
+    };
     // Watcher startup stays here (pre-handshake). Layer A
     // (`watch_disabled_reason`) already refuses to walk HOME, the filesystem
     // root or any other refused root, so a home-rooted launch never exhausts
@@ -4090,23 +4230,43 @@ fn serve_direct(
     // watcher lifecycle across crates; it is deferred — the adopted root still
     // serves tools and is reconciled by the background catch-up sync, just
     // without a live watch.
-    // Skipped entirely for a bare serve from an unindexed cwd so the cwd is
-    // never self-indexed (keeps it adoptable via roots/list).
-    let _watcher = run_services.then(|| start_direct_watcher(project_root, no_watch));
+    let watcher = Arc::new(std::sync::Mutex::new(start_direct_watcher(
+        project_root,
+        no_watch,
+        Some((gate, cancel.clone())),
+    )));
     // Background catch-up of edits made while the server was down (#905). It runs
     // on a detached worker thread; `server.run` proceeds immediately so the FIRST
     // tools/call NEVER waits on the reconcile. Bind the flag to keep it alive (a
     // future status surface can read it); it is intentionally never awaited.
-    // Skipped for a root no background service may run against ($HOME, the
-    // filesystem root, a folder above $HOME, a system or credential folder) —
-    // `sync_project_once` at $HOME walks the entire home tree and pegs a CPU at
-    // 99% — and for a bare serve from an unindexed cwd, where `Store::open`
-    // would otherwise create `.codegraph/` and race roots adoption (the real
-    // project root Zed reports would then be rejected as "already indexed
-    // cwd").
-    let _catch_up_done = (run_services && should_run_daemon_services(project_root))
-        .then(|| spawn_catch_up(project_root));
-    serve_direct_stdio(project, explicit_project_services(no_watch))
+    let catch_up_done = spawn_catch_up(project_root, cancel.clone());
+    let monitor = codegraph_daemon::monitor_writer_slot(
+        slot,
+        codegraph_daemon::WRITER_SLOT_CHECK_INTERVAL,
+        {
+            let watcher = Arc::clone(&watcher);
+            move |reason| {
+                cancel.cancel();
+                tracing::warn!(%reason, "gave up the project's writer slot; auto-sync stopped");
+                // stdout carries JSON-RPC only; MCP hosts log stderr.
+                eprintln!("[CodeGraph MCP] {READ_ONLY_SESSION_NOTICE}: {reason}.");
+                // A stopped watcher also withdraws its health, so this session
+                // no longer reports itself as watching.
+                let stopped = watcher
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(watcher) = stopped {
+                    watcher.stop();
+                }
+            }
+        },
+    );
+    DirectWriter {
+        _monitor: monitor,
+        _watcher: watcher,
+        _catch_up_done: catch_up_done,
+    }
 }
 
 /// Serve the direct (pinned) stdio path through the rmcp [`CodeGraphHandler`]
@@ -4363,13 +4523,17 @@ fn sync_refusal_message(root: &Path, refused: &Refused) -> String {
 /// `Arc<AtomicBool>` flipped to `true` when the background sync finishes, so a
 /// status surface could observe completion. The request path MUST NOT block on
 /// it: this runs on a detached `std::thread` and is never joined on the
-/// handshake / tool-call path.
-fn spawn_catch_up(project_root: &Path) -> Arc<AtomicBool> {
+/// handshake / tool-call path. `cancel` refuses its queued lease loop and
+/// interrupts a running one.
+fn spawn_catch_up(
+    project_root: &Path,
+    cancel: codegraph_watch::SyncCancellation,
+) -> Arc<AtomicBool> {
     let done = Arc::new(AtomicBool::new(false));
     let thread_done = Arc::clone(&done);
     let root = project_root.to_path_buf();
     std::thread::spawn(move || {
-        match codegraph_watch::sync_project_once(&root) {
+        match codegraph_watch::sync_project_once_cancellable(&root, &cancel) {
             Ok(outcome) => {
                 if let Some(notice) = outcome.unstorable_notice() {
                     tracing::warn!("catch-up sync {notice}");
@@ -4391,9 +4555,15 @@ fn spawn_catch_up(project_root: &Path) -> Arc<AtomicBool> {
     done
 }
 
+/// The project's watcher for a direct session. A writer passes the gate its
+/// syncs ask first and the cancellation they share with its catch-up.
 fn start_direct_watcher(
     project_root: &Path,
     no_watch: bool,
+    writer: Option<(
+        Arc<dyn Fn() -> bool + Send + Sync>,
+        codegraph_watch::SyncCancellation,
+    )>,
 ) -> Option<codegraph_watch::ProjectWatcher> {
     // Include/exclude, debounce, the enable flag, and extension overrides all come
     // from THIS project's own config (its resolved index root), so a direct serve
@@ -4424,6 +4594,10 @@ fn start_direct_watcher(
     opts.on_sync_error = Some(std::sync::Arc::new(|reason: String| {
         tracing::warn!(%reason, "file watcher warning");
     }));
+    if let Some((gate, cancel)) = writer {
+        opts.writer_gate = Some(gate);
+        opts = opts.with_cancellation(cancel);
+    }
     match codegraph_watch::start_serve_watcher(project_root, opts) {
         Ok(Some(watcher)) => {
             tracing::info!("file watcher active — graph will auto-sync on changes");
@@ -4490,10 +4664,17 @@ fn serve_spawn_or_proxy(
         rendezvous = %describe_rendezvous(project_root),
         "serve_spawn_or_proxy: begin"
     );
-    match cold_start_action(daemon_already_running(project_root)) {
+    let owner = codegraph_daemon::daemon_owner(project_root).ok();
+    let may_be_running = owner
+        .as_ref()
+        .is_some_and(codegraph_daemon::DaemonOwner::may_be_running);
+    match cold_start_action(may_be_running) {
         ColdStartAction::ProxyToRunningDaemon => {
             tracing::debug!("serve_spawn_or_proxy: attaching to existing daemon (warm)");
-            match proxy_to_running_daemon(project_root) {
+            let answered = owner
+                .as_ref()
+                .and_then(codegraph_daemon::DaemonOwner::live_socket);
+            match proxy_to_running_daemon(project_root, answered) {
                 WarmAttach::Proxied(result) => return result,
                 WarmAttach::VersionMismatch => match replace_older_daemon(project_root) {
                     DaemonReplacement::Drained => {
@@ -4513,7 +4694,16 @@ fn serve_spawn_or_proxy(
                 WarmAttach::Unproven => {
                     return serve_unproven_rendezvous(project, project_root, no_watch);
                 }
-                WarmAttach::Unavailable => {}
+                WarmAttach::Unavailable => {
+                    // A record no daemon answers for, naming a process that may
+                    // be one, keeps every daemon out: say so, and how to clear it.
+                    if let Some(codegraph_daemon::DaemonOwner::Unresponsive(holder)) = &owner {
+                        eprintln!(
+                            "[CodeGraph MCP] {READ_ONLY_SESSION_NOTICE}: {}",
+                            holder.message()
+                        );
+                    }
+                }
             }
             // A failed transport attach does not grant a second watcher. Keep the
             // request path available as a read-only direct session while the live
@@ -4558,9 +4748,7 @@ fn start_in_process_writer(project_root: &Path, no_watch: bool) -> InProcessWrit
     }
     match codegraph_daemon::try_acquire_writer_lock(project_root, "direct") {
         Ok(codegraph_daemon::WriterAcquireResult::Acquired(guard)) => {
-            let watcher = start_direct_watcher(project_root, no_watch);
-            let catch_up = spawn_catch_up(project_root);
-            InProcessWriter::Started(Box::new((guard, watcher, catch_up)))
+            InProcessWriter::Started(Box::new(start_direct_writer(project_root, guard, no_watch)))
         }
         Ok(codegraph_daemon::WriterAcquireResult::Taken { existing, .. }) => {
             InProcessWriter::NotTaken(existing.map_or_else(
@@ -4634,7 +4822,7 @@ fn serve_after_replacement(
         return serve_direct(project, project_root, no_watch, explicit_path);
     }
     poll_for_daemon_socket(project_root);
-    if let WarmAttach::Proxied(result) = proxy_to_running_daemon(project_root) {
+    if let WarmAttach::Proxied(result) = proxy_to_running_daemon(project_root, None) {
         return result;
     }
     let _lease_keeper = codegraph_daemon::keep_session_attached(
@@ -4664,8 +4852,17 @@ enum WarmAttach {
 /// semantics: `run_proxy` answers `initialize`/`tools/list` locally and
 /// forwards tool calls; its fd half-close / ppid-watchdog teardown is untouched.
 /// A mismatch is reported before `run_proxy` reads any client input.
-fn proxy_to_running_daemon(project_root: &Path) -> WarmAttach {
-    let Ok(socket_path) = codegraph_daemon::recorded_socket_path(project_root) else {
+///
+/// `answered` is the rendezvous a daemon of the project answered at when the
+/// owner check found one; it is dialled rather than the record's socket, which
+/// can be out of date for a moment (the record gone, or naming the in-root
+/// candidate of a daemon bound on the temp-dir one) until the daemon
+/// publishes its record again.
+fn proxy_to_running_daemon(project_root: &Path, answered: Option<&Path>) -> WarmAttach {
+    let Some(socket_path) = answered
+        .map(Path::to_path_buf)
+        .or_else(|| codegraph_daemon::recorded_socket_path(project_root).ok())
+    else {
         return WarmAttach::Unavailable;
     };
     match codegraph_daemon::probe_rendezvous(&socket_path) {
@@ -4841,26 +5038,38 @@ fn spawn_shared_daemon_best_effort(project_root: &Path, no_watch: bool) -> bool 
 }
 
 /// Self-heal a project's stale daemon artifacts on a failed proxy attach when
-/// the recorded pid is not alive (Fix A): removes the dead daemon's leftover
-/// `daemon.sock` + pid lock so the NEXT `serve --mcp` spawns a fresh daemon
-/// instead of re-attaching to a socket that never answers. Liveness-gated — a
-/// LIVE daemon's artifacts are preserved — so it is safe on any attach failure;
-/// the current request still falls back to DIRECT serving regardless.
+/// the record names no daemon (Fix A): removes the leftover `daemon.sock` + pid
+/// lock of a dead daemon, or of a pid since given to another program, so the
+/// NEXT `serve --mcp` spawns a fresh daemon instead of re-attaching to a socket
+/// that never answers. Owner-gated — the artifacts of a daemon that answers, or
+/// of a process that may be one, are preserved — so it is safe on any attach
+/// failure; the current request still falls back to DIRECT serving regardless.
 fn heal_stale_daemon_if_dead(project_root: &Path) {
     if codegraph_daemon::clear_stale_daemon_socket(project_root) {
-        tracing::debug!("cleared stale daemon artifacts (dead pid) so the next start spawns fresh");
+        tracing::debug!("cleared stale daemon artifacts so the next start spawns fresh");
     }
 }
 
-/// Whether this project's own `daemon.pid` names a live daemon. A link, even
-/// to another project's live record, names no daemon of this project.
+/// Whether a daemon of this project may be running, so a session attaches to
+/// it instead of starting one: every owner but a stale or absent record. A
+/// link, even to another project's live record, names no daemon of this
+/// project, and neither does a pid given to another program.
 fn daemon_already_running(project_root: &Path) -> bool {
-    codegraph_daemon::live_daemon_owner(project_root).is_some()
+    codegraph_daemon::daemon_owner(project_root).is_ok_and(|owner| owner.may_be_running())
+}
+
+/// Whether a daemon of this user answers for this project now, as `status`
+/// reports it.
+fn daemon_answers(project_root: &Path) -> bool {
+    matches!(
+        codegraph_daemon::daemon_owner(project_root),
+        Ok(codegraph_daemon::DaemonOwner::Live { .. })
+    )
 }
 
 #[cfg(all(test, unix))]
 mod daemon_record_tests {
-    use super::{daemon_already_running, previous_daemon_owner_may_be_live};
+    use super::{daemon_already_running, previous_daemon_owner_may_be_live, unlock_daemon_record};
     use crate::test_env::env_guard;
     use std::path::{Path, PathBuf};
 
@@ -4924,6 +5133,171 @@ mod daemon_record_tests {
         );
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// `unlock` leaves a record naming a CodeGraph process that does not
+    /// answer (this one, which started before the record was published),
+    /// says which and how to clear it, and reports nothing once there is no
+    /// record.
+    #[test]
+    fn unlock_keeps_a_record_of_an_unresponsive_codegraph_process_and_says_why() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let project = temp_project("unlock-kept");
+        let pid_path = codegraph_daemon::daemon_pid_path(&project).unwrap();
+        std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+        // Published an hour ahead: after this process started, and no daemon
+        // starting.
+        let published = codegraph_daemon::http_registry::now_millis() + 3_600_000;
+        let record = codegraph_daemon::DaemonLockInfo {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            socket_path: codegraph_daemon::daemon_socket_path(&project).unwrap(),
+            started_at: u128::from(published),
+        };
+        let bytes = codegraph_daemon::encode_lock_info(&record).unwrap();
+        std::fs::write(&pid_path, &bytes).unwrap();
+
+        let (removed, kept) = unlock_daemon_record(&project).unwrap();
+        assert!(!removed, "a record of a CodeGraph process was removed");
+        let kept = kept.expect("unlock says why it kept the record");
+        let pid = std::process::id();
+        for part in [
+            format!("Process {pid} runs a CodeGraph server"),
+            format!("kill {pid}"),
+            format!("delete {}", pid_path.display()),
+        ] {
+            assert!(kept.contains(&part), "{part:?} is missing: {kept}");
+        }
+        assert_eq!(std::fs::read_to_string(&pid_path).unwrap(), bytes);
+
+        std::fs::remove_file(&pid_path).unwrap();
+        assert_eq!(unlock_daemon_record(&project).unwrap(), (false, None));
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    /// A pid no process can have.
+    const DEAD_PID: u32 = 4_000_000_000;
+
+    /// A project whose record names [`DEAD_PID`], as a crash or a pull leaves
+    /// it, with its socket candidates. Dropping it removes the project and
+    /// whatever a test left at a candidate (the tmp one is outside it).
+    struct DeadOwner {
+        project: PathBuf,
+        candidates: Vec<PathBuf>,
+    }
+
+    impl DeadOwner {
+        fn new(label: &str) -> Self {
+            let project = temp_project(label);
+            let pid_path = codegraph_daemon::daemon_pid_path(&project).unwrap();
+            std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+            let record = codegraph_daemon::DaemonLockInfo {
+                pid: DEAD_PID,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                socket_path: codegraph_daemon::daemon_socket_path(&project).unwrap(),
+                started_at: 1,
+            };
+            std::fs::write(
+                &pid_path,
+                codegraph_daemon::encode_lock_info(&record).unwrap(),
+            )
+            .unwrap();
+            let candidates = codegraph_daemon::daemon_socket_candidates(&project).unwrap();
+            Self {
+                project,
+                candidates,
+            }
+        }
+
+        fn may_be_live(&self) -> bool {
+            previous_daemon_owner_may_be_live(&self.project)
+        }
+    }
+
+    impl Drop for DeadOwner {
+        fn drop(&mut self) {
+            for candidate in &self.candidates {
+                let _ = std::fs::remove_file(candidate);
+            }
+            let _ = std::fs::remove_dir_all(&self.project);
+        }
+    }
+
+    /// The record names a dead pid, no writer holds the slot (no `writer.pid`,
+    /// then a free one), and nothing listens at a candidate (none there, then
+    /// a socket nobody listens on and a plain file): the previous owner is
+    /// gone, so its leftover sidecars may be recovered.
+    #[test]
+    fn a_dead_owner_with_no_writer_and_no_listener_is_gone() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let owner = DeadOwner::new("dead-unused");
+        assert!(!owner.may_be_live(), "no writer.pid and no socket");
+
+        let writer = codegraph_daemon::writer_pid_path(&owner.project).unwrap();
+        std::fs::write(&writer, b"").unwrap();
+        assert!(!owner.may_be_live(), "a writer.pid nobody holds");
+
+        drop(std::os::unix::net::UnixListener::bind(&owner.candidates[0]).unwrap());
+        if let Some(other) = owner.candidates.get(1) {
+            std::fs::write(other, b"not a socket").unwrap();
+        }
+        assert!(!owner.may_be_live(), "a socket nobody listens on");
+    }
+
+    /// A writer holding the slot (here this test, as a live daemon or direct
+    /// session does) keeps the previous owner possibly live, though the
+    /// record names a dead pid and nothing listens.
+    #[test]
+    fn a_held_writer_slot_keeps_a_dead_owner_possibly_live() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let owner = DeadOwner::new("dead-writer-held");
+        let guard = match codegraph_daemon::try_acquire_writer_lock(&owner.project, "direct") {
+            Ok(codegraph_daemon::WriterAcquireResult::Acquired(guard)) => guard,
+            other => panic!("the writer slot was not free: {other:?}"),
+        };
+        assert!(
+            owner.may_be_live(),
+            "a held writer slot was taken for a gone owner"
+        );
+        drop(guard);
+        assert!(!owner.may_be_live(), "a released writer slot still counts");
+    }
+
+    /// A `writer.pid` that is no regular file cannot be locked as itself, so it
+    /// proves nothing about a writer: the previous owner may be live.
+    #[test]
+    fn a_writer_pid_that_is_no_file_keeps_a_dead_owner_possibly_live() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let owner = DeadOwner::new("dead-writer-link");
+        let writer = codegraph_daemon::writer_pid_path(&owner.project).unwrap();
+        std::os::unix::fs::symlink(owner.project.join("elsewhere"), &writer).unwrap();
+        assert!(
+            owner.may_be_live(),
+            "a link at writer.pid was taken for a free writer slot"
+        );
+    }
+
+    /// Anything listening at any candidate, here a socket at the last one
+    /// that never accepts and never says hello, keeps the previous owner
+    /// possibly live: a connection that goes through counts, proven or not.
+    #[test]
+    fn a_listener_at_any_candidate_keeps_a_dead_owner_possibly_live() {
+        let mut env = env_guard();
+        env.remove("CODEGRAPH_DIR");
+        let owner = DeadOwner::new("dead-listener");
+        let last = owner.candidates.last().unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(last).unwrap();
+        assert!(
+            owner.may_be_live(),
+            "a listener at {} was taken for nobody",
+            last.display()
+        );
+        drop(listener);
+        assert!(!owner.may_be_live(), "a socket nobody listens on counts");
     }
 }
 
@@ -5515,17 +5889,69 @@ mod prompt_hook_output_tests {
     }
 }
 
+/// What `unlock` did with the project's daemon record: whether it removed it,
+/// and why it left one in place. Only a record no daemon answers for, whose pid
+/// is dead or runs another program, or an entry that is no record at all, is
+/// removed; a dangling link is an entry too.
+fn unlock_daemon_record(project: &Path) -> Result<(bool, Option<String>)> {
+    use codegraph_daemon::DaemonOwner;
+
+    let kept = |why: String| {
+        Ok((
+            false,
+            Some(format!("Left the daemon record in place: {why}")),
+        ))
+    };
+    match codegraph_daemon::daemon_owner(project)? {
+        DaemonOwner::Absent => Ok((false, None)),
+        DaemonOwner::Stale(stale) if stale.clear() => Ok((true, None)),
+        DaemonOwner::Stale(stale) => {
+            let record = codegraph_daemon::daemon_pid_path(project)?;
+            // Not removed: either it cannot be (a directory there), or another
+            // process replaced it after it was judged. Only the first is ours
+            // to report as stale.
+            let again = codegraph_daemon::daemon_owner(project)?;
+            let why = if again == DaemonOwner::Stale(stale) {
+                "names no daemon but could not be removed; delete it."
+            } else {
+                "changed while unlock checked it; run `codegraph unlock` again."
+            };
+            Ok((
+                false,
+                Some(format!("The daemon record {} {why}", record.display())),
+            ))
+        }
+        DaemonOwner::Live { pid, .. } => kept(format!(
+            "a CodeGraph daemon (pid {pid}) serves this project."
+        )),
+        DaemonOwner::Busy { pid } => kept(format!(
+            "it names process {pid}, and a live CodeGraph writer holds this project."
+        )),
+        DaemonOwner::Starting { pid: Some(pid) } => kept(format!(
+            "a CodeGraph daemon (pid {pid}) is starting for this project."
+        )),
+        DaemonOwner::Starting { pid: None } => {
+            kept("a CodeGraph daemon is publishing it.".to_string())
+        }
+        DaemonOwner::Unproven { reason } => kept(format!(
+            "the process at this project's daemon rendezvous is not proven to be this user's \
+             daemon for it ({reason})."
+        )),
+        DaemonOwner::Unresponsive(holder) => Ok((false, Some(holder.message()))),
+        DaemonOwner::Unreadable { pid_path } => kept(format!(
+            "{} cannot be read; delete it if no CodeGraph daemon serves this project.",
+            pid_path.display()
+        )),
+    }
+}
+
 fn cmd_unlock(path: Option<PathBuf>) -> Result<()> {
     let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
     index_paths(&start)?;
     let project = resolve_project_path_optional(&start);
     warn_ancestor_index_retarget(&start, &project);
     let paths = index_paths(&project)?;
-    let daemon_lock = codegraph_daemon::daemon_pid_path(&project)?;
-    // `symlink_metadata`, not `exists`: a dangling link is an entry too, and
-    // unlock removes it.
-    let daemon_removed =
-        fs::symlink_metadata(&daemon_lock).is_ok() && codegraph_daemon::unlock_project(&project);
+    let (daemon_removed, daemon_kept) = unlock_daemon_record(&project)?;
     let lock = paths.current_root().join("codegraph.lock");
     let mut lock_removed = false;
     if lock.exists() {
@@ -5534,8 +5960,11 @@ fn cmd_unlock(path: Option<PathBuf>) -> Result<()> {
     }
     if lock_removed || daemon_removed {
         println!("Removed lock file. You can now run indexing again.");
-    } else {
+    } else if daemon_kept.is_none() {
         println!("No lock file found - nothing to do");
+    }
+    if let Some(kept) = daemon_kept {
+        println!("{kept}");
     }
 
     if matches!(
@@ -10541,6 +10970,8 @@ mod formatter_and_env_tests {
             started_at: 1_700_000_000_000,
             version: VERSION.to_string(),
             log_file: Some("/tmp/x.log".to_string()),
+            boot_id: None,
+            start_ticks: None,
         }]);
     }
 
@@ -10555,12 +10986,73 @@ mod formatter_and_env_tests {
             started_at: 1_700_000_000_000,
             version: VERSION.to_string(),
             log_file: Some("/tmp/y.log".to_string()),
+            boot_id: None,
+            start_ticks: None,
         };
         print_http_conflict(&info);
         let mut env = env_guard();
         let dir = tmp("noteothers");
         env.set("CODEGRAPH_HTTP_REGISTRY_DIR", &dir);
         note_other_running_servers("127.0.0.1:1234");
+        env.assert_intact();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_stop_says_why_it_sent_no_signal_and_how_to_stop_by_hand() {
+        use codegraph_daemon::http_registry::{HttpMode, HttpServerInfo, NotServer};
+        let info = HttpServerInfo {
+            pid: 4321,
+            addr: "127.0.0.1:9998".to_string(),
+            mode: HttpMode::Global,
+            project: None,
+            started_at: 1_700_000_000_000,
+            version: VERSION.to_string(),
+            log_file: None,
+            boot_id: None,
+            start_ticks: None,
+        };
+        let runs = Some("sleep 300".to_string());
+        let other = http_not_server_message(&info, &NotServer::OtherProgram { runs });
+        assert!(
+            other
+                .starts_with("Process 4321 runs `sleep 300`, which is not a CodeGraph HTTP server")
+                && other.contains("no signal")
+                && other.contains("Removed the stale registry entry for 127.0.0.1:9998"),
+            "{other}"
+        );
+        let unnamed = http_not_server_message(&info, &NotServer::OtherProgram { runs: None });
+        assert!(
+            unnamed.starts_with("Process 4321 is not a CodeGraph HTTP server"),
+            "{unnamed}"
+        );
+        let started_at = 1_700_000_100_000;
+        let later = http_not_server_message(&info, &NotServer::StartedLater { started_at });
+        assert!(
+            later.contains(&format_started_at(started_at))
+                && later.contains(&format_started_at(info.started_at))
+                && later.contains("it is not that server")
+                && later.contains("Removed the stale registry entry"),
+            "{later}"
+        );
+
+        let mut env = env_guard();
+        let dir = tmp("httpunknown");
+        env.set("CODEGRAPH_HTTP_REGISTRY_DIR", &dir);
+        let unknown = http_unknown_holder_message(&info);
+        let stop = if cfg!(windows) {
+            "`taskkill /PID 4321 /F`"
+        } else {
+            "`kill 4321`"
+        };
+        let entry = codegraph_daemon::http_registry::registry_file(&dir, &info.addr);
+        assert!(
+            unknown.contains("what process 4321 runs")
+                && unknown.contains("entry for 127.0.0.1:9998 was kept")
+                && unknown.contains(stop)
+                && unknown.contains(&entry.display().to_string()),
+            "{unknown}"
+        );
         env.assert_intact();
         let _ = fs::remove_dir_all(&dir);
     }

@@ -20,6 +20,10 @@ use codegraph_daemon::{
 use interprocess::local_socket::traits::Stream as _;
 use interprocess::local_socket::{GenericFilePath, Stream, ToFsName};
 
+#[path = "common/process.rs"]
+mod process;
+use process::process_is_gone_or_zombie;
+
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_codegraph"))
 }
@@ -123,25 +127,6 @@ fn kill_pid(pid: u32) {
     let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
 }
 
-// A SIGKILL'd child of this long-lived test harness lingers as a zombie until
-// the harness reaps it (which it never does), and signal-0 liveness reports a
-// zombie as "alive". For teardown purposes a zombie is functionally dead — it
-// runs no code and holds no resources but the pid slot — so read /proc state
-// and treat `Z` (zombie) the same as gone.
-fn process_is_gone_or_zombie(pid: u32) -> bool {
-    if !is_process_alive(pid) {
-        return true;
-    }
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .map(|state| state == "Z")
-            .unwrap_or(false),
-        Err(_) => true,
-    }
-}
-
 fn wait_until_gone(pid: u32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -234,4 +219,57 @@ fn spawn_detached_daemon_twice_no_stale_deadlock() {
         "respawned daemon pid {pid2} must be dead after teardown"
     );
     unlock_project(&project);
+}
+
+/// Kills and reaps the child on drop, so a failed assertion leaks nothing.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Every probe this platform has must agree that `pid` is in `expected`. On
+/// Linux the `ps` probe other Unix systems use is checked against `/proc`.
+fn assert_probes(pid: u32, expected: process::ProcessState, what: &str) {
+    assert_eq!(process::process_state(pid), expected, "{what} (pid {pid})");
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        process::proc_state(pid),
+        expected,
+        "/proc: {what} (pid {pid})"
+    );
+    assert_eq!(process::ps_state(pid), expected, "ps: {what} (pid {pid})");
+}
+
+/// The exit probe the daemon tests' teardown relies on tells the three states
+/// apart: a running child is not exited, a killed child is a zombie until it
+/// is reaped, and a reaped child is gone.
+#[test]
+fn the_exit_probe_tells_a_running_child_from_a_zombie_and_a_reaped_one() {
+    use process::ProcessState;
+
+    let mut child = ChildGuard(
+        Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn a sleep child"),
+    );
+    let pid = child.0.id();
+    assert_probes(pid, ProcessState::Running, "a running sleep child");
+    assert!(!process_is_gone_or_zombie(pid));
+
+    child.0.kill().expect("kill the sleep child");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process::process_state(pid) == ProcessState::Running && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_probes(pid, ProcessState::Zombie, "a killed, unreaped child");
+    assert!(process_is_gone_or_zombie(pid));
+
+    child.0.wait().expect("reap the sleep child");
+    assert_probes(pid, ProcessState::Gone, "a reaped child");
+    assert!(process_is_gone_or_zombie(pid));
 }

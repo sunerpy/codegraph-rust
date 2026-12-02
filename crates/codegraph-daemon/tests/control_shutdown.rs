@@ -34,7 +34,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use codegraph_core::IndexPaths;
 use codegraph_daemon::{
     ControlAck, ControlFrame, DaemonHandle, DaemonLockInfo, DaemonOptions, ShutdownOutcome,
-    StartOrAttach, encode_lock_info, is_process_alive, request_daemon_shutdown, start_or_attach,
+    StartOrAttach, daemon_socket_path, encode_lock_info, is_process_alive, request_daemon_shutdown,
+    start_or_attach,
 };
 use interprocess::local_socket::traits::{ListenerExt as _, Stream as _};
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Stream, ToFsName};
@@ -289,7 +290,10 @@ fn an_incomplete_drain_reply_is_unresponsive_and_never_signals_the_owner() {
     let project = temp_project("incomplete-drain");
     let paths = paths_of(&project);
     std::fs::create_dir_all(paths.current_root()).expect("create the v2 rendezvous dir");
-    let socket = paths.current_root().join("daemon.sock");
+    // The rendezvous a real daemon of this project would bind: in-root when the
+    // path fits, else the tmpdir fallback (a long TMPDIR, or macOS's 104-byte
+    // `sun_path`, would make the in-root path unbindable).
+    let socket = daemon_socket_path(&project).expect("resolve the daemon socket");
 
     // A stub rendezvous that answers every control frame with an INCOMPLETE drain,
     // recorded as owned by THIS live process.
@@ -352,5 +356,7 @@ fn an_incomplete_drain_reply_is_unresponsive_and_never_signals_the_owner() {
     );
 
     let _ = stub.join();
+    // The tmpdir fallback lives outside the project.
+    let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_dir_all(&project);
 }

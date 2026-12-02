@@ -59,6 +59,23 @@ impl TempProject {
         Self(path.canonicalize().expect("canonical temp project"))
     }
 
+    /// A project directly under `/tmp` with a short name, for fixtures that bind a Unix
+    /// socket inside the index root: under a long `TMPDIR` (macOS runners use
+    /// `/var/folders/...`) the socket path exceeds `sun_path` and `bind` fails.
+    #[cfg(unix)]
+    fn short(label: &str) -> Self {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("/tmp/cgi-{label}-{}-{serial}", std::process::id()));
+        // A same-pid leftover from an earlier, killed run would make create_dir fail.
+        if path.exists() {
+            std::fs::remove_dir_all(&path)
+                .unwrap_or_else(|err| panic!("remove stale {}: {err}", path.display()));
+        }
+        std::fs::create_dir(&path)
+            .unwrap_or_else(|err| panic!("create short temp project {}: {err}", path.display()));
+        Self(path.canonicalize().expect("canonical short temp project"))
+    }
+
     fn path(&self) -> &Path {
         &self.0
     }
@@ -212,7 +229,7 @@ fn static_symlink_lock_is_rejected_without_using_the_external_target_as_authorit
 fn socket_lock_entry_is_rejected_as_non_regular() {
     use std::os::unix::net::UnixListener;
 
-    let socket_project = TempProject::new("lock-socket");
+    let socket_project = TempProject::short("sock");
     let socket_paths = socket_project.paths();
     std::fs::create_dir_all(socket_paths.current_root()).expect("create socket fixture root");
     let _listener = UnixListener::bind(socket_paths.permanent_lock()).expect("stage lock socket");

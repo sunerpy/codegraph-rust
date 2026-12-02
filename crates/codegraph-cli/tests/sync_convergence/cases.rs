@@ -7762,7 +7762,7 @@ pub fn rust_cargo_drive_letter_directory_source_leaves() -> Case {
         .edge_throughout("function drain", "references", "trait Stream")
 }
 
-// ----- names the index cannot store (PR-S1, OD-C12) -----------------------
+// ----- names the index cannot store (#363) --------------------------------
 //
 // On Unix a `\` is an ordinary byte of a name. Taken for a separator, such a
 // name leads outside the root, aliases a project file, or names no file. Each

@@ -322,6 +322,43 @@ read commands still open it, so it can be removed
 following is unchanged: a link inside an ordinary project to a sensitive folder
 is followed when indexing.
 
+### 2026-12-02 — `3f58e343` (#2819), `ef05970b` (#2842) and `96abf099` (#3356) PORTED: a recorded pid is judged by what the OS says it runs, and a daemon leaves a project that is gone
+
+The 2026-11-28 audit of `e8ddc4e2..461a5d87` (`V1_6_4_AUDIT_2026-11-28.md`)
+recorded `3f58e343` as row 16, `PARTIAL`; `ef05970b` as row 33, `DEFER` into
+row 16's port; and `96abf099` as row 248, `PORT`; all three for C-early. This
+change ports them, so all three are `PORT` now. The audit's rows keep their
+2026-11-28 dispositions as evidence. Nothing changes the graph or the schema,
+and the extraction version does not move. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `3f58e343` lock holder identity | **PORT** (row 16 was `PARTIAL`) | `src/mcp/process-identity.ts` reads a process's command line and executable name from the OS; a live holder the OS shows is not a CodeGraph server counts as dead: its lock is cleared and it is never signalled, `unlock` clears an old-format lock the same way, and a holder that may be a daemon keeps its lock with a message naming the pid, what it runs and a command that clears it (`daemonStopFailureMessage`) | `crates/codegraph-daemon/src/process_identity.rs` (`describe`, `classify`) and `lock::daemon_owner`, which the session's attach-or-start decision, a start that lost the claim, the heal, `unlock` and `status` share: a daemon that answers its hello is `Live` whatever the record names, and a session attaches at the candidate it answered at; for a record no daemon answers, a dead pid, another program, or a CodeGraph server that started more than 2 s after the record was published is `Stale`, and any other CodeGraph server or a process the OS says nothing about is `Unresponsive`, kept with `UnresponsiveOwner::message`; a stale record is removed only while it holds the bytes that were judged | no graph or schema change; `status`'s `daemonRunning` is true only while a daemon answers; `unlock` prints why it keeps a record | `crates/codegraph-cli/tests/c_early_daemon/daemon_state_files.rs` (`a_record_naming_a_live_foreign_process_does_not_stop_the_daemon`, `a_record_naming_another_users_process_does_not_stop_the_daemon` on Linux, `unlock_clears_a_record_naming_a_foreign_process`, `unlock_leaves_the_record_of_a_running_daemon`); `process_identity` unit tests (`an_unrelated_child_is_another_program`, `this_process_is_described_and_is_a_codegraph_server`); `lock::owner_tests` |
+| `3f58e343`'s rule for `http stop` | **PORT**, a Rust-only extension | upstream has no HTTP server registry | `codegraph http stop` signals a registered pid only when `process_identity` shows a CodeGraph HTTP server that started when the entry says: on Linux the entry records the server's boot id and start tick and both must match, so a wall clock set since does not count; elsewhere, and for an entry without them, the start must be no more than `START_SLACK` (2 s) after the entry was written; a pid that runs another program, or a CodeGraph process that started later, loses its entry and gets no signal; one the OS says nothing about keeps its entry; `http list` and `http status` leave out entries that are provably not their server (`http_registry::entry_holder`, `running_entries`) | stdout text of `http stop`; a Linux registry entry gains the additive `bootId` and `startTicks` ([`cli.md`](../cli.md#codegraph-http--list-and-stop-detached-http-mcp-servers)) | `daemon_state_files.rs` `http_stop_never_signals_a_process_that_is_not_the_server`; `http_registry` unit tests |
+| `ef05970b` bounded lookup | **PORT** with `3f58e343` (row 33 was `DEFER`) | each OS query has a 5 s budget that `CODEGRAPH_PROCESS_LOOKUP_TIMEOUT_MS`, set only by tests, can raise; a lookup that runs out says nothing, so the holder stays unknown and its lock is kept | `process_identity::describe` runs each lookup on a thread of its own within `LOOKUP_BUDGET` (2 s) and kills a `ps` still running at the deadline; a lookup that says nothing is `HolderKind::Unknown`, which never clears a record or an HTTP entry; only a `test-hooks` build reads `CODEGRAPH_TEST_PROCESS_LOOKUP_MS`, for loaded test machines | none | `process_identity` unit tests `a_lookup_that_runs_out_says_nothing`, `a_dead_pid_is_unknown` and `the_test_hook_names_a_positive_budget` |
+| `96abf099` project gone | **PORT** (row 248) | every 5 s a daemon checks that its project folder and `.codegraph/` exist and that `daemon.pid` exists and names it; once one has stayed gone for 30 s it exits; `CODEGRAPH_DAEMON_ROOT_CHECK_MS` and `CODEGRAPH_DAEMON_ROOT_GRACE_MS` tune it; on its way out it leaves another daemon's registry record alone | `crates/codegraph-daemon/src/self_check.rs` on every lifecycle tick (250 ms): the project and index directories, the record, and on Unix the bound socket by device and inode, each with the 30 s grace (`gone::GONE_GRACE`); a socket path naming another entry ends the daemon at once; the writer slot's `Missing` uses the same grace (`writer_lock::WriterSlotKeeper`); on its way out a daemon whose socket path no longer names its socket removes only its own record | no graph or schema change; new `daemon.log` lines | `daemon_state_files.rs` (Unix: `a_daemon_leaves_once_its_project_is_gone`, `a_daemon_stays_when_its_project_comes_back_within_the_grace`, `a_daemon_whose_socket_is_replaced_leaves_the_replacement_alone`, `a_daemon_leaves_once_its_socket_is_gone_for_the_grace`, `a_daemon_stays_when_its_socket_comes_back_within_the_grace`); `self_check` unit tests |
+| `96abf099` record naming another process | **PORT**, KEEP-RUST shape | upstream counts a `daemon.pid` that names another process as gone | the daemon judges such a record as `daemon_owner` does, off its tick and at most every 2 s: another daemon of the project that answers makes it step aside, and otherwise it publishes its own record over the judged one; a missing record is published again at once and counts as gone only while it cannot be | none | `daemon_state_files.rs` (Unix: `a_daemon_steps_aside_for_another_daemon_its_record_names`, `a_daemon_takes_its_record_back_from_a_process_that_is_no_daemon`); `self_check` unit tests `a_record_naming_another_daemon_makes_this_one_step_aside` and `a_record_naming_a_process_that_is_no_daemon_is_published_over` |
+
+The differences from upstream are deliberate. A daemon that answers its hello
+owns the project whatever its record names, so a record is judged by the OS's
+answer only when no daemon answers. Rust has no public
+`CODEGRAPH_DAEMON_ROOT_CHECK_MS` or `CODEGRAPH_DAEMON_ROOT_GRACE_MS`: the grace
+is fixed at 30 s, and only a `test-hooks` build reads
+`CODEGRAPH_TEST_GONE_GRACE_MS`. The check rides the existing 250 ms lifecycle
+tick instead of a 5 s timer. A record that names another process is not taken
+as proof that the project is gone, because a pull can replace `daemon.pid`;
+the daemon publishes its own again unless another daemon of the project
+answers. Upstream counts a missing `daemon.pid` as gone for Windows, where
+`rd /s /q` removes everything but the open database. Rust publishes a missing
+record again, so there it relies on `writer.pid`: the daemon opens it with
+Rust's default sharing, which allows a delete, and the writer slot's `Missing`
+grace then ends the daemon. That Windows path follows from the open flags and
+is not measured. `codegraph index` already rebuilt past such a record without
+signalling anyone, as row 16 records, and upstream's `daemon stop` advice and
+stale `writer.pid` cases have no Rust counterpart: Rust has no `daemon stop`
+command, and its writer lock is a kernel lock. The checks are described in
+[`architecture.md`](../architecture.md#daemon-and-watch-lifecycle).
+
 ### 2026-12-02 — `ff5e73a5` (#3396) PORTED in a KEEP-RUST shape: a session attaches only to a daemon of its own user
 
 Upstream `ff5e73a5` (#3396) makes an MCP session prove its project daemon

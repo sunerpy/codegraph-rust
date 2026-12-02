@@ -30,6 +30,10 @@ use interprocess::local_socket::traits::Stream as _;
 use interprocess::local_socket::{GenericFilePath, Stream, ToFsName};
 use serde_json::{Value, json};
 
+#[path = "common/process.rs"]
+mod process;
+use process::process_is_gone_or_zombie;
+
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_codegraph"))
 }
@@ -126,20 +130,6 @@ fn poll_for_daemon_pid(socket: &Path, timeout: Duration) -> Option<u32> {
 
 fn kill_pid(pid: u32) {
     let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
-}
-
-fn process_is_gone_or_zombie(pid: u32) -> bool {
-    if !is_process_alive(pid) {
-        return true;
-    }
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .map(|state| state == "Z")
-            .unwrap_or(false),
-        Err(_) => true,
-    }
 }
 
 fn wait_until_gone(pid: u32, timeout: Duration) {

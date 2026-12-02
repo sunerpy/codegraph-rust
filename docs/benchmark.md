@@ -84,6 +84,9 @@ The full pipeline is Linux-oriented because peak-RSS collection and cold-cache
 handling use Linux facilities when available. If the kernel does not allow page
 cache drops, the harness records best-effort userspace eviction; do not label
 that series equivalent to a privileged cold-cache run without the emitted caveat.
+Userspace eviction (`posix_fadvise(POSIX_FADV_DONTNEED)`) only works on Linux:
+elsewhere, such as macOS and Windows, cold runs evict nothing, and the report
+says the OS cache was neither dropped nor evicted.
 
 ## Run
 
