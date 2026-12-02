@@ -172,6 +172,45 @@ async fn assert_header_mismatch(response: reqwest::Response, expected_message: &
     );
 }
 
+/// POSTs `body` byte for byte (it is malformed on purpose, so it cannot go
+/// through `serde_json`) with the headers a real client sends, which pass the
+/// 406 Accept and 415 Content-Type checks. Asserts HTTP 400 with an
+/// `application/json` JSON-RPC reply and returns that reply parsed.
+async fn post_malformed_body(client: &reqwest::Client, url: &str, body: &str) -> Value {
+    let response = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(body.to_owned())
+        .send()
+        .await
+        .expect("http post");
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let text = response.text().await.expect("body");
+    assert_eq!(
+        status, 400,
+        "malformed body {body:?} must get HTTP 400 (got {status}): {text}"
+    );
+    assert!(
+        content_type.starts_with("application/json"),
+        "malformed body {body:?} must get an application/json reply, got {content_type:?}: {text}"
+    );
+    let reply: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("malformed body {body:?} must get a JSON reply ({e}): {text}"));
+    assert_eq!(
+        reply["jsonrpc"],
+        json!("2.0"),
+        "malformed body {body:?} must get a JSON-RPC 2.0 reply: {reply}"
+    );
+    reply
+}
+
 fn initialize_body() -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -501,6 +540,46 @@ fn http_unknown_tool_returns_minus_32602() {
             body["error"]["code"],
             json!(-32602),
             "unknown tool must map to -32602, got {body}"
+        );
+
+        ct.cancel();
+    });
+}
+
+/// A POST whose body is not a JSON-RPC message gets HTTP 400 with a JSON-RPC
+/// error instead of a plain-text 415: `-32700` without an id when the body is
+/// not JSON, `-32600` echoing the id when it is JSON but not a valid message.
+#[test]
+fn http_malformed_body_gets_a_json_rpc_error_with_400() {
+    rt().block_on(async {
+        let project = setup_mini_project();
+        let (url, _addr, ct) = spawn_http_server(project.path().to_path_buf()).await;
+        let client = reqwest::Client::new();
+
+        let parse_error = post_malformed_body(&client, &url, "{").await;
+        assert_eq!(
+            parse_error["error"]["code"],
+            json!(-32700),
+            "a body that is not JSON must get a parse error: {parse_error}"
+        );
+        // rmcp omits the key (MCP 2026-07-28 "Error Responses"); JSON-RPC 2.0
+        // writes null. Both say the request id could not be read.
+        assert!(
+            matches!(parse_error.get("id"), None | Some(Value::Null)),
+            "a parse error cannot carry a request id: {parse_error}"
+        );
+
+        let invalid =
+            post_malformed_body(&client, &url, r#"{"jsonrpc":"1.0","id":7,"method":"ping"}"#).await;
+        assert_eq!(
+            invalid["error"]["code"],
+            json!(-32600),
+            "JSON that is not a JSON-RPC 2.0 message must get an invalid request: {invalid}"
+        );
+        assert_eq!(
+            invalid["id"],
+            json!(7),
+            "an invalid request whose id can be read must echo it: {invalid}"
         );
 
         ct.cancel();
