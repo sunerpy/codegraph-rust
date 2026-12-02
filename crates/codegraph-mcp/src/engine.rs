@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
+use codegraph_core::display::{escape_name, node_name, node_qualified_name};
 use codegraph_core::file_class::{is_generated_file, is_test_file};
 use codegraph_core::node_id::hash_content;
 use codegraph_core::types::{Edge, EdgeKind, FileRecord, Node, NodeKind};
@@ -363,7 +364,7 @@ impl CodeGraphEngine {
         drifted.sort();
         let files = drifted
             .iter()
-            .map(|path| format!("  - {path}"))
+            .map(|path| format!("  - {}", escape_name(path)))
             .collect::<Vec<_>>()
             .join("\n");
         let banner = format!(
@@ -487,7 +488,7 @@ impl CodeGraphEngine {
             "⚠️ CodeGraph cannot answer from this index:".to_string(),
             "These files changed or became unavailable after their last sync:".to_string(),
         ];
-        lines.extend(stale.iter().map(|file| format!("- {file}")));
+        lines.extend(stale.iter().map(|file| format!("- {}", escape_name(file))));
         lines.push("Retry after a successful codegraph sync, or narrow the query.".to_string());
         ToolResult::text(lines.join("\n"))
     }
@@ -505,8 +506,8 @@ impl CodeGraphEngine {
         }
         let mut out = format!("Found {} circular dependencies:\n", cycles.len());
         for cycle in &cycles {
-            let mut chain = cycle.clone();
-            if let Some(first) = cycle.first() {
+            let mut chain: Vec<_> = cycle.iter().map(|file| escape_name(file)).collect();
+            if let Some(first) = chain.first() {
                 chain.push(first.clone());
             }
             out.push_str(&format!("\n  {}", chain.join(" \u{2192} ")));
@@ -687,9 +688,9 @@ impl CodeGraphEngine {
             lines.push(String::new());
             lines.push(format!(
                 "### {} ({}) — {}{}",
-                head.qualified_name,
+                node_qualified_name(head),
                 head.kind.as_str(),
-                head.file_path,
+                escape_name(&head.file_path),
                 location
             ));
             let related = collect(group)?;
@@ -706,9 +707,9 @@ impl CodeGraphEngine {
                 };
                 lines.push(format!(
                     "- {} ({}) - {}{}",
-                    node.name,
+                    node_name(node),
                     node.kind.as_str(),
-                    node.file_path,
+                    escape_name(&node.file_path),
                     location
                 ));
             }
@@ -833,7 +834,11 @@ impl CodeGraphEngine {
             any_dependents |= ordered.iter().any(|node| !roots.contains(node.id.as_str()));
             sections.push(String::new());
             sections.push(format_impact(
-                &format!("{} ({}{line})", head.qualified_name, head.file_path),
+                &format!(
+                    "{} ({}{line})",
+                    node_qualified_name(head),
+                    escape_name(&head.file_path)
+                ),
                 &ordered,
             ));
         }
@@ -985,9 +990,9 @@ impl CodeGraphEngine {
             String::new()
         };
         let lines = [
-            format!("## {} ({})", node.name, node.kind.as_str()),
+            format!("## {} ({})", node_name(node), node.kind.as_str()),
             String::new(),
-            format!("**Location:** {}{}", node.file_path, location),
+            format!("**Location:** {}{}", escape_name(&node.file_path), location),
             String::new(),
             format!("> Source {}", reason.note()),
         ];
@@ -1007,12 +1012,12 @@ impl CodeGraphEngine {
         } else {
             String::new()
         };
+        let path = escape_name(&node.file_path);
         let mut lines = vec![
-            format!("## {} ({})", node.name, node.kind.as_str()),
+            format!("## {} ({})", node_name(node), node.kind.as_str()),
             String::new(),
             format!(
-                "**Location:** {}{} — ⚠ as of the last index sync; the file has changed on disk, so this line may be shifted",
-                node.file_path, location
+                "**Location:** {path}{location} — ⚠ as of the last index sync; the file has changed on disk, so this line may be shifted"
             ),
         ];
         if let Some(signature) = &node.signature {
@@ -1032,8 +1037,7 @@ impl CodeGraphEngine {
             if whole_file_fits {
                 let body = body.unwrap_or_default();
                 lines.push(format!(
-                    "> ⚠ `{}` changed on disk after it was last indexed, so the indexed symbol range is unsafe. Showing the file's full CURRENT source instead (Read-parity — treat it as already Read):",
-                    node.file_path
+                    "> ⚠ `{path}` changed on disk after it was last indexed, so the indexed symbol range is unsafe. Showing the file's full CURRENT source instead (Read-parity — treat it as already Read):"
                 ));
                 lines.push(String::new());
                 lines.push(format!("```{}", node.language.as_str()));
@@ -1044,8 +1048,7 @@ impl CodeGraphEngine {
                 lines.push("```".to_string());
             } else {
                 lines.push(format!(
-                    "> ⚠ `{}` changed on disk after it was last indexed — source omitted because its indexed line ranges are unsafe and the current file exceeds the {}-line whole-file cap. Call codegraph_node with `file: \"{}\"` or Read it directly.",
-                    node.file_path, FILE_MODE_MAX_LINES, node.file_path
+                    "> ⚠ `{path}` changed on disk after it was last indexed — source omitted because its indexed line ranges are unsafe and the current file exceeds the {FILE_MODE_MAX_LINES}-line whole-file cap. Call codegraph_node with `file: \"{path}\"` or Read it directly."
                 ));
             }
         }
@@ -1087,7 +1090,9 @@ impl CodeGraphEngine {
         let fmt = |e: &NodeEdge| -> String {
             let base = format!(
                 "{} ({}:{})",
-                e.node.name, e.node.file_path, e.node.start_line
+                node_name(&e.node),
+                escape_name(&e.node.file_path),
+                e.node.start_line
             );
             match synth_edge_note(&e.edge) {
                 Some(tag) => format!("{base} [{tag}]"),
@@ -1137,9 +1142,9 @@ impl CodeGraphEngine {
             for n in matches {
                 out.push(format!(
                     "- `{}` ({}) — {}:{}",
-                    n.name,
+                    node_name(n),
                     n.kind.as_str(),
-                    n.file_path,
+                    escape_name(&n.file_path),
                     n.start_line
                 ));
             }
@@ -1201,18 +1206,17 @@ impl CodeGraphEngine {
                     String::new(),
                 ];
                 for f in many.iter().take(25) {
-                    out.push(format!("- {f}"));
+                    out.push(format!("- {}", escape_name(f)));
                 }
                 return Ok(ToolResult::text(out.join("\n")));
             }
         };
+        // The path as the text below names it.
+        let shown = escape_name(&file_path);
         // Before either mode: a file outside the project root gets neither its
         // source nor its symbol map.
         if let Some(reason) = self.outside_root(&file_path) {
-            return Ok(ToolResult::text(format!(
-                "**{file_path}** — {}",
-                reason.note()
-            )));
+            return Ok(ToolResult::text(format!("**{shown}** — {}", reason.note())));
         }
 
         // Explicit MCP pagination fields independently win over the suffix.
@@ -1240,7 +1244,7 @@ impl CodeGraphEngine {
             let mut out = vec![
                 format!(
                     "**{}** — {} symbol{}, {}",
-                    file_path,
+                    shown,
                     nodes.len(),
                     plural(nodes.len()),
                     dep_summary
@@ -1266,7 +1270,7 @@ impl CodeGraphEngine {
             None => {
                 let mut out = vec![
                     format!(
-                        "**{file_path}** — could not read from disk (it may have moved since indexing). {dep_summary}"
+                        "**{shown}** — could not read from disk (it may have moved since indexing). {dep_summary}"
                     ),
                     String::new(),
                 ];
@@ -1275,7 +1279,7 @@ impl CodeGraphEngine {
                 }
                 out.push(String::new());
                 out.push(format!(
-                    "> Read `{file_path}` directly for its current content."
+                    "> Read `{shown}` directly for its current content."
                 ));
                 return Ok(ToolResult::text(out.join("\n")));
             }
@@ -1285,7 +1289,7 @@ impl CodeGraphEngine {
         let total = file_lines.len();
         if offset > total {
             return Ok(ToolResult::text(format!(
-                "**{file_path}** has {total} line{} — offset {offset} is past the end. {dep_summary}",
+                "**{shown}** has {total} line{} — offset {offset} is past the end. {dep_summary}",
                 plural(total)
             )));
         }
@@ -1303,7 +1307,7 @@ impl CodeGraphEngine {
         }
 
         let header = format!(
-            "**{file_path}** — {total} lines, {} symbol{} · {dep_summary}",
+            "**{shown}** — {total} lines, {} symbol{} · {dep_summary}",
             nodes.len(),
             plural(nodes.len())
         );
@@ -1439,7 +1443,7 @@ impl CodeGraphEngine {
                     entry
                         .files
                         .iter()
-                        .map(|file| format!("`{file}`"))
+                        .map(|file| format!("`{}`", escape_name(file)))
                         .collect::<Vec<_>>()
                         .join(", ")
                 } else {
@@ -1621,7 +1625,11 @@ impl CodeGraphEngine {
                 excluded_files
                     .iter()
                     .map(|file_path| {
-                        format!("- {file_path}: {}", subgraph.file_node_locations(file_path))
+                        format!(
+                            "- {}: {}",
+                            escape_name(file_path),
+                            subgraph.file_node_locations(file_path)
+                        )
                     })
                     .collect()
             } else {
@@ -1872,8 +1880,8 @@ impl CodeGraphEngine {
                 out.push(format!(
                     "{}. {} ({}:{})",
                     index + 1,
-                    step.node.name,
-                    step.node.file_path,
+                    node_name(&step.node),
+                    escape_name(&step.node.file_path),
                     step.node.start_line
                 ));
             }
@@ -2443,9 +2451,10 @@ impl CodeGraphEngine {
                     let mut text = number_source_lines_at(&file_lines[lo..hi], lo + 1);
                     if hole_end > hi {
                         text.push_str(&format!(
-                            "\n… lines {}-{hole_end} of `{}` elided — codegraph_explore `{file_path}:{}-{hole_end}` returns them",
+                            "\n… lines {}-{hole_end} of `{}` elided — codegraph_explore `{}:{}-{hole_end}` returns them",
                             hi + 1,
                             n.name,
+                            escape_name(file_path),
                             hi + 1
                         ));
                     }
@@ -2492,7 +2501,11 @@ impl CodeGraphEngine {
         } else {
             "skeleton (signatures only — codegraph_explore a name for its full body; do NOT Read)"
         };
-        let header = format!("#### {file_path} — {} · {tag}", names.join(", "));
+        let header = format!(
+            "#### {} — {} · {tag}",
+            escape_name(file_path),
+            names.join(", ")
+        );
         let section_of = |parts: &[(usize, usize, String)], trimmed: usize| -> String {
             let mut body: Vec<&str> = parts.iter().map(|p| p.2.as_str()).collect();
             let dropped = sig_dropped + trimmed;
@@ -2590,6 +2603,7 @@ impl CodeGraphEngine {
         let total_lines = file_lines.len();
         let content = file_lines.join("\n");
         let body = content.trim_end_matches('\n');
+        let shown_path = escape_name(file_path);
 
         // Indexed symbol ranges are unsafe after a disk edit. A drifted file is
         // therefore rendered from line 1 in full or represented by an omission
@@ -2601,7 +2615,7 @@ impl CodeGraphEngine {
                 let numbered = number_source_lines_at(&body.split('\n').collect::<Vec<_>>(), 1);
                 return ExploreFileRender {
                     section: format!(
-                        "#### {file_path} — {names} · ⚠ changed since last index sync; source below is the full current file\n\n```{lang}\n{numbered}\n```\n"
+                        "#### {shown_path} — {names} · ⚠ changed since last index sync; source below is the full current file\n\n```{lang}\n{numbered}\n```\n"
                     ),
                     source_emitted: true,
                     clipped: false,
@@ -2610,7 +2624,7 @@ impl CodeGraphEngine {
             }
             return ExploreFileRender {
                 section: format!(
-                    "#### {file_path} — ⚠ changed on disk after the last index sync — source omitted because indexed line ranges are unsafe and the current file exceeds the {FILE_MODE_MAX_LINES}-line whole-file cap. Read this file directly.\n"
+                    "#### {shown_path} — ⚠ changed on disk after the last index sync — source omitted because indexed line ranges are unsafe and the current file exceeds the {FILE_MODE_MAX_LINES}-line whole-file cap. Read this file directly.\n"
                 ),
                 source_emitted: false,
                 clipped: false,
@@ -2639,7 +2653,7 @@ impl CodeGraphEngine {
             let numbered = number_source_lines_at(&body.split('\n').collect::<Vec<_>>(), 1);
             let names =
                 subgraph.file_header_names_capped(file_path, budget.max_symbols_in_file_header);
-            let section = format!("#### {file_path} — {names}\n\n```{lang}\n{numbered}\n```\n");
+            let section = format!("#### {shown_path} — {names}\n\n```{lang}\n{numbered}\n```\n");
             // The two conditions are ordered AFFORDABILITY FIRST, and that order
             // is normative rather than stylistic.
             //
@@ -2760,12 +2774,14 @@ impl CodeGraphEngine {
                 // bounds valid so a stale index degrades instead of panicking.
                 let start = (n.start_line as usize).clamp(1, total_lines);
                 let end = (n.end_line as usize).clamp(start, total_lines);
+                // The name as the header and gap markers show it.
+                let name = node_name(n);
                 ClusterRange {
                     start,
                     end,
-                    label: format!("{}({})", n.name, n.kind.as_str()),
+                    label: format!("{name}({})", n.kind.as_str()),
                     member: ElidedSymbol {
-                        name: n.name.clone(),
+                        name: name.into_owned(),
                         kind: n.kind.as_str(),
                         start_line: start,
                     },
@@ -3379,7 +3395,7 @@ impl CodeGraphEngine {
             let shown = non_test
                 .iter()
                 .take(DIRECT_CALLER_FILE_CAP)
-                .map(|f| format!("`{f}`"))
+                .map(|f| format!("`{}`", escape_name(f)))
                 .collect::<Vec<_>>()
                 .join(", ");
             let more = if non_test.len() > DIRECT_CALLER_FILE_CAP {
@@ -3396,7 +3412,7 @@ impl CodeGraphEngine {
                 let t = test_files
                     .iter()
                     .take(DIRECT_CALLER_FILE_CAP)
-                    .map(|f| format!("`{f}`"))
+                    .map(|f| format!("`{}`", escape_name(f)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let tmore = if test_files.len() > DIRECT_CALLER_FILE_CAP {
@@ -3410,8 +3426,8 @@ impl CodeGraphEngine {
             };
             entries.push(format!(
                 "- `{}` ({}:{}) — {} caller{}{where_clause}{tests}",
-                root.name,
-                root.file_path,
+                node_name(root),
+                escape_name(&root.file_path),
                 root.start_line,
                 uniq.len(),
                 plural(uniq.len())
@@ -3483,7 +3499,7 @@ impl CodeGraphEngine {
                 let shown = found
                     .iter()
                     .take(TEST_FILE_DISPLAY_CAP)
-                    .map(|file| format!("`{file}`"))
+                    .map(|file| format!("`{}`", escape_name(file)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let more = if found.len() > TEST_FILE_DISPLAY_CAP {
@@ -3513,7 +3529,7 @@ impl CodeGraphEngine {
                 continue;
             }
             let (src, tgt) = match (subgraph.node(&e.source), subgraph.node(&e.target)) {
-                (Some(s), Some(t)) => (s.name.clone(), t.name.clone()),
+                (Some(s), Some(t)) => (node_name(s).into_owned(), node_name(t).into_owned()),
                 _ => continue,
             };
             let kind = e.kind.as_str().to_string();
@@ -3604,7 +3620,7 @@ impl CodeGraphEngine {
                 ("removed", &pending.removed),
             ] {
                 for path in paths {
-                    lines.push(format!("- {label}: {path}"));
+                    lines.push(format!("- {label}: {}", escape_name(path)));
                 }
             }
         }
@@ -3762,7 +3778,10 @@ impl CodeGraphEngine {
         self.sort_generated_last(&mut ranked)?;
         let locations = ranked
             .iter()
-            .map(|n| format!("{} at {}:{}", n.kind.as_str(), n.file_path, n.start_line))
+            .map(|n| {
+                let path = escape_name(&n.file_path);
+                format!("{} at {path}:{}", n.kind.as_str(), n.start_line)
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let note = format!(
@@ -4587,7 +4606,11 @@ impl CodeGraphEngine {
                 };
                 notes.push(format!(
                     "- `{}` ({}:{}) — {}: `{}`{more}",
-                    node.name, node.file_path, m.line, m.label, m.snippet
+                    node_name(node),
+                    escape_name(&node.file_path),
+                    m.line,
+                    m.label,
+                    m.snippet
                 ));
                 if let Some(key) = &m.key
                     && let Some(cand) =
@@ -4737,11 +4760,11 @@ impl CodeGraphEngine {
         let mut rendered: Vec<String> = Vec::new();
         for n in list {
             let mut display = if n.qualified_name.is_empty() {
-                n.name.clone()
+                node_name(n).into_owned()
             } else {
-                n.qualified_name.clone()
+                node_qualified_name(n).into_owned()
             };
-            let mut at = format!("{}:{}", n.file_path, n.start_line);
+            let mut at = format!("{}:{}", escape_name(&n.file_path), n.start_line);
             // Typed-bus convention: the runtime target is the candidate class's
             // Handle/Execute/Consume method (`tools.ts:1814-1822`).
             if key_is_type
@@ -4752,7 +4775,7 @@ impl CodeGraphEngine {
                     .find(|c| c.kind == NodeKind::Method && is_handler_method_name(&c.name))
             {
                 display = format!("{}.{}", n.name, method.name);
-                at = format!("{}:{}", method.file_path, method.start_line);
+                at = format!("{}:{}", escape_name(&method.file_path), method.start_line);
             }
             let mark = if is_named(n) {
                 " ← you named this"
@@ -4915,13 +4938,21 @@ impl CodeGraphEngine {
         if !drifted.is_empty() {
             notices.push(format!(
                 "left out the code of symbols in files that changed since the last index sync: {}; run `codegraph sync` to index them again",
-                drifted.into_iter().collect::<Vec<_>>().join(", ")
+                drifted
+                    .iter()
+                    .map(|path| escape_name(path))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         if !outside.is_empty() {
             notices.push(format!(
                 "{CONTEXT_NOTICE_PREFIX}{}",
-                outside.into_iter().collect::<Vec<_>>().join(", ")
+                outside
+                    .iter()
+                    .map(|path| escape_name(path))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         Ok(BuiltContext { output, notices })
@@ -5240,7 +5271,7 @@ impl ExploreSubgraph {
         in_file.sort_by_key(|n| n.start_line);
         let mut names: Vec<String> = Vec::new();
         for n in in_file {
-            let label = format!("{}({})", n.name, n.kind.as_str());
+            let label = format!("{}({})", node_name(n), n.kind.as_str());
             if !names.contains(&label) {
                 names.push(label);
             }
@@ -5286,7 +5317,7 @@ impl ExploreSubgraph {
         for n in self.nodes.iter().filter(|n| {
             n.file_path == file_path && n.kind != NodeKind::Import && n.kind != NodeKind::Export
         }) {
-            let label = format!("{}({})", n.name, n.kind.as_str());
+            let label = format!("{}({})", node_name(n), n.kind.as_str());
             if !labels.contains(&label) {
                 labels.push(label);
             }
@@ -5294,7 +5325,7 @@ impl ExploreSubgraph {
         let total = labels.len();
         labels.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         let shown = labels.into_iter().take(cap).collect::<Vec<_>>().join(", ");
-        let mut header = format!("#### {file_path} — {shown}");
+        let mut header = format!("#### {} — {shown}", escape_name(file_path));
         if total > cap {
             header.push_str(&format!(", +{} more", total - cap));
         }
@@ -5316,7 +5347,7 @@ impl ExploreSubgraph {
         in_file.sort_by_key(|n| n.start_line);
         let pairs: Vec<String> = in_file
             .iter()
-            .map(|n| format!("{}:{}", n.name, n.start_line))
+            .map(|n| format!("{}:{}", node_name(n), n.start_line))
             .collect();
         cap_header_names(&pairs, POINTER_SYMBOLS)
     }
@@ -5802,11 +5833,12 @@ fn symbols_between_ranges(nodes: &[Node], from_end: usize, to_start: usize) -> V
             continue;
         }
         let start = usize::try_from(node.start_line).unwrap_or(0);
-        if start <= from_end || start >= to_start || out.iter().any(|s| s.name == node.name) {
+        let name = node_name(node);
+        if start <= from_end || start >= to_start || out.iter().any(|s| s.name == name) {
             continue;
         }
         out.push(ElidedSymbol {
-            name: node.name.clone(),
+            name: name.into_owned(),
             kind: node.kind.as_str(),
             start_line: start,
         });
@@ -5823,10 +5855,11 @@ fn format_gap_marker(file_path: &str, elided: &[ElidedSymbol]) -> String {
     if elided.is_empty() {
         return BARE_GAP_MARKER.to_string();
     }
+    let path = escape_name(file_path);
     let shown = elided
         .iter()
         .take(ELIDED_SYMBOL_CAP)
-        .map(|s| format!("{} ({file_path}:{})", s.name, s.start_line))
+        .map(|s| format!("{} ({path}:{})", s.name, s.start_line))
         .collect::<Vec<_>>()
         .join(", ");
     let more = elided.len().saturating_sub(ELIDED_SYMBOL_CAP);
@@ -5912,8 +5945,8 @@ fn format_search_results(nodes: &[Node]) -> String {
         } else {
             String::new()
         };
-        lines.push(format!("### {} ({})", node.name, node.kind.as_str()));
-        lines.push(format!("{}{}", node.file_path, location));
+        lines.push(format!("### {} ({})", node_name(node), node.kind.as_str()));
+        lines.push(format!("{}{}", escape_name(&node.file_path), location));
         if let Some(sig) = &node.signature {
             lines.push(format!("`{sig}`"));
         }
@@ -5933,9 +5966,9 @@ fn format_node_list(title: &str, nodes: &[Node]) -> String {
         };
         lines.push(format!(
             "- {} ({}) - {}{}",
-            node.name,
+            node_name(node),
             node.kind.as_str(),
-            node.file_path,
+            escape_name(&node.file_path),
             location
         ));
     }
@@ -5957,10 +5990,10 @@ fn format_impact(symbol: &str, nodes: &[&Node]) -> String {
         by_file.entry(n.file_path.clone()).or_default().push(n);
     }
     for file in order {
-        lines.push(format!("**{file}:**"));
+        lines.push(format!("**{}:**", escape_name(&file)));
         let list = by_file[&file]
             .iter()
-            .map(|n| format!("{}:{}", n.name, n.start_line))
+            .map(|n| format!("{}:{}", node_name(n), n.start_line))
             .collect::<Vec<_>>()
             .join(", ");
         lines.push(list);
@@ -5977,9 +6010,9 @@ fn format_node_details(node: &Node, code: Option<&str>, outline: Option<&str>) -
         String::new()
     };
     let mut lines = vec![
-        format!("## {} ({})", node.name, node.kind.as_str()),
+        format!("## {} ({})", node_name(node), node.kind.as_str()),
         String::new(),
-        format!("**Location:** {}{}", node.file_path, location),
+        format!("**Location:** {}{}", escape_name(&node.file_path), location),
     ];
     if let Some(sig) = &node.signature {
         lines.push(format!("**Signature:** `{sig}`"));
@@ -5996,7 +6029,7 @@ fn format_node_details(node: &Node, code: Option<&str>, outline: Option<&str>) -
         lines.push(String::new());
         lines.push(format!(
             "> Structural outline only. Read `{}` or call codegraph_node on a specific member for its body.",
-            node.file_path
+            escape_name(&node.file_path)
         ));
     } else if let Some(code) = code {
         let numbered = if node.start_line != 0 {
@@ -6047,12 +6080,12 @@ fn format_files_flat(files: &[FileRecord], include_metadata: bool) -> String {
         if include_metadata {
             lines.push(format!(
                 "- {} ({}, {} symbols)",
-                f.path,
+                escape_name(&f.path),
                 f.language.as_str(),
                 f.node_count
             ));
         } else {
-            lines.push(format!("- {}", f.path));
+            lines.push(format!("- {}", escape_name(&f.path)));
         }
     }
     lines.join("\n")
@@ -6079,9 +6112,13 @@ fn format_files_grouped(files: &[FileRecord], include_metadata: bool) -> String 
         lines.push(format!("### {lang} ({})", lang_files.len()));
         for f in lang_files {
             if include_metadata {
-                lines.push(format!("- {} ({} symbols)", f.path, f.node_count));
+                lines.push(format!(
+                    "- {} ({} symbols)",
+                    escape_name(&f.path),
+                    f.node_count
+                ));
             } else {
-                lines.push(format!("- {}", f.path));
+                lines.push(format!("- {}", escape_name(&f.path)));
             }
         }
         lines.push(String::new());
@@ -6135,7 +6172,7 @@ impl<'a> TreeDir<'a> {
         for (name, dir) in &self.dirs {
             let is_last = i == total - 1;
             let connector = if is_last { "└── " } else { "├── " };
-            lines.push(format!("{prefix}{connector}{name}"));
+            lines.push(format!("{prefix}{connector}{}", escape_name(name)));
             let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
             dir.render(&child_prefix, lines, include_metadata);
             i += 1;
@@ -6148,7 +6185,7 @@ impl<'a> TreeDir<'a> {
             } else {
                 String::new()
             };
-            lines.push(format!("{prefix}{connector}{name}{meta}"));
+            lines.push(format!("{prefix}{connector}{}{meta}", escape_name(name)));
             i += 1;
         }
     }
@@ -6231,7 +6268,7 @@ fn dependents_summary(dependents: &[String]) -> String {
     let shown = dependents
         .iter()
         .take(8)
-        .cloned()
+        .map(|path| escape_name(path))
         .collect::<Vec<_>>()
         .join(", ");
     let more = if dependents.len() > 8 {
@@ -6829,7 +6866,11 @@ fn explore_file_header(
             .then(a.cmp(b))
     });
     let ranked: Vec<String> = counts.into_iter().map(|(name, _)| name).collect();
-    format!("#### {file_path} — {}", cap_header_names(&ranked, cap))
+    format!(
+        "#### {} — {}",
+        escape_name(file_path),
+        cap_header_names(&ranked, cap)
+    )
 }
 
 /// Test/spec/icon/i18n detector for explore's ranking (the hard filter and
@@ -7131,7 +7172,7 @@ fn completeness_notes(
     let shown: Vec<String> = trimmed
         .iter()
         .take(TRIMMED_FILES_NAMED)
-        .map(|(path, _)| format!("`{}`", labels[path]))
+        .map(|(path, _)| format!("`{}`", escape_name(&labels[path])))
         .collect();
     let more = trimmed.len() - shown.len();
     let mut trimmed_list = shown.join(", ");
@@ -7335,7 +7376,7 @@ fn cut_at_section_boundary(
     // "Complete" only while no trimmed section survives the cut (#2077).
     let trimmed = trimmed_files
         .iter()
-        .any(|file| safe.contains(&format!("#### {file} ")));
+        .any(|file| safe.contains(&format!("#### {} ", escape_name(file))));
     (
         format!("{safe}{}", truncation_note(trimmed)),
         kept_prefix_len,
@@ -7345,7 +7386,13 @@ fn cut_at_section_boundary(
 /// The tag a synthesized hop carries in explore's Flow and the node trail,
 /// `dynamic: <summary> @<wiring site>`; `None` for an ordinary static edge.
 fn synth_edge_note(edge: &Edge) -> Option<String> {
-    describe_synthesized_hop(edge).map(|hop| hop.tag())
+    describe_synthesized_hop(edge).map(|mut hop| {
+        // The wiring site is a stored path and a line.
+        if let Some(at) = hop.registered_at.as_mut() {
+            *at = escape_name(at).into_owned();
+        }
+        hop.tag()
+    })
 }
 
 /// Upstream's `MAX_SYNTH_LINKS`: the most lines the dynamic-dispatch links
@@ -7372,9 +7419,13 @@ fn synth_link_line(edge: &Edge, source: &Node, target: &Node) -> String {
     let same = source.name == target.name;
     let name = |node: &Node| {
         if same {
-            follow_up_name(&node.name, node.kind.as_str(), Some(&node.qualified_name))
+            follow_up_name(
+                &node_name(node),
+                node.kind.as_str(),
+                Some(&node.qualified_name),
+            )
         } else {
-            node.name.clone()
+            node_name(node).into_owned()
         }
     };
     let tag = synth_edge_note(edge).unwrap_or_else(|| edge.kind.as_str().to_string());
@@ -16834,5 +16885,93 @@ mod tests {
                 assert!(text.contains(INSIDE_MARKER), "{args}: {text}");
             }
         }
+    }
+
+    /// The helpers behind explore's sections, the file view and the trail
+    /// write a stored path, and a file node's name, with its control
+    /// characters as `\u{XXXX}`; the budget helpers that measure or find a
+    /// section header see the same form.
+    #[test]
+    fn helpers_escape_control_characters_in_stored_paths() {
+        let path = "src/a\nb.ts";
+        let shown = "src/a\\u{000A}b.ts";
+        let file = node("a\nb.ts", path, 1, 4, NodeKind::File);
+        let alpha = node("alpha", path, 1, 3, NodeKind::Function);
+        let sg = subgraph_with(vec![file, alpha.clone()], vec![alpha.id.clone()]);
+        assert_eq!(
+            sg.file_header_names_capped(path, 8),
+            "a\\u{000A}b.ts(file), alpha(function)"
+        );
+        assert_eq!(sg.file_node_locations(path), "a\\u{000A}b.ts:1, alpha:1");
+        let labels = [
+            "a\\u{000A}b.ts(file)".to_string(),
+            "alpha(function)".to_string(),
+        ];
+        let header = explore_file_header(path, &labels, &[], 8);
+        assert!(header.starts_with(&format!("#### {shown} — ")), "{header}");
+        assert!(
+            sg.file_header_len_upper_bound(path, 8) >= header.len(),
+            "the bound covers the escaped header: {header}"
+        );
+
+        let elided = [ElidedSymbol {
+            name: "beta".to_string(),
+            kind: "function",
+            start_line: 9,
+        }];
+        assert_eq!(
+            format_gap_marker(path, &elided),
+            format!("\n\n... (gap: beta ({shown}:9)) ...\n\n")
+        );
+        assert_eq!(
+            dependents_summary(&[path.to_string()]),
+            format!("used by 1 file: {shown}")
+        );
+
+        // A trimmed section kept by the hard ceiling is found under the path
+        // its header shows, so the note does not claim "complete".
+        let output = format!(
+            "{}\n#### {shown} — alpha(function)\nbody\n#### src/z.ts — z\n{}",
+            "x".repeat(120),
+            "y".repeat(200)
+        );
+        let (cut, _) = cut_at_section_boundary(&output, 300, &[path]);
+        assert!(cut.ends_with(truncation_note(true)), "{cut}");
+
+        let record = |path: &str| FileRecord {
+            path: path.to_string(),
+            content_hash: String::new(),
+            language: Language::TypeScript,
+            size: 0,
+            modified_at: 0,
+            indexed_at: 0,
+            node_count: 1,
+            errors: Vec::new(),
+            generated: false,
+        };
+        let tree = format_files_tree(&[record("d\u{1b}[2J/e\u{7f}f.ts")], false);
+        assert!(
+            tree.ends_with("└── d\\u{001B}[2J\n    └── e\\u{007F}f.ts"),
+            "{tree:?}"
+        );
+
+        let edge = Edge {
+            id: None,
+            source: "a".to_string(),
+            target: "b".to_string(),
+            kind: EdgeKind::Calls,
+            metadata: Some(serde_json::json!({
+                "synthesizedBy": "callback",
+                "via": "on",
+                "registeredAt": "src/a\nb.ts:4",
+            })),
+            line: None,
+            col: None,
+            provenance: Some("heuristic".to_string()),
+        };
+        assert_eq!(
+            synth_edge_note(&edge).as_deref(),
+            Some("dynamic: callback via `on` @src/a\\u{000A}b.ts:4")
+        );
     }
 }
