@@ -80,7 +80,9 @@ jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
 # and the tar.gz decoder are features of their own (`github`, `progress-bar`,
 # `compression-tar-gz`), and quick-xml only comes with the `s3` backend. The HTTP
 # client stays reqwest with rustls (no native-tls/OpenSSL). Keep default-features=false.
-self_update = { version = "1.3.1", default-features = false, features = ["reqwest", "rustls", "github", "progress-bar", "archive-tar", "archive-zip", "compression-tar-gz", "compression-zip-deflate"] }
+# `checksums` (sha2) checks the archive against the release's SHA256SUMS and
+# GitHub's asset digest before installing it.
+self_update = { version = "1.3.1", default-features = false, features = ["reqwest", "rustls", "github", "progress-bar", "archive-tar", "archive-zip", "compression-tar-gz", "compression-zip-deflate", "checksums"] }
 
 # Benchmarking
 criterion = "0.8"
