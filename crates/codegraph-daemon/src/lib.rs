@@ -68,6 +68,11 @@ pub use spawn::{
     spawn_detached_daemon_for_project_service, spawn_detached_http,
 };
 use tracing::{debug, info, warn};
+/// The descriptor of this user's daemon pipe, exported for tests whose
+/// stand-in pipe must pass a client's check like this user's daemon.
+#[cfg(all(windows, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use transport::daemon_pipe_descriptor;
 pub use transport::{ConnectError, is_unproven};
 pub use writer_lock::{
     WriterAcquireResult, WriterLockGuard, WriterLockInfo, clear_stale_writer_lock,

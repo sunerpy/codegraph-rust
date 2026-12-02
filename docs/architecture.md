@@ -1290,17 +1290,22 @@ before any byte moves, in `codegraph-daemon`'s `peer` module. A client checks
 the listener: on Unix the effective uid of the peer credentials must equal its
 own (Linux also reports the peer pid; macOS reports only the uid), and on
 Windows the owner SID of the connected pipe must equal the user SID of the
-client's token. A pipe another account owns still passes when the token of the
-process serving it (`GetNamedPipeServerProcessId`) has the client's user SID: a
-daemon of v0.56.2 or earlier creates its pipe with the default descriptor, and
-run elevated it leaves the pipe to the Administrators group. A daemon checks each accepted client the same way, on Windows
-through the token of the client's process, and closes a connection it cannot
-prove without sending its hello; such a connection does not count as the
-daemon's first client. Credentials that cannot be read count as unproven, the
-same as another user's. On Unix the daemon sets its socket to mode `0600` right
-after binding it and gives up that candidate when it cannot. On Windows it
-creates the pipe with a security descriptor whose owner is the daemon's user
-and whose protected DACL allows only that user. The first pipe instance is
+client's token, whichever process serves the pipe. A daemon of v0.56.2 or
+earlier creates its pipe with the default descriptor, so when it runs elevated
+the pipe's owner is the Administrators group. Until that daemon exits, a session
+counts its rendezvous as another user's, unproven as described below: the
+session does not replace the daemon, removes nothing, and serves in-process. A
+daemon checks each accepted client the same way, on Windows through the token of
+the client's process, and closes a connection it cannot prove without sending
+its hello; such a connection does not count as the daemon's first client.
+Credentials that cannot be read count as unproven, the same as another user's.
+On Unix the daemon sets its socket to mode `0600` right after binding it and
+gives up that candidate when it cannot. On Windows it creates the pipe with a
+security descriptor whose owner is the daemon's user and whose protected DACL
+allows only that user. That DACL is what keeps other users away from a Windows
+daemon. The daemon's check of a client's token is a second check, because the
+client process id a pipe records names the process that opened the connection,
+which need not be the one using it. The first pipe instance is
 created exclusively (`FILE_FLAG_FIRST_PIPE_INSTANCE`), so a name another process
 holds makes the daemon's bind fail instead of sharing the name. A Windows client
 opens the pipe itself (`CreateFileW` with `SECURITY_SQOS_PRESENT |

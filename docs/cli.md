@@ -1219,9 +1219,13 @@ prerelease or an unknown version is never stopped, so two installs cannot take
 turns replacing each other's daemon. Neither is one that does not answer the
 drain request. In those cases the session serves reads without auto-sync and
 says so on stderr (`Serving reads in-process without auto-sync: …`); the daemon
-keeps the writer slot. Independently, every daemon checks its own executable
-every `CODEGRAPH_DAEMON_INSTALL_CHECK_MS` and drains and exits once the file is
-replaced or removed, so the next session starts one from the current install.
+keeps the writer slot. On Windows a daemon of v0.56.2 or earlier that runs
+elevated is not replaced either: its pipe belongs to the Administrators group,
+so until that daemon exits a session cannot prove it runs as the session's user
+and serves in-process, as described above. Independently, every daemon checks
+its own executable every `CODEGRAPH_DAEMON_INSTALL_CHECK_MS` and drains and
+exits once the file is replaced or removed, so the next session starts one from
+the current install.
 A cold-start session whose own install changed stops starting daemons, keeps
 serving reads, and asks on stderr to be restarted.
 

@@ -12,7 +12,10 @@
 //! process at the rendezvous as another user's, and `foreign-client` makes a
 //! daemon treat every connecting client as another user's. A stand-in at the
 //! project's rendezvous plays the other user's process; its record names this
-//! test process, so the session takes the warm proxy path to it.
+//! test process, so the session takes the warm proxy path to it. On Windows
+//! its pipe has the descriptor this user's daemon gives its pipe, so on an
+//! elevated runner too the operating system shows it running as this user and
+//! only the hook makes it another user's.
 //!
 //! - a session sends nothing to a rendezvous of another user and answers
 //!   itself;
@@ -227,9 +230,21 @@ impl StandIn {
         let socket = codegraph_daemon::daemon_socket_path(project).unwrap();
         // The stand-in removes its socket itself, and only while it still
         // listens: after a drain the path is the next daemon's.
-        let listener = ListenerOptions::new()
+        let options = ListenerOptions::new()
             .name(rendezvous_name(&socket))
-            .reclaim_name(false)
+            .reclaim_name(false);
+        // The descriptor of this user's daemon pipe, owner this user. Without
+        // one an elevated run leaves the pipe to the Administrators group, and
+        // a session refuses it for its owner instead of for the test hook.
+        #[cfg(windows)]
+        let options = {
+            use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
+            options.security_descriptor(
+                codegraph_daemon::daemon_pipe_descriptor()
+                    .expect("the descriptor of this user's daemon pipe"),
+            )
+        };
+        let listener = options
             .create_sync()
             .expect("bind the stand-in at the project's rendezvous");
         listener

@@ -273,7 +273,7 @@ pub fn bind(rendezvous: &Rendezvous) -> io::Result<Listener> {
 /// descriptor that only this user passes: owner this user, and a protected DACL
 /// with one entry allowing this user. The owner is named because a process
 /// with elevated rights would otherwise give the pipe to the Administrators
-/// group.
+/// group, and a client refuses a pipe another account owns.
 fn listener_options(rendezvous: &Rendezvous) -> io::Result<ListenerOptions<'_>> {
     let options = ListenerOptions::new().name(rendezvous.name()?);
     #[cfg(windows)]
@@ -296,6 +296,15 @@ fn this_user_only() -> io::Result<interprocess::os::windows::security_descriptor
     let sddl = widestring::U16CString::from_str(this_user_only_sddl(&peer::this_user_sid()?))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&sddl)
+}
+
+/// The descriptor a daemon of this user gives its pipe, for a test's stand-in
+/// that a client should check as it checks this user's daemon. Only in a
+/// `test-hooks` build.
+#[cfg(all(windows, feature = "test-hooks"))]
+pub fn daemon_pipe_descriptor()
+-> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    this_user_only()
 }
 
 /// Give the socket just bound at `rendezvous` to this user alone (0600). Until
