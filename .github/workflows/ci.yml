@@ -211,7 +211,8 @@ jobs:
   # FSEvents is the one native-recursive watcher backend no other job runs:
   # Linux uses inotify and Windows ReadDirectoryChangesW. This job runs the
   # symlink-following scan and watcher tests on macOS (#770), and the burst
-  # that may drop or coalesce events (#1397).
+  # that may drop or coalesce events (#1397). It also runs the daemon crate's
+  # tests, which no other job runs on macOS.
   macos-watcher:
     name: macOS Watcher
     needs: workspace-version
@@ -249,6 +250,12 @@ jobs:
 
       - name: Run the event-loss convergence test
         run: cargo test -p codegraph-watch --locked --test event_loss
+
+      # The daemon crate on macOS: its Unix sockets with a 104-byte address
+      # limit, peer credentials from LOCAL_PEERCRED, and process checks
+      # without /proc.
+      - name: Run the daemon tests
+        run: cargo test -p codegraph-daemon --locked
 
   ui:
     name: UI
