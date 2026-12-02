@@ -3,3 +3,4 @@
 //! test files are modules of a few targets instead of one binary each.
 
 mod daemon_identity;
+mod daemon_state_files;
