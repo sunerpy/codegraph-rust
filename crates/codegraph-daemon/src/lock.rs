@@ -821,6 +821,19 @@ mod tests {
         base.canonicalize().unwrap()
     }
 
+    /// A project under `/tmp/cgk-<pid>-<seq>`, for a test whose socket must
+    /// fit a Unix socket address wherever the temporary directory is: macOS
+    /// allows 104 bytes and puts it under `/var/folders/...`.
+    #[cfg(unix)]
+    fn short_base() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = Path::new("/tmp").join(format!("cgk-{}-{seq}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base.canonicalize().unwrap()
+    }
+
     fn pid_path_of(base: &Path) -> PathBuf {
         daemon_pid_path(base).expect("resolve the v2 rendezvous pid path")
     }
@@ -978,6 +991,10 @@ mod tests {
 
     #[test]
     fn recorded_socket_path_reads_the_recorded_socket_from_the_lock() {
+        // Both Unix candidates must fit a socket address.
+        #[cfg(unix)]
+        let base = short_base();
+        #[cfg(not(unix))]
         let base = temp_base("recorded-present");
         let AcquireResult::Acquired { pid_path, .. } =
             try_acquire_daemon_lock(&base).expect("acquire")
@@ -1524,7 +1541,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_heal_unlinks_nothing_for_a_path_that_is_not_a_candidate() {
-        let base = temp_base("heal-elsewhere");
+        let base = short_base();
         create_rendezvous_dir(&base);
         let pid_path = pid_path_of(&base);
         let elsewhere = base.join("elsewhere.sock");

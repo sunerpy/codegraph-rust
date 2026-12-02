@@ -97,17 +97,17 @@ fn render_methodology(out: &mut String, report: &PipelineReport) {
     } else if report.meta.cold_cache_evicted_userspace {
         "`/proc/sys/vm/drop_caches` is not writable in this container, so each cold run instead \
 performs **best-effort userspace page-cache eviction** (`posix_fadvise(POSIX_FADV_DONTNEED)` over \
-the corpus + index dir after `fsync`), which drops clean file pages without root. This \
+the corpus + index dir after `fsync`; Linux only), which drops clean file pages without root. This \
 approximates a cold OS cache far better than doing nothing, though it cannot evict pages pinned \
 by other processes or dirty pages not yet synced. \"Cold\" also clears the index DB before each \
 run. The residual warmth is symmetric across both implementations, so relative speedups are \
 unaffected."
     } else {
-        "OS page cache was **NOT** dropped — `/proc/sys/vm/drop_caches` is not writable in this \
-container. \"Cold\" here means **cold index state** (the index DB is cleared before each cold \
-run), not cold OS cache. This is the honest limitation of an unprivileged container; warm and \
-cold are still distinct because cold rebuilds the entire graph from scratch while warm reuses \
-the existing index DB."
+        "OS page cache was **NOT** dropped or evicted — `/proc/sys/vm/drop_caches` is not writable \
+here, and userspace eviction (`posix_fadvise`) only works on Linux. \"Cold\" here means **cold \
+index state** (the index DB is cleared before each cold run), not cold OS cache. Warm and cold \
+are still distinct because cold rebuilds the entire graph from scratch while warm reuses the \
+existing index DB."
     };
     let _ = writeln!(out, "- **Cold cache:** {cold_note}");
     let _ = writeln!(

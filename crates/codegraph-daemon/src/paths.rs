@@ -151,6 +151,28 @@ mod tests {
         path.canonicalize().unwrap()
     }
 
+    /// A project under `/tmp/cgp-<pid>-<seq>`, short enough on every Unix for
+    /// the in-root socket to fit the POSIX limit whatever `TMPDIR` is (macOS
+    /// runners have a long one, and canonicalize `/tmp` to `/private/tmp`).
+    /// Fails with the path when it still does not fit.
+    #[cfg(unix)]
+    fn short_project() -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = Path::new("/tmp").join(format!("cgp-{}-{seq}", std::process::id()));
+        // A directory left by an earlier process that had the same pid.
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let project = path.canonicalize().unwrap();
+        let socket = index_paths(&project).unwrap().daemon_socket();
+        assert!(
+            socket.as_os_str().len() <= POSIX_SOCKET_PATH_LIMIT,
+            "precondition: the in-root socket fits {POSIX_SOCKET_PATH_LIMIT} bytes: {}",
+            socket.display()
+        );
+        project
+    }
+
     #[test]
     fn rendezvous_paths_come_from_the_resolved_current_root() {
         let project = temp_project("current-root");
@@ -193,7 +215,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn socket_path_uses_the_current_root_for_short_paths() {
-        let project = temp_project("short");
+        let project = short_project();
         let paths = index_paths(&project).unwrap();
         assert_eq!(daemon_socket_path(&project).unwrap(), paths.daemon_socket());
         let _ = std::fs::remove_dir_all(&project);
@@ -202,7 +224,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn candidate_chain_starts_with_the_in_root_socket_then_tmpdir() {
-        let project = temp_project("chain");
+        let project = short_project();
         let paths = index_paths(&project).unwrap();
         let candidates = daemon_socket_candidates(&project).unwrap();
         assert_eq!(candidates.len(), 2);

@@ -2862,8 +2862,8 @@ fn rust_cargo_drive_letter_directory_source_leaves() {
     );
 }
 
-// PR-S1 (OD-C12): Unix-only cases outside the matrix, since only there can
-// a name hold a `\`; the `/proc` link is Linux's. Each sync must equal a fresh
+// Unix-only cases outside the matrix (#363), since only there can a name
+// hold a `\`; the `/proc` link is Linux's. Each sync must equal a fresh
 // index, and no index may hold the name.
 macro_rules! literal_cases {
     ($($(#[$attr:meta])* $name:ident,)*) => {

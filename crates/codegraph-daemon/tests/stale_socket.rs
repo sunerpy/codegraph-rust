@@ -21,8 +21,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use codegraph_core::IndexPaths;
 use codegraph_daemon::{
     DaemonLockInfo, attach_to_daemon, clear_stale_daemon_socket, daemon_pid_path,
     daemon_socket_candidates, daemon_socket_path, encode_lock_info, recorded_socket_path,
@@ -170,7 +172,7 @@ fn clear_stale_daemon_socket_preserves_live_pid_lock() {
 ///     helper reads `recorded_socket_path` rather than recomputing.
 #[test]
 fn clear_stale_daemon_socket_removes_recorded_fallback_socket() {
-    let project = temp_project("self-heal-recorded");
+    let project = short_project();
     let pid_path = pid_path_of(&project);
     // Record a DIFFERENT socket than the default: the project's own tmpdir
     // candidate, which production falls back to when the in-root socket cannot
@@ -228,6 +230,34 @@ fn temp_project(name: &str) -> PathBuf {
     let pid_path = pid_path_of(&path);
     fs::create_dir_all(pid_path.parent().expect("rendezvous dir"))
         .expect("create the v2 rendezvous dir");
+    path
+}
+
+/// A project like [`temp_project`] but under `/tmp/cgs-<pid>-<seq>`, short
+/// enough on every Unix for the in-root socket to be a candidate whatever
+/// `TMPDIR` is (macOS runners have a long one, and canonicalize `/tmp` to
+/// `/private/tmp`). Fails with the path when the in-root socket is still not the
+/// chosen identity.
+fn short_project() -> PathBuf {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = Path::new("/tmp").join(format!("cgs-{}-{seq}", process::id()));
+    // A directory left by an earlier process that had the same pid.
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).expect("create project");
+    let path = path.canonicalize().expect("canonicalize project");
+    let pid_path = pid_path_of(&path);
+    let rendezvous = pid_path.parent().expect("rendezvous dir");
+    fs::create_dir_all(rendezvous).expect("create the v2 rendezvous dir");
+    let in_root = IndexPaths::resolve(&path, None)
+        .expect("resolve index paths")
+        .daemon_socket();
+    assert_eq!(
+        socket_path_of(&path),
+        in_root,
+        "precondition: the in-root socket fits the POSIX limit: {}",
+        in_root.display()
+    );
     path
 }
 

@@ -1374,20 +1374,39 @@ fn current_with_committed_wal_fails_closed_without_ignoring_or_mutating_sidecars
 /// from that rendering names a file that does not exist. Windows is excluded
 /// from these fixtures because its paths are UTF-16 and the byte-oriented
 /// `OsString` constructors used here (`std::os::unix::ffi`) do not exist there.
+///
+/// Returns `None`, after printing why, only where the filesystem itself refuses
+/// the name: APFS on macOS rejects a non-UTF-8 file name with `EILSEQ`, so no
+/// project can live under such a path there and the caller skips. Every other
+/// creation failure still panics, so Linux runs these tests exactly as before.
 #[cfg(unix)]
-fn non_utf8_project(outer: &TempProject, label: &str) -> TempProject {
+fn non_utf8_project(outer: &TempProject, label: &str) -> Option<TempProject> {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
     let mut name = OsString::from_vec(format!("{label}-").into_bytes());
     name.push(OsString::from_vec(vec![0x80, 0xff]));
     let path = outer.0.join(name);
-    std::fs::create_dir(&path)
-        .unwrap_or_else(|error| panic!("create non-UTF-8 project {}: {error}", path.display()));
-    TempProject(
-        path.canonicalize()
-            .unwrap_or_else(|error| panic!("canonicalize non-UTF-8 project: {error}")),
-    )
+    if let Err(error) = std::fs::create_dir(&path) {
+        if filesystem_rejects_non_utf8_names(&error) {
+            eprintln!(
+                "skipped: the filesystem refuses non-UTF-8 name {}: {error}",
+                path.display()
+            );
+            return None;
+        }
+        panic!("create non-UTF-8 project {}: {error}", path.display());
+    }
+    Some(TempProject(path.canonicalize().unwrap_or_else(|error| {
+        panic!("canonicalize non-UTF-8 project: {error}")
+    })))
+}
+
+/// `EILSEQ` (92 on Apple platforms, `<sys/errno.h>`) is how APFS refuses a
+/// file name that is not valid UTF-8. Only Apple targets treat it as a skip.
+#[cfg(unix)]
+fn filesystem_rejects_non_utf8_names(error: &std::io::Error) -> bool {
+    cfg!(target_vendor = "apple") && error.raw_os_error() == Some(92)
 }
 
 /// The path a LOSSY `Path::display()` round-trip would name. On a non-UTF-8
@@ -1416,7 +1435,9 @@ fn probe_row_is_folded_into_main_file(paths: &IndexPaths) -> bool {
 #[test]
 fn non_utf8_current_with_committed_wal_fails_closed() {
     let outer = TempProject::new("non-utf8-wal-gate");
-    let project = non_utf8_project(&outer, "proj");
+    let Some(project) = non_utf8_project(&outer, "proj") else {
+        return;
+    };
     let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
     run_crashed_current_writer(project.path());
 
@@ -1463,7 +1484,9 @@ fn non_utf8_current_with_committed_wal_fails_closed() {
 #[test]
 fn non_utf8_dead_owner_wal_is_folded_and_then_readable() {
     let outer = TempProject::new("non-utf8-wal-recovery");
-    let project = non_utf8_project(&outer, "proj");
+    let Some(project) = non_utf8_project(&outer, "proj") else {
+        return;
+    };
     let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
     run_crashed_current_writer(project.path());
 
@@ -1523,7 +1546,9 @@ fn non_utf8_dead_owner_wal_is_folded_and_then_readable() {
 #[test]
 fn non_utf8_recovery_never_touches_the_lossy_lookalike_sidecars() {
     let outer = TempProject::new("non-utf8-lookalike");
-    let project = non_utf8_project(&outer, "proj");
+    let Some(project) = non_utf8_project(&outer, "proj") else {
+        return;
+    };
     let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
     run_crashed_current_writer(project.path());
 
@@ -1571,7 +1596,9 @@ fn non_utf8_recovery_never_touches_the_lossy_lookalike_sidecars() {
 fn missing_state_with_non_utf8_database_sidecar_fails_closed() {
     for suffix in ["-wal", "-shm"] {
         let outer = TempProject::new("non-utf8-missing-artifact");
-        let project = non_utf8_project(&outer, "proj");
+        let Some(project) = non_utf8_project(&outer, "proj") else {
+            return;
+        };
         let paths = project.paths();
         drop(create_namespace(&paths));
         let artifact = sqlite_sidecar(&paths.current_db(), suffix);

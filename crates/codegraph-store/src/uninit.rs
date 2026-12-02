@@ -550,7 +550,19 @@ mod tests {
 
         let outer = TempProject::new("non-utf8-sidecar");
         let project_path = outer.0.join(OsString::from_vec(b"project-\xff".to_vec()));
-        std::fs::create_dir(&project_path).expect("create non-UTF-8 project");
+        if let Err(error) = std::fs::create_dir(&project_path) {
+            // APFS refuses a non-UTF-8 file name with EILSEQ (92 on Apple
+            // platforms), so no namespace can live under such a path there.
+            // Every other failure, and every failure on other targets, panics.
+            if cfg!(target_vendor = "apple") && error.raw_os_error() == Some(92) {
+                eprintln!(
+                    "skipped: the filesystem refuses non-UTF-8 name {}: {error}",
+                    project_path.display()
+                );
+                return;
+            }
+            panic!("create non-UTF-8 project: {error}");
+        }
         let project = TempProject(project_path.canonicalize().expect("canonicalize project"));
         let paths = project.paths();
         stage_building_with_all_residue(&paths);
