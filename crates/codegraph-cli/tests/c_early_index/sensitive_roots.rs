@@ -7,8 +7,9 @@
 //! elsewhere, the way an earlier release could have built them, so they exist
 //! when the commands under test run with the private `HOME`.
 //!
-//! - a tool call whose `projectPath` names such a folder, or a link to one, is
-//!   refused and serves nothing from it, with or without the shared daemon;
+//! - a tool call whose `projectPath` names such a folder, a link to one, or on
+//!   Windows its `\??\` spelling, is refused and serves nothing from it,
+//!   with or without the shared daemon;
 //! - a session started in such a folder serves nothing from it, takes no writer
 //!   slot there and starts no daemon for it;
 //! - a folder above `HOME`, as a session's folder or as a `projectPath`, still
@@ -24,7 +25,7 @@
 //!   and ordinary projects below `HOME` or in the temporary directory are
 //!   served as before;
 //! - on Windows, a UNC `projectPath`, `init` or `index` path is refused as a
-//!   network path.
+//!   network path, and so is a `projectPath` naming the share as `\??\UNC\…`.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -507,6 +508,45 @@ fn linked_targets(_fixture: &Fixture) -> Vec<Target> {
     Vec::new()
 }
 
+/// On Windows, the same folders in the NT namespace (`\??\C:\…`): Win32 opens
+/// such a path as it is, while `Path` finds no prefix in it.
+#[cfg(windows)]
+fn nt_targets(fixture: &Fixture) -> Vec<Target> {
+    vec![
+        Target {
+            path: nt_spelling(&fixture.config()),
+            symbol: CONFIG_SYMBOL,
+            token: CONFIG_TOKEN,
+            linked: false,
+        },
+        Target {
+            path: nt_spelling(&fixture.tool()),
+            symbol: TOOL_SYMBOL,
+            token: TOOL_TOKEN,
+            linked: false,
+        },
+        Target {
+            path: nt_spelling(&fixture.ssh()),
+            symbol: SSH_SYMBOL,
+            token: SSH_TOKEN,
+            linked: false,
+        },
+    ]
+}
+
+#[cfg(not(windows))]
+fn nt_targets(_fixture: &Fixture) -> Vec<Target> {
+    Vec::new()
+}
+
+/// `path` behind the `\??\` prefix.
+#[cfg(windows)]
+fn nt_spelling(path: &Path) -> PathBuf {
+    let mut spelled = std::ffi::OsString::from(r"\??\");
+    spelled.push(path.as_os_str());
+    PathBuf::from(spelled)
+}
+
 /// What is wrong with the reply to a tool call whose `projectPath` is
 /// `target`, if anything.
 fn refusal_problem(reply: Option<&Value>, target: &Target, stderr: &str) -> Option<String> {
@@ -554,6 +594,7 @@ fn a_project_path_in_a_sensitive_folder_is_refused() {
         },
     ];
     targets.extend(linked_targets(&fixture));
+    targets.extend(nt_targets(&fixture));
 
     let mut problems = Vec::new();
     // Direct first: a daemon the default session starts would still hold the
@@ -1220,14 +1261,19 @@ fn ordinary_projects_below_home_and_in_the_temporary_directory_are_served() {
 fn a_unc_path_is_refused_as_a_network_path() {
     // The share need not exist: the refusal comes from the path's shape.
     const UNC: &str = r"\\127.0.0.1\cg-no-such-share\cg-unc-probe";
+    // The same share in the NT namespace, where `Path` finds no prefix.
+    const NT_UNC: &str = r"\??\UNC\127.0.0.1\cg-no-such-share\cg-unc-probe";
     const NETWORK_REFUSAL: &str = "Refusing to operate on a network or device path";
     let fixture = Fixture::new("unc");
     let mut session = Session::start(fixture.serve(&fixture.plain(), true), fixture.log("unc"));
     session.initialize(json!({}), &[]);
-    let reply = session.call(
-        "codegraph_search",
-        json!({ "query": "probe", "projectPath": UNC }),
-    );
+    let replies = [UNC, NT_UNC].map(|path| {
+        let reply = session.call(
+            "codegraph_search",
+            json!({ "query": "probe", "projectPath": path }),
+        );
+        (path, reply)
+    });
     let stderr = session.stderr_text();
     session.close();
     let lifecycle = ["init", "index"].map(|command| {
@@ -1240,13 +1286,15 @@ fn a_unc_path_is_refused_as_a_network_path() {
     });
 
     let mut problems = Vec::new();
-    match &reply {
-        Some(reply)
-            if is_error(reply)
-                && reply_text(reply).contains(NETWORK_REFUSAL)
-                && !reply_text(reply).contains("codegraph init") => {}
-        Some(reply) => problems.push(format!("projectPath {UNC}: not the refusal:\n{reply}")),
-        None => problems.push(format!("projectPath {UNC}: no answer; stderr:\n{stderr}")),
+    for (path, reply) in &replies {
+        match reply {
+            Some(reply)
+                if is_error(reply)
+                    && reply_text(reply).contains(NETWORK_REFUSAL)
+                    && !reply_text(reply).contains("codegraph init") => {}
+            Some(reply) => problems.push(format!("projectPath {path}: not the refusal:\n{reply}")),
+            None => problems.push(format!("projectPath {path}: no answer; stderr:\n{stderr}")),
+        }
     }
     for (command, output) in &lifecycle {
         if output.status.code() != Some(1)
