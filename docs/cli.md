@@ -1205,8 +1205,9 @@ refuses to start when that upgrade fails or the index is otherwise not current,
 logging the reason to `.codegraph/daemon.log`.
 
 A daemon keeps running the code it started with, so after an upgrade the
-project's daemon can be an older build than the session that finds it. A
-session that meets a daemon of another build reads the version from the
+project's daemon can be an older build than the session that finds it. A stdio
+session that finds a daemon of another build already running for the project it
+resolved at startup reads the version from the
 daemon's hello and replaces it only when it is an older plain `X.Y.Z` release,
 or of the session's own version with a hello that names no project (it predates
 the project check: v0.56.2 and earlier, or an unreleased build that still

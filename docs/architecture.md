@@ -1319,8 +1319,12 @@ attaches only when that identity equals the one the client computes for its
 project; a hello of another version goes to the replacement rules above
 unchanged. So does a hello of the client's own version and protocol without
 `projectIdentity`: its daemon predates the field (v0.56.2 and earlier, or an
-unreleased build that still reports their version) and is replaced as an older
-release. A rendezvous that fails either check is unproven. The client sends it
+unreleased build that still reports their version) and counts as an older
+release. Only a stdio session that finds such a daemon already running for the
+project it resolved at startup replaces it; while a daemon of another build
+keeps the project, an explicit `projectPath` call for that project fails
+([`mcp.md`](mcp.md#daemon--live-watch)). A rendezvous that fails either check
+is unproven. The client sends it
 nothing more, never removes it or its record, and does not retry the attach. A
 session then serves in-process: with the writer slot free it takes the slot and
 runs the watcher and catch-up itself; with the slot taken, most likely by this

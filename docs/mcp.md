@@ -606,8 +606,10 @@ A session attaches only to a daemon it can prove: one that runs as the same
 operating-system user, read from the connection's peer credentials (on Windows
 the pipe's owner, or the user of the process serving a pipe another account
 owns), and whose hello names this project's identity. A daemon of the session's
-own version whose hello names no project predates that check and is replaced
-like an older release. A daemon in
+own version whose hello names no project predates that check and counts as an
+older release. Only a stdio session that finds such a daemon already running for
+the project it resolved at startup replaces it; an explicit `projectPath` call
+leaves it running (see below). A daemon in
 turn serves only clients of its own user. When the process at the project's
 rendezvous is not proven, the session sends it nothing, leaves the rendezvous
 and its record in place, neither polls it nor starts a daemon to compete for
@@ -719,7 +721,12 @@ catches up again instead of answering without live synchronization. When the
 rendezvous of an explicit project is not proven (see above), its calls are
 answered directly without live services for the rest of the session (on
 Streamable HTTP, until the server exits), and no daemon is started or attached
-for that project again in the meantime. This never
+for that project again in the meantime. When an explicit project's daemon is
+another build (another version or protocol, or the server's own version with a
+hello that names no project), it is neither attached nor replaced: until that
+daemon exits, every call with that `projectPath` returns the `isError` result
+`Failed to prepare live synchronization for <project>: shared daemon at <rendezvous> has an incompatible version/protocol: <hello>`
+instead of its answer. This never
 creates an index, selects a default, or eagerly watches all discovered
 children. `CODEGRAPH_NO_DAEMON=1` explicitly opts out of this lazy daemon-backed
 lifecycle; `--no-watch` still permits the first catch-up but disables later
