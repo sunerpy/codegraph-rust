@@ -49,9 +49,9 @@ A database whose `schema_versions` records a version above this binary's was
 written by a newer codegraph, and this binary neither reads, writes nor replaces
 it. Reads, `status`, a sync, an MCP session, a daemon, `init` and `index --force`
 refuse it before they change a byte, and a sync and a starting daemon refuse it
-before they run git or read a file of the project, even where the index is
-outdated or its database [replaced](#database-binding), which they would
-otherwise rebuild. The check sees what the database's next
+before they run git or scan the project, even where the index is outdated or
+its database [replaced](#database-binding), which they would otherwise
+rebuild. The check sees what the database's next
 opener would see, including a version that is only in an un-checkpointed
 write-ahead log: where a log may exist, the main file and the log's committed
 frames are read into memory and checked there, as SQLite's recovery would apply
@@ -883,8 +883,9 @@ same way before it serves, and a daemon whose rebuild fails does not start.
 One that records a newer schema is not reported as replaced: the rebuild would
 refuse it, so every open that checks the schema refuses it as a newer
 codegraph's database, as
-[Initialization and migration](#initialization-and-migration) describes.
-`uninit --force` discards any replaced database.
+[Initialization and migration](#initialization-and-migration) describes. One
+whose schema version cannot be read is still reported as replaced, and every
+rebuild refuses it as well. `uninit --force` discards any replaced database.
 
 A `current` slot that names no binding is served without the comparison. The
 first sync that opens it, whichever process runs it, binds it under the sync's
@@ -907,7 +908,9 @@ after the publication. An index that then loses its bound slot has no state
 slot left: reads and a sync refuse its database, `status` reports it as
 `missing`, and each names `codegraph init`, which rebuilds the index. A crash
 between the publication and the removal leaves both slots, and the next sync
-removes the unbound one before its first change.
+removes the unbound one before its first change. Any other slot beside a bound
+one is kept, such as the `building` slot a full index leaves: no such slot
+would serve a database unchecked if it became authoritative.
 
 Binding trusts the database the index holds when it binds: a database that
 replaced an unbound index's own before that first sync is bound as the

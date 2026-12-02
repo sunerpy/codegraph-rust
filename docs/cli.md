@@ -1168,13 +1168,12 @@ closes. A live or contended owner is never folded underneath
 A current index's state slot names the database it published, and a database
 that is not that one is `replaced`: it records another binding or none, or it
 has lost its extraction stamp. A database without the `project_metadata` table
-that holds both, such as another tool's SQLite file, has neither. An index
-whose slot names no binding yet, such as one an older release built, is served
-and bound by its first sync
-([`data-model.md`](data-model.md#database-binding)). `status --json` reports a
-replaced database with `extractionStatus: "replaced"` and
-`initialized: false`, and `extractionStatusDetail` gives the reason and the
-command that rebuilds the index:
+that holds both, such as another tool's SQLite file, has neither, so its reason
+is that it records no binding, or that it has lost its extraction stamp when
+the slot names no binding. `status --json` reports a replaced database with
+`extractionStatus: "replaced"` and `initialized: false`, and
+`extractionStatusDetail` gives the reason and the command that rebuilds the
+index:
 
 ```text
 the database is not the one this index published (its binding differs); run `codegraph sync /path/to/project` to rebuild it from the project's files
@@ -1208,7 +1207,17 @@ that rebuild finishes, a tool call may answer with the refusal, wait for the
 rebuild, or fail; a later call succeeds once it is done. A daemon whose rebuild
 fails does not start and logs why to `.codegraph/daemon.log`, and tool calls
 are still refused. `codegraph index` and `codegraph init` rebuild it as well,
-and `uninit --force` discards it.
+and `uninit --force` discards it. Each of these rebuilds refuses a replaced
+database whose schema version cannot be read and changes nothing; only
+`uninit --force` removes that one, and `codegraph init` then rebuilds the index.
+
+An index whose slot names no binding yet, such as one an older release built,
+is served without the comparison, and its first sync binds it
+([`data-model.md`](data-model.md#database-binding)). That sync writes the bound
+slot over the index's other state slot and then removes the unbound one, which
+leaves the bound slot as the only one. An index that then loses that slot has
+none left: `status` reports it as `missing`, reads and `sync` refuse it, and
+each names `codegraph init`, which rebuilds the index.
 
 ---
 
@@ -1871,9 +1880,10 @@ with this binary's extraction stamp or a
 [replaced](#codegraph-status--a-replaced-database) one. The newer schema is
 reported before a leftover uninit tombstone, whose `init` recovery would refuse
 such an index, and before the reason a database is replaced, since the rebuild
-that is its `codegraph sync` recovery would refuse it too. A sync, and a
-starting daemon that would upgrade an outdated index or rebuild a replaced
-one, refuse such a database before they run git or read a file of the project.
+that is its `codegraph sync` recovery would refuse it too. A sync and a
+starting daemon refuse such a database before they run git or scan the
+project, even where they would otherwise upgrade an outdated index or rebuild a
+replaced one.
 
 ### Files codegraph reads from the project and index directory
 
