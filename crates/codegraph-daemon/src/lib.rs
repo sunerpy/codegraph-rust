@@ -14,6 +14,7 @@ pub mod mcp_registry;
 mod paths;
 mod peer;
 mod process;
+pub mod process_identity;
 mod project_service;
 pub mod proxy;
 mod session;
