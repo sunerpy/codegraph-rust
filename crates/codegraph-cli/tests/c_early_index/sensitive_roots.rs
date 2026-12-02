@@ -16,13 +16,14 @@
 //! - a session does not adopt such a folder that a client names in
 //!   `initialize` or in its `roots/list` answer (Unix);
 //! - `init` refuses such a folder and a folder above `HOME`, and creates no
-//!   index there;
+//!   index there; `init`, `index` and `install --init` refuse such a folder
+//!   even where an earlier release indexed it, and leave that index as it is;
 //! - the prompt hook prints nothing for a prompt whose folder is such a folder;
 //! - `status`, a read command and `uninit --force` still work on an index there,
 //!   and ordinary projects below `HOME` or in the temporary directory are
 //!   served as before;
-//! - on Windows, a UNC `projectPath` or `init` path is refused as a network
-//!   path.
+//! - on Windows, a UNC `projectPath`, `init` or `index` path is refused as a
+//!   network path.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -880,6 +881,63 @@ fn init_refuses_a_sensitive_folder_and_a_folder_above_home() {
 }
 
 #[test]
+fn init_index_and_install_init_refuse_a_sensitive_folder_even_with_an_index() {
+    let fixture = Fixture::new("index");
+    let config = fixture.config();
+    fixture.index_secret(&config, CONFIG_SYMBOL, CONFIG_TOKEN);
+    let ssh = fixture.ssh();
+    fs::create_dir_all(&ssh).unwrap();
+    fs::write(ssh.join("secret.ts"), secret_source(SSH_SYMBOL, SSH_TOKEN)).unwrap();
+    let db = codegraph_core::IndexPaths::resolve(&config, None)
+        .unwrap()
+        .current_db();
+    let entries = index_entries(&config);
+    let bytes = fs::read(&db).unwrap();
+    let (shown_config, shown_ssh) = (config.to_str().unwrap(), ssh.to_str().unwrap());
+
+    let mut problems = Vec::new();
+    let runs = [
+        (fixture.plain(), vec!["init", shown_config]),
+        (fixture.plain(), vec!["index", shown_config]),
+        (fixture.plain(), vec!["index", shown_ssh]),
+        (
+            ssh.clone(),
+            vec!["install", "--yes", "--target=none", "--init"],
+        ),
+    ];
+    for (cwd, args) in &runs {
+        let output = fixture
+            .command(cwd)
+            .args(args)
+            .output()
+            .expect("run codegraph");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() != Some(1)
+            || !stderr.contains(SENSITIVE_REFUSAL)
+            || stderr.contains("codegraph init")
+        {
+            problems.push(format!(
+                "{} in {}: {}",
+                args.join(" "),
+                cwd.display(),
+                describe(&output)
+            ));
+        }
+    }
+    if ssh.join(".codegraph").exists() {
+        problems.push(format!("an index was created in {}", ssh.display()));
+    }
+    if index_entries(&config) != entries || fs::read(&db).unwrap() != bytes {
+        problems.push(format!("the index in {} changed", config.display()));
+    }
+    assert!(
+        problems.is_empty(),
+        "a sensitive folder was not refused:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
 fn the_prompt_hook_is_silent_in_a_sensitive_folder() {
     let fixture = Fixture::new("prompt-hook");
     let config = fixture.config();
@@ -1033,11 +1091,14 @@ fn a_unc_path_is_refused_as_a_network_path() {
     );
     let stderr = session.stderr_text();
     session.close();
-    let init = fixture
-        .command(&fixture.plain())
-        .args(["init", UNC])
-        .output()
-        .expect("run codegraph init");
+    let lifecycle = ["init", "index"].map(|command| {
+        let output = fixture
+            .command(&fixture.plain())
+            .args([command, UNC])
+            .output()
+            .expect("run codegraph");
+        (command, output)
+    });
 
     let mut problems = Vec::new();
     match &reply {
@@ -1048,10 +1109,12 @@ fn a_unc_path_is_refused_as_a_network_path() {
         Some(reply) => problems.push(format!("projectPath {UNC}: not the refusal:\n{reply}")),
         None => problems.push(format!("projectPath {UNC}: no answer; stderr:\n{stderr}")),
     }
-    if init.status.code() != Some(1)
-        || !String::from_utf8_lossy(&init.stderr).contains(NETWORK_REFUSAL)
-    {
-        problems.push(format!("init {UNC}: {}", describe(&init)));
+    for (command, output) in &lifecycle {
+        if output.status.code() != Some(1)
+            || !String::from_utf8_lossy(&output.stderr).contains(NETWORK_REFUSAL)
+        {
+            problems.push(format!("{command} {UNC}: {}", describe(output)));
+        }
     }
     assert!(
         problems.is_empty(),

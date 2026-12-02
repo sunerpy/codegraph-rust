@@ -21,6 +21,7 @@ use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::generated_header::detect_generated_file;
 use codegraph_core::logger::{LoggerConfig, init_logger};
 use codegraph_core::node_id::hash_content;
+use codegraph_core::root_guard::{self, Refused, RootRefusal};
 use codegraph_core::types::{Edge, ExtractionResult, FileRecord, Language, Node, NodeKind};
 use codegraph_extract::{ExtractOptions, detect_language_of};
 use codegraph_graph::graph::{GodotReach, GraphTraverser, group_definitions};
@@ -1406,7 +1407,8 @@ fn is_agent_message_wrapper(prompt: &str) -> bool {
 /// Input: an explicit `--query`/positional arg (raw-string path) wins; else
 /// stdin is parsed as the `{prompt,cwd}` JSON payload, falling back to treating
 /// the raw stdin as the literal query. Project resolution: payload `.cwd` →
-/// `--path` → cwd. Honors the `CODEGRAPH_NO_PROMPT_HOOK`/`CODEGRAPH_PROMPT_HOOK`
+/// `--path` → cwd; a system or credential folder gets nothing
+/// ([`prompt_hook_project`]). Honors the `CODEGRAPH_NO_PROMPT_HOOK`/`CODEGRAPH_PROMPT_HOOK`
 /// kill-switch. Degradable by contract: every failure path exits 0 silently.
 fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
     if matches!(std::env::var("CODEGRAPH_NO_PROMPT_HOOK"), Ok(v) if v == "1")
@@ -1462,7 +1464,9 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         Some(c) if !c.trim().is_empty() => absolute_path(PathBuf::from(c)),
         _ => absolute_path(path.unwrap_or_else(|| PathBuf::from("."))),
     };
-    let project = resolve_project_path_optional(&start);
+    let Some(project) = prompt_hook_project(&start) else {
+        return Ok(());
+    };
     if !is_initialized(&project) {
         return Ok(());
     }
@@ -1533,6 +1537,39 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Why a path cannot be a project root, if it cannot: one of the shared
+/// guards in `codegraph_core::root_guard`, or a stand-in a test supplies so it
+/// never reads the real `HOME`.
+type RootGuard<'a> = &'a dyn Fn(&Path) -> Option<Refused>;
+
+/// The project the prompt hook reads for a prompt typed in `start`: the
+/// nearest indexed folder at or above it. `None` when `start`, or the folder
+/// found above it, is one CodeGraph never opens as a project (a system folder
+/// itself, a home credential folder or anything below it, on Windows a network
+/// or device path): the hook then injects nothing. A refused `start` is not
+/// walked up from, just as an MCP session started there gets no default
+/// project. `$HOME` and the folders above it are not refused here; the
+/// filesystem root is, as a system folder.
+fn prompt_hook_project(start: &Path) -> Option<PathBuf> {
+    prompt_hook_project_with(
+        start,
+        &root_guard::sensitive_refusal,
+        &resolve_project_path_optional,
+    )
+}
+
+fn prompt_hook_project_with(
+    start: &Path,
+    guard: RootGuard<'_>,
+    resolve: &dyn Fn(&Path) -> PathBuf,
+) -> Option<PathBuf> {
+    if guard(start).is_some() {
+        return None;
+    }
+    let project = resolve(start);
+    guard(&project).is_none().then_some(project)
+}
+
 fn cmd_init(
     path: Option<PathBuf>,
     target: &str,
@@ -1540,12 +1577,16 @@ fn cmd_init(
     diagnostics: DiagnosticArgs,
 ) -> Result<()> {
     let project = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    // A root no index may be built in is refused before its index is looked
+    // at: an index an earlier release built there is not reported as
+    // initialized, no agent config is written there, and on Windows a network
+    // path is refused before anything asks the share.
+    guard_indexable_root(&project)?;
     if explicit_init_observes_readable_current(&project)? {
         println!("Already initialized in {}", project.display());
         println!("Use \"codegraph index\" to re-index or \"codegraph sync\" to update");
         return installer::run_install_local_targets(project, target);
     }
-    guard_indexable_root(&project)?;
     // The rebuild layer creates the current root and its permanent lock under the
     // one outer exclusive lease; pre-creating it here would produce a lockless
     // namespace that acquisition then refuses.
@@ -1817,6 +1858,12 @@ fn cmd_index(
     // An explicit path is the project to rebuild, not a hint to search upward.
     // A bare `codegraph index` keeps the convenient cwd-to-ancestor discovery.
     let allow_ancestor = path.is_none();
+    // The folder named (or the current one) is refused before any index is
+    // looked for in or above it, as `init` refuses it; the project found is
+    // checked again below.
+    guard_indexable_root(&absolute_path(
+        path.as_deref().unwrap_or_else(|| Path::new(".")),
+    ))?;
     let project = resolve_required_rebuild_project(path, allow_ancestor)?;
     guard_indexable_root(&project)?;
     let paths = index_paths(&project)?;
@@ -4200,14 +4247,60 @@ fn should_run_daemon_services(root: &Path) -> bool {
     codegraph_watch::live_services_refusal_reason(root).is_none()
 }
 
+/// Refuses a root no index may be built in, for `init`, `index` and
+/// `install --init`: everything `codegraph_core::root_guard::indexable_root_refusal`
+/// refuses, which is the filesystem root, `$HOME` and every folder above it,
+/// a Windows drive root under WSL, a system folder itself, a home credential
+/// folder or anything below it, and on Windows a network or device path.
+/// There is no override.
 fn guard_indexable_root(root: &Path) -> Result<()> {
-    if let Some(reason) = codegraph_watch::too_broad_root_reason(root) {
-        bail!(
-            "refusing to index {}: {reason}. Run `codegraph init`/`index` inside a specific project directory instead.",
-            root.display()
-        );
+    guard_indexable_root_with(root, &root_guard::indexable_root_refusal)
+}
+
+fn guard_indexable_root_with(root: &Path, guard: RootGuard<'_>) -> Result<()> {
+    match guard(root) {
+        Some(refused) => bail!("{}", index_refusal_message(root, &refused)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The error `init` and `index` give for a refused root. The filesystem root
+/// and `$HOME` keep the words they always had. A system or credential folder
+/// and a network path get the refusal an MCP tool call gets for them, which
+/// does not offer `codegraph init`.
+fn index_refusal_message(root: &Path, refused: &Refused) -> String {
+    let refusal = codegraph_mcp::refusal_message(refused);
+    let it_is = |what: &str| match &refused.resolved {
+        Some(resolved) => format!("it is {what} (resolves to {})", resolved.display()),
+        None => format!("it is {what}"),
+    };
+    let reason = match refused.kind {
+        RootRefusal::SensitiveHome => {
+            return format!(
+                "{refusal}. CodeGraph never indexes a credential or configuration folder in the home directory, or anything inside one."
+            );
+        }
+        RootRefusal::SensitiveSystem => {
+            return format!(
+                "{refusal}. CodeGraph never indexes a system folder itself; index a project folder inside it instead."
+            );
+        }
+        RootRefusal::NetworkPath => {
+            return format!(
+                "{refusal}. Keep the project on a local drive; for a project inside WSL, run CodeGraph inside WSL."
+            );
+        }
+        RootRefusal::FilesystemRoot => codegraph_watch::too_broad_root_reason(root)
+            .unwrap_or_else(|| it_is("the filesystem root")),
+        RootRefusal::HomeDirectory => codegraph_watch::too_broad_root_reason(root)
+            .unwrap_or_else(|| it_is("the home directory")),
+        RootRefusal::HomeAncestor => it_is("a folder above the home directory"),
+        RootRefusal::WslDriveRoot => it_is("a Windows drive root that WSL mounts"),
+    };
+    format!(
+        "refusing to index {}: {reason}. Run `codegraph init`/`index` inside a specific project directory instead.",
+        root.display()
+    )
 }
 
 /// Spawn a ONE-SHOT background catch-up sync that absorbs edits made while the
@@ -4926,6 +5019,193 @@ mod serve_mode_tests {
             emit_serve_startup_debug(&root, false, true, &mode);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod root_refusal_tests {
+    use super::{
+        Refused, RootRefusal, guard_indexable_root, guard_indexable_root_with,
+        index_refusal_message, prompt_hook_project, prompt_hook_project_with,
+    };
+    use crate::test_env::env_guard;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    const INSTEAD: &str =
+        "Run `codegraph init`/`index` inside a specific project directory instead.";
+
+    fn refused(kind: RootRefusal, spelled: &str, resolved: Option<&str>) -> Refused {
+        Refused {
+            kind,
+            spelled: PathBuf::from(spelled),
+            resolved: resolved.map(PathBuf::from),
+        }
+    }
+
+    /// A folder the shared guards refuse whatever `HOME` is: a system folder
+    /// on Unix, a UNC path on Windows.
+    fn refused_anywhere() -> &'static Path {
+        Path::new(if cfg!(windows) {
+            r"\\127.0.0.1\cg-no-such-share\cg-unc-probe"
+        } else {
+            "/proc"
+        })
+    }
+
+    /// A sensitive folder and a network path get the refusal an MCP tool call
+    /// gets, and are not offered `codegraph init`.
+    #[test]
+    fn init_and_index_give_a_sensitive_folder_the_mcp_refusal() {
+        let cases = [
+            (
+                refused(RootRefusal::SensitiveHome, "/home/u/.ssh", None),
+                "Refusing to operate on sensitive directory: /home/u/.ssh. ",
+            ),
+            (
+                refused(
+                    RootRefusal::SensitiveHome,
+                    "/links/keys",
+                    Some("/home/u/.ssh"),
+                ),
+                "Refusing to operate on sensitive directory: /links/keys (resolves to /home/u/.ssh). ",
+            ),
+            (
+                refused(RootRefusal::SensitiveSystem, "/etc", None),
+                "Refusing to operate on sensitive system directory: /etc. ",
+            ),
+            (
+                refused(
+                    RootRefusal::NetworkPath,
+                    "Z:/proj",
+                    Some("//server/share/proj"),
+                ),
+                "Refusing to operate on a network or device path: Z:/proj (resolves to //server/share/proj). ",
+            ),
+        ];
+        for (refused, starts) in cases {
+            let message = index_refusal_message(&refused.spelled, &refused);
+            assert!(message.starts_with(starts), "{message}");
+            assert!(
+                message.starts_with(&codegraph_mcp::refusal_message(&refused)),
+                "{message}"
+            );
+            assert!(!message.contains("codegraph init"), "{message}");
+        }
+    }
+
+    #[test]
+    fn init_and_index_name_a_folder_above_home_and_a_wsl_drive_root() {
+        let cases = [
+            (
+                refused(RootRefusal::HomeAncestor, "/home", None),
+                "/home",
+                "it is a folder above the home directory",
+            ),
+            (
+                refused(RootRefusal::HomeAncestor, "/links/up", Some("/home")),
+                "/links/up",
+                "it is a folder above the home directory (resolves to /home)",
+            ),
+            (
+                refused(RootRefusal::WslDriveRoot, "/mnt/c", None),
+                "/mnt/c",
+                "it is a Windows drive root that WSL mounts",
+            ),
+        ];
+        for (refused, root, reason) in cases {
+            assert_eq!(
+                index_refusal_message(Path::new(root), &refused),
+                format!("refusing to index {root}: {reason}. {INSTEAD}")
+            );
+        }
+    }
+
+    /// The filesystem root keeps the words `init` always gave it.
+    #[test]
+    fn init_and_index_keep_the_filesystem_root_words() {
+        // Taken so no other test changes `HOME` underneath this one.
+        let _env = env_guard();
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let reason =
+            codegraph_watch::too_broad_root_reason(root).expect("the filesystem root is too broad");
+        let refused = refused(RootRefusal::FilesystemRoot, &root.to_string_lossy(), None);
+        assert_eq!(
+            index_refusal_message(root, &refused),
+            format!("refusing to index {}: {reason}. {INSTEAD}", root.display())
+        );
+    }
+
+    #[test]
+    fn init_and_index_refuse_what_the_guard_refuses() {
+        let project = Path::new("/work/project");
+        let guard = |path: &Path| {
+            (path == project).then(|| refused(RootRefusal::HomeAncestor, "/work/project", None))
+        };
+        let error = guard_indexable_root_with(project, &guard)
+            .expect_err("a refused root must fail")
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "refusing to index /work/project: it is a folder above the home directory. {INSTEAD}"
+            )
+        );
+        assert!(guard_indexable_root_with(&project.join("app"), &guard).is_ok());
+    }
+
+    /// `init`, `index` and `install --init` use the shared guard, not only the
+    /// too-broad check. `HOME` is not changed.
+    #[test]
+    fn init_and_index_use_the_shared_guard() {
+        // Taken so no other test changes `HOME` underneath this one.
+        let _env = env_guard();
+        let error = guard_indexable_root(refused_anywhere())
+            .expect_err("the shared guard refuses this folder")
+            .to_string();
+        let expected = if cfg!(windows) {
+            "Refusing to operate on a network or device path"
+        } else {
+            "Refusing to operate on sensitive system directory"
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+
+    #[test]
+    fn the_prompt_hook_reads_no_project_the_guard_refuses() {
+        let start = Path::new("/work/project/src");
+        let above = PathBuf::from("/work/project");
+        let resolved = RefCell::new(Vec::new());
+        let resolve = |path: &Path| {
+            resolved.borrow_mut().push(path.to_path_buf());
+            above.clone()
+        };
+        let refusing = |refused_path: &'static str| {
+            move |path: &Path| {
+                (path == Path::new(refused_path))
+                    .then(|| refused(RootRefusal::SensitiveHome, refused_path, None))
+            }
+        };
+
+        // A refused start is not walked up from.
+        let from_start = prompt_hook_project_with(start, &refusing("/work/project/src"), &resolve);
+        assert_eq!(from_start, None);
+        assert!(resolved.borrow().is_empty(), "a refused start was resolved");
+        // The folder found above an accepted start is checked too.
+        let from_above = prompt_hook_project_with(start, &refusing("/work/project"), &resolve);
+        assert_eq!(from_above, None);
+        // Otherwise the hook reads the folder found.
+        let read = prompt_hook_project_with(start, &refusing("/elsewhere"), &resolve);
+        assert_eq!(read, Some(above.clone()));
+        assert_eq!(*resolved.borrow(), [start, start].map(Path::to_path_buf));
+    }
+
+    /// The prompt hook uses the shared guard. `HOME` is not changed.
+    #[test]
+    fn the_prompt_hook_uses_the_shared_guard() {
+        // Taken so no other test changes `HOME` underneath this one.
+        let _env = env_guard();
+        assert_eq!(prompt_hook_project(refused_anywhere()), None);
     }
 }
 

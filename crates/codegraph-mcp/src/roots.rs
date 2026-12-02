@@ -825,8 +825,9 @@ pub fn invalid_config_message(detail: &str) -> String {
 /// The tool error for a `projectPath` in a folder CodeGraph never opens as a
 /// project, in upstream's words, with `(resolves to …)` when the refusal was
 /// decided on another spelling (a link's target, a mapped drive's share).
-/// Creating an index there is refused too, so `codegraph init` is not offered.
-pub(crate) fn refusal_message(refused: &Refused) -> String {
+/// Creating an index there is refused too, so `codegraph init` is not offered;
+/// `codegraph init` and `codegraph index` print this same refusal.
+pub fn refusal_message(refused: &Refused) -> String {
     let what = match refused.kind {
         RootRefusal::NetworkPath => "a network or device path",
         RootRefusal::SensitiveSystem => "sensitive system directory",
