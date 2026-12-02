@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
-use codegraph_core::display::{escape_name, node_name, node_qualified_name};
+use codegraph_core::display::{escape_name, node_name, node_qualified_name, path_readings};
 use codegraph_core::file_class::{is_generated_file, is_test_file};
 use codegraph_core::node_id::hash_content;
 use codegraph_core::types::{Edge, EdgeKind, FileRecord, Node, NodeKind};
@@ -1390,7 +1390,8 @@ impl CodeGraphEngine {
             path_extraction
                 .unresolved_path_spans
                 .iter()
-                .map(|span| format!("`{span}`"))
+                // A span reads its escapes decoded; shown, it is escaped again.
+                .map(|span| format!("`{}`", escape_name(span)))
                 .collect::<Vec<_>>()
                 .join(", ")
         });
@@ -1447,7 +1448,8 @@ impl CodeGraphEngine {
                         .collect::<Vec<_>>()
                         .join(", ")
                 } else {
-                    format!("{} other `{}` files", entry.files.len(), entry.span)
+                    let span = escape_name(&entry.span);
+                    format!("{} other `{span}` files", entry.files.len())
                 };
                 let verb = if entry.files.len() == 1 {
                     "defines"
@@ -3649,12 +3651,20 @@ impl CodeGraphEngine {
                 "No files indexed. Run `codegraph index` first.",
             ));
         }
+        // A prefix or pattern names the files any of its readings names
+        // (`path_readings`), so a printed path lists the file it was printed
+        // for.
         if let Some(prefix) = args.get("path").and_then(Value::as_str) {
-            let prefix = prefix.trim_end_matches('/');
-            files.retain(|f| f.path.starts_with(prefix));
+            let prefixes: Vec<_> = path_readings(prefix).collect();
+            files.retain(|f| {
+                prefixes
+                    .iter()
+                    .any(|prefix| f.path.starts_with(prefix.trim_end_matches('/')))
+            });
         }
         if let Some(pattern) = args.get("pattern").and_then(Value::as_str) {
-            files.retain(|f| glob_match(pattern, &f.path));
+            let patterns: Vec<_> = path_readings(pattern).collect();
+            files.retain(|f| patterns.iter().any(|pattern| glob_match(pattern, &f.path)));
         }
         if files.is_empty() {
             return Ok(ToolResult::text("No files found matching the criteria."));
@@ -6283,7 +6293,25 @@ fn dependents_summary(dependents: &[String]) -> String {
     )
 }
 
+/// The indexed files a file argument names under any of its readings
+/// ([`path_readings`]), the files of the first reading first. A printed
+/// `src/a\u{000A}b.ts` names `src/a<LF>b.ts`, and with its `\` as a
+/// separator also `src/a/u{000A}b.ts`: where both exist, both are named.
 fn resolve_file_candidates(files: &[FileRecord], file_arg: &str) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    for reading in path_readings(file_arg) {
+        for path in reading_file_candidates(files, &reading) {
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates
+}
+
+/// The indexed files one reading of a file argument names: the exact path,
+/// or else each path it ends on a segment boundary and each basename it is.
+fn reading_file_candidates(files: &[FileRecord], file_arg: &str) -> Vec<String> {
     let arg = file_arg.replace('\\', "/");
     if let Some(exact) = files.iter().find(|f| f.path == arg) {
         return vec![exact.path.clone()];
@@ -6454,8 +6482,15 @@ fn basename(path: &str) -> &str {
 /// names (#1314). Accepts the exact repo-relative path, a path suffix on a
 /// segment boundary (`auth/session.ts` for `src/auth/session.ts`), or a bare
 /// basename (`session.ts`). Separators are normalized so a Windows-style hint
-/// pins the same node as its POSIX form.
+/// pins the same node as its POSIX form. The hint names the file under any
+/// of its readings ([`path_readings`]), so a printed path pins the file it
+/// was printed for, and also the file its `\` names as a separator.
 fn file_path_matches_hint(file_path: &str, hint: &str) -> bool {
+    path_readings(hint).any(|hint| reading_matches_hint(file_path, &hint))
+}
+
+/// [`file_path_matches_hint`] for one reading of the hint.
+fn reading_matches_hint(file_path: &str, hint: &str) -> bool {
     let normalize = |s: &str| s.replace('\\', "/").trim_start_matches("./").to_string();
     let path = normalize(file_path);
     let hint = normalize(hint);
@@ -10166,6 +10201,42 @@ mod tests {
         for invalid in ["lib.rs:0", "lib.rs:80-42", "lib.rs#Lx", "lib.rs:42-"] {
             assert_eq!(split_file_line_selector(invalid), None, "{invalid}");
         }
+    }
+
+    /// `src/a\u{000A}b.ts` is how text output prints `src/a<LF>b.ts`; with
+    /// its `\` read as a separator it names `src/a/u{000A}b.ts`.
+    #[test]
+    fn a_printed_path_names_the_files_of_both_its_readings() {
+        let printed = "src/a\\u{000A}b.ts";
+        let (real, other) = ("src/a\nb.ts", "src/a/u{000A}b.ts");
+        let only_real = [file_rec(real, Language::TypeScript, 0)];
+        let only_other = [file_rec(other, Language::TypeScript, 0)];
+        let both = [
+            file_rec(other, Language::TypeScript, 0),
+            file_rec(real, Language::TypeScript, 0),
+        ];
+        assert_eq!(resolve_file_candidates(&only_real, printed), [real]);
+        assert_eq!(
+            resolve_file_candidates(&only_real, "a\\u{000A}b.ts"),
+            [real]
+        );
+        assert_eq!(resolve_file_candidates(&only_other, printed), [other]);
+        assert_eq!(resolve_file_candidates(&both, printed), [real, other]);
+        let ranged = resolve_file_view_target(&both, "src/a\\u{000A}b.ts:1-3");
+        assert_eq!(ranged.candidates, [real, other]);
+        // The Windows spelling of `src/a/u{000A}b.ts` reads both ways too.
+        let windows = "src\\a\\u{000A}b.ts";
+        assert_eq!(resolve_file_candidates(&only_other, windows), [other]);
+        assert_eq!(resolve_file_candidates(&both, windows), [real, other]);
+        // Nothing to decode, one reading.
+        assert_eq!(resolve_file_candidates(&both, other), [other]);
+
+        assert!(file_path_matches_hint(real, printed));
+        assert!(file_path_matches_hint(other, printed));
+        assert!(file_path_matches_hint(real, "a\\u{000A}b.ts"));
+        assert!(file_path_matches_hint(other, windows));
+        assert!(!file_path_matches_hint(other, real));
+        assert!(!file_path_matches_hint("src/a.ts", printed));
     }
 
     #[test]

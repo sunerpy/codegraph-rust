@@ -18,7 +18,9 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
-use codegraph_core::display::{escape_name, escape_node_name, node_name, node_qualified_name};
+use codegraph_core::display::{
+    escape_name, escape_node_name, node_name, node_qualified_name, path_readings, unescape_name,
+};
 use codegraph_core::generated_header::detect_generated_file;
 use codegraph_core::logger::{LoggerConfig, init_logger};
 use codegraph_core::node_id::hash_content;
@@ -3255,15 +3257,28 @@ fn cmd_files(
     let project = resolve_required_project(path)?;
     let store = open_store(&project)?;
     let mut files = store.all_files()?;
+    // A prefix or pattern names the files any of its readings names
+    // (`path_readings`), so a printed path lists the file it was printed for.
     if let Some(filter) = filter {
-        let alt = format!("./{filter}");
-        files.retain(|f| f.path.starts_with(&filter) || f.path.starts_with(&alt));
+        let prefixes: Vec<(String, String)> = path_readings(&filter)
+            .map(|prefix| (prefix.to_string(), format!("./{prefix}")))
+            .collect();
+        files.retain(|f| {
+            prefixes
+                .iter()
+                .any(|(prefix, alt)| f.path.starts_with(prefix) || f.path.starts_with(alt))
+        });
     }
     if let Some(language) = language {
         files.retain(|f| f.language.as_str() == language);
     }
     if let Some(pattern) = pattern {
-        files.retain(|f| glob_matches(&pattern, &f.path));
+        let patterns: Vec<_> = path_readings(&pattern).collect();
+        files.retain(|f| {
+            patterns
+                .iter()
+                .any(|pattern| glob_matches(pattern, &f.path))
+        });
     }
     for file in &mut files {
         file.node_count = store.node_count_by_file_path(&file.path)?;
@@ -6884,6 +6899,13 @@ fn cmd_affected(
         println!("No files provided. Use file arguments.");
         return Ok(());
     }
+    // A changed file is matched by its stored name exactly, so a printed
+    // path stands for the stored name its escapes decode to; as written it
+    // holds a `\`, which no stored name does.
+    let files: Vec<String> = files
+        .iter()
+        .map(|file| unescape_name(file).into_owned())
+        .collect();
     let mut affected = HashSet::new();
     let mut traversed = HashSet::new();
     for file in &files {
@@ -6959,7 +6981,10 @@ fn cmd_check(path: Option<PathBuf>, json_output: bool) -> Result<()> {
 
 fn audit_prefix_keep(path: &str, include: &[String], exclude: &[String]) -> bool {
     let normalized = path.replace('\\', "/");
-    let under = |prefix: &String| normalized.starts_with(&prefix.replace('\\', "/"));
+    // A prefix stands for each of its readings (`path_readings`).
+    let under = |prefix: &String| {
+        path_readings(prefix).any(|prefix| normalized.starts_with(&prefix.replace('\\', "/")))
+    };
     if !include.is_empty() && !include.iter().any(under) {
         return false;
     }
@@ -7009,8 +7034,7 @@ fn cmd_audit(args: AuditArgs) -> Result<()> {
     dangling_list.retain(|d| audit_prefix_keep(&d.from_file, &include, &exclude));
     let impact_result = match &impact {
         Some(changed) => {
-            let normalized = normalize_impact_input(changed, &project);
-            let mut result = traverser.resource_impact(&normalized)?;
+            let mut result = audit_impact(&store, &traverser, &project, changed)?;
             result
                 .affected
                 .retain(|a| audit_prefix_keep(&a.from_file, &include, &exclude));
@@ -7101,6 +7125,43 @@ fn normalize_impact_input(changed: &str, project: &Path) -> String {
         return rel.to_string_lossy().replace('\\', "/");
     }
     s
+}
+
+/// The impact `audit --impact <changed>` reports. Each reading of the
+/// argument (`path_readings`) is normalized, and a reading names a path when
+/// that path is indexed or referenced. Readings that name different paths
+/// stop the audit, naming both, rather than answer for one of them; else the
+/// audit answers for the reading that names a path, or for the first.
+fn audit_impact(
+    store: &Store,
+    traverser: &GraphTraverser<'_>,
+    project: &Path,
+    changed: &str,
+) -> Result<codegraph_graph::graph::ResourceImpact> {
+    let mut readings = Vec::new();
+    for reading in path_readings(changed) {
+        let result = traverser.resource_impact(&normalize_impact_input(&reading, project))?;
+        let names = !result.affected.is_empty() || store.file_by_path(&result.changed)?.is_some();
+        readings.push((result, names));
+    }
+    let mut named = readings
+        .iter()
+        .filter(|(_, names)| *names)
+        .map(|(result, _)| result);
+    if let (Some(one), Some(other)) = (named.next(), named.next())
+        && one.changed != other.changed
+    {
+        bail!(
+            "--impact {} names two paths: {}, reading each \\u{{XXXX}} as the character it \
+             escapes, and {}, reading each \\ as a separator. Pass the path with the \
+             characters themselves, or with / separators, to name one.",
+            escape_name(changed),
+            escape_name(&one.changed),
+            escape_name(&other.changed)
+        );
+    }
+    let at = readings.iter().position(|(_, names)| *names).unwrap_or(0);
+    Ok(readings.swap_remove(at).0)
 }
 
 fn verify_plan_view(impact: &codegraph_graph::graph::ResourceImpact) -> VerifyPlan {
@@ -7231,15 +7292,16 @@ fn print_audit_dangling(dangling: &[codegraph_graph::graph::DanglingRef]) {
 }
 
 fn print_audit_impact(impact: &codegraph_graph::graph::ResourceImpact) {
+    // `changed` is the path the argument names, its escapes decoded.
+    let changed = escape_name(&impact.changed);
     if impact.affected.is_empty() {
-        println!("\nNothing references {}", impact.changed);
+        println!("\nNothing references {changed}");
         if let Some(note) = empty_impact_note(impact) {
             println!("  note: {note}");
         }
     } else {
         println!(
-            "\n{} is referenced by {} site(s):\n",
-            impact.changed,
+            "\n{changed} is referenced by {} site(s):\n",
             impact.affected.len()
         );
         for affected in &impact.affected {
@@ -7256,7 +7318,7 @@ fn print_audit_impact(impact: &codegraph_graph::graph::ResourceImpact) {
 }
 
 fn print_verify_plan(plan: &VerifyPlan) {
-    println!("\nverify-plan for {}:", plan.changed);
+    println!("\nverify-plan for {}:", escape_name(&plan.changed));
     println!("  loadScripts ({}):", plan.load_scripts.len());
     for script in &plan.load_scripts {
         println!("    {}", escape_name(script));
@@ -10131,7 +10193,7 @@ fn glob_match_bytes(pattern: &[u8], value: &[u8]) -> bool {
 /// their test files takes precedence over any pattern table.
 fn is_test_file(file: &str, filter: Option<&str>) -> bool {
     if let Some(filter) = filter {
-        return glob_matches(filter, file);
+        return path_readings(filter).any(|filter| glob_matches(&filter, file));
     }
     codegraph_core::file_class::is_test_file(file)
 }
@@ -11213,6 +11275,19 @@ mod pure_helper_tests {
         let include = vec!["src\\sub".to_string()];
         assert!(audit_prefix_keep("src\\sub\\a.gd", &include, &[]));
         assert!(audit_prefix_keep("src/sub/a.gd", &include, &[]));
+    }
+
+    /// `res/d\u{000A}e` is how text output prints `res/d<LF>e`; with its `\`
+    /// read as a separator it names `res/d/u{000A}e`.
+    #[test]
+    fn audit_prefix_keep_reads_a_printed_prefix_both_ways() {
+        let printed = vec!["res/d\\u{000A}e/".to_string()];
+        for path in ["res/d\ne/x.tres", "res/d/u{000A}e/x.tres"] {
+            assert!(audit_prefix_keep(path, &printed, &[]), "{path:?}");
+            assert!(!audit_prefix_keep(path, &[], &printed), "{path:?}");
+        }
+        assert!(!audit_prefix_keep("res/x.tres", &printed, &[]));
+        assert!(audit_prefix_keep("res/x.tres", &[], &printed));
     }
 
     #[test]

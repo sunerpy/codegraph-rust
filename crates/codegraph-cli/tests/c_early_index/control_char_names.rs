@@ -1421,8 +1421,18 @@ fn audit_path_arguments_read_printed_paths_back() {
     report.require("codegraph audit --orphans", &orphans, given);
     let impact = |path| ["audit", "-p", root, "--impact", path];
     project.text(&mut report, &impact(given), &[data]);
+    let plan = ["audit", "-p", root, "--impact", given, "--verify-plan"];
+    let answer = project.text(&mut report, &plan, &[data]);
+    report.require(
+        &project.describe(&plan),
+        &answer,
+        &format!("verify-plan for {given}:"),
+    );
     let impact_json = |path| ["audit", "-p", root, "--impact", path, "--json"];
     project.reads_back_json(&mut report, &impact_json(given), &impact_json(data.stored));
+    // A printed path that names nothing is still read with its escapes.
+    let nowhere = impact_json("res/no\\u{000A}where.tres");
+    project.reads_back_json(&mut report, &nowhere, &impact_json("res/no\nwhere.tres"));
     for flag in ["--include", "--exclude"] {
         let kept = |path| ["audit", "-p", root, "--orphans", flag, path];
         project.reads_back(&mut report, &kept(given), &kept(data.stored), data);
@@ -1448,4 +1458,36 @@ fn audit_path_arguments_read_printed_paths_back() {
         }
     }
     report.assert_clean("audit path arguments");
+}
+
+#[test]
+fn explore_names_the_files_a_printed_path_set_aside_escaped() {
+    // Four files share the basename `m<ESC>n.ts`; one defines the symbol the
+    // query names, so the printed basename pins it and sets the others aside.
+    let files: Vec<(String, String)> = ["p", "q", "r", "s"]
+        .iter()
+        .map(|dir| {
+            let function = if *dir == "p" {
+                "wantedTarget"
+            } else {
+                "otherTarget"
+            };
+            let source = format!("export function {function}(): number {{\n  return 1;\n}}\n");
+            (format!("src/{dir}/m\u{1b}n.ts"), source)
+        })
+        .collect();
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.clone()))
+        .collect();
+    let project = Project::new(&files);
+    let root = project.root_arg();
+    project.run(&["init", root]);
+    let mut report = Report::default();
+    let explore = ["explore", "m\\u{001B}n.ts wantedTarget", "-p", root];
+    let answer = project.text(&mut report, &explore, &[]);
+    let what = project.describe(&explore);
+    report.require(&what, &answer, "#### src/p/m\\u{001B}n.ts");
+    report.require(&what, &answer, "Not pinned: 3 other `m\\u{001B}n.ts` files");
+    report.assert_clean("explore set-aside note");
 }

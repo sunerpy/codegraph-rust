@@ -1690,6 +1690,14 @@ and a file name cannot add lines or run an escape sequence in a terminal, while
 `--json` and `context --format json` keep the stored name and symbol names and
 source text are shown as they are.
 
+A path argument reads that form back, so `node src/a\u{000A}b.ts` reads
+`src/a<LF>b.ts`: the `node` target and its `-f`, the `--file` of `callers`,
+`callees` and `impact`, `files --filter` and `--pattern`, `affected` and its
+`--filter`, `audit --impact`, `--include` and `--exclude`, and a path in an
+`explore` query. Read with its `\` as a separator, the same argument names
+`src/a/u{000A}b.ts`; where that file is stored too, the answer lists both files,
+and `audit --impact` stops with an error that names both.
+
 ### Output to a closed pipe
 
 On Unix, a command whose stdout reader goes away, as in

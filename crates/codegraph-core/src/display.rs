@@ -8,7 +8,8 @@
 //! writes a stored path, and the name of a file node (the last segment of its
 //! path), through [`escape_name`]. JSON output carries the stored name, and
 //! symbol names, signatures, docstrings and source text are content, written
-//! as they are.
+//! as they are. A path argument reads the escaped form back
+//! ([`path_readings`]).
 
 use std::borrow::Cow;
 
@@ -37,8 +38,11 @@ fn is_escaped(c: char) -> bool {
 /// the module docs) becomes `\u{XXXX}`, four upper-case hex digits, and every
 /// other one is kept. A name that holds none comes back borrowed, so an
 /// ordinary name costs one scan and no allocation. A stored name never holds
-/// a `\` ([`crate::project_path::stored_name`]), so an escaped form cannot be
-/// read as another stored name.
+/// a `\` ([`crate::project_path::stored_name`]), so [`unescape_name`] turns
+/// the escaped form back into it. Read with each `\` as a path separator,
+/// though, the same text names another path (`src/a\u{000A}b.ts` reads
+/// `src/a/u{000A}b.ts`), so a path argument is resolved under both readings
+/// ([`path_readings`]).
 pub fn escape_name(name: &str) -> Cow<'_, str> {
     let Some(first) = name.find(is_escaped) else {
         return Cow::Borrowed(name);
@@ -54,6 +58,71 @@ pub fn escape_name(name: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(escaped)
+}
+
+/// The length of an escape: `\u{`, four hex digits and `}`.
+const ESCAPE_LEN: usize = 8;
+
+/// The code point an escape at the start of `text` stands for: one exactly
+/// as [`escape_name`] writes it, four upper-case hex digits naming a code
+/// point of the escaped set.
+fn escape_at(text: &str) -> Option<char> {
+    let body = text.strip_prefix("\\u{")?;
+    let hex = body.get(..4)?;
+    let upper_hex = hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'));
+    if !upper_hex || body.get(4..5) != Some("}") {
+        return None;
+    }
+    let c = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
+    is_escaped(c).then_some(c)
+}
+
+/// The name an escaped form stands for: each escape exactly as
+/// [`escape_name`] writes it becomes the code point it names, and the rest
+/// is kept, any other `\` included. `unescape_name(&escape_name(name))` is
+/// `name` for every name that holds no `\`, which every stored name is. A
+/// text that holds no such escape comes back borrowed.
+pub fn unescape_name(text: &str) -> Cow<'_, str> {
+    let mut at = 0;
+    let first = loop {
+        let Some(found) = text[at..].find('\\') else {
+            return Cow::Borrowed(text);
+        };
+        at += found;
+        if escape_at(&text[at..]).is_some() {
+            break at;
+        }
+        at += 1;
+    };
+    let mut name = String::with_capacity(text.len());
+    name.push_str(&text[..first]);
+    let mut rest = &text[first..];
+    while let Some(found) = rest.find('\\') {
+        name.push_str(&rest[..found]);
+        rest = &rest[found..];
+        if let Some(c) = escape_at(rest) {
+            name.push(c);
+            rest = &rest[ESCAPE_LEN..];
+        } else {
+            name.push('\\');
+            rest = &rest[1..];
+        }
+    }
+    name.push_str(rest);
+    Cow::Owned(name)
+}
+
+/// The stored paths a path argument may stand for, which a reader may have
+/// copied from text output. The first reading decodes the escapes of
+/// [`escape_name`] ([`unescape_name`]). When the argument holds any, the
+/// second takes it as written, where a `\` may be a path separator: on
+/// Windows `src\a\u{202E}b.ts` is the native spelling of `src/a/u{202E}b.ts`.
+/// A caller resolves each reading and answers with every file they name, so
+/// neither reading silently stands for the other.
+pub fn path_readings(arg: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    let decoded = unescape_name(arg);
+    let written = matches!(decoded, Cow::Owned(_)).then_some(Cow::Borrowed(arg));
+    std::iter::once(decoded).chain(written)
 }
 
 /// The name text output shows for `node`. A file node is named after the last
@@ -174,6 +243,93 @@ mod tests {
             assert!(matches!(escape_name(name), Cow::Borrowed(_)), "{name:?}");
         }
         assert_eq!(escape_name("a\\\nb"), "a\\\\u{000A}b");
+    }
+
+    #[test]
+    fn an_escaped_name_reads_back_as_the_name() {
+        let mut names: Vec<String> = ESCAPED
+            .iter()
+            .flat_map(|&(first, last)| first..=last)
+            .map(|code| format!("a{}b", char::from_u32(code).expect("a code point")))
+            .collect();
+        names.extend(
+            [
+                "src/a\nb.ts",
+                "src/c\u{1b}[2Jd.ts",
+                "\u{0}\t\r",
+                "日本\u{2066}語\u{2069}.ts",
+                "\u{7f}\u{9f}\u{61c}\u{200e}\u{2029}\u{202a}",
+            ]
+            .map(str::to_string),
+        );
+        for name in &names {
+            let shown = escape_name(name);
+            let read = unescape_name(&shown);
+            assert!(matches!(read, Cow::Owned(_)), "{name:?}");
+            assert_eq!(read, name.as_str(), "{shown}");
+        }
+        for name in [
+            "",
+            "src/main.rs",
+            "日本語/ファイル.ts",
+            "{u}0041",
+            "u{000A}",
+        ] {
+            let read = unescape_name(name);
+            assert!(matches!(read, Cow::Borrowed(_)), "{name:?}: {read:?}");
+            assert_eq!(read, name);
+        }
+    }
+
+    #[test]
+    fn only_an_escape_as_escape_name_writes_it_is_decoded() {
+        for text in [
+            "a\\u{000a}b",
+            "a\\u{00A}b",
+            "a\\u{0000A}b",
+            "a\\u{000A b",
+            "a\\u{000A",
+            "a\\u000Ab",
+            "a\\x0Ab",
+            "a\\U{000A}b",
+            "a\\u{+00A}b",
+            "a\\u{０００A}b",
+            "a\\u{0041}b",
+            "a\\u{0020}b",
+            "a\\u{00A0}b",
+            "a\\u{2010}b",
+            "a\\u{202F}b",
+            "a\\u{206A}b",
+            "a\\u{D800}b",
+            "src\\lib\\a.ts",
+            "a\\",
+            "\\\\",
+        ] {
+            let read = unescape_name(text);
+            assert!(matches!(read, Cow::Borrowed(_)), "{text:?}: {read:?}");
+            assert_eq!(read, text);
+        }
+        for (text, read) in [
+            ("a\\\\u{000A}b", "a\\\nb"),
+            ("\\u{000A}\\u{0041}", "\n\\u{0041}"),
+            ("\\u{000a}\\u{000A}", "\\u{000a}\n"),
+            ("x\\\\u{001B}\\u{001B}", "x\\\u{1b}\u{1b}"),
+        ] {
+            assert_eq!(unescape_name(text), read, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_argument_reads_two_ways_only_when_it_holds_an_escape() {
+        for arg in ["src/a.ts", "src\\lib\\a.ts", "src/a\\u{0041}b.ts"] {
+            let readings: Vec<Cow<'_, str>> = path_readings(arg).collect();
+            assert_eq!(readings, [arg], "{arg:?}");
+            assert!(matches!(readings[0], Cow::Borrowed(_)), "{arg:?}");
+        }
+        let arg = "src\\a\\u{202E}b.ts";
+        let readings: Vec<Cow<'_, str>> = path_readings(arg).collect();
+        assert_eq!(readings, ["src\\a\u{202e}b.ts", arg]);
+        assert!(matches!(readings[1], Cow::Borrowed(_)));
     }
 
     fn node(kind: NodeKind, name: &str, qualified_name: &str) -> Node {
