@@ -35,6 +35,7 @@ use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use serde_json::{Value, json};
 
 use crate::engine::CodeGraphEngine;
+use crate::host_output::BrokenPipeAwareWriter;
 use crate::instructions::server_instructions;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::ToolResult;
@@ -732,6 +733,13 @@ pub fn serve_stdio_rmcp(project: Option<PathBuf>) -> anyhow::Result<()> {
     serve_stdio_rmcp_with_project_services(project, None)
 }
 
+/// [`serve_stdio_rmcp`] with `project_services` for per-call projects.
+///
+/// The session also ends when the host stops reading: the first write its
+/// closed stdout rejects ([`crate::output_reader_gone`]) cancels the serve
+/// loop, and the function returns `Ok` without waiting for the stdin read in
+/// flight, which only the host can end. The caller then releases what the
+/// session held (a direct session's writer slot) as after stdin EOF.
 pub fn serve_stdio_rmcp_with_project_services(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
@@ -741,12 +749,18 @@ pub fn serve_stdio_rmcp_with_project_services(
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async move {
+    let host_stopped_reading = tokio_util::sync::CancellationToken::new();
+    let reader_gone = host_stopped_reading.clone();
+    let served = runtime.block_on(async move {
         let cwd = std::env::current_dir().ok();
         let handler =
             CodeGraphHandler::serve_with_roots_and_project_services(project, cwd, project_services);
+        let (stdin, stdout) = rmcp::transport::stdio();
+        let stdout = BrokenPipeAwareWriter::new(stdout, reader_gone.clone());
+        // A child token: the running service cancels its own token when it
+        // drops, so only the writer can cancel `host_stopped_reading`.
         let running = handler
-            .serve(rmcp::transport::stdio())
+            .serve_with_ct((stdin, stdout), reader_gone.child_token())
             .await
             .map_err(|e| anyhow::anyhow!("rmcp stdio serve failed: {e}"))?;
         running
@@ -754,7 +768,16 @@ pub fn serve_stdio_rmcp_with_project_services(
             .await
             .map_err(|e| anyhow::anyhow!("rmcp stdio serve join failed: {e}"))?;
         Ok::<(), anyhow::Error>(())
-    })
+    });
+    if !host_stopped_reading.is_cancelled() {
+        return served;
+    }
+    tracing::info!("the MCP host stopped reading this session's output; the session ends");
+    // Tokio's stdin reads on a blocking-pool thread that cancellation cannot
+    // interrupt. Dropping the runtime would wait for that read, i.e. for input
+    // the host may never send; leave the thread to the process exit instead.
+    runtime.shutdown_background();
+    Ok(())
 }
 
 /// axum middleware logging one line per HTTP request at debug level: method,

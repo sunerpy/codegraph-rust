@@ -178,6 +178,13 @@ pub fn verify_daemon_hello(
 /// computed for the project; a listener that is not proven to be this user's
 /// daemon for it, by the operating system or by its hello, is an error that
 /// downcasts to [`ConnectError::Unproven`], and nothing was written to it.
+///
+/// A host that stops reading `host_out` while it keeps `host_in` open ends
+/// the session too, but this function does not return then: the first write
+/// the host's end rejects ([`codegraph_mcp::output_reader_gone`]) half-closes
+/// the daemon connection and exits the process with status 0, because nothing
+/// can interrupt the read on `host_in`. Call it only from the process that
+/// serves the host.
 pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     socket_path: &Path,
     project_identity: &str,
@@ -248,8 +255,13 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     let down_suppressed = Arc::clone(&suppressed_id);
     let down_out = Arc::clone(&host_out);
     let down_ledger = Arc::clone(&ledger);
+    let down_shutdown = Arc::clone(&shutdown);
+    let down_stream = stream.clone();
     let down = thread::spawn(move || {
         let result = pump_daemon_to_host(socket_reader, &down_out, &down_suppressed, &down_ledger);
+        if result.as_ref().is_err_and(host_stopped_reading) {
+            end_after_host_stopped_reading(&down_shutdown, &down_stream);
+        }
         // The daemon stream ended: nothing further can ever arrive, so whatever is
         // still outstanding will never be answered. Settle the ledger so a
         // teardown parked on it wakes instead of waiting out the budget.
@@ -261,6 +273,9 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
     // forward the rest. Runs to completion on host_in EOF.
     let up_result =
         pump_host_to_daemon(host_in, send, &host_out, &shutdown, &suppressed_id, &ledger);
+    if up_result.as_ref().is_err_and(host_stopped_reading) {
+        end_after_host_stopped_reading(&shutdown, &stream);
+    }
 
     // Host side is done, but the daemon may still owe replies to requests we
     // forwarded. Wait for the LEDGER to settle — every owed reply written, or the
@@ -569,14 +584,61 @@ fn reply(id: &Value, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
 }
 
-/// Write one newline-framed line to the shared host writer and flush.
+/// Write one newline-framed line to the shared host writer and flush. A write
+/// that fails because nothing reads the host's end any more is a
+/// [`HostStoppedReading`] error.
 fn write_host_line<W: Write>(host_out: &Arc<Mutex<W>>, line: &str) -> Result<()> {
     let mut out = host_out
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    writeln!(out, "{line}")?;
-    out.flush()?;
-    Ok(())
+    writeln!(out, "{line}")
+        .and_then(|()| out.flush())
+        .map_err(|error| {
+            if codegraph_mcp::output_reader_gone(&error) {
+                anyhow::Error::new(HostStoppedReading(error))
+            } else {
+                error.into()
+            }
+        })
+}
+
+/// A write to the host failed because nothing reads the host's end of the
+/// session's output any more ([`codegraph_mcp::output_reader_gone`]).
+#[derive(Debug)]
+struct HostStoppedReading(std::io::Error);
+
+impl std::fmt::Display for HostStoppedReading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the MCP host stopped reading the session's output: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for HostStoppedReading {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn host_stopped_reading(error: &anyhow::Error) -> bool {
+    error.is::<HostStoppedReading>()
+}
+
+/// End the session once the host stopped reading its output. No reply can
+/// reach the host any more, and the host -> daemon pump is parked on a host
+/// read that only the host can end, so it would never return. Stop the pumps,
+/// half-close this session's daemon connection (the daemon and its other
+/// sessions serve on), and end the process with status 0, as a host closing
+/// stdin ends it: only a `serve --mcp` process runs the proxy, for its one
+/// session.
+fn end_after_host_stopped_reading(shutdown: &AtomicBool, stream: &Shared<Stream>) -> ! {
+    shutdown.store(true, Ordering::SeqCst);
+    half_close_write(stream);
+    tracing::info!("the MCP host stopped reading this session's output; the session ends");
+    std::process::exit(0)
 }
 
 /// Forward one host line to the daemon socket with newline framing + flush.
@@ -1387,5 +1449,64 @@ mod tests {
         let _ = acceptor.join();
         let _ = connect(&rendezvous);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A writer whose every write and flush fails with its error kind.
+    struct FailingWriter(std::io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(self.0.into())
+        }
+    }
+
+    fn failing_host(kind: std::io::ErrorKind) -> Arc<Mutex<FailingWriter>> {
+        Arc::new(Mutex::new(FailingWriter(kind)))
+    }
+
+    /// Only a host whose reader is gone ends the session: another failed host
+    /// write, or a failed write to the daemon, stays an ordinary error.
+    #[test]
+    fn a_host_whose_reader_is_gone_is_told_apart_from_other_write_failures() {
+        let gone = write_host_line(&failing_host(std::io::ErrorKind::BrokenPipe), "{}");
+        assert!(host_stopped_reading(&gone.unwrap_err()));
+        let refused = write_host_line(&failing_host(std::io::ErrorKind::PermissionDenied), "{}");
+        assert!(!host_stopped_reading(&refused.unwrap_err()));
+        let daemon_gone =
+            forward_to_daemon(&mut FailingWriter(std::io::ErrorKind::BrokenPipe), "{}");
+        assert!(!host_stopped_reading(&daemon_gone.unwrap_err()));
+    }
+
+    /// A reply the proxy answers itself that the host can no longer read ends
+    /// the session, rather than counting as a failed attach.
+    #[test]
+    fn pump_host_to_daemon_reports_a_host_that_stopped_reading() {
+        let input = format!("{}\n", initialize(1, "2025-06-18"));
+        let result = pump_host_to_daemon(
+            std::io::Cursor::new(input.into_bytes()),
+            Vec::<u8>::new(),
+            &failing_host(std::io::ErrorKind::BrokenPipe),
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Mutex::new(None)),
+            &Arc::new(ReplyLedger::default()),
+        );
+        assert!(result.is_err_and(|error| host_stopped_reading(&error)));
+    }
+
+    #[test]
+    fn pump_daemon_to_host_reports_a_host_that_stopped_reading() {
+        let daemon_recv =
+            std::io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n".to_vec());
+        let result = pump_daemon_to_host(
+            daemon_recv,
+            &failing_host(std::io::ErrorKind::BrokenPipe),
+            &Arc::new(Mutex::new(None)),
+            &Arc::new(ReplyLedger::default()),
+        );
+        assert!(result.is_err_and(|error| host_stopped_reading(&error)));
     }
 }
