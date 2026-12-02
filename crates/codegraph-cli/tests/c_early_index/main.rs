@@ -2,6 +2,8 @@
 //! binary: on Windows every test binary is linked on its own, so the batch's
 //! test files are modules of a few targets instead of one binary each.
 
+#[cfg(unix)]
+mod control_char_names;
 mod database_binding;
 mod init_lifecycle;
 mod sensitive_roots;
