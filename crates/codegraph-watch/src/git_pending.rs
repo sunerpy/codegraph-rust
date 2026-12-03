@@ -23,6 +23,11 @@
 //! - the sparse checkout differs from the one the record was made under
 //!   (upstream #3177): a widening brings files in without a skip-worktree
 //!   entry, a status line or a commit;
+//! - an entry under the project hid its working-tree state (`skip-worktree`,
+//!   `assume-unchanged`) when the record was made: a file a sparse checkout
+//!   left out, or one git did not compare, can come back equal to the index
+//!   with no status line or commit, so only a full sync that finds no such
+//!   entry makes a record the fast path takes;
 //! - an untracked nested repository, a directory or symlink candidate, an
 //!   `assume-unchanged` or `skip-worktree` entry, or an ignored path the scan
 //!   would keep;
@@ -57,7 +62,8 @@ use crate::sync::{PendingChanges, modified_millis};
 /// never be read half-written).
 pub const GIT_PENDING_KEY: &str = "git_pending_state";
 
-/// 2 adds the sparse checkout; a record of another version proves nothing.
+/// 2 adds the sparse checkout and the hidden entries; a record of another
+/// version, or one missing a field, proves nothing.
 const RECORD_VERSION: u32 = 2;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_MAX_STDOUT: u64 = 64 * 1024 * 1024;
@@ -80,6 +86,12 @@ struct Record {
     submodules: bool,
     /// The sparse checkout the build started from ([`sparse_checkout_stamp`]).
     sparse: String,
+    /// Whether an entry under the project hid its working-tree state
+    /// (`skip-worktree`, `assume-unchanged`) when the build started. Such a
+    /// file can come back equal to the index with no status line or commit
+    /// (git 2.36 and later drop the skip-worktree bit of a file they find in
+    /// the work tree), so the record proves nothing about it.
+    hidden: bool,
 }
 
 /// A stable identity of everything that decides scan membership. A record
@@ -492,6 +504,7 @@ pub struct GitIndexCapture {
     submodules: bool,
     scope: String,
     sparse: String,
+    hidden: bool,
 }
 
 impl GitIndexCapture {
@@ -512,6 +525,7 @@ impl GitIndexCapture {
             submodules: flags.submodules,
             scope,
             sparse,
+            hidden: flags.hidden_changes,
         };
         test_hooks::after_git_begin(root);
         Some(capture)
@@ -566,6 +580,7 @@ impl GitIndexCapture {
             links: links_followed,
             submodules: self.submodules,
             sparse: self.sparse,
+            hidden: self.hidden,
         };
         store.set_project_metadata(GIT_PENDING_KEY, &serde_json::to_string(&record)?)?;
         Ok(())
@@ -621,6 +636,7 @@ pub(crate) fn git_fast_pending(
     if record.v != RECORD_VERSION
         || record.links
         || record.submodules
+        || record.hidden
         || record.scope != scope_fingerprint(root, options)
     {
         return Ok(None);
