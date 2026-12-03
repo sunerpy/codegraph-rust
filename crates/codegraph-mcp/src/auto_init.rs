@@ -17,7 +17,8 @@
 //! - the session serves no other indexed project and found no indexed
 //!   sub-project below its root;
 //! - `L` is not a folder no index may be built in
-//!   ([`root_guard::indexable_root_refusal`]);
+//!   ([`root_guard::indexable_root_refusal`]), nor under WSL a Windows user
+//!   folder, which that guard allows ([`windows_user_folder`]);
 //! - `L` is the root of a main git checkout ([`git_root_refusal`]);
 //! - its index namespace is plainly missing, and no other process holds it;
 //! - the installation the session runs from was not replaced;
@@ -34,9 +35,10 @@
 //! database, is answered without opening it
 //! ([`AutoInitSession::unfinished_index`]).
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -208,6 +210,68 @@ pub(crate) fn root_refusal_reason(refused: &Refused) -> String {
         RootRefusal::NetworkPath => "is a network or device path",
     };
     format!("{folder} {what}")
+}
+
+/// A Windows user folder as WSL mounts a drive, told by its spelling
+/// ([`windows_user_folder`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsUserFolder {
+    /// `/mnt/<letter>/Users`, which holds the user folders.
+    Users,
+    /// A folder directly in it, such as `/mnt/c/Users/me`.
+    User,
+}
+
+/// Which Windows user folder `path` spells as WSL mounts a drive:
+/// `/mnt/<letter>/Users` itself, or a folder directly in it, as the
+/// `%USERPROFILE%` of a Windows account is. A folder below one
+/// (`/mnt/c/Users/me/proj`) is none. `Users` is compared ignoring ASCII
+/// case, as Windows compares it, after `.` and `..` are folded. A pure path
+/// check: it reads nothing and does not ask whether this is WSL.
+pub(crate) fn windows_user_folder(path: &Path) -> Option<WindowsUserFolder> {
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return None;
+    }
+    let mut names: Vec<&OsStr> = Vec::new();
+    for component in components {
+        match component {
+            Component::Normal(name) => names.push(name),
+            Component::ParentDir => {
+                names.pop();
+            }
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let [mnt, drive, users, rest @ ..] = names.as_slice() else {
+        return None;
+    };
+    let drive_letter = drive
+        .to_str()
+        .is_some_and(|drive| drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic());
+    if mnt.to_str() != Some("mnt") || !drive_letter || !users.eq_ignore_ascii_case("Users") {
+        return None;
+    }
+    match rest {
+        [] => Some(WindowsUserFolder::Users),
+        [_] => Some(WindowsUserFolder::User),
+        _ => None,
+    }
+}
+
+/// Why no index is built in `path`, the Windows user folder `folder`, for
+/// [`did_not_run`].
+fn windows_user_folder_reason(path: &Path, folder: WindowsUserFolder) -> String {
+    match folder {
+        WindowsUserFolder::Users => format!(
+            "{} contains the Windows user folders as WSL mounts them",
+            shown(path)
+        ),
+        WindowsUserFolder::User => {
+            format!("{} is a Windows user folder as WSL mounts it", shown(path))
+        }
+    }
 }
 
 /// What an entry the git-root check looks at is, never what a link names.
@@ -633,6 +697,10 @@ pub(crate) struct AutoInitSession {
     services_failure_reported: AtomicBool,
     /// The tool timeout the session's calls run under; `None` when it is off.
     tool_timeout: Option<Duration>,
+    /// Whether this process runs under WSL ([`codegraph_core::wsl::is_wsl`]),
+    /// asked only about a folder spelled like a Windows user folder; a test
+    /// can answer instead.
+    wsl: fn() -> bool,
 }
 
 impl AutoInitSession {
@@ -648,6 +716,7 @@ impl AutoInitSession {
             roots_deadline: OnceLock::new(),
             services_failure_reported: AtomicBool::new(false),
             tool_timeout,
+            wsl: codegraph_core::wsl::is_wsl,
         })
     }
 
@@ -700,6 +769,9 @@ impl AutoInitSession {
         if let Some(refused) = guard(launch) {
             return Some(did_not_run(&root_refusal_reason(&refused)));
         }
+        if let Some(reason) = self.windows_user_folder_refusal(launch) {
+            return Some(did_not_run(&reason));
+        }
         let Some(target) = target else {
             return Some(did_not_run(&format!(
                 "this session has no default project, and it runs only for the folder the session started in, {}",
@@ -713,6 +785,16 @@ impl AutoInitSession {
             )));
         }
         None
+    }
+
+    /// Why no index is built in `path`, when this process runs under WSL and
+    /// `path` is a Windows user folder ([`windows_user_folder`]): an index
+    /// there would be as large as one of a home directory. The shared root
+    /// guard allows these folders, so `codegraph init` still indexes one
+    /// when the user runs it there.
+    fn windows_user_folder_refusal(&self, path: &Path) -> Option<String> {
+        let folder = windows_user_folder(path)?;
+        (self.wsl)().then(|| windows_user_folder_reason(path, folder))
     }
 
     fn attempt(&self) -> std::sync::MutexGuard<'_, Attempt> {
@@ -866,6 +948,10 @@ impl AutoInitSession {
         let project = paths.project();
         if let Some(refused) = guard(project) {
             return Admission::Note(did_not_run(&root_refusal_reason(&refused)));
+        }
+        // The real folder too, when the launch folder is a link to one.
+        if let Some(reason) = self.windows_user_folder_refusal(project) {
+            return Admission::Note(did_not_run(&reason));
         }
         if let Some(reason) = git_root_refusal(project, git) {
             return Admission::Note(did_not_run(&reason));
@@ -1527,8 +1613,8 @@ mod refusal_tests {
     use super::test_support::{Recorder, TempDir, building_with_database, git_root};
     use super::{
         Admission, Attempt, AutoInitPolicy, AutoInitSession, AutoInitializer, BuildExit,
-        BuildWaiter, CallFacts, RootsSeen, Unfinished, failed_note, root_refusal_reason,
-        same_directory,
+        BuildWaiter, CallFacts, RootsSeen, Unfinished, WindowsUserFolder, failed_note,
+        root_refusal_reason, same_directory, windows_user_folder,
     };
 
     /// Counts the builds it is asked to start, and starts none.
@@ -1640,6 +1726,127 @@ mod refusal_tests {
         );
         assert!(recorder.calls().is_empty());
         assert!(wsl_guard(Path::new("/mnt/c/proj")).is_none());
+    }
+
+    /// A session whose process answers `wsl` when asked whether it runs
+    /// under WSL.
+    fn session_asking(
+        launch: &Path,
+        init: &Arc<Counting>,
+        wsl: fn() -> bool,
+    ) -> Arc<AutoInitSession> {
+        let mut session = session(launch, init);
+        Arc::get_mut(&mut session).expect("a new session").wsl = wsl;
+        session
+    }
+
+    /// A root guard that refuses nothing: the shared guard does not refuse
+    /// a Windows user folder.
+    fn refuses_nothing(_: &Path) -> Option<Refused> {
+        None
+    }
+
+    /// `/mnt/<letter>/Users` and a folder directly in it are told by their
+    /// spelling: `Users` in any case, `.` and `..` folded first. A drive
+    /// root, a folder deeper in a user folder and look-alikes elsewhere are
+    /// none.
+    #[test]
+    fn windows_user_folders_are_told_by_their_spelling() {
+        use WindowsUserFolder::{User, Users};
+        let cases = [
+            ("/mnt/c/Users", Some(Users)),
+            ("/mnt/c/Users/", Some(Users)),
+            ("/mnt/d/users", Some(Users)),
+            ("/mnt/c/Users/me/proj/../..", Some(Users)),
+            ("/mnt/c/Users/me", Some(User)),
+            ("/mnt/c/USERS/me/", Some(User)),
+            ("/mnt/C/Users/Public", Some(User)),
+            ("/mnt/c/Users/./me", Some(User)),
+            ("/mnt/c/Users/me/proj/..", Some(User)),
+            ("/mnt/c/proj/../Users/me", Some(User)),
+            ("/../mnt/c/Users/me", Some(User)),
+            ("/mnt/c/Users/me/proj", None),
+            ("/mnt/c", None),
+            ("/mnt/c/proj", None),
+            ("/mnt/c/Userss/me", None),
+            ("/mnt/cd/Users/me", None),
+            ("/mnt/1/Users/me", None),
+            ("/mnt/wsl/Users/me", None),
+            ("/mnt/Users/me", None),
+            ("/home/me/mnt/c/Users/me", None),
+            ("mnt/c/Users/me", None),
+            ("/Users/me", None),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(windows_user_folder(Path::new(path)), expected, "{path}");
+        }
+    }
+
+    /// Under WSL a session started in a Windows user folder, or in the
+    /// folder that holds them, says so in its own words before it waits for
+    /// the client's roots, and admission says the same before anything is
+    /// looked at for git; no build starts.
+    #[test]
+    fn a_windows_user_folder_under_wsl_is_refused_before_anything_is_read() {
+        let cases = [
+            (
+                "/mnt/c/Users/me",
+                "Automatic initialization did not run: /mnt/c/Users/me is a Windows user folder as WSL mounts it.",
+            ),
+            (
+                "/mnt/c/Users",
+                "Automatic initialization did not run: /mnt/c/Users contains the Windows user folders as WSL mounts them.",
+            ),
+        ];
+        for (launch, expected) in cases {
+            let launch = Path::new(launch);
+            let init = Arc::new(Counting::default());
+            let recorder = Recorder::default();
+            let session = session_asking(launch, &init, || true);
+            let before =
+                session.launch_refusal_with(Some(launch), refuses_nothing, &same_directory);
+            assert_eq!(before.as_deref(), Some(expected), "before the roots wait");
+            let admission = session.admit_with(&bare_call(launch), refuses_nothing, &recorder);
+            let Admission::Note(note) = admission else {
+                panic!("{admission:?}")
+            };
+            assert_eq!(note, expected);
+            assert!(recorder.calls().is_empty(), "{:?}", recorder.calls());
+            assert_eq!(init.0.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// Off WSL the same spelling is not refused for it, and a folder not
+    /// spelled like a Windows user folder does not ask whether this is WSL.
+    #[test]
+    fn a_windows_user_folder_is_refused_only_under_wsl() {
+        let launch = Path::new("/mnt/c/Users/me");
+        let init = Arc::new(Counting::default());
+        let session = session_asking(launch, &init, || false);
+        let before = session.launch_refusal_with(Some(launch), refuses_nothing, &same_directory);
+        assert_eq!(before, None);
+        match session.admit_with(&bare_call(launch), refuses_nothing, &Recorder::default()) {
+            Admission::Note(note) => assert!(!note.contains("Windows user"), "{note}"),
+            other => panic!("{other:?}"),
+        }
+
+        let dir = TempDir::new("not-wsl-shaped");
+        let launch = git_root(&dir.path().join("launch"));
+        let session = session_asking(&launch, &init, || -> bool {
+            panic!(
+                "asked whether this is WSL about a folder not spelled like a Windows user folder"
+            )
+        });
+        let admission = session.admit_with(
+            &bare_call(&launch),
+            root_guard::indexable_root_refusal,
+            &Recorder::default(),
+        );
+        assert!(
+            matches!(admission, Admission::Started { .. }),
+            "{admission:?}"
+        );
+        assert_eq!(init.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]

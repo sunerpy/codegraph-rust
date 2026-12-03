@@ -1060,7 +1060,11 @@ these hold:
   ([Folders `init`, `index` and `sync` refuse](cli.md#folders-init-index-and-sync-refuse)):
   a filesystem or drive root, the home directory or a folder above it, a WSL
   drive root, a [sensitive folder](#sensitive-folders), or on Windows a network
-  or device path.
+  or device path. Under WSL it is not a Windows user folder either:
+  `/mnt/<letter>/Users` or a folder directly in it, such as `/mnt/c/Users/me`,
+  with `Users` in any case, as spelled or as the real path behind a link. An
+  index there would be as large as one of a home directory. `codegraph init`
+  does not refuse these folders, so you can still run it there yourself.
 - **It is the root of a main git checkout.** Its `.git` is a real directory, not
   a link, a junction or a file, with no `commondir` entry, real `objects` and
   `refs` directories, and a regular `HEAD` file of at most 256 bytes that names
