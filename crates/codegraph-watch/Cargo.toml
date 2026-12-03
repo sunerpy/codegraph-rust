@@ -41,3 +41,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
 ] }
+
+# getrlimit and setrlimit for the FSEvents stream-root budget measurement,
+# which lowers the process's soft open-file limit.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2"

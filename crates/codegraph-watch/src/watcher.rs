@@ -7413,18 +7413,22 @@ mod tests {
     /// directory link a recursive watch of its own, and one whose link leads
     /// outside the project is a stream root of its own to notify 9's FSEvents
     /// backend, which refuses a root past a twelfth of the process's soft
-    /// open-file limit with `MaxFilesWatch` and keeps the roots it has. With 40
-    /// such links this prints, on lines starting `fsevents budget:`, the limits
-    /// this process has, each notice the start gave and how many of them are
-    /// `watch <path> warning`, and expects an edit at the project root to sync
-    /// as usual. Every watcher in the process shares the budget, so it runs
-    /// alone: `cargo test -p codegraph-watch --lib <name> -- --ignored --exact
-    /// --test-threads=1 --nocapture`.
+    /// open-file limit with `MaxFilesWatch` and keeps the roots it has. The
+    /// test sets the soft limit to 256 for the start it measures, a budget of
+    /// 21 roots, so at most 20 of the 40 links fit beside the project root;
+    /// the limit is put back when the test ends. It prints, on lines starting
+    /// `fsevents budget:`, the limits, each notice the start gave and how many
+    /// of them are `watch <path> warning`, and expects at least one such
+    /// warning and an edit at the project root to sync as usual. Every watcher
+    /// in the process shares the budget, so it runs alone: `cargo test -p
+    /// codegraph-watch --lib <name> -- --ignored --exact --test-threads=1
+    /// --nocapture`.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "a macOS measurement; run alone with --ignored --exact --test-threads=1"]
     fn symlink_dirs_past_the_fsevents_root_budget_warn_and_the_root_still_syncs() {
         const LINKS: usize = 40;
+        const SOFT: libc::rlim_t = 256;
         let _env = crate::test_env::env_guard();
         let dir = crate::sync::tests::TestDir::new("watch-fsevents-budget");
         fs::write(dir.path().join("app.ts"), "export const app = 1;\n").unwrap();
@@ -7438,18 +7442,13 @@ mod tests {
                 "link {n} must be created"
             );
         }
-        // A child inherits this process's limits, soft and hard.
-        let shell = std::process::Command::new("/bin/sh")
-            .args(["-c", "ulimit -n; ulimit -Hn"])
-            .output()
-            .expect("run /bin/sh");
-        let limits = String::from_utf8_lossy(&shell.stdout).into_owned();
-        let mut fields = limits.split_whitespace();
-        let soft = fields.next().unwrap_or("?");
-        let hard = fields.next().unwrap_or("?");
-        let budget = soft
-            .parse::<usize>()
-            .map_or_else(|_| "?".to_string(), |soft| (soft / 12).to_string());
+        // The limit is set only once a first watcher has started and stopped,
+        // so the start measured below runs under it even where a process
+        // adjusts its own limit when it first starts a watcher.
+        let first = crate::sync::tests::TestDir::new("watch-fsevents-budget-first");
+        let (first_watcher, _, _) = recording_watcher(first.path());
+        first_watcher.stop();
+        let limit = SoftOpenFileLimit::set(SOFT);
 
         let synced: Recorded = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&synced);
@@ -7474,6 +7473,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        let soft_after_start = open_file_limit().rlim_cur;
         // Native backends (FSEvents) need a moment before streams report.
         std::thread::sleep(Duration::from_millis(300));
         fs::write(dir.path().join("app.ts"), "export const app = 2;\n").unwrap();
@@ -7485,8 +7485,25 @@ mod tests {
             .iter()
             .filter(|notice| notice.starts_with("watch ") && notice.contains(" warning: "))
             .count();
+        let shown = |value: libc::rlim_t| {
+            if value == libc::RLIM_INFINITY {
+                "unlimited".to_string()
+            } else {
+                value.to_string()
+            }
+        };
+        let budget = limit.soft / 12;
+        // libtest has already printed this test's name on the current line.
+        println!();
         println!(
-            "fsevents budget: RLIMIT_NOFILE soft={soft} hard={hard}, soft/12 = {budget} roots"
+            "fsevents budget: RLIMIT_NOFILE soft={} hard={} before the test; soft set to {} for the start, soft/12 = {budget} roots",
+            shown(limit.original.rlim_cur),
+            shown(limit.original.rlim_max),
+            limit.soft
+        );
+        println!(
+            "fsevents budget: soft limit once the start returned: {}",
+            shown(soft_after_start)
         );
         for notice in notices.iter() {
             println!("fsevents budget: notice: {notice}");
@@ -7496,9 +7513,67 @@ mod tests {
             notices.len()
         );
         println!("fsevents budget: an edit at the project root synced: {root_synced}");
+        assert_eq!(
+            soft_after_start, limit.soft,
+            "the measured start ran under the soft limit this test set"
+        );
+        assert!(
+            warnings > 0,
+            "{LINKS} links past a budget of {budget} roots give a `watch <path> warning`: {notices:?}"
+        );
         assert!(
             root_synced,
             "an edit at the project root syncs with {LINKS} directory links: {notices:?}"
         );
+    }
+
+    /// This process's open-file limits.
+    #[cfg(target_os = "macos")]
+    fn open_file_limit() -> libc::rlimit {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes one rlimit through a pointer to a live one.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        assert_eq!(rc, 0, "getrlimit: {}", io::Error::last_os_error());
+        limit
+    }
+
+    /// The soft open-file limit set for one measurement, the hard limit left
+    /// as it is; dropping this puts back the limits it found.
+    #[cfg(target_os = "macos")]
+    struct SoftOpenFileLimit {
+        original: libc::rlimit,
+        soft: libc::rlim_t,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl SoftOpenFileLimit {
+        fn set(soft: libc::rlim_t) -> Self {
+            let original = open_file_limit();
+            let soft = soft.min(original.rlim_max);
+            let limit = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: original.rlim_max,
+            };
+            // SAFETY: setrlimit reads one rlimit through a pointer to a live one.
+            let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+            assert_eq!(rc, 0, "setrlimit: {}", io::Error::last_os_error());
+            Self { original, soft }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for SoftOpenFileLimit {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.original) } != 0 {
+                eprintln!(
+                    "fsevents budget: RLIMIT_NOFILE not put back: {}",
+                    io::Error::last_os_error()
+                );
+            }
+        }
     }
 }

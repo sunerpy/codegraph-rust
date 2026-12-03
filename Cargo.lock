@@ -702,6 +702,7 @@ dependencies = [
  "codegraph-resolve",
  "codegraph-store",
  "codegraph-watch",
+ "libc",
  "notify",
  "rayon",
  "rusqlite",
