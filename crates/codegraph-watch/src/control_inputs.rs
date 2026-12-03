@@ -271,14 +271,24 @@ fn digest_within(project_root: &Path, relative: &str) -> Option<String> {
     file_digest(&join_within_root(project_root, relative).ok()?)
 }
 
-/// The digest of `relative`, a project path whose readers probe and read it
-/// only once [`codegraph_resolve::pathutil::lexical_relative`] keeps it:
-/// `None`, with nothing read or probed, for one that rule refuses, which
-/// those readers never read. A kept one is joined to `project_root` as they
-/// join it.
-fn contained_digest(project_root: &Path, relative: &str) -> Option<String> {
-    let normalized = codegraph_resolve::pathutil::lexical_relative(relative)?;
-    file_digest(&project_root.join(normalized))
+/// Record `relative`, a project path whose readers probe and read it only
+/// once [`codegraph_resolve::pathutil::lexical_relative`] keeps it, with its
+/// digest: a kept one joined to `project_root` as they join it. One that
+/// rule refuses is read by none of those readers and nothing is read or
+/// probed for it: it gets no digest unless another list has recorded it,
+/// as the workspace inputs record a member's `package.json`, which the
+/// workspace loader reads whatever that rule says. Either order of the two
+/// lists gives the same row.
+fn record_contained(out: &mut Digests, project_root: &Path, relative: String) {
+    match codegraph_resolve::pathutil::lexical_relative(&relative) {
+        Some(normalized) => {
+            let digest = file_digest(&project_root.join(normalized));
+            out.insert(relative, digest);
+        }
+        None => {
+            out.entry(relative).or_insert(None);
+        }
+    }
 }
 
 /// A listing's digest: the names, one per line; `None` for no directory.
@@ -368,18 +378,18 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // where `lexical_relative` keeps it, so the digest follows that
             // rule.
             for relative in codegraph_resolve::frameworks::angular_router::app_marker_inputs(&js) {
-                let digest = contained_digest(project_root, &relative);
-                out.insert(relative, digest);
+                record_contained(&mut out, project_root, relative);
             }
             // The manifests framework detection reads (upstream #2395): the
             // root's, the ones one or two directories down from any indexed
             // file, and the ones deeper above JavaScript-family code. Their
-            // reader, too, reads one only where `lexical_relative` keeps it.
+            // reader, too, reads one only where `lexical_relative` keeps it;
+            // a key it refuses keeps the digest the workspace inputs gave a
+            // member's manifest.
             let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
             for relative in codegraph_resolve::frameworks::package_deps::manifest_candidates(&paths)
             {
-                let digest = contained_digest(project_root, &relative);
-                out.insert(relative, digest);
+                record_contained(&mut out, project_root, relative);
             }
         }
         ControlKind::Csharp => {

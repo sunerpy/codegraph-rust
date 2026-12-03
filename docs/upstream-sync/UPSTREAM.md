@@ -81,9 +81,9 @@
   2026-12-03 release entry below.
 - **Project containment (hard invariant 5 of [`AGENTS.md`](../../AGENTS.md)):**
   on the branch and unreleased, the JavaScript control-input digests probe no
-  path their readers refuse, the walks that name the manifest and path-alias
-  config folders above a file name none for a path not in stored form, and a
-  Dart package walk that reaches the filesystem root ends there; the C# project
+  path their readers refuse, the walks that name the path-alias config folders
+  and the manifest folders above a file name none for a path not in stored form
+  (the manifest reader reads a `\` as `/` first), and a Dart package walk that reaches the filesystem root ends there; the C# project
   files and the Dart pubspecs have been read only where they stay lexically
   inside the root since `v0.56.2` (#363), and a workspaces entry outside the
   project (`d2facd72`, #3351, the former A1b) is still read, a known gap that B
