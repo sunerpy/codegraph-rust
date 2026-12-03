@@ -890,8 +890,27 @@ mod tests {
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("start an unrelated process");
-            Self(child)
+            let unrelated = Self(child);
+            unrelated.wait_for_its_arguments();
+            unrelated
         }
+
+        /// Linux returns from `spawn` once the child's exec has replaced its
+        /// memory, before the new program's arguments are set up: until then
+        /// its `cmdline` reads empty. Wait for them, so a description sees the
+        /// program the child became.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn wait_for_its_arguments(&self) {
+            let cmdline = format!("/proc/{}/cmdline", self.pid());
+            let deadline = Instant::now() + BUDGET;
+            while std::fs::read(&cmdline).map_or(true, |bytes| bytes.is_empty()) {
+                assert!(Instant::now() < deadline, "{cmdline} stayed empty");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        fn wait_for_its_arguments(&self) {}
 
         fn pid(&self) -> u32 {
             self.0.id()

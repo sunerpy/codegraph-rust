@@ -1433,10 +1433,9 @@ fn pattern_matches(relative: &str, pattern: &str) -> bool {
 /// Single source of truth for the `include`/`exclude` PATH-MATCH decision,
 /// shared with `codegraph-watch` so the live watcher's scope is byte-identical
 /// to the scan's (AGENTS.md "sync == index --force"). This is the WHOLE-relative
-/// path `.gitignore`-style semantics of [`pattern_matches`] — NOT the watcher's
-/// basename-glob `rule_matches`, which the two crates previously diverged on
-/// (`gen*` matched `gen/helper.ts` in the scan but not the watcher). Argument
-/// order is `(pattern, relative)` to read like "does this pattern match?".
+/// path `.gitignore`-style semantics of [`pattern_matches`], so `gen*` matches
+/// `gen/helper.ts` in the scan and the watcher alike. Argument order is
+/// `(pattern, relative)` to read like "does this pattern match?".
 pub fn include_exclude_pattern_matches(pattern: &str, relative: &str) -> bool {
     pattern_matches(relative, pattern)
 }
