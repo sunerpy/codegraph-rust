@@ -763,6 +763,88 @@ fn auto_init_creates_nothing_where_a_parent_replaced_during_its_scan_leads() {
     );
 }
 
+/// The parent of the folder the session checked became a link to another
+/// directory after the rebuild of the automatic initialization took the
+/// exclusive index lease in the folder. Checking under the lease, the rebuild
+/// refuses: no database and no index state are written, neither in the folder
+/// the link leads to nor in the one the session checked, where only what
+/// taking the lease created stays. The `init` stops right after it takes the
+/// lease while the test swaps the parent.
+#[cfg(unix)]
+#[test]
+fn auto_init_writes_no_index_where_a_parent_replaced_under_its_lease_leads() {
+    use std::io::Write as _;
+
+    let fixture = Fixture::new("auto-init-relinked-under-lease");
+    let team = fixture.base.join("team");
+    let checked = team.join("app");
+    let other = fixture.base.join("other");
+    let elsewhere = other.join("app");
+    fs::create_dir_all(&checked).unwrap();
+    fs::write(checked.join("main.rs"), "pub fn main_entry() {}\n").unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("notes.rs"), "pub fn note() {}\n").unwrap();
+    let paths = IndexPaths::resolve(&checked, None).expect("resolve the checked folder");
+    let elsewhere_paths = IndexPaths::resolve(&elsewhere, None).expect("resolve the other folder");
+    let (barrier, address) = lease_barrier();
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", checked.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env("CODEGRAPH_AUTO_INIT_INTERNAL", "1")
+        .env(CHECKED_IDENTITY, paths.project_identity())
+        .env(BARRIER_MODE, "exclusive")
+        .env(BARRIER_ADDR, &address);
+
+    let started = Instant::now();
+    let mut child = command.spawn().expect("spawn codegraph");
+    let mut release = parked_at(&barrier, b'X', &mut child);
+    fs::rename(&team, fixture.base.join("team.orig")).expect("move the checked parent");
+    std::os::unix::fs::symlink(&other, &team).expect("link the parent's name elsewhere");
+    release.write_all(b"R").expect("release the lease barrier");
+    let run = finish(child, started);
+
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the automatic init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let body = error_body(&run);
+    assert!(
+        body.contains("is not the folder the MCP session checked"),
+        "the error must say that the folder is not the one the session checked: {body}"
+    );
+    assert!(
+        !elsewhere_paths.current_db().exists(),
+        "no database may be written in the folder the link leads to"
+    );
+    for slot in elsewhere_paths.state_slots() {
+        assert!(
+            fs::symlink_metadata(&slot).is_err(),
+            "no state may be published in the folder the link leads to, but {} exists",
+            slot.display()
+        );
+    }
+    let moved_root = fixture.base.join("team.orig/app/.codegraph");
+    let names = paths
+        .state_slots()
+        .map(|slot| slot.file_name().unwrap().to_owned());
+    for name in names
+        .iter()
+        .chain([paths.current_db().file_name().unwrap().to_owned()].iter())
+    {
+        assert!(
+            fs::symlink_metadata(moved_root.join(name)).is_err(),
+            "nothing but the lease's own files may stay in the folder the session checked, \
+             but {} exists",
+            moved_root.join(name).display()
+        );
+    }
+}
+
 /// The line `init` prints on stderr before it rebuilds an index whose previous
 /// build did not finish.
 #[cfg(unix)]
