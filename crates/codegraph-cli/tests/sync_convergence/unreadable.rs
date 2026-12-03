@@ -11,28 +11,36 @@
 //! inventory, full or through git, counts such a file as modified. A file
 //! over `max_file_size` is stamped from its stat alone and never opened.
 //!
-//! A symlink the scan cannot follow is no read failure. The scan passes by a
-//! file link whose target it cannot stat and a directory link it cannot list,
-//! so a fresh index has no row for the link or for any file behind it, though
-//! a stat of such a path is refused as one in a directory without its search
-//! bit is. Each sync removes such a row: the in-process one handed the path,
-//! and the one a framework change makes extract every stored file again. One
-//! known gap is an ignored case: when that framework-change pass removes the
-//! only file of a directory, the `control_inputs` rows still list the
-//! directory's control files. A full build records the links it followed. A
-//! regular file that has taken a recorded link's place is no link, though a
-//! directory without its search bit refuses a lookup of either: the
-//! directory lists it as a regular file, so each index records its error
-//! row. A recorded link gone from such a directory leaves, as a removed file
-//! does.
+//! A path at which the scan admits no file is no read failure, though a stat
+//! of it is refused as one in a directory without its search bit is. Such a
+//! directory refuses a lookup of every entry in it, but still lists the
+//! entries with their types, and the scan goes by those: it admits a regular
+//! file, descends into a directory, follows a file link whose target it can
+//! stat and a directory link it can list, and passes by anything else. A
+//! fresh index therefore has no row for a link the scan cannot follow, a file
+//! behind one, a FIFO, or a file gone from the directory. A sync whose stat
+//! and lookup of a stored path are both refused goes by the same listing,
+//! whether the path was a regular file at the last full build, a link that
+//! build followed and recorded, or neither: it records the error row of a
+//! regular file and removes the row of any other path. So does each sync:
+//! `codegraph sync`, the in-process one handed the paths, the one a framework
+//! change makes extract every stored file again, and, on Linux, a live
+//! watcher's. Only where a directory cannot be listed, so that no scan can
+//! complete, does a sync tell a link by the record of the links the last full
+//! build followed. One known gap is an ignored case: when that
+//! framework-change pass removes the only file of a directory, the
+//! `control_inputs` rows still list the directory's control files.
 //!
 //! Each case changes the permissions of an indexed tree, brings a `cli` tree
 //! (`codegraph sync`) and a `watch` tree (`codegraph_watch::sync_changed_paths`
 //! handed the changed path) up to date, and compares each with a fresh
 //! `init` of the same disk state, as [`run_case`](super::run_case) does: every
-//! canonical row and the metadata rows the matrix compares. Unix only, where
-//! `chmod` changes what a reader may open; root may open anything, so each
-//! case says so and checks nothing when run as root.
+//! canonical row and the metadata rows the matrix compares. The live-watcher
+//! case runs `codegraph_watch::ProjectWatcher` on its `watch` tree instead,
+//! and the case of a directory that cannot be listed compares the rows with
+//! fixed ones, since no index of that disk state can be built. Unix only,
+//! where `chmod` changes what a reader may open; root may open anything, so
+//! each case says so and checks nothing when run as root.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -1217,8 +1225,8 @@ fn a_file_behind_a_directory_link_still_followed_keeps_its_error_row() {
 }
 
 /// Whether the record of the links `tree`'s index was built through names
-/// `relative` as a file link.
-fn records_a_file_link(tree: &Tree, relative: &str) -> bool {
+/// `relative` as a link of `kind`, `"file"` or `"dir"`.
+fn records_a_link(tree: &Tree, relative: &str, kind: &str) -> bool {
     support::project_metadata_with_prefix(&tree.db(), "followed_links")
         .into_iter()
         .filter(|(key, _)| key == "followed_links")
@@ -1227,7 +1235,7 @@ fn records_a_file_link(tree: &Tree, relative: &str) -> bool {
             record.as_array().is_some_and(|links| {
                 links
                     .iter()
-                    .any(|link| link[0] == relative && link[2] == "file")
+                    .any(|link| link[0] == relative && link[2] == kind)
             })
         })
 }
@@ -1269,7 +1277,7 @@ fn recorded_link_leaves(case: &str, replacement: Option<&str>, reach: Reach) {
             tree.label
         );
         assert!(
-            records_a_file_link(tree, stored),
+            records_a_link(tree, stored, "file"),
             "[{case}] the {} index records {stored} as a file link",
             tree.label
         );
@@ -1376,5 +1384,591 @@ fn a_recorded_link_gone_from_a_directory_without_its_search_bit_leaves() {
         "a_recorded_link_gone_from_a_directory_without_its_search_bit_leaves",
         None,
         Reach::Handed,
+    );
+}
+
+/// The path the replacement cases replace.
+const REPLACED: &str = "src/x.ts";
+
+/// What takes the place of [`REPLACED`] before `src` loses its search bit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Replacement {
+    /// A link to the file `priv/shared.ts` beside the project.
+    FileLink,
+    /// A FIFO.
+    Fifo,
+    /// Nothing: the path is removed.
+    Nothing,
+}
+
+impl Replacement {
+    /// Puts the replacement at [`REPLACED`] in `tree`, where nothing is.
+    #[track_caller]
+    fn make(self, tree: &Tree) {
+        match self {
+            Self::FileLink => tree.link(REPLACED, &tree.outside("priv/shared.ts")),
+            Self::Fifo => make_fifo(&tree.path(REPLACED)),
+            Self::Nothing => {}
+        }
+    }
+
+    /// Whether `kind`, the type a listing gives an entry, is the
+    /// replacement's.
+    fn listed_as(self, kind: fs::FileType) -> bool {
+        use std::os::unix::fs::FileTypeExt as _;
+        match self {
+            Self::FileLink => kind.is_symlink(),
+            Self::Fifo => kind.is_fifo(),
+            Self::Nothing => false,
+        }
+    }
+}
+
+/// Makes `path` a FIFO.
+#[track_caller]
+fn make_fifo(path: &Path) {
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .expect("a path without a NUL byte");
+    // SAFETY: mkfifo(3) with a NUL-terminated path that outlives the call.
+    let made = unsafe { libc::mkfifo(name.as_ptr(), 0o644) };
+    assert_eq!(
+        made,
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        io::Error::last_os_error()
+    );
+}
+
+/// The type `dir` of `tree` lists `name` with; `None` when it lists no such
+/// name.
+#[track_caller]
+fn listed_type(tree: &Tree, dir: &str, name: &str) -> Option<fs::FileType> {
+    fs::read_dir(tree.path(dir))
+        .unwrap_or_else(|err| panic!("[{}] list {dir}: {err}", tree.label))
+        .map(|entry| entry.expect("a directory entry"))
+        .find(|entry| entry.file_name() == name)
+        .map(|entry| entry.file_type().expect("the type the listing gives"))
+}
+
+/// A stat and a lookup of `relative` in `tree` must both be refused: what
+/// taking the search bit of a directory above it away leaves.
+#[track_caller]
+fn assert_stat_and_lookup_refused(case: &str, tree: &Tree, relative: &str) {
+    let path = tree.path(relative);
+    for (what, result) in [
+        ("stat", fs::metadata(&path)),
+        ("lookup", fs::symlink_metadata(&path)),
+    ] {
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied),
+            "[{case}] the {} tree's {what} of {relative} must be refused: {result:?}",
+            tree.label
+        );
+    }
+}
+
+/// `src` must list [`REPLACED`] as `replacement`, or not at all for
+/// [`Replacement::Nothing`], while it refuses a stat and a lookup of it.
+#[track_caller]
+fn assert_src_lists(case: &str, tree: &Tree, replacement: Replacement) {
+    let name = REPLACED.rsplit('/').next().expect("a file name");
+    match listed_type(tree, "src", name) {
+        Some(kind) => assert!(
+            replacement.listed_as(kind),
+            "[{case}] the {} tree's src lists {name} as {kind:?}, not as {replacement:?}",
+            tree.label
+        ),
+        None => assert_eq!(
+            replacement,
+            Replacement::Nothing,
+            "[{case}] the {} tree's src no longer lists {name}",
+            tree.label
+        ),
+    }
+    assert_stat_and_lookup_refused(case, tree, REPLACED);
+}
+
+/// [`REPLACED`], a regular file or, with `recorded_link`, a file link the
+/// full build followed and recorded, gives way to `replacement`, and `src`
+/// then loses its search bit: `src` lists what took the path's place with
+/// its type, or no longer lists the name, and refuses a lookup of it. The
+/// scan goes by the listing and admits no file at the path, so a fresh index
+/// has no row for it, while `src/a.ts` beside it, a regular file, has its
+/// error row. So must each sync (the in-process one reaching the path as
+/// `reach` says), whether the record names the path as a link, as one that
+/// is gone, or not at all.
+fn replaced_in_a_directory_without_its_search_bit(
+    case: &str,
+    recorded_link: bool,
+    replacement: Replacement,
+    reach: Reach,
+) {
+    if !modes_apply(case) {
+        return;
+    }
+    let mut files = vec![
+        ("package.json", PLAIN_PACKAGE),
+        ("server/app.js", EXPRESS_SERVER),
+        ("src/a.ts", A_TS),
+    ];
+    if !recorded_link {
+        files.push((REPLACED, SHARED_TS));
+    }
+    let mut cli = Tree::new("cli", &files);
+    let mut watch = Tree::new("watch", &files);
+    for tree in [&cli, &watch] {
+        tree.write_outside("priv/shared.ts", SHARED_TS);
+        if recorded_link {
+            tree.link(REPLACED, &tree.outside("priv/shared.ts"));
+        }
+        tree.init();
+        let row = tree.file_row(REPLACED);
+        assert!(
+            row.as_ref().is_some_and(|row| row.nodes > 0),
+            "[{case}] the {} index holds {REPLACED}: {row:?}",
+            tree.label
+        );
+        assert_eq!(
+            records_a_link(tree, REPLACED, "file"),
+            recorded_link,
+            "[{case}] whether the {} index records {REPLACED} as a file link",
+            tree.label
+        );
+    }
+    for tree in [&mut cli, &mut watch] {
+        let path = tree.path(REPLACED);
+        fs::remove_file(&path).unwrap_or_else(|err| panic!("remove {}: {err}", path.display()));
+        replacement.make(tree);
+        tree.chmod("src", 0o644);
+        assert_src_lists(case, tree, replacement);
+        if reach == Reach::FrameworkChange {
+            tree.write("package.json", EXPRESS_PACKAGE, 1);
+        }
+    }
+    let pending = changes(&[], &["src/a.ts"], &[REPLACED]);
+    assert_pending(case, &cli, &watch, &pending, PendingSource::FullInventory);
+    cli.cli_sync();
+    match reach {
+        Reach::FrameworkChange => watch.watch_sync(&["package.json"]),
+        Reach::Handed => watch.watch_sync(&["src/a.ts", REPLACED]),
+        Reach::HandedNewLink => unreachable!("[{case}] the full build indexed the path"),
+    }
+
+    let package = if reach == Reach::FrameworkChange {
+        EXPRESS_PACKAGE
+    } else {
+        PLAIN_PACKAGE
+    };
+    let mut fresh = Tree::new(
+        "fresh",
+        &[
+            ("package.json", package),
+            ("server/app.js", EXPRESS_SERVER),
+            ("src/a.ts", A_TS),
+        ],
+    );
+    fresh.write_outside("priv/shared.ts", SHARED_TS);
+    replacement.make(&fresh);
+    fresh.chmod("src", 0o644);
+    fresh.init();
+    assert_rows(case, &[&fresh], "src/a.ts", &FileStamp::read_failed(DENIED));
+    assert_eq!(
+        fresh.file_row(REPLACED),
+        None,
+        "[{case}] the fresh index's row of {REPLACED}"
+    );
+    if reach == Reach::FrameworkChange {
+        assert_edge(case, "fresh", &fresh.graph(), HEALTH_ROUTE);
+    }
+    assert_converges(case, &fresh, &[&cli, &watch]);
+}
+
+#[test]
+fn a_file_replaced_by_a_link_in_a_directory_without_its_search_bit_leaves_when_handed_to_a_sync() {
+    replaced_in_a_directory_without_its_search_bit(
+        "a_file_replaced_by_a_link_in_a_directory_without_its_search_bit_leaves_when_handed_to_a_sync",
+        false,
+        Replacement::FileLink,
+        Reach::Handed,
+    );
+}
+
+#[test]
+fn a_file_replaced_by_a_link_in_a_directory_without_its_search_bit_leaves_on_a_framework_change() {
+    replaced_in_a_directory_without_its_search_bit(
+        "a_file_replaced_by_a_link_in_a_directory_without_its_search_bit_leaves_on_a_framework_change",
+        false,
+        Replacement::FileLink,
+        Reach::FrameworkChange,
+    );
+}
+
+#[test]
+fn a_file_removed_from_a_directory_without_its_search_bit_leaves_when_handed_to_a_sync() {
+    replaced_in_a_directory_without_its_search_bit(
+        "a_file_removed_from_a_directory_without_its_search_bit_leaves_when_handed_to_a_sync",
+        false,
+        Replacement::Nothing,
+        Reach::Handed,
+    );
+}
+
+#[test]
+fn a_file_removed_from_a_directory_without_its_search_bit_leaves_on_a_framework_change() {
+    replaced_in_a_directory_without_its_search_bit(
+        "a_file_removed_from_a_directory_without_its_search_bit_leaves_on_a_framework_change",
+        false,
+        Replacement::Nothing,
+        Reach::FrameworkChange,
+    );
+}
+
+#[test]
+fn a_file_replaced_by_a_fifo_in_a_directory_without_its_search_bit_leaves_when_handed_to_a_sync() {
+    replaced_in_a_directory_without_its_search_bit(
+        "a_file_replaced_by_a_fifo_in_a_directory_without_its_search_bit_leaves_when_handed_to_a_sync",
+        false,
+        Replacement::Fifo,
+        Reach::Handed,
+    );
+}
+
+#[test]
+fn a_recorded_link_replaced_by_a_fifo_in_a_directory_without_its_search_bit_leaves_when_handed_to_a_sync()
+ {
+    replaced_in_a_directory_without_its_search_bit(
+        "a_recorded_link_replaced_by_a_fifo_in_a_directory_without_its_search_bit_leaves_when_handed_to_a_sync",
+        true,
+        Replacement::Fifo,
+        Reach::Handed,
+    );
+}
+
+#[test]
+fn a_recorded_link_replaced_by_a_fifo_in_a_directory_without_its_search_bit_leaves_on_a_framework_change()
+ {
+    replaced_in_a_directory_without_its_search_bit(
+        "a_recorded_link_replaced_by_a_fifo_in_a_directory_without_its_search_bit_leaves_on_a_framework_change",
+        true,
+        Replacement::Fifo,
+        Reach::FrameworkChange,
+    );
+}
+
+/// `src/lib`, a directory link the full build followed and recorded (to
+/// `priv/lib`, whose `shared.ts` the index holds as `src/lib/shared.ts`),
+/// gives way to a regular file named `lib`, and `src` then loses its search
+/// bit: `src` lists `lib` as a regular file, so no directory holds
+/// `src/lib/shared.ts` any more, though a stat of it is refused rather than
+/// told it names no directory. A fresh index has no row for it and an error
+/// row for `src/a.ts`; so must each sync (the in-process one reaching the
+/// path as `reach` says), though the record still names `src/lib` as a link.
+fn recorded_directory_link_replaced_by_a_file(case: &str, reach: Reach) {
+    if !modes_apply(case) {
+        return;
+    }
+    let files = [
+        ("package.json", PLAIN_PACKAGE),
+        ("server/app.js", EXPRESS_SERVER),
+        ("src/a.ts", A_TS),
+    ];
+    let linked = Linked::Dir;
+    let stored = linked.stored();
+    let mut cli = Tree::new("cli", &files);
+    let mut watch = Tree::new("watch", &files);
+    for tree in [&cli, &watch] {
+        tree.write_outside(linked.target_file(), SHARED_TS);
+        tree.link(linked.link(), &tree.outside(linked.target()));
+        tree.init();
+        let row = tree.file_row(stored);
+        assert!(
+            row.as_ref().is_some_and(|row| row.nodes > 0),
+            "[{case}] the {} index holds {stored} through the link: {row:?}",
+            tree.label
+        );
+        assert!(
+            records_a_link(tree, linked.link(), "dir"),
+            "[{case}] the {} index records {} as a directory link",
+            tree.label,
+            linked.link()
+        );
+    }
+    for tree in [&mut cli, &mut watch] {
+        let link = tree.path(linked.link());
+        fs::remove_file(&link).unwrap_or_else(|err| panic!("remove {}: {err}", link.display()));
+        tree.write(linked.link(), "not a directory\n", 1);
+        tree.chmod("src", 0o644);
+        let name = linked.link().rsplit('/').next().expect("a link name");
+        let listed = listed_type(tree, "src", name);
+        assert!(
+            listed.is_some_and(|kind| kind.is_file()),
+            "[{case}] the {} tree's src lists {name} as a regular file: {listed:?}",
+            tree.label
+        );
+        assert_stat_and_lookup_refused(case, tree, stored);
+        if reach == Reach::FrameworkChange {
+            tree.write("package.json", EXPRESS_PACKAGE, 1);
+        }
+    }
+    let pending = changes(&[], &["src/a.ts"], &[stored]);
+    assert_pending(case, &cli, &watch, &pending, PendingSource::FullInventory);
+    cli.cli_sync();
+    match reach {
+        Reach::FrameworkChange => watch.watch_sync(&["package.json"]),
+        Reach::Handed => watch.watch_sync(&["src/a.ts", stored]),
+        Reach::HandedNewLink => unreachable!("[{case}] the link is a recorded one"),
+    }
+
+    let package = if reach == Reach::FrameworkChange {
+        EXPRESS_PACKAGE
+    } else {
+        PLAIN_PACKAGE
+    };
+    let mut fresh = Tree::new(
+        "fresh",
+        &[
+            ("package.json", package),
+            ("server/app.js", EXPRESS_SERVER),
+            ("src/a.ts", A_TS),
+        ],
+    );
+    fresh.write(linked.link(), "not a directory\n", 1);
+    fresh.chmod("src", 0o644);
+    fresh.init();
+    assert_rows(case, &[&fresh], "src/a.ts", &FileStamp::read_failed(DENIED));
+    assert_eq!(
+        fresh.file_row(stored),
+        None,
+        "[{case}] the fresh index's row of {stored}"
+    );
+    if reach == Reach::FrameworkChange {
+        assert_edge(case, "fresh", &fresh.graph(), HEALTH_ROUTE);
+    }
+    assert_converges(case, &fresh, &[&cli, &watch]);
+}
+
+#[test]
+fn a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_when_handed_to_a_sync() {
+    recorded_directory_link_replaced_by_a_file(
+        "a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_when_handed_to_a_sync",
+        Reach::Handed,
+    );
+}
+
+#[test]
+#[ignore = "unscheduled: when the framework-change loop removes the only file of src/lib, the \
+            sync writes the control_inputs rows it computed before the loop, which still list \
+            the control files of src/lib"]
+fn a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_on_a_framework_change() {
+    recorded_directory_link_replaced_by_a_file(
+        "a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_on_a_framework_change",
+        Reach::FrameworkChange,
+    );
+}
+
+/// How long a live watcher may take to report an edit on a loaded runner.
+#[cfg(target_os = "linux")]
+const REPORTED_WITHIN: Duration = Duration::from_secs(60);
+
+/// Waits until a sync of the live watcher whose completed syncs `synced`
+/// collects the trigger paths of has handled `relative`.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn wait_for_a_sync_of(case: &str, synced: &std::sync::Mutex<Vec<String>>, relative: &str) {
+    let deadline = Instant::now() + REPORTED_WITHIN;
+    while !synced
+        .lock()
+        .expect("the trigger paths")
+        .iter()
+        .any(|path| path == relative)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "[{case}] no sync of the live watcher handled {relative} within {REPORTED_WITHIN:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A live watcher (`codegraph_watch::ProjectWatcher` on inotify) sees the
+/// indexed regular file [`REPLACED`] give way to a file link and `src` lose
+/// its search bit in one burst. Reading the links again finds them as they
+/// were, since the scan cannot follow the new link, so the watcher hands the
+/// path to its incremental sync rather than running a full one. That sync
+/// must remove the path's row: `src` lists the path as a link, and a fresh
+/// index of the same disk state has no row for it. No other file is in
+/// `src`, as a watcher hands no file to a sync for a directory's mode change.
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::field_reassign_with_default)] // WatchOptions has private test hooks.
+fn a_file_a_live_watcher_sees_replaced_by_a_link_in_a_directory_without_its_search_bit_leaves() {
+    use std::sync::{Arc, Mutex};
+
+    use codegraph_watch::{ProjectWatcher, WatchOptions};
+
+    const CASE: &str = "a_file_a_live_watcher_sees_replaced_by_a_link_in_a_directory_without_its_search_bit_leaves";
+    const CANARY: &str = "canary.ts";
+    if !modes_apply(CASE) {
+        return;
+    }
+    let files = [
+        ("package.json", PLAIN_PACKAGE),
+        ("server/app.js", EXPRESS_SERVER),
+        (REPLACED, SHARED_TS),
+    ];
+    let mut watch = Tree::new("watch", &files);
+    watch.write_outside("priv/shared.ts", SHARED_TS);
+    watch.init();
+    let row = watch.file_row(REPLACED);
+    assert!(
+        row.as_ref().is_some_and(|row| row.nodes > 0),
+        "[{CASE}] the watch index holds {REPLACED}: {row:?}"
+    );
+
+    let synced = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&synced);
+    let mut options = WatchOptions::default();
+    options.debounce = Duration::from_millis(200);
+    // No periodic full reconcile: the case is the sync the events start.
+    options.drift_sentinel = None;
+    options.on_sync_complete = Some(Arc::new(move |outcome| {
+        sink.lock()
+            .expect("the trigger paths")
+            .extend(outcome.trigger_paths);
+    }));
+    let watcher = ProjectWatcher::start(&watch.root, options)
+        .expect("start the watcher")
+        .expect("watching is enabled for a temporary project");
+    // The backend is reporting once a canary edit reaches a sync.
+    let deadline = Instant::now() + REPORTED_WITHIN;
+    let mut canary = String::new();
+    for round in 1.. {
+        canary = format!("export const canary = {round};\n");
+        watch.write(CANARY, &canary, round);
+        std::thread::sleep(Duration::from_millis(250));
+        if synced
+            .lock()
+            .expect("the trigger paths")
+            .iter()
+            .any(|path| path == CANARY)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "[{CASE}] the live watcher never reported the canary edit"
+        );
+    }
+    synced.lock().expect("the trigger paths").clear();
+
+    let path = watch.path(REPLACED);
+    fs::remove_file(&path).unwrap_or_else(|err| panic!("remove {}: {err}", path.display()));
+    Replacement::FileLink.make(&watch);
+    watch.chmod("src", 0o644);
+    wait_for_a_sync_of(CASE, &synced, REPLACED);
+    watcher.stop();
+    assert_src_lists(CASE, &watch, Replacement::FileLink);
+
+    let mut fresh = Tree::new(
+        "fresh",
+        &[
+            ("package.json", PLAIN_PACKAGE),
+            ("server/app.js", EXPRESS_SERVER),
+            (CANARY, canary.as_str()),
+        ],
+    );
+    fs::create_dir(fresh.path("src")).expect("create the fresh tree's src");
+    fresh.write_outside("priv/shared.ts", SHARED_TS);
+    Replacement::FileLink.make(&fresh);
+    fresh.chmod("src", 0o644);
+    fresh.init();
+    assert_eq!(
+        fresh.file_row(REPLACED),
+        None,
+        "[{CASE}] the fresh index's row of {REPLACED}"
+    );
+    assert_converges(CASE, &fresh, &[&watch]);
+}
+
+/// `src` loses its search bit, so `src/sub`, which `src` still lists as a
+/// directory, can no longer be listed: neither its regular file `c.ts` nor
+/// its file link `link.ts`, which the full build followed and recorded, can
+/// be told by the type a listing gives. No scan can list `src/sub` either,
+/// so `init` fails on that disk state and no fresh index compares. The
+/// in-process sync handed both paths goes by the record of the links the
+/// full build followed instead: it removes the link's row, and records the
+/// regular file's error row.
+#[test]
+fn a_directory_that_cannot_be_listed_leaves_the_record_to_tell_its_links() {
+    const CASE: &str = "a_directory_that_cannot_be_listed_leaves_the_record_to_tell_its_links";
+    const LINK: &str = "src/sub/link.ts";
+    if !modes_apply(CASE) {
+        return;
+    }
+    let files = [("src/sub/c.ts", SUB_TS)];
+    let mut watch = Tree::new("watch", &files);
+    let mut fresh = Tree::new("fresh", &files);
+    for tree in [&mut watch, &mut fresh] {
+        tree.write_outside("priv/shared.ts", SHARED_TS);
+        tree.link(LINK, &tree.outside("priv/shared.ts"));
+    }
+    watch.init();
+    for stored in ["src/sub/c.ts", LINK] {
+        let row = watch.file_row(stored);
+        assert!(
+            row.as_ref().is_some_and(|row| row.nodes > 0),
+            "[{CASE}] the watch index holds {stored}: {row:?}"
+        );
+    }
+    assert!(
+        records_a_link(&watch, LINK, "file"),
+        "[{CASE}] the watch index records {LINK} as a file link"
+    );
+    for tree in [&mut watch, &mut fresh] {
+        tree.chmod("src", 0o644);
+        let listed = listed_type(tree, "src", "sub");
+        assert!(
+            listed.is_some_and(|kind| kind.is_dir()),
+            "[{CASE}] the {} tree's src lists sub as a directory: {listed:?}",
+            tree.label
+        );
+        match fs::read_dir(tree.path("src/sub")) {
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+            other => panic!(
+                "[{CASE}] a listing of the {} tree's src/sub must be refused: {other:?}",
+                tree.label
+            ),
+        }
+        assert_stat_and_lookup_refused(CASE, tree, "src/sub/c.ts");
+        assert_stat_and_lookup_refused(CASE, tree, LINK);
+    }
+    let init = Command::new(support::bin())
+        .args([OsStr::new("init"), fresh.root.as_os_str()])
+        .current_dir(&fresh.root)
+        .env("CODEGRAPH_NO_DAEMON", "1")
+        .env("CODEGRAPH_NO_WATCH", "1")
+        .output()
+        .expect("run codegraph init");
+    let stderr = String::from_utf8_lossy(&init.stderr);
+    assert!(
+        !init.status.success() && stderr.contains("read dir"),
+        "[{CASE}] init of a tree whose src/sub cannot be listed must fail to list it: {}\n{stderr}",
+        init.status
+    );
+
+    watch.watch_sync(&["src/sub/c.ts", LINK]);
+    assert_rows(
+        CASE,
+        &[&watch],
+        "src/sub/c.ts",
+        &FileStamp::read_failed(DENIED),
+    );
+    assert_eq!(
+        watch.file_row(LINK),
+        None,
+        "[{CASE}] the watch index's row of {LINK}, which the record names as a link"
     );
 }
