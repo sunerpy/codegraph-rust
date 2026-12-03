@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use codegraph_core::IndexPaths;
-use codegraph_core::display::escape_path;
+use codegraph_core::display::{escape_name, escape_path};
 use codegraph_core::root_guard::{self, Refused, RootRefusal};
 use codegraph_store::{ExtractionStatus, IndexLease, IndexLeaseError, Store};
 use tokio::sync::watch;
@@ -145,6 +145,13 @@ pub(crate) fn shown(path: &Path) -> String {
     escape_path(path).into_owned()
 }
 
+/// How a message shows `text`, an error or a state it quotes, which may name
+/// a path: with its control characters escaped as [`shown`] escapes a path's.
+/// What is escaped already stays as it is.
+pub(crate) fn shown_text(text: &impl std::fmt::Display) -> String {
+    escape_name(&text.to_string()).into_owned()
+}
+
 /// Whether `left` and `right` name the same physical directory, by the
 /// identity an index is keyed by ([`IndexPaths::project_identity`]): a link,
 /// a case-insensitive spelling or an 8.3 short name of a directory is that
@@ -189,8 +196,9 @@ pub(crate) fn busy_message(project: &Path) -> String {
 /// session started failed.
 pub(crate) fn failed_note(project: &Path, detail: &str) -> String {
     format!(
-        "Automatic initialization of {} did not finish ({detail}); it is not retried in this session.",
-        shown(project)
+        "Automatic initialization of {} did not finish ({}); it is not retried in this session.",
+        shown(project),
+        escape_name(detail)
     )
 }
 
@@ -411,12 +419,16 @@ pub(crate) fn git_root_refusal(project: &Path, fs: &dyn GitFs) -> Option<String>
             "{} names neither a branch nor a commit",
             shown(&head)
         )),
-        Err(error) => Some(format!("cannot read {}: {error}", shown(&head))),
+        Err(error) => Some(format!(
+            "cannot read {}: {}",
+            shown(&head),
+            shown_text(&error)
+        )),
     }
 }
 
 fn cannot_inspect(path: &Path, error: &io::Error) -> String {
-    format!("cannot inspect {}: {error}", shown(path))
+    format!("cannot inspect {}: {}", shown(path), shown_text(error))
 }
 
 /// Whether `head` is what a `HEAD` file holds: `ref:`, optional blanks and a
@@ -464,8 +476,9 @@ pub(crate) fn namespace_check(paths: &IndexPaths) -> Namespace {
     let root = paths.current_root();
     let lock_unusable = |error: IndexLeaseError| {
         Namespace::Refused(format!(
-            "the index lock in {} cannot be used: {error}",
-            shown(root)
+            "the index lock in {} cannot be used: {}",
+            shown(root),
+            shown_text(&error)
         ))
     };
     match Store::extraction_status(paths) {
@@ -493,7 +506,11 @@ pub(crate) fn namespace_check(paths: &IndexPaths) -> Namespace {
             shown(root)
         )),
         ExtractionStatus::Uninitialized => Namespace::Refused(removed_by_uninit(root)),
-        status => Namespace::Refused(format!("the index in {} is {status}", shown(root))),
+        status => Namespace::Refused(format!(
+            "the index in {} is {}",
+            shown(root),
+            shown_text(&status)
+        )),
     }
 }
 
@@ -929,10 +946,10 @@ impl AutoInitSession {
             return Admission::Note(did_not_run(&format!(
                 "indexed sub-projects were found below {}: {}",
                 shown(launch),
-                crate::roots::format_subproject_candidates(
+                shown_text(&crate::roots::format_subproject_candidates(
                     call.search_from.as_deref(),
                     &call.candidates
-                )
+                ))
             )));
         }
         let codegraph_dir = std::env::var("CODEGRAPH_DIR").ok();
@@ -940,8 +957,9 @@ impl AutoInitSession {
             Ok(paths) => paths,
             Err(error) => {
                 return Admission::Note(did_not_run(&format!(
-                    "the index location of {} cannot be resolved: {error}",
-                    shown(launch)
+                    "the index location of {} cannot be resolved: {}",
+                    shown(launch),
+                    shown_text(&error)
                 )));
             }
         };
@@ -981,8 +999,9 @@ impl AutoInitSession {
             Err(error) => {
                 let detail = format!("it could not be started: {error}");
                 eprintln!(
-                    "[CodeGraph MCP] Automatic initialization of {} did not start: {error}; it is not retried in this session.",
-                    shown(&project)
+                    "[CodeGraph MCP] Automatic initialization of {} did not start: {}; it is not retried in this session.",
+                    shown(&project),
+                    shown_text(&error)
                 );
                 let note = failed_note(&project, &detail);
                 *attempt = Attempt::Failed { project, detail };
@@ -1042,10 +1061,9 @@ impl AutoInitSession {
                 "[CodeGraph MCP] Automatic initialization stepped aside: another process holds the index of {}.",
                 shown(&project)
             ),
-            Finished::Failed(detail) => eprintln!(
-                "[CodeGraph MCP] Automatic initialization of {} did not finish ({detail}); it is not retried in this session.",
-                shown(&project)
-            ),
+            Finished::Failed(detail) => {
+                eprintln!("[CodeGraph MCP] {}", failed_note(&project, detail));
+            }
         }
         *self.attempt() = match &finished {
             Finished::Built => Attempt::Built { project },
@@ -1881,6 +1899,107 @@ mod refusal_tests {
         for (kind, _) in cases {
             assert!(!root_refusal_reason(&refused(kind, None)).contains("codegraph init"));
         }
+    }
+
+    /// What follows `says` in `note`, a path it quotes from an error or a
+    /// state, holds the escaped escape sequence and no raw one.
+    #[cfg(unix)]
+    fn assert_quotes_escaped(note: &str, says: &str) {
+        let quoted = note
+            .find(says)
+            .map(|at| &note[at + says.len()..])
+            .unwrap_or_else(|| panic!("{says:?} is not in {note:?}"));
+        assert!(!note.contains('\u{1b}'), "a raw ESC in {note:?}");
+        assert!(quoted.contains("\\u{001B}[2J"), "{note:?}");
+    }
+
+    /// The paths a note quotes from an error, from the index state or from
+    /// how a build ended, rather than formatting them itself, are escaped as
+    /// the ones it formats are: an index in a folder named with an escape
+    /// sequence reaches the answer as text. Unix: Windows refuses the name.
+    #[cfg(unix)]
+    #[test]
+    fn notes_escape_the_paths_errors_and_states_name() {
+        let dir = TempDir::new("escaped-notes");
+        // A malformed state slot and no database: the index is corrupt.
+        let corrupt = git_root(&dir.path().join("corrupt\u{1b}[2J"));
+        let paths = codegraph_core::IndexPaths::resolve(&corrupt, None).unwrap();
+        std::fs::create_dir(paths.current_root()).unwrap();
+        std::fs::write(&paths.state_slots()[0], b"{").unwrap();
+        // A directory where the index lock belongs.
+        let lockdir = git_root(&dir.path().join("lockdir\u{1b}[2J"));
+        let lock_paths = codegraph_core::IndexPaths::resolve(&lockdir, None).unwrap();
+        std::fs::create_dir_all(lock_paths.permanent_lock()).unwrap();
+        for (launch, says) in [(&corrupt, " is corrupt: "), (&lockdir, " cannot be used: ")] {
+            let init = Arc::new(Counting::default());
+            let admission = session(launch, &init).admit_with(
+                &bare_call(launch),
+                root_guard::indexable_root_refusal,
+                &Recorder::default(),
+            );
+            let Admission::Note(note) = admission else {
+                panic!("{}: {admission:?}", launch.display());
+            };
+            assert_quotes_escaped(&note, says);
+            assert_eq!(init.0.load(Ordering::SeqCst), 0);
+        }
+
+        // A build that exited successfully but left the index corrupt.
+        let init = Arc::new(Counting::default());
+        let failed = session(&corrupt, &init);
+        let finished = failed.finish(&paths, BuildExit::Succeeded);
+        assert!(
+            matches!(finished, super::Finished::Failed(_)),
+            "{finished:?}"
+        );
+        let admission = failed.admit_with(
+            &bare_call(&corrupt),
+            root_guard::indexable_root_refusal,
+            &Recorder::default(),
+        );
+        let Admission::Note(note) = admission else {
+            panic!("{admission:?}");
+        };
+        assert_quotes_escaped(&note, " did not finish (");
+    }
+
+    /// How a failed build ended, as the build reported it, and the indexed
+    /// sub-projects a note lists are quoted with their control characters
+    /// escaped.
+    #[test]
+    fn notes_escape_what_builds_report_and_the_sub_projects_they_list() {
+        let note = failed_note(
+            Path::new("/work/app"),
+            "it could not be started: /work/bin\u{1b}[2J/codegraph is gone",
+        );
+        assert!(
+            !note.contains('\u{1b}') && note.contains("/work/bin\\u{001B}[2J/codegraph"),
+            "{note:?}"
+        );
+
+        let dir = TempDir::new("escaped-sub-projects");
+        let launch = git_root(&dir.path().join("launch"));
+        let init = Arc::new(Counting::default());
+        let mut call = bare_call(&launch);
+        call.explicit = true;
+        call.candidates = vec![launch.join("sub\u{1b}[2J")];
+        let admission = session(&launch, &init).admit_with(
+            &call,
+            root_guard::indexable_root_refusal,
+            &Recorder::default(),
+        );
+        let Admission::Note(note) = admission else {
+            panic!("{admission:?}");
+        };
+        assert!(
+            note.contains("indexed sub-projects were found below "),
+            "{note:?}"
+        );
+        assert!(
+            !note.contains('\u{1b}') && note.contains("sub\\u{001B}[2J"),
+            "{note:?}"
+        );
+        assert_eq!(init.0.load(Ordering::SeqCst), 0);
     }
 
     /// The launch folder reached through another spelling is the launch

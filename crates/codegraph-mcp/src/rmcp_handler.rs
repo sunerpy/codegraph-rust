@@ -37,7 +37,7 @@ use tokio::sync::watch;
 
 use crate::auto_init::{
     Admission, AutoInit, AutoInitSession, CallFacts, Finished, RootsSeen, Unfinished,
-    building_message, busy_message, did_not_run, failed_note, same_directory, shown,
+    building_message, busy_message, did_not_run, failed_note, same_directory, shown, shown_text,
 };
 use crate::engine::CodeGraphEngine;
 use crate::host_output::BrokenPipeAwareWriter;
@@ -590,7 +590,10 @@ impl CodeGraphHandler {
             Ok(None) => {}
             Ok(Some(note)) => return AutoInitCall::Note(note),
             Err(error) => {
-                return AutoInitCall::Note(did_not_run(&format!("its checks failed: {error}")));
+                return AutoInitCall::Note(did_not_run(&format!(
+                    "its checks failed: {}",
+                    shown_text(&error)
+                )));
             }
         }
         let (roots, adopted) = self.roots_for_auto_init(session, context, asked).await;
@@ -619,7 +622,10 @@ impl CodeGraphHandler {
         let admission = match tokio::task::spawn_blocking(move || deciding.admit(&facts)).await {
             Ok(admission) => admission,
             Err(error) => {
-                return AutoInitCall::Note(did_not_run(&format!("its checks failed: {error}")));
+                return AutoInitCall::Note(did_not_run(&format!(
+                    "its checks failed: {}",
+                    shown_text(&error)
+                )));
             }
         };
         let (project, started, mut finished) = match admission {
