@@ -872,6 +872,16 @@ its extraction stamp, bound or not, since every database a full index publishes
 carries one. A database without the `project_metadata` table, such as another
 tool's SQLite file, records neither row and is replaced the same way; any other
 failure to read either row is an error, and the open fails.
+The comparison reads the main database file's bytes only. A `-wal` or `-shm`
+beside the database, as a process killed with it open leaves them, therefore
+does not hide one that records another binding: it is replaced, and the rebuild
+that recovers it removes them. Reads, `status`, MCP requests, the daemon's
+startup check, `index` and `init` refuse a `current` database beside a sidecar;
+for one that records no binding or has lost its stamp they keep that refusal
+rather than answer it as replaced, because a checkpoint another connection held
+back can leave the published database's last rows in the log. A sync and
+`uninit --force`, which accept a live reader's sidecars, answer that database
+as replaced: the sync rebuilds it and uninit discards it.
 
 No command serves a replaced database. Reads and MCP tools refuse it, naming
 the reason and `codegraph sync`; `status` reports it as `replaced`

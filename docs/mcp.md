@@ -880,8 +880,9 @@ default project.
 > **Note:** the guard on roots no index may be built in (see
 > [Daemon & live watch](#daemon--live-watch) above) also skips the normal
 > watcher and catch-up sync **against those roots**. An explicit `projectPath`
-> naming one that is not a sensitive folder, such as `$HOME` or a folder above
-> it, is answered from its existing index only under `CODEGRAPH_NO_DAEMON=1`;
+> naming one of them that is not a [sensitive folder](#sensitive-folders), for
+> example `$HOME` unless it is a system folder such as `/root`, is answered
+> from its existing index only under `CODEGRAPH_NO_DAEMON=1`;
 > otherwise its live services are refused, and the call returns
 > `Failed to prepare live synchronization for <root>: refusing live services for <root>: …`.
 > A real indexed project nested under `$HOME` (e.g. `~/projects/myapp`) is
@@ -928,8 +929,9 @@ CodeGraph never opens a sensitive folder as a project. These are refused:
   to any local folder, and the path alone does not show which, so the host and
   share names make no difference.
 
-The home directory itself is not a sensitive folder. It and the folders above it
-get no background services (see [Daemon & live watch](#daemon--live-watch)).
+The home directory itself is not a sensitive folder, unless it is one of the
+system folders above, such as `/root`. It and the folders above it get no
+background services (see [Daemon & live watch](#daemon--live-watch)).
 
 A path is compared in two forms. One is the path as spelled, made absolute
 against the current directory with `.` and `..` folded, without asking the file

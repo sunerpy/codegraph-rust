@@ -128,8 +128,9 @@ pub fn too_broad_refusal(path: &Path) -> Option<Refused> {
 
 /// Why `path` is, or is inside, a folder CodeGraph never opens as a project:
 /// a system folder itself, a home credential folder or anything below it, or
-/// on Windows a network or device path. The home directory itself is not
-/// refused here. The path does not have to exist.
+/// on Windows a network or device path. The home directory itself is refused
+/// here only when it is one of those system folders, such as `/root`. The path
+/// does not have to exist.
 pub fn sensitive_refusal(path: &Path) -> Option<Refused> {
     check(path, Check::Sensitive)
 }

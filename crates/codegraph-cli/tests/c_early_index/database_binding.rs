@@ -24,9 +24,10 @@
 //! an output: `search` repeats the query in every answer, so the name proves
 //! nothing. Every run keeps the MCP registries inside the test's own directory
 //! and disables the daemon and the watcher, except the cold sessions of the
-//! two daemon-mode tests, which run in the default daemon mode, each test
+//! daemon-mode tests, which run in the default daemon mode, each test
 //! stopping any daemon its session started, and the foreground daemon the last
-//! test runs with the watcher off.
+//! test runs with the watcher off. One test also runs this test binary again
+//! as a child that writes to a database and dies without closing it.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -1226,13 +1227,114 @@ fn a_cold_session_in_daemon_mode_rebuilds_a_replaced_database() {
     let sandbox = Sandbox::new("daemon");
     let (a, b) = two_projects(&sandbox);
     swap_database(&b, &a);
+    assert_a_cold_session_rebuilds_and_serves(&sandbox, &a);
+}
+
+/// The same with the `-wal` and `-shm` a process killed with the swapped-in
+/// database open leaves beside it: `status` and `search` still report the
+/// database as replaced, and the sidecars do not keep the daemon from
+/// rebuilding it.
+#[cfg(unix)]
+#[test]
+fn a_cold_session_in_daemon_mode_rebuilds_a_replaced_database_beside_leftover_sidecars() {
+    let sandbox = Sandbox::new("daemon-sidecars");
+    let (a, b) = two_projects(&sandbox);
+    swap_database(&b, &a);
+    leave_sidecars_of_a_killed_process(&index_paths(&a).current_db());
+    let problems: Vec<String> = [
+        reported_as_replaced(&lifecycle(&sandbox, "status", &a, &["--json"])),
+        refused_as_replaced(&search(&sandbox, HOME_SYMBOL, &a)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert_no_problems(&problems);
+    // Neither command may have removed or folded them.
+    assert_sidecars_beside(&index_paths(&a).current_db());
+    assert_a_cold_session_rebuilds_and_serves(&sandbox, &a);
+}
+
+/// Env var naming the database [`leave_sidecars_of_a_killed_process`]'s child
+/// writes to before it dies.
+#[cfg(unix)]
+const LEAVE_SIDECARS_DB: &str = "CODEGRAPH_TEST_LEAVE_SIDECARS_DB";
+
+/// Leaves a real `-wal` holding a committed row, and its `-shm`, beside `db`:
+/// this test binary, run again as a child, writes the row with automatic
+/// checkpoints off and dies without closing SQLite, as a killed daemon does.
+/// A process that is gone is the point: one still holding the database open
+/// would be a live owner of the sidecars.
+#[cfg(unix)]
+fn leave_sidecars_of_a_killed_process(db: &Path) {
+    let output = Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            "--exact",
+            "database_binding::leave_sidecars_child_process",
+            "--nocapture",
+        ])
+        .env(LEAVE_SIDECARS_DB, db)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the child that leaves sidecars");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success() && stdout.contains("LEFT SIDECARS"),
+        "the child must commit a row and die without closing SQLite: {:?}\nstdout:\n{stdout}\n\
+         stderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_sidecars_beside(db);
+}
+
+/// Fails unless a non-empty `-wal` and `-shm` sit beside `db`.
+#[cfg(unix)]
+fn assert_sidecars_beside(db: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let len = fs::metadata(&sidecar).map(|meta| meta.len()).unwrap_or(0);
+        assert!(
+            len > 0,
+            "{suffix} beside {} is missing or empty",
+            db.display()
+        );
+    }
+}
+
+/// The child half of [`leave_sidecars_of_a_killed_process`]; a no-op in an
+/// ordinary run.
+#[cfg(unix)]
+#[test]
+fn leave_sidecars_child_process() {
+    let Ok(db) = std::env::var(LEAVE_SIDECARS_DB) else {
+        return;
+    };
+    let store = codegraph_store::Store::open(Path::new(&db)).expect("open the database");
+    store
+        .connection()
+        .pragma_update(None, "wal_autocheckpoint", 0)
+        .expect("turn automatic checkpoints off");
+    store
+        .set_project_metadata("leftover_sidecar_probe", "1")
+        .expect("commit a row to the log");
+    println!("LEFT SIDECARS");
+    std::process::abort();
+}
+
+/// A cold `serve --mcp` session in the default daemon mode on `a`, whose
+/// database is project B's: it must come to serve A's function, never B's,
+/// from a daemon it started, under a state slot naming the binding the
+/// rebuilt database records.
+fn assert_a_cold_session_rebuilds_and_serves(sandbox: &Sandbox, a: &Path) {
+    let a = a.to_path_buf();
     let record = codegraph_daemon::daemon_pid_path(&a).expect("the daemon record's path");
     assert!(
         fs::symlink_metadata(&record).is_err(),
         "no daemon may have served project A before the session"
     );
     let started = now_millis();
-    let mut session = McpSession::cold(&sandbox, &a);
+    let mut session = McpSession::cold(sandbox, &a);
 
     let mut problems = Vec::new();
     let deadline = Instant::now() + REBUILT_WITHIN;

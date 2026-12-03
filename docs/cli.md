@@ -1183,7 +1183,12 @@ reports `initialized: false`, `extractionStatus: "current"`, the typed refusal i
 `extractionStatusDetail`, and the trustworthy path and DB/WAL size fields; it omits
 file/node/edge counts and `journalMode`. Human output identifies this as
 `current (blocked by SQLite sidecar)`. `status` never checkpoints, deletes, or
-otherwise heals the sidecar.
+otherwise heals the sidecar. A database beside the leftover WAL that records
+another binding than the one its state slot names is the exception: `status`
+reports it as [replaced](#codegraph-status--a-replaced-database), without the
+WAL fields. One that records no binding or has lost its extraction stamp is
+reported as above, since the published database's last rows can still be in
+the log; `codegraph sync` rebuilds it.
 
 A `Current` index beside the uninit tombstone, which an `init` that published
 `Current` but could not remove the tombstone leaves, is reported the same way,
@@ -1641,8 +1646,8 @@ Three escape hatches:
   **not** override the root guard above or an explicit `CODEGRAPH_NO_WATCH=1`.
 - `CODEGRAPH_NO_WATCH=1` (or `serve --no-watch`) — disable watching entirely.
   `--no-watch` and `CODEGRAPH_NO_WATCH=1` are fully equivalent.
-- `--path <project>` — pin to a specific project root, avoiding the root guard
-  entirely.
+- `--path <project>` — pin the server to a specific project root instead of the
+  directory it was started in. The root guard above still applies to that root.
 
 ### Environment variable reference
 
