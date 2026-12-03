@@ -937,9 +937,16 @@ CodeGraph never opens a sensitive folder as a project. These are refused:
 - **On Windows, a path that is not on a drive letter:** a UNC share
   (`\\server\share\…`, `\\localhost\C$\…`, `\\wsl$\…`, `\\wsl.localhost\…`), a
   mapped network drive, whose real path is a share, and a device or volume path
-  (`\\.\UNC\…`, `\\?\GLOBALROOT\…`, `\\?\Volume{…}\…`). A share can lead back
-  to any local folder, and the path alone does not show which, so the host and
-  share names make no difference.
+  (`\\.\UNC\…`, `\\?\GLOBALROOT\…`, `\\?\Volume{…}\…`). A workspace root the
+  client reports, or a `projectPath` taken as spelled, that starts with two
+  separators and has no prefix Rust's `Path` can parse is a share even when it
+  names no share, such as `\\server\` or `\\server\\share`, since Windows opens
+  it on the server it names. A command-line path, `--path`, and the first
+  candidate for a `projectPath` (the value joined to the current directory) are
+  made absolute before the check, so there such a spelling is read as a folder
+  on the current drive (`\\server\` as `C:\server`) and no server is asked. A
+  share can lead back to any local folder, and the path alone does not show
+  which, so the host and share names make no difference.
 
 The home directory itself is not a sensitive folder, unless it is one of the
 system folders above, such as `/root`. It and the folders above it get no
@@ -947,22 +954,23 @@ background services (see [Daemon & live watch](#daemon--live-watch)).
 
 A path is compared in two forms. One is the path as spelled, made absolute
 against the current directory with `.` and `..` folded, without asking the file
-system. The other is the folder it really names: its real path, or for a path
-that does not exist yet, the real path of its nearest existing ancestor with the
-rest appended. So a link to `~/.config` is refused, and so is the dotfiles
-checkout that a linked `~/.ssh` points into. The system folders are also
-compared by their own real paths (macOS keeps `/etc`, `/tmp` and `/var` under
-`/private`), and each home folder as spelled, under the home directory's real
-path and by its own real path. The home folders are compared by physical
-identity too (device and inode; volume serial number and file id on Windows), so
-an alias that no spelling matches, such as a bind mount, is refused. Paths
-compare by whole components (`/a/bc` is not inside `/a/b`), ignoring case on
-Windows and macOS. On Windows `\\?\C:\x`, `\\.\C:\x` and the NT-namespace
-`\??\C:\x` compare as `C:\x`, a drive designator that is not a letter (`+:\…`,
-which `subst` can define) is a device path, and a network or device spelling,
-`\??\UNC\…` included, is refused before anything asks the share. The home folders' real
-paths and identities are read again after two seconds, the system folders' once
-per process.
+system; on Windows a path that starts with two separators and has no prefix
+Rust's `Path` can parse is taken exactly as given. The other is the folder it
+really names: its real path, or for a path that does not exist yet, the real
+path of its nearest existing ancestor with the rest appended. So a link to
+`~/.config` is refused, and so is the dotfiles checkout that a linked `~/.ssh`
+points into. The system folders are also compared by their own real paths (macOS
+keeps `/etc`, `/tmp` and `/var` under `/private`), and each home folder as
+spelled, under the home directory's real path and by its own real path. The home
+folders are compared by physical identity too (device and inode; volume serial
+number and file id on Windows), so an alias that no spelling matches, such as a
+bind mount, is refused. Paths compare by whole components (`/a/bc` is not inside
+`/a/b`), ignoring case on Windows and macOS. On Windows `\\?\C:\x`, `\\.\C:\x`
+and the NT-namespace `\??\C:\x` compare as `C:\x`, a drive designator that is
+not a letter (`+:\…`, which `subst` can define) is a device path, and a network
+or device spelling, `\??\UNC\…` included, is refused before anything asks the
+share. The home folders' real paths and identities are read again after two
+seconds, the system folders' once per process.
 
 Every place that would serve a folder checks it first:
 

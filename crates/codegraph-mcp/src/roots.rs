@@ -1078,9 +1078,10 @@ fn file_uri_to_path_on(uri: &str, windows: bool) -> Option<PathBuf> {
                 return None;
             }
             let share = decoded.replace('/', "\\");
-            // Win32 reads `\\server\` and `\\server\\share` as shares, but
-            // with no share name Rust finds no share prefix in them and the
-            // root guard would judge them as folders on the current drive.
+            // Win32 reads `\\server\` and `\\server\\share` as shares on
+            // `server`; with no share name the URI names no root, so the
+            // client's root is skipped rather than reported as refused (the
+            // root guard refuses such a spelling as a network path as well).
             if matches!(share.as_bytes(), [b'\\'] | [b'\\', b'\\', ..]) {
                 return None;
             }
@@ -1578,8 +1579,8 @@ mod tests {
             assert_eq!(windows(uri), None, "{uri}");
         }
         // A share path with no share name names no root either: Win32 reads
-        // `\\server\` and `\\server\\share` as a share where the guard
-        // finds no share prefix.
+        // `\\server\` and `\\server\\share` as a share on `server`, and the
+        // URI names no share to serve.
         for uri in [
             "file://fileserver/",
             "file://fileserver//share/repo",
