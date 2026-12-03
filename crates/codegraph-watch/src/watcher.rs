@@ -36,6 +36,10 @@ type WriterGate = Arc<dyn Fn() -> bool + Send + Sync>;
 /// The drift sentinel's check: `Some(detail)` when the disk holds changes the
 /// index never recorded, `None` when it is current or cannot be read right now.
 type DriftCheckFn = Arc<dyn Fn() -> Result<Option<String>> + Send + Sync>;
+/// Tests: the error the watch of one start target gets in place of the
+/// backend's answer, or `None` to register it with the backend.
+#[cfg(test)]
+type WatchFaultFn = Arc<dyn Fn(&Path) -> Option<notify::Error> + Send + Sync>;
 
 /// The OS watcher, shared between [`ProjectWatcher`] (which owns its lifetime)
 /// and the event-loop thread (which registers watches for a directory that
@@ -1066,6 +1070,11 @@ pub struct WatchOptions {
     /// [`QUICK_SYNC_QUIET`]; `None` makes every burst wait the whole debounce,
     /// for tests that hold their events pending.
     quick_window: Option<Duration>,
+    /// Tests: refuses a start target's watch with the error it returns, in
+    /// place of the backend, so a refused root or link watch needs no spent
+    /// OS limit.
+    #[cfg(test)]
+    watch_fault: Option<WatchFaultFn>,
 }
 
 /// How often a watcher paused by lock contention retries its full reconcile,
@@ -1168,6 +1177,8 @@ impl Default for WatchOptions {
             drift_sentinel: drift_sentinel_from_env(),
             drift_check_fn: None,
             quick_window: Some(QUICK_SYNC_QUIET),
+            #[cfg(test)]
+            watch_fault: None,
         }
     }
 }
@@ -1436,7 +1447,15 @@ impl ProjectWatcher {
             }
             let mut watch_err: Option<notify::Error> = None;
             for (dir, mode) in &targets {
-                if let Err(err) = watcher.watch(dir, *mode) {
+                // A test may refuse a target in place of the backend.
+                #[cfg(test)]
+                let registered = match options.watch_fault.as_ref().and_then(|fault| fault(dir)) {
+                    Some(err) => Err(err),
+                    None => watcher.watch(dir, *mode),
+                };
+                #[cfg(not(test))]
+                let registered = watcher.watch(dir, *mode);
+                if let Err(err) = registered {
                     let is_root = dir == &project_root;
                     match classify_notify_error(&err) {
                         // fd/file-table exhaustion can never recover: degrade once.
@@ -4075,6 +4094,148 @@ mod tests {
         assert!(!state.is_degraded());
         assert_eq!(degraded_calls.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(sync_err_calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// The notices a test's watcher gave.
+    type Notices = Arc<Mutex<Vec<String>>>;
+
+    /// A refusal a test's backend gives: its name, how to make it, and the
+    /// words of it that the start's error must carry.
+    type Refusal = (&'static str, fn() -> notify::Error, &'static str);
+
+    /// A real-backend watcher over `root` whose syncs only record their
+    /// paths and whose backend refuses each start target `refuse` returns an
+    /// error for, with the notices it gave.
+    fn refusing_watcher(
+        root: &Path,
+        refuse: impl Fn(&Path) -> Option<notify::Error> + Send + Sync + 'static,
+    ) -> (Result<Option<ProjectWatcher>>, Recorded, Notices) {
+        let synced: Recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&synced);
+        let sync_fn: SyncFn = Arc::new(move |paths| {
+            sink.lock().unwrap().push(paths);
+            Ok(SyncOutcome::default())
+        });
+        let full_sync_fn: FullSyncFn = Arc::new(|| Ok(SyncOutcome::default()));
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let notice_sink = Arc::clone(&notices);
+        let started = ProjectWatcher::start(
+            root,
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                sync_fn: Some(sync_fn),
+                full_sync_fn: Some(full_sync_fn),
+                on_sync_error: Some(Arc::new(move |notice| {
+                    notice_sink.lock().unwrap().push(notice);
+                })),
+                watch_fault: Some(Arc::new(refuse)),
+                ..WatchOptions::default()
+            },
+        );
+        (started, synced, notices)
+    }
+
+    /// Without the project root's own watch no change at the root is seen,
+    /// and on a recursive backend none at all: the backend refusing it fails
+    /// the start, whether for a limit the user can raise (inotify's watch
+    /// count, the FSEvents stream-root budget) or for anything else. The
+    /// error's own message names the root and the backend's reason, since a
+    /// host logs that one line.
+    #[test]
+    fn a_refused_root_watch_fails_the_start() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-root-refused");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let root = w729_root(dir.path());
+        let refusals: [Refusal; 2] = [
+            (
+                "MaxFilesWatch",
+                || notify::Error::new(notify::ErrorKind::MaxFilesWatch),
+                "OS file watch limit reached.",
+            ),
+            (
+                "Generic",
+                || notify::Error::generic("backend failure"),
+                "backend failure",
+            ),
+        ];
+        for (kind, refusal, reason) in refusals {
+            let refused_root = root.clone();
+            let (started, _, notices) = refusing_watcher(dir.path(), move |target| {
+                (target == refused_root.as_path()).then(|| refusal().add_path(target.to_path_buf()))
+            });
+            match started {
+                Err(err) => {
+                    let message = err.to_string();
+                    let named = format!("watch {}: ", escape_path(&root));
+                    assert!(
+                        message.starts_with(&named) && message.contains(reason),
+                        "{kind}: the error names the root and the reason: {message}"
+                    );
+                }
+                Ok(Some(watcher)) => {
+                    let health = watcher.health();
+                    watcher.stop();
+                    panic!(
+                        "{kind}: the start went on without the root's watch, health {health:?}, \
+                         notices {:?}",
+                        notices.lock().unwrap()
+                    );
+                }
+                Ok(None) => panic!("{kind}: watching is not disabled for this project"),
+            }
+            assert_eq!(
+                watch_health(&root),
+                None,
+                "{kind}: a watcher that did not start registers no health"
+            );
+        }
+    }
+
+    /// A refused watch below the root, here a followed link's to a directory
+    /// outside the project as past the FSEvents stream-root budget, only
+    /// warns: the start goes on, healthy, and an edit at the root syncs.
+    #[test]
+    fn a_refused_link_watch_only_warns() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-link-refused");
+        let outside = LinkTarget::new("link-refused");
+        fs::write(outside.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let link = w729_root(dir.path()).join("ext");
+        let refused_link = link.clone();
+        let (started, synced, notices) = refusing_watcher(dir.path(), move |target| {
+            (target == refused_link.as_path()).then(|| {
+                notify::Error::new(notify::ErrorKind::MaxFilesWatch).add_path(target.to_path_buf())
+            })
+        });
+        let watcher = started
+            .expect("a refused link watch does not fail the start")
+            .expect("watching is on for this project");
+        // Native backends (FSEvents) need a moment before streams report.
+        std::thread::sleep(Duration::from_millis(300));
+        let healthy = watcher.health() == WatchHealth::Healthy;
+        fs::write(dir.path().join("src/app.ts"), "export const app = 1;\n").unwrap();
+        let edit_synced = wait_until(|| saw_path(&synced, "src/app.ts"));
+        watcher.stop();
+
+        let warning = format!("watch {} warning: ", escape_path(&link));
+        let notices = notices.lock().unwrap();
+        assert!(
+            notices.iter().any(|notice| {
+                notice.starts_with(&warning) && notice.contains("OS file watch limit reached.")
+            }),
+            "a warning names the refused link: {notices:?}"
+        );
+        assert!(healthy, "a refused link watch leaves the watcher healthy");
+        assert!(
+            edit_synced,
+            "an edit at the root still syncs: {:?}",
+            synced.lock().unwrap()
+        );
     }
 
     #[test]
