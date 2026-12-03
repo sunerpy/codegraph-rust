@@ -7,10 +7,10 @@ use codegraph_extract::{ExtensionOverrides, RootGitignore, detect_language_with}
 
 pub const CODEGRAPH_NO_WATCH: &str = "CODEGRAPH_NO_WATCH";
 
-/// Directory names the watcher prunes beside the configured `ignore_dirs`,
-/// which are all the scan prunes by. They prune directories only: a file of
-/// one of these names is skipped only if `ignore_dirs` lists the name too,
-/// as in the scan.
+/// Directory names the watcher prunes beside the configured `ignore_dirs`;
+/// the scan prunes them only where `ignore_dirs` lists them. They prune
+/// directories only, so a file of one of these names is skipped only if
+/// `ignore_dirs` lists the name too, as in the scan.
 const WATCH_ONLY_DEFAULT_IGNORE_DIRS: &[&str] = &[
     ".cxx",
     ".externalNativeBuild",
@@ -29,12 +29,12 @@ pub struct WatchPolicy {
     root: PathBuf,
     /// STRUCTURAL skips, mirroring the scan's pre-include prune
     /// (`ScanRules::prunes_by_name`): the NAMES in the project's configured
-    /// `ignore_dirs`, the same set the scan prunes by, each compared whole
-    /// with every directory name on a path and with a file's own name; with
-    /// them, the watch-only defaults, which prune directories only (see
-    /// [`matches_structural`](Self::matches_structural)). An entry holding a
-    /// `/` or a `*` is no path or glob here, as in the scan. Nothing can undo
-    /// one — not a `.gitignore` negation, not `include` — exactly as `scan_dir`
+    /// `ignore_dirs`, the set the scan prunes by, each compared whole with
+    /// every directory name on a path and with a file's own name (see
+    /// [`matches_structural`](Self::matches_structural), which also prunes
+    /// directories by the watch-only defaults). An entry holding a `/` or a
+    /// `*` is no path or glob here, as in the scan. Nothing can undo one —
+    /// not a `.gitignore` negation, not `include` — exactly as `scan_dir`
     /// `continue`s on them before it evaluates any pattern set.
     ignore_dirs: BTreeSet<String>,
     /// The project's configured `ignore_paths` — the FIRST set of the NEGOTIABLE
