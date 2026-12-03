@@ -9,7 +9,9 @@
 //! such files and names at most five of them, in path order, each escaped as
 //! text output escapes a stored name. `status` stays current and lists no such
 //! file as pending while it stays unreadable; once it is readable again, the
-//! next sync indexes it.
+//! next sync indexes it. When no source file can be read, the summary of
+//! `init` and `index` says that no file could be indexed, not that none was
+//! found.
 //!
 //! Every command runs with `CODEGRAPH_NO_DAEMON=1`, `CODEGRAPH_NO_WATCH=1`,
 //! and its own home and MCP and HTTP registries. Root reads a file whatever
@@ -441,6 +443,57 @@ fn init_records_an_unreadable_file_and_indexes_the_rest() {
         project.assert_read_failed(&when, &["src/locked.ts"]);
         assert_eq!(project.functions_named("locked"), 0, "{when}");
         project.assert_current_and_nothing_pending(&when);
+    }
+}
+
+/// `init` and `index --force` of a project none of whose source files can be
+/// read: the summary on standard output says that no file could be indexed,
+/// not that none was found, and then counts the skipped files, and the
+/// warning names them. A file in a language CodeGraph does not index beside
+/// them does not make it the summary of a project without a supported file.
+#[test]
+fn a_project_with_no_readable_source_file_says_none_could_be_indexed() {
+    const TEST: &str = "a_project_with_no_readable_source_file_says_none_could_be_indexed";
+    if !modes_apply(TEST) {
+        return;
+    }
+    let locked = ["src/a.ts", "src/b.ts"];
+    let warning = unreadable_warning(&locked);
+    for (layout, beside) in [
+        ("only unreadable source files", None),
+        (
+            "unreadable source files beside a file in a language CodeGraph does not index",
+            Some(("notes.move", "module notes {}\n")),
+        ),
+    ] {
+        let mut files = vec![("src/a.ts", LOCKED_TS), ("src/b.ts", LOCKED_EDITED_TS)];
+        files.extend(beside);
+        let mut project = Project::new(&files);
+        for path in locked {
+            project.chmod(path, 0o000);
+            project.assert_unreadable(path);
+        }
+        let initialized = format!("Initialized in {}", project.root.display());
+        for args in [&["init"][..], &["index", "--force"][..]] {
+            let when = format!("{} of {layout}", args.join(" "));
+            let printed = project.run(args);
+            let mut expected = vec!["No files could be indexed", "Skipped 2 files"];
+            if args == ["init"] {
+                expected.insert(0, initialized.as_str());
+            }
+            assert_eq!(
+                printed.stdout.lines().collect::<Vec<_>>(),
+                expected,
+                "{when}: standard output"
+            );
+            assert_eq!(
+                lines_equal(&printed.stderr, &warning),
+                1,
+                "{when}: standard error must end with `{warning}`\n{}",
+                printed.stderr.escape_debug()
+            );
+            project.assert_read_failed(&when, &locked);
+        }
     }
 }
 
