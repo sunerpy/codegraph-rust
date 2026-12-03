@@ -2101,9 +2101,14 @@ unchanged only once they have opened it the way the read does. They open it
 without reading it, so a file that still opens but whose read then fails passes
 that check, such as one under another process's byte-range lock on Windows or
 one whose read fails with an I/O error. A sync keeps such a file's old row and
-symbols until its size or modification time changes, while a fresh index of the
-same tree records it as a file it could not read. A file over
-`max_file_size` is never opened, so it keeps its size-stamp row. The git fast
+symbols until it reads the file again, while a fresh index of the same tree
+records it as a file it could not read. A sync reads the file again when its
+size or modification time changes. It also reads files whatever their stamps,
+this one among them, once the detected frameworks change (every file), once
+the `[lua]` loader functions change (every Lua and Luau file), and once a link
+the file is reached through is new or points elsewhere (every file behind the
+link). A file over `max_file_size` is never opened, so it keeps its
+size-stamp row. The git fast
 path of `status` sees the change only when git lists the file: git can miss a
 mode change made within the second of the change time it recorded for the file,
 and misses every one under `core.trustctime=false`. The next `sync` still
