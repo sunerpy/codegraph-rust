@@ -1094,13 +1094,20 @@ these hold:
   its recovery as before.
 - **The session may still build.** The CodeGraph installation it runs from was
   not replaced after it started, and this session has neither built this index
-  before nor failed to. Replaced means the executable file the session started
-  from was rewritten or removed, or the path the session started from now
-  leads to another file, as when a package manager points a link at a new
-  release and keeps the old one.
+  before nor failed to. When the session starts, it records its executable
+  file, with links resolved, and that file's identity, size and modification
+  time. Replaced means that the file was rewritten, replaced or removed since,
+  or that the running executable's path, as the operating system reports it,
+  no longer leads to that file. On macOS that path is the one the session was
+  started through, so a package manager that points a link the session was
+  started through at a new release counts as replacing it, even when it keeps
+  the old release. On Linux the path is the running file itself, so pointing
+  that link elsewhere does not count. A session that could not record its
+  executable file counts it as replaced.
 
-The build is `codegraph init <folder>` of the session's executable file, run
-as a detached process: no shell, no console window on Windows, and every
+The build is `codegraph init <folder>` of the executable file the session
+recorded, the release the session itself runs. It runs as a detached
+process: no shell, no console window on Windows, and every
 standard stream on the null device, so the session's stdout carries only the
 protocol and a host that ends the session or its process group does not stop
 the build. It inherits the session's environment, `CODEGRAPH_DIR` included, and
