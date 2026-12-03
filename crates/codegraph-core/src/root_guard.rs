@@ -22,12 +22,14 @@
 //! forms are compared in their plain spelling (`\\?\C:\x` and `\\.\C:\x` are
 //! `C:\x`, `\\?\UNC\server\share` is `\\server\share`), and a path whose either
 //! form is not on a drive letter (UNC, device and volume names) is refused as a
-//! network or device path; the lexical form is judged before the file system is
-//! asked anything. Paths compare component by component, ignoring case on Windows
-//! and macOS, whose file systems ignore it by default. The home credential
-//! folders are also compared by physical identity, which catches an alias whose
-//! spelling matches none of them (a bind mount). Every comparison can only add
-//! a refusal.
+//! network or device path. A path that starts with two separators counts as a
+//! share even where `Path` finds no share prefix in it (`\\server\`,
+//! `\\server\\share`): Win32 opens it on the server it names. The lexical form
+//! is judged before the file system is asked anything. Paths compare component
+//! by component, ignoring case on Windows and macOS, whose file systems ignore
+//! it by default. The home credential folders are also compared by physical
+//! identity, which catches an alias whose spelling matches none of them (a bind
+//! mount). Every comparison can only add a refusal.
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -281,6 +283,14 @@ struct Given {
 impl Given {
     fn new(path: &Path, cwd: Option<&Path>) -> Self {
         let joined = joined(path, cwd);
+        if is_unparsed_share(&joined) {
+            // `Path` finds no prefix to fold around: judged as given.
+            return Self {
+                spelled: joined.clone(),
+                lexical: joined.clone(),
+                joined,
+            };
+        }
         Self {
             spelled: fold_dots(&joined),
             lexical: plain(&joined),
@@ -548,13 +558,32 @@ fn push_new<T: PartialEq>(items: &mut Vec<T>, item: T) {
 
 /// `path` made absolute against `cwd`, nothing folded. Unchanged when it is
 /// already absolute or there is no current directory, except that on Windows
-/// a spelling Win32 reads as a verbatim path is first written as one.
+/// a spelling Win32 reads as a verbatim path is first written as one, and a
+/// share `Path` finds no prefix in is never joined to the current drive.
 fn joined(path: &Path, cwd: Option<&Path>) -> PathBuf {
     let path = as_win32_reads_it(path);
     match cwd {
-        Some(cwd) if !path.is_absolute() => cwd.join(&path),
+        Some(cwd) if !path.is_absolute() && !is_unparsed_share(&path) => cwd.join(&path),
         _ => path.into_owned(),
     }
+}
+
+/// On Windows, whether `path` starts with two separators while `Path` finds
+/// no prefix in it: a share with no share name, such as `\\server\`,
+/// `\\server\\share\x` or `//server//share/x`. Win32 opens each of them on the
+/// server it names, where `Path` would join it to the current drive.
+#[cfg(windows)]
+fn is_unparsed_share(path: &Path) -> bool {
+    matches!(
+        path.as_os_str().as_encoded_bytes(),
+        [b'\\' | b'/', b'\\' | b'/', ..]
+    ) && !matches!(path.components().next(), Some(Component::Prefix(_)))
+}
+
+/// Only Windows reads two leading separators as a share.
+#[cfg(not(windows))]
+fn is_unparsed_share(_path: &Path) -> bool {
+    false
 }
 
 /// `path` written as the verbatim path Win32 reads it as, where `Path` finds

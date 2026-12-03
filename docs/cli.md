@@ -205,7 +205,8 @@ commands inside a specific project directory.
 
 On Windows, CodeGraph also refuses a project whose path, or real path, is a UNC
 or device path: `\\server\share\…`, `\\localhost\C$\…`, `\\wsl$\…`, a mapped
-network drive, `\\?\GLOBALROOT\…`. A share can lead back to any local folder,
+network drive, `\\?\GLOBALROOT\…`, and any path that starts with two separators,
+even one that names no share (`\\server\`). A share can lead back to any local folder,
 and the path alone does not show which. Keep the project on a local drive; for
 a project inside WSL, run CodeGraph inside WSL. `status`, `uninit` and the read
 commands still accept such a path, so an index built by an earlier version can

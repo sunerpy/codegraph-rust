@@ -925,9 +925,11 @@ CodeGraph never opens a sensitive folder as a project. These are refused:
 - **On Windows, a path that is not on a drive letter:** a UNC share
   (`\\server\share\…`, `\\localhost\C$\…`, `\\wsl$\…`, `\\wsl.localhost\…`), a
   mapped network drive, whose real path is a share, and a device or volume path
-  (`\\.\UNC\…`, `\\?\GLOBALROOT\…`, `\\?\Volume{…}\…`). A share can lead back
-  to any local folder, and the path alone does not show which, so the host and
-  share names make no difference.
+  (`\\.\UNC\…`, `\\?\GLOBALROOT\…`, `\\?\Volume{…}\…`). A path that starts
+  with two separators is a share even when it names no share, such as
+  `\\server\` or `\\server\\share`, since Windows opens it on the server it names.
+  A share can lead back to any local folder, and the path alone does not show
+  which, so the host and share names make no difference.
 
 The home directory itself is not a sensitive folder, unless it is one of the
 system folders above, such as `/root`. It and the folders above it get no
