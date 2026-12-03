@@ -964,7 +964,10 @@ fn auto_init_yields_to_a_running_build() {
     let lease =
         IndexLease::create_exclusive(&paths, Instant::now() + Duration::from_secs(10), || false)
             .expect("create the namespace and hold its exclusive lease");
-    let held = snapshot(paths.current_root(), &[]);
+    // The lease holds a byte-range lock on the lock file, which Windows
+    // enforces against reads, so the snapshots leave it out.
+    let unread = [paths.permanent_lock()];
+    let held = snapshot(paths.current_root(), &unread);
     let first = session.call(2, "codegraph_search", json!({ "query": "Counter" }));
     let text = tool_text(&first);
     assert!(
@@ -975,7 +978,7 @@ fn auto_init_yields_to_a_running_build() {
     assert_unchanged(
         "the namespace another process holds",
         &held,
-        &snapshot(paths.current_root(), &[]),
+        &snapshot(paths.current_root(), &unread),
     );
     drop(lease);
 
