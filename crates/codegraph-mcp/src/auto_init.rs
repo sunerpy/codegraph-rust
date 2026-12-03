@@ -2624,7 +2624,7 @@ mod session_tests {
     }
 
     /// What `codegraph init` leaves: a current index of the mini corpus.
-    fn write_mini_index(project: &Path) {
+    pub(super) fn write_mini_index(project: &Path) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
         std::fs::create_dir_all(paths.current_root()).unwrap();
@@ -2958,6 +2958,7 @@ mod roots_tests {
     use super::session_support::{
         ASK_BEFORE_INIT, BUILDING, FakeInit, call, connect, handler, handler_under, runtime,
     };
+    use super::session_tests::write_mini_index;
     use super::test_support::{TempDir, git_root};
     use crate::rmcp_handler::CodeGraphHandler;
 
@@ -3023,6 +3024,70 @@ mod roots_tests {
         let (text, _) = bare_answer(&launch, Some(vec![launch.clone()]), &init);
         assert!(text.starts_with(BUILDING), "{text}");
         assert_eq!(init.starts(), 1);
+    }
+
+    /// What a session started in `launch` whose client reports `roots`
+    /// answers a search without `projectPath` and then one whose
+    /// `projectPath` is `launch`, each with whether it is a tool error.
+    fn bare_and_launch_answers(
+        launch: &Path,
+        roots: Vec<PathBuf>,
+        init: &std::sync::Arc<FakeInit>,
+    ) -> [(String, bool); 2] {
+        runtime().block_on(async {
+            let (client, server) = connect(
+                handler(launch, Some(Duration::ZERO), init),
+                RootsClient { roots: Some(roots) },
+            )
+            .await;
+            let bare = call(client.peer(), "codegraph_search", json!({ "query": "add" })).await;
+            let arguments = json!({ "query": "add", "projectPath": launch.to_str().unwrap() });
+            let named = call(client.peer(), "codegraph_search", arguments).await;
+            let _ = client.cancel().await;
+            server.abort();
+            [bare, named]
+        })
+    }
+
+    /// A session that adopted the indexed root its client reported answers
+    /// a call without `projectPath` from that root, and tells a call about
+    /// the launch folder, which stays unindexed, that the adoption is why no
+    /// index was built there. When the reported root is not indexed, nothing
+    /// is adopted, and the same call hears that the roots leave the launch
+    /// folder out.
+    #[test]
+    fn a_call_about_the_launch_folder_hears_that_the_clients_root_was_adopted() {
+        let dir = TempDir::new("roots-adopted");
+        let launch = git_root(&dir.path().join("launch"));
+        let indexed = git_root(&dir.path().join("indexed"));
+        write_mini_index(&indexed);
+        let (init, _exits) = FakeInit::new(None);
+        let [(bare, bare_error), (named, named_error)] =
+            bare_and_launch_answers(&launch, vec![indexed.clone()], &init);
+        assert!(!bare_error && bare.contains("### add ("), "{bare}");
+        assert!(named_error, "{named}");
+        assert!(
+            named.contains(&format!(
+                "Automatic initialization did not run: this session adopted the indexed workspace root the client reported, {}, ",
+                super::shown(&indexed)
+            )) && named.ends_with(ASK_BEFORE_INIT),
+            "{named}"
+        );
+
+        let unindexed = git_root(&dir.path().join("unindexed"));
+        let [(bare, _), (named, named_error)] =
+            bare_and_launch_answers(&launch, vec![unindexed.clone()], &init);
+        for text in [&bare, &named] {
+            assert!(
+                text.contains("Automatic initialization did not run: the workspace roots the client reported do not include ")
+                    && !text.contains("this session adopted")
+                    && text.ends_with(ASK_BEFORE_INIT),
+                "{text}"
+            );
+        }
+        assert!(named_error, "{named}");
+        assert_eq!(init.starts(), 0);
+        assert!(!launch.join(".codegraph").exists() && !unindexed.join(".codegraph").exists());
     }
 
     #[test]

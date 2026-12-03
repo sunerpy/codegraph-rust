@@ -1046,7 +1046,10 @@ these hold:
   (`CODEGRAPH_MCP_TOOL_TIMEOUT_SECS`). A call about another folder does not
   wait, and neither does any call when the launch folder, as the session was
   given it, is one that **An index may be built there** below refuses. An
-  indexed root in the answer is adopted as usual, and nothing is built.
+  indexed root in the answer is adopted as usual, and nothing is built: a call
+  without `projectPath` is answered from that root, and a call whose
+  `projectPath` names the launch folder gets the not-indexed answer, which
+  says that the session adopted the client's indexed root.
   Otherwise the launch folder must be one of the roots: an answer without it,
   an empty answer, a failed request or no answer by then refuses the build.
   When no answer came, the refusal says whether the 3 seconds or the tool
@@ -1143,6 +1146,9 @@ the not-indexed answer with one more sentence just before its consent sentence,
 which stays last: `Automatic initialization did not run: <reason>.` For
 example:
 `Automatic initialization did not run: /work/app/src is not the root of a git checkout (it has no .git directory).`
+After the session adopted an indexed root its client reported, a call about the
+launch folder gets
+`Automatic initialization did not run: this session adopted the indexed workspace root the client reported, <root>, so it builds no index for <folder>.`
 A call without `projectPath` whose answer lists indexed sub-projects keeps that
 answer unchanged.
 

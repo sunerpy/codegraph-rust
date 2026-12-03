@@ -14,8 +14,9 @@
 //!
 //! With automatic initialization switched on (`CODEGRAPH_MCP_AUTO_INIT=1`)
 //! and the cwd an unindexed git repository root, the session still adopts an
-//! indexed root its client reports and builds nothing in the cwd; a client
-//! whose roots leave the cwd out is told why the cwd was not indexed.
+//! indexed root its client reports and builds nothing in the cwd, and a call
+//! about the cwd is told so; a client whose roots leave the cwd out is told
+//! why the cwd was not indexed.
 
 #![cfg(unix)]
 
@@ -456,7 +457,7 @@ fn reply_text(reply: &Value) -> &str {
 
 /// With automatic initialization on, a session started in an unindexed git
 /// root still adopts the indexed root its client reports, and builds nothing
-/// in the folder it started in.
+/// in the folder it started in; a call about that folder hears why.
 #[test]
 fn zed_bare_serve_with_auto_init_adopts_the_clients_indexed_root() {
     let launch_home = TestDir::new("auto-launch");
@@ -484,11 +485,26 @@ fn zed_bare_serve_with_auto_init_adopts_the_clients_indexed_root() {
         std::thread::sleep(Duration::from_millis(150));
         id += 1;
     };
+    // A call about the launch folder hears why it has no index.
+    let named = client.search(
+        id + 1,
+        json!({ "query": "zqlaunchroot", "projectPath": launch.to_str().unwrap() }),
+    );
     client.finish();
 
     assert!(
         text.contains("### zqadoptedroot ("),
         "the answer comes from the adopted root: {text}"
+    );
+    let named_text = reply_text(&named);
+    assert!(
+        named["result"]["isError"] == json!(true)
+            && named_text.contains(&format!(
+                "{DID_NOT_RUN}this session adopted the indexed workspace root the client reported, "
+            ))
+            && named_text.ends_with(ASK_BEFORE_INIT),
+        "a call about the launch folder says the client's root was adopted and still asks for \
+         consent: {named}"
     );
     assert!(
         !launch.join(".codegraph").exists(),

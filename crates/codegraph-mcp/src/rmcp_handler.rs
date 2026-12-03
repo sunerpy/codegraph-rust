@@ -123,9 +123,12 @@ enum RootsExchange {
     Pending,
     /// The session did not ask the client for its roots.
     NotAsked,
-    /// The client answered `roots/list` with these folders; `adopted` says
-    /// whether one, being indexed, became the default project.
-    Answered { roots: Vec<PathBuf>, adopted: bool },
+    /// The client answered `roots/list` with these folders; `adopted` is
+    /// the one that, being indexed, became the default project.
+    Answered {
+        roots: Vec<PathBuf>,
+        adopted: Option<PathBuf>,
+    },
     /// The `roots/list` request failed.
     Failed,
 }
@@ -139,8 +142,10 @@ enum AutoInitCall {
     /// This answer instead.
     Answer(String),
     /// An index appeared, or the client's indexed root was adopted: resolve
-    /// the call again.
-    Resolve,
+    /// the call again. A call that still finds no index gets the
+    /// not-indexed answer with this sentence, when there is one, before its
+    /// consent sentence.
+    Resolve(Option<String>),
 }
 
 /// rmcp handler state: the default project / cwd used to resolve a per-call
@@ -513,7 +518,7 @@ impl CodeGraphHandler {
             Err(_) => return RootsExchange::Failed,
         };
         let roots_value = serde_json::to_value(&roots).unwrap_or(Value::Null);
-        let adopted = self.adopt_client_roots(&roots_value).is_some();
+        let adopted = self.adopt_client_roots(&roots_value);
         RootsExchange::Answered {
             roots: reported_root_paths(&roots_value),
             adopted,
@@ -524,20 +529,20 @@ impl CodeGraphHandler {
     /// `asked`, finds it. A client that declared roots in its handshake is
     /// waited for, until [`AutoInitSession::roots_deadline`]; a call without
     /// a handshake (a stateless request) has no exchange to wait for. The
-    /// flag says whether the client's indexed root was adopted.
+    /// path is the client's indexed root, when the session adopted it.
     async fn roots_for_auto_init(
         &self,
         session: &AutoInitSession,
         context: &RequestContext<RoleServer>,
         asked: std::time::Instant,
-    ) -> (RootsSeen, bool) {
+    ) -> (RootsSeen, Option<PathBuf>) {
         let declared = context.peer.peer_info().is_some_and(|info| {
             serde_json::to_value(&info.capabilities)
                 .ok()
                 .is_some_and(|capabilities| capabilities.get("roots").is_some())
         });
         if !declared {
-            return (RootsSeen::Settled, false);
+            return (RootsSeen::Settled, None);
         }
         let mut exchange = self.roots_exchange.subscribe();
         let (deadline, out_of_time) = session.roots_deadline(asked);
@@ -551,11 +556,11 @@ impl CodeGraphHandler {
             Ok(Err(_)) | Err(_) => RootsExchange::Pending,
         };
         match exchange {
-            RootsExchange::Pending if out_of_time => (RootsSeen::OutOfTime, false),
-            RootsExchange::Pending => (RootsSeen::Unanswered, false),
-            RootsExchange::NotAsked => (RootsSeen::Settled, false),
+            RootsExchange::Pending if out_of_time => (RootsSeen::OutOfTime, None),
+            RootsExchange::Pending => (RootsSeen::Unanswered, None),
+            RootsExchange::NotAsked => (RootsSeen::Settled, None),
             RootsExchange::Answered { roots, adopted } => (RootsSeen::Reported(roots), adopted),
-            RootsExchange::Failed => (RootsSeen::Failed, false),
+            RootsExchange::Failed => (RootsSeen::Failed, None),
         }
     }
 }
@@ -597,8 +602,15 @@ impl CodeGraphHandler {
             }
         }
         let (roots, adopted) = self.roots_for_auto_init(session, context, asked).await;
-        if adopted {
-            return AutoInitCall::Resolve;
+        if let Some(adopted) = adopted {
+            // A call without `projectPath` is answered from the adopted root.
+            // One about the launch folder still finds no index there, and
+            // hears why none was built.
+            return AutoInitCall::Resolve(Some(did_not_run(&format!(
+                "this session adopted the indexed workspace root the client reported, {}, so it builds no index for {}",
+                shown(&adopted),
+                shown(&session.policy().launch_root)
+            ))));
         }
         // A call without `projectPath` ran the retry already; this one runs
         // it so the search for indexed sub-projects below the root ran.
@@ -632,7 +644,7 @@ impl CodeGraphHandler {
             Admission::Unchanged => return AutoInitCall::Unchanged,
             Admission::Note(note) => return AutoInitCall::Note(note),
             Admission::Answer(answer) => return AutoInitCall::Answer(answer),
-            Admission::Resolve => return AutoInitCall::Resolve,
+            Admission::Resolve => return AutoInitCall::Resolve(None),
             Admission::Started {
                 project,
                 started,
@@ -650,7 +662,7 @@ impl CodeGraphHandler {
             Ok(Err(_)) | Err(_) => None,
         };
         match outcome {
-            Some(Finished::Built) => AutoInitCall::Resolve,
+            Some(Finished::Built) => AutoInitCall::Resolve(None),
             Some(Finished::Busy) => AutoInitCall::Answer(busy_message(&project)),
             Some(Finished::Failed(detail)) => AutoInitCall::Note(failed_note(&project, &detail)),
             None => AutoInitCall::Answer(building_message(&project, started)),
@@ -883,11 +895,12 @@ impl ServerHandler for CodeGraphHandler {
                     let result = answer_for(raw_project.is_some(), answer);
                     return Ok(tool_result_to_call_result(&result).into());
                 }
-                AutoInitCall::Resolve => {
+                AutoInitCall::Resolve(note) => {
                     if raw_project.is_none() {
                         self.retry_default_project();
                     }
                     resolved = self.resolve_project_arg(raw_project);
+                    auto_init_note = note;
                 }
             }
             auto_init_spent = asked.elapsed();
