@@ -38,6 +38,11 @@
 //!   JSON folders), or a theme the index records whose markers are all gone:
 //!   a marker's coming or going makes the theme's unchanged JSON templates
 //!   source or not (W4-LIQ-01).
+//!
+//! One change gets past it: git lists an ignored path only while it exists,
+//! so a file git ignores but the scan keeps (one under a nested `.gitignore`,
+//! say), deleted after it was indexed, is no candidate, and the fast path does
+//! not report it removed. The next sync still removes it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -311,9 +316,10 @@ fn effective_config(root: &Path) -> Option<BTreeMap<String, String>> {
 /// Whether the repository ignores the project's own folder, as a root
 /// `.gitignore` naming `app/` ignores a project in `app/` (upstream #2932):
 /// git then lists nothing inside it, so no change there is a candidate. A
-/// folder that holds a tracked file is not ignored, and git lists each
-/// ignored file beside it, which [`ignores_scanned_path`] judges. Asked only
-/// below the work-tree root, which no rule ignores. `None` when git fails.
+/// folder that holds a tracked file is not ignored; git lists each ignored
+/// path beside it that exists, which [`ignores_scanned_path`] judges, and a
+/// deleted one nowhere (the gap the module docs name). Asked only below the
+/// work-tree root, which no rule ignores. `None` when git fails.
 fn project_folder_ignored(root: &Path) -> Option<bool> {
     let (status, _) = run_git(root, &["check-ignore", "-q", "--", "."])?;
     match status.code() {
