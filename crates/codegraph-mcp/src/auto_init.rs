@@ -28,7 +28,9 @@
 //! a call about `L` waits for the client's roots, at most [`ROOTS_WAIT`] in
 //! the whole session and never past one second before its tool timeout. The
 //! build runs in a detached `codegraph init` process that the CLI starts
-//! ([`AutoInitializer`]); a thread waits for it and feeds the outcome to a
+//! ([`AutoInitializer`]), told the identity of the folder these checks were
+//! about so that it builds nothing in a folder that resolves to another
+//! directory by then; a thread waits for it and feeds the outcome to a
 //! watch channel. The call that started it waits for that outcome up to the
 //! policy's wait, and every other call answers at once. A call that finds the
 //! launch folder's index `building`, as a build has it once it created the
@@ -92,7 +94,10 @@ pub trait AutoInitializer: Send + Sync + 'static {
 
     /// Start building the index of `project`, the canonical launch folder, in
     /// a detached process, and return what waits for that process.
-    fn start(&self, project: &Path) -> io::Result<BuildWaiter>;
+    /// `identity` is the folder's [`IndexPaths::project_identity`] as the
+    /// session checked it: the build builds nothing unless the folder it
+    /// resolves has that identity.
+    fn start(&self, project: &Path, identity: &str) -> io::Result<BuildWaiter>;
 }
 
 /// Automatic initialization for one stdio session: what builds the index, and
@@ -999,7 +1004,9 @@ impl AutoInitSession {
     /// and a thread that waits for it.
     fn start(self: &Arc<Self>, attempt: &mut Attempt, paths: IndexPaths) -> Admission {
         let project = paths.project().to_path_buf();
-        let waiter = match self.initializer.start(&project) {
+        // The folder these checks were about, by identity: the build refuses
+        // a folder that resolves to another one by the time it runs.
+        let waiter = match self.initializer.start(&project, paths.project_identity()) {
             Ok(waiter) => waiter,
             Err(error) => {
                 let detail = format!("it could not be started: {error}");
@@ -1649,7 +1656,7 @@ mod refusal_tests {
             false
         }
 
-        fn start(&self, _project: &Path) -> std::io::Result<BuildWaiter> {
+        fn start(&self, _project: &Path, _identity: &str) -> std::io::Result<BuildWaiter> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(|| BuildExit::Failed {
                 detail: "a test build".to_string(),
@@ -2470,6 +2477,8 @@ pub(crate) mod session_support {
     pub(crate) struct FakeInit {
         pub(crate) starts: AtomicUsize,
         pub(crate) projects: Mutex<Vec<PathBuf>>,
+        /// The identity each build was started with, in order.
+        pub(crate) identities: Mutex<Vec<String>>,
         pub(crate) replaced: AtomicBool,
         /// What a build does when it starts, as `codegraph init` writes.
         pub(crate) on_start: Option<fn(&Path)>,
@@ -2482,6 +2491,7 @@ pub(crate) mod session_support {
             let init = Arc::new(Self {
                 starts: AtomicUsize::new(0),
                 projects: Mutex::new(Vec::new()),
+                identities: Mutex::new(Vec::new()),
                 replaced: AtomicBool::new(false),
                 on_start,
                 exits: Arc::new(Mutex::new(exits)),
@@ -2499,9 +2509,10 @@ pub(crate) mod session_support {
             self.replaced.load(Ordering::SeqCst)
         }
 
-        fn start(&self, project: &Path) -> std::io::Result<BuildWaiter> {
+        fn start(&self, project: &Path, identity: &str) -> std::io::Result<BuildWaiter> {
             self.starts.fetch_add(1, Ordering::SeqCst);
             self.projects.lock().unwrap().push(project.to_path_buf());
+            self.identities.lock().unwrap().push(identity.to_string());
             if let Some(on_start) = self.on_start {
                 on_start(project);
             }
@@ -2673,6 +2684,37 @@ mod session_tests {
             let _ = server.await;
         });
         assert_eq!(init.starts(), 1, "one build for eight calls");
+        drop(exits);
+    }
+
+    /// The build is started for the canonical launch folder, with the
+    /// identity of the folder the session checked, so the build can refuse a
+    /// folder that resolves to another one by the time it runs.
+    #[test]
+    fn a_build_is_started_with_the_identity_of_the_folder_the_session_checked() {
+        let dir = TempDir::new("identity");
+        let launch = git_root(dir.path());
+        let (init, exits) = FakeInit::new(None);
+        runtime().block_on(async {
+            let (client, server) = connect(
+                handler(&launch, Some(Duration::ZERO), &init),
+                ClientConfig::default(),
+            )
+            .await;
+            let (text, is_error) = call(client.peer(), "codegraph_status", json!({})).await;
+            assert!(text.starts_with(BUILDING) && !is_error, "{text}");
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        let checked = codegraph_core::IndexPaths::resolve(&launch, None).unwrap();
+        assert_eq!(
+            *init.projects.lock().unwrap(),
+            [checked.project().to_path_buf()]
+        );
+        assert_eq!(
+            *init.identities.lock().unwrap(),
+            [checked.project_identity().to_string()]
+        );
         drop(exits);
     }
 

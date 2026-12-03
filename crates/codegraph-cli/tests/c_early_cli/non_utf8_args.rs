@@ -69,6 +69,7 @@ fn codegraph(scratch: &Scratch) -> Command {
         "CODEGRAPH_DIR",
         "CODEGRAPH_MCP_AUTO_INIT",
         "CODEGRAPH_AUTO_INIT_INTERNAL",
+        "CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY",
         "CODEGRAPH_DAEMON_INTERNAL",
         "CODEGRAPH_DEBUG",
         "RUST_LOG",

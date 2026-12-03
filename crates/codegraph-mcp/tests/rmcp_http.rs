@@ -989,7 +989,11 @@ impl codegraph_mcp::AutoInitializer for CountingInitializer {
         false
     }
 
-    fn start(&self, _project: &std::path::Path) -> std::io::Result<codegraph_mcp::BuildWaiter> {
+    fn start(
+        &self,
+        _project: &std::path::Path,
+        _identity: &str,
+    ) -> std::io::Result<codegraph_mcp::BuildWaiter> {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let release = self.release.lock().unwrap().take();

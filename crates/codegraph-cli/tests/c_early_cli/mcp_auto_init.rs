@@ -154,6 +154,7 @@ fn command(scratch: &Scratch) -> Command {
         SWITCH,
         WAIT_ENV,
         "CODEGRAPH_AUTO_INIT_INTERNAL",
+        "CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY",
         "CODEGRAPH_DIR",
         "CODEGRAPH_DAEMON_INTERNAL",
         "CODEGRAPH_MCP_TOOL_TIMEOUT_SECS",

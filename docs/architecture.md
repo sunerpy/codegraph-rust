@@ -764,13 +764,20 @@ To build, it calls the `AutoInitializer` the CLI supplies, as it
 supplies a `ProjectServiceStarter`, because the indexing pipeline lives in the
 CLI binary. That initializer starts `codegraph init <folder>` detached
 (`spawn_detached_auto_init` in `codegraph-daemon`) with
-`CODEGRAPH_AUTO_INIT_INTERNAL=1` and every standard stream on the null device; a
-thread waits for it and sends how it exited over a watch channel. The `init`
-builds as `RebuildKind::AutoInit`: under the outer exclusive lease it accepts
-only a missing namespace, returns `RebuildError::AlreadyCurrent` without
-changing a byte when another process published the index first, and refuses
-every other state before it writes. The kind lives only in memory; the state
-slots do not record it. The behavior a client sees is in
+`CODEGRAPH_AUTO_INIT_INTERNAL=1`, `CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY` set to
+the `IndexPaths::project_identity` of the folder the session checked, and every
+standard stream on the null device; a thread waits for it and sends how it
+exited over a watch channel. The `init` compares that identity with the folder
+it resolves before it creates anything, and its rebuild
+(`begin_auto_init_rebuild` in `codegraph-store`) resolves the folder again and
+compares once more as soon as it holds the outer exclusive lease; a mismatch
+ends it with `RebuildError::NotTheCheckedProject` and exit status 1 before any
+database or state is written. The `init` builds as `RebuildKind::AutoInit`:
+under the outer exclusive lease it accepts only a missing namespace, returns
+`RebuildError::AlreadyCurrent` without changing a byte when another process
+published the index first, and refuses every other state before it writes. The
+kind lives only in memory; the state slots do not record it. The behavior a
+client sees is in
 [`mcp.md`](mcp.md#automatic-initialization-opt-in).
 
 Protocol revisions, default methods, tool schemas, project selection, staleness,

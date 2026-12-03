@@ -1353,6 +1353,13 @@ The launcher selects a mode in this exact order:
 > `init` builds quietly and only an index that is still missing, waits at most
 > 5 s for each lease on the index, and exits 75 when another process holds the
 > index or is creating it. Do not set it yourself.
+>
+> `CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY` is **internal-only** as well. The
+> session sets it on the same `init` to the project identity of the folder it
+> checked. That `init` reads it only with `CODEGRAPH_AUTO_INIT_INTERNAL=1`, and
+> exits 1 without building when it is unset or empty, or when the folder it
+> resolves has another identity, checked once the folder is resolved and again
+> under the index lock. Do not set it yourself.
 
 ### Detached daemon lifecycle
 

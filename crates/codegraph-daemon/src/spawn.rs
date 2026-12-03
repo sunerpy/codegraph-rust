@@ -37,6 +37,13 @@ pub const CODEGRAPH_MCP_AUTO_INIT: &str = "CODEGRAPH_MCP_AUTO_INIT";
 /// creating the index.
 pub const CODEGRAPH_AUTO_INIT_INTERNAL: &str = "CODEGRAPH_AUTO_INIT_INTERNAL";
 
+/// Internal variable that hands the `codegraph init` of an automatic
+/// initialization the project identity (`IndexPaths::project_identity`) of
+/// the folder the MCP session checked. That `init` reads it only with
+/// [`CODEGRAPH_AUTO_INIT_INTERNAL`]`=1`, and builds nothing, exiting 1, when
+/// it is missing or empty or the folder it resolves has another identity.
+pub const CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY: &str = "CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY";
+
 #[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 #[cfg(windows)]
@@ -123,24 +130,31 @@ fn daemon_command(
 }
 
 /// Start the build of an MCP session's automatic initialization: `exe init
-/// <project>` with [`CODEGRAPH_AUTO_INIT_INTERNAL`]`=1`, detached from the
-/// session like a daemon ([`detach`]), so a host that ends the session or its
-/// process group does not stop the build. It inherits the session's
-/// environment, `CODEGRAPH_DIR` included, so it resolves the same index; the
-/// switch itself is removed. Every standard stream is the null device: the
-/// session's stdout carries only its protocol, and nothing here creates a
-/// file. The caller waits for the returned child, which also reaps it.
-pub fn spawn_detached_auto_init(exe: &Path, project: &Path) -> std::io::Result<Child> {
-    auto_init_command(exe, project).spawn()
+/// <project>` with [`CODEGRAPH_AUTO_INIT_INTERNAL`]`=1` and `identity`, the
+/// project identity of the folder the session checked, in
+/// [`CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY`], detached from the session like a
+/// daemon ([`detach`]), so a host that ends the session or its process group
+/// does not stop the build. It inherits the session's environment,
+/// `CODEGRAPH_DIR` included, so it resolves the same index; the switch itself
+/// is removed. Every standard stream is the null device: the session's stdout
+/// carries only its protocol, and nothing here creates a file. The caller
+/// waits for the returned child, which also reaps it.
+pub fn spawn_detached_auto_init(
+    exe: &Path,
+    project: &Path,
+    identity: &str,
+) -> std::io::Result<Child> {
+    auto_init_command(exe, project, identity).spawn()
 }
 
-fn auto_init_command(exe: &Path, project: &Path) -> Command {
+fn auto_init_command(exe: &Path, project: &Path, identity: &str) -> Command {
     // console-window-guard: `detach` starts it with no console (DETACHED_PROCESS).
     let mut command = Command::new(exe);
     command
         .arg("init")
         .arg(project)
         .env(CODEGRAPH_AUTO_INIT_INTERNAL, "1")
+        .env(CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY, identity)
         .env_remove(CODEGRAPH_MCP_AUTO_INIT)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -261,8 +275,8 @@ mod command_tests {
     use std::process::Command;
 
     use super::{
-        CODEGRAPH_AUTO_INIT_INTERNAL, CODEGRAPH_MCP_AUTO_INIT, CODEGRAPH_SKIP_STARTUP_CATCHUP,
-        auto_init_command, daemon_command,
+        CODEGRAPH_AUTO_INIT_INTERNAL, CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY,
+        CODEGRAPH_MCP_AUTO_INIT, CODEGRAPH_SKIP_STARTUP_CATCHUP, auto_init_command, daemon_command,
     };
     use crate::CODEGRAPH_DAEMON_INTERNAL;
 
@@ -320,7 +334,8 @@ mod command_tests {
     #[test]
     fn automatic_initialization_runs_init_of_the_project_with_only_its_marker_added() {
         let project = Path::new("/work/repo");
-        let command = auto_init_command(Path::new("codegraph"), project);
+        let identity = "0123456789abcdef".repeat(4);
+        let command = auto_init_command(Path::new("codegraph"), project, &identity);
         assert_eq!(command.get_program(), OsStr::new("codegraph"));
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
@@ -330,13 +345,18 @@ mod command_tests {
             env_of(&command, CODEGRAPH_AUTO_INIT_INTERNAL),
             Some(Some(OsStr::new("1")))
         );
+        // The folder the session checked, which is all the build may index.
+        assert_eq!(
+            env_of(&command, CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY),
+            Some(Some(OsStr::new(&identity)))
+        );
         assert_eq!(env_of(&command, CODEGRAPH_MCP_AUTO_INIT), Some(None));
         // Everything else, `CODEGRAPH_DIR` included, is inherited.
         assert_eq!(env_of(&command, "CODEGRAPH_DIR"), None);
         assert_eq!(
             command.get_envs().count(),
-            2,
-            "only the marker and the switch"
+            3,
+            "only the marker, the checked folder and the switch"
         );
         assert_eq!(command.get_current_dir(), None);
     }
@@ -488,7 +508,7 @@ mod tests {
         // `sh init <project>` reads `init` as a script: nothing new is
         // executed, and `exec` leaves one process to stop.
         fs::write(dir.join("init"), "exec sleep 30\n").unwrap();
-        let mut command = super::auto_init_command(Path::new("/bin/sh"), &dir);
+        let mut command = super::auto_init_command(Path::new("/bin/sh"), &dir, "identity");
         command.current_dir(&dir);
         let mut child = command.spawn().expect("spawn the stand-in build");
         let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap())

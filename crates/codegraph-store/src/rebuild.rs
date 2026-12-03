@@ -25,7 +25,9 @@
 //! publication call exists on that path.
 //!
 //! An automatic initialization (the `init` an MCP session starts when the user
-//! turned it on) goes past step 2 only for a namespace classified `Missing`.
+//! turned it on) begins with [`begin_auto_init_rebuild`], which first checks,
+//! under the lease, that its folder is still the one the session checked. It
+//! goes past step 2 only for a namespace classified `Missing`.
 //! Another process may have built the namespace since the session looked: a
 //! `Current` one, corroborated the way an incremental sync corroborates it, is
 //! reported as [`RebuildError::AlreadyCurrent`] and left as it is, and every
@@ -221,6 +223,18 @@ pub enum RebuildError {
         /// The classification accepted under the held lease.
         status: crate::ExtractionStatus,
     },
+    /// An automatic initialization reached a folder other than the one the
+    /// MCP session checked before it started the build: the folder it was
+    /// given was replaced, or now resolves elsewhere. No database or index
+    /// state was written.
+    #[error(
+        "{} is not the folder the MCP session checked, so automatic initialization builds no index there",
+        codegraph_core::display::escape_path(.path)
+    )]
+    NotTheCheckedProject {
+        /// The canonical project folder the build resolved.
+        path: PathBuf,
+    },
     /// The tombstone path could not be inspected under the lease.
     #[error("cannot inspect the uninitialized tombstone {path}: {source}")]
     InspectTombstone {
@@ -304,6 +318,67 @@ pub fn begin_full_rebuild(
     begin_full_rebuild_with(paths, kind, deadline, cancelled, &mut NoFault)
 }
 
+/// [`begin_full_rebuild`] of an automatic initialization
+/// ([`RebuildKind::AutoInit`]) of the folder an MCP session checked, whose
+/// [`IndexPaths::project_identity`] is `checked`. `codegraph_dir` is the
+/// `CODEGRAPH_DIR` that `paths` were resolved with.
+///
+/// Once the outer exclusive lease is held, before anything else under it is
+/// read or written, the folder `paths` name is resolved again: unless that
+/// gives `paths` once more and `paths` carry the checked identity, the
+/// rebuild ends with [`RebuildError::NotTheCheckedProject`] and writes no
+/// database and no state. What taking the lease created (a new index
+/// directory with its lock and `.gitignore`) stays.
+pub fn begin_auto_init_rebuild(
+    paths: &IndexPaths,
+    checked: &str,
+    codegraph_dir: Option<&str>,
+    deadline: Instant,
+    cancelled: impl FnMut() -> bool,
+) -> Result<FullRebuild, RebuildError> {
+    let checked = CheckedProject {
+        identity: checked,
+        codegraph_dir,
+    };
+    begin_checked_full_rebuild(
+        paths,
+        RebuildKind::AutoInit,
+        Some(checked),
+        deadline,
+        cancelled,
+        &mut NoFault,
+    )
+}
+
+/// The folder an MCP session checked before it started an automatic
+/// initialization, as the build resolved it.
+#[derive(Debug, Clone, Copy)]
+struct CheckedProject<'a> {
+    /// The checked folder's [`IndexPaths::project_identity`].
+    identity: &'a str,
+    /// The `CODEGRAPH_DIR` the build resolved its paths with.
+    codegraph_dir: Option<&'a str>,
+}
+
+impl CheckedProject<'_> {
+    /// Refuse `paths` unless they carry the checked identity and resolving
+    /// their folder again gives the same paths: a folder replaced since the
+    /// paths were resolved, by a link to another one for instance, resolves
+    /// to the other folder now.
+    fn refuse_unless_named_by(&self, paths: &IndexPaths) -> Result<(), RebuildError> {
+        let named = paths.project_identity() == self.identity
+            && IndexPaths::resolve(paths.project(), self.codegraph_dir)
+                .is_ok_and(|again| again == *paths);
+        if named {
+            Ok(())
+        } else {
+            Err(RebuildError::NotTheCheckedProject {
+                path: paths.project().to_path_buf(),
+            })
+        }
+    }
+}
+
 fn begin_full_rebuild_with(
     paths: &IndexPaths,
     kind: RebuildKind,
@@ -311,7 +386,22 @@ fn begin_full_rebuild_with(
     cancelled: impl FnMut() -> bool,
     fault: &mut impl RebuildFault,
 ) -> Result<FullRebuild, RebuildError> {
+    begin_checked_full_rebuild(paths, kind, None, deadline, cancelled, fault)
+}
+
+fn begin_checked_full_rebuild(
+    paths: &IndexPaths,
+    kind: RebuildKind,
+    checked: Option<CheckedProject<'_>>,
+    deadline: Instant,
+    cancelled: impl FnMut() -> bool,
+    fault: &mut impl RebuildFault,
+) -> Result<FullRebuild, RebuildError> {
     let lease = acquire_outer_exclusive(paths, kind, deadline, cancelled)?;
+    // First under the lease, before anything of the namespace is read.
+    if let Some(checked) = checked {
+        checked.refuse_unless_named_by(paths)?;
+    }
     // Before any byte changes, including an explicit init's removal of a
     // copied project's state slots (OD-19).
     refuse_newer_schema_database(paths, &lease)?;
@@ -2817,5 +2907,114 @@ mod tests {
         );
         Store::open_for_read(&paths, deadline(), || false)
             .expect("the namespace the first auto-init built is readable");
+    }
+
+    /// No database file or sidecar and no state slot in the namespace of
+    /// `paths`: neither `building` nor `current` was published.
+    fn assert_no_index_written(paths: &IndexPaths, context: &str) {
+        assert!(
+            !paths.current_db().exists(),
+            "{context}: no database may be written"
+        );
+        assert!(
+            sidecars(paths).is_empty(),
+            "{context}: {:?}",
+            sidecars(paths)
+        );
+        for slot in paths.state_slots() {
+            assert!(
+                std::fs::symlink_metadata(&slot).is_err(),
+                "{context}: no state may be published, but {} exists",
+                slot.display()
+            );
+        }
+        assert_eq!(
+            Store::extraction_status(paths),
+            ExtractionStatus::Missing,
+            "{context}"
+        );
+    }
+
+    /// An automatic initialization told that the MCP session checked another
+    /// folder writes no index; told the folder it builds, it builds it.
+    #[test]
+    fn auto_init_builds_only_the_folder_the_session_checked() {
+        let project = TempProject::new("auto-init-checked");
+        let other = TempProject::new("auto-init-checked-other");
+        let paths = project.paths();
+
+        let error = begin_auto_init_rebuild(
+            &paths,
+            other.paths().project_identity(),
+            None,
+            deadline(),
+            || false,
+        )
+        .expect_err("auto-init must not build a folder the session did not check");
+        assert!(
+            matches!(error, RebuildError::NotTheCheckedProject { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("is not the folder the MCP session checked"),
+            "{error}"
+        );
+        assert_no_index_written(&paths, "another folder's identity");
+        assert!(
+            std::fs::symlink_metadata(other.paths().current_root()).is_err(),
+            "nothing is created in the folder the session checked"
+        );
+
+        let rebuild =
+            begin_auto_init_rebuild(&paths, paths.project_identity(), None, deadline(), || false)
+                .expect("auto-init builds the folder the session checked");
+        let rebuild = rebuild.open_store().expect("open the auto-init writer");
+        build_graph(&rebuild);
+        rebuild.finish().expect("finish the auto-init rebuild");
+        assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+    }
+
+    /// The folder the session checked was replaced by a link to another folder
+    /// after the build resolved its paths and before it took the lease, as
+    /// another local user who can write its parent could do. The other folder
+    /// holds an index directory with its lock and no state, so the lease is
+    /// taken there; resolved again under it, the paths name the other folder,
+    /// and nothing is written in it.
+    #[cfg(unix)]
+    #[test]
+    fn auto_init_builds_nothing_in_a_folder_replaced_by_a_link_before_its_lease() {
+        let parent = TempProject::new("auto-init-replaced");
+        let checked = parent.0.join("app");
+        let elsewhere = parent.0.join("notes");
+        std::fs::create_dir(&checked).expect("create the checked folder");
+        std::fs::create_dir(&elsewhere).expect("create the other folder");
+        let paths = IndexPaths::resolve(&checked, None).expect("resolve the checked folder");
+        let elsewhere_paths =
+            IndexPaths::resolve(&elsewhere, None).expect("resolve the other folder");
+        drop(
+            IndexLease::create_exclusive(&elsewhere_paths, deadline(), || false)
+                .expect("give the other folder an index directory with its lock"),
+        );
+        assert_eq!(
+            Store::extraction_status(&elsewhere_paths),
+            ExtractionStatus::Missing
+        );
+        std::fs::rename(&checked, parent.0.join("app.orig")).expect("move the checked folder");
+        std::os::unix::fs::symlink(&elsewhere, &checked).expect("link its name elsewhere");
+
+        let error =
+            begin_auto_init_rebuild(&paths, paths.project_identity(), None, deadline(), || false)
+                .expect_err("auto-init must not build the folder the link leads to");
+        assert!(
+            matches!(error, RebuildError::NotTheCheckedProject { .. }),
+            "unexpected error: {error}"
+        );
+        assert_no_index_written(&elsewhere_paths, "the folder the link leads to");
+        assert!(
+            std::fs::symlink_metadata(parent.0.join("app.orig").join(".codegraph")).is_err(),
+            "nothing is created in the folder the session checked"
+        );
     }
 }

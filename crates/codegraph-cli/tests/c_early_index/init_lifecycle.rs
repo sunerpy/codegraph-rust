@@ -41,6 +41,9 @@ const LEASE_WAIT: Duration = Duration::from_secs(10);
 /// after the project path.
 const BUSY_PREFIX: &str = "another process is rebuilding the CodeGraph index in ";
 const BUSY_SUFFIX: &str = "; wait for it to finish or try again later";
+/// The variable an MCP session sets on the `init` of its automatic
+/// initialization: the project identity of the folder the session checked.
+const CHECKED_IDENTITY: &str = "CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY";
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_codegraph"))
@@ -304,7 +307,9 @@ fn auto_init_steps_aside_at_once_while_another_process_rebuilds_the_index() {
         &fixture.base,
         &["init", project.to_str().expect("UTF-8 project path")],
     );
-    command.env("CODEGRAPH_AUTO_INIT_INTERNAL", "1");
+    command
+        .env("CODEGRAPH_AUTO_INIT_INTERNAL", "1")
+        .env(CHECKED_IDENTITY, paths.project_identity());
     let run = run(command);
 
     assert!(
@@ -344,7 +349,9 @@ fn auto_init_steps_aside_after_its_short_lease_wait_for_a_missing_index_held_els
         &fixture.base,
         &["init", project.to_str().expect("UTF-8 project path")],
     );
-    command.env("CODEGRAPH_AUTO_INIT_INTERNAL", "1");
+    command
+        .env("CODEGRAPH_AUTO_INIT_INTERNAL", "1")
+        .env(CHECKED_IDENTITY, paths.project_identity());
     let run = run(command);
 
     assert!(
@@ -366,6 +373,134 @@ fn auto_init_steps_aside_after_its_short_lease_wait_for_a_missing_index_held_els
     assert!(!paths.current_db().exists(), "no database may be created");
     assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Missing);
     drop(lease);
+}
+
+/// `codegraph init <project>` as an MCP session's automatic initialization
+/// runs it, told that the session checked the folder whose project identity
+/// is `checked` (`None`: told nothing).
+fn auto_init_of_project(fixture: &Fixture, checked: Option<&str>) -> Command {
+    let project = fixture.project();
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", project.to_str().expect("UTF-8 project path")],
+    );
+    command.env("CODEGRAPH_AUTO_INIT_INTERNAL", "1");
+    match checked {
+        Some(identity) => command.env(CHECKED_IDENTITY, identity),
+        None => command.env_remove(CHECKED_IDENTITY),
+    };
+    command
+}
+
+/// `run` exited 1 and no index directory appeared in the project.
+fn assert_built_nothing(run: &Run, fixture: &Fixture, case: &str) {
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{case}: the automatic init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let root = fixture.paths().current_root().to_path_buf();
+    assert!(
+        fs::symlink_metadata(&root).is_err(),
+        "{case}: nothing may be created, but {} exists",
+        root.display()
+    );
+}
+
+/// The `init` of an automatic initialization builds the folder the MCP
+/// session checked.
+#[test]
+fn auto_init_builds_the_folder_the_session_checked() {
+    let fixture = Fixture::new("auto-init-checked");
+    let paths = fixture.paths();
+
+    let run = run(auto_init_of_project(
+        &fixture,
+        Some(paths.project_identity()),
+    ));
+
+    assert!(
+        run.status.success(),
+        "the automatic init of the checked folder must build it\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+}
+
+/// Told that the session checked another folder, as when the folder it is
+/// given was replaced by a link to another one after the session looked, the
+/// `init` of an automatic initialization exits 1 and creates nothing.
+#[test]
+fn auto_init_builds_nothing_in_a_folder_the_session_did_not_check() {
+    let fixture = Fixture::new("auto-init-other-folder");
+    let other = IndexPaths::resolve(&fixture.home(), None).expect("resolve another folder");
+
+    let run = run(auto_init_of_project(
+        &fixture,
+        Some(other.project_identity()),
+    ));
+
+    assert_built_nothing(&run, &fixture, "another folder");
+    let body = error_body(&run);
+    assert!(
+        body.contains("is not the folder the MCP session checked"),
+        "the error must say that the folder is not the one the session checked: {body}"
+    );
+    assert!(
+        fs::symlink_metadata(fixture.home().join(".codegraph")).is_err(),
+        "nothing may be created in the other folder either"
+    );
+}
+
+/// Told no folder, or an empty identity, the `init` of an automatic
+/// initialization exits 1 and creates nothing.
+#[test]
+fn auto_init_told_no_checked_folder_builds_nothing() {
+    for (case, checked) in [("no identity", None), ("an empty identity", Some(""))] {
+        let fixture = Fixture::new("auto-init-unchecked");
+
+        let run = run(auto_init_of_project(&fixture, checked));
+
+        assert_built_nothing(&run, &fixture, case);
+        assert!(
+            error_body(&run).contains(CHECKED_IDENTITY),
+            "{case}: the error must name the missing variable:\n{}",
+            run.stderr
+        );
+    }
+}
+
+/// A `codegraph init` that is not the one of an automatic initialization
+/// does not read the variable: told another folder, it builds the folder it
+/// is given.
+#[test]
+fn a_plain_init_ignores_the_checked_folder_variable() {
+    let fixture = Fixture::new("plain-init-checked");
+    let other = IndexPaths::resolve(&fixture.home(), None).expect("resolve another folder");
+    let project = fixture.project();
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", project.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env_remove("CODEGRAPH_AUTO_INIT_INTERNAL")
+        .env(CHECKED_IDENTITY, other.project_identity());
+
+    let run = run(command);
+
+    assert!(
+        run.status.success(),
+        "a plain init must build the folder it is given\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        Store::extraction_status(&fixture.paths()),
+        ExtractionStatus::Current
+    );
 }
 
 /// The line `init` prints on stderr before it rebuilds an index whose previous

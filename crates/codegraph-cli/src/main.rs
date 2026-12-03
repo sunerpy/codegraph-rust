@@ -1668,12 +1668,7 @@ fn cmd_init(
     // The rebuild layer creates the current root and its permanent lock under the
     // one outer exclusive lease; pre-creating it here would produce a lockless
     // namespace that acquisition then refuses.
-    let result = index_project(
-        &project,
-        codegraph_store::RebuildKind::ExplicitInit,
-        &diagnostics,
-        "init",
-    )?;
+    let result = index_project(&project, FullBuild::ExplicitInit, &diagnostics, "init")?;
     println!("Initialized in {}", project.display());
     // A fresh index on a Windows drive under WSL gets its own directory (#995);
     // it is not the documented name, so say where it went and why.
@@ -1700,13 +1695,27 @@ fn cmd_init(
 /// order, but quiet, building as [`codegraph_store::RebuildKind::AutoInit`]
 /// (only an index that is still missing once the lease is held), waiting at
 /// most [`auto_init::LEASE_TIMEOUT`] for each lease, and writing no agent
-/// configuration. [`auto_init::outcome`] judges how it ended.
+/// configuration. It builds only the folder the session checked
+/// ([`auto_init::checked_identity`]), compared once it resolved the folder and
+/// again under the rebuild's lease. [`auto_init::outcome`] judges how it ended.
 fn init_for_auto_init(project: &Path, diagnostics: &DiagnosticArgs) -> Result<()> {
+    let checked = auto_init::checked_identity(project)?;
     guard_indexable_root(project)?;
+    // The folder `project` resolves to must be the one the session checked,
+    // the same physical directory, before anything is created: one replaced
+    // since then, by a link to another folder for instance, is not built. The
+    // rebuild checks again under its lease.
+    let paths = index_paths(project)?;
+    if paths.project_identity() != checked {
+        return Err(codegraph_store::RebuildError::NotTheCheckedProject {
+            path: paths.project().to_path_buf(),
+        }
+        .into());
+    }
     // Another process's running build makes this one step aside. A `building`
     // index nobody holds is left to the rebuild, which refuses it: only an
     // explicit init rebuilds what an unfinished build left behind.
-    if let Ok(BuildingProbe::Running) = probe_building_index(&index_paths(project)?) {
+    if let Ok(BuildingProbe::Running) = probe_building_index(&paths) {
         return Err(AnotherProcessRebuilding {
             project: project.to_path_buf(),
         }
@@ -1718,7 +1727,7 @@ fn init_for_auto_init(project: &Path, diagnostics: &DiagnosticArgs) -> Result<()
     }
     index_project_inner(
         project,
-        codegraph_store::RebuildKind::AutoInit,
+        FullBuild::AutoInit { checked: &checked },
         false,
         true,
         diagnostics,
@@ -2182,7 +2191,7 @@ fn cmd_index(
     let _ = force;
     let result = index_project_inner(
         &project,
-        codegraph_store::RebuildKind::Reindex,
+        FullBuild::Reindex,
         verbose,
         quiet,
         &diagnostics,
@@ -7540,11 +7549,34 @@ fn finish_phase(bar: &ProgressBar, label: &str) {
 
 fn index_project(
     project: &Path,
-    kind: codegraph_store::RebuildKind,
+    build: FullBuild<'_>,
     diagnostics: &DiagnosticArgs,
     command: &'static str,
 ) -> Result<IndexSummary> {
-    index_project_inner(project, kind, false, false, diagnostics, command)
+    index_project_inner(project, build, false, false, diagnostics, command)
+}
+
+/// The full rebuild [`index_project_inner`] runs.
+#[derive(Debug, Clone, Copy)]
+enum FullBuild<'a> {
+    /// `codegraph init`.
+    ExplicitInit,
+    /// `codegraph index`.
+    Reindex,
+    /// The `init` of an MCP session's automatic initialization
+    /// ([`auto_init::is_internal`]), which builds only the folder the session
+    /// checked, the one whose project identity is `checked`.
+    AutoInit { checked: &'a str },
+}
+
+impl FullBuild<'_> {
+    fn kind(self) -> codegraph_store::RebuildKind {
+        match self {
+            Self::ExplicitInit => codegraph_store::RebuildKind::ExplicitInit,
+            Self::Reindex => codegraph_store::RebuildKind::Reindex,
+            Self::AutoInit { .. } => codegraph_store::RebuildKind::AutoInit,
+        }
+    }
 }
 
 /// Owns one destructive v2 rebuild for the whole full-index body.
@@ -7586,12 +7618,22 @@ fn rebuild_lease_timeout(kind: codegraph_store::RebuildKind) -> std::time::Durat
 }
 
 impl BulkIndexPragmaGuard {
-    fn begin(
-        paths: &codegraph_core::IndexPaths,
-        kind: codegraph_store::RebuildKind,
-    ) -> Result<Self> {
-        let deadline = std::time::Instant::now() + rebuild_lease_timeout(kind);
-        let rebuild = codegraph_store::begin_full_rebuild(paths, kind, deadline, || false)?;
+    fn begin(paths: &codegraph_core::IndexPaths, build: FullBuild<'_>) -> Result<Self> {
+        let deadline = std::time::Instant::now() + rebuild_lease_timeout(build.kind());
+        let rebuild = match build {
+            // Under its lease it checks that the folder is still the one the
+            // session checked, resolving it as `paths` were resolved.
+            FullBuild::AutoInit { checked } => codegraph_store::begin_auto_init_rebuild(
+                paths,
+                checked,
+                std::env::var("CODEGRAPH_DIR").ok().as_deref(),
+                deadline,
+                || false,
+            )?,
+            FullBuild::ExplicitInit | FullBuild::Reindex => {
+                codegraph_store::begin_full_rebuild(paths, build.kind(), deadline, || false)?
+            }
+        };
         let rebuild = rebuild.open_store()?;
         Ok(Self {
             rebuild: Some(rebuild),
@@ -7787,7 +7829,7 @@ mod huge_pages_tests {
 
 fn index_project_inner(
     project: &Path,
-    kind: codegraph_store::RebuildKind,
+    build: FullBuild<'_>,
     verbose: bool,
     quiet: bool,
     diagnostics: &DiagnosticArgs,
@@ -7882,7 +7924,7 @@ fn index_project_inner(
     // If the body bails out early, the guard's Drop only attempts state-gated
     // pragma repair/compaction/close and publishes nothing: the namespace stays
     // `phase=building` and unreadable.
-    let mut store = BulkIndexPragmaGuard::begin(&paths, kind)?;
+    let mut store = BulkIndexPragmaGuard::begin(&paths, build)?;
     diagnostic_run.relocate_to_index_root(&index_root);
     store.set_bulk_index_pragmas()?;
 

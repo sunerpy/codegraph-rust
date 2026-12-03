@@ -14,6 +14,10 @@
 //!   and reports how it exited. `<exe>` is the canonical path of the
 //!   executable the session started from, recorded then, and the build runs
 //!   only while the running executable's path still resolves to that file.
+//! - That `init` is told the project identity of the folder the session
+//!   checked ([`checked_identity`]). It builds nothing and exits 1 unless the
+//!   folder it resolves has that identity, once it resolved the folder and
+//!   again under the rebuild's lease ([`codegraph_store::begin_auto_init_rebuild`]).
 //! - That `init` builds as [`codegraph_store::RebuildKind::AutoInit`] and
 //!   waits at most [`LEASE_TIMEOUT`] for a lease. [`outcome`] makes an index
 //!   another process finished meanwhile a success, and an index another
@@ -28,7 +32,10 @@ use std::process::{Child, ExitStatus};
 use std::sync::Arc;
 use std::time::Duration;
 
-use codegraph_daemon::{CODEGRAPH_AUTO_INIT_INTERNAL, CODEGRAPH_MCP_AUTO_INIT, InstallIdentity};
+use codegraph_daemon::{
+    CODEGRAPH_AUTO_INIT_INTERNAL, CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY, CODEGRAPH_MCP_AUTO_INIT,
+    InstallIdentity,
+};
 use codegraph_mcp::rmcp_handler::{TOOL_TIMEOUT_ENV, parse_tool_timeout};
 use codegraph_mcp::{AutoInit, AutoInitPolicy, AutoInitializer, BuildExit, BuildWaiter};
 use codegraph_store::{IndexLeaseError, RebuildError, StoreError};
@@ -58,6 +65,22 @@ pub(crate) const STEPPED_ASIDE_EXIT: i32 = 75;
 /// Whether this process is the `init` an automatic initialization started.
 pub(crate) fn is_internal() -> bool {
     std::env::var(CODEGRAPH_AUTO_INIT_INTERNAL).as_deref() == Ok("1")
+}
+
+/// The project identity of the folder the MCP session checked
+/// ([`codegraph_core::IndexPaths::project_identity`]), which the session hands
+/// the `init` it starts in [`CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY`]. Read only
+/// by that `init` ([`is_internal`]): unset, empty or not Unicode, it builds no
+/// index in `project`.
+pub(crate) fn checked_identity(project: &Path) -> anyhow::Result<String> {
+    match std::env::var(CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY) {
+        Ok(identity) if !identity.is_empty() => Ok(identity),
+        _ => anyhow::bail!(
+            "automatic initialization builds no index in {}: \
+             {CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY} does not name the folder the MCP session checked",
+            codegraph_core::display::escape_path(project)
+        ),
+    }
 }
 
 /// Automatic initialization for a stdio session started in `launch_root`
@@ -116,8 +139,12 @@ impl AutoInitializer for DetachedInit {
         self.install_replaced_with(std::env::current_exe())
     }
 
-    fn start(&self, project: &Path) -> io::Result<BuildWaiter> {
-        self.start_with(project, codegraph_daemon::spawn_detached_auto_init)
+    fn start(&self, project: &Path, identity: &str) -> io::Result<BuildWaiter> {
+        self.start_with(
+            project,
+            identity,
+            codegraph_daemon::spawn_detached_auto_init,
+        )
     }
 }
 
@@ -145,11 +172,13 @@ impl DetachedInit {
     /// [`AutoInitializer::start`] with what starts `<exe> init <project>`
     /// given, so a test can see what would run. It runs the canonical path
     /// the session recorded, the file [`Self::install_replaced_with`] checks,
-    /// never the path the running executable reports now.
+    /// never the path the running executable reports now, and hands it the
+    /// `identity` of the folder the session checked.
     fn start_with(
         &self,
         project: &Path,
-        spawn: impl FnOnce(&Path, &Path) -> io::Result<Child>,
+        identity: &str,
+        spawn: impl FnOnce(&Path, &Path, &str) -> io::Result<Child>,
     ) -> io::Result<BuildWaiter> {
         let Some(install) = &self.install else {
             return Err(io::Error::new(
@@ -157,7 +186,7 @@ impl DetachedInit {
                 "the installation this session runs from was not recorded",
             ));
         };
-        let mut child = spawn(install.path(), project)?;
+        let mut child = spawn(install.path(), project, identity)?;
         Ok(Box::new(move || build_exit(child.wait())))
     }
 }
@@ -423,6 +452,11 @@ mod tests {
         for failed in [
             anyhow::Error::from(RebuildError::TombstoneRequiresExplicitInit { path: root() }),
             RebuildError::UninitializedRequiresExplicitInit { path: root() }.into(),
+            // A folder other than the one the session checked.
+            RebuildError::NotTheCheckedProject {
+                path: PathBuf::from("/work/repo"),
+            }
+            .into(),
             RebuildError::Lease(IndexLeaseError::LockNotFound { path: lock() }).into(),
             RebuildError::Lease(IndexLeaseError::Cancelled { path: lock() }).into(),
             StoreError::Lease(IndexLeaseError::AliasedLock { path: lock() }).into(),
@@ -583,8 +617,12 @@ mod tests {
             .to_path_buf();
         let project = dir.0.join("repo");
         let mut ran = None;
-        let started = init.start_with(&project, |exe, project| {
-            ran = Some((exe.to_path_buf(), project.to_path_buf()));
+        let started = init.start_with(&project, "checked-identity", |exe, project, identity| {
+            ran = Some((
+                exe.to_path_buf(),
+                project.to_path_buf(),
+                identity.to_string(),
+            ));
             Err(io::Error::other("this test starts nothing"))
         });
         assert_eq!(
@@ -592,17 +630,22 @@ mod tests {
             Some("this test starts nothing")
         );
         // The file the install check looks at, not the path the running
-        // executable (here the test binary) reports.
-        assert_eq!(ran, Some((expected, project)));
+        // executable (here the test binary) reports, told the folder the
+        // session checked.
+        assert_eq!(
+            ran,
+            Some((expected, project, "checked-identity".to_string()))
+        );
     }
 
     #[test]
     fn a_build_without_a_recorded_install_starts_nothing() {
         let mut asked = false;
-        let started = DetachedInit { install: None }.start_with(Path::new("repo"), |_, _| {
-            asked = true;
-            Err(io::Error::other("this test starts nothing"))
-        });
+        let started =
+            DetachedInit { install: None }.start_with(Path::new("repo"), "identity", |_, _, _| {
+                asked = true;
+                Err(io::Error::other("this test starts nothing"))
+            });
         assert!(!asked, "only the recorded file may run");
         let Some(error) = started.err() else {
             panic!("a build with nothing recorded to run cannot start");
@@ -634,7 +677,7 @@ mod tests {
             recorded.display()
         );
         let mut ran = None;
-        let started = init.start_with(Path::new("repo"), |exe, _| {
+        let started = init.start_with(Path::new("repo"), "identity", |exe, _, _| {
             ran = Some(exe.to_path_buf());
             // The test binary lists its tests and exits 0, running none.
             Command::new(exe)

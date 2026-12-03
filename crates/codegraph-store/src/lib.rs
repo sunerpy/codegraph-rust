@@ -44,8 +44,9 @@ pub use queries::{
     reference_name_tail, route_module_path, route_module_stem, wal_valve_threshold_bytes,
 };
 pub use rebuild::{
-    ActiveFullRebuild, FullRebuild, RebuildError, RebuildKind, begin_full_rebuild,
-    refuse_newer_schema_before_rebuild, refuse_tombstoned_before_rebuild, resume_full_rebuild,
+    ActiveFullRebuild, FullRebuild, RebuildError, RebuildKind, begin_auto_init_rebuild,
+    begin_full_rebuild, refuse_newer_schema_before_rebuild, refuse_tombstoned_before_rebuild,
+    resume_full_rebuild,
 };
 pub use uninit::{UninitError, UninitOutcome, uninit_index, uninit_index_with_drain};
 pub use viewer::{FilePairEdgeRow, RoutingRow, TopCallingFile};

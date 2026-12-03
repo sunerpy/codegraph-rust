@@ -1026,8 +1026,8 @@ session launched at a root no index may be built in, which serves without
 background services ([Daemon & live watch](#daemon--live-watch)). CodeGraph has
 no project setting for it. A host configuration file in a repository, such as
 Claude Code's project `.mcp.json`, can set the variable too; the host decides
-whether to start that server, and the build stays limited to the folder the
-session starts in.
+whether to start that server, and a session starts a build only for the folder
+it starts in.
 
 With the switch on, a tool call that finds no index starts a build when all of
 these hold:
@@ -1037,8 +1037,8 @@ these hold:
   `projectPath` qualifies when the default project is the launch folder. A call
   with one qualifies when the path, taken as absolute or relative to the
   working directory, is the launch folder itself, compared by file identity, so
-  a link to it or another spelling of it counts. No other folder is ever built:
-  not a parent, not a child, not another `projectPath`.
+  a link to it or another spelling of it counts. A call about any other folder
+  starts no build: not a parent, not a child, not another `projectPath`.
 - **The client's roots allow it.** When the session asks the client for its
   roots with `roots/list` (source 4 above), a call about the launch folder
   first waits for the answer, at most 3 seconds in the whole session and no
@@ -1123,6 +1123,13 @@ process exits. On Windows the build process also inherits the session's
 inheritable handles, the pipes the host gave the session for its standard
 streams among them, so after the session exits, a host that waits for those
 pipes to close does not see them close until the build ends.
+
+The session also hands the build the identity of the folder it checked. Once
+the build has resolved the folder, and again once it holds the index lock, it
+checks by file identity that the folder is the one the session checked, the
+same physical directory. When it is not, as when the folder was replaced by a
+link to another folder after the session checked it, the build writes no
+database and no index state and ends as a failed build (`exit status 1`).
 
 The `initialize` instructions and `tools/list` are the same with the switch on
 or off. The call that starts a build waits for it for up to
