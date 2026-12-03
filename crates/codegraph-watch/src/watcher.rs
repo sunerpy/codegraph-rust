@@ -256,6 +256,13 @@ pub enum WatchErrorClass {
 /// Pure and total over `raw_os_error()`, so the degraded machinery can be unit
 /// tested with `io::Error::from_raw_os_error(..)` without real fd exhaustion.
 pub fn classify_watch_error(err: &io::Error) -> WatchErrorClass {
+    classify_watch_error_on(err, cfg!(unix))
+}
+
+/// [`classify_watch_error`] with the platform given: `unix` says whether
+/// `raw_os_error()` holds a Unix errno (on Windows it holds a Win32 code), so a
+/// test can classify a code as either build would.
+fn classify_watch_error_on(err: &io::Error, _unix: bool) -> WatchErrorClass {
     match err.raw_os_error() {
         Some(EMFILE) | Some(ENFILE) => WatchErrorClass::Degrade,
         Some(ENOSPC) => WatchErrorClass::Warn,
@@ -3898,6 +3905,41 @@ mod tests {
             classify_watch_error(&io::Error::from_raw_os_error(2)),
             WatchErrorClass::Other
         );
+    }
+
+    /// On Windows `raw_os_error()` holds a Win32 code, and notify 9's Windows
+    /// backend hands the loop the code of a failed read as it is. 23
+    /// (ERROR_CRC), 24 (ERROR_BAD_LENGTH) and 28 (ERROR_OUT_OF_PAPER) share
+    /// their numbers with ENFILE, EMFILE and ENOSPC, yet none of them means a
+    /// file table or a watch limit ran out: none may stop the watcher or read
+    /// as the inotify limit.
+    #[test]
+    fn a_windows_error_code_is_never_read_as_an_errno() {
+        let codes = [23, 24, 28];
+        let read = |unix| {
+            codes.map(|code| classify_watch_error_on(&io::Error::from_raw_os_error(code), unix))
+        };
+        assert_eq!(
+            read(false),
+            [WatchErrorClass::Other; 3],
+            "ERROR_CRC, ERROR_BAD_LENGTH and ERROR_OUT_OF_PAPER on Windows"
+        );
+        assert_eq!(
+            read(true),
+            [
+                WatchErrorClass::Degrade,
+                WatchErrorClass::Degrade,
+                WatchErrorClass::Warn
+            ],
+            "ENFILE, EMFILE and ENOSPC on Unix"
+        );
+        // The build picks the reading, here for a backend's notify error.
+        let expected = if cfg!(unix) {
+            WatchErrorClass::Degrade
+        } else {
+            WatchErrorClass::Other
+        };
+        assert_eq!(classify_notify_error(&notify_io(24)), expected);
     }
 
     #[test]
