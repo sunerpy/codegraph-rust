@@ -242,7 +242,9 @@ stamp that no file on disk has: `size` `-1`, meaning its content is unknown,
 `modified_at` `0`, an empty `content_hash`, and the `language` and `generated`
 flag its path alone gives. Its `node_count` is `0` and `errors` holds the one
 error `read failed: <kind>`, where `<kind>` is the name Rust gives the error's
-`std::io::ErrorKind`, such as `PermissionDenied`. The file has no nodes, and no
+`std::io::ErrorKind`, such as `PermissionDenied`, or `Uncategorized` for a
+failure Rust names no kind for, such as an I/O error (`EIO`) on Linux or a
+sharing or lock violation on Windows. The file has no nodes, and no
 lane in `project_metadata` keeps a row for it. A full index, a migration rebuild
 and a sync write the same row for the same failure. The stamp never matches, so
 every sync reads the file again: once the read succeeds the row is replaced

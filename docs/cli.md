@@ -2063,6 +2063,9 @@ permissions or a directory on its path refuse the read, does not stop the run.
 of the project and exit 0. The file has no symbols and the one error
 `read failed: <kind>`, the error's kind as Rust names it, such as
 `PermissionDenied`; [`data-model.md`](data-model.md#files) describes its row.
+Rust names no kind for some failures, such as an I/O error (`EIO`) on Linux or
+a sharing or lock violation on Windows, and they are recorded as
+`read failed: Uncategorized`.
 `init` and `index` count it among the skipped files of their summary, which
 opens with `No files could be indexed` when every source file was skipped. Each
 of the three commands prints one line on stderr that counts such files and
@@ -2091,10 +2094,15 @@ their own that is absent when there are none:
 ⚠ 1 file could not be read, so its symbols are missing: src/locked.ts — `codegraph files --json` shows the errors
 ```
 
-A file that becomes unreadable is a pending change even when its size and
+A file that can no longer be opened is a pending change even when its size and
 modification time stay the same, as they do after a `chmod` or `chown`. A sync
 and the full inventory of `status` call a file whose stamp matches its row
-unchanged only once they have opened it the way the read does. A file over
+unchanged only once they have opened it the way the read does. They open it
+without reading it, so a file that still opens but whose read then fails passes
+that check, such as one under another process's byte-range lock on Windows or
+one whose read fails with an I/O error. A sync keeps such a file's old row and
+symbols until its size or modification time changes, while a fresh index of the
+same tree records it as a file it could not read. A file over
 `max_file_size` is never opened, so it keeps its size-stamp row. The git fast
 path of `status` sees the change only when git lists the file: git can miss a
 mode change made within the second of the change time it recorded for the file,
