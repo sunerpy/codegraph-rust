@@ -820,7 +820,11 @@ fn refusal_cases(base: &Path, scratch: &Scratch) -> Vec<Refusal> {
 }
 
 /// With the switch on, a launch that is not a main checkout's root, or whose
-/// namespace is not plain Missing, keeps its answer and changes nothing.
+/// namespace is not plain Missing, keeps its answer and changes nothing. The
+/// session refuses it itself and starts no build: a `codegraph init` it
+/// started would refuse several of these too without writing anything, so
+/// only an answer saying how that build ended, or the session's stderr,
+/// would show it.
 #[test]
 fn auto_init_refuses() {
     let scratch = Scratch::new("refuses");
@@ -845,6 +849,11 @@ fn auto_init_refuses() {
                 "{}: the switch must not build here; got: {text}",
                 case.name
             );
+            assert!(
+                !names_failure(&text),
+                "{}: the session must refuse before it starts a build; got: {text}",
+                case.name
+            );
             if let Some(says) = case.says {
                 assert!(text.contains(says), "{}: {text}", case.name);
             }
@@ -852,6 +861,12 @@ fn auto_init_refuses() {
         assert!(
             session.finish().success(),
             "{}: stderr:\n{}",
+            case.name,
+            session.stderr()
+        );
+        assert!(
+            !session.stderr().contains("building the index for"),
+            "{}: the session started a build; stderr:\n{}",
             case.name,
             session.stderr()
         );
