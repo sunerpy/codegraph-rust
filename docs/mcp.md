@@ -1177,14 +1177,19 @@ off it gets the not-indexed answer at once. With the switch on it gets this
 answer unless an earlier check stops automatic initialization, for example
 because the launch folder is not the root of a git checkout; then it gets the
 not-indexed answer, whose `Automatic initialization did not run` sentence
-gives the reason. The call whose own build stepped aside for another process
-gets this answer too:
+gives the reason:
 
 `The CodeGraph index for <folder> is being built or changed now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.`
 
-Like the not-indexed answers, both are success-shaped text for a call without
-`projectPath` and an `isError` result, with the usual `Error: ` prefix, for a
-call with one. Calls about other indexed projects are answered as usual
+The call whose own build stepped aside for the holder of the lock gets the
+same answer, except that it says that the build this session started stepped
+aside:
+
+`The CodeGraph index for <folder> is being built or changed now, so the build this session started stepped aside. Retry this call shortly; codegraph_status reports when it is ready.`
+
+Like the not-indexed answers, all three are success-shaped text for a call
+without `projectPath` and an `isError` result, with the usual `Error: ` prefix,
+for a call with one. Calls about other indexed projects are answered as usual
 meanwhile.
 
 When a call that finds no index starts no build for any other reason, it gets

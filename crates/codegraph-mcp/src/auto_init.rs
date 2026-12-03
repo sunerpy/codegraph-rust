@@ -200,6 +200,16 @@ pub(crate) fn busy_message(project: &Path) -> String {
     )
 }
 
+/// The answer to the call whose own build stepped aside because the
+/// namespace's lock was held, as [`busy_message`] says it without naming who
+/// holds it.
+pub(crate) fn stepped_aside_message(project: &Path) -> String {
+    format!(
+        "The CodeGraph index for {} is being built or changed now, so the build this session started stepped aside. Retry this call shortly; codegraph_status reports when it is ready.",
+        shown(project)
+    )
+}
+
 /// The sentence, said before the consent sentence, after a build this
 /// session started failed.
 pub(crate) fn failed_note(project: &Path, detail: &str) -> String {
@@ -2570,6 +2580,9 @@ pub(crate) mod session_support {
     pub(crate) const BUILDING: &str = "CodeGraph is building the index for ";
     /// The answer while the index lock is held, after the folder.
     pub(crate) const BUSY: &str = " is being built or changed now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.";
+    /// The answer to the call whose own build stepped aside for the holder
+    /// of the index lock, after the folder.
+    pub(crate) const STEPPED_ASIDE: &str = " is being built or changed now, so the build this session started stepped aside. Retry this call shortly; codegraph_status reports when it is ready.";
 
     /// Builds that end when the test sends an exit; a build waiting when the
     /// test drops its sender fails.
@@ -2729,7 +2742,8 @@ mod session_tests {
     use serde_json::json;
 
     use super::session_support::{
-        ASK_BEFORE_INIT, BUILDING, BUSY, FakeInit, call, connect, handler, handler_under, runtime,
+        ASK_BEFORE_INIT, BUILDING, BUSY, FakeInit, STEPPED_ASIDE, call, connect, handler,
+        handler_under, runtime,
     };
     use super::test_support::{TempDir, building_with_database, git_root};
     use super::{BuildExit, shown};
@@ -3066,7 +3080,7 @@ mod session_tests {
             )
             .await;
             let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
-            assert!(text.ends_with(BUSY), "{text}");
+            assert!(text.ends_with(STEPPED_ASIDE), "{text}");
             init.replaced.store(true, Ordering::SeqCst);
             let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
             assert!(
@@ -3076,7 +3090,7 @@ mod session_tests {
             init.replaced.store(false, Ordering::SeqCst);
             exits.send(BuildExit::Busy).unwrap();
             let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
-            assert!(text.ends_with(BUSY), "{text}");
+            assert!(text.ends_with(STEPPED_ASIDE), "{text}");
             let _ = client.cancel().await;
             let _ = server.await;
         });
@@ -3489,7 +3503,7 @@ mod roots_tests {
 mod shown_tests {
     use std::path::Path;
 
-    use super::{busy_message, shown};
+    use super::{busy_message, shown, stepped_aside_message};
 
     /// The answer while the index lock is held names no holder: it is
     /// another process, or this session's own catch-up upgrading the index.
@@ -3498,6 +3512,16 @@ mod shown_tests {
         assert_eq!(
             busy_message(Path::new("/work/app")),
             "The CodeGraph index for /work/app is being built or changed now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready."
+        );
+    }
+
+    /// The answer to the call whose build stepped aside says that this
+    /// session started the build, and names no holder either.
+    #[test]
+    fn the_stepped_aside_answer_says_the_session_started_a_build() {
+        assert_eq!(
+            stepped_aside_message(Path::new("/work/app")),
+            "The CodeGraph index for /work/app is being built or changed now, so the build this session started stepped aside. Retry this call shortly; codegraph_status reports when it is ready."
         );
     }
 

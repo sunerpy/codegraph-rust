@@ -58,6 +58,10 @@ const BUILDING_NEXT: &str =
 const FAILED: [&str; 2] = ["did not finish", "not retried in this session"];
 /// The answer while the index lock is held, after the folder.
 const BUSY: &str = " is being built or changed now, so this session did not start a build.";
+/// The answer to the call whose own build stepped aside for the holder of
+/// the index lock, after the folder.
+const STEPPED_ASIDE: &str =
+    " is being built or changed now, so the build this session started stepped aside.";
 /// The sentence every not-indexed answer ends with (`roots.rs`).
 const ASK_BEFORE_INIT: &str = "If the project has no CodeGraph index yet, tell the user so, offer to run `codegraph init .` in the project directory, and do not run it without the user's consent.";
 /// A symbol only the concurrent-sessions fixture defines.
@@ -528,6 +532,10 @@ fn names_busy(text: &str) -> bool {
     text.contains(BUSY)
 }
 
+fn names_stepped_aside(text: &str) -> bool {
+    text.contains(STEPPED_ASIDE)
+}
+
 /// Whether `text` says a build started for the project whose folder is `name`.
 fn is_building(text: &str, name: &str) -> bool {
     let Some(start) = text.find(BUILDING) else {
@@ -994,7 +1002,10 @@ fn auto_init_yields_to_a_running_build() {
         }
         let text = tool_text(&reply);
         assert!(
-            !names_failure(&text) && (is_building(&text, "autoinit-yields") || names_busy(&text)),
+            !names_failure(&text)
+                && (is_building(&text, "autoinit-yields")
+                    || names_busy(&text)
+                    || names_stepped_aside(&text)),
             "once the lease is free the next call builds; got: {text}"
         );
         assert!(
@@ -1194,7 +1205,7 @@ fn auto_init_concurrent_sessions_both_succeed() {
     if !finds(&answer, RACE_SYMBOL) {
         let text = tool_text(&answer);
         assert!(
-            names_busy(&text) && !names_failure(&text),
+            names_stepped_aside(&text) && !names_failure(&text),
             "S1's build lost the race to S2's; it did not fail: {text}"
         );
         answer = s1.call(3, "codegraph_search", arguments);

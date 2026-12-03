@@ -38,6 +38,7 @@ use tokio::sync::watch;
 use crate::auto_init::{
     Admission, AutoInit, AutoInitSession, CallFacts, Finished, RootsSeen, Unfinished,
     building_message, busy_message, did_not_run, failed_note, same_directory, shown, shown_text,
+    stepped_aside_message,
 };
 use crate::engine::CodeGraphEngine;
 use crate::host_output::BrokenPipeAwareWriter;
@@ -670,7 +671,7 @@ impl CodeGraphHandler {
         };
         match outcome {
             Some(Finished::Built) => AutoInitCall::Resolve(None),
-            Some(Finished::Busy) => AutoInitCall::Answer(busy_message(&project)),
+            Some(Finished::Busy) => AutoInitCall::Answer(stepped_aside_message(&project)),
             Some(Finished::Failed(detail)) => AutoInitCall::Note(failed_note(&project, &detail)),
             None => AutoInitCall::Answer(building_message(&project, started)),
         }
