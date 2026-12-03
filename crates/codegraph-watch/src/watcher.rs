@@ -242,8 +242,8 @@ const MAX_CONSECUTIVE_SYNC_ERRORS: u32 = 5;
 /// * `Degrade` — fd / file-table exhaustion (`EMFILE`/`ENFILE`): the watcher can
 ///   never recover on its own, so it degrades permanently and the index falls
 ///   back to manual sync.
-/// * `Warn` — inotify watch-count exhaustion (`ENOSPC`): a soft limit the user
-///   can raise; warn but keep running (#893).
+/// * `Warn` — a watch limit the user can raise: inotify watch-count exhaustion
+///   (`ENOSPC`, #893) or the FSEvents stream-root budget; warn but keep running.
 /// * `Other` — any error without one of those errnos: surfaced as a
 ///   non-degrading sync error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,9 +278,11 @@ fn classify_watch_error_on(err: &io::Error, unix: bool) -> WatchErrorClass {
 
 /// Classify a `notify::Error` by extracting its underlying `io::Error`.
 ///
-/// `notify` wraps OS failures in `ErrorKind::Io`; its `MaxFilesWatch` variant is
-/// the cross-platform spelling of inotify exhaustion, so it maps to `Warn`. Any
-/// other kind has no recoverable errno and is treated as `Other`.
+/// `notify` wraps OS failures in `ErrorKind::Io`. Its `MaxFilesWatch` variant
+/// is a limit the user can raise, so it maps to `Warn`: inotify reports
+/// watch-count exhaustion (`ENOSPC`) with it, and the FSEvents backend refuses
+/// a stream root past a twelfth of the process's soft open-file limit with it.
+/// Any other kind has no recoverable errno and is treated as `Other`.
 fn classify_notify_error(err: &notify::Error) -> WatchErrorClass {
     match &err.kind {
         notify::ErrorKind::Io(io_err) => classify_watch_error(io_err),
@@ -1449,8 +1451,9 @@ impl ProjectWatcher {
                                 }
                             }
                         }
-                        // inotify watch-count exhaustion: a soft, user-raisable limit.
-                        // Warn and keep the watches we did manage to register.
+                        // A user-raisable watch limit: inotify's watch count or the
+                        // FSEvents stream-root budget. Warn and keep the watches we
+                        // did manage to register.
                         WatchErrorClass::Warn => {
                             if let Some(cb) = &options.on_sync_error {
                                 cb(format!("watch {} warning: {err}", escape_path(dir)));
