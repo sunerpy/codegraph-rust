@@ -23,6 +23,8 @@ mod migrate;
 pub mod module_surfaces;
 mod navigation;
 pub mod objc_heads;
+#[cfg(target_os = "macos")]
+mod open_file_limit;
 pub mod php_heads;
 pub mod play_routes;
 mod policy;

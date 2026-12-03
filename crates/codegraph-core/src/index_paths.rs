@@ -508,6 +508,17 @@ pub(crate) fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsErro
     })
 }
 
+/// The physical identity of the file system object `path` names, following
+/// links, as a project's own is read: its device and inode on Unix, its
+/// volume serial number and 128-bit file id on Windows. Equal for one object
+/// however it is spelled, and different for another one made at the same
+/// path while the first still exists. `None` when it cannot be read, and
+/// always on a platform with no stable identifier.
+#[must_use]
+pub fn physical_identity_of(path: &Path) -> Option<Vec<u8>> {
+    identity_payload(path).ok()
+}
+
 #[cfg(windows)]
 mod windows_identity {
     //! Minimal raw kernel32 FFI for the physical file identity. Compiled only on

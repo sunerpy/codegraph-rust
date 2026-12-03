@@ -31,6 +31,12 @@ codegraph-store = { path = "../codegraph-store" }
 rayon = { workspace = true }
 tracing = { workspace = true }
 
+# getrlimit, setrlimit and sysctlbyname: a watcher raises the process's soft
+# open-file limit before its first FSEvents watch (src/open_file_limit.rs),
+# and the stream-root budget measurement in the tests lowers it.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Self-reference with `test-hooks`, so integration tests compile the writer
 # seams in (the pattern `codegraph-mcp` uses); the shipped binary never does.

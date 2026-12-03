@@ -1138,10 +1138,10 @@ per-file banner above:
   contention budget (a long foreground `index`), in which case the reconcile is
   retried every 30 s, or the watcher saw a sign that file events were lost (an
   overflowed or dropped event stream, an event without a path, a burst of more
-  than 500 paths, or, on Windows, drift its sentinel found), in which case it
-  runs right away. Watching
-  continues and changes are still collected; until the reconcile commits each
-  response starts with `⚠️ CodeGraph auto-sync is RECOVERING …`.
+  than 500 paths, a file system unmounted from a watched directory on Linux, or,
+  on Windows, drift its sentinel found), in which case it runs right away.
+  Watching continues and changes are still collected; until the reconcile
+  commits each response starts with `⚠️ CodeGraph auto-sync is RECOVERING …`.
 - **DISABLED** — watching stopped (watch resources exhausted, or syncs failing
   persistently). Responses start with `⚠️ CodeGraph auto-sync is DISABLED …` and
   the reason; run `codegraph sync` and restart the server.

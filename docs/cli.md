@@ -1576,10 +1576,40 @@ every file behind a link that is new or now points elsewhere, even when the size
 and modification time look unchanged. An index built before that record
 existed is re-read once below every link. The watcher watches the directories
 indexing reached through a link. Creating, removing or retargeting a link
-schedules one full reconcile. An edit to a file that a file symlink points at
-also re-indexes the symlink. One exception is not watched: a file symlink whose
-target lies outside every indexed directory. Edits to that target are picked
-up by the next full `sync`.
+schedules one full reconcile. A creation or a change reported at a link, or at
+a directory that was already there and holds one, schedules none when the
+links are as they were and every directory link still leads to the same
+directory, not another one made at its path: the FSEvents backend, for one, can
+report a link that was made just before the watcher started after the watcher
+has started. A directory that arrives holding a link still schedules a full
+reconcile, which finds the files in it. An edit to a file that a file symlink
+points at also re-indexes the symlink. One exception is not watched: a file
+symlink whose target lies outside every indexed directory. Edits to that target
+are picked up by the next full `sync`.
+
+On macOS a followed directory link that leads out of the project needs an
+FSEvents stream root of its own, as the project root does, and the FSEvents
+backend lets one process hold stream roots up to a twelfth of its soft
+open-file limit (`ulimit -n`), counted across every watcher in the process.
+So the first watcher a process starts raises a lower soft limit to the hard
+limit (`ulimit -Hn`), capped at `OPEN_MAX` and at `kern.maxfilesperproc`. The
+process keeps the raised limit, and the processes it starts from then on, such
+as `git`, inherit it. A link past the budget is still indexed, but its watch is
+refused with a warning in the log while the other watches keep working, and
+edits under it are picked up by the next full `sync`. To watch more such links,
+start the process with a higher soft limit, raise its hard limit when that is
+below `OPEN_MAX`, or link fewer directories outside the project.
+
+The watcher needs the watch of the project root itself. When the backend
+refuses that watch, for a watch limit (inotify's `fs.inotify.max_user_watches`,
+or the FSEvents budget above) or for any other reason, the watcher does not
+start: `serve` and `codegraph ui` log `file watcher failed to start` with the
+reason, the daemon logs `daemon failed to start project watcher` to
+`daemon.log`, and the project is served without auto-sync, so
+`codegraph_status` reports no `Auto-sync:` line. A refusal of any other watch
+is a warning in the log, and the watcher keeps the watches it has. A process
+out of file descriptors is the exception to both: any watch it cannot add
+disables watching (`Auto-sync: DISABLED`).
 
 A file or directory whose name the index cannot store exactly is skipped: a
 name with a backslash, a name that is not valid UTF-8, or on Windows a name with
@@ -1610,11 +1640,18 @@ runs:
 - the burst named more than 500 paths, as a branch switch or a mass rename does;
 - a directory arrived holding more than 500 files the watcher would hand on;
 - the backend said events may have been dropped: inotify's queue overflowed,
-  FSEvents asked for a rescan, or an event arrived without naming any path;
-- on Windows, whose backend can lose events without saying so, an idle watcher
-  compares the index with the disk every `CODEGRAPH_WATCH_SENTINEL_MS` (60 s by
-  default; `0` turns this off) and found changes no event reported. It also
-  registers its root watch again.
+  FSEvents asked for a rescan, the Windows change buffer overflowed or held a
+  change record that could not be decoded, or an event arrived without naming
+  any path;
+- on Linux, the file system mounted at a watched directory was unmounted,
+  which takes the files it held away without an event for each; the directory
+  left at the mount point is watched again;
+- on Windows, an idle watcher compares the index with the disk every
+  `CODEGRAPH_WATCH_SENTINEL_MS` (60 s by default; `0` turns this off) and found
+  changes no event reported. It also registers its root watch again: when a
+  read of directory changes fails, the backend reports the failure, which the
+  watcher logs as a warning, and ends that watch, so no later change under it
+  is reported.
 
 In each case the watcher reports RECOVERING, naming the cause, until that full
 reconcile commits; a reconcile that fails is retried like any other failed sync.
