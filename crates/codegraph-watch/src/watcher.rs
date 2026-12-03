@@ -7392,4 +7392,97 @@ mod tests {
             "one unwatch stops the events: {second:?} reported {after:?}"
         );
     }
+
+    /// A measurement for the docs, not a gate. The watcher gives each followed
+    /// directory link a recursive watch of its own, and one whose link leads
+    /// outside the project is a stream root of its own to notify 9's FSEvents
+    /// backend, which refuses a root past a twelfth of the process's soft
+    /// open-file limit with `MaxFilesWatch` and keeps the roots it has. With 40
+    /// such links this prints, on lines starting `fsevents budget:`, the limits
+    /// this process has, each notice the start gave and how many of them are
+    /// `watch <path> warning`, and expects an edit at the project root to sync
+    /// as usual. Every watcher in the process shares the budget, so it runs
+    /// alone: `cargo test -p codegraph-watch --lib <name> -- --ignored --exact
+    /// --test-threads=1 --nocapture`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "a macOS measurement; run alone with --ignored --exact --test-threads=1"]
+    fn symlink_dirs_past_the_fsevents_root_budget_warn_and_the_root_still_syncs() {
+        const LINKS: usize = 40;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-fsevents-budget");
+        fs::write(dir.path().join("app.ts"), "export const app = 1;\n").unwrap();
+        let outside = LinkTarget::new("fsevents-budget");
+        for n in 0..LINKS {
+            let target = outside.0.join(format!("d{n:02}"));
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join("m.ts"), "export const m = 1;\n").unwrap();
+            assert!(
+                symlink_at(&target, &dir.path().join(format!("l{n:02}")), true),
+                "link {n} must be created"
+            );
+        }
+        // A child inherits this process's limits, soft and hard.
+        let shell = std::process::Command::new("/bin/sh")
+            .args(["-c", "ulimit -n; ulimit -Hn"])
+            .output()
+            .expect("run /bin/sh");
+        let limits = String::from_utf8_lossy(&shell.stdout).into_owned();
+        let mut fields = limits.split_whitespace();
+        let soft = fields.next().unwrap_or("?");
+        let hard = fields.next().unwrap_or("?");
+        let budget = soft
+            .parse::<usize>()
+            .map_or_else(|_| "?".to_string(), |soft| (soft / 12).to_string());
+
+        let synced: Recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&synced);
+        let sync_fn: SyncFn = Arc::new(move |paths| {
+            sink.lock().unwrap().push(paths);
+            Ok(SyncOutcome::default())
+        });
+        let full_sync_fn: FullSyncFn = Arc::new(|| Ok(SyncOutcome::default()));
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let notice_sink = Arc::clone(&notices);
+        let watcher = ProjectWatcher::start(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                sync_fn: Some(sync_fn),
+                full_sync_fn: Some(full_sync_fn),
+                on_sync_error: Some(Arc::new(move |notice| {
+                    notice_sink.lock().unwrap().push(notice);
+                })),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        // Native backends (FSEvents) need a moment before streams report.
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(dir.path().join("app.ts"), "export const app = 2;\n").unwrap();
+        let root_synced = wait_until(|| saw_path(&synced, "app.ts"));
+        watcher.stop();
+
+        let notices = notices.lock().unwrap();
+        let warnings = notices
+            .iter()
+            .filter(|notice| notice.starts_with("watch ") && notice.contains(" warning: "))
+            .count();
+        println!(
+            "fsevents budget: RLIMIT_NOFILE soft={soft} hard={hard}, soft/12 = {budget} roots"
+        );
+        for notice in notices.iter() {
+            println!("fsevents budget: notice: {notice}");
+        }
+        println!(
+            "fsevents budget: {LINKS} directory links, {warnings} `watch <path> warning` notices, {} notices in all",
+            notices.len()
+        );
+        println!("fsevents budget: an edit at the project root synced: {root_synced}");
+        assert!(
+            root_synced,
+            "an edit at the project root syncs with {LINKS} directory links: {notices:?}"
+        );
+    }
 }
