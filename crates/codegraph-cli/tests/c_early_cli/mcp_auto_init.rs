@@ -26,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codegraph_core::IndexPaths;
-use codegraph_store::IndexLease;
+use codegraph_store::{IndexLease, StatePhase, publish_index_state};
 use serde_json::{Value, json};
 
 /// The switch an MCP host sets in the server's environment to opt in.
@@ -43,6 +43,9 @@ const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 const GUARD: Duration = Duration::from_secs(90);
 /// How long a background build of the mini corpus may take.
 const READY_WITHIN: Duration = Duration::from_secs(120);
+/// Within this a call about an index another process builds is answered: it
+/// does not wait for the index lock, as opening the index would.
+const AT_ONCE: Duration = Duration::from_secs(2);
 
 /// The answer while the build runs: the project, then the seconds since it
 /// started.
@@ -985,6 +988,84 @@ fn auto_init_yields_to_a_running_build() {
     assert!(session.finish().success(), "stderr:\n{}", session.stderr());
     let status = status_json(&scratch, &repo, None);
     assert_eq!(status["extractionStatus"], "current", "{status}");
+}
+
+/// Another process's build of the launch folder's index, past the point where
+/// it created the database: every call about the folder says that another
+/// process is building the index, at once, rather than waiting for the index
+/// lock, and the session starts nothing. Once a build finishes the index, the
+/// session answers from it.
+#[test]
+fn auto_init_answers_at_once_while_another_process_builds_the_index() {
+    let scratch = Scratch::new("elsewhere");
+    let repo = mini_repo(&scratch.path().join("autoinit-elsewhere"));
+    // The session starts first, as in `auto_init_yields_to_a_running_build`.
+    let mut session = Session::start(
+        auto_serve(&scratch, &repo, LONG_WAIT_MS),
+        &scratch,
+        "session",
+    );
+    session.handshake();
+
+    // The other build as `codegraph init` has it once it opened the
+    // database: the exclusive lease held, `building` published, the database
+    // file there. The lock file stays out of the snapshot: the lease holds a
+    // byte-range lock on it, which Windows enforces against reads.
+    let paths = index_paths(&repo, None);
+    let lease =
+        IndexLease::create_exclusive(&paths, Instant::now() + Duration::from_secs(10), || false)
+            .expect("create the namespace and hold its exclusive lease");
+    publish_index_state(&paths, &lease, StatePhase::Building).expect("publish building");
+    fs::write(paths.current_db(), b"").expect("create the database file");
+    let unread = [paths.permanent_lock()];
+    let held = snapshot(paths.current_root(), &unread);
+
+    let calls = [
+        json!({ "query": "Counter" }),
+        json!({ "query": "Counter", "projectPath": path_arg(&repo) }),
+    ];
+    for (id, arguments) in (2..).zip(calls) {
+        let explicit = arguments.get("projectPath").is_some();
+        let asked = Instant::now();
+        let reply = session.call(id, "codegraph_search", arguments);
+        let took = asked.elapsed();
+        let text = tool_text(&reply);
+        assert!(
+            names_another_process(&text) && !names_failure(&text) && !text.contains(BUILDING),
+            "while another process builds the index, call {id} says so; after {took:?} it got: \
+             {text}"
+        );
+        assert!(
+            took < AT_ONCE,
+            "call {id} is answered at once, not after waiting for the index lock: {took:?}"
+        );
+        assert_eq!(
+            is_error(&reply),
+            explicit,
+            "only with projectPath is it a tool error: {reply}"
+        );
+    }
+    assert_unchanged(
+        "the index another process builds",
+        &held,
+        &snapshot(paths.current_root(), &unread),
+    );
+    assert!(
+        !session.stderr().contains("building the index for"),
+        "the session started no build; stderr:\n{}",
+        session.stderr()
+    );
+
+    // That build ends unfinished; `codegraph init` rebuilds the index, and
+    // the session answers from it.
+    drop(lease);
+    init(&scratch, &repo);
+    let reply = session.call(4, "codegraph_search", json!({ "query": "Counter" }));
+    assert!(
+        finds(&reply, "Counter"),
+        "the session answers from the index once it is built: {reply}"
+    );
+    assert!(session.finish().success(), "stderr:\n{}", session.stderr());
 }
 
 /// Wait until the build `session` started stops at the lease barrier (`H`);

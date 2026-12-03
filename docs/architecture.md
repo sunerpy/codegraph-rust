@@ -757,7 +757,10 @@ so the daemon's sessions, `serve --http` and the hand-rolled server for a root
 no index may be built in have no policy. A tool call that finds no index asks
 the `auto_init` module, which checks the launch folder, the client's roots, the
 root guard, the main-checkout git root and the index namespace, without writing
-or running git. To build, it calls the `AutoInitializer` the CLI supplies, as it
+or running git. A call that resolves to the launch folder's index while it is
+`building` asks the module too, and is answered without opening the index
+while another process holds its lock or after this session's build failed.
+To build, it calls the `AutoInitializer` the CLI supplies, as it
 supplies a `ProjectServiceStarter`, because the indexing pipeline lives in the
 CLI binary. That initializer starts `codegraph init <folder>` detached
 (`spawn_detached_auto_init` in `codegraph-daemon`) with

@@ -26,7 +26,10 @@
 //! build runs in a detached `codegraph init` process that the CLI starts
 //! ([`AutoInitializer`]); a thread waits for it and feeds the outcome to a
 //! watch channel. The call that started it waits for that outcome up to the
-//! policy's wait, and every other call answers at once.
+//! policy's wait, and every other call answers at once. A call that finds the
+//! launch folder's index `building`, as a build has it once it created the
+//! database, is answered without opening it
+//! ([`AutoInitSession::unfinished_index`]).
 
 use std::fs;
 use std::io;
@@ -374,18 +377,63 @@ pub(crate) enum Namespace {
     /// Another process holds the namespace's lock exclusively, as a build or
     /// an uninit does; a later call checks again.
     Busy,
+    /// A current index with its database, as another process published it
+    /// after the call found none: the call resolves again and reads it.
+    Ready,
     /// Anything else, and why no build starts.
     Refused(String),
 }
 
-/// Whether the index namespace `paths` names is plainly missing. A database
-/// file or sidecar without state is refused, as `codegraph sync` refuses it,
-/// and so is the tombstone `codegraph uninit --force` leaves and every state
-/// but missing, each with the state's own words. A missing or building
-/// namespace whose lock another process holds is [`Namespace::Busy`]. Reads
-/// the state slots and probes the lock without creating anything.
+/// Whether the index namespace `paths` names may be built, judged by its
+/// state first. A missing namespace may be when it holds no database file or
+/// sidecar, as `codegraph sync` requires, no tombstone `codegraph uninit
+/// --force` leaves, and nobody holds its lock. A missing or building
+/// namespace whose lock another process holds is [`Namespace::Busy`]: a build
+/// creates the database right after it publishes `building`. A current one
+/// with its database is [`Namespace::Ready`]. Every other state is refused in
+/// its own words. Reads the state slots and probes the lock without creating
+/// anything.
 pub(crate) fn namespace_check(paths: &IndexPaths) -> Namespace {
     let root = paths.current_root();
+    let lock_unusable = |error: IndexLeaseError| {
+        Namespace::Refused(format!(
+            "the index lock in {} cannot be used: {error}",
+            shown(root)
+        ))
+    };
+    match Store::extraction_status(paths) {
+        ExtractionStatus::Missing => {
+            if let Some(reason) = residue_without_state(paths) {
+                return Namespace::Refused(reason);
+            }
+            match held_by_another_process(paths) {
+                Ok(true) => Namespace::Busy,
+                Ok(false) => Namespace::Missing,
+                Err(error) => lock_unusable(error),
+            }
+        }
+        ExtractionStatus::Building { .. } => match held_by_another_process(paths) {
+            Ok(true) => Namespace::Busy,
+            Ok(false) => Namespace::Refused(format!(
+                "a build of the index in {} did not finish",
+                shown(root)
+            )),
+            Err(error) => lock_unusable(error),
+        },
+        ExtractionStatus::Current if paths.current_db().is_file() => Namespace::Ready,
+        ExtractionStatus::Current => Namespace::Refused(format!(
+            "the index state in {} is current, but its database is missing",
+            shown(root)
+        )),
+        ExtractionStatus::Uninitialized => Namespace::Refused(removed_by_uninit(root)),
+        status => Namespace::Refused(format!("the index in {} is {status}", shown(root))),
+    }
+}
+
+/// Why a namespace without state is not plainly missing: a database file or
+/// sidecar is there without it, or the tombstone `codegraph uninit --force`
+/// leaves. `None` when there is neither.
+fn residue_without_state(paths: &IndexPaths) -> Option<String> {
     let db = paths.current_db();
     let mut artifacts = vec![db.clone()];
     for suffix in ["-wal", "-shm"] {
@@ -396,9 +444,9 @@ pub(crate) fn namespace_check(paths: &IndexPaths) -> Namespace {
     for artifact in &artifacts {
         match fs::symlink_metadata(artifact) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Namespace::Refused(cannot_inspect(artifact, &error)),
+            Err(error) => return Some(cannot_inspect(artifact, &error)),
             Ok(_) => {
-                return Namespace::Refused(format!(
+                return Some(format!(
                     "{} is a database file without a complete index",
                     shown(artifact)
                 ));
@@ -407,45 +455,18 @@ pub(crate) fn namespace_check(paths: &IndexPaths) -> Namespace {
     }
     let tombstone = paths.tombstone();
     match fs::symlink_metadata(&tombstone) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Namespace::Refused(cannot_inspect(&tombstone, &error)),
-        Ok(_) => {
-            return Namespace::Refused(format!(
-                "the index in {} was removed with `codegraph uninit --force`",
-                shown(root)
-            ));
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => Some(cannot_inspect(&tombstone, &error)),
+        Ok(_) => Some(removed_by_uninit(paths.current_root())),
     }
-    let lock_unusable = |error: IndexLeaseError| {
-        Namespace::Refused(format!(
-            "the index lock in {} cannot be used: {error}",
-            shown(root)
-        ))
-    };
-    match Store::extraction_status(paths) {
-        ExtractionStatus::Missing => match held_by_another_process(paths) {
-            Ok(true) => Namespace::Busy,
-            Ok(false) => Namespace::Missing,
-            Err(error) => lock_unusable(error),
-        },
-        ExtractionStatus::Building { .. } => match held_by_another_process(paths) {
-            Ok(true) => Namespace::Busy,
-            Ok(false) => Namespace::Refused(format!(
-                "a build of the index in {} did not finish",
-                shown(root)
-            )),
-            Err(error) => lock_unusable(error),
-        },
-        ExtractionStatus::Uninitialized => Namespace::Refused(format!(
-            "the index in {} was removed with `codegraph uninit --force`",
-            shown(root)
-        )),
-        ExtractionStatus::Current => Namespace::Refused(format!(
-            "the index state in {} is current, but its database is missing",
-            shown(root)
-        )),
-        status => Namespace::Refused(format!("the index in {} is {status}", shown(root))),
-    }
+}
+
+/// Why no index is built where `codegraph uninit --force` removed one.
+fn removed_by_uninit(root: &Path) -> String {
+    format!(
+        "the index in {} was removed with `codegraph uninit --force`",
+        shown(root)
+    )
 }
 
 /// Whether another process holds the namespace's lock exclusively now: a
@@ -472,6 +493,17 @@ pub(crate) enum Finished {
     /// Another process held the namespace; nothing was built.
     Busy,
     /// The build failed; `detail` says how.
+    Failed(String),
+}
+
+/// What a call that found the launch folder's index `building` gets instead
+/// of opening it ([`AutoInitSession::unfinished_index`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unfinished {
+    /// Another process holds the index lock of `project`, as a build does.
+    Busy(PathBuf),
+    /// No process holds it, and a build this session started failed; the
+    /// sentence says how, for the not-indexed answer.
     Failed(String),
 }
 
@@ -554,6 +586,8 @@ pub(crate) enum Admission {
     Note(String),
     /// This answer instead of the not-indexed one.
     Answer(String),
+    /// An index is there now: the call resolves its project again.
+    Resolve,
     /// The call started a build of `project` at `started`; `finished`
     /// carries how it ends.
     Started {
@@ -616,6 +650,38 @@ impl AutoInitSession {
     pub(crate) fn built(&self) -> Option<PathBuf> {
         match &*self.attempt() {
             Attempt::Built { project } => Some(project.clone()),
+            _ => None,
+        }
+    }
+
+    /// What a call that resolved to the index of `project` gets instead of
+    /// opening it, when `project` is the launch folder and its index is
+    /// `building`, as it is from the moment a build creates the database
+    /// until it publishes the index. While another process holds the index
+    /// lock, opening the index would wait for the lock:
+    /// [`Unfinished::Busy`]. When nobody does and a build this session
+    /// started failed, opening it would refuse the unfinished index without
+    /// saying how that build ended: [`Unfinished::Failed`]. Every other call
+    /// opens the index as before.
+    pub(crate) fn unfinished_index(&self, project: &Path) -> Option<Unfinished> {
+        if !same_directory(project, &self.policy.launch_root) {
+            return None;
+        }
+        let codegraph_dir = std::env::var("CODEGRAPH_DIR").ok();
+        let paths = IndexPaths::resolve(project, codegraph_dir.as_deref()).ok()?;
+        if !matches!(
+            Store::extraction_status(&paths),
+            ExtractionStatus::Building { .. }
+        ) {
+            return None;
+        }
+        if matches!(held_by_another_process(&paths), Ok(true)) {
+            return Some(Unfinished::Busy(paths.project().to_path_buf()));
+        }
+        match &*self.attempt() {
+            Attempt::Failed { project, detail } => {
+                Some(Unfinished::Failed(failed_note(project, detail)))
+            }
             _ => None,
         }
     }
@@ -722,6 +788,7 @@ impl AutoInitSession {
         match namespace_check(&paths) {
             Namespace::Missing => {}
             Namespace::Busy => return Admission::Answer(busy_message(project)),
+            Namespace::Ready => return Admission::Resolve,
             Namespace::Refused(reason) => return Admission::Note(did_not_run(&reason)),
         }
         if self.initializer.install_replaced() {
@@ -871,6 +938,22 @@ pub(crate) mod test_support {
     pub(crate) fn git_root(dir: &Path) -> PathBuf {
         synthetic_git_dir(&dir.join(".git"));
         dir.to_path_buf()
+    }
+
+    /// A build of `project`'s new index as it runs once it created the
+    /// database: its exclusive lease held, `building` published, the
+    /// database file there. Dropping the lease leaves the build unfinished.
+    pub(crate) fn building_with_database(
+        project: &Path,
+    ) -> (codegraph_core::IndexPaths, codegraph_store::IndexLease) {
+        let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let lease = codegraph_store::IndexLease::create_exclusive(&paths, deadline, || false)
+            .expect("create the index and hold its exclusive lease");
+        codegraph_store::publish_index_state(&paths, &lease, codegraph_store::StatePhase::Building)
+            .unwrap();
+        std::fs::write(paths.current_db(), b"").unwrap();
+        (paths, lease)
     }
 
     /// One call the git-root check made.
@@ -1351,14 +1434,16 @@ mod refusal_tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use codegraph_core::root_guard::{self, Refused, RootRefusal};
+    use codegraph_store::{IndexLease, StatePhase, publish_index_state};
 
-    use super::test_support::{Recorder, TempDir, git_root};
+    use super::test_support::{Recorder, TempDir, building_with_database, git_root};
     use super::{
-        Admission, AutoInitPolicy, AutoInitSession, AutoInitializer, BuildExit, BuildWaiter,
-        CallFacts, RootsSeen, root_refusal_reason, same_directory,
+        Admission, Attempt, AutoInitPolicy, AutoInitSession, AutoInitializer, BuildExit,
+        BuildWaiter, CallFacts, RootsSeen, Unfinished, failed_note, root_refusal_reason,
+        same_directory,
     };
 
     /// Counts the builds it is asked to start, and starts none.
@@ -1595,6 +1680,73 @@ mod refusal_tests {
         assert_eq!(init.0.load(Ordering::SeqCst), 0);
         assert!(!launch.join(".codegraph").exists());
     }
+
+    /// A call that found no index, about a launch folder whose index another
+    /// process published since, resolves again: nothing is built, and no
+    /// note says the index is incomplete.
+    #[test]
+    fn an_index_published_after_the_call_found_none_is_resolved_again() {
+        let dir = TempDir::new("published");
+        let launch = git_root(&dir.path().join("launch"));
+        let (paths, lease) = building_with_database(&launch);
+        publish_index_state(&paths, &lease, StatePhase::Current).unwrap();
+        drop(lease);
+        let init = Arc::new(Counting::default());
+        let admission = session(&launch, &init).admit_with(
+            &bare_call(&launch),
+            root_guard::indexable_root_refusal,
+            &Recorder::default(),
+        );
+        assert!(matches!(admission, Admission::Resolve), "{admission:?}");
+        assert_eq!(init.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// A call that resolved to the launch folder's `building` index does not
+    /// open it. While another process holds the index lock the call hears
+    /// so, even after a build of this session failed; once nobody holds it,
+    /// the call hears how this session's build failed. A call about another
+    /// folder, in a session whose build did not fail, or about a current
+    /// index opens the index as before.
+    #[test]
+    fn a_building_launch_index_is_answered_without_opening_it() {
+        let dir = TempDir::new("unfinished");
+        let launch = git_root(&dir.path().join("launch"));
+        let other = git_root(&dir.path().join("other"));
+        let init = Arc::new(Counting::default());
+        let session = session(&launch, &init);
+        let (paths, lease) = building_with_database(&launch);
+        let _other = building_with_database(&other);
+        let project = paths.project().to_path_buf();
+        let busy = Some(Unfinished::Busy(project.clone()));
+        assert_eq!(session.unfinished_index(&launch), busy);
+        assert_eq!(session.unfinished_index(&other), None, "another folder");
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&launch, &alias).unwrap();
+            assert_eq!(session.unfinished_index(&alias), busy, "a link to it");
+        }
+        let failed = || Attempt::Failed {
+            project: project.clone(),
+            detail: "exit status 101".to_string(),
+        };
+        *session.attempt() = failed();
+        assert_eq!(session.unfinished_index(&launch), busy, "held first");
+        drop(lease);
+        assert_eq!(
+            session.unfinished_index(&launch),
+            Some(Unfinished::Failed(failed_note(&project, "exit status 101")))
+        );
+        *session.attempt() = Attempt::None;
+        assert_eq!(session.unfinished_index(&launch), None, "no failure");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let lease = IndexLease::acquire_exclusive_existing(&paths, deadline, || false).unwrap();
+        publish_index_state(&paths, &lease, StatePhase::Current).unwrap();
+        drop(lease);
+        *session.attempt() = failed();
+        assert_eq!(session.unfinished_index(&launch), None, "current");
+        assert_eq!(init.0.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[cfg(test)]
@@ -1659,6 +1811,58 @@ mod namespace_tests {
         assert_eq!(namespace_check(&paths), Namespace::Busy);
         drop(lease);
         assert!(refused(&paths).contains("did not finish"));
+    }
+
+    /// The `-wal` and `-shm` files beside the database.
+    fn sidecars(paths: &IndexPaths) -> [std::path::PathBuf; 2] {
+        ["-wal", "-shm"].map(|suffix| {
+            let mut sidecar = paths.current_db().into_os_string();
+            sidecar.push(suffix);
+            sidecar.into()
+        })
+    }
+
+    /// A build creates the database right after it publishes `building`, so
+    /// a running build is a `building` state with its database: busy while
+    /// its process holds the lock, an unfinished build once nobody does.
+    #[test]
+    fn a_build_that_created_its_database_is_busy_while_it_runs_and_refused_once_it_ended() {
+        let dir = TempDir::new("ns-building-db");
+        let paths = index_paths(&dir);
+        let lease = exclusive(&paths);
+        publish_index_state(&paths, &lease, StatePhase::Building).unwrap();
+        fs::write(paths.current_db(), b"").unwrap();
+        assert_eq!(namespace_check(&paths), Namespace::Busy, "its database");
+        for sidecar in sidecars(&paths) {
+            fs::write(sidecar, b"").unwrap();
+        }
+        assert_eq!(namespace_check(&paths), Namespace::Busy, "and sidecars");
+        drop(lease);
+        let reason = refused(&paths);
+        assert!(
+            reason.contains("did not finish") && !reason.contains("database file"),
+            "{reason}"
+        );
+    }
+
+    /// A current index with its database, as another process published it
+    /// after the call found none, is ready: with its builder still holding
+    /// the lock, and beside the sidecars a live reader leaves.
+    #[test]
+    fn a_current_index_with_its_database_is_ready() {
+        let dir = TempDir::new("ns-current");
+        let paths = index_paths(&dir);
+        let lease = exclusive(&paths);
+        publish_index_state(&paths, &lease, StatePhase::Building).unwrap();
+        fs::write(paths.current_db(), b"").unwrap();
+        publish_index_state(&paths, &lease, StatePhase::Current).unwrap();
+        assert_eq!(namespace_check(&paths), Namespace::Ready, "lock held");
+        drop(lease);
+        assert_eq!(namespace_check(&paths), Namespace::Ready, "lock free");
+        for sidecar in sidecars(&paths) {
+            fs::write(sidecar, b"").unwrap();
+        }
+        assert_eq!(namespace_check(&paths), Namespace::Ready, "sidecars");
     }
 
     #[test]
@@ -1845,7 +2049,13 @@ mod session_tests {
     use super::session_support::{
         ASK_BEFORE_INIT, BUILDING, FakeInit, call, connect, handler, runtime,
     };
-    use super::test_support::{TempDir, git_root};
+    use super::test_support::{TempDir, building_with_database, git_root};
+
+    /// What a build that failed after it created the database leaves: the
+    /// index `building` with its database, and nobody holding its lock.
+    fn leave_an_unfinished_build(project: &Path) {
+        drop(building_with_database(project));
+    }
 
     /// What `codegraph init` leaves: a current index of the mini corpus.
     fn write_mini_index(project: &Path) {
@@ -1954,6 +2164,83 @@ mod session_tests {
             let _ = server.await;
         });
         assert_eq!(init.starts(), 1, "a failure is not retried");
+    }
+
+    /// A build that failed after it created the database leaves an index
+    /// every later call resolves to; those calls still get the not-indexed
+    /// answer that says how the build ended, not a failure to open it.
+    #[test]
+    fn a_failed_build_that_left_its_database_keeps_its_answer() {
+        let dir = TempDir::new("failed-db");
+        let launch = git_root(dir.path());
+        let (init, exits) = FakeInit::new(Some(leave_an_unfinished_build));
+        exits
+            .send(BuildExit::Failed {
+                detail: "exit status 101".to_string(),
+            })
+            .unwrap();
+        let failed = "did not finish (exit status 101); it is not retried in this session.";
+        runtime().block_on(async {
+            let (client, server) = connect(
+                handler(&launch, Some(Duration::from_secs(30)), &init),
+                ClientConfig::default(),
+            )
+            .await;
+            for id in 0..2 {
+                let (text, is_error) = call(client.peer(), "codegraph_status", json!({})).await;
+                assert!(
+                    text.starts_with("No indexed project resolved.")
+                        && text.contains(failed)
+                        && text.ends_with(ASK_BEFORE_INIT)
+                        && !is_error,
+                    "call {id}: {text}"
+                );
+            }
+            let arguments = json!({ "query": "add", "projectPath": launch.to_str().unwrap() });
+            let (text, is_error) = call(client.peer(), "codegraph_search", arguments).await;
+            assert!(
+                text.contains("No indexed project found for projectPath")
+                    && text.contains(failed)
+                    && text.ends_with(ASK_BEFORE_INIT)
+                    && is_error,
+                "{text}"
+            );
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        assert_eq!(init.starts(), 1, "a failure is not retried");
+    }
+
+    /// While another process builds the index, past creating its database,
+    /// a call about the launch folder says so at once instead of waiting for
+    /// the index lock, and starts nothing.
+    #[test]
+    fn a_build_another_process_runs_is_answered_at_once() {
+        let dir = TempDir::new("elsewhere");
+        let launch = git_root(dir.path());
+        let (init, _exits) = FakeInit::new(None);
+        let handler = handler(&launch, Some(Duration::from_secs(30)), &init);
+        let (_paths, lease) = building_with_database(&launch);
+        let busy = "Another process is building or changing the CodeGraph index for ";
+        runtime().block_on(async {
+            let (client, server) = connect(handler, ClientConfig::default()).await;
+            let asked = Instant::now();
+            let (text, is_error) =
+                call(client.peer(), "codegraph_search", json!({ "query": "add" })).await;
+            assert!(text.starts_with(busy) && !is_error, "{text}");
+            let arguments = json!({ "query": "add", "projectPath": launch.to_str().unwrap() });
+            let (text, is_error) = call(client.peer(), "codegraph_search", arguments).await;
+            assert!(text.contains(busy) && is_error, "{text}");
+            let took = asked.elapsed();
+            assert!(
+                took < Duration::from_secs(2),
+                "both answered at once: {took:?}"
+            );
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        drop(lease);
+        assert_eq!(init.starts(), 0);
     }
 
     #[test]

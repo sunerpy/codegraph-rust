@@ -36,8 +36,8 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::auto_init::{
-    Admission, AutoInit, AutoInitSession, CallFacts, Finished, RootsSeen, building_message,
-    busy_message, did_not_run, failed_note, same_directory, shown,
+    Admission, AutoInit, AutoInitSession, CallFacts, Finished, RootsSeen, Unfinished,
+    building_message, busy_message, did_not_run, failed_note, same_directory, shown,
 };
 use crate::engine::CodeGraphEngine;
 use crate::host_output::BrokenPipeAwareWriter;
@@ -587,6 +587,7 @@ impl CodeGraphHandler {
             Admission::Unchanged => return AutoInitCall::Unchanged,
             Admission::Note(note) => return AutoInitCall::Note(note),
             Admission::Answer(answer) => return AutoInitCall::Answer(answer),
+            Admission::Resolve => return AutoInitCall::Resolve,
             Admission::Started {
                 project,
                 started,
@@ -623,6 +624,26 @@ fn answer_for(explicit_project: bool, text: String) -> ToolResult {
     } else {
         ToolResult::text(text)
     }
+}
+
+/// The not-indexed answer to a call whose `projectPath` is `raw_project`,
+/// from what the sub-project search found (`discovery`, as
+/// `discovery_snapshot` returns it), with `note` about automatic
+/// initialization before its consent sentence.
+fn not_indexed_answer(
+    raw_project: Option<&str>,
+    discovery: &(Option<PathBuf>, Vec<PathBuf>, bool),
+    note: Option<&str>,
+) -> ToolResult {
+    let (search_from, candidates, truncated) = discovery;
+    let message = not_indexed_message_noting(
+        raw_project,
+        search_from.as_deref(),
+        candidates,
+        *truncated,
+        note,
+    );
+    answer_for(raw_project.is_some(), message)
 }
 
 /// Convert the raw schema JSON array into a `Vec<rmcp::model::Tool>`, feeding
@@ -838,19 +859,11 @@ impl ServerHandler for CodeGraphHandler {
                 .into());
             }
             crate::roots::ProjectArg::NotIndexed => {
-                let (search_from, candidates, truncated) = self.discovery_snapshot();
-                let message = not_indexed_message_noting(
+                let result = not_indexed_answer(
                     raw_project,
-                    search_from.as_deref(),
-                    &candidates,
-                    truncated,
+                    &self.discovery_snapshot(),
                     auto_init_note.as_deref(),
                 );
-                let result = if raw_project.is_some() {
-                    ToolResult::error(message)
-                } else {
-                    ToolResult::text(message)
-                };
                 return Ok(tool_result_to_call_result(&result).into());
             }
             crate::roots::ProjectArg::Refused(refused) => {
@@ -893,6 +906,9 @@ impl ServerHandler for CodeGraphHandler {
         let explicit_project = raw_project.is_some();
         let project_services = self.project_services.clone();
         let auto_init = self.auto_init.clone();
+        // What a not-indexed answer lists, for a call about an index a failed
+        // build of this session left.
+        let discovery = auto_init.as_ref().map(|_| self.discovery_snapshot());
         let join_future = tokio::task::spawn_blocking(move || {
             if let Some(session) = &auto_init {
                 // The index this session's build is writing is not read until
@@ -901,6 +917,21 @@ impl ServerHandler for CodeGraphHandler {
                     && same_directory(&project_path, &project)
                 {
                     return answer_for(explicit_project, building_message(&project, started));
+                }
+                // Nor is a `building` index of the launch folder: opening it
+                // would wait for the lock another process holds, or refuse
+                // what a failed build of this session left without saying how
+                // that build ended.
+                match session.unfinished_index(&project_path) {
+                    Some(Unfinished::Busy(project)) => {
+                        return answer_for(explicit_project, busy_message(&project));
+                    }
+                    Some(Unfinished::Failed(note)) => {
+                        let raw_project = args.get("projectPath").and_then(Value::as_str);
+                        let discovery = discovery.unwrap_or_default();
+                        return not_indexed_answer(raw_project, &discovery, Some(&note));
+                    }
+                    None => {}
                 }
                 // The index this session built gets the live services an
                 // explicit path gets, for every call that reaches it; failing

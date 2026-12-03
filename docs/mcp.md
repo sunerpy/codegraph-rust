@@ -1068,12 +1068,13 @@ these hold:
 - **Its index is plainly missing.** The index directory (`.codegraph`, the
   directory `CODEGRAPH_DIR` names, or `.codegraph-wsl` on a WSL Windows drive)
   holds no state, no database file or `-wal`/`-shm` sidecar, and no
-  `uninit --force` tombstone. While another process holds the index lock, as
-  a running build or `uninit` does, the call answers that another process is
-  working on the index and starts nothing; a later call checks again. Every
-  other state (`building`, `outdated`, written by a newer CodeGraph, corrupt,
-  replaced, or copied from another folder) is refused, and `codegraph status`
-  reports it and its recovery as before.
+  `uninit --force` tombstone. While another process builds the index, or
+  holds the lock of a missing one, the call answers that another process is
+  working on the index and starts nothing; a later call checks again. A call
+  that finds an index another process finished meanwhile is answered from it.
+  Every other state (`building` with no build running, `outdated`, written by
+  a newer CodeGraph, corrupt, replaced, or copied from another folder) is
+  refused, and `codegraph status` reports it and its recovery as before.
 - **The session may still build.** The CodeGraph installation it runs from was
   not replaced after it started, and this session has neither built this index
   before nor failed to. Replaced means the executable file the session started
@@ -1107,7 +1108,9 @@ folder while the build runs:
 
 `CodeGraph is building the index for <folder> because automatic initialization is on (CODEGRAPH_MCP_AUTO_INIT=1). It started <n> s ago. Retry this call shortly; codegraph_status reports when it is ready.`
 
-While another process holds the index, the answer is:
+While another process builds the index, or holds the lock of one that is
+missing, a call about the folder gets this answer at once instead of waiting
+for the lock, also after that build created the database:
 
 `Another process is building or changing the CodeGraph index for <folder> now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.`
 
@@ -1125,14 +1128,17 @@ A call without `projectPath` whose answer lists indexed sub-projects keeps that
 answer unchanged.
 
 A build that does not succeed (it could not start, it failed, or it left an
-index that is not current) is not retried in that session. From then on every
-call about the folder, and the call that started the build if it was still
-waiting, gets the not-indexed answer with this sentence before the consent
-sentence:
+index that is not current) is not retried in that session. The call that
+started the build, if it was still waiting, and every later call about the
+folder, those that find the `building` index a failed build leaves included,
+get the not-indexed answer with this sentence before the consent sentence:
 `Automatic initialization of <folder> did not finish (<how>); it is not retried in this session.`,
-where `<how>` is, for example, `exit status 1`. A new session tries again when
-the folder still qualifies. A build that was stopped partway leaves the index
-`building`; sessions then refuse it, and `codegraph init` rebuilds it
+where `<how>` is, for example, `exit status 1`. While another process then
+builds the index, a call that finds it `building` gets the answer above
+instead, and once the index is current, calls are answered from it. A new
+session tries again when the folder still qualifies. A build that was stopped
+partway leaves the index `building`, which other sessions refuse until
+`codegraph init` rebuilds it
 ([An index whose last build did not finish](cli.md#an-index-whose-last-build-did-not-finish)).
 
 Paths in these answers have their control characters escaped. stderr says when
