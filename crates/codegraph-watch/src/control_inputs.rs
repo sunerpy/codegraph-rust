@@ -1345,4 +1345,95 @@ mod tests {
             assert_eq!(digest_within(&root, relative), None, "{relative}");
         }
     }
+
+    /// A TypeScript row at `path`, as the store holds it.
+    fn typescript_row(path: &str) -> FileRecord {
+        FileRecord {
+            path: path.to_string(),
+            content_hash: String::new(),
+            language: Language::TypeScript,
+            size: 0,
+            modified_at: 0,
+            indexed_at: 0,
+            node_count: 0,
+            errors: Vec::new(),
+            generated: false,
+        }
+    }
+
+    /// Beside a stored row, a row that leaves the root by `..` gives the JS
+    /// kind no digest of a file outside it: a key outside the root has no
+    /// digest, no digest holds an outside file's text, and the keys inside
+    /// the root hold what the stored row alone gives them.
+    #[test]
+    fn js_digests_never_read_a_candidate_outside_the_root() {
+        let tree = OutsideTree::new("js-outside-candidates");
+        let root = tree.root();
+        let stored = digests_of(ControlKind::Js, &root, &[typescript_row("src/a.ts")]);
+        let both = digests_of(
+            ControlKind::Js,
+            &root,
+            &[
+                typescript_row("src/a.ts"),
+                typescript_row("../outside/x.ts"),
+            ],
+        );
+        let inside = |key: &str| {
+            let path = key.strip_prefix("dir:").unwrap_or(key);
+            path == "."
+                || (codegraph_core::project_path::check_within_root(path).is_ok()
+                    && !path.contains('\\'))
+        };
+        let mut read_outside = Vec::new();
+        for (key, digest) in &both {
+            if !inside(key) && digest.is_some() {
+                read_outside.push(format!("{key} was read"));
+            }
+            for (file, outside) in &tree.outside {
+                if digest.as_deref() == Some(outside.as_str()) {
+                    read_outside.push(format!("{key} holds {}", file.display()));
+                }
+            }
+        }
+        assert!(read_outside.is_empty(), "{}", read_outside.join("\n"));
+        let kept: Digests = both.into_iter().filter(|(key, _)| inside(key)).collect();
+        assert_eq!(kept, stored);
+    }
+
+    /// On Unix `C:web` is an ordinary directory name, so a TypeScript row in
+    /// it is in stored form. The Angular markers and the manifest the JS kind
+    /// lists in `C:web` are files its readers never read, since their lexical
+    /// rule refuses a drive prefix on every host: each keeps its key with no
+    /// digest, though `angular.json` and `package.json` are there. The root's
+    /// manifest keeps its digest.
+    #[cfg(unix)]
+    #[test]
+    fn js_digests_skip_a_candidate_the_readers_never_read() {
+        let tree = OutsideTree::new("js-drive-directory");
+        let root = tree.root();
+        std::fs::create_dir_all(root.join("C:web")).unwrap();
+        std::fs::write(root.join("C:web/main.ts"), "export const web = 1;\n").unwrap();
+        for manifest in ["C:web/angular.json", "C:web/package.json", "package.json"] {
+            std::fs::write(root.join(manifest), "{}\n").unwrap();
+        }
+        let digests = digests_of(ControlKind::Js, &root, &[typescript_row("C:web/main.ts")]);
+        let keys = [
+            "C:web/angular.json",
+            "C:web/nx.json",
+            "C:web/package.json",
+            "package.json",
+        ];
+        let got: Vec<(&str, Option<&Option<String>>)> =
+            keys.iter().map(|key| (*key, digests.get(*key))).collect();
+        let root_manifest = Some(hash_content("{}\n"));
+        assert_eq!(
+            got,
+            [
+                ("C:web/angular.json", Some(&None)),
+                ("C:web/nx.json", Some(&None)),
+                ("C:web/package.json", Some(&None)),
+                ("package.json", Some(&root_manifest)),
+            ]
+        );
+    }
 }
