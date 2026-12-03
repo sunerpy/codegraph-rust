@@ -7155,9 +7155,13 @@ mod tests {
     }
 
     /// Where the root watch is recursive, a followed directory link gets a
-    /// watch of its own, whose root can change under it: the link removed or
-    /// retargeted, or its target renamed or deleted. Each shape is a change
-    /// to the links the index follows and runs one full sync.
+    /// watch of its own, on the link's target. FSEvents reports that watch's
+    /// root changed when the target, or a directory above it, is renamed or
+    /// deleted, and notify's Windows backend reports the target deleted as a
+    /// folder removal. Removing or retargeting the link itself changes
+    /// nothing that watch sees; the project root's watch reports it. Each
+    /// shape is a change to the links the index follows and runs one full
+    /// sync.
     #[test]
     fn symlink_root_change_on_a_followed_link_runs_a_full_sync() {
         let _env = crate::test_env::env_guard();
