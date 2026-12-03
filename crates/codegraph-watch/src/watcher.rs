@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use notify::event::{AccessKind, AccessMode, EventKind, RemoveKind};
+use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind, RemoveKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use codegraph_core::IndexPaths;
@@ -597,9 +597,10 @@ impl LinkState {
         }
     }
 
-    /// Whether an event at `relative` changes which links the index follows: a
-    /// path that is a symlink now, was a followed link, or was a watched
-    /// linked directory and no longer is one.
+    /// Whether an event at `relative` may change which links the index
+    /// follows: a path that is a symlink now, was a followed link, or was a
+    /// watched linked directory and no longer is one. Reading the links again
+    /// says whether it did.
     fn is_topology_event(&self, path: &Path, relative: &str) -> bool {
         fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
             || self.link_paths.contains(relative)
@@ -607,6 +608,18 @@ impl LinkState {
             // A file link's target turned into a directory: the link now
             // reaches a tree the scan must follow.
             || (self.aliases.contains_key(relative) && path.is_dir())
+    }
+
+    /// The physical identity of each watched directory link's target, in
+    /// `dir_links` order: a watch stays on the directory it was added for,
+    /// so a target replaced by another directory at the same path must be
+    /// watched again though the links read the same. `None` when one cannot
+    /// be read.
+    fn target_identities(&self) -> Option<Vec<Vec<u8>>> {
+        self.dir_links
+            .iter()
+            .map(|(_, target)| codegraph_core::index_paths::physical_identity_of(target))
+            .collect()
     }
 }
 
@@ -1396,6 +1409,8 @@ impl ProjectWatcher {
         } else {
             LinkState::default()
         };
+        // The directories the links lead to, as the watches below are added.
+        let link_targets = link_state.target_identities();
         let mut known_dirs = real_dirs
             .iter()
             .filter_map(|dir| policy.normalize_relative(dir))
@@ -1561,6 +1576,7 @@ impl ProjectWatcher {
                 watcher: loop_watcher,
                 known_dirs,
                 link_state,
+                link_targets,
                 supplemental,
                 supplemental_cap_warned,
                 lock_contention_budget,
@@ -1740,6 +1756,12 @@ struct WatchEventBatch {
     /// notify's inotify backend reports `IN_UNMOUNT` as `Remove(Other)`
     /// tagged `unmount`. The files it held went without an event each.
     unmount: bool,
+    /// The event only created its paths or changed them in place. A removal,
+    /// a rename or a changed watched root may each take a link away or put
+    /// another in its place, and an event of no known kind may be any of
+    /// them: only a creation or a change in place can be a late or repeated
+    /// report that changed none of the links.
+    creates_or_modifies: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1757,6 +1779,7 @@ impl WatchEventBatch {
             removal: RemovalHint::None,
             rescan: false,
             unmount: false,
+            creates_or_modifies: false,
         }
     }
 
@@ -1766,11 +1789,18 @@ impl WatchEventBatch {
             EventKind::Remove(RemoveKind::Any) => RemovalHint::Ambiguous,
             _ => RemovalHint::None,
         };
+        // Only a close after writing gets this far as an access.
+        let creates_or_modifies = match kind {
+            EventKind::Create(_) | EventKind::Access(_) => true,
+            EventKind::Modify(modify) => !matches!(modify, ModifyKind::Name(_)),
+            _ => false,
+        };
         Self {
             paths,
             removal,
             rescan: false,
             unmount: false,
+            creates_or_modifies,
         }
     }
 
@@ -1779,10 +1809,15 @@ impl WatchEventBatch {
         let rescan = event.need_rescan() || event.paths.is_empty();
         let unmount = matches!(event.kind, EventKind::Remove(RemoveKind::Other))
             && event.info() == Some("unmount");
+        // FSEvents reports a watched root that changed as a removal or a
+        // rename tagged `root changed`; the tag alone counts as well.
+        let root_changed = event.info() == Some("root changed");
+        let batch = Self::from_event(&event.kind, event.paths);
         Self {
             rescan,
             unmount,
-            ..Self::from_event(&event.kind, event.paths)
+            creates_or_modifies: batch.creates_or_modifies && !root_changed,
+            ..batch
         }
     }
 }
@@ -1953,6 +1988,9 @@ struct EventLoopCtx {
     watcher: SharedWatcher,
     known_dirs: BTreeSet<String>,
     link_state: LinkState,
+    /// [`LinkState::target_identities`] of `link_state` when its watches were
+    /// added.
+    link_targets: Option<Vec<Vec<u8>>>,
     supplemental: Vec<(String, PathBuf)>,
     supplemental_cap_warned: bool,
     lock_contention_budget: Duration,
@@ -1985,6 +2023,7 @@ fn event_loop(ctx: EventLoopCtx) {
         watcher,
         mut known_dirs,
         mut link_state,
+        mut link_targets,
         mut supplemental,
         mut supplemental_cap_warned,
         lock_contention_budget,
@@ -2029,11 +2068,18 @@ fn event_loop(ctx: EventLoopCtx) {
                     removal,
                     rescan,
                     unmount,
+                    creates_or_modifies,
                 } = batch;
                 let mut control_changes = ControlChanges::default();
                 let mut normalized = Vec::new();
-                // Set when this batch changes which links the index follows.
+                // Set when this batch may change which links the index follows.
                 let mut link_topology_changed = false;
+                // Set when the links must be watched again and fully synced
+                // whatever reading them again finds.
+                let mut relink_owed = false;
+                // The paths that may have changed the links: they join the
+                // pending ones only when the links did change.
+                let mut topology_paths = Vec::new();
                 for path in paths {
                     let path = logical_event_path(&path, &project_root, &supplemental);
                     if let Some(relative) = runtime_scope.policy.normalize_relative(&path) {
@@ -2078,8 +2124,10 @@ fn event_loop(ctx: EventLoopCtx) {
                         runtime_scope = next;
                         full_sync_pending = true;
                         // The reconcile above dropped every link-reached watch;
-                        // re-read the links under the new scope.
+                        // re-read the links under the new scope and watch them
+                        // again, changed or not.
                         link_topology_changed = true;
+                        relink_owed = true;
                         let now = epoch_millis();
                         for (_, relative, is_control) in &normalized {
                             if *is_control {
@@ -2108,14 +2156,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     // full sync — the only pass that can find those descendants.
                     if link_state.is_topology_event(&path, &relative) {
                         link_topology_changed = true;
-                        let now = epoch_millis();
-                        pending
-                            .entry(relative.clone())
-                            .and_modify(|info| info.last_seen_ms = now)
-                            .or_insert(PendingInfo {
-                                first_seen_ms: now,
-                                last_seen_ms: now,
-                            });
+                        topology_paths.push(relative.clone());
                     }
                     // An unmount takes away every file the file system mounted
                     // at a watched directory held, without an event for each,
@@ -2238,11 +2279,17 @@ fn event_loop(ctx: EventLoopCtx) {
                                     );
                                     walks.push((arrived, walk));
                                 }
+                                // A link below a known directory may be new, or
+                                // reach another target; reading the links again
+                                // says whether it changed them.
+                                if saw_link {
+                                    link_topology_changed = true;
+                                    topology_paths.push(relative.clone());
+                                }
                                 walks.push((
                                     relative.clone(),
                                     TreeWalk {
                                         dirs,
-                                        saw_link,
                                         ..TreeWalk::default()
                                     },
                                 ));
@@ -2261,10 +2308,14 @@ fn event_loop(ctx: EventLoopCtx) {
                                     runtime_scope.policy.normalize_relative(dir)
                                 }));
                                 if walk.saw_link {
-                                    // The directory may add no pending file, yet
-                                    // the full sync it owes must still run on the
-                                    // deadline.
+                                    // A directory that arrived holding a link
+                                    // hands on none of its files: the full sync
+                                    // that follows the links finds them, so it
+                                    // is owed whatever the links read. The
+                                    // directory may add no pending file, yet that
+                                    // full sync must still run on the deadline.
                                     link_topology_changed = true;
+                                    relink_owed = true;
                                     let now = epoch_millis();
                                     pending
                                         .entry(relative.clone())
@@ -2319,34 +2370,64 @@ fn event_loop(ctx: EventLoopCtx) {
                     }
                 }
                 if link_topology_changed && runtime_scope.enabled {
-                    // Re-read the links from the scan, re-register every
-                    // link-reached watch, and let one full sync apply them.
+                    // Re-read the links from the scan. When the report was a
+                    // creation or a change in place, and the links and the
+                    // directories they lead to are as they were, it changed
+                    // nothing: notify 9's FSEvents backend reports a link's
+                    // target directory being created at the link's path, and
+                    // replays its stream from the event its first watch began
+                    // at, so a link made just before the watcher started can be
+                    // reported after it. Then the links keep their watches and
+                    // the batch's other paths sync as usual. A scope reload, or
+                    // a directory arriving with a link in it, owes the relink
+                    // and the full sync whatever the links read.
                     let next_links =
                         LinkState::load(&project_root, &index_paths, &runtime_scope.policy);
-                    let Some((next_supplemental, truncated)) = relink(
-                        &watcher,
-                        &project_root,
-                        (&link_state, &supplemental),
-                        &next_links,
-                        &degraded,
-                        &on_degraded,
-                        &on_sync_error,
-                        #[cfg(test)]
-                        watch_calls.as_ref(),
-                    ) else {
-                        break;
-                    };
-                    if let Some(warning) =
-                        supplemental_cap_warning(truncated, &mut supplemental_cap_warned)
-                        && let Some(callback) = &on_sync_error
-                    {
-                        callback(warning);
+                    let next_targets = next_links.target_identities();
+                    let unchanged = !relink_owed
+                        && creates_or_modifies
+                        && next_links == link_state
+                        && next_targets.is_some()
+                        && next_targets == link_targets;
+                    if !unchanged {
+                        // Re-register every link-reached watch, and let one
+                        // full sync apply the links.
+                        let Some((next_supplemental, truncated)) = relink(
+                            &watcher,
+                            &project_root,
+                            (&link_state, &supplemental),
+                            &next_links,
+                            &degraded,
+                            &on_degraded,
+                            &on_sync_error,
+                            #[cfg(test)]
+                            watch_calls.as_ref(),
+                        ) else {
+                            break;
+                        };
+                        if let Some(warning) =
+                            supplemental_cap_warning(truncated, &mut supplemental_cap_warned)
+                            && let Some(callback) = &on_sync_error
+                        {
+                            callback(warning);
+                        }
+                        known_dirs.retain(|dir| !link_state.watched_dirs.contains(dir));
+                        known_dirs.extend(next_links.watched_dirs.iter().cloned());
+                        link_state = next_links;
+                        link_targets = next_targets;
+                        supplemental = next_supplemental;
+                        full_sync_pending = true;
+                        let now = epoch_millis();
+                        for relative in topology_paths {
+                            pending
+                                .entry(relative)
+                                .and_modify(|info| info.last_seen_ms = now)
+                                .or_insert(PendingInfo {
+                                    first_seen_ms: now,
+                                    last_seen_ms: now,
+                                });
+                        }
                     }
-                    known_dirs.retain(|dir| !link_state.watched_dirs.contains(dir));
-                    known_dirs.extend(next_links.watched_dirs.iter().cloned());
-                    link_state = next_links;
-                    supplemental = next_supplemental;
-                    full_sync_pending = true;
                 }
                 // The backend may have dropped events (upstream #2025's
                 // `filename == null`, an inotify overflow, an FSEvents drop, a
