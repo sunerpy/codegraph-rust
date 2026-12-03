@@ -14,22 +14,26 @@
 //!
 //! A path is compared in two forms. The lexical form is the path made absolute
 //! against the current directory with `.` and `..` folded, without asking the
-//! file system. The real form is the folder the path really names: its
-//! `fs::canonicalize`, or for a path that does not exist yet, the real path of
-//! its nearest existing ancestor with the rest appended. On Windows an
-//! NT-namespace path (`\??\C:\x`) is read as the `\\?\` path it names and a
-//! drive designator that is not a letter (`+:\x`) as a device path, both
-//! forms are compared in their plain spelling (`\\?\C:\x` and `\\.\C:\x` are
-//! `C:\x`, `\\?\UNC\server\share` is `\\server\share`), and a path whose either
-//! form is not on a drive letter (UNC, device and volume names) is refused as a
-//! network or device path. A path that starts with two separators counts as a
-//! share even where `Path` finds no share prefix in it (`\\server\`,
-//! `\\server\\share`): Win32 opens it on the server it names. The lexical form
-//! is judged before the file system is asked anything. Paths compare component
-//! by component, ignoring case on Windows and macOS, whose file systems ignore
-//! it by default. The home credential folders are also compared by physical
-//! identity, which catches an alias whose spelling matches none of them (a bind
-//! mount). Every comparison can only add a refusal.
+//! file system; on Windows a path that starts with two separators and has no
+//! prefix `Path` can parse is taken exactly as given. The real form is the
+//! folder the path really names: its `fs::canonicalize`, or for a path that
+//! does not exist yet, the real path of its nearest existing ancestor with the
+//! rest appended. On Windows an NT-namespace path (`\??\C:\x`) is read as the
+//! `\\?\` path it names and a drive designator that is not a letter (`+:\x`) as
+//! a device path, both forms are compared in their plain spelling (`\\?\C:\x`
+//! and `\\.\C:\x` are `C:\x`, `\\?\UNC\server\share` is `\\server\share`), and
+//! a path whose either form is not on a drive letter (UNC, device and volume
+//! names) is refused as a network or device path. A path that starts with two
+//! separators counts as a share even where `Path` finds no prefix in it
+//! (`\\server\`, `\\server\\share`): Win32 opens it on the server it names. A
+//! caller that makes such a path absolute with `Path` first has already read it
+//! as a folder on the current drive (`C:\server`), so the guard sees that
+//! folder. The lexical form is judged before the file system is asked anything.
+//! Paths compare component by component, ignoring case on Windows and macOS,
+//! whose file systems ignore it by default. The home credential folders are
+//! also compared by physical identity, which catches an alias whose spelling
+//! matches none of them (a bind mount). Every comparison can only add a
+//! refusal.
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -64,7 +68,8 @@ pub struct Refused {
     /// Why it is refused.
     pub kind: RootRefusal,
     /// The path as given, made absolute against the current directory, with
-    /// `.` and `..` folded.
+    /// `.` and `..` folded. On Windows a path that starts with two separators
+    /// and has no prefix `Path` can parse is kept exactly as given.
     pub spelled: PathBuf,
     /// The form the refusal was decided on, when it differs from `spelled`:
     /// the real path behind a link, or the plain spelling of a `\\?\` path.
@@ -272,9 +277,11 @@ impl HomeCache {
 /// The path being checked, before the file system is asked anything.
 struct Given {
     /// Absolute, `.` and `..` left in: what the file system resolves, so a
-    /// link followed by `..` means what it means on disk.
+    /// link followed by `..` means what it means on disk. A share spelling
+    /// `Path` finds no prefix in ([`is_unparsed_share`]) is kept as given.
     joined: PathBuf,
-    /// Absolute with `.` and `..` folded: what a refusal shows.
+    /// Absolute with `.` and `..` folded: what a refusal shows. A share
+    /// spelling `Path` finds no prefix in is kept as given, nothing folded.
     spelled: PathBuf,
     /// The lexical form compared: `spelled` in its plain spelling.
     lexical: PathBuf,
