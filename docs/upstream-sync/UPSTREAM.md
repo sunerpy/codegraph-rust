@@ -309,6 +309,57 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-03 — `1cb4aab9` (#2932) and `d2e0389b` (#3177) PORTED: status sees changes in a project its repository ignores and after a sparse checkout widens
+
+The v1.6.4 audit recorded `1cb4aab9` (#2932, row 72) and `d2e0389b` (#3177,
+row 204) as `PARTIAL`. The Rust git fast path for pending changes already asked
+for the project's prefix, ran `git status -- .` and rebased git's paths, and it
+declined while a `skip-worktree` entry existed, so a narrowed sparse checkout
+read as removed. Two cases still got an empty answer from it. In a project in a
+folder its repository ignores, `codegraph status` reported nothing after an
+edit and an add that `codegraph sync` then reindexed. A widened sparse checkout
+leaves no `skip-worktree` entry, status line or commit, so the files it brought
+in were never candidates. The watcher's drift check reads the same fast path.
+This change ports both. Rows 72 and 204 are `PORT` from here on. It is on the
+branch and unreleased.
+
+The same empty answer also comes another way, which upstream's stamp does not
+see either. Files a sparse checkout left out and then put back without a change to
+it (`git checkout --ignore-skip-worktree-bits`, or a copy from `HEAD`) lose
+their `skip-worktree` bit, since git 2.36 drops it for a file it finds in the
+work tree, and equal to the index they leave no status line or commit. A file
+indexed with an edit while marked `assume-unchanged` reads as clean in the same
+way once it is checked out again. The Rust record also keeps whether such an
+entry was under the project when the build started.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `1cb4aab9` ignored project folder | **PORT** (was `PARTIAL`) | `isIgnoredByEnclosingRepo` (`src/extraction/index.ts`) runs `git check-ignore -q <root>` for a folder below its repository's root; `getGitChangedFiles` then returns `null`, so callers take the full scan | `project_folder_ignored` (`crates/codegraph-watch/src/git_pending.rs`) runs `git check-ignore -q -- .` in the project root when `rev-parse --show-prefix` is not empty, under the fast path's 10 s timeout and 64 MiB cap; `git_fast_pending` declines unless git answers that the folder is not ignored (exit 1) | which computation answers `status` and the drift check; no graph or schema change ([`cli.md`](../cli.md#full-subcommand-table)) | `crates/codegraph-watch/tests/git_pending_fast_path.rs` (`a_project_in_a_folder_its_repository_ignores_declines`, Unix `a_failing_check_ignore_below_the_root_declines`) |
+| `d2e0389b` sparse checkout stamp | **PORT** (was `PARTIAL`) | `sparseCheckoutStamp` hashes `info/sparse-checkout` and the lines of the git dir's `config` and `config.worktree` that match `sparsecheckout`; a full index and a full sync store it, read before they scan, and a scoped sync leaves it; when it moved, `getChangedFiles` adds the paths a scan and the index disagree on to git's candidates | `sparse_checkout_stamp` (`git_pending.rs`) digests the patterns file that `rev-parse --git-path info/sparse-checkout` names (a linked worktree's own) with the values git uses for `core.sparseCheckout` and `core.sparseCheckoutCone`; `GitIndexCapture::begin` reads it before the scan, the record keeps it and an incremental sync leaves it; `git_fast_pending` declines when it differs or the record has none. The record also keeps `hidden`, whether the index listing `begin` already makes showed a `skip-worktree` or `assume-unchanged` entry under the project, and `git_fast_pending` declines on it before any git call | the record under `project_metadata` key `git_pending_state` gains `sparse` and `hidden` and moves to version 2; schema and extraction version unchanged ([`cli.md`](../cli.md#full-subcommand-table)) | `git_pending_fast_path.rs` (`a_widened_cone_sparse_checkout_declines_until_a_full_sync`, `a_widened_sparse_index_checkout_below_the_repository_root_declines`, `a_widened_hand_written_sparse_checkout_declines`, `a_widened_sparse_checkout_in_a_linked_worktree_declines`, `a_sparse_checkout_changed_around_a_project_inside_the_cone_declines_until_a_full_sync`, `an_unreadable_sparse_checkout_patterns_file_leaves_no_record`, `files_put_back_outside_a_sparse_checkout_decline_until_a_full_sync`, `a_file_indexed_while_assumed_unchanged_declines_until_a_full_sync`, `a_record_from_before_the_sparse_checkout_stamp_declines_until_a_full_sync`) |
+
+When the stamp moved, upstream adds the paths a scan and the index disagree on
+to git's candidates; here the fast path hands the whole answer to the full
+inventory, the reference answer, until the next full sync. A record without a
+stamp declines too, where upstream reports no sparse change until its next full
+sync. A `check-ignore` that fails declines, where upstream reads a failure as
+"not ignored". Rust asks `git check-ignore -q -- .` in the project folder, where
+the project's own `.gitignore` takes part in the answer: an untracked project
+whose `.gitignore` is a whitelist (it starts with `*` and has no `!*/`) reads as
+ignored although `git status` lists its files, so its status always takes the
+full inventory, which costs time but not the answer. Upstream asks for the
+absolute path without a trailing slash, which reads that project as not
+ignored. The two switches are the values `git config --list` reports across
+every scope, not lines of two config files. The patterns file is read without
+following a link or blocking, up to 4 MiB, and a larger or unreadable one
+declines. A record made while an entry under the project was `skip-worktree` or
+`assume-unchanged` declines until a full sync finds none; upstream has no such
+check. Every widening of a narrowed checkout meets that check too, so the stamp
+alone decides only a change that moves none of the project's files, such as a
+cone widened around a project inside it. A record an older build wrote
+(version 1) declines without an error until the next full `sync`, `init` or
+`index`; the binary version in the scope fingerprint already does that across
+releases.
+
 ### 2026-12-03 — `v0.56.3` RELEASED: the 2026-12-02 ports shipped
 
 Release-please PR [#372](https://github.com/sunerpy/codegraph-rust/pull/372)

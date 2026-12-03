@@ -63,14 +63,16 @@ reuses full-sync include/exclude/custom-extension rules and the same
 non-empty. Running status acquires only the normal read lease and does not mutate
 the database.
 
-In a git work tree, a full `index` or `sync` also records the commit it started at.
+In a git work tree, a full `index` or `sync` also records the commit it started at,
+the sparse checkout it started under, and whether an index entry under the project
+was `skip-worktree` or `assume-unchanged` then.
 It records every path that may differ from that commit as well: paths git reported
 dirty during the build, files whose size or mtime moved while it ran, and paths a
 fresh scan and the database disagree on. Incremental syncs add the paths they
 handle. `status` then classifies only git's candidates and those recorded paths,
 by the same rules: what changed between the recorded commit and `HEAD`, plus what
-`git status` reports now. The answer is the same as the full inventory's. The full
-inventory still answers whenever git might not see a change:
+`git status` reports now. The full inventory still answers whenever git might not
+see a change:
 
 - there is no record, the commit no longer exists, or the repository has no commit;
 - the scope changed: config, root `.gitignore`, `.git/info/exclude`, extension
@@ -78,6 +80,20 @@ inventory still answers whenever git might not see a change:
 - the index was built through symlinks, or the repository has submodules;
 - an untracked nested repository or an `assume-unchanged` or `skip-worktree` entry
   is present;
+- the sparse checkout changed since the record: its patterns file (the one
+  `git rev-parse --git-path info/sparse-checkout` names, which a linked worktree
+  keeps for itself), `core.sparseCheckout` or `core.sparseCheckoutCone`. Widening
+  a sparse checkout brings files in without a `skip-worktree` entry or a
+  `git status` line, so the full inventory answers until the next full `index` or
+  `sync` records the new checkout;
+- an index entry under the project was `skip-worktree` or `assume-unchanged` when
+  the record was made. A file such an entry hid can come back equal to the index
+  with no `git status` line: git 2.36 and later drop the `skip-worktree` bit of a
+  file put back outside the sparse patterns, and a file indexed while assumed
+  unchanged reads as clean once it is checked out again. The full inventory
+  answers until the next full `index` or `sync` finds no such entry;
+- the repository ignores the project's own folder, as a root `.gitignore` that
+  names `app/` ignores a project in `app/`: git lists nothing inside it;
 - git ignores a path the scan keeps, such as one under a nested `.gitignore` or an
   `include` override;
 - git might call changed bytes or names clean: `core.autocrlf`, any gitattributes
@@ -92,6 +108,11 @@ inventory still answers whenever git might not see a change:
   or a theme the index records has lost every marker: a marker's coming or
   going makes the theme's unchanged JSON templates source or not;
 - git is missing or does not answer within 10 seconds.
+
+The fast path misses one change the full inventory reports: a file git ignores but
+the scan keeps, such as one under a nested `.gitignore`, deleted after it was
+indexed. Git lists an ignored path only while it exists, so `status` does not
+report the deletion; the next `sync` still removes the file from the index.
 
 Git runs without optional locks, so `status` never rewrites `.git/index`.
 

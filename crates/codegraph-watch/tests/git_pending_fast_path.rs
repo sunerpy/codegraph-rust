@@ -1181,3 +1181,581 @@ fn a_committed_name_the_index_cannot_store_is_pending_nowhere() {
     stored.sort();
     assert_eq!(stored, paths(&["src/a.ts", "src/b.ts"]));
 }
+
+/// Skip a case this git cannot run, saying why on stderr. CI runs a current
+/// git, so a skip there fails the case instead of passing it silently.
+fn skip(reason: &str) {
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "CI must run this case: {reason}"
+    );
+    eprintln!("skipped: {reason}");
+}
+
+/// Why this git cannot run a case that needs `needs` from git `major.minor`,
+/// or `None` when it can.
+fn git_older_than(major: u32, minor: u32, needs: &str) -> Option<String> {
+    let Ok(output) = Command::new("git").arg("--version").output() else {
+        return Some("git is not installed".to_string());
+    };
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // `git version 2.56.0`, `2.39.3 (Apple Git-146)`, `2.45.2.windows.1`.
+    let version = text.strip_prefix("git version ").and_then(|rest| {
+        let mut numbers = rest.split('.');
+        let major = numbers.next()?.parse::<u32>().ok()?;
+        let minor = numbers.next()?.parse::<u32>().ok()?;
+        Some((major, minor))
+    });
+    match version {
+        None => Some(format!("cannot read a git version from {text:?}")),
+        Some((found_major, found_minor)) if (found_major, found_minor) < (major, minor) => Some(
+            format!("git {found_major}.{found_minor} predates {needs} ({major}.{minor})"),
+        ),
+        Some(_) => None,
+    }
+}
+
+/// Why this git cannot run the sparse-checkout cases, or `None` when it can:
+/// `git sparse-checkout set` takes `--cone`, `--no-cone` and `--sparse-index`,
+/// and `git ls-files` takes `--sparse`, from git 2.35.
+fn sparse_checkout_unsupported() -> Option<String> {
+    git_older_than(2, 35, "the sparse-checkout options these cases use")
+}
+
+/// `kept/` and `away/`, two sources each, committed and not yet indexed.
+fn sparse_layout(repo: &Repo) {
+    repo.write("kept/Here.ts", "export const here = 1;\n");
+    repo.write("kept/deep/There.ts", "export const there = 1;\n");
+    repo.write("away/Gone.ts", "export const gone = 1;\n");
+    repo.write("away/deep/AlsoGone.ts", "export const alsoGone = 1;\n");
+    repo.commit("init");
+}
+
+/// The sources under `away/`, project-relative and sorted.
+fn away() -> Vec<String> {
+    paths(&["away/Gone.ts", "away/deep/AlsoGone.ts"])
+}
+
+/// On a checkout narrowed to `kept/` and indexed: nothing is pending; after
+/// `widen` the files it brought in read as added, from the full inventory;
+/// after a full sync nothing is pending, from the fast path again.
+fn assert_widening_reads_as_added(repo: &Repo, widen: &[&str], context: &str) {
+    assert!(
+        repo.assert_declines(&format!("{context}: narrowed and indexed"))
+            .is_empty()
+    );
+    repo.git(widen);
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        pending.added,
+        away(),
+        "{context}: the files the widening brought in, answered by {source:?}"
+    );
+    assert_eq!(
+        source,
+        PendingSource::FullInventory,
+        "{context}: widened, declined"
+    );
+    assert_eq!(pending, repo.full(), "{context}: widened");
+    repo.sync();
+    assert!(
+        repo.assert_fast(&format!("{context}: widened, then synced"))
+            .is_empty()
+    );
+}
+
+/// Replace the record in the database file, as an older codegraph wrote it.
+fn write_raw_record(root: &Path, record: &serde_json::Value) {
+    let db = IndexPaths::resolve(root, codegraph_dir().as_deref())
+        .unwrap()
+        .current_db();
+    let replaced = rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "UPDATE project_metadata SET value = ?1 WHERE key = ?2",
+            rusqlite::params![record.to_string(), GIT_PENDING_KEY],
+        )
+        .unwrap();
+    assert_eq!(replaced, 1, "the record was replaced");
+}
+
+/// A project in a folder its repository ignores (upstream #2932): git lists
+/// nothing inside it, so an edit and an add there are never candidates. The
+/// fast path declines and the full inventory reports both. A sibling folder
+/// the repository does not ignore, and a project at the root of a repository
+/// that ignores a folder, keep the fast path.
+#[test]
+fn a_project_in_a_folder_its_repository_ignores_declines() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::with_project("ignored-project", Some("app"));
+    fs::write(repo.top.join(".gitignore"), "app/\n").unwrap();
+    repo.write("src/index.ts", "export const hello = 1;\n");
+    // A second project in the same repository, in a folder nobody ignores.
+    let sibling = Repo {
+        root: repo.top.join("server"),
+        top: repo.top.clone(),
+    };
+    sibling.write("src/main.ts", "export const main = 1;\n");
+    repo.commit("init");
+    repo.sync();
+    sibling.sync();
+    assert!(repo.full().is_empty(), "the ignored folder was indexed");
+    assert!(
+        repo.pending().0.is_empty(),
+        "nothing pending after the index"
+    );
+
+    repo.write("src/index.ts", "export const renamed = 1;\n");
+    repo.write("src/added.ts", "export const added = 1;\n");
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        (pending.added.clone(), pending.modified.clone()),
+        (paths(&["src/added.ts"]), paths(&["src/index.ts"])),
+        "an edit and an add in the ignored folder, answered by {source:?}"
+    );
+    assert_eq!(
+        source,
+        PendingSource::FullInventory,
+        "the ignored folder declines"
+    );
+    assert_eq!(pending, repo.full());
+
+    sibling.write("src/main.ts", "export const main = 2;\n");
+    sibling.write("src/extra.ts", "export const extra = 1;\n");
+    let fast = sibling.assert_fast("a sibling folder the repository does not ignore");
+    assert_eq!(
+        (fast.added, fast.modified),
+        (paths(&["src/extra.ts"]), paths(&["src/main.ts"]))
+    );
+
+    let root = Repo::new("ignored-project-root");
+    root.write(".gitignore", "gen/\n");
+    root.write("src/index.ts", "export const hello = 1;\n");
+    root.commit("init");
+    root.sync();
+    root.write("src/index.ts", "export const renamed = 1;\n");
+    root.write("src/added.ts", "export const added = 1;\n");
+    let fast = root.assert_fast("a project at its repository root");
+    assert_eq!(
+        (fast.added, fast.modified),
+        (paths(&["src/added.ts"]), paths(&["src/index.ts"]))
+    );
+}
+
+/// A `check-ignore` that fails declines: the fast path cannot tell whether
+/// the repository ignores the project's folder.
+#[cfg(unix)]
+#[test]
+fn a_failing_check_ignore_below_the_root_declines() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::in_subdir("check-ignore-fails");
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.commit("init");
+    repo.sync();
+    assert!(
+        repo.assert_fast("a folder the repository does not ignore")
+            .is_empty()
+    );
+    let fake = repo.top.with_extension("fake-git");
+    // The real git for everything else; `check-ignore` fails as on a fatal error.
+    fs::write(
+        &fake,
+        "#!/bin/sh\nfor a in \"$@\"; do\n  [ \"$a\" = check-ignore ] && exit 128\ndone\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&fake);
+    git_pending_hooks::set_git_program(Some(fake.clone()));
+    let (pending, source) = repo.pending();
+    git_pending_hooks::set_git_program(None);
+    fs::remove_file(&fake).ok();
+    assert_eq!(
+        source,
+        PendingSource::FullInventory,
+        "a failed check-ignore declines"
+    );
+    assert!(pending.is_empty());
+}
+
+/// A widened sparse checkout (upstream #3177) brings files in without a
+/// skip-worktree entry, a status line or a commit, so git never names them:
+/// the fast path declines until a full sync records the new checkout, and the
+/// full inventory reports them. Narrowing still reads as removed, and turning
+/// the sparse checkout off, which leaves its patterns as they were, reads as
+/// added again.
+#[test]
+fn a_widened_cone_sparse_checkout_declines_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    if let Some(reason) = sparse_checkout_unsupported() {
+        skip(&reason);
+        return;
+    }
+    let repo = Repo::new("sparse-cone");
+    sparse_layout(&repo);
+    repo.git(&["sparse-checkout", "set", "--cone", "kept"]);
+    repo.sync();
+    assert_widening_reads_as_added(&repo, &["sparse-checkout", "add", "away"], "cone");
+
+    repo.git(&["sparse-checkout", "set", "--cone", "kept"]);
+    assert_eq!(repo.assert_declines("cone, narrowed").removed, away());
+    repo.sync();
+    repo.git(&["sparse-checkout", "disable"]);
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        pending.added,
+        away(),
+        "cone, turned off: answered by {source:?}"
+    );
+    assert_eq!(
+        source,
+        PendingSource::FullInventory,
+        "cone, turned off, declined"
+    );
+    assert_eq!(pending, repo.full(), "cone, turned off");
+    repo.sync();
+    assert!(repo.assert_fast("cone, turned off, then synced").is_empty());
+}
+
+/// The same with a sparse index, for a project below its repository root,
+/// whose patterns file git names relative to the project.
+#[test]
+fn a_widened_sparse_index_checkout_below_the_repository_root_declines() {
+    let _hooks = hooks_guard();
+    if let Some(reason) = sparse_checkout_unsupported() {
+        skip(&reason);
+        return;
+    }
+    let repo = Repo::in_subdir("sparse-index");
+    sparse_layout(&repo);
+    repo.git(&[
+        "sparse-checkout",
+        "set",
+        "--cone",
+        "--sparse-index",
+        "packages/app/kept",
+    ]);
+    if !repo
+        .git(&["ls-files", "--sparse", "-s"])
+        .contains("040000 ")
+    {
+        skip("git kept a full index after `git sparse-checkout set --sparse-index`");
+        return;
+    }
+    repo.sync();
+    assert_widening_reads_as_added(
+        &repo,
+        &["sparse-checkout", "add", "packages/app/away"],
+        "sparse index below the root",
+    );
+}
+
+/// The same with hand-written patterns rather than cone mode. Turned off
+/// once every file is in, it moves no file and leaves the patterns and
+/// `core.sparseCheckoutCone` as they were; `core.sparseCheckout` alone says
+/// the checkout changed, and the fast path declines until a full sync.
+#[test]
+fn a_widened_hand_written_sparse_checkout_declines() {
+    let _hooks = hooks_guard();
+    if let Some(reason) = sparse_checkout_unsupported() {
+        skip(&reason);
+        return;
+    }
+    let repo = Repo::new("sparse-patterns");
+    sparse_layout(&repo);
+    repo.git(&[
+        "sparse-checkout",
+        "set",
+        "--no-cone",
+        "/*",
+        "!/*/",
+        "/kept/",
+    ]);
+    repo.sync();
+    assert_widening_reads_as_added(
+        &repo,
+        &["sparse-checkout", "add", "/away/"],
+        "hand-written patterns",
+    );
+
+    repo.git(&["sparse-checkout", "disable"]);
+    assert!(
+        repo.assert_declines("hand-written patterns, turned off")
+            .is_empty()
+    );
+    repo.sync();
+    assert!(
+        repo.assert_fast("hand-written patterns, turned off, then synced")
+            .is_empty()
+    );
+}
+
+/// The same in a linked worktree, which keeps its own patterns file in its
+/// own git directory rather than the repository's common one.
+#[test]
+fn a_widened_sparse_checkout_in_a_linked_worktree_declines() {
+    let _hooks = hooks_guard();
+    if let Some(reason) = sparse_checkout_unsupported() {
+        skip(&reason);
+        return;
+    }
+    let main = Repo::new("sparse-linked");
+    sparse_layout(&main);
+    let path = main.top.with_extension("linked");
+    main.git(&["worktree", "add", "-q", "-b", "linked", &git_path(&path)]);
+    let top = path.canonicalize().unwrap();
+    let linked = Repo {
+        root: top.clone(),
+        top,
+    };
+    linked.git(&["sparse-checkout", "set", "--cone", "kept"]);
+    let own = linked.git(&["rev-parse", "--git-path", "info/sparse-checkout"]);
+    // Both sides in one form: on Windows the repository's path is a verbatim
+    // `\\?\C:\...` one, while git prints `C:/...`.
+    let own = Path::new(own.trim()).canonicalize().unwrap();
+    let common = main.top.join(".git").join("info").canonicalize().unwrap();
+    assert!(
+        !own.starts_with(&common),
+        "the linked worktree's patterns file is its own: {}",
+        own.display()
+    );
+    linked.sync();
+    assert_widening_reads_as_added(
+        &linked,
+        &["sparse-checkout", "add", "away"],
+        "linked worktree",
+    );
+}
+
+/// A record written before the record carried the sparse checkout (version 1)
+/// proves nothing about it: status takes the full inventory without an error,
+/// an incremental sync still goes through, and the next full sync writes a
+/// record the fast path takes again.
+#[test]
+fn a_record_from_before_the_sparse_checkout_stamp_declines_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("record-v1") else {
+        skip("git is not installed");
+        return;
+    };
+    let mut record = raw_record(&repo.root).expect("a record");
+    let fields = record.as_object_mut().unwrap();
+    fields.remove("sparse");
+    fields.insert("v".to_string(), serde_json::json!(1));
+    write_raw_record(&repo.root, &record);
+    assert!(repo.assert_declines("a version 1 record").is_empty());
+    repo.write("src/a.ts", "export const a = 10;\n");
+    repo.sync_paths(&["src/a.ts"]);
+    assert!(
+        repo.assert_declines("a version 1 record, then an incremental sync")
+            .is_empty()
+    );
+    repo.sync();
+    assert!(repo.assert_fast("after a full sync").is_empty());
+}
+
+/// After the files under `away/` came back without a change to the sparse
+/// checkout: they read as added, from the full inventory; after a full sync
+/// nothing is pending, from the fast path again.
+fn assert_put_back_reads_as_added(repo: &Repo, context: &str) {
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        pending.added,
+        away(),
+        "{context}: the files put back, answered by {source:?}"
+    );
+    assert_eq!(source, PendingSource::FullInventory, "{context}: declined");
+    assert_eq!(pending, repo.full(), "{context}");
+    repo.sync();
+    assert!(
+        repo.assert_fast(&format!("{context}, then synced"))
+            .is_empty()
+    );
+}
+
+/// Files a sparse checkout left out, put back without changing it: git 2.36
+/// and later drop the skip-worktree bit of a file they find in the work tree,
+/// and a copy equal to the index leaves no status line or commit, so git never
+/// names the files, and the sparse checkout the record holds did not change.
+/// A record made while an entry under the project hid its working-tree state
+/// declines until a full sync finds none; the fast path then answers again,
+/// and sees an edit in the folder put back.
+#[test]
+fn files_put_back_outside_a_sparse_checkout_decline_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    if let Some(reason) = git_older_than(
+        2,
+        36,
+        "dropping the skip-worktree bit of a file found in the work tree",
+    ) {
+        skip(&reason);
+        return;
+    }
+    let repo = Repo::new("sparse-put-back");
+    sparse_layout(&repo);
+    // Git's default, which drops the bit of a file found outside the patterns.
+    repo.git(&["config", "sparse.expectFilesOutsideOfPatterns", "false"]);
+    repo.git(&["sparse-checkout", "set", "--cone", "kept"]);
+    repo.sync();
+    assert!(repo.assert_declines("narrowed and indexed").is_empty());
+
+    repo.git(&["checkout", "--ignore-skip-worktree-bits", "--", "away"]);
+    assert_put_back_reads_as_added(&repo, "checked out past the patterns");
+    repo.write("away/Gone.ts", "export const gone = 22;\n");
+    assert_eq!(
+        repo.assert_fast("an edit in the folder put back").modified,
+        paths(&["away/Gone.ts"])
+    );
+    repo.git(&["checkout", "--", "away/Gone.ts"]);
+
+    repo.git(&["sparse-checkout", "reapply"]);
+    assert_eq!(repo.assert_declines("narrowed again").removed, away());
+    repo.sync();
+    for path in away() {
+        let committed = repo.git(&["show", &format!("HEAD:{path}")]);
+        repo.write(&path, &committed);
+    }
+    assert_put_back_reads_as_added(&repo, "copied back by hand");
+}
+
+/// The same for a file indexed while marked `assume-unchanged`: git did not
+/// compare it, so once the mark is dropped and the file is checked out again,
+/// equal to the index, no status line or commit names it, though the index
+/// holds the edited copy. A record without the flag, as an older build wrote
+/// it, declines as well until a full sync.
+#[test]
+fn a_file_indexed_while_assumed_unchanged_declines_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("assumed-unchanged");
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.write("src/b.ts", "export const b = 1;\n");
+    repo.commit("init");
+    repo.git(&["update-index", "--assume-unchanged", "src/a.ts"]);
+    repo.write("src/a.ts", "export const a = 22;\n");
+    repo.sync();
+    assert!(
+        repo.assert_declines("indexed while assumed unchanged")
+            .is_empty()
+    );
+
+    repo.git(&["update-index", "--no-assume-unchanged", "src/a.ts"]);
+    repo.git(&["checkout", "--", "src/a.ts"]);
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        pending.modified,
+        paths(&["src/a.ts"]),
+        "checked out once the mark was dropped: answered by {source:?}"
+    );
+    assert_eq!(source, PendingSource::FullInventory, "declined");
+    assert_eq!(pending, repo.full());
+    repo.sync();
+    assert!(repo.assert_fast("then synced").is_empty());
+
+    let mut record = raw_record(&repo.root).expect("a record");
+    record.as_object_mut().unwrap().remove("hidden");
+    write_raw_record(&repo.root, &record);
+    assert!(
+        repo.assert_declines("a record without the hidden entries")
+            .is_empty()
+    );
+    repo.sync();
+    assert!(repo.assert_fast("after a full sync").is_empty());
+}
+
+/// A patterns file the stamp cannot read the way every file in the git
+/// directory is read, here one over the 4 MiB cap and, on Unix, a symbolic
+/// link, leaves no record, so status takes the full inventory. The sparse
+/// checkout is off, so git itself never reads the file.
+#[test]
+fn an_unreadable_sparse_checkout_patterns_file_leaves_no_record() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("sparse-unreadable") else {
+        skip("git is not installed");
+        return;
+    };
+    assert!(repo.record().is_some(), "a full build writes the record");
+    let patterns = repo.top.join(".git").join("info").join("sparse-checkout");
+    fs::write(&patterns, "#".repeat(4 * 1024 * 1024 + 1)).unwrap();
+    repo.sync();
+    assert!(repo.record().is_none(), "a patterns file over the cap");
+    assert!(
+        repo.assert_declines("a patterns file over the cap")
+            .is_empty()
+    );
+    #[cfg(unix)]
+    {
+        let target = repo.top.join(".git").join("info").join("shared-patterns");
+        fs::write(&target, "/*\n").unwrap();
+        fs::remove_file(&patterns).unwrap();
+        std::os::unix::fs::symlink(&target, &patterns).unwrap();
+        repo.sync();
+        assert!(repo.record().is_none(), "a patterns file that is a link");
+        assert!(
+            repo.assert_declines("a patterns file that is a link")
+                .is_empty()
+        );
+    }
+    fs::remove_file(&patterns).unwrap();
+    repo.sync();
+    assert!(
+        repo.assert_fast("the patterns file removed, then synced")
+            .is_empty()
+    );
+}
+
+/// A project inside the cone of a linked worktree: the entries the sparse
+/// checkout hides lie outside the project, so the fast path answers, and a
+/// change of the cone around it moves none of its files. Only the recorded
+/// checkout, read from the worktree's own patterns file, says the checkout
+/// changed: the fast path declines until a full sync records the new one.
+#[test]
+fn a_sparse_checkout_changed_around_a_project_inside_the_cone_declines_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    if let Some(reason) = sparse_checkout_unsupported() {
+        skip(&reason);
+        return;
+    }
+    let main = Repo::in_subdir("sparse-around");
+    fs::create_dir_all(main.top.join("other")).unwrap();
+    fs::write(main.top.join("other/Out.ts"), "export const out = 1;\n").unwrap();
+    sparse_layout(&main);
+    let path = main.top.with_extension("around");
+    main.git(&["worktree", "add", "-q", "-b", "around", &git_path(&path)]);
+    let top = path.canonicalize().unwrap();
+    let linked = Repo {
+        root: top.join("packages/app"),
+        top,
+    };
+    linked.git(&["sparse-checkout", "set", "--cone", "packages/app"]);
+    assert!(
+        !linked.top.join("other").exists(),
+        "the cone leaves other/ out"
+    );
+    linked.sync();
+    assert!(linked.assert_fast("a project inside the cone").is_empty());
+    linked.git(&["sparse-checkout", "add", "other"]);
+    assert!(
+        linked
+            .assert_declines("the cone widened around the project")
+            .is_empty()
+    );
+    linked.sync();
+    assert!(
+        linked
+            .assert_fast("widened around the project, then synced")
+            .is_empty()
+    );
+}

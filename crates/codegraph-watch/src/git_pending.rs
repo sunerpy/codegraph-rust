@@ -18,6 +18,16 @@
 //! - the index was built through symlinks, or the repository has submodules;
 //! - git is missing, slow (10 s), loud (64 MiB), or has no HEAD;
 //! - the recorded commit is no longer in the repository;
+//! - the repository ignores the project's own folder (upstream #2932): git
+//!   lists nothing inside it;
+//! - the sparse checkout differs from the one the record was made under
+//!   (upstream #3177): a widening brings files in without a skip-worktree
+//!   entry, a status line or a commit;
+//! - an entry under the project hid its working-tree state (`skip-worktree`,
+//!   `assume-unchanged`) when the record was made: a file a sparse checkout
+//!   left out, or one git did not compare, can come back equal to the index
+//!   with no status line or commit, so only a full sync that finds no such
+//!   entry makes a record the fast path takes;
 //! - an untracked nested repository, a directory or symlink candidate, an
 //!   `assume-unchanged` or `skip-worktree` entry, or an ignored path the scan
 //!   would keep;
@@ -28,17 +38,23 @@
 //!   JSON folders), or a theme the index records whose markers are all gone:
 //!   a marker's coming or going makes the theme's unchanged JSON templates
 //!   source or not (W4-LIQ-01).
+//!
+//! One change gets past it: git lists an ignored path only while it exists,
+//! so a file git ignores but the scan keeps (one under a nested `.gitignore`,
+//! say), deleted after it was indexed, is no candidate, and the fast path does
+//! not report it removed. The next sync still removes it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read as _;
-use std::path::Path;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use codegraph_core::node_id::hash_content;
 use codegraph_core::project_path::is_stored_form;
+use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_file_nofollow};
 use codegraph_core::{IndexPaths, source_file::is_source_file, source_file::read_source_file};
 use codegraph_extract::ExtractOptions;
 use codegraph_extract::engine::{Membership, scan_membership, scan_project};
@@ -51,7 +67,9 @@ use crate::sync::{PendingChanges, modified_millis};
 /// never be read half-written).
 pub const GIT_PENDING_KEY: &str = "git_pending_state";
 
-const RECORD_VERSION: u32 = 1;
+/// 2 adds the sparse checkout and the hidden entries; a record of another
+/// version, or one missing a field, proves nothing.
+const RECORD_VERSION: u32 = 2;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_MAX_STDOUT: u64 = 64 * 1024 * 1024;
 
@@ -71,6 +89,14 @@ struct Record {
     scope: String,
     links: bool,
     submodules: bool,
+    /// The sparse checkout the build started from ([`sparse_checkout_stamp`]).
+    sparse: String,
+    /// Whether an entry under the project hid its working-tree state
+    /// (`skip-worktree`, `assume-unchanged`) when the build started. Such a
+    /// file can come back equal to the index with no status line or commit
+    /// (git 2.36 and later drop the skip-worktree bit of a file they find in
+    /// the work tree), so the record proves nothing about it.
+    hidden: bool,
 }
 
 /// A stable identity of everything that decides scan membership. A record
@@ -110,6 +136,14 @@ pub fn scope_fingerprint(root: &Path, options: &ExtractOptions) -> String {
 /// repository-selection environment stripped. `None` on any failure, a
 /// timeout, or output over the cap.
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let (status, out) = run_git(root, args)?;
+    status.success().then_some(out)
+}
+
+/// [`git`] with the exit status, for a command whose failing status is an
+/// answer. `None` when git cannot start, runs past the timeout, or writes
+/// more than the cap.
+fn run_git(root: &Path, args: &[&str]) -> Option<(ExitStatus, Vec<u8>)> {
     let mut command = std::process::Command::new(test_hooks::git_program());
     command.current_dir(root);
     for var in crate::git::GIT_REPO_SELECTION_ENV {
@@ -145,7 +179,7 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
         }
     };
     let out = reader.join().ok()??;
-    (status.success() && out.len() as u64 <= GIT_MAX_STDOUT).then_some(out)
+    (out.len() as u64 <= GIT_MAX_STDOUT).then_some((status, out))
 }
 
 /// HEAD and the project's prefix inside its work tree.
@@ -156,7 +190,10 @@ struct Repo {
     prefix: String,
     toplevel: String,
     /// The repository's common git directory (holding `info/attributes`).
-    common_dir: std::path::PathBuf,
+    common_dir: PathBuf,
+    /// This worktree's sparse-checkout patterns file, there or not: a linked
+    /// worktree keeps its own in its own git directory, not the common one.
+    sparse_checkout: PathBuf,
 }
 
 impl Repo {
@@ -169,6 +206,8 @@ impl Repo {
                 "--show-prefix",
                 "--show-toplevel",
                 "--git-common-dir",
+                "--git-path",
+                "info/sparse-checkout",
             ],
         )?;
         let text = String::from_utf8(out).ok()?;
@@ -176,13 +215,16 @@ impl Repo {
         let head = lines.next()?.trim().to_string();
         let prefix = lines.next()?.to_string();
         let toplevel = lines.next()?.to_string();
-        // Printed relative to the working directory unless it lies elsewhere.
+        // Both printed relative to the working directory unless they lie
+        // elsewhere.
         let common_dir = root.join(lines.next()?);
+        let sparse_checkout = root.join(lines.next()?);
         (!head.is_empty()).then_some(Self {
             head,
             prefix,
             toplevel,
             common_dir,
+            sparse_checkout,
         })
     }
 
@@ -257,21 +299,66 @@ fn committed_paths(root: &Path, repo: &Repo, commit: &str) -> Option<BTreeSet<St
     Some(paths)
 }
 
+/// The config values git uses, keys lowercased, values trimmed and
+/// lowercased. `None` when git fails.
+fn effective_config(root: &Path) -> Option<BTreeMap<String, String>> {
+    let config = git(root, &["config", "--list", "-z"])?;
+    // `--list` prints every scope in precedence order (system, global, local,
+    // worktree), so the last value of a key is the one git uses.
+    let mut effective = BTreeMap::new();
+    for entry in nul_fields(&config) {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry.as_str(), ""));
+        effective.insert(key.to_ascii_lowercase(), value.trim().to_ascii_lowercase());
+    }
+    Some(effective)
+}
+
+/// Whether the repository ignores the project's own folder, as a root
+/// `.gitignore` naming `app/` ignores a project in `app/` (upstream #2932):
+/// git then lists nothing inside it, so no change there is a candidate. A
+/// folder that holds a tracked file is not ignored; git lists each ignored
+/// path beside it that exists, which [`ignores_scanned_path`] judges, and a
+/// deleted one nowhere (the gap the module docs name). Asked only below the
+/// work-tree root, which no rule ignores. `None` when git fails.
+fn project_folder_ignored(root: &Path) -> Option<bool> {
+    let (status, _) = run_git(root, &["check-ignore", "-q", "--", "."])?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// The sparse checkout git applies to this worktree, as a stamp to compare:
+/// its patterns file and the switches `core.sparseCheckout` and
+/// `core.sparseCheckoutCone`, since `git sparse-checkout disable` leaves the
+/// patterns as they were. A widening brings files in with no skip-worktree
+/// entry left, no status line and no commit (upstream #3177), so a record made
+/// under another checkout proves nothing. `None` when the patterns file is
+/// there but no regular file (a link is not followed), unreadable, or over
+/// [`CONFIG_READ_LIMIT`].
+fn sparse_checkout_stamp(repo: &Repo, config: &BTreeMap<String, String>) -> Option<String> {
+    let patterns = match read_regular_file_nofollow(&repo.sparse_checkout, CONFIG_READ_LIMIT) {
+        // Escaped, so no two contents share a digest.
+        Ok(bytes) => Some(hash_content(&bytes.escape_ascii().to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let stamp = serde_json::json!({
+        "patterns": patterns,
+        "sparse_checkout": config.get("core.sparsecheckout"),
+        "cone": config.get("core.sparsecheckoutcone"),
+    });
+    Some(hash_content(&stamp.to_string()))
+}
+
 /// Whether git compares content after a conversion, or matches names in a
 /// way, that can make it call a path clean although its bytes (or its exact
 /// name) differ from what was indexed: `core.autocrlf`, any gitattributes
 /// source (`text`, `eol`, `filter` such as LFS, `ident`, encodings), a
 /// case-insensitive or Unicode-precomposing name match. `None` when git fails.
-fn conversion_risk(root: &Path, repo: &Repo) -> Option<bool> {
-    let config = git(root, &["config", "--list", "-z"])?;
-    // `--list` prints every scope in precedence order (system, global, local,
-    // worktree), so the last value of a key is the one git uses.
-    let mut effective = std::collections::BTreeMap::new();
-    for entry in nul_fields(&config) {
-        let (key, value) = entry.split_once('\n').unwrap_or((entry.as_str(), ""));
-        effective.insert(key.to_ascii_lowercase(), value.trim().to_ascii_lowercase());
-    }
-    for (key, value) in &effective {
+fn conversion_risk(root: &Path, repo: &Repo, config: &BTreeMap<String, String>) -> Option<bool> {
+    for (key, value) in config {
         let truthy = value.is_empty() || matches!(value.as_str(), "true" | "yes" | "on" | "1");
         let falsy = matches!(value.as_str(), "false" | "no" | "off" | "0");
         let risky = match key.as_str() {
@@ -422,14 +509,20 @@ pub struct GitIndexCapture {
     status: BTreeSet<String>,
     submodules: bool,
     scope: String,
+    sparse: String,
+    hidden: bool,
 }
 
 impl GitIndexCapture {
-    /// `None` outside a git work tree, without a HEAD, or when git fails;
-    /// such a build then leaves no record and the fast path stays declined.
+    /// `None` outside a git work tree, without a HEAD, when git fails, or
+    /// when the sparse checkout cannot be read; such a build then leaves no
+    /// record and the fast path stays declined.
     pub fn begin(root: &Path, options: &ExtractOptions) -> Option<Self> {
         let scope = scope_fingerprint(root, options);
         let repo = Repo::read(root)?;
+        // Read before the scan, so a checkout that changes shape while the
+        // build runs leaves a record the fast path declines.
+        let sparse = sparse_checkout_stamp(&repo, &effective_config(root)?)?;
         let status = status_paths(root, &repo)?;
         let flags = index_flags(root, &repo)?;
         let capture = Self {
@@ -437,6 +530,8 @@ impl GitIndexCapture {
             status,
             submodules: flags.submodules,
             scope,
+            sparse,
+            hidden: flags.hidden_changes,
         };
         test_hooks::after_git_begin(root);
         Some(capture)
@@ -490,6 +585,8 @@ impl GitIndexCapture {
             scope: self.scope,
             links: links_followed,
             submodules: self.submodules,
+            sparse: self.sparse,
+            hidden: self.hidden,
         };
         store.set_project_metadata(GIT_PENDING_KEY, &serde_json::to_string(&record)?)?;
         Ok(())
@@ -545,6 +642,7 @@ pub(crate) fn git_fast_pending(
     if record.v != RECORD_VERSION
         || record.links
         || record.submodules
+        || record.hidden
         || record.scope != scope_fingerprint(root, options)
     {
         return Ok(None);
@@ -552,6 +650,9 @@ pub(crate) fn git_fast_pending(
     let Some(repo) = Repo::read(root) else {
         return Ok(None);
     };
+    if !repo.prefix.is_empty() && project_folder_ignored(root) != Some(false) {
+        return Ok(None);
+    }
     let exists = format!("{}^{{commit}}", record.commit);
     if git(root, &["cat-file", "-e", &exists]).is_none() {
         return Ok(None);
@@ -562,7 +663,12 @@ pub(crate) fn git_fast_pending(
     if flags.submodules || flags.hidden_changes {
         return Ok(None);
     }
-    if conversion_risk(root, &repo) != Some(false) {
+    let Some(config) = effective_config(root) else {
+        return Ok(None);
+    };
+    if conversion_risk(root, &repo, &config) != Some(false)
+        || sparse_checkout_stamp(&repo, &config).as_deref() != Some(record.sparse.as_str())
+    {
         return Ok(None);
     }
     let (Some(status), Some(committed)) = (
@@ -828,11 +934,14 @@ mod tests {
             prefix: String::new(),
             toplevel: dir.to_string_lossy().into_owned(),
             common_dir: dir.join("dot-git"),
+            sparse_checkout: dir.join("dot-git").join("info").join("sparse-checkout"),
         };
         test_hooks::set_git_program(Some(fake_git(&dir, &system)));
-        let without = conversion_risk(&dir, &repo);
+        let risk =
+            || effective_config(&dir).and_then(|config| conversion_risk(&dir, &repo, &config));
+        let without = risk();
         fs::write(&system, "* text=auto\n").unwrap();
-        let with = conversion_risk(&dir, &repo);
+        let with = risk();
         test_hooks::set_git_program(None);
         fs::remove_dir_all(&dir).ok();
         assert_eq!(without, Some(false), "no attributes anywhere");
