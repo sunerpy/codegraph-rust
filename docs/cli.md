@@ -1584,12 +1584,24 @@ FSEvents stream root of its own, as the project root does, and the FSEvents
 backend lets one process hold stream roots up to a twelfth of its soft
 open-file limit (`ulimit -n`), counted across every watcher in the process.
 So the first watcher a process starts raises a lower soft limit to the hard
-limit (`ulimit -Hn`), capped at `OPEN_MAX` and at `kern.maxfilesperproc`. A
-link past the budget is still indexed, but its watch is refused with a warning
-in the log while the other watches keep working, and edits under it are picked
-up by the next full `sync`. To watch more such links, start the process with a
-higher soft limit, raise its hard limit when that is below `OPEN_MAX`, or link
-fewer directories outside the project.
+limit (`ulimit -Hn`), capped at `OPEN_MAX` and at `kern.maxfilesperproc`. The
+process keeps the raised limit, and the processes it starts from then on, such
+as `git`, inherit it. A link past the budget is still indexed, but its watch is
+refused with a warning in the log while the other watches keep working, and
+edits under it are picked up by the next full `sync`. To watch more such links,
+start the process with a higher soft limit, raise its hard limit when that is
+below `OPEN_MAX`, or link fewer directories outside the project.
+
+The watcher needs the watch of the project root itself. When the backend
+refuses that watch, for a watch limit (inotify's `fs.inotify.max_user_watches`,
+or the FSEvents budget above) or for any other reason, the watcher does not
+start: `serve` and `codegraph ui` log `file watcher failed to start` with the
+reason, the daemon logs `daemon failed to start project watcher` to
+`daemon.log`, and the project is served without auto-sync, so
+`codegraph_status` reports no `Auto-sync:` line. A refusal of any other watch
+is a warning in the log, and the watcher keeps the watches it has. A process
+out of file descriptors is the exception to both: any watch it cannot add
+disables watching (`Auto-sync: DISABLED`).
 
 A file or directory whose name the index cannot store exactly is skipped: a
 name with a backslash, a name that is not valid UTF-8, or on Windows a name with
@@ -1623,6 +1635,9 @@ runs:
   FSEvents asked for a rescan, the Windows change buffer overflowed or held a
   change record that could not be decoded, or an event arrived without naming
   any path;
+- on Linux, the file system mounted at a watched directory was unmounted,
+  which takes the files it held away without an event for each; the directory
+  left at the mount point is watched again;
 - on Windows, an idle watcher compares the index with the disk every
   `CODEGRAPH_WATCH_SENTINEL_MS` (60 s by default; `0` turns this off) and found
   changes no event reported. It also registers its root watch again: when a
