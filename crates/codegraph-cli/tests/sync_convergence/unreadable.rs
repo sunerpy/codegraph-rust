@@ -19,7 +19,12 @@
 //! and the one a framework change makes extract every stored file again. One
 //! known gap is an ignored case: when that framework-change pass removes the
 //! only file of a directory, the `control_inputs` rows still list the
-//! directory's control files.
+//! directory's control files. A full build records the links it followed. A
+//! regular file that has taken a recorded link's place is no link, though a
+//! directory without its search bit refuses a lookup of either: the
+//! directory lists it as a regular file, so each index records its error
+//! row. A recorded link gone from such a directory leaves, as a removed file
+//! does.
 //!
 //! Each case changes the permissions of an indexed tree, brings a `cli` tree
 //! (`codegraph sync`) and a `watch` tree (`codegraph_watch::sync_changed_paths`
@@ -1208,5 +1213,168 @@ fn a_file_behind_a_directory_link_still_followed_keeps_its_error_row() {
         Linked::Dir,
         Lock::LinkedDirectoryUnsearched,
         Reach::FrameworkChange,
+    );
+}
+
+/// Whether the record of the links `tree`'s index was built through names
+/// `relative` as a file link.
+fn records_a_file_link(tree: &Tree, relative: &str) -> bool {
+    support::project_metadata_with_prefix(&tree.db(), "followed_links")
+        .into_iter()
+        .filter(|(key, _)| key == "followed_links")
+        .filter_map(|(_, value)| serde_json::from_str::<Value>(&value).ok())
+        .any(|record| {
+            record.as_array().is_some_and(|links| {
+                links
+                    .iter()
+                    .any(|link| link[0] == relative && link[2] == "file")
+            })
+        })
+}
+
+/// A file link the last full build followed, and so recorded, leaves its
+/// directory, which then loses its search bit: a stat of the link's path is
+/// refused, and so is a lookup of the entry itself, as for any name in that
+/// directory. With `replacement`, a regular file of the same name takes the
+/// link's place first. The directory lists it as a regular file, so the scan
+/// admits it and a fresh index records its error row, as it does for
+/// `src/a.ts` beside it; so does each sync (the in-process one reaching the
+/// file as `reach` says), though the record still names the path as a link.
+/// Without one, the directory no longer lists the name: a fresh index has no
+/// row for it, and each sync removes the link's row.
+fn recorded_link_leaves(case: &str, replacement: Option<&str>, reach: Reach) {
+    if !modes_apply(case) {
+        return;
+    }
+    let files = [
+        ("package.json", PLAIN_PACKAGE),
+        ("server/app.js", EXPRESS_SERVER),
+        ("src/a.ts", A_TS),
+    ];
+    let linked = Linked::File;
+    let stored = linked.stored();
+    let name = linked.link().rsplit('/').next().expect("a link name");
+    let mut cli = Tree::new("cli", &files);
+    let mut watch = Tree::new("watch", &files);
+    for tree in [&cli, &watch] {
+        tree.write_outside(linked.target_file(), SHARED_TS);
+        tree.link(linked.link(), &tree.outside(linked.target()));
+        tree.init();
+    }
+    for tree in [&mut cli, &mut watch] {
+        let row = tree.file_row(stored);
+        assert!(
+            row.as_ref().is_some_and(|row| row.nodes > 0),
+            "[{case}] the {} index holds {stored} through the link: {row:?}",
+            tree.label
+        );
+        assert!(
+            records_a_file_link(tree, stored),
+            "[{case}] the {} index records {stored} as a file link",
+            tree.label
+        );
+        let link = tree.path(linked.link());
+        fs::remove_file(&link).unwrap_or_else(|err| panic!("remove {}: {err}", link.display()));
+        if let Some(contents) = replacement {
+            tree.write(stored, contents, 1);
+        }
+        tree.chmod("src", 0o644);
+        let listed = fs::read_dir(tree.path("src"))
+            .unwrap_or_else(|err| panic!("[{}] list src: {err}", tree.label))
+            .any(|entry| entry.is_ok_and(|entry| entry.file_name() == name));
+        assert_eq!(
+            listed,
+            replacement.is_some(),
+            "[{case}] whether the {} tree's src lists {name}",
+            tree.label
+        );
+        for (what, result) in [
+            ("stat", fs::metadata(&link)),
+            ("lookup", fs::symlink_metadata(&link)),
+        ] {
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied),
+                "[{case}] the {} tree's {what} of {stored} must be refused: {result:?}",
+                tree.label
+            );
+        }
+        if reach == Reach::FrameworkChange {
+            tree.write("package.json", EXPRESS_PACKAGE, 1);
+        }
+    }
+    let pending = if replacement.is_some() {
+        changes(&[], &["src/a.ts", stored], &[])
+    } else {
+        changes(&[], &["src/a.ts"], &[stored])
+    };
+    assert_pending(case, &cli, &watch, &pending, PendingSource::FullInventory);
+    cli.cli_sync();
+    match reach {
+        Reach::FrameworkChange => watch.watch_sync(&["package.json"]),
+        Reach::Handed => watch.watch_sync(&["src/a.ts", stored]),
+        Reach::HandedNewLink => unreachable!("[{case}] the link is a recorded one"),
+    }
+
+    let package = if reach == Reach::FrameworkChange {
+        EXPRESS_PACKAGE
+    } else {
+        PLAIN_PACKAGE
+    };
+    let mut fresh = Tree::new(
+        "fresh",
+        &[
+            ("package.json", package),
+            ("server/app.js", EXPRESS_SERVER),
+            ("src/a.ts", A_TS),
+        ],
+    );
+    if let Some(contents) = replacement {
+        fresh.write(stored, contents, 1);
+    }
+    fresh.chmod("src", 0o644);
+    fresh.init();
+    let error_row = FileStamp::read_failed(DENIED);
+    assert_rows(case, &[&fresh], "src/a.ts", &error_row);
+    if replacement.is_some() {
+        assert_rows(case, &[&fresh], stored, &error_row);
+    } else {
+        assert_eq!(
+            fresh.file_row(stored),
+            None,
+            "[{case}] the fresh index's row of {stored}"
+        );
+    }
+    if reach == Reach::FrameworkChange {
+        assert_edge(case, "fresh", &fresh.graph(), HEALTH_ROUTE);
+    }
+    assert_converges(case, &fresh, &[&cli, &watch]);
+}
+
+#[test]
+fn a_file_that_replaced_a_recorded_link_gets_its_error_row_on_a_framework_change() {
+    recorded_link_leaves(
+        "a_file_that_replaced_a_recorded_link_gets_its_error_row_on_a_framework_change",
+        Some(SHARED_TS),
+        Reach::FrameworkChange,
+    );
+}
+
+#[test]
+fn a_file_that_replaced_a_recorded_link_gets_its_error_row_when_handed_to_a_sync() {
+    recorded_link_leaves(
+        "a_file_that_replaced_a_recorded_link_gets_its_error_row_when_handed_to_a_sync",
+        Some(SHARED_TS),
+        Reach::Handed,
+    );
+}
+
+#[test]
+fn a_recorded_link_gone_from_a_directory_without_its_search_bit_leaves() {
+    recorded_link_leaves(
+        "a_recorded_link_gone_from_a_directory_without_its_search_bit_leaves",
+        None,
+        Reach::Handed,
     );
 }
