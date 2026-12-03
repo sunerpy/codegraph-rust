@@ -11,8 +11,9 @@
 //!
 //! - the call has no `projectPath` and the default project is `L`, or its
 //!   `projectPath` names `L` itself (the same physical directory);
-//! - a client that declared roots finished reporting them, `L` is one of them,
-//!   and none it reported was an indexed root the session adopted instead;
+//! - a client that declared roots finished reporting them, `L` is one of them
+//!   (a root the root guard refuses is not compared with it), and none it
+//!   reported was an indexed root the session adopted instead;
 //! - the session serves no other indexed project and found no indexed
 //!   sub-project below its root;
 //! - `L` is not a folder no index may be built in
@@ -22,7 +23,9 @@
 //! - the installation the session runs from was not replaced;
 //! - this session has not built or failed to build it before.
 //!
-//! Otherwise the not-indexed answer says why before its consent sentence. The
+//! Otherwise the not-indexed answer says why before its consent sentence. Only
+//! a call about `L` waits for the client's roots, at most [`ROOTS_WAIT`] in
+//! the whole session and never past one second before its tool timeout. The
 //! build runs in a detached `codegraph init` process that the CLI starts
 //! ([`AutoInitializer`]); a thread waits for it and feeds the outcome to a
 //! watch channel. The call that started it waits for that outcome up to the
@@ -531,16 +534,30 @@ pub(crate) enum RootsSeen {
     Reported(Vec<PathBuf>),
     /// The client did not finish reporting its roots in [`ROOTS_WAIT`].
     Unanswered,
+    /// The client had not finished reporting its roots when the call stopped
+    /// waiting for them, one second before its tool timeout, which came
+    /// before the session's [`ROOTS_WAIT`] ended.
+    OutOfTime,
     /// The request for the client's roots failed.
     Failed,
 }
 
 impl RootsSeen {
-    /// Why the roots do not allow a build in `launch`, if they do not.
-    fn refusal(&self, launch: &Path) -> Option<String> {
+    /// Why the roots do not allow a build in `launch`, if they do not, with
+    /// two folders compared by `same`. A root the root guard refuses
+    /// ([`root_guard::sensitive_refusal`]), as adoption refuses it, is not
+    /// compared, so it is not resolved either: on Windows the guard refuses
+    /// a network or device path before it asks the file system anything.
+    fn refusal(&self, launch: &Path, same: &dyn Fn(&Path, &Path) -> bool) -> Option<String> {
         match self {
             Self::Settled => None,
-            Self::Reported(roots) if roots.iter().any(|root| same_directory(root, launch)) => None,
+            Self::Reported(roots)
+                if roots.iter().any(|root| {
+                    root_guard::sensitive_refusal(root).is_none() && same(root, launch)
+                }) =>
+            {
+                None
+            }
             Self::Reported(roots) if roots.is_empty() => {
                 Some("the client reported no workspace roots".to_string())
             }
@@ -552,6 +569,10 @@ impl RootsSeen {
                 "the client did not report its workspace roots within {} s",
                 ROOTS_WAIT.as_secs()
             )),
+            Self::OutOfTime => Some(
+                "the client had not reported its workspace roots when this call stopped waiting for them, one second before its tool timeout"
+                    .to_string(),
+            ),
             Self::Failed => {
                 Some("the client did not answer the request for its workspace roots".to_string())
             }
@@ -610,16 +631,23 @@ pub(crate) struct AutoInitSession {
     /// Whether a failure to start live services for the built index was
     /// reported on stderr already.
     services_failure_reported: AtomicBool,
+    /// The tool timeout the session's calls run under; `None` when it is off.
+    tool_timeout: Option<Duration>,
 }
 
 impl AutoInitSession {
-    pub(crate) fn new(policy: AutoInitPolicy, initializer: Arc<dyn AutoInitializer>) -> Arc<Self> {
+    pub(crate) fn new(
+        policy: AutoInitPolicy,
+        initializer: Arc<dyn AutoInitializer>,
+        tool_timeout: Option<Duration>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             policy,
             initializer,
             attempt: Mutex::new(Attempt::None),
             roots_deadline: OnceLock::new(),
             services_failure_reported: AtomicBool::new(false),
+            tool_timeout,
         })
     }
 
@@ -627,10 +655,64 @@ impl AutoInitSession {
         &self.policy
     }
 
-    pub(crate) fn roots_deadline(&self) -> Instant {
-        *self
+    /// How long one call may spend on automatic initialization: its tool
+    /// timeout less one second, so it answers before the timeout ends it.
+    /// `None` without a tool timeout.
+    pub(crate) fn call_budget(&self) -> Option<Duration> {
+        self.tool_timeout
+            .map(|timeout| timeout.saturating_sub(Duration::from_secs(1)))
+    }
+
+    /// When a call that began at `asked` stops waiting for the client's
+    /// roots, and whether its [`Self::call_budget`] rather than the
+    /// session's wait set that moment. The session waits at most
+    /// [`ROOTS_WAIT`] in all, counted from the first call that waits.
+    pub(crate) fn roots_deadline(&self, asked: Instant) -> (Instant, bool) {
+        let session = *self
             .roots_deadline
-            .get_or_init(|| Instant::now() + ROOTS_WAIT)
+            .get_or_init(|| Instant::now() + ROOTS_WAIT);
+        match self
+            .call_budget()
+            .and_then(|budget| asked.checked_add(budget))
+        {
+            Some(call) if call < session => (call, true),
+            _ => (session, false),
+        }
+    }
+
+    /// The note for a call about `target` that cannot start a build whatever
+    /// the client's roots are: the launch folder is one no index may be
+    /// built in, or the call is about no folder or another one. `None` when
+    /// it is about the launch folder.
+    pub(crate) fn launch_refusal(&self, target: Option<&Path>) -> Option<String> {
+        self.launch_refusal_with(target, root_guard::indexable_root_refusal, &same_directory)
+    }
+
+    /// [`Self::launch_refusal`] with the root guard and the comparison given.
+    fn launch_refusal_with(
+        &self,
+        target: Option<&Path>,
+        guard: Guard,
+        same: &dyn Fn(&Path, &Path) -> bool,
+    ) -> Option<String> {
+        let launch = &self.policy.launch_root;
+        // Asked before anything is read there: a network path is not touched.
+        if let Some(refused) = guard(launch) {
+            return Some(did_not_run(&root_refusal_reason(&refused)));
+        }
+        let Some(target) = target else {
+            return Some(did_not_run(&format!(
+                "this session has no default project, and it runs only for the folder the session started in, {}",
+                shown(launch)
+            )));
+        };
+        if !same(target, launch) {
+            return Some(did_not_run(&format!(
+                "it runs only for the folder this session started in, {}",
+                shown(launch)
+            )));
+        }
+        None
     }
 
     fn attempt(&self) -> std::sync::MutexGuard<'_, Attempt> {
@@ -711,23 +793,26 @@ impl AutoInitSession {
         guard: Guard,
         git: &dyn GitFs,
     ) -> Admission {
+        self.admit_comparing(call, guard, git, &same_directory)
+    }
+
+    /// [`Self::admit_with`] with how two folders are compared given
+    /// ([`same_directory`]), so a test can see which folders are compared and
+    /// when.
+    pub(crate) fn admit_comparing(
+        self: &Arc<Self>,
+        call: &CallFacts,
+        guard: Guard,
+        git: &dyn GitFs,
+        same: &dyn Fn(&Path, &Path) -> bool,
+    ) -> Admission {
+        if let Some(note) = self.launch_refusal_with(call.target.as_deref(), guard, same) {
+            return Admission::Note(note);
+        }
         let launch = &self.policy.launch_root;
-        // Asked before anything is read there: a network path is not touched.
-        if let Some(refused) = guard(launch) {
-            return Admission::Note(did_not_run(&root_refusal_reason(&refused)));
-        }
-        let Some(target) = &call.target else {
-            return Admission::Note(did_not_run(&format!(
-                "this session has no default project, and it runs only for the folder the session started in, {}",
-                shown(launch)
-            )));
-        };
-        if !same_directory(target, launch) {
-            return Admission::Note(did_not_run(&format!(
-                "it runs only for the folder this session started in, {}",
-                shown(launch)
-            )));
-        }
+        // Compared before the attempt is held: resolving a root can be slow,
+        // and every call of the session takes the attempt.
+        let roots_refusal = call.roots.refusal(launch, same);
         let mut attempt = self.attempt();
         match &*attempt {
             Attempt::None => {}
@@ -744,7 +829,7 @@ impl AutoInitSession {
                 return Admission::Note(failed_note(project, detail));
             }
         }
-        if let Some(reason) = call.roots.refusal(launch) {
+        if let Some(reason) = roots_refusal {
             return Admission::Note(did_not_run(&reason));
         }
         if let Some(default) = &call.indexed_default {
@@ -1432,8 +1517,8 @@ mod real_git_tests {
 #[cfg(test)]
 mod refusal_tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use codegraph_core::root_guard::{self, Refused, RootRefusal};
@@ -1468,7 +1553,7 @@ mod refusal_tests {
             launch_root: launch.to_path_buf(),
             wait: Duration::ZERO,
         };
-        AutoInitSession::new(policy, Arc::clone(init) as Arc<dyn AutoInitializer>)
+        AutoInitSession::new(policy, Arc::clone(init) as Arc<dyn AutoInitializer>, None)
     }
 
     fn bare_call(target: &Path) -> CallFacts {
@@ -1747,6 +1832,137 @@ mod refusal_tests {
         assert_eq!(session.unfinished_index(&launch), None, "current");
         assert_eq!(init.0.load(Ordering::SeqCst), 0);
     }
+
+    /// A root the client reports that the root guard refuses, as it refuses
+    /// a system folder and, on Windows, a network or device path before it
+    /// asks the file system anything, is not resolved to be compared with
+    /// the launch folder, as adoption does not probe it. No folder is
+    /// compared while the session's attempt is held, so a slow comparison
+    /// keeps no other call of the session waiting.
+    #[test]
+    fn refused_roots_are_not_resolved_and_no_root_is_compared_under_the_attempt() {
+        let dir = TempDir::new("roots-refused");
+        let launch = git_root(&dir.path().join("launch"));
+        let mut refused = vec![PathBuf::from(if cfg!(windows) {
+            r"C:\Windows"
+        } else {
+            "/etc"
+        })];
+        if cfg!(windows) {
+            refused.extend(
+                [
+                    r"\\fileserver\share\repo",
+                    "//fileserver/share/repo",
+                    r"\\?\UNC\fileserver\share\repo",
+                    r"\\.\pipe\repo",
+                ]
+                .map(PathBuf::from),
+            );
+        }
+        for root in &refused {
+            assert!(
+                root_guard::sensitive_refusal(root).is_some(),
+                "{}",
+                root.display()
+            );
+        }
+        let init = Arc::new(Counting::default());
+        let session = session(&launch, &init);
+        let compared = Mutex::new(Vec::new());
+        let probe = |left: &Path, right: &Path| {
+            let attempt_free = session.attempt.try_lock().is_ok();
+            compared
+                .lock()
+                .unwrap()
+                .push((left.to_path_buf(), attempt_free));
+            same_directory(left, right)
+        };
+        let admit = |roots: &[PathBuf]| {
+            let mut call = bare_call(&launch);
+            call.roots = RootsSeen::Reported(roots.to_vec());
+            session.admit_comparing(
+                &call,
+                root_guard::indexable_root_refusal,
+                &Recorder::default(),
+                &probe,
+            )
+        };
+        match admit(&refused) {
+            Admission::Note(note) => assert!(
+                note.contains("the workspace roots the client reported do not include"),
+                "{note}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        let mut with_launch = refused.clone();
+        with_launch.push(launch.clone());
+        let admission = admit(&with_launch);
+        assert!(
+            matches!(admission, Admission::Started { .. }),
+            "{admission:?}"
+        );
+        let compared = compared.lock().unwrap().clone();
+        for (folder, attempt_free) in &compared {
+            assert!(
+                !refused.contains(folder),
+                "a refused root was resolved: {}",
+                folder.display()
+            );
+            assert!(
+                attempt_free,
+                "{} was compared while the attempt was held",
+                folder.display()
+            );
+        }
+        assert!(
+            compared.iter().any(|(folder, _)| folder == &launch),
+            "{compared:?}"
+        );
+        assert_eq!(init.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// The check a call makes before it waits for the client's roots gives
+    /// the note admission gives a call about another folder, a call about
+    /// none, and any call in a session whose launch folder is refused, and
+    /// lets a call about the launch folder go on to wait.
+    #[test]
+    fn the_check_before_the_roots_wait_answers_as_admission_does() {
+        let dir = TempDir::new("pre-wait");
+        let launch = git_root(&dir.path().join("launch"));
+        let other = git_root(&dir.path().join("other"));
+        let system = PathBuf::from(if cfg!(windows) { r"C:\Windows" } else { "/etc" });
+        let init = Arc::new(Counting::default());
+        for (start, target) in [
+            (&launch, Some(&other)),
+            (&launch, None),
+            (&system, Some(&other)),
+            (&system, Some(&system)),
+        ] {
+            let session = session(start, &init);
+            let mut call = bare_call(&other);
+            call.target = target.cloned();
+            let before = session.launch_refusal(call.target.as_deref());
+            let admitted = match session.admit_with(
+                &call,
+                root_guard::indexable_root_refusal,
+                &Recorder::default(),
+            ) {
+                Admission::Note(note) => note,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                before.as_deref(),
+                Some(admitted.as_str()),
+                "{} {target:?}",
+                start.display()
+            );
+        }
+        assert_eq!(
+            session(&launch, &init).launch_refusal(Some(launch.as_path())),
+            None
+        );
+        assert_eq!(init.0.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[cfg(test)]
@@ -1987,6 +2203,30 @@ pub(crate) mod session_support {
         )
     }
 
+    /// [`handler`] with the policy, whose automatic initialization counts on
+    /// the tool timeout `tool_timeout`.
+    pub(crate) fn handler_under(
+        launch: &Path,
+        wait: Duration,
+        init: &Arc<FakeInit>,
+        tool_timeout: Option<Duration>,
+    ) -> CodeGraphHandler {
+        let auto_init = AutoInit {
+            policy: Some(AutoInitPolicy {
+                launch_root: launch.to_path_buf(),
+                wait,
+            }),
+            initializer: Arc::clone(init) as Arc<dyn AutoInitializer>,
+        };
+        CodeGraphHandler::serve_with_auto_init_under(
+            Some(launch.to_path_buf()),
+            Some(launch.to_path_buf()),
+            None,
+            auto_init,
+            tool_timeout,
+        )
+    }
+
     pub(crate) fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -2047,7 +2287,7 @@ mod session_tests {
 
     use super::BuildExit;
     use super::session_support::{
-        ASK_BEFORE_INIT, BUILDING, FakeInit, call, connect, handler, runtime,
+        ASK_BEFORE_INIT, BUILDING, FakeInit, call, connect, handler, handler_under, runtime,
     };
     use super::test_support::{TempDir, building_with_database, git_root};
 
@@ -2127,6 +2367,33 @@ mod session_tests {
             let (text, is_error) = call(client.peer(), "codegraph_search", arguments).await;
             assert!(text.contains(BUILDING) && is_error, "{text}");
             assert!(asked.elapsed() < wait, "a later call answers at once");
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        assert_eq!(init.starts(), 1);
+        drop(exits);
+    }
+
+    /// The call that starts a build stops waiting for it one second before
+    /// the session's tool timeout, however long the policy lets it wait.
+    #[test]
+    fn a_short_tool_timeout_ends_the_wait_for_the_build_a_second_early() {
+        let dir = TempDir::new("build-timeout");
+        let launch = git_root(dir.path());
+        let (init, exits) = FakeInit::new(None);
+        let timeout = Duration::from_secs(2);
+        runtime().block_on(async {
+            let handler = handler_under(&launch, Duration::from_secs(15), &init, Some(timeout));
+            let (client, server) = connect(handler, ClientConfig::default()).await;
+            let asked = Instant::now();
+            let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
+            let took = asked.elapsed();
+            assert!(text.starts_with(BUILDING), "{text}");
+            assert!(took < timeout, "answered after {took:?}");
+            assert!(
+                took + Duration::from_millis(100) >= timeout - Duration::from_secs(1),
+                "answered after {took:?}"
+            );
             let _ = client.cancel().await;
             let _ = server.await;
         });
@@ -2363,9 +2630,10 @@ mod roots_tests {
 
     use super::ROOTS_WAIT;
     use super::session_support::{
-        ASK_BEFORE_INIT, BUILDING, FakeInit, call, connect, handler, runtime,
+        ASK_BEFORE_INIT, BUILDING, FakeInit, call, connect, handler, handler_under, runtime,
     };
     use super::test_support::{TempDir, git_root};
+    use crate::rmcp_handler::CodeGraphHandler;
 
     /// A client that declares roots and answers `roots/list` with `roots`,
     /// or never answers when `roots` is `None`.
@@ -2463,6 +2731,77 @@ mod roots_tests {
         assert!(took >= ROOTS_WAIT - Duration::from_millis(100), "{took:?}");
         assert!(took <= ROOTS_WAIT + Duration::from_secs(2), "{took:?}");
         assert_eq!(init.starts(), 0);
+    }
+
+    /// What `tool` with `arguments` gets from `handler`, served to a client
+    /// that reports `roots`, or never answers for `None`: its text, whether
+    /// it is a tool error, and how long it took.
+    fn timed_call(
+        handler: CodeGraphHandler,
+        roots: Option<Vec<PathBuf>>,
+        tool: &str,
+        arguments: Value,
+    ) -> (String, bool, Duration) {
+        runtime().block_on(async {
+            let (client, server) = connect(handler, RootsClient { roots }).await;
+            let asked = Instant::now();
+            let (text, is_error) = call(client.peer(), tool, arguments).await;
+            let took = asked.elapsed();
+            let _ = client.cancel().await;
+            server.abort();
+            (text, is_error, took)
+        })
+    }
+
+    /// A call stops waiting for the client's roots one second before its
+    /// tool timeout when that comes before the session's wait ends, so it
+    /// answers within the timeout.
+    #[test]
+    fn a_short_tool_timeout_ends_the_wait_for_the_roots_a_second_early() {
+        for secs in [2, 1] {
+            let timeout = Duration::from_secs(secs);
+            let dir = TempDir::new("roots-timeout");
+            let launch = git_root(dir.path());
+            let (init, _exits) = FakeInit::new(None);
+            let handler = handler_under(&launch, Duration::ZERO, &init, Some(timeout));
+            let (text, _, took) = timed_call(handler, None, "codegraph_status", json!({}));
+            assert!(
+                took < timeout,
+                "a {secs} s timeout, answered after {took:?}"
+            );
+            assert!(
+                took + Duration::from_millis(100) >= timeout - Duration::from_secs(1),
+                "a {secs} s timeout, answered after {took:?}"
+            );
+            assert!(
+                text.contains("had not reported its workspace roots")
+                    && text.ends_with(ASK_BEFORE_INIT),
+                "{text}"
+            );
+            assert_eq!(init.starts(), 0);
+        }
+    }
+
+    /// A call about another folder cannot start a build, so it does not wait
+    /// for the client's roots: it is answered at once, and says why.
+    #[test]
+    fn a_call_about_another_folder_does_not_wait_for_the_roots() {
+        let dir = TempDir::new("roots-elsewhere");
+        let launch = git_root(&dir.path().join("launch"));
+        let other = git_root(&dir.path().join("other"));
+        let (init, _exits) = FakeInit::new(None);
+        let arguments = json!({ "query": "add", "projectPath": other.to_str().unwrap() });
+        let handler = handler(&launch, Some(Duration::ZERO), &init);
+        let (text, is_error, took) = timed_call(handler, None, "codegraph_search", arguments);
+        assert!(took < Duration::from_secs(1), "answered after {took:?}");
+        assert!(
+            is_error
+                && text.contains("runs only for the folder this session started in")
+                && text.ends_with(ASK_BEFORE_INIT),
+            "{text}"
+        );
+        assert_eq!(init.starts(), 0);
+        assert!(!other.join(".codegraph").exists());
     }
 
     /// A 2026-07-28 request has no handshake and no roots exchange.

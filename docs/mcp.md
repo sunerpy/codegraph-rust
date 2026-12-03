@@ -1040,12 +1040,17 @@ these hold:
   a link to it or another spelling of it counts. No other folder is ever built:
   not a parent, not a child, not another `projectPath`.
 - **The client's roots allow it.** When the session asks the client for its
-  roots with `roots/list` (source 4 above), a call first waits for the answer,
-  at most 3 seconds in the whole session. An indexed root in the answer is
-  adopted as usual, and nothing is built. Otherwise the launch folder must be
-  one of the roots: an answer without it, an empty answer, a failed request or
-  no answer refuses the build. A 2026-07-28 request has no handshake and no
-  roots to wait for.
+  roots with `roots/list` (source 4 above), a call about the launch folder
+  first waits for the answer, at most 3 seconds in the whole session and no
+  later than one second before the tool timeout
+  (`CODEGRAPH_MCP_TOOL_TIMEOUT_SECS`). A call about another folder does not
+  wait. An indexed root in the answer is adopted as usual, and nothing is
+  built. Otherwise the launch folder must be one of the roots: an answer
+  without it, an empty answer, a failed request or no answer by then refuses
+  the build. A root that is a [sensitive folder](#sensitive-folders) is not
+  adopted and does not count as the launch folder, and on Windows a network or
+  device spelling of a root is refused before anything asks the share. A
+  2026-07-28 request has no handshake and no roots to wait for.
 - **The session serves nothing else.** Its default project is not another
   indexed project, and the bounded child scan found no indexed sub-project
   below the launch folder. A call without `projectPath` then keeps the answer

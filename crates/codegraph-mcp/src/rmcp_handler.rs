@@ -226,6 +226,25 @@ impl CodeGraphHandler {
         project_services: Option<ProjectServiceBroker>,
         auto_init: AutoInit,
     ) -> Self {
+        Self::serve_with_auto_init_under(
+            default_project,
+            cwd,
+            project_services,
+            auto_init,
+            tool_timeout(),
+        )
+    }
+
+    /// [`Self::serve_with_roots_and_auto_init`] whose automatic
+    /// initialization counts on the tool timeout `tool_timeout` instead of
+    /// the one [`TOOL_TIMEOUT_ENV`] sets, so a test can shorten it.
+    pub(crate) fn serve_with_auto_init_under(
+        default_project: Option<PathBuf>,
+        cwd: Option<PathBuf>,
+        project_services: Option<ProjectServiceBroker>,
+        auto_init: AutoInit,
+        tool_timeout: Option<Duration>,
+    ) -> Self {
         let mut handler = Self::stdio(default_project, cwd, false, project_services);
         if let Some(policy) = auto_init.policy {
             if !db_exists_for(&policy.launch_root) {
@@ -234,7 +253,11 @@ impl CodeGraphHandler {
                     shown(&policy.launch_root)
                 );
             }
-            handler.auto_init = Some(AutoInitSession::new(policy, auto_init.initializer));
+            handler.auto_init = Some(AutoInitSession::new(
+                policy,
+                auto_init.initializer,
+                tool_timeout,
+            ));
         }
         handler
     }
@@ -497,15 +520,16 @@ impl CodeGraphHandler {
         }
     }
 
-    /// The roots exchange as a call that may build an index finds it. A
-    /// client that declared roots in its handshake is waited for, until
-    /// [`AutoInitSession::roots_deadline`]; a call without a handshake (a
-    /// stateless request) has no exchange to wait for. The flag says whether
-    /// the client's indexed root was adopted.
+    /// The roots exchange as a call that may build an index, begun at
+    /// `asked`, finds it. A client that declared roots in its handshake is
+    /// waited for, until [`AutoInitSession::roots_deadline`]; a call without
+    /// a handshake (a stateless request) has no exchange to wait for. The
+    /// flag says whether the client's indexed root was adopted.
     async fn roots_for_auto_init(
         &self,
         session: &AutoInitSession,
         context: &RequestContext<RoleServer>,
+        asked: std::time::Instant,
     ) -> (RootsSeen, bool) {
         let declared = context.peer.peer_info().is_some_and(|info| {
             serde_json::to_value(&info.capabilities)
@@ -516,9 +540,9 @@ impl CodeGraphHandler {
             return (RootsSeen::Settled, false);
         }
         let mut exchange = self.roots_exchange.subscribe();
-        let deadline = tokio::time::Instant::from_std(session.roots_deadline());
+        let (deadline, out_of_time) = session.roots_deadline(asked);
         let settled = tokio::time::timeout_at(
-            deadline,
+            tokio::time::Instant::from_std(deadline),
             exchange.wait_for(|exchange| *exchange != RootsExchange::Pending),
         )
         .await;
@@ -527,6 +551,7 @@ impl CodeGraphHandler {
             Ok(Err(_)) | Err(_) => RootsExchange::Pending,
         };
         match exchange {
+            RootsExchange::Pending if out_of_time => (RootsSeen::OutOfTime, false),
             RootsExchange::Pending => (RootsSeen::Unanswered, false),
             RootsExchange::NotAsked => (RootsSeen::Settled, false),
             RootsExchange::Answered { roots, adopted } => (RootsSeen::Reported(roots), adopted),
@@ -537,9 +562,11 @@ impl CodeGraphHandler {
 
 impl CodeGraphHandler {
     /// What automatic initialization makes of a call that found no index:
-    /// wait for the roots exchange, decide on a blocking thread (the checks
-    /// read the disk and may wait 100 ms for the index lock), and when the
-    /// call started a build, wait for it as long as the policy allows.
+    /// check on a blocking thread that the call is about the launch folder,
+    /// only then wait for the roots exchange, decide on a blocking thread
+    /// (the checks read the disk and may wait 100 ms for the index lock), and
+    /// when the call started a build, wait for it as long as the policy and
+    /// the tool timeout allow.
     async fn auto_init_call(
         &self,
         session: &Arc<AutoInitSession>,
@@ -547,7 +574,26 @@ impl CodeGraphHandler {
         context: &RequestContext<RoleServer>,
     ) -> AutoInitCall {
         let asked = std::time::Instant::now();
-        let (roots, adopted) = self.roots_for_auto_init(session, context).await;
+        // The first two `resolve_project_arg` candidates: the path itself
+        // when it is absolute, else joined to the cwd.
+        let target = match raw_project.map(Path::new) {
+            None => self.default_project_snapshot(),
+            Some(raw) if raw.is_absolute() => Some(raw.to_path_buf()),
+            Some(raw) => self.cwd.as_ref().map(|cwd| cwd.join(raw)),
+        };
+        // A call that cannot start a build whatever the client's roots are
+        // does not wait for them.
+        let checking = Arc::clone(session);
+        let checked = target.clone();
+        match tokio::task::spawn_blocking(move || checking.launch_refusal(checked.as_deref())).await
+        {
+            Ok(None) => {}
+            Ok(Some(note)) => return AutoInitCall::Note(note),
+            Err(error) => {
+                return AutoInitCall::Note(did_not_run(&format!("its checks failed: {error}")));
+            }
+        }
+        let (roots, adopted) = self.roots_for_auto_init(session, context, asked).await;
         if adopted {
             return AutoInitCall::Resolve;
         }
@@ -561,13 +607,6 @@ impl CodeGraphHandler {
             .has_default_codegraph()
             .then(|| self.default_project_snapshot())
             .flatten();
-        // The first two `resolve_project_arg` candidates: the path itself
-        // when it is absolute, else joined to the cwd.
-        let target = match raw_project.map(Path::new) {
-            None => self.default_project_snapshot(),
-            Some(raw) if raw.is_absolute() => Some(raw.to_path_buf()),
-            Some(raw) => self.cwd.as_ref().map(|cwd| cwd.join(raw)),
-        };
         let facts = CallFacts {
             target,
             explicit: raw_project.is_some(),
@@ -597,11 +636,8 @@ impl CodeGraphHandler {
         // The build is not waited for past the tool timeout less one second,
         // counting what the call spent before.
         let mut wait = session.policy().wait;
-        if let Some(timeout) = tool_timeout() {
-            let budget = timeout
-                .saturating_sub(Duration::from_secs(1))
-                .saturating_sub(asked.elapsed());
-            wait = wait.min(budget);
+        if let Some(budget) = session.call_budget() {
+            wait = wait.min(budget.saturating_sub(asked.elapsed()));
         }
         let outcome = match tokio::time::timeout(wait, finished.wait_for(Option::is_some)).await {
             Ok(Ok(outcome)) => outcome.clone(),
