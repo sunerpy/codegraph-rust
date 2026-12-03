@@ -557,6 +557,38 @@ mod tests {
         }
     }
 
+    /// A read-only viewer's state for the project `paths` resolved.
+    #[cfg(target_os = "linux")]
+    fn viewer_state(paths: &IndexPaths) -> AppState {
+        AppState {
+            project_root: paths.project().to_path_buf(),
+            paths: paths.clone(),
+            read_only: true,
+            read_only_reason: None,
+            port: std::sync::atomic::AtomicU16::new(0),
+            events: EventHub::new(),
+            caches: crate::caches::Caches::default(),
+            trail_author: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Starts both halves as a first subscriber does, then stops them: which
+    /// halves came up, and the warnings logged while they started.
+    #[cfg(target_os = "linux")]
+    fn watch_once(state: &AppState) -> ((bool, bool), Vec<String>) {
+        let ((), warnings) = warnings_while(|| ensure_watching(&state.events, state));
+        let watching = state.events.watching();
+        let (source, index) = match state.events.inner.lock() {
+            Ok(mut inner) => take_watchers(&mut inner),
+            Err(_) => (None, None),
+        };
+        drop(index);
+        if let Some(source) = source {
+            source.stop();
+        }
+        (watching, warnings)
+    }
+
     /// The index directory is one FSEvents stream root, so it is watched
     /// before the source tree, whose followed links could otherwise spend the
     /// process's budget first; and what each watcher could not watch reaches
@@ -581,27 +613,9 @@ mod tests {
         let paths = IndexPaths::resolve(project.path(), None).unwrap();
         let index_dir = paths.current_root().display().to_string();
         let unreadable = paths.project().join("unreadable").display().to_string();
-        let state = AppState {
-            project_root: paths.project().to_path_buf(),
-            paths: paths.clone(),
-            read_only: true,
-            read_only_reason: None,
-            port: std::sync::atomic::AtomicU16::new(0),
-            events: EventHub::new(),
-            caches: crate::caches::Caches::default(),
-            trail_author: std::sync::OnceLock::new(),
-        };
+        let state = viewer_state(&paths);
 
-        let ((), warnings) = warnings_while(|| ensure_watching(&state.events, &state));
-        let watching = state.events.watching();
-        let (source, index) = match state.events.inner.lock() {
-            Ok(mut inner) => take_watchers(&mut inner),
-            Err(_) => (None, None),
-        };
-        drop(index);
-        if let Some(source) = source {
-            source.stop();
-        }
+        let (watching, warnings) = watch_once(&state);
 
         let index_at = warnings.iter().position(|warning| {
             warning.contains("index directory") && warning.contains(&index_dir)
@@ -619,5 +633,82 @@ mod tests {
             (true, false),
             "the source watcher runs without one directory; the index watch failed"
         );
+    }
+
+    /// The source half takes the project's own watch config, as `serve`'s
+    /// watcher does. A config that cannot be loaded leaves the half off, and
+    /// the log says so in `serve`'s words.
+    #[test]
+    fn a_watch_config_that_cannot_be_loaded_is_logged() {
+        let project = tempfile::tempdir().unwrap();
+        let paths = IndexPaths::resolve(project.path(), None).unwrap();
+        std::fs::create_dir_all(paths.current_root()).unwrap();
+        std::fs::write(paths.config_toml(), "[indexing\n").unwrap();
+        let hub = EventHub::new();
+        let (watcher, warnings) = warnings_while(|| start_source_watcher(&hub, paths.project()));
+        assert!(
+            watcher.is_none(),
+            "no source watcher starts without its config"
+        );
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("could not load project watch config; watcher disabled")
+                    && warning.contains("config.toml")
+            }),
+            "a warning says the config could not be loaded: {warnings:?}"
+        );
+    }
+
+    /// A source watcher whose start fails is logged as `serve` logs it, with
+    /// the reason, and every path a warning names is escaped. inotify refuses
+    /// the watch of a project directory this process may search but not
+    /// read, so the root watch fails the start; with no index directory its
+    /// watch fails too. The project's name holds a line feed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_source_watcher_that_cannot_start_is_logged_with_its_paths_escaped() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("line\nfeed");
+        std::fs::create_dir(&root).unwrap();
+        let paths = IndexPaths::resolve(&root, None).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let _readable_again = ReadableAgain(root.clone());
+        if std::fs::read_dir(&root).is_ok() {
+            eprintln!(
+                "skipped: this process reads a directory without read permission, so no watch of it fails"
+            );
+            return;
+        }
+        let project = codegraph_core::display::escape_path(paths.project()).into_owned();
+        let index_dir = codegraph_core::display::escape_path(paths.current_root()).into_owned();
+        let state = viewer_state(&paths);
+
+        let (watching, warnings) = watch_once(&state);
+
+        let mut problems = Vec::new();
+        let named = format!("watch {project}: ");
+        if !warnings.iter().any(|warning| {
+            warning.contains("file watcher failed to start")
+                && warning.contains(&named)
+                && warning.contains("Permission denied")
+        }) {
+            problems.push(format!(
+                "no `file watcher failed to start` warning naming {project:?} and the reason"
+            ));
+        }
+        if !warnings
+            .iter()
+            .any(|warning| warning.contains("index directory") && warning.contains(&index_dir))
+        {
+            problems.push(format!("no index directory warning naming {index_dir:?}"));
+        }
+        for warning in warnings.iter().filter(|warning| warning.contains('\n')) {
+            problems.push(format!("a raw line feed in {warning:?}"));
+        }
+        if watching != (false, false) {
+            problems.push(format!("halves up {watching:?}, expected neither"));
+        }
+        assert!(problems.is_empty(), "{problems:#?} in {warnings:#?}");
     }
 }
