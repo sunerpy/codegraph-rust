@@ -14,7 +14,9 @@
 //! The record also tells a sync which entries are links where a directory
 //! that lost its search bit refuses to look them up, so that a sync drops a
 //! path behind a link the scan cannot follow, as the scan does
-//! ([`behind_an_unfollowable_link`]).
+//! ([`behind_an_unfollowable_link`]). It is as old as the last full build:
+//! an entry it names that the directory now lists as anything but a link,
+//! such as a regular file that has taken a link's place, is no link.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -94,7 +96,8 @@ pub fn record_followed_links(store: &Store, links: &[FollowedLink]) -> Result<()
 /// index holds no row for such a path: it is gone, not unreadable. An entry
 /// counts as a link as the scan, which takes entry types from the listing,
 /// sees it: by its own `lstat`, or, when a directory above refuses that
-/// lookup too, by the record of the links the index was built through.
+/// lookup too, by the record of the links the index was built through,
+/// unless the listing of its directory shows it as no link any more.
 pub(crate) fn behind_an_unfollowable_link(
     project_root: &Path,
     store: &Store,
@@ -112,7 +115,7 @@ pub(crate) fn behind_an_unfollowable_link(
         logical.push_str(component);
         let is_link = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata.file_type().is_symlink(),
-            Err(_) => recorded.contains_key(&logical),
+            Err(_) => recorded.contains_key(&logical) && !listed_as_no_link(&path),
         };
         // The file's own stat was refused already; a directory link is
         // followed only into a directory the scan can list.
@@ -121,6 +124,24 @@ pub(crate) fn behind_an_unfollowable_link(
         }
     }
     Ok(false)
+}
+
+/// Whether the directory holding `path` lists it as an entry that is no
+/// symlink, by the type the listing gives, which is the type the scan takes.
+/// False when the directory cannot be listed, lists no such name, or cannot
+/// give the entry's type without the lookup the directory refused.
+fn listed_as_no_link(path: &Path) -> bool {
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name() == name)
+        .and_then(|entry| entry.file_type().ok())
+        .is_some_and(|kind| !kind.is_symlink())
 }
 
 /// The record's links by logical path; none when it is missing or malformed.
@@ -252,6 +273,42 @@ mod tests {
             !rehash.covers("freshly.ts"),
             "a prefix match needs a segment boundary"
         );
+    }
+
+    #[test]
+    fn an_entry_is_listed_as_no_link_only_by_the_type_its_directory_gives() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a time after the epoch")
+            .as_nanos();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "cg-link-state-listed-{}-{nanos}",
+            std::process::id()
+        )));
+        let dir = &scratch.0;
+        fs::create_dir(dir).expect("create a scratch directory");
+        fs::write(dir.join("file.ts"), "export {};\n").expect("write a file");
+        assert!(listed_as_no_link(&dir.join("file.ts")), "a regular file");
+        assert!(
+            !listed_as_no_link(&dir.join("absent.ts")),
+            "a name the directory does not list"
+        );
+        assert!(
+            !listed_as_no_link(&dir.join("missing").join("file.ts")),
+            "a directory that cannot be listed"
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("file.ts"), dir.join("link.ts"))
+                .expect("create a link");
+            assert!(!listed_as_no_link(&dir.join("link.ts")), "a symlink");
+        }
     }
 
     #[test]

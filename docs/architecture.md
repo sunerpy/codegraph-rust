@@ -227,8 +227,11 @@ file link whose target cannot be looked up or a directory link that cannot be
 listed, so when a sync's stat of a stored path is refused it first walks the
 path for such a link and removes the row if it finds one. It tells a link by
 the entry's own `lstat` or, when a directory above refuses that lookup too, by
-the record of the links the last full build followed. `probe_source_file` opens a file the way `read_source_file` does
-and closes it unread; it never opens a file over the size limit. A sync and the
+the record of the links the last full build followed, unless the directory's
+listing, which the scan takes entry types from, shows the entry as no link, as
+it does for a regular file that has taken a recorded link's place.
+`probe_source_file` opens a file the way `read_source_file` does and closes it
+unread; it never opens a file over the size limit. A sync and the
 pending-change inventories ask it before they take an unchanged size and
 modification time for an unchanged file, since a change of mode or owner moves
 neither.
