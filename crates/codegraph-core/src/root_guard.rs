@@ -1386,6 +1386,35 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_share_spelling_with_no_share_prefix_is_refused_as_given() {
+        let setup = windows_setup();
+        for path in [
+            r"\\server",
+            r"\\server\",
+            r"\\server\\share\proj",
+            r"\\server\\share\..\x",
+            "//server//share/proj",
+            r"\\",
+        ] {
+            for check in [Check::Sensitive, Check::Indexable] {
+                let refused = setup.run(Path::new(path), check).expect(path);
+                assert_eq!(refused.kind, NetworkPath, "{path} {check:?}");
+                // Byte for byte: `PathBuf` equality compares components,
+                // which cannot tell `\\server\` from `\server`.
+                assert_eq!(
+                    refused.spelled.as_os_str(),
+                    std::ffi::OsStr::new(path),
+                    "{path} {check:?}"
+                );
+                assert_eq!(refused.resolved, None, "{path} {check:?}");
+                let asked = setup.fs.asked.borrow();
+                assert!(asked.is_empty(), "{path}: asked the file system {asked:?}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_mapped_network_drive_is_refused_by_its_real_path() {
         let mut setup = windows_setup();
         setup.fs = FakeFs::default().with_link(
