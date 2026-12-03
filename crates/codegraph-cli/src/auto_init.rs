@@ -92,13 +92,14 @@ pub(crate) fn checked_identity(project: &Path) -> anyhow::Result<String> {
 pub(crate) fn refuse_unless_checked(
     paths: &codegraph_core::IndexPaths,
     checked: &str,
-) -> Result<(), RebuildError> {
+) -> anyhow::Result<()> {
     if paths.project_identity() == checked {
         Ok(())
     } else {
         Err(RebuildError::NotTheCheckedProject {
             path: paths.project().to_path_buf(),
-        })
+        }
+        .into())
     }
 }
 
