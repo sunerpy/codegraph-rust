@@ -631,8 +631,12 @@ pub(crate) enum RootsSeen {
     /// ask for them, or the call came without a handshake (a stateless
     /// request).
     Settled,
-    /// The client reported these folders.
-    Reported(Vec<PathBuf>),
+    /// The client reported these folders, the roots of its answer that name
+    /// one, out of `reported` roots in all.
+    Reported {
+        roots: Vec<PathBuf>,
+        reported: usize,
+    },
     /// The client did not finish reporting its roots in [`ROOTS_WAIT`].
     Unanswered,
     /// The client had not finished reporting its roots when the call stopped
@@ -652,17 +656,21 @@ impl RootsSeen {
     fn refusal(&self, launch: &Path, same: &dyn Fn(&Path, &Path) -> bool) -> Option<String> {
         match self {
             Self::Settled => None,
-            Self::Reported(roots)
+            Self::Reported { roots, .. }
                 if roots.iter().any(|root| {
                     root_guard::sensitive_refusal(root).is_none() && same(root, launch)
                 }) =>
             {
                 None
             }
-            Self::Reported(roots) if roots.is_empty() => {
+            Self::Reported { reported: 0, .. } => {
                 Some("the client reported no workspace roots".to_string())
             }
-            Self::Reported(_) => Some(format!(
+            // Roots of another scheme, or `file:` URIs without a path.
+            Self::Reported { roots, .. } if roots.is_empty() => Some(
+                "none of the workspace roots the client reported names a folder".to_string(),
+            ),
+            Self::Reported { .. } => Some(format!(
                 "the workspace roots the client reported do not include {}",
                 shown(launch)
             )),
@@ -2326,7 +2334,10 @@ mod refusal_tests {
         };
         let admit = |roots: &[PathBuf]| {
             let mut call = bare_call(&launch);
-            call.roots = RootsSeen::Reported(roots.to_vec());
+            call.roots = RootsSeen::Reported {
+                roots: roots.to_vec(),
+                reported: roots.len(),
+            };
             session.admit_comparing(
                 &call,
                 root_guard::indexable_root_refusal,
@@ -3335,6 +3346,82 @@ mod roots_tests {
         assert!(named_error, "{named}");
         assert_eq!(init.starts(), 0);
         assert!(!launch.join(".codegraph").exists() && !unindexed.join(".codegraph").exists());
+    }
+
+    /// A client that declares roots and answers `roots/list` with roots of
+    /// these URIs, whatever they name.
+    struct UriRootsClient {
+        uris: Vec<String>,
+    }
+
+    impl ClientHandler for UriRootsClient {
+        fn get_info(&self) -> ClientConfig {
+            #[allow(deprecated)]
+            let capabilities = ClientCapabilities::builder().enable_roots().build();
+            ClientConfig::new(capabilities, Implementation::new("uri-roots-client", "0"))
+                .with_protocol_version(ProtocolVersion::V_2024_11_05)
+        }
+
+        #[allow(deprecated)]
+        async fn list_roots(
+            &self,
+            _context: RequestContext<RoleClient>,
+        ) -> Result<ListRootsResult, rmcp::ErrorData> {
+            Ok(ListRootsResult::new(
+                self.uris
+                    .iter()
+                    .map(|uri| Root::new(uri.clone()).with_name("root"))
+                    .collect(),
+            ))
+        }
+    }
+
+    /// Roots whose URIs name no folder on this machine, as a remote
+    /// workspace's do, refuse the build, and the answer says that none of
+    /// them names a folder, not that the client reported none. One root that
+    /// names another folder makes it the usual answer about the launch
+    /// folder; an empty answer still says that there were none.
+    #[test]
+    fn roots_that_name_no_folder_refuse_the_build_and_say_so() {
+        let dir = TempDir::new("roots-pathless");
+        let launch = git_root(&dir.path().join("launch"));
+        let other = git_root(&dir.path().join("other"));
+        let other_uri = format!("file://{}", other.display());
+        let remote = "vscode-vfs://github/acme/app".to_string();
+        let bare_file = "file://".to_string();
+        let (init, _exits) = FakeInit::new(None);
+        let none_names_a_folder = "Automatic initialization did not run: none of the workspace roots the client reported names a folder.";
+        for (uris, says) in [
+            (vec![remote.clone()], none_names_a_folder),
+            (vec![bare_file.clone()], none_names_a_folder),
+            (vec![remote.clone(), bare_file], none_names_a_folder),
+            (
+                vec![remote, other_uri],
+                "Automatic initialization did not run: the workspace roots the client reported do not include ",
+            ),
+            (
+                Vec::new(),
+                "Automatic initialization did not run: the client reported no workspace roots.",
+            ),
+        ] {
+            let text = runtime().block_on(async {
+                let (client, server) = connect(
+                    handler(&launch, Some(Duration::ZERO), &init),
+                    UriRootsClient { uris: uris.clone() },
+                )
+                .await;
+                let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
+                let _ = client.cancel().await;
+                server.abort();
+                text
+            });
+            assert!(
+                text.contains(says) && text.ends_with(ASK_BEFORE_INIT),
+                "{uris:?}: {text}"
+            );
+        }
+        assert_eq!(init.starts(), 0);
+        assert!(!launch.join(".codegraph").exists());
     }
 
     #[test]

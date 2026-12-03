@@ -124,10 +124,12 @@ enum RootsExchange {
     Pending,
     /// The session did not ask the client for its roots.
     NotAsked,
-    /// The client answered `roots/list` with these folders; `adopted` is
-    /// the one that, being indexed, became the default project.
+    /// The client answered `roots/list` with `reported` roots, of which
+    /// these folders are the ones that name a folder; `adopted` is the one
+    /// that, being indexed, became the default project.
     Answered {
         roots: Vec<PathBuf>,
+        reported: usize,
         adopted: Option<PathBuf>,
     },
     /// The `roots/list` request failed.
@@ -529,6 +531,10 @@ impl CodeGraphHandler {
         let adopted = self.adopt_client_roots(&roots_value);
         RootsExchange::Answered {
             roots: reported_root_paths(&roots_value),
+            reported: roots_value
+                .get("roots")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
             adopted,
         }
     }
@@ -567,7 +573,11 @@ impl CodeGraphHandler {
             RootsExchange::Pending if out_of_time => (RootsSeen::OutOfTime, None),
             RootsExchange::Pending => (RootsSeen::Unanswered, None),
             RootsExchange::NotAsked => (RootsSeen::Settled, None),
-            RootsExchange::Answered { roots, adopted } => (RootsSeen::Reported(roots), adopted),
+            RootsExchange::Answered {
+                roots,
+                reported,
+                adopted,
+            } => (RootsSeen::Reported { roots, reported }, adopted),
             RootsExchange::Failed => (RootsSeen::Failed, None),
         }
     }

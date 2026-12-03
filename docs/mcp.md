@@ -1071,7 +1071,10 @@ these hold:
   `projectPath` names the launch folder gets the not-indexed answer, which
   says that the session adopted the client's indexed root.
   Otherwise the launch folder must be one of the roots: an answer without it,
-  an empty answer, a failed request or no answer by then refuses the build.
+  an empty answer, a failed request or no answer by then refuses the build. A
+  root whose URI names no folder on this machine, such as a `vscode-vfs:` root
+  or a `file:` URI without a path, is not the launch folder; when no root in the
+  answer names a folder, the refusal says so.
   When no answer came, the refusal says whether the 3 seconds or the tool
   timeout ended the wait. A root that is a
   [sensitive folder](#sensitive-folders) is not adopted and does not count as
