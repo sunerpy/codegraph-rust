@@ -1777,9 +1777,11 @@ symbol names and source text are shown as they are. A qualified name is escaped
 whole, as many start with the stored path: for the Vue component in
 `src/x<LF>y/Button.vue`, the heading of `callers`, `callees` and `impact` names
 it `src/x\u{000A}y/Button.vue::Button`. An error or a warning that names a file
-or directory of the project writes its path the same way, as when `init`,
-`status` or `sync` cannot read a file:
-`Error: read /repo/src/a\u{000A}b.ts: Permission denied (os error 13)`.
+or directory of the project writes its path the same way, as when `init` or
+`sync` cannot read a file,
+`warning: 1 file could not be read, so its symbols are missing: src/a\u{000A}b.ts`,
+or `status` or `sync` cannot list a directory,
+`Error: read dir /repo/src/x\u{000A}y: Permission denied (os error 13)`.
 
 A path argument reads that form back, so `node src/a\u{000A}b.ts` reads
 `src/a<LF>b.ts`: the `node` target and its `-f`, the `--file` of `callers`,

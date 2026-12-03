@@ -355,9 +355,9 @@ stored path: for the Vue component in `src/x<LF>y/Button.vue`, the definition
 heading of `codegraph_callers`, `codegraph_callees` and `codegraph_impact`
 names it `src/x\u{000A}y/Button.vue::Button`. A tool error that names a file or
 directory of the project writes its path the same way, as when
-`codegraph_status` cannot read a file
-(`Tool execution failed: read pending source /repo/src/a\u{000A}b.ts`), and so
-do the session's log lines on stderr. A path argument reads that form
+`codegraph_status` cannot list a directory
+(`Tool execution failed: read dir /repo/src/x\u{000A}y`), and so do the
+session's log lines on stderr. A path argument reads that form
 back, so the `file` `src/a\u{000A}b.ts` names `src/a<LF>b.ts`: the `file` of
 `codegraph_node`, `codegraph_callers`, `codegraph_callees` and
 `codegraph_impact`, the `path` and `pattern` of `codegraph_files`, and a path in
