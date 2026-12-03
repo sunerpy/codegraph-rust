@@ -664,6 +664,78 @@ fn scan_and_watch_agree_on_repository_exclude_rules() {
     }
 }
 
+/// An `ignore_dirs` entry is a directory NAME: the scan prunes a directory
+/// whose whole name equals one, at any depth, and an entry holding a `/` or a
+/// `*` names no directory, so it prunes nothing. The watcher must agree for
+/// every list, or it drops live events for files the index holds. For each
+/// list, the watcher handles a file iff the scan yields it, and watches the
+/// file's directory iff the scan kept the file.
+#[test]
+fn scan_and_watch_agree_on_ignore_dirs_entries() {
+    let files = [
+        "a/b/x.ts",
+        "x/a/b/y.ts",
+        "dist/z.ts",
+        "pkg/dist/w.ts",
+        "src/app.ts",
+        "foo.egg-info/p.py",
+        "cmake-build-debug/g.cpp",
+        "bazel-out/k.ts",
+    ];
+    let project = unique_project("ignore_dirs_entries");
+    for file in files {
+        touch(&project, file, "x");
+    }
+    let mut lists = ["a/b", "/dist", "dist", "dist/", "cmake-build-*"]
+        .map(|entry| (format!("[{entry:?}]"), vec![entry.to_string()]))
+        .to_vec();
+    lists.push((
+        "the default list".to_string(),
+        ExtractOptions::default().ignore_dirs,
+    ));
+    let mut divergent = Vec::new();
+    for (label, ignore_dirs) in lists {
+        let options = ExtractOptions {
+            ignore_dirs,
+            ..ExtractOptions::default()
+        };
+        let scanned = scan_project(&project, &options).expect("scan");
+        let policy = WatchPolicy::with_config(
+            &project,
+            &options.ignore_dirs,
+            &options.ignore_paths,
+            &[],
+            &[],
+        );
+        if !scanned.iter().any(|file| file == "src/app.ts") {
+            divergent.push(format!(
+                "ignore_dirs={label}: the scan dropped src/app.ts, so the list proves nothing"
+            ));
+        }
+        for file in files {
+            let in_scan = scanned.iter().any(|f| f == file);
+            let handled = policy.should_handle_file(file);
+            if handled != in_scan {
+                divergent.push(format!(
+                    "ignore_dirs={label}: {file} scan={in_scan} watch={handled}"
+                ));
+            }
+            let (parent, _) = file.rsplit_once('/').expect("every file is in a directory");
+            let watched = policy.should_watch_dir(parent);
+            if watched != in_scan {
+                divergent.push(format!(
+                    "ignore_dirs={label}: {parent} watched={watched}, but the scan kept {file}={in_scan}"
+                ));
+            }
+        }
+    }
+    fs::remove_dir_all(&project).ok();
+    assert!(
+        divergent.is_empty(),
+        "scan⇔watch parity broken: {divergent:#?}"
+    );
+}
+
 /// A project root `repo` beside an `outside` directory holding one source
 /// file, in one sandbox removed on drop.
 #[cfg(unix)]
