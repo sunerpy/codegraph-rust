@@ -331,6 +331,34 @@ mod tests {
         assert!(manifest_inputs(&[]).is_empty());
     }
 
+    /// A path not in the stored form, as a swapped-in database can hold,
+    /// names no manifest directory: a `\` a host may read as a separator, a
+    /// `.`, `..` or empty segment, or a root. Only the stored path adds its
+    /// folders.
+    #[test]
+    fn manifest_inputs_list_no_dir_for_a_non_stored_path() {
+        let files = [
+            r"\rooted/x.ts",
+            r"a\..\..\up/y.ts",
+            r"\\srv\share/x.ts",
+            "../x.ts",
+            "/abs/x.ts",
+            "./apps/x.ts",
+            "apps/./x.ts",
+            "apps//x.ts",
+            "apps/web/index.ts",
+        ]
+        .map(str::to_string);
+        let mut expected = Vec::new();
+        for dir in ["", "apps/", "apps/web/"] {
+            for name in ["deno.json", "deno.jsonc", "package.json"] {
+                expected.push(format!("{dir}{name}"));
+            }
+        }
+        expected.sort();
+        assert_eq!(manifest_inputs(&files), expected);
+    }
+
     #[test]
     fn node_builtins_are_sorted_for_binary_search() {
         assert!(

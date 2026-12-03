@@ -580,6 +580,29 @@ mod tests {
         assert!(nearest_alias_walk(r"apps\a.ts").is_empty());
     }
 
+    /// A path not in the stored form, as a swapped-in database can hold,
+    /// walks no directory: a `\` a host may read as a separator, a `.`, `..`
+    /// or empty segment, or a root. A stored path still walks its folders.
+    #[test]
+    fn the_nearest_config_walk_is_empty_for_a_non_stored_path() {
+        let walked: Vec<(&str, Vec<&str>)> = [
+            r"\rooted/x.ts",
+            r"a\..\..\up/y.ts",
+            r"\\srv\share/x.ts",
+            "../x.ts",
+            "/abs/x.ts",
+            "./apps/a.ts",
+            "apps/./a.ts",
+            "apps//a.ts",
+        ]
+        .into_iter()
+        .map(|file| (file, nearest_alias_walk(file)))
+        .filter(|(_, dirs)| !dirs.is_empty())
+        .collect();
+        assert!(walked.is_empty(), "{walked:?}");
+        assert_eq!(nearest_alias_walk("apps/web/a.ts"), ["apps/web", "apps"]);
+    }
+
     /// W7-09a: a directory's aliases need its own `tsconfig.json` or
     /// `jsconfig.json` declaring `paths`; a `tsconfig.base.json` alone, as
     /// upstream reads it, gives none.
