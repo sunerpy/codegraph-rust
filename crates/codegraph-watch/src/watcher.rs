@@ -1376,6 +1376,11 @@ impl ProjectWatcher {
         let watcher: SharedWatcher = if options.inert_for_tests {
             Arc::new(Mutex::new(None))
         } else {
+            // FSEvents allows a process stream roots up to a twelfth of its soft
+            // open-file limit: the first watcher raises a low one, once per
+            // process, before it registers anything.
+            #[cfg(target_os = "macos")]
+            crate::open_file_limit::raise_once();
             let callback_tx = tx.clone();
             let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
                 forward_notify(&callback_tx, event);
@@ -7442,9 +7447,10 @@ mod tests {
                 "link {n} must be created"
             );
         }
-        // The limit is set only once a first watcher has started and stopped,
-        // so the start measured below runs under it even where a process
-        // adjusts its own limit when it first starts a watcher.
+        let initial = open_file_limit();
+        // The first watcher a process starts raises a low soft limit, once per
+        // process, so the limit is set only after a first watcher has started
+        // and stopped: the start measured below runs under it.
         let first = crate::sync::tests::TestDir::new("watch-fsevents-budget-first");
         let (first_watcher, _, _) = recording_watcher(first.path());
         first_watcher.stop();
@@ -7496,9 +7502,10 @@ mod tests {
         // libtest has already printed this test's name on the current line.
         println!();
         println!(
-            "fsevents budget: RLIMIT_NOFILE soft={} hard={} before the test; soft set to {} for the start, soft/12 = {budget} roots",
+            "fsevents budget: RLIMIT_NOFILE soft={} hard={} when the test began, soft={} once a first watcher had started; soft set to {} for the start, soft/12 = {budget} roots",
+            shown(initial.rlim_cur),
+            shown(initial.rlim_max),
             shown(limit.original.rlim_cur),
-            shown(limit.original.rlim_max),
             limit.soft
         );
         println!(
