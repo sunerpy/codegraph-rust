@@ -79,6 +79,15 @@
   and `e7c9ffd0` (#375), `fd2c36b3` (#381), and `e4314919` and `fd57eaaa`
   (#382). The extraction version stays 24 and the schema 10. See the
   2026-12-03 release entry below.
+- **Project containment (hard invariant 5 of [`AGENTS.md`](../../AGENTS.md)):**
+  on the branch and unreleased, the JavaScript control-input digests probe no
+  path their readers refuse, the walks that name the manifest and path-alias
+  config folders above a file name none for a path not in stored form, and a
+  Dart package walk that reaches the filesystem root ends there; the C# project
+  files and the Dart pubspecs have been read only where they stay lexically
+  inside the root since `v0.56.2` (#363), and a workspaces entry outside the
+  project (`d2facd72`, #3351, the former A1b) is still read, a known gap that B
+  takes.
 - **Left for the next round** (each by the owner decision named, in the plan of
   the follow-up program):
   - the 2026-10-22 audit's 180 open `PORT` and `PARTIAL` rows (OD-A1), with
