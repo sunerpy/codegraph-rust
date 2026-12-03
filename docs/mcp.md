@@ -1084,10 +1084,10 @@ these hold:
 - **Its index is plainly missing.** The index directory (`.codegraph`, the
   directory `CODEGRAPH_DIR` names, or `.codegraph-wsl` on a WSL Windows drive)
   holds no state, no database file or `-wal`/`-shm` sidecar, and no
-  `uninit --force` tombstone. While another process holds the lock of the
-  index and the index is missing or `building`, as during a build, the call
-  answers that another process is working on the index and starts nothing; a
-  later call checks again. A call that finds an index another process finished
+  `uninit --force` tombstone. While the lock of the index is held and the
+  index is missing or `building`, as during a build, the call answers that the
+  index is being built or changed and starts nothing; a later call checks
+  again. A call that finds an index another process finished
   meanwhile is answered from it. Every other state (`building` with no build
   running, `outdated`, written by a newer CodeGraph, corrupt, replaced, or
   copied from another folder) is refused, and `codegraph status` reports it and
@@ -1128,13 +1128,17 @@ reaches the folder while the build runs:
 
 `CodeGraph is building the index for <folder> because automatic initialization is on (CODEGRAPH_MCP_AUTO_INIT=1). It started <n> s ago. Retry this call shortly; codegraph_status reports when it is ready.`
 
-While another process holds the lock of the launch folder's index and the
-index is missing or `building`, as during a build by another session's
-automatic initialization or by a `codegraph init` run in a terminal, a call
-about the folder gets this answer at once instead of waiting for the lock. So
-does the call whose own build stepped aside for such a process:
+While the lock of the launch folder's index is held and the index is missing
+or `building`, a call about the folder gets this answer at once instead of
+waiting for the lock. The lock is held, for example, during a build by another
+session's automatic initialization or by a `codegraph init` run in a terminal,
+and also while this session's own catch-up rebuilds an index an older
+CodeGraph wrote, after an upgrade; the answer does not say which. With the
+switch off, a call during that catch-up waits for the lock instead and then
+answers from the rebuilt index. The call whose own build stepped aside for
+another process gets this answer too:
 
-`Another process is building or changing the CodeGraph index for <folder> now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.`
+`The CodeGraph index for <folder> is being built or changed now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.`
 
 Like the not-indexed answers, both are success-shaped text for a call without
 `projectPath` and an `isError` result, with the usual `Error: ` prefix, for a
@@ -1159,9 +1163,9 @@ this sentence before the consent sentence, and so does every later call about
 the folder that finds no index or finds the `building` index a failed build
 leaves:
 `Automatic initialization of <folder> did not finish (<how>); it is not retried in this session.`,
-where `<how>` is, for example, `exit status 1`. While another process then
-holds the lock of the `building` index, as during a build, a call that finds
-it gets the answer that another process is working on it instead. Once the
+where `<how>` is, for example, `exit status 1`. While the lock of the
+`building` index is then held, as during a build, a call that finds it gets the
+answer that the index is being built or changed instead. Once the
 index is current, calls are answered from it, and an index left in any other
 state gets the answer it gets with the switch off. A new session tries again
 when the folder still qualifies. A build that was stopped partway leaves the

@@ -184,10 +184,13 @@ pub(crate) fn building_message(project: &Path, started: Instant) -> String {
     )
 }
 
-/// The answer while another process holds the namespace, as a build does.
+/// The answer while the namespace's lock is held, as a build holds it. It
+/// does not say who holds it: the lock probe cannot tell another process
+/// from this session's own catch-up upgrading an index an older release
+/// wrote.
 pub(crate) fn busy_message(project: &Path) -> String {
     format!(
-        "Another process is building or changing the CodeGraph index for {} now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.",
+        "The CodeGraph index for {} is being built or changed now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.",
         shown(project)
     )
 }
@@ -555,7 +558,9 @@ fn removed_by_uninit(root: &Path) -> String {
 
 /// Whether another process holds the namespace's lock exclusively now: a
 /// shared lease is not granted within [`LEASE_PROBE`]. A root that does not
-/// exist yet, or has no lock yet, is held by nobody.
+/// exist yet, or has no lock yet, is held by nobody. The lock belongs to an
+/// open file, not a process, so an exclusive lease this process holds, as
+/// its catch-up does while it upgrades the index, counts too.
 fn held_by_another_process(paths: &IndexPaths) -> Result<bool, IndexLeaseError> {
     match fs::symlink_metadata(paths.current_root()) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -2457,6 +2462,8 @@ pub(crate) mod session_support {
 
     pub(crate) const ASK_BEFORE_INIT: &str = "If the project has no CodeGraph index yet, tell the user so, offer to run `codegraph init .` in the project directory, and do not run it without the user's consent.";
     pub(crate) const BUILDING: &str = "CodeGraph is building the index for ";
+    /// The answer while the index lock is held, after the folder.
+    pub(crate) const BUSY: &str = " is being built or changed now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.";
 
     /// Builds that end when the test sends an exit; a build waiting when the
     /// test drops its sender fails.
@@ -2611,11 +2618,11 @@ mod session_tests {
     use rmcp::model::ClientConfig;
     use serde_json::json;
 
-    use super::BuildExit;
     use super::session_support::{
-        ASK_BEFORE_INIT, BUILDING, FakeInit, call, connect, handler, handler_under, runtime,
+        ASK_BEFORE_INIT, BUILDING, BUSY, FakeInit, call, connect, handler, handler_under, runtime,
     };
     use super::test_support::{TempDir, building_with_database, git_root};
+    use super::{BuildExit, shown};
 
     /// What a build that failed after it created the database leaves: the
     /// index `building` with its database, and nobody holding its lock.
@@ -2813,17 +2820,17 @@ mod session_tests {
         let launch = git_root(dir.path());
         let (init, _exits) = FakeInit::new(None);
         let handler = handler(&launch, Some(Duration::from_secs(30)), &init);
-        let (_paths, lease) = building_with_database(&launch);
-        let busy = "Another process is building or changing the CodeGraph index for ";
+        let (paths, lease) = building_with_database(&launch);
+        let busy = format!("The CodeGraph index for {}{BUSY}", shown(paths.project()));
         runtime().block_on(async {
             let (client, server) = connect(handler, ClientConfig::default()).await;
             let asked = Instant::now();
             let (text, is_error) =
                 call(client.peer(), "codegraph_search", json!({ "query": "add" })).await;
-            assert!(text.starts_with(busy) && !is_error, "{text}");
+            assert!(text == busy && !is_error, "{text}");
             let arguments = json!({ "query": "add", "projectPath": launch.to_str().unwrap() });
             let (text, is_error) = call(client.peer(), "codegraph_search", arguments).await;
-            assert!(text.contains(busy) && is_error, "{text}");
+            assert!(text == format!("Error: {busy}") && is_error, "{text}");
             let took = asked.elapsed();
             assert!(
                 took < Duration::from_secs(2),
@@ -2918,7 +2925,7 @@ mod session_tests {
             )
             .await;
             let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
-            assert!(text.to_lowercase().contains("another process"), "{text}");
+            assert!(text.ends_with(BUSY), "{text}");
             init.replaced.store(true, Ordering::SeqCst);
             let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
             assert!(
@@ -2928,7 +2935,7 @@ mod session_tests {
             init.replaced.store(false, Ordering::SeqCst);
             exits.send(BuildExit::Busy).unwrap();
             let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
-            assert!(text.to_lowercase().contains("another process"), "{text}");
+            assert!(text.ends_with(BUSY), "{text}");
             let _ = client.cancel().await;
             let _ = server.await;
         });
@@ -3256,7 +3263,17 @@ mod roots_tests {
 mod shown_tests {
     use std::path::Path;
 
-    use super::shown;
+    use super::{busy_message, shown};
+
+    /// The answer while the index lock is held names no holder: it is
+    /// another process, or this session's own catch-up upgrading the index.
+    #[test]
+    fn the_busy_answer_names_no_holder() {
+        assert_eq!(
+            busy_message(Path::new("/work/app")),
+            "The CodeGraph index for /work/app is being built or changed now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready."
+        );
+    }
 
     /// A message shows a path with its control characters escaped and, on
     /// Windows, a canonical drive path without its `\\?\` prefix.

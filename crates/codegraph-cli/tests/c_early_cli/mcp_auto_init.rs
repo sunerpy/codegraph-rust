@@ -56,6 +56,8 @@ const BUILDING_NEXT: &str =
     " s ago. Retry this call shortly; codegraph_status reports when it is ready.";
 /// Words only the answer to an attempt that failed for this session uses.
 const FAILED: [&str; 2] = ["did not finish", "not retried in this session"];
+/// The answer while the index lock is held, after the folder.
+const BUSY: &str = " is being built or changed now, so this session did not start a build.";
 /// The sentence every not-indexed answer ends with (`roots.rs`).
 const ASK_BEFORE_INIT: &str = "If the project has no CodeGraph index yet, tell the user so, offer to run `codegraph init .` in the project directory, and do not run it without the user's consent.";
 /// A symbol only the concurrent-sessions fixture defines.
@@ -521,8 +523,8 @@ fn names_failure(text: &str) -> bool {
     FAILED.iter().any(|words| text.contains(words))
 }
 
-fn names_another_process(text: &str) -> bool {
-    text.to_lowercase().contains("another process")
+fn names_busy(text: &str) -> bool {
+    text.contains(BUSY)
 }
 
 /// Whether `text` says a build started for the project whose folder is `name`.
@@ -971,9 +973,9 @@ fn auto_init_yields_to_a_running_build() {
     let first = session.call(2, "codegraph_search", json!({ "query": "Counter" }));
     let text = tool_text(&first);
     assert!(
-        names_another_process(&text) && !names_failure(&text),
-        "while another process holds the index lease the session says another process is \
-         building the index; got: {text}"
+        names_busy(&text) && !names_failure(&text),
+        "while another process holds the index lease the session says the index is being \
+         built or changed; got: {text}"
     );
     assert_unchanged(
         "the namespace another process holds",
@@ -991,8 +993,7 @@ fn auto_init_yields_to_a_running_build() {
         }
         let text = tool_text(&reply);
         assert!(
-            !names_failure(&text)
-                && (is_building(&text, "autoinit-yields") || names_another_process(&text)),
+            !names_failure(&text) && (is_building(&text, "autoinit-yields") || names_busy(&text)),
             "once the lease is free the next call builds; got: {text}"
         );
         assert!(
@@ -1049,7 +1050,7 @@ fn auto_init_answers_at_once_while_another_process_builds_the_index() {
         let took = asked.elapsed();
         let text = tool_text(&reply);
         assert!(
-            names_another_process(&text) && !names_failure(&text) && !text.contains(BUILDING),
+            names_busy(&text) && !names_failure(&text) && !text.contains(BUILDING),
             "while another process builds the index, call {id} says so; after {took:?} it got: \
              {text}"
         );
@@ -1186,13 +1187,13 @@ fn auto_init_concurrent_sessions_both_succeed() {
     release.write_all(b"R").unwrap();
 
     // S1's call answers once its child is done: from S2's index, or, when the
-    // child gave up waiting for the lease on a slow machine, with a word that
-    // another process builds it; then the next call answers from the index.
+    // child gave up waiting for the lease on a slow machine, with the answer
+    // that the index is being built; then the next call answers from the index.
     let mut answer = s1.reply(2);
     if !finds(&answer, RACE_SYMBOL) {
         let text = tool_text(&answer);
         assert!(
-            names_another_process(&text) && !names_failure(&text),
+            names_busy(&text) && !names_failure(&text),
             "S1's build lost the race to S2's; it did not fail: {text}"
         );
         answer = s1.call(3, "codegraph_search", arguments);

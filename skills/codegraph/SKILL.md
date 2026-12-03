@@ -76,10 +76,11 @@ started in a git repository root that has no index can then build it on its
 own the first time a tool needs it, and calls answer
 `CodeGraph is building the index for <folder> …` while that build runs. The
 answer
-`Another process is building or changing the CodeGraph index for <folder> …`
-means that another process, such as another session's automatic
-initialization or a `codegraph init` the user ran, is working on that index.
-Either build is already under way, so do not run `codegraph init` yourself.
+`The CodeGraph index for <folder> is being built or changed now …` means that
+something is already working on that index, such as another session's
+automatic initialization, a `codegraph init` the user ran, or this session
+upgrading an index an older CodeGraph wrote. Either way the work is under way,
+so do not run `codegraph init` yourself.
 Retry the call after a short wait, or call `codegraph_status` until it reports
 the index, and use your built-in tools meanwhile if the task cannot wait. An
 answer that says `Automatic initialization did not run: …` or
