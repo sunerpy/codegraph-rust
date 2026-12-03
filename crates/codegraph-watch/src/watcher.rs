@@ -14,7 +14,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use codegraph_core::IndexPaths;
 use codegraph_core::config::Config;
-use codegraph_core::display::escape_path;
+use codegraph_core::display::{escape_name, escape_path};
 use codegraph_extract::ExtensionOverrides;
 use codegraph_extract::engine::{LinkKind, ScanProjectResult};
 
@@ -1702,6 +1702,10 @@ struct WatchEventBatch {
     /// (inotify queue overflow, an FSEvents drop) or reported a change without
     /// naming any path. Only a full sync can find what was lost.
     rescan: bool,
+    /// The file system mounted at the event's directory was unmounted:
+    /// notify's inotify backend reports `IN_UNMOUNT` as `Remove(Other)`
+    /// tagged `unmount`. The files it held went without an event each.
+    unmount: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1718,6 +1722,7 @@ impl WatchEventBatch {
             paths,
             removal: RemovalHint::None,
             rescan: false,
+            unmount: false,
         }
     }
 
@@ -1731,14 +1736,18 @@ impl WatchEventBatch {
             paths,
             removal,
             rescan: false,
+            unmount: false,
         }
     }
 
     /// The batch for one notify event that [`changes_content`] let through.
     fn from_notify(event: Event) -> Self {
         let rescan = event.need_rescan() || event.paths.is_empty();
+        let unmount = matches!(event.kind, EventKind::Remove(RemoveKind::Other))
+            && event.info() == Some("unmount");
         Self {
             rescan,
+            unmount,
             ..Self::from_event(&event.kind, event.paths)
         }
     }
@@ -1980,6 +1989,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     paths,
                     removal,
                     rescan,
+                    unmount,
                 } = batch;
                 let mut control_changes = ControlChanges::default();
                 let mut normalized = Vec::new();
@@ -2067,6 +2077,24 @@ fn event_loop(ctx: EventLoopCtx) {
                                 first_seen_ms: now,
                                 last_seen_ms: now,
                             });
+                    }
+                    // An unmount takes away every file the file system mounted
+                    // at a watched directory held, without an event for each,
+                    // and leaves the directory beneath in its place: as when a
+                    // backend drops events, only a full scan finds the change.
+                    // The directory stays known, so below it is watched again
+                    // when still there, and is a removed directory when gone.
+                    if unmount && known_dirs.contains(&relative) {
+                        full_sync_pending = true;
+                        begin_lost_event_recovery(
+                            &degraded,
+                            &mut deadline,
+                            runtime_scope.debounce,
+                            &format!(
+                                "the file system mounted at {} was unmounted",
+                                escape_name(&relative)
+                            ),
+                        );
                     }
                     let removal = effective_removal(removal, &relative, &known_dirs, path.is_dir());
                     if classify_removed_directory(removal, &relative, &mut known_dirs) {
