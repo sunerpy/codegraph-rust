@@ -7425,6 +7425,124 @@ mod tests {
         assert_eq!(degraded_calls.load(AtomicOrdering::SeqCst), 0);
     }
 
+    /// What notify's inotify backend reports when the file system mounted at
+    /// a watched directory is unmounted (`IN_UNMOUNT`), at the path the
+    /// directory was watched at.
+    fn unmount_event(path: PathBuf) -> Event {
+        Event::new(EventKind::Remove(RemoveKind::Other))
+            .add_path(path)
+            .set_info("unmount")
+    }
+
+    /// An unmount leaves the mount point a directory, so nothing else in the
+    /// event says that anything changed, yet the files the mount held are
+    /// gone without an event each. One full sync runs, reported as RECOVERING
+    /// naming the directory until it commits. The directory stays known:
+    /// moved away later, it is a removed directory.
+    #[test]
+    fn an_unmounted_directory_runs_a_full_sync() {
+        use notify::event::{ModifyKind, RenameMode};
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-unmount");
+        fs::create_dir_all(dir.path().join("mnt")).unwrap();
+        fs::write(dir.path().join("mnt/a.ts"), "export const a = 1;\n").unwrap();
+        let root = w729_root(dir.path());
+        // The first full sync is held until the test lets it commit, so the
+        // health while it runs is observable.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let full_started = Arc::new(AtomicUsize::new(0));
+        let started = Arc::clone(&full_started);
+        let (watcher, log) = logging_watcher(dir.path(), quiet_options(), move || {
+            if started.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|_| anyhow::anyhow!("test never released the sync"))?;
+            }
+            Ok(())
+        });
+
+        // The mount is gone: what is left at the mount point is the empty
+        // directory beneath it.
+        fs::remove_file(dir.path().join("mnt/a.ts")).unwrap();
+        watcher.ingest_notify_event_for_tests(Ok(unmount_event(root.join("mnt"))));
+        watcher.flush_for_tests();
+        let ran = wait_until(|| full_started.load(AtomicOrdering::SeqCst) == 1);
+        let health = watcher.health();
+        let _ = release_tx.send(());
+        assert!(
+            ran,
+            "an unmount of a watched directory runs a full sync; health {health:?}, \
+             incremental {:?}",
+            log.incremental.lock().unwrap()
+        );
+        match &health {
+            WatchHealth::Recovering { reason } => assert!(
+                reason.contains("events may have been lost")
+                    && reason.contains("mnt")
+                    && reason.contains("unmounted"),
+                "the reason names the unmount: {reason}"
+            ),
+            other => panic!("RECOVERING while the unmount is reconciled, got {other:?}"),
+        }
+        log.full
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the full sync commits");
+        assert!(
+            wait_until(|| watcher.health() == WatchHealth::Healthy),
+            "the committed full sync ends the recovery"
+        );
+
+        fs::rename(dir.path().join("mnt"), dir.path().join("moved")).unwrap();
+        watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            RenameMode::From,
+        )))
+        .add_path(root.join("mnt"))));
+        expect_one_full_sync(&watcher, &log, "the unmounted directory moved away");
+        watcher.stop();
+        assert!(
+            log.incremental.lock().unwrap().is_empty(),
+            "neither change takes the path-scoped sync"
+        );
+    }
+
+    /// The kernel ends every watch on a file system it unmounts, so the
+    /// directory left at the mount point is watched again once the unmount
+    /// reaches the loop: a file written there afterwards syncs. Only the
+    /// per-directory backend registers it; elsewhere the root watch is
+    /// recursive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unmounted_directory_is_watched_again() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-unmount-rewatch");
+        fs::create_dir_all(dir.path().join("mnt")).unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, synced, _) = recording_watcher(dir.path());
+        // What the unmount does to the directory's watch.
+        watcher
+            .watcher
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("a real backend")
+            .unwatch(&root.join("mnt"))
+            .expect("the directory was watched");
+        watcher.ingest_notify_event_for_tests(Ok(unmount_event(root.join("mnt"))));
+        // Answered only once the loop has handled the unmount before it.
+        watcher.flush_for_tests();
+        fs::write(dir.path().join("mnt/b.ts"), "export const b = 1;\n").unwrap();
+        let written_synced = wait_until(|| saw_path(&synced, "mnt/b.ts"));
+        watcher.stop();
+        assert!(
+            written_synced,
+            "the directory at the mount point is watched again: {:?}",
+            synced.lock().unwrap()
+        );
+    }
+
     /// Reading a watched file opens and closes it. inotify reports the open
     /// under notify's default event kinds, which [`changes_content`] drops;
     /// FSEvents and Windows report nothing. So three reads, left three
