@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
-use codegraph_extract::{ExtractOptions, engine::scan_project};
+use codegraph_extract::{
+    ExtractOptions,
+    engine::{Membership, ScanScope, scan_project},
+};
 use codegraph_watch::WatchPolicy;
 
 fn unique_project(tag: &str) -> PathBuf {
@@ -670,6 +673,13 @@ fn scan_and_watch_agree_on_repository_exclude_rules() {
 /// every list, or it drops live events for files the index holds. For each
 /// list, the watcher handles a file iff the scan yields it, and watches the
 /// file's directory iff the scan kept the file.
+///
+/// The scan prunes an entry by its name before it reads the entry's kind, so
+/// a file whose own whole name is an entry goes too: `src/gen.ts` under
+/// `["gen.ts"]`. A watch-only default such as `.cache` names a directory only
+/// the watcher skips, so the scan admits a file of that name, and the watcher
+/// must allow it. These named files are also compared whatever their
+/// extension: the watcher allows one iff the scan's ignore model admits it.
 #[test]
 fn scan_and_watch_agree_on_ignore_dirs_entries() {
     let files = [
@@ -682,11 +692,13 @@ fn scan_and_watch_agree_on_ignore_dirs_entries() {
         "cmake-build-debug/g.cpp",
         "bazel-out/k.ts",
     ];
+    // Beside src/app.ts, so their directory is watched under every list.
+    let named_files = ["src/gen.ts", "src/.cache"];
     let project = unique_project("ignore_dirs_entries");
-    for file in files {
+    for file in files.into_iter().chain(named_files) {
         touch(&project, file, "x");
     }
-    let mut lists = ["a/b", "/dist", "dist", "dist/", "cmake-build-*"]
+    let mut lists = ["a/b", "/dist", "dist", "dist/", "cmake-build-*", "gen.ts"]
         .map(|entry| (format!("[{entry:?}]"), vec![entry.to_string()]))
         .to_vec();
     lists.push((
@@ -725,6 +737,23 @@ fn scan_and_watch_agree_on_ignore_dirs_entries() {
             if watched != in_scan {
                 divergent.push(format!(
                     "ignore_dirs={label}: {parent} watched={watched}, but the scan kept {file}={in_scan}"
+                ));
+            }
+        }
+        let scope = ScanScope::new(&project, &options);
+        for file in named_files {
+            let in_scan = scanned.iter().any(|f| f == file);
+            let handled = policy.should_handle_file(file);
+            if handled != in_scan {
+                divergent.push(format!(
+                    "ignore_dirs={label}: {file} scan={in_scan} watch={handled}"
+                ));
+            }
+            let admitted = scope.admits_file(file) == Membership::Admitted;
+            let allowed = policy.allows_file_path(file);
+            if allowed != admitted {
+                divergent.push(format!(
+                    "ignore_dirs={label}: {file} scan admits={admitted} watch allows={allowed}"
                 ));
             }
         }
