@@ -2089,7 +2089,11 @@ finds it.
 A path that names no regular file is not a read failure and gets no row, as a
 deleted file gets none: a file removed after the scan, a path under a directory
 that was replaced by a file, a link that loops, and an entry that is no regular
-file once opened.
+file once opened. Nor is a path through a link that indexing cannot follow,
+because a directory on the way to the link's target refuses the lookup or the
+linked directory cannot be listed. Indexing skips such a link as it skips a
+link to a missing target, so the files behind it get no row, and a `sync`
+removes the rows they had.
 
 ### An index whose last build did not finish
 

@@ -28,7 +28,7 @@ use codegraph_store::{
 use rayon::prelude::*;
 
 use crate::git_pending::{GitIndexCapture, PendingSource};
-use crate::link_state::{RehashUnder, record_followed_links};
+use crate::link_state::{RehashUnder, behind_an_unfollowable_link, record_followed_links};
 use crate::policy::WatchPolicy;
 
 /// Bounded wall-clock budget for acquiring the ONE outer exclusive lease a sync
@@ -3002,19 +3002,29 @@ fn sync_one(
     // A stat refused for a reason other than the path naming no regular file
     // (a directory on it lost its search permission) leaves a file that is
     // there but cannot be read: it is recorded so, as a failed read is below.
+    // The exception is a path behind a link the scan cannot follow: the scan
+    // passes such a link by as it does a link to a missing target, so a fresh
+    // index has no row for the path either.
     let stat = match (!force_absent).then(|| fs::metadata(&full)) {
-        Some(Ok(metadata)) if metadata.is_file() => Ok(metadata),
-        Some(Err(error)) if SourceText::of_failed_read(&error).is_some() => Err(error),
-        _ => {
-            return remove_tracked_file(
-                store,
-                relative,
-                outcome,
-                dependent_sites,
-                dependent_fallbacks,
-                changed_names,
-            );
+        Some(Ok(metadata)) if metadata.is_file() => Some(Ok(metadata)),
+        Some(Err(error)) if SourceText::of_failed_read(&error).is_some() => {
+            if behind_an_unfollowable_link(project_root, store, relative)? {
+                None
+            } else {
+                Some(Err(error))
+            }
         }
+        _ => None,
+    };
+    let Some(stat) = stat else {
+        return remove_tracked_file(
+            store,
+            relative,
+            outcome,
+            dependent_sites,
+            dependent_fallbacks,
+            changed_names,
+        );
     };
 
     let stored = store.file_by_path(relative)?;

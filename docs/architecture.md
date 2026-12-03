@@ -222,7 +222,12 @@ link that loops, or `InvalidInput`, the refusal of an entry that is no regular
 file) gets no row, as a deleted file gets none. Any other failure is
 `SourceText::Unreadable`: the file is recorded with the error's kind and no
 content ([`data-model.md`](data-model.md#files)), and the rest of the project
-is indexed. `probe_source_file` opens a file the way `read_source_file` does
+is indexed. The scan never reaches a path behind a symlink it cannot follow, a
+file link whose target cannot be looked up or a directory link that cannot be
+listed, so when a sync's stat of a stored path is refused it first walks the
+path for such a link and removes the row if it finds one. It tells a link by
+the entry's own `lstat` or, when a directory above refuses that lookup too, by
+the record of the links the last full build followed. `probe_source_file` opens a file the way `read_source_file` does
 and closes it unread; it never opens a file over the size limit. A sync and the
 pending-change inventories ask it before they take an unchanged size and
 modification time for an unchanged file, since a change of mode or owner moves

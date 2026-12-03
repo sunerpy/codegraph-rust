@@ -10,9 +10,15 @@
 //! record means the identity is unknown — any index built before this record
 //! existed, including one that tracked a regular path later replaced by a
 //! link — so every current link is re-read until a full sync records it.
+//!
+//! The record also tells a sync which entries are links where a directory
+//! that lost its search bit refuses to look them up, so that a sync drops a
+//! path behind a link the scan cannot follow, as the scan does
+//! ([`behind_an_unfollowable_link`]).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use codegraph_extract::engine::{FollowedLink, LinkKind};
@@ -78,6 +84,53 @@ pub fn record_followed_links(store: &Store, links: &[FollowedLink]) -> Result<()
         .set_project_metadata(FOLLOWED_LINKS_KEY, &encode(links))
         .context("record followed links")?;
     Ok(())
+}
+
+/// Whether a full scan passes `relative` by because a symlink on its path
+/// cannot be followed: the file is itself such a link, or a directory link
+/// above it leads to nothing the scan can list. Asked once a stat of
+/// `relative` failed for a reason other than its absence. The scan skips a
+/// file link it cannot stat and a directory link it cannot list, so a fresh
+/// index holds no row for such a path: it is gone, not unreadable. An entry
+/// counts as a link as the scan, which takes entry types from the listing,
+/// sees it: by its own `lstat`, or, when a directory above refuses that
+/// lookup too, by the record of the links the index was built through.
+pub(crate) fn behind_an_unfollowable_link(
+    project_root: &Path,
+    store: &Store,
+    relative: &str,
+) -> Result<bool> {
+    let recorded = recorded_links(store)?;
+    let mut path = project_root.to_path_buf();
+    let mut logical = String::new();
+    let mut components = relative.split('/').peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        if !logical.is_empty() {
+            logical.push('/');
+        }
+        logical.push_str(component);
+        let is_link = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata.file_type().is_symlink(),
+            Err(_) => recorded.contains_key(&logical),
+        };
+        // The file's own stat was refused already; a directory link is
+        // followed only into a directory the scan can list.
+        if is_link && (components.peek().is_none() || fs::read_dir(&path).is_err()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The record's links by logical path; none when it is missing or malformed.
+fn recorded_links(store: &Store) -> Result<BTreeMap<String, (PathBuf, LinkKind)>> {
+    Ok(store
+        .get_project_metadata(FOLLOWED_LINKS_KEY)
+        .context("read followed links")?
+        .as_deref()
+        .and_then(decode)
+        .unwrap_or_default())
 }
 
 /// The logical paths whose stored stat proves nothing because the link that
