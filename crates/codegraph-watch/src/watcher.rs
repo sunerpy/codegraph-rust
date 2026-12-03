@@ -1473,11 +1473,12 @@ impl ProjectWatcher {
                                 }
                             }
                         }
-                        // Without the ROOT's own watch no change at the root is
-                        // seen, and on a recursive backend none at all: its refusal
-                        // fails the start, for a user-raisable limit as for anything
-                        // else. A host logs the error as one line, so its message
-                        // carries the backend's reason.
+                        // Without the ROOT's own watch no change in the root
+                        // directory is seen, and on a recursive backend none outside
+                        // the followed links' own watches: its refusal fails the
+                        // start, for a user-raisable limit as for anything else. A
+                        // host logs the error as one line, so its message carries
+                        // the backend's reason.
                         WatchErrorClass::Warn | WatchErrorClass::Other if is_root => {
                             return Err(anyhow::anyhow!("watch {}: {err}", escape_path(dir)));
                         }
@@ -4141,12 +4142,13 @@ mod tests {
         (started, synced, notices)
     }
 
-    /// Without the project root's own watch no change at the root is seen,
-    /// and on a recursive backend none at all: the backend refusing it fails
-    /// the start, whether for a limit the user can raise (inotify's watch
-    /// count, the FSEvents stream-root budget) or for anything else. The
-    /// error's own message names the root and the backend's reason, since a
-    /// host logs that one line.
+    /// Without the project root's own watch no change in the root directory
+    /// is seen, and on a recursive backend none outside the followed links'
+    /// own watches: the backend refusing it fails the start, whether for a
+    /// limit the user can raise (inotify's watch count, the FSEvents
+    /// stream-root budget) or for anything else. The error's own message
+    /// names the root and the backend's reason, since a host logs that one
+    /// line.
     #[test]
     fn a_refused_root_watch_fails_the_start() {
         let _env = crate::test_env::env_guard();
