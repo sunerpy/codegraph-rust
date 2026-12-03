@@ -848,7 +848,8 @@ The stdio server resolves a default project from these sources:
    Windows a drive letter after an empty or `localhost` host starts the path
    (`file:///C:/repo` is `C:/repo`, and `file:///c%3A/repo`, as VS Code writes
    it, is `c:/repo`), as does a drive letter written as the host
-   (`file://C:/repo`); a host of `.` or `?` names no path; and any other host
+   (`file://C:/repo`); a host that is `.`, or that holds, once decoded, one of
+   `\ / ? * : " < > |` or a control character, names no path; and any other host
    names a UNC share (`file://server/share/repo` is `\\server\share\repo`),
    which is refused as a network path ([Sensitive folders](#sensitive-folders)).
    Elsewhere a host is dropped.

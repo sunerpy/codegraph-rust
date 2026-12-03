@@ -1046,11 +1046,12 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 /// `/` after `file://` is read as the path it holds. On Windows a drive letter
 /// after an empty or `localhost` authority (`file:///C:/x`, or `file:///c%3A/x`
 /// as VS Code writes it) starts the path, a drive letter in the authority
-/// itself (`file://C:/x`) does too, an authority of `.` or `?`, which would
-/// start a device or a verbatim path, names none, and any other authority
-/// names a UNC share (`file://server/share/x` is `\\server\share\x`), which the
-/// root guard then refuses as a network path. Elsewhere the authority is
-/// dropped, as upstream does.
+/// itself (`file://C:/x`) does too, an authority that is `.` or that holds,
+/// once decoded, a separator, a wildcard, a colon or a control character
+/// names none, since it would start a device, a verbatim or a malformed path,
+/// and any other authority names a UNC share (`file://server/share/x` is
+/// `\\server\share\x`), which the root guard then refuses as a network path.
+/// Elsewhere the authority is dropped, as upstream does.
 fn file_uri_to_path_on(uri: &str, windows: bool) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let Some(slash) = rest.find('/') else {
@@ -1065,8 +1066,13 @@ fn file_uri_to_path_on(uri: &str, windows: bool) -> Option<PathBuf> {
             return Some(PathBuf::from(format!("{authority}{decoded}")));
         }
         if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
-            // `\\.\` and `\\?\` would start a device or a verbatim path.
-            if authority == "." || authority == "?" {
+            // A server name holds no separator, wildcard or colon, and `.`
+            // names the device namespace: any other host would start a
+            // device, a verbatim or a malformed path.
+            if authority == "."
+                || authority.contains(['\\', '/', '?', '*', ':', '"', '<', '>', '|'])
+                || authority.chars().any(char::is_control)
+            {
                 return None;
             }
             let share = decoded.replace('/', "\\");
@@ -1518,9 +1524,9 @@ mod tests {
     /// A Windows client names its root `file:///C:/…`, or `file:///c%3A/…` as
     /// VS Code encodes the colon; the drive letter starts the path. A host
     /// other than `localhost` names a UNC share, which the root guard refuses
-    /// as a network path, and `.` or `?`, which would make a device or
-    /// verbatim path, names none. The bare `file://C:\…` some callers write is
-    /// still read as the path it holds.
+    /// as a network path; `.`, or a host that decodes to path syntax, which
+    /// would make a device or verbatim path, names none. The bare
+    /// `file://C:\…` some callers write is still read as the path it holds.
     #[test]
     fn a_windows_file_uri_names_its_drive_or_share() {
         let windows = |uri| file_uri_to_path_on(uri, true);
