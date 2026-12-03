@@ -40,6 +40,19 @@ type DriftCheckFn = Arc<dyn Fn() -> Result<Option<String>> + Send + Sync>;
 /// backend's answer, or `None` to register it with the backend.
 #[cfg(test)]
 type WatchFaultFn = Arc<dyn Fn(&Path) -> Option<notify::Error> + Send + Sync>;
+/// Tests: told of each unwatch and watch a relink asks of the backend, with
+/// its path, in order, before it asks. An inert watcher's relink asks the
+/// backend nothing and is told of all the same.
+#[cfg(test)]
+type WatchCallFn = Arc<dyn Fn(WatchCall, &Path) + Send + Sync>;
+
+/// What a relink asks of the backend, for [`WatchCallFn`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchCall {
+    Unwatch,
+    Watch,
+}
 
 /// The OS watcher, shared between [`ProjectWatcher`] (which owns its lifetime)
 /// and the event-loop thread (which registers watches for a directory that
@@ -799,6 +812,7 @@ fn reconcile_watch_dirs(
 /// link-reached watch and watch the new set (see [`relink_plan`]). Returns the
 /// new supplemental watches and whether their cap truncated them, or `None`
 /// when a watch failure degraded the watcher.
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn relink(
     watcher: &SharedWatcher,
     project_root: &Path,
@@ -807,6 +821,7 @@ fn relink(
     degraded: &Arc<DegradedState>,
     on_degraded: &Option<NoticeCallback>,
     on_sync_error: &Option<NoticeCallback>,
+    #[cfg(test)] watch_calls: Option<&WatchCallFn>,
 ) -> Option<(Vec<(String, PathBuf)>, bool)> {
     let registration = watch_registration(platform_watch_backend());
     let (new_supplemental, truncated) = match registration {
@@ -831,6 +846,16 @@ fn relink(
             RecursiveMode::Recursive,
         ),
     };
+    #[cfg(test)]
+    if let Some(told) = watch_calls {
+        let (unwatch, watch) = relink_plan(&old_set, &new_set);
+        for dir in unwatch {
+            told(WatchCall::Unwatch, &project_root.join(dir));
+        }
+        for dir in watch {
+            told(WatchCall::Watch, &project_root.join(dir));
+        }
+    }
     let Ok(mut guard) = watcher.lock() else {
         return Some((new_supplemental, truncated));
     };
@@ -1078,6 +1103,9 @@ pub struct WatchOptions {
     /// OS limit.
     #[cfg(test)]
     watch_fault: Option<WatchFaultFn>,
+    /// Tests: told of what each relink unwatches and watches.
+    #[cfg(test)]
+    watch_calls: Option<WatchCallFn>,
 }
 
 /// How often a watcher paused by lock contention retries its full reconcile,
@@ -1182,6 +1210,8 @@ impl Default for WatchOptions {
             quick_window: Some(QUICK_SYNC_QUIET),
             #[cfg(test)]
             watch_fault: None,
+            #[cfg(test)]
+            watch_calls: None,
         }
     }
 }
@@ -1512,6 +1542,8 @@ impl ProjectWatcher {
         let loop_watcher = Arc::clone(&watcher);
         let finished = Arc::new(AtomicBool::new(false));
         let loop_finished = Arc::clone(&finished);
+        #[cfg(test)]
+        let watch_calls = options.watch_calls.clone();
         let thread = thread::spawn(move || {
             event_loop(EventLoopCtx {
                 rx,
@@ -1537,6 +1569,8 @@ impl ProjectWatcher {
                 drift_check_fn,
                 control_paths,
                 quick_window,
+                #[cfg(test)]
+                watch_calls,
             });
             loop_finished.store(true, Ordering::SeqCst);
         });
@@ -1929,6 +1963,9 @@ struct EventLoopCtx {
     control_paths: crate::control_inputs::RecordedInputs,
     /// [`WatchOptions::quick_window`].
     quick_window: Option<Duration>,
+    /// [`WatchOptions::watch_calls`].
+    #[cfg(test)]
+    watch_calls: Option<WatchCallFn>,
 }
 
 fn event_loop(ctx: EventLoopCtx) {
@@ -1956,6 +1993,8 @@ fn event_loop(ctx: EventLoopCtx) {
         drift_check_fn,
         mut control_paths,
         quick_window,
+        #[cfg(test)]
+        watch_calls,
     } = ctx;
     let mut pending = BTreeMap::<String, PendingInfo>::new();
     let mut deadline = None::<Instant>;
@@ -2292,6 +2331,8 @@ fn event_loop(ctx: EventLoopCtx) {
                         &degraded,
                         &on_degraded,
                         &on_sync_error,
+                        #[cfg(test)]
+                        watch_calls.as_ref(),
                     ) else {
                         break;
                     };
@@ -7561,6 +7602,364 @@ mod tests {
         assert!(log.full.try_recv().is_err(), "the edit owes no full sync");
         assert!(healthy, "a root change on the project root never degrades");
         assert_eq!(degraded_calls.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    // ---- reports at a followed link that change none of the links ----------
+    //
+    // notify 9's FSEvents backend replays its stream from the event its first
+    // watch began at, so a link made just before the watcher started can be
+    // reported after it, and it reports a followed link's target directory
+    // being created at the link's own path, as a created folder. Windows
+    // reports a directory whose entries changed as modified. Each such report
+    // makes the loop read the links again; these tests pin when it then
+    // watches them again and runs the full sync.
+
+    /// What the relinks were told to unwatch and watch, in order.
+    type HeardCalls = Arc<Mutex<Vec<(WatchCall, PathBuf)>>>;
+
+    /// A [`WatchCallFn`] that records what it is told, and the record.
+    fn heard_watch_calls() -> (HeardCalls, WatchCallFn) {
+        let heard: HeardCalls = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&heard);
+        let told: WatchCallFn = Arc::new(move |call, path: &Path| {
+            sink.lock().unwrap().push((call, path.to_path_buf()));
+        });
+        (heard, told)
+    }
+
+    /// What a relink of the one followed link at `link` asks: to unwatch the
+    /// link and watch it again.
+    fn relink_of(link: &Path) -> Vec<(WatchCall, PathBuf)> {
+        vec![
+            (WatchCall::Unwatch, link.to_path_buf()),
+            (WatchCall::Watch, link.to_path_buf()),
+        ]
+    }
+
+    /// The creation of a followed link's target directory, reported late at
+    /// the link's path, changed none of the links: the watcher keeps the
+    /// link's watches, owes no full sync, and syncs an edit behind the link
+    /// path by path.
+    #[test]
+    fn symlink_late_creation_reported_at_a_followed_link_keeps_its_watches() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-symlink-late-create");
+        let outside = LinkTarget::new("late-create");
+        fs::write(outside.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let (heard, watch_calls) = heard_watch_calls();
+        let (watcher, synced, full) = fenced_recording_watcher(
+            dir.path(),
+            WatchOptions {
+                watch_calls: Some(watch_calls),
+                ..WatchOptions::default()
+            },
+        );
+        heard.lock().unwrap().clear();
+        let link = w729_root(dir.path()).join("ext");
+        watcher
+            .ingest_notify_event_for_tests(Ok(
+                Event::new(EventKind::Create(CreateKind::Folder)).add_path(link)
+            ));
+        watcher.flush_for_tests();
+        fs::write(outside.0.join("x.ts"), "export const x = 2;\n").unwrap();
+        let edited = wait_until(|| saw_path(&synced, "ext/x.ts"));
+        watcher.stop();
+        let calls = heard.lock().unwrap().clone();
+        let full = full.load(AtomicOrdering::SeqCst);
+        let state = format!(
+            "relinked {calls:?}, full syncs {full}, scoped {:?}",
+            synced.lock().unwrap()
+        );
+        assert!(calls.is_empty(), "the link's watches are kept: {state}");
+        assert_eq!(full, 0, "no full sync is owed: {state}");
+        assert!(
+            edited,
+            "the edit behind the link syncs path by path: {state}"
+        );
+    }
+
+    /// The same report relinks and runs one full sync when it did change
+    /// the links: the link retargeted, its target directory replaced in
+    /// place by another at the same path, or a file link added. Reading the
+    /// links again tells the first and the last from no change; only the
+    /// target directory's identity tells the second.
+    #[test]
+    fn symlink_creation_reported_at_a_changed_link_relinks_and_runs_a_full_sync() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-symlink-changed-create");
+        let first = LinkTarget::new("changed-create-first");
+        let second = LinkTarget::new("changed-create-second");
+        let parked = LinkTarget::new("changed-create-parked");
+        fs::write(first.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::write(second.0.join("y.ts"), "export const y = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src/real")).unwrap();
+        fs::write(dir.path().join("src/real/a.ts"), "export const a = 1;\n").unwrap();
+        let ext = dir.path().join("ext");
+        if !symlink_at(&first.0, &ext, true) {
+            return;
+        }
+        let (heard, watch_calls) = heard_watch_calls();
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                watch_calls: Some(watch_calls),
+                ..quiet_options()
+            },
+            || Ok(()),
+        );
+        let root = w729_root(dir.path());
+        let link = root.join("ext");
+        let created_folder =
+            || Ok(Event::new(EventKind::Create(CreateKind::Folder)).add_path(link.clone()));
+        let relinked = |shape: &str| {
+            expect_one_full_sync(&watcher, &log, shape);
+            let calls = std::mem::take(&mut *heard.lock().unwrap());
+            assert_eq!(calls, relink_of(&link), "{shape} watches the link again");
+        };
+
+        remove_symlink(&ext);
+        assert!(symlink_at(&second.0, &ext, true));
+        watcher.ingest_notify_event_for_tests(created_folder());
+        relinked("a creation reported at a retargeted link");
+
+        // The directory it replaces is kept, at another path, so that the
+        // new one cannot take over its identity.
+        fs::remove_dir(&parked.0).unwrap();
+        fs::rename(&second.0, &parked.0).unwrap();
+        fs::create_dir(&second.0).unwrap();
+        fs::write(second.0.join("y.ts"), "export const y = 2;\n").unwrap();
+        watcher.ingest_notify_event_for_tests(created_folder());
+        relinked("a creation reported at a link whose target was replaced in place");
+
+        assert!(symlink_at(
+            &dir.path().join("src/real/a.ts"),
+            &dir.path().join("src/afile.ts"),
+            false,
+        ));
+        watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Create(CreateKind::Other))
+            .set_info("is: symlink")
+            .add_path(root.join("src/afile.ts"))));
+        relinked("the creation of a file link");
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            incremental.is_empty(),
+            "each change ran the full sync: {incremental:?}"
+        );
+    }
+
+    /// Whether a report at an unchanged followed link relinks depends on its
+    /// kind. A creation or a change in place is a late or repeated report:
+    /// the watcher keeps the link's watches and syncs nothing. A removal, a
+    /// rename, a changed watched root, or a report of no known kind may have
+    /// taken the link away or put another in its place, so the watcher
+    /// watches it again and runs one full sync, whatever the links read.
+    #[test]
+    fn symlink_report_at_an_unchanged_link_relinks_only_when_it_may_have_moved_it() {
+        use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RenameMode};
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-symlink-report-kinds");
+        let outside = LinkTarget::new("report-kinds");
+        fs::write(outside.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let (heard, watch_calls) = heard_watch_calls();
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                watch_calls: Some(watch_calls),
+                ..quiet_options()
+            },
+            || Ok(()),
+        );
+        let link = w729_root(dir.path()).join("ext");
+        let at = |kind| Event::new(kind).add_path(link.clone());
+
+        for event in [
+            at(EventKind::Create(CreateKind::Folder)),
+            at(EventKind::Create(CreateKind::Other)).set_info("is: symlink"),
+            at(EventKind::Create(CreateKind::Any)),
+            at(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))),
+            at(EventKind::Modify(ModifyKind::Data(DataChange::Content))),
+            at(EventKind::Modify(ModifyKind::Any)),
+            at(EventKind::Access(AccessKind::Close(AccessMode::Write))),
+        ] {
+            let shape = format!("{:?} ({:?})", event.kind, event.info());
+            watcher.ingest_notify_event_for_tests(Ok(event));
+            watcher.flush_for_tests();
+            let calls = heard.lock().unwrap().clone();
+            assert!(
+                calls.is_empty(),
+                "{shape} at an unchanged link keeps its watches: {calls:?}"
+            );
+        }
+        assert!(
+            log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a creation or a change in place at an unchanged link owes no full sync"
+        );
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            incremental.is_empty(),
+            "nor a sync path by path: {incremental:?}"
+        );
+
+        for event in [
+            at(EventKind::Modify(ModifyKind::Name(RenameMode::Any))),
+            at(EventKind::Modify(ModifyKind::Name(RenameMode::To))),
+            at(EventKind::Remove(RemoveKind::Other)).set_info("is: symlink"),
+            at(EventKind::Create(CreateKind::Folder)).set_info("root changed"),
+            at(EventKind::Any),
+        ] {
+            let shape = format!("{:?} ({:?}) at an unchanged link", event.kind, event.info());
+            watcher.ingest_notify_event_for_tests(Ok(event));
+            expect_one_full_sync(&watcher, &log, &shape);
+            let calls = std::mem::take(&mut *heard.lock().unwrap());
+            assert_eq!(calls, relink_of(&link), "{shape} watches the link again");
+        }
+        watcher.stop();
+    }
+
+    /// A reload of the project's scope drops the watches the per-directory
+    /// backends hold through a link, so it watches every followed link again
+    /// whatever the links read, though the edit to `.gitignore` that caused
+    /// it is only a change in place.
+    #[test]
+    fn symlink_scope_reload_watches_the_followed_links_again() {
+        use notify::event::{DataChange, ModifyKind};
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-symlink-scope-reload");
+        let outside = LinkTarget::new("scope-reload");
+        fs::write(outside.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let (heard, watch_calls) = heard_watch_calls();
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                watch_calls: Some(watch_calls),
+                ..quiet_options()
+            },
+            || Ok(()),
+        );
+        let root = w729_root(dir.path());
+        fs::write(dir.path().join(".gitignore"), "generated/\n").unwrap();
+        watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+            DataChange::Content,
+        )))
+        .add_path(root.join(".gitignore"))));
+        expect_one_full_sync(&watcher, &log, "an edit to the root .gitignore");
+        watcher.stop();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            relink_of(&root.join("ext")),
+            "the scope reload watches the followed link again"
+        );
+    }
+
+    /// A directory that arrives holding a link has its files found by the
+    /// full sync that follows the links, not handed on one by one, so it runs
+    /// that full sync even when the index follows no link in it: here a
+    /// dangling one.
+    #[test]
+    fn symlink_directory_arriving_with_a_link_the_index_does_not_follow_runs_a_full_sync() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-symlink-arrival-dangling");
+        let (watcher, log) = logging_watcher(dir.path(), quiet_options(), || Ok(()));
+        fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        fs::write(dir.path().join("pkg/a.ts"), "export const a = 1;\n").unwrap();
+        if !symlink_at(
+            &dir.path().join("pkg/missing"),
+            &dir.path().join("pkg/dangling"),
+            true,
+        ) {
+            watcher.stop();
+            return;
+        }
+        watcher
+            .ingest_notify_event_for_tests(Ok(Event::new(EventKind::Create(CreateKind::Folder))
+                .add_path(w729_root(dir.path()).join("pkg"))));
+        expect_one_full_sync(&watcher, &log, "a directory arriving with a dangling link");
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            incremental.is_empty(),
+            "its files are not handed on one by one: {incremental:?}"
+        );
+    }
+
+    /// A report naming a known directory makes the watcher walk it again, and
+    /// a link below it makes that walk a possible change to the links: notify
+    /// 9's FSEvents backend can report the directory's creation late, and
+    /// Windows reports a directory whose entries changed as modified. With
+    /// the links as they were, the watcher keeps their watches and syncs
+    /// nothing, and an edit behind the link syncs path by path.
+    #[test]
+    fn symlink_report_at_a_directory_holding_an_unchanged_link_runs_no_full_sync() {
+        use notify::event::{CreateKind, DataChange, ModifyKind};
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-symlink-known-dir");
+        let outside = LinkTarget::new("known-dir");
+        fs::write(outside.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.ts"), "export const a = 1;\n").unwrap();
+        if !symlink_at(&outside.0, &dir.path().join("src/ext"), true) {
+            return;
+        }
+        let (heard, watch_calls) = heard_watch_calls();
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                watch_calls: Some(watch_calls),
+                ..quiet_options()
+            },
+            || Ok(()),
+        );
+        let root = w729_root(dir.path());
+        for kind in [
+            EventKind::Create(CreateKind::Folder),
+            EventKind::Modify(ModifyKind::Any),
+        ] {
+            let shape = format!("{kind:?} at the directory holding the link");
+            watcher.ingest_notify_event_for_tests(Ok(Event::new(kind).add_path(root.join("src"))));
+            watcher.flush_for_tests();
+            let calls = heard.lock().unwrap().clone();
+            assert!(
+                calls.is_empty(),
+                "{shape} keeps the link's watches: {calls:?}"
+            );
+        }
+        assert!(
+            log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a report at a directory holding an unchanged link owes no full sync"
+        );
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            incremental.is_empty(),
+            "nor a sync path by path: {incremental:?}"
+        );
+
+        watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+            DataChange::Content,
+        )))
+        .add_path(root.join("src/ext/x.ts"))));
+        watcher.flush_for_tests();
+        let synced = wait_until(|| !log.incremental.lock().unwrap().is_empty());
+        watcher.stop();
+        assert!(synced, "the edit behind the link syncs");
+        assert_eq!(
+            *log.incremental.lock().unwrap(),
+            vec![vec!["src/ext/x.ts".to_string()]],
+            "the edit alone, path by path"
+        );
+        assert!(log.full.try_recv().is_err(), "the edit owes no full sync");
     }
 
     /// What notify's inotify backend reports when the file system mounted at
