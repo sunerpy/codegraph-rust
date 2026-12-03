@@ -944,3 +944,190 @@ fn debug_log_requests_is_transparent_passthrough() {
         );
     });
 }
+
+/// Serve the handlers `make` builds over streamable HTTP on an ephemeral
+/// loopback port, with the open host guard.
+async fn spawn_http_handler(
+    make: impl Fn() -> codegraph_mcp::rmcp_handler::CodeGraphHandler + Send + Sync + 'static,
+) -> (String, tokio_util::sync::CancellationToken) {
+    use rmcp::transport::streamable_http_server::StreamableHttpService;
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ct = tokio_util::sync::CancellationToken::new();
+    let config = codegraph_mcp::rmcp_handler::build_http_config(addr, HostGuard::AllowAny)
+        .with_cancellation_token(ct.child_token());
+    let service: StreamableHttpService<
+        codegraph_mcp::rmcp_handler::CodeGraphHandler,
+        LocalSessionManager,
+    > = StreamableHttpService::new(
+        move || Ok(make()),
+        std::sync::Arc::new(LocalSessionManager::default()),
+        config,
+    );
+    let router = axum::Router::new().nest_service("/mcp", service);
+    tokio::spawn({
+        let ct = ct.clone();
+        async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .await;
+        }
+    });
+    (format!("http://{addr}/mcp"), ct)
+}
+
+/// Counts the builds it is asked to start; each waits until the test ends.
+struct CountingInitializer {
+    starts: std::sync::atomic::AtomicUsize,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl codegraph_mcp::AutoInitializer for CountingInitializer {
+    fn install_replaced(&self) -> bool {
+        false
+    }
+
+    fn start(&self, _project: &std::path::Path) -> std::io::Result<codegraph_mcp::BuildWaiter> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let release = self.release.lock().unwrap().take();
+        Ok(Box::new(move || {
+            if let Some(release) = release {
+                let _ = release.recv();
+            }
+            codegraph_mcp::BuildExit::Failed {
+                detail: "the test ended".to_string(),
+            }
+        }))
+    }
+}
+
+/// `serve --http` never builds an index: a pinned and a global HTTP handler
+/// answer a call for an unindexed git repository root with the consent
+/// answer and create no index root, while a stdio handler with automatic
+/// initialization on starts a build for the same folder.
+#[test]
+fn http_handlers_never_build_an_index() {
+    let seq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = parity::TestProject::from_path(
+        std::env::temp_dir().join(format!("cg-mcp-http-auto-{}-{seq}", std::process::id())),
+    );
+    let project = root.path().to_path_buf();
+    std::fs::create_dir_all(project.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(project.join(".git/refs")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let call = |arguments: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "codegraph_status", "arguments": arguments }
+        })
+    };
+    rt().block_on(async {
+        let client = reqwest::Client::new();
+        let pinned = project.clone();
+        let (url, ct) = spawn_http_handler(move || {
+            codegraph_mcp::rmcp_handler::CodeGraphHandler::http_with_project_services(
+                pinned.clone(),
+                None,
+            )
+        })
+        .await;
+        let body: Value = post_json(&client, &url, call(json!({})))
+            .await
+            .json()
+            .await
+            .unwrap();
+        let text = body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.starts_with("No indexed project resolved.") && !text.contains("Automatic"),
+            "pinned: {body}"
+        );
+        ct.cancel();
+
+        let (url, ct) = spawn_http_handler(|| {
+            codegraph_mcp::rmcp_handler::CodeGraphHandler::new_with_project_services(None, None)
+        })
+        .await;
+        let arguments = json!({ "projectPath": project.to_str().unwrap() });
+        let body: Value = post_json(&client, &url, call(arguments))
+            .await
+            .json()
+            .await
+            .unwrap();
+        let text = body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            body["result"]["isError"] == json!(true)
+                && text.contains("No indexed project found for projectPath")
+                && !text.contains("Automatic"),
+            "global: {body}"
+        );
+        ct.cancel();
+    });
+    assert!(
+        !project.join(".codegraph").exists(),
+        "HTTP created an index root"
+    );
+
+    // The folder qualifies: a stdio handler with automatic initialization
+    // starts a build there.
+    let (release, released) = std::sync::mpsc::channel();
+    let initializer = std::sync::Arc::new(CountingInitializer {
+        starts: std::sync::atomic::AtomicUsize::new(0),
+        release: std::sync::Mutex::new(Some(released)),
+    });
+    let auto_init = codegraph_mcp::AutoInit {
+        policy: Some(codegraph_mcp::AutoInitPolicy {
+            launch_root: project.clone(),
+            wait: Duration::ZERO,
+        }),
+        initializer: initializer.clone(),
+    };
+    let text = rt().block_on(async {
+        use rmcp::ServiceExt;
+        let handler = codegraph_mcp::rmcp_handler::CodeGraphHandler::serve_with_roots_and_auto_init(
+            Some(project.clone()),
+            Some(project.clone()),
+            None,
+            auto_init,
+        );
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            if let Ok(running) = handler.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let client = rmcp::model::ClientConfig::default()
+            .serve(client_io)
+            .await
+            .unwrap();
+        let params = rmcp::model::CallToolRequestParams::new("codegraph_status".to_string());
+        let result = client.call_tool(params).await.unwrap();
+        let _ = client.cancel().await;
+        let _ = server.await;
+        result
+            .content
+            .first()
+            .and_then(|content| content.as_text().map(|text| text.text.clone()))
+            .unwrap_or_default()
+    });
+    drop(release);
+    assert!(
+        text.starts_with("CodeGraph is building the index for "),
+        "{text}"
+    );
+    assert_eq!(
+        initializer.starts.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}

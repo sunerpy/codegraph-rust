@@ -1,0 +1,2259 @@
+//! Opt-in automatic initialization of a stdio session's launch folder
+//! (sunerpy/codegraph-rust#269, option B).
+//!
+//! It is off unless the stdio front end hands the session an
+//! [`AutoInitPolicy`], which it does when the user set
+//! `CODEGRAPH_MCP_AUTO_INIT=1` in the MCP host's server configuration. This
+//! crate never reads that variable, so a daemon's sessions, `serve --http` and
+//! the hand-rolled server never build an index. A tool call that finds no
+//! index builds one for the folder the session started in, `L`, and for no
+//! other folder, when all of these hold:
+//!
+//! - the call has no `projectPath` and the default project is `L`, or its
+//!   `projectPath` names `L` itself (the same physical directory);
+//! - a client that declared roots finished reporting them, `L` is one of them,
+//!   and none it reported was an indexed root the session adopted instead;
+//! - the session serves no other indexed project and found no indexed
+//!   sub-project below its root;
+//! - `L` is not a folder no index may be built in
+//!   ([`root_guard::indexable_root_refusal`]);
+//! - `L` is the root of a main git checkout ([`git_root_refusal`]);
+//! - its index namespace is plainly missing, and no other process holds it;
+//! - the installation the session runs from was not replaced;
+//! - this session has not built or failed to build it before.
+//!
+//! Otherwise the not-indexed answer says why before its consent sentence. The
+//! build runs in a detached `codegraph init` process that the CLI starts
+//! ([`AutoInitializer`]); a thread waits for it and feeds the outcome to a
+//! watch channel. The call that started it waits for that outcome up to the
+//! policy's wait, and every other call answers at once.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use codegraph_core::IndexPaths;
+use codegraph_core::display::escape_path;
+use codegraph_core::root_guard::{self, Refused, RootRefusal};
+use codegraph_store::{ExtractionStatus, IndexLease, IndexLeaseError, Store};
+use tokio::sync::watch;
+
+use crate::roots::Guard;
+
+/// The automatic initialization a stdio session's host turned on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoInitPolicy {
+    /// The folder the session started in (`--path`, or the current
+    /// directory), made absolute: the only folder a build may run for.
+    pub launch_root: PathBuf,
+    /// How long the call that starts a build waits for it before it answers
+    /// that the build is running. The tool timeout less one second bounds it.
+    pub wait: Duration,
+}
+
+/// How a build an [`AutoInitializer`] started ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildExit {
+    /// The build exited successfully.
+    Succeeded,
+    /// Another process held or was creating the index namespace, so the
+    /// build stepped aside. Nothing is remembered: a later call checks again.
+    Busy,
+    /// Any other end. `detail` says how, as in `exit status 1`.
+    Failed {
+        /// How the build ended.
+        detail: String,
+    },
+}
+
+/// Blocks until a build that was started exits, and says how it ended.
+pub type BuildWaiter = Box<dyn FnOnce() -> BuildExit + Send + 'static>;
+
+/// Builds an index for automatic initialization. The indexing pipeline lives
+/// in the CLI binary, and `codegraph-daemon` depends on this crate, so the CLI
+/// supplies the implementation, as it supplies a
+/// [`crate::ProjectServiceStarter`].
+pub trait AutoInitializer: Send + Sync + 'static {
+    /// Whether the installation this session runs from was replaced since the
+    /// session started. A build would then run a release this session may not
+    /// be able to read.
+    fn install_replaced(&self) -> bool;
+
+    /// Start building the index of `project`, the canonical launch folder, in
+    /// a detached process, and return what waits for that process.
+    fn start(&self, project: &Path) -> io::Result<BuildWaiter>;
+}
+
+/// Automatic initialization for one stdio session: what builds the index, and
+/// the policy when the host turned the feature on. Without a policy the
+/// initializer is never called.
+#[derive(Clone)]
+pub struct AutoInit {
+    /// The policy, when the host turned automatic initialization on.
+    pub policy: Option<AutoInitPolicy>,
+    /// What starts a build.
+    pub initializer: Arc<dyn AutoInitializer>,
+}
+
+impl std::fmt::Debug for AutoInit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AutoInit")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How long a call waits, once per session, for a client that declared roots
+/// to finish reporting them.
+pub(crate) const ROOTS_WAIT: Duration = Duration::from_secs(3);
+
+/// The most of `HEAD` the git-root check reads.
+const HEAD_MAX_BYTES: u64 = 256;
+
+/// How long the namespace check waits for a shared lease on the index lock:
+/// the bound `codegraph status` uses to tell a running build from one that
+/// ended.
+const LEASE_PROBE: Duration = Duration::from_millis(100);
+
+/// How a message shows `path`: its control characters escaped, and on Windows
+/// without the `\\?\` prefix a canonical drive path carries.
+pub(crate) fn shown(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut components = path.components();
+        if let Some(Component::Prefix(prefix)) = components.next()
+            && let Prefix::VerbatimDisk(drive) = prefix.kind()
+        {
+            let mut plain = PathBuf::from(format!("{}:\\", char::from(drive)));
+            plain.extend(components.filter(|part| matches!(part, Component::Normal(_))));
+            return escape_path(&plain).into_owned();
+        }
+    }
+    escape_path(path).into_owned()
+}
+
+/// Whether `left` and `right` name the same physical directory, by the
+/// identity an index is keyed by ([`IndexPaths::project_identity`]): a link,
+/// a case-insensitive spelling or an 8.3 short name of a directory is that
+/// directory. A path that cannot be resolved names none.
+pub(crate) fn same_directory(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (
+        IndexPaths::resolve(left, None),
+        IndexPaths::resolve(right, None),
+    ) {
+        (Ok(left), Ok(right)) => left.project_identity() == right.project_identity(),
+        _ => false,
+    }
+}
+
+/// The sentence a not-indexed answer says before its consent sentence when
+/// automatic initialization did not run for the call.
+pub(crate) fn did_not_run(reason: &str) -> String {
+    format!("Automatic initialization did not run: {reason}.")
+}
+
+/// The answer while a build this session started runs.
+pub(crate) fn building_message(project: &Path, started: Instant) -> String {
+    format!(
+        "CodeGraph is building the index for {} because automatic initialization is on (CODEGRAPH_MCP_AUTO_INIT=1). It started {} s ago. Retry this call shortly; codegraph_status reports when it is ready.",
+        shown(project),
+        started.elapsed().as_secs()
+    )
+}
+
+/// The answer while another process holds the namespace, as a build does.
+pub(crate) fn busy_message(project: &Path) -> String {
+    format!(
+        "Another process is building or changing the CodeGraph index for {} now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.",
+        shown(project)
+    )
+}
+
+/// The sentence, said before the consent sentence, after a build this
+/// session started failed.
+pub(crate) fn failed_note(project: &Path, detail: &str) -> String {
+    format!(
+        "Automatic initialization of {} did not finish ({detail}); it is not retried in this session.",
+        shown(project)
+    )
+}
+
+/// Why no index is built in the folder `refused` names, for [`did_not_run`].
+pub(crate) fn root_refusal_reason(refused: &Refused) -> String {
+    let mut folder = shown(&refused.spelled);
+    if let Some(resolved) = &refused.resolved {
+        folder.push_str(&format!(" (resolves to {})", shown(resolved)));
+    }
+    let what = match refused.kind {
+        RootRefusal::FilesystemRoot => "is a filesystem root",
+        RootRefusal::HomeDirectory => "is the home directory",
+        RootRefusal::HomeAncestor => "contains the home directory",
+        RootRefusal::WslDriveRoot => "is a Windows drive as WSL mounts it",
+        RootRefusal::SensitiveSystem => "is a system folder",
+        RootRefusal::SensitiveHome => "is or is inside a credential folder of the home directory",
+        RootRefusal::NetworkPath => "is a network or device path",
+    };
+    format!("{folder} {what}")
+}
+
+/// What an entry the git-root check looks at is, never what a link names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    Missing,
+    Directory,
+    File,
+    /// A symbolic link, or on Windows any reparse point (a junction too).
+    Link,
+    Other,
+}
+
+/// The file system as the git-root check sees it, so a test can record every
+/// call the check makes.
+pub(crate) trait GitFs {
+    /// What the entry at `path` is, from `fs::symlink_metadata`.
+    fn entry(&self, path: &Path) -> io::Result<EntryKind>;
+    /// The regular file at `path`, never through a link, if it holds at most
+    /// `max_bytes` bytes.
+    fn read(&self, path: &Path, max_bytes: u64) -> io::Result<Vec<u8>>;
+}
+
+/// The real file system.
+pub(crate) struct RealGitFs;
+
+impl GitFs for RealGitFs {
+    fn entry(&self, path: &Path) -> io::Result<EntryKind> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(EntryKind::Missing);
+            }
+            Err(error) => return Err(error),
+        };
+        let kind = metadata.file_type();
+        Ok(if kind.is_symlink() || is_reparse_point(&metadata) {
+            EntryKind::Link
+        } else if kind.is_dir() {
+            EntryKind::Directory
+        } else if kind.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        })
+    }
+
+    fn read(&self, path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+        codegraph_core::source_file::read_regular_file_nofollow(path, max_bytes)
+    }
+}
+
+/// Whether Windows marks the entry a reparse point, which
+/// `FileType::is_symlink` misses for a junction.
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Why `project` is not the root of a main git checkout, or `None` when it is:
+/// `project/.git` is a real directory (not a link or a reparse point) with no
+/// `commondir` entry, real `objects` and `refs` directories, and a regular
+/// `HEAD` file that names a branch under `refs/` or a 40- or 64-digit object
+/// id.
+///
+/// It looks only at those fixed names below `project/.git`, each through a
+/// directory the step before showed to be real, so nothing leads it out of
+/// `project`; it reads one file, at most 256 bytes of `HEAD`, writes nothing,
+/// runs no git and never walks up. A gitfile (a linked worktree's, a
+/// submodule's, a `--separate-git-dir` checkout's) is refused before anything
+/// reads it or what it names: reading the target could reach a network share
+/// or hang on a stalled mount. A subdirectory of a checkout, a bare
+/// repository and a linked `.git` are refused too.
+pub(crate) fn git_root_refusal(project: &Path, fs: &dyn GitFs) -> Option<String> {
+    let git = project.join(".git");
+    match fs.entry(&git) {
+        Ok(EntryKind::Directory) => {}
+        Ok(EntryKind::Missing) => {
+            return Some(format!(
+                "{} is not the root of a git checkout (it has no .git directory)",
+                shown(project)
+            ));
+        }
+        Ok(EntryKind::File) => {
+            return Some(format!(
+                "{} is a .git file, as in a linked worktree or a submodule, not the .git directory of a main checkout",
+                shown(&git)
+            ));
+        }
+        Ok(EntryKind::Link) => return Some(format!("{} is a link", shown(&git))),
+        Ok(EntryKind::Other) => return Some(format!("{} is not a directory", shown(&git))),
+        Err(error) => return Some(cannot_inspect(&git, &error)),
+    }
+    // A linked worktree's administrative directory has `commondir`; the `.git`
+    // of a main checkout never has one, and it is not followed.
+    let commondir = git.join("commondir");
+    match fs.entry(&commondir) {
+        Ok(EntryKind::Missing) => {}
+        Ok(_) => {
+            return Some(format!(
+                "{} has a commondir entry, which only a linked worktree's git directory has",
+                shown(&git)
+            ));
+        }
+        Err(error) => return Some(cannot_inspect(&commondir, &error)),
+    }
+    for name in ["objects", "refs"] {
+        let dir = git.join(name);
+        match fs.entry(&dir) {
+            Ok(EntryKind::Directory) => {}
+            Ok(EntryKind::Missing) => {
+                return Some(format!("{} has no {name} directory", shown(&git)));
+            }
+            Ok(_) => return Some(format!("{} is not a directory", shown(&dir))),
+            Err(error) => return Some(cannot_inspect(&dir, &error)),
+        }
+    }
+    let head = git.join("HEAD");
+    match fs.entry(&head) {
+        Ok(EntryKind::File) => {}
+        Ok(EntryKind::Missing) => return Some(format!("{} has no HEAD file", shown(&git))),
+        Ok(_) => return Some(format!("{} is not a regular file", shown(&head))),
+        Err(error) => return Some(cannot_inspect(&head, &error)),
+    }
+    match fs.read(&head, HEAD_MAX_BYTES) {
+        Ok(bytes) if is_valid_head(&bytes) => None,
+        Ok(_) => Some(format!(
+            "{} names neither a branch nor a commit",
+            shown(&head)
+        )),
+        Err(error) => Some(format!("cannot read {}: {error}", shown(&head))),
+    }
+}
+
+fn cannot_inspect(path: &Path, error: &io::Error) -> String {
+    format!("cannot inspect {}: {error}", shown(path))
+}
+
+/// Whether `head` is what a `HEAD` file holds: `ref:`, optional blanks and a
+/// name under `refs/`, or an object id of 40 or 64 hex digits, each followed
+/// by nothing but white space.
+pub(crate) fn is_valid_head(head: &[u8]) -> bool {
+    if let Some(target) = head.strip_prefix(b"ref:") {
+        let target = target.trim_ascii();
+        return target
+            .strip_prefix(b"refs/")
+            .is_some_and(|name| !name.is_empty() && !name.iter().any(u8::is_ascii_whitespace));
+    }
+    let digits = head
+        .iter()
+        .take_while(|byte| byte.is_ascii_hexdigit())
+        .count();
+    (digits == 40 || digits == 64) && head[digits..].iter().all(u8::is_ascii_whitespace)
+}
+
+/// What the namespace check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Namespace {
+    /// No state, no database and nobody holding the lock: a build may start.
+    Missing,
+    /// Another process holds the namespace's lock exclusively, as a build or
+    /// an uninit does; a later call checks again.
+    Busy,
+    /// Anything else, and why no build starts.
+    Refused(String),
+}
+
+/// Whether the index namespace `paths` names is plainly missing. A database
+/// file or sidecar without state is refused, as `codegraph sync` refuses it,
+/// and so is the tombstone `codegraph uninit --force` leaves and every state
+/// but missing, each with the state's own words. A missing or building
+/// namespace whose lock another process holds is [`Namespace::Busy`]. Reads
+/// the state slots and probes the lock without creating anything.
+pub(crate) fn namespace_check(paths: &IndexPaths) -> Namespace {
+    let root = paths.current_root();
+    let db = paths.current_db();
+    let mut artifacts = vec![db.clone()];
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db.clone().into_os_string();
+        sidecar.push(suffix);
+        artifacts.push(PathBuf::from(sidecar));
+    }
+    for artifact in &artifacts {
+        match fs::symlink_metadata(artifact) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Namespace::Refused(cannot_inspect(artifact, &error)),
+            Ok(_) => {
+                return Namespace::Refused(format!(
+                    "{} is a database file without a complete index",
+                    shown(artifact)
+                ));
+            }
+        }
+    }
+    let tombstone = paths.tombstone();
+    match fs::symlink_metadata(&tombstone) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Namespace::Refused(cannot_inspect(&tombstone, &error)),
+        Ok(_) => {
+            return Namespace::Refused(format!(
+                "the index in {} was removed with `codegraph uninit --force`",
+                shown(root)
+            ));
+        }
+    }
+    let lock_unusable = |error: IndexLeaseError| {
+        Namespace::Refused(format!(
+            "the index lock in {} cannot be used: {error}",
+            shown(root)
+        ))
+    };
+    match Store::extraction_status(paths) {
+        ExtractionStatus::Missing => match held_by_another_process(paths) {
+            Ok(true) => Namespace::Busy,
+            Ok(false) => Namespace::Missing,
+            Err(error) => lock_unusable(error),
+        },
+        ExtractionStatus::Building { .. } => match held_by_another_process(paths) {
+            Ok(true) => Namespace::Busy,
+            Ok(false) => Namespace::Refused(format!(
+                "a build of the index in {} did not finish",
+                shown(root)
+            )),
+            Err(error) => lock_unusable(error),
+        },
+        ExtractionStatus::Uninitialized => Namespace::Refused(format!(
+            "the index in {} was removed with `codegraph uninit --force`",
+            shown(root)
+        )),
+        ExtractionStatus::Current => Namespace::Refused(format!(
+            "the index state in {} is current, but its database is missing",
+            shown(root)
+        )),
+        status => Namespace::Refused(format!("the index in {} is {status}", shown(root))),
+    }
+}
+
+/// Whether another process holds the namespace's lock exclusively now: a
+/// shared lease is not granted within [`LEASE_PROBE`]. A root that does not
+/// exist yet, or has no lock yet, is held by nobody.
+fn held_by_another_process(paths: &IndexPaths) -> Result<bool, IndexLeaseError> {
+    match fs::symlink_metadata(paths.current_root()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        _ => {}
+    }
+    match IndexLease::acquire_shared_existing(paths, Instant::now() + LEASE_PROBE, || false) {
+        Ok(_lease) => Ok(false),
+        Err(IndexLeaseError::TimedOut { .. }) => Ok(true),
+        Err(IndexLeaseError::LockNotFound { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// How a build ended, as the session judged it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Finished {
+    /// The build exited successfully and the index is current.
+    Built,
+    /// Another process held the namespace; nothing was built.
+    Busy,
+    /// The build failed; `detail` says how.
+    Failed(String),
+}
+
+/// What this session's automatic initialization has done.
+#[derive(Debug)]
+enum Attempt {
+    /// Nothing yet, or the last build stepped aside for another process.
+    None,
+    /// A build this session started is running.
+    Running { project: PathBuf, started: Instant },
+    /// A build this session started published the index.
+    Built { project: PathBuf },
+    /// A build this session started failed; it is not retried.
+    Failed { project: PathBuf, detail: String },
+}
+
+/// The session's roots exchange as one call found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RootsSeen {
+    /// Nothing to wait for: the client declared no roots, the session did not
+    /// ask for them, or the call came without a handshake (a stateless
+    /// request).
+    Settled,
+    /// The client reported these folders.
+    Reported(Vec<PathBuf>),
+    /// The client did not finish reporting its roots in [`ROOTS_WAIT`].
+    Unanswered,
+    /// The request for the client's roots failed.
+    Failed,
+}
+
+impl RootsSeen {
+    /// Why the roots do not allow a build in `launch`, if they do not.
+    fn refusal(&self, launch: &Path) -> Option<String> {
+        match self {
+            Self::Settled => None,
+            Self::Reported(roots) if roots.iter().any(|root| same_directory(root, launch)) => None,
+            Self::Reported(roots) if roots.is_empty() => {
+                Some("the client reported no workspace roots".to_string())
+            }
+            Self::Reported(_) => Some(format!(
+                "the workspace roots the client reported do not include {}",
+                shown(launch)
+            )),
+            Self::Unanswered => Some(format!(
+                "the client did not report its workspace roots within {} s",
+                ROOTS_WAIT.as_secs()
+            )),
+            Self::Failed => {
+                Some("the client did not answer the request for its workspace roots".to_string())
+            }
+        }
+    }
+}
+
+/// What a tool call that found no index brings to the decision.
+#[derive(Debug, Clone)]
+pub(crate) struct CallFacts {
+    /// The folder the call is about: the candidate its `projectPath` names,
+    /// or the default project.
+    pub(crate) target: Option<PathBuf>,
+    /// Whether the call named a `projectPath`.
+    pub(crate) explicit: bool,
+    /// The roots exchange, after the call waited for it.
+    pub(crate) roots: RootsSeen,
+    /// The default project, when it is an indexed one.
+    pub(crate) indexed_default: Option<PathBuf>,
+    /// The folder the search for indexed sub-projects started from.
+    pub(crate) search_from: Option<PathBuf>,
+    /// The indexed sub-projects that search found.
+    pub(crate) candidates: Vec<PathBuf>,
+}
+
+/// What a call that found no index gets from automatic initialization.
+#[derive(Debug)]
+pub(crate) enum Admission {
+    /// The answer stays as it is.
+    Unchanged,
+    /// The not-indexed answer, with this sentence before its consent sentence.
+    Note(String),
+    /// This answer instead of the not-indexed one.
+    Answer(String),
+    /// The call started a build of `project` at `started`; `finished`
+    /// carries how it ends.
+    Started {
+        project: PathBuf,
+        started: Instant,
+        finished: watch::Receiver<Option<Finished>>,
+    },
+}
+
+/// One stdio session's automatic initialization.
+pub(crate) struct AutoInitSession {
+    policy: AutoInitPolicy,
+    initializer: Arc<dyn AutoInitializer>,
+    /// Held while a call decides and starts a build, so the calls of a
+    /// session start one build at most.
+    attempt: Mutex<Attempt>,
+    /// When calls stop waiting for the client's roots: set by the first call
+    /// that waits, so a client that never answers costs the session one wait.
+    roots_deadline: OnceLock<Instant>,
+    /// Whether a failure to start live services for the built index was
+    /// reported on stderr already.
+    services_failure_reported: AtomicBool,
+}
+
+impl AutoInitSession {
+    pub(crate) fn new(policy: AutoInitPolicy, initializer: Arc<dyn AutoInitializer>) -> Arc<Self> {
+        Arc::new(Self {
+            policy,
+            initializer,
+            attempt: Mutex::new(Attempt::None),
+            roots_deadline: OnceLock::new(),
+            services_failure_reported: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn policy(&self) -> &AutoInitPolicy {
+        &self.policy
+    }
+
+    pub(crate) fn roots_deadline(&self) -> Instant {
+        *self
+            .roots_deadline
+            .get_or_init(|| Instant::now() + ROOTS_WAIT)
+    }
+
+    fn attempt(&self) -> std::sync::MutexGuard<'_, Attempt> {
+        self.attempt.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The project a build this session started is building, and when it
+    /// started, while it runs.
+    pub(crate) fn running(&self) -> Option<(PathBuf, Instant)> {
+        match &*self.attempt() {
+            Attempt::Running { project, started } => Some((project.clone(), *started)),
+            _ => None,
+        }
+    }
+
+    /// The project a build this session started built.
+    pub(crate) fn built(&self) -> Option<PathBuf> {
+        match &*self.attempt() {
+            Attempt::Built { project } => Some(project.clone()),
+            _ => None,
+        }
+    }
+
+    /// Say once on stderr that live services for the built index did not
+    /// start; the calls keep their answers.
+    pub(crate) fn report_services_failure(&self, project: &Path, error: &anyhow::Error) {
+        if !self.services_failure_reported.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[CodeGraph MCP] Live synchronization for the index automatic initialization built in {} did not start: {error:#}",
+                shown(project)
+            );
+        }
+    }
+
+    /// Decide what the call `call`, which found no index, gets, and start
+    /// the build when everything allows it.
+    pub(crate) fn admit(self: &Arc<Self>, call: &CallFacts) -> Admission {
+        self.admit_with(call, root_guard::indexable_root_refusal, &RealGitFs)
+    }
+
+    /// [`Self::admit`] with the root guard and the file system the git-root
+    /// check uses given, so a test can refuse a folder or record every read.
+    pub(crate) fn admit_with(
+        self: &Arc<Self>,
+        call: &CallFacts,
+        guard: Guard,
+        git: &dyn GitFs,
+    ) -> Admission {
+        let launch = &self.policy.launch_root;
+        // Asked before anything is read there: a network path is not touched.
+        if let Some(refused) = guard(launch) {
+            return Admission::Note(did_not_run(&root_refusal_reason(&refused)));
+        }
+        let Some(target) = &call.target else {
+            return Admission::Note(did_not_run(&format!(
+                "this session has no default project, and it runs only for the folder the session started in, {}",
+                shown(launch)
+            )));
+        };
+        if !same_directory(target, launch) {
+            return Admission::Note(did_not_run(&format!(
+                "it runs only for the folder this session started in, {}",
+                shown(launch)
+            )));
+        }
+        let mut attempt = self.attempt();
+        match &*attempt {
+            Attempt::None => {}
+            Attempt::Running { project, started } => {
+                return Admission::Answer(building_message(project, *started));
+            }
+            Attempt::Built { project } => {
+                return Admission::Note(did_not_run(&format!(
+                    "this session built the index of {} once and does not build it again",
+                    shown(project)
+                )));
+            }
+            Attempt::Failed { project, detail } => {
+                return Admission::Note(failed_note(project, detail));
+            }
+        }
+        if let Some(reason) = call.roots.refusal(launch) {
+            return Admission::Note(did_not_run(&reason));
+        }
+        if let Some(default) = &call.indexed_default {
+            return Admission::Note(did_not_run(&format!(
+                "this session already serves the indexed project {}",
+                shown(default)
+            )));
+        }
+        if !call.candidates.is_empty() {
+            // Without `projectPath` the answer lists them, and that stays
+            // the answer.
+            if !call.explicit {
+                return Admission::Unchanged;
+            }
+            return Admission::Note(did_not_run(&format!(
+                "indexed sub-projects were found below {}: {}",
+                shown(launch),
+                crate::roots::format_subproject_candidates(
+                    call.search_from.as_deref(),
+                    &call.candidates
+                )
+            )));
+        }
+        let codegraph_dir = std::env::var("CODEGRAPH_DIR").ok();
+        let paths = match IndexPaths::resolve(launch, codegraph_dir.as_deref()) {
+            Ok(paths) => paths,
+            Err(error) => {
+                return Admission::Note(did_not_run(&format!(
+                    "the index location of {} cannot be resolved: {error}",
+                    shown(launch)
+                )));
+            }
+        };
+        let project = paths.project();
+        if let Some(refused) = guard(project) {
+            return Admission::Note(did_not_run(&root_refusal_reason(&refused)));
+        }
+        if let Some(reason) = git_root_refusal(project, git) {
+            return Admission::Note(did_not_run(&reason));
+        }
+        match namespace_check(&paths) {
+            Namespace::Missing => {}
+            Namespace::Busy => return Admission::Answer(busy_message(project)),
+            Namespace::Refused(reason) => return Admission::Note(did_not_run(&reason)),
+        }
+        if self.initializer.install_replaced() {
+            return Admission::Note(did_not_run(
+                "the CodeGraph installation this session runs from was replaced after the session started",
+            ));
+        }
+        self.start(&mut attempt, paths)
+    }
+}
+
+impl AutoInitSession {
+    /// Start the build of the namespace `paths` names, with the attempt held,
+    /// and a thread that waits for it.
+    fn start(self: &Arc<Self>, attempt: &mut Attempt, paths: IndexPaths) -> Admission {
+        let project = paths.project().to_path_buf();
+        let waiter = match self.initializer.start(&project) {
+            Ok(waiter) => waiter,
+            Err(error) => {
+                let detail = format!("it could not be started: {error}");
+                eprintln!(
+                    "[CodeGraph MCP] Automatic initialization of {} did not start: {error}; it is not retried in this session.",
+                    shown(&project)
+                );
+                let note = failed_note(&project, &detail);
+                *attempt = Attempt::Failed { project, detail };
+                return Admission::Note(note);
+            }
+        };
+        let started = Instant::now();
+        eprintln!(
+            "[CodeGraph MCP] Automatic initialization: building the index for {} in a background `codegraph init`.",
+            shown(&project)
+        );
+        let (sender, finished) = watch::channel(None);
+        let session = Arc::clone(self);
+        let waiting = std::thread::Builder::new()
+            .name("codegraph-auto-init".to_string())
+            .spawn(move || {
+                let exit = waiter();
+                let finished = session.finish(&paths, exit);
+                sender.send_replace(Some(finished));
+            });
+        if let Err(error) = waiting {
+            // The build runs on, but nothing here can learn how it ends.
+            let detail = format!("its exit could not be awaited: {error}");
+            let note = failed_note(&project, &detail);
+            *attempt = Attempt::Failed { project, detail };
+            return Admission::Note(note);
+        }
+        *attempt = Attempt::Running {
+            project: project.clone(),
+            started,
+        };
+        Admission::Started {
+            project,
+            started,
+            finished,
+        }
+    }
+
+    /// Judge how the build of `paths` ended and record it: only a build that
+    /// exited successfully and left the index current built it.
+    fn finish(&self, paths: &IndexPaths, exit: BuildExit) -> Finished {
+        let project = paths.project().to_path_buf();
+        let finished = match exit {
+            BuildExit::Succeeded => match Store::extraction_status(paths) {
+                ExtractionStatus::Current => Finished::Built,
+                status => Finished::Failed(format!("exit status 0, but the index is {status}")),
+            },
+            BuildExit::Busy => Finished::Busy,
+            BuildExit::Failed { detail } => Finished::Failed(detail),
+        };
+        match &finished {
+            Finished::Built => eprintln!(
+                "[CodeGraph MCP] Automatic initialization built the index for {}.",
+                shown(&project)
+            ),
+            Finished::Busy => eprintln!(
+                "[CodeGraph MCP] Automatic initialization stepped aside: another process holds the index of {}.",
+                shown(&project)
+            ),
+            Finished::Failed(detail) => eprintln!(
+                "[CodeGraph MCP] Automatic initialization of {} did not finish ({detail}); it is not retried in this session.",
+                shown(&project)
+            ),
+        }
+        *self.attempt() = match &finished {
+            Finished::Built => Attempt::Built { project },
+            Finished::Busy => Attempt::None,
+            Finished::Failed(detail) => Attempt::Failed {
+                project,
+                detail: detail.clone(),
+            },
+        };
+        finished
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! Fixtures shared by the tests of automatic initialization.
+
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{EntryKind, GitFs, RealGitFs};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// A temporary directory, removed on drop.
+    pub(crate) struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub(crate) fn new(tag: &str) -> Self {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cg-mcp-autoinit-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What `git init` leaves in a main checkout's `.git` that the root check
+    /// reads: `HEAD` naming a branch, `objects/` and `refs/`.
+    pub(crate) fn synthetic_git_dir(git: &Path) {
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    /// `dir`, created, as the root of a synthetic main checkout.
+    pub(crate) fn git_root(dir: &Path) -> PathBuf {
+        synthetic_git_dir(&dir.join(".git"));
+        dir.to_path_buf()
+    }
+
+    /// One call the git-root check made.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Access {
+        Entry(PathBuf),
+        Read(PathBuf),
+    }
+
+    /// The real file system, recording every call made through it.
+    #[derive(Default)]
+    pub(crate) struct Recorder {
+        pub(crate) calls: RefCell<Vec<Access>>,
+    }
+
+    impl Recorder {
+        pub(crate) fn calls(&self) -> Vec<Access> {
+            self.calls.borrow().clone()
+        }
+
+        pub(crate) fn reads(&self) -> Vec<PathBuf> {
+            self.calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    Access::Read(path) => Some(path),
+                    Access::Entry(_) => None,
+                })
+                .collect()
+        }
+    }
+
+    impl GitFs for Recorder {
+        fn entry(&self, path: &Path) -> std::io::Result<EntryKind> {
+            self.calls
+                .borrow_mut()
+                .push(Access::Entry(path.to_path_buf()));
+            RealGitFs.entry(path)
+        }
+
+        fn read(&self, path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+            self.calls
+                .borrow_mut()
+                .push(Access::Read(path.to_path_buf()));
+            RealGitFs.read(path, max_bytes)
+        }
+    }
+}
+
+#[cfg(test)]
+mod git_root_tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::test_support::{Access, Recorder, TempDir, git_root};
+    use super::{git_root_refusal, is_valid_head};
+
+    fn refusal(project: &Path) -> (Option<String>, Recorder) {
+        let recorder = Recorder::default();
+        let refusal = git_root_refusal(project, &recorder);
+        (refusal, recorder)
+    }
+
+    #[test]
+    fn a_main_checkout_root_passes_reading_only_its_head() {
+        let dir = TempDir::new("git-ok");
+        let project = git_root(dir.path());
+        let (refused, recorder) = refusal(&project);
+        assert_eq!(refused, None);
+        let git = project.join(".git");
+        assert_eq!(
+            recorder.calls(),
+            vec![
+                Access::Entry(git.clone()),
+                Access::Entry(git.join("commondir")),
+                Access::Entry(git.join("objects")),
+                Access::Entry(git.join("refs")),
+                Access::Entry(git.join("HEAD")),
+                Access::Read(git.join("HEAD")),
+            ],
+            "only fixed names below .git, and one read"
+        );
+        for head in [
+            "ref: refs/heads/main".to_string(),
+            "ref:refs/heads/feature/x\n".to_string(),
+            format!("{}\n", "a".repeat(40)),
+            format!("{}\n", "0123456789abcdef".repeat(4)),
+        ] {
+            fs::write(project.join(".git/HEAD"), &head).unwrap();
+            assert_eq!(refusal(&project).0, None, "HEAD {head:?}");
+        }
+    }
+
+    #[test]
+    fn a_head_that_names_neither_a_branch_nor_a_commit_is_refused() {
+        let dir = TempDir::new("git-head");
+        let project = git_root(dir.path());
+        let long = format!("ref: refs/heads/{}\n", "b".repeat(300));
+        for head in [
+            "",
+            "\n",
+            "garbage\n",
+            "ref:",
+            "ref: ",
+            "ref: refs/",
+            "ref: heads/main\n",
+            "ref: refs/heads/a b\n",
+            &"a".repeat(39),
+            &format!("{}x", "a".repeat(40)),
+            &"c".repeat(41),
+            &long,
+        ] {
+            fs::write(project.join(".git/HEAD"), head).unwrap();
+            let (refused, _) = refusal(&project);
+            assert!(refused.is_some(), "HEAD {head:?} passed");
+        }
+        // Refused for its size: no more than 256 bytes of HEAD are read.
+        assert!(is_valid_head(long.as_bytes()));
+        fs::write(project.join(".git/HEAD"), &long).unwrap();
+        assert!(refusal(&project).0.unwrap().starts_with("cannot read"));
+        fs::remove_file(project.join(".git/HEAD")).unwrap();
+        let (refused, recorder) = refusal(&project);
+        assert!(refused.unwrap().contains("has no HEAD file"));
+        assert!(recorder.reads().is_empty(), "a missing HEAD is not read");
+    }
+
+    #[test]
+    fn head_contents_follow_what_git_writes() {
+        assert!(is_valid_head(b"ref: refs/heads/main\n"));
+        assert!(is_valid_head(b"ref:\trefs/heads/main"));
+        assert!(is_valid_head(format!("{}\n", "f".repeat(64)).as_bytes()));
+        assert!(!is_valid_head(b"refs/heads/main\n"));
+        assert!(!is_valid_head(format!("{}\n", "f".repeat(63)).as_bytes()));
+        assert!(!is_valid_head(format!("{} x\n", "f".repeat(40)).as_bytes()));
+    }
+
+    #[test]
+    fn a_git_directory_with_commondir_is_refused_unread() {
+        let dir = TempDir::new("git-commondir");
+        let project = git_root(dir.path());
+        fs::write(project.join(".git/commondir"), "../..\n").unwrap();
+        let (refused, recorder) = refusal(&project);
+        assert!(refused.unwrap().contains("commondir"));
+        assert!(
+            recorder.reads().is_empty(),
+            "commondir is not followed or read"
+        );
+        fs::remove_file(project.join(".git/commondir")).unwrap();
+        fs::create_dir(project.join(".git/commondir")).unwrap();
+        assert!(refusal(&project).0.unwrap().contains("commondir"));
+    }
+
+    #[test]
+    fn objects_and_refs_must_be_real_directories() {
+        for name in ["objects", "refs"] {
+            let dir = TempDir::new("git-dirs");
+            let project = git_root(dir.path());
+            let entry = project.join(".git").join(name);
+            fs::remove_dir(&entry).unwrap();
+            let (refused, recorder) = refusal(&project);
+            assert!(refused.unwrap().contains(&format!("no {name} directory")));
+            assert!(recorder.reads().is_empty());
+            fs::write(&entry, "").unwrap();
+            assert!(refusal(&project).0.unwrap().contains("is not a directory"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_inside_the_git_directory_are_refused_and_not_followed() {
+        use super::test_support::synthetic_git_dir;
+        use std::os::unix::fs::symlink;
+        for name in ["objects", "refs", "HEAD"] {
+            let dir = TempDir::new("git-links");
+            let project = git_root(&dir.path().join("repo"));
+            let elsewhere = dir.path().join("elsewhere");
+            synthetic_git_dir(&elsewhere);
+            let entry = project.join(".git").join(name);
+            if entry.is_dir() {
+                fs::remove_dir(&entry).unwrap();
+            } else {
+                fs::remove_file(&entry).unwrap();
+            }
+            symlink(elsewhere.join(name), &entry).unwrap();
+            let (refused, recorder) = refusal(&project);
+            assert!(refused.is_some(), "a linked {name} passed");
+            assert!(recorder.reads().is_empty(), "a linked {name} was read");
+        }
+    }
+}
+
+#[cfg(test)]
+mod gitfile_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::git_root_refusal;
+    use super::test_support::{Access, Recorder, TempDir, git_root, synthetic_git_dir};
+
+    /// Refused after one look at `project/.git` and nothing else: not its
+    /// contents, not what it names.
+    fn refused_at_once(project: &Path, case: &str) -> String {
+        let recorder = Recorder::default();
+        let refused = git_root_refusal(project, &recorder)
+            .unwrap_or_else(|| panic!("{case}: {} passed", project.display()));
+        assert_eq!(
+            recorder.calls(),
+            vec![Access::Entry(project.join(".git"))],
+            "{case}: the check went past .git itself"
+        );
+        refused
+    }
+
+    /// A checkout at `dir` whose `.git` is the file `gitfile`.
+    fn gitfile_checkout(dir: &Path, gitfile: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(".git"), gitfile).unwrap();
+        dir.to_path_buf()
+    }
+
+    /// Every gitfile is refused before anything reads it or what it names,
+    /// on every platform, whatever it names: nothing, an empty folder, a
+    /// folder with only HEAD, a linked worktree's or a submodule's git
+    /// directory, a drive letter or a network share, or nothing a gitfile
+    /// holds at all.
+    #[test]
+    fn every_gitfile_is_refused_unread() {
+        let dir = TempDir::new("gitfiles");
+        let base = dir.path();
+        fs::create_dir_all(base.join("empty")).unwrap();
+        fs::create_dir_all(base.join("headonly")).unwrap();
+        fs::write(base.join("headonly/HEAD"), "ref: refs/heads/main\n").unwrap();
+        // `git worktree add` lays a linked worktree's git directory out so.
+        let main = git_root(&base.join("main"));
+        let admin = main.join(".git/worktrees/wt");
+        synthetic_git_dir(&admin);
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        // A submodule's git directory lives in the superproject's .git.
+        let superproject = git_root(&base.join("super"));
+        synthetic_git_dir(&superproject.join(".git/modules/sub"));
+
+        let cases = [
+            (
+                "dangling",
+                base.join("dangling"),
+                "gitdir: ../x\n".to_string(),
+            ),
+            (
+                "empty-target",
+                base.join("to-empty"),
+                "gitdir: ../empty\n".into(),
+            ),
+            (
+                "head-only",
+                base.join("to-headonly"),
+                "gitdir: ../headonly\n".into(),
+            ),
+            (
+                "worktree-absolute",
+                base.join("wt-abs"),
+                format!("gitdir: {}\n", admin.display()),
+            ),
+            (
+                "worktree-relative",
+                base.join("wt-rel"),
+                "gitdir: ../main/.git/worktrees/wt\n".into(),
+            ),
+            (
+                "submodule",
+                superproject.join("sub"),
+                "gitdir: ../.git/modules/sub\n".into(),
+            ),
+            (
+                "not-a-gitfile",
+                base.join("bad"),
+                "this is no gitfile\n".into(),
+            ),
+            ("empty-file", base.join("blank"), String::new()),
+            ("drive", base.join("drive"), "gitdir: Z:\\repo.git\n".into()),
+            (
+                "share",
+                base.join("share"),
+                "gitdir: \\\\host\\share\\repo.git\n".into(),
+            ),
+        ];
+        for (case, dir, gitfile) in cases {
+            let checkout = gitfile_checkout(&dir, &gitfile);
+            let refused = refused_at_once(&checkout, case);
+            assert!(refused.contains(".git file"), "{case}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_subdirectory_of_a_checkout_is_refused_without_walking_up() {
+        let dir = TempDir::new("git-sub");
+        let project = git_root(dir.path());
+        let sub = project.join("src");
+        fs::create_dir_all(&sub).unwrap();
+        let refused = refused_at_once(&sub, "subdirectory");
+        assert!(
+            refused.contains("not the root of a git checkout"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_bare_repository_is_refused() {
+        let dir = TempDir::new("git-bare");
+        synthetic_git_dir(dir.path());
+        let refused = refused_at_once(dir.path(), "bare");
+        assert!(refused.contains("no .git directory"), "{refused}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_git_directory_is_refused_unfollowed() {
+        let dir = TempDir::new("git-linked");
+        let real = dir.path().join("real.git");
+        synthetic_git_dir(&real);
+        let project = dir.path().join("repo");
+        fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&real, project.join(".git")).unwrap();
+        let refused = refused_at_once(&project, "linked .git");
+        assert!(refused.contains("is a link"), "{refused}");
+    }
+}
+
+#[cfg(test)]
+mod real_git_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::test_support::{Access, Recorder, TempDir};
+    use super::{RealGitFs, git_root_refusal, same_directory};
+
+    /// git with no system or user configuration, so nothing configured on
+    /// the machine runs; `None`, with the reason printed, when git cannot run.
+    struct Git {
+        global: PathBuf,
+    }
+
+    impl Git {
+        fn new(scratch: &Path) -> Option<Self> {
+            let global = scratch.join("gitconfig");
+            fs::write(&global, "").unwrap();
+            let git = Self { global };
+            match git.command(scratch).arg("--version").output() {
+                Ok(output) if output.status.success() => Some(git),
+                Ok(output) => {
+                    eprintln!("skipping: `git --version` exited with {}", output.status);
+                    None
+                }
+                Err(error) => {
+                    eprintln!("skipping: git is not available: {error}");
+                    None
+                }
+            }
+        }
+
+        fn command(&self, dir: &Path) -> Command {
+            let mut command = Command::new("git");
+            command
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &self.global)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ]);
+            command
+        }
+
+        fn run(&self, dir: &Path, args: &[&str]) {
+            let output = self.command(dir).args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} in {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        /// Whether git names `dir` itself the top of its working tree.
+        fn is_toplevel(&self, dir: &Path) -> bool {
+            let output = self
+                .command(dir)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .unwrap();
+            output.status.success()
+                && same_directory(
+                    Path::new(String::from_utf8_lossy(&output.stdout).trim()),
+                    dir,
+                )
+        }
+    }
+
+    #[test]
+    fn a_repository_root_passes_and_its_subdirectory_does_not_as_git_says() {
+        let scratch = TempDir::new("real-git");
+        let Some(git) = Git::new(scratch.path()) else {
+            return;
+        };
+        let repo = scratch.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        git.run(&repo, &["init", "-q"]);
+        for dir in [repo.clone(), repo.join("src")] {
+            let passes = git_root_refusal(&dir, &RealGitFs).is_none();
+            assert_eq!(
+                passes,
+                git.is_toplevel(&dir),
+                "{}: the check and git disagree",
+                dir.display()
+            );
+        }
+        assert!(git_root_refusal(&repo, &RealGitFs).is_none());
+    }
+
+    /// Linked worktrees are refused, unlike git, which serves them: a fresh
+    /// one, a copy of one, and one whose administrative directory is gone.
+    #[test]
+    fn linked_worktrees_are_refused_where_git_serves_them() {
+        let scratch = TempDir::new("real-worktree");
+        let Some(git) = Git::new(scratch.path()) else {
+            return;
+        };
+        let main = scratch.path().join("main");
+        fs::create_dir_all(&main).unwrap();
+        git.run(&main, &["init", "-q"]);
+        git.run(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let worktree = scratch.path().join("wt");
+        git.run(
+            &main,
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        );
+        assert!(git.is_toplevel(&worktree), "git serves the worktree");
+        let copy = scratch.path().join("wt-copy");
+        fs::create_dir_all(&copy).unwrap();
+        fs::copy(worktree.join(".git"), copy.join(".git")).unwrap();
+        let pruned = scratch.path().join("wt-pruned");
+        git.run(&main, &["worktree", "add", "-q", pruned.to_str().unwrap()]);
+        fs::remove_dir_all(main.join(".git/worktrees/wt-pruned")).unwrap();
+        for dir in [&worktree, &copy, &pruned] {
+            let recorder = Recorder::default();
+            assert!(
+                git_root_refusal(dir, &recorder).is_some(),
+                "{} passed",
+                dir.display()
+            );
+            assert_eq!(recorder.calls(), vec![Access::Entry(dir.join(".git"))]);
+        }
+        assert!(git_root_refusal(&main, &RealGitFs).is_none());
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use codegraph_core::root_guard::{self, Refused, RootRefusal};
+
+    use super::test_support::{Recorder, TempDir, git_root};
+    use super::{
+        Admission, AutoInitPolicy, AutoInitSession, AutoInitializer, BuildExit, BuildWaiter,
+        CallFacts, RootsSeen, root_refusal_reason, same_directory,
+    };
+
+    /// Counts the builds it is asked to start, and starts none.
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+
+    impl AutoInitializer for Counting {
+        fn install_replaced(&self) -> bool {
+            false
+        }
+
+        fn start(&self, _project: &Path) -> std::io::Result<BuildWaiter> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(|| BuildExit::Failed {
+                detail: "a test build".to_string(),
+            }))
+        }
+    }
+
+    fn session(launch: &Path, init: &Arc<Counting>) -> Arc<AutoInitSession> {
+        let policy = AutoInitPolicy {
+            launch_root: launch.to_path_buf(),
+            wait: Duration::ZERO,
+        };
+        AutoInitSession::new(policy, Arc::clone(init) as Arc<dyn AutoInitializer>)
+    }
+
+    fn bare_call(target: &Path) -> CallFacts {
+        CallFacts {
+            target: Some(target.to_path_buf()),
+            explicit: false,
+            roots: RootsSeen::Settled,
+            indexed_default: None,
+            search_from: Some(target.to_path_buf()),
+            candidates: Vec::new(),
+        }
+    }
+
+    /// The note `launch` gets, with the real root guard, and that nothing in
+    /// it was looked at for git and no build started.
+    fn note_for(launch: &Path) -> String {
+        let init = Arc::new(Counting::default());
+        let recorder = Recorder::default();
+        let admission = session(launch, &init).admit_with(
+            &bare_call(launch),
+            root_guard::indexable_root_refusal,
+            &recorder,
+        );
+        assert!(
+            recorder.calls().is_empty(),
+            "{}: git was looked at",
+            launch.display()
+        );
+        assert_eq!(init.0.load(Ordering::SeqCst), 0);
+        match admission {
+            Admission::Note(note) => note,
+            other => panic!("{}: {other:?}", launch.display()),
+        }
+    }
+
+    /// The home directory, every proper ancestor of it and the filesystem
+    /// root are refused before anything in them is read, with the user's
+    /// real home (the variable is not changed: other tests read it).
+    #[test]
+    fn the_home_directory_its_ancestors_and_the_filesystem_root_are_refused() {
+        let Some(home) = root_guard::home_dir() else {
+            eprintln!("skipping: no home directory");
+            return;
+        };
+        if home.parent().is_none() {
+            eprintln!("skipping: the home directory is a filesystem root");
+            return;
+        }
+        assert!(note_for(&home).contains("is the home directory"));
+        let mut ancestor = home.parent();
+        while let Some(dir) = ancestor {
+            let note = note_for(dir);
+            if dir.parent().is_none() {
+                assert!(note.contains("is a filesystem root"), "{note}");
+            } else {
+                assert!(note.contains("contains the home directory"), "{note}");
+            }
+            ancestor = dir.parent();
+        }
+    }
+
+    /// Under WSL `/mnt/<letter>` is a Windows drive. CI is not WSL, so the
+    /// guard is given: its verdict is refused before anything else is asked.
+    #[test]
+    fn a_wsl_drive_root_is_refused_in_its_own_words() {
+        fn wsl_guard(path: &Path) -> Option<Refused> {
+            (codegraph_core::wsl::is_windows_drive_mount(path) && path.components().count() == 3)
+                .then(|| Refused {
+                    kind: RootRefusal::WslDriveRoot,
+                    spelled: path.to_path_buf(),
+                    resolved: None,
+                })
+        }
+        let init = Arc::new(Counting::default());
+        let recorder = Recorder::default();
+        let drive = Path::new("/mnt/c");
+        let admission = session(drive, &init).admit_with(&bare_call(drive), wsl_guard, &recorder);
+        let Admission::Note(note) = admission else {
+            panic!("{admission:?}")
+        };
+        assert_eq!(
+            note,
+            "Automatic initialization did not run: /mnt/c is a Windows drive as WSL mounts it."
+        );
+        assert!(recorder.calls().is_empty());
+        assert!(wsl_guard(Path::new("/mnt/c/proj")).is_none());
+    }
+
+    #[test]
+    fn every_root_refusal_has_its_reason() {
+        let refused = |kind, resolved: Option<&str>| Refused {
+            kind,
+            spelled: PathBuf::from("/x"),
+            resolved: resolved.map(PathBuf::from),
+        };
+        let cases = [
+            (RootRefusal::FilesystemRoot, "/x is a filesystem root"),
+            (RootRefusal::HomeDirectory, "/x is the home directory"),
+            (RootRefusal::HomeAncestor, "/x contains the home directory"),
+            (
+                RootRefusal::WslDriveRoot,
+                "/x is a Windows drive as WSL mounts it",
+            ),
+            (RootRefusal::SensitiveSystem, "/x is a system folder"),
+            (
+                RootRefusal::SensitiveHome,
+                "/x is or is inside a credential folder of the home directory",
+            ),
+            (RootRefusal::NetworkPath, "/x is a network or device path"),
+        ];
+        for (kind, reason) in cases {
+            assert_eq!(root_refusal_reason(&refused(kind, None)), reason);
+        }
+        assert_eq!(
+            root_refusal_reason(&refused(RootRefusal::NetworkPath, Some("//s/share"))),
+            "/x (resolves to //s/share) is a network or device path"
+        );
+        for (kind, _) in cases {
+            assert!(!root_refusal_reason(&refused(kind, None)).contains("codegraph init"));
+        }
+    }
+
+    /// The launch folder reached through another spelling is the launch
+    /// folder: a link on Unix, a case-insensitive spelling where the file
+    /// system ignores case. Another folder is not.
+    #[test]
+    fn the_launch_folder_is_compared_by_identity() {
+        let dir = TempDir::new("identity");
+        let launch = git_root(&dir.path().join("Launch"));
+        let other = git_root(&dir.path().join("other"));
+        assert!(same_directory(&launch, &launch));
+        assert!(!same_directory(&other, &launch));
+        assert!(!same_directory(&dir.path().join("missing"), &launch));
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&launch, &alias).unwrap();
+            assert!(
+                same_directory(&alias, &launch),
+                "a link to the launch folder"
+            );
+            let init = Arc::new(Counting::default());
+            let mut call = bare_call(&alias);
+            call.explicit = true;
+            let admission = session(&launch, &init).admit_with(
+                &call,
+                root_guard::indexable_root_refusal,
+                &Recorder::default(),
+            );
+            assert!(
+                matches!(admission, Admission::Started { .. }),
+                "{admission:?}"
+            );
+            assert_eq!(init.0.load(Ordering::SeqCst), 1);
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let upper = dir.path().join("LAUNCH");
+            assert!(same_directory(&upper, &launch), "another case of the name");
+        }
+    }
+
+    /// A call about another folder, a session without a default project, a
+    /// session that serves an indexed project, and a root with indexed
+    /// sub-projects build nothing; without `projectPath` the sub-projects stay
+    /// the whole answer.
+    #[test]
+    fn calls_outside_the_launch_folder_or_beside_an_index_build_nothing() {
+        let dir = TempDir::new("scope");
+        let launch = git_root(&dir.path().join("launch"));
+        let other = git_root(&dir.path().join("other"));
+        let init = Arc::new(Counting::default());
+        let session = session(&launch, &init);
+        let admit = |call: &CallFacts| {
+            session.admit_with(
+                call,
+                root_guard::indexable_root_refusal,
+                &Recorder::default(),
+            )
+        };
+        let note = |admission: Admission| match admission {
+            Admission::Note(note) => note,
+            other => panic!("{other:?}"),
+        };
+
+        let mut call = bare_call(&other);
+        call.explicit = true;
+        let refused = note(admit(&call));
+        assert!(
+            refused.contains("runs only for the folder this session started in"),
+            "{refused}"
+        );
+        let mut call = bare_call(&launch);
+        call.target = None;
+        assert!(note(admit(&call)).contains("no default project"));
+        let mut call = bare_call(&launch);
+        call.indexed_default = Some(other.clone());
+        assert!(note(admit(&call)).contains("already serves the indexed project"));
+        let mut call = bare_call(&launch);
+        call.candidates = vec![launch.join("service")];
+        assert!(matches!(admit(&call), Admission::Unchanged));
+        call.explicit = true;
+        let refused = note(admit(&call));
+        assert!(
+            refused.contains("indexed sub-projects were found below"),
+            "{refused}"
+        );
+        assert!(refused.contains("service"), "{refused}");
+        assert_eq!(init.0.load(Ordering::SeqCst), 0);
+        assert!(!launch.join(".codegraph").exists());
+    }
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    use codegraph_core::IndexPaths;
+    use codegraph_store::{IndexLease, StatePhase, publish_index_state};
+
+    use super::test_support::TempDir;
+    use super::{Namespace, namespace_check};
+
+    fn index_paths(dir: &TempDir) -> IndexPaths {
+        IndexPaths::resolve(dir.path(), None).unwrap()
+    }
+
+    fn refused(paths: &IndexPaths) -> String {
+        match namespace_check(paths) {
+            Namespace::Refused(reason) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn exclusive(paths: &IndexPaths) -> IndexLease {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if paths.permanent_lock().exists() {
+            IndexLease::acquire_exclusive_existing(paths, deadline, || false).unwrap()
+        } else {
+            IndexLease::create_exclusive(paths, deadline, || false).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_missing_namespace_may_be_built_unless_another_process_holds_it() {
+        let dir = TempDir::new("ns-missing");
+        let paths = index_paths(&dir);
+        assert_eq!(namespace_check(&paths), Namespace::Missing, "no index root");
+        let lease = exclusive(&paths);
+        assert_eq!(namespace_check(&paths), Namespace::Busy, "a held lock");
+        drop(lease);
+        assert_eq!(namespace_check(&paths), Namespace::Missing, "a free lock");
+
+        // An index root with nothing in it, as a daemon start that failed
+        // leaves it.
+        let dir = TempDir::new("ns-lockless");
+        let paths = index_paths(&dir);
+        fs::create_dir(paths.current_root()).unwrap();
+        assert_eq!(
+            namespace_check(&paths),
+            Namespace::Missing,
+            "a lockless root"
+        );
+    }
+
+    #[test]
+    fn a_build_that_runs_is_busy_and_one_that_ended_is_refused() {
+        let dir = TempDir::new("ns-building");
+        let paths = index_paths(&dir);
+        let lease = exclusive(&paths);
+        publish_index_state(&paths, &lease, StatePhase::Building).unwrap();
+        assert_eq!(namespace_check(&paths), Namespace::Busy);
+        drop(lease);
+        assert!(refused(&paths).contains("did not finish"));
+    }
+
+    #[test]
+    fn database_files_without_state_the_tombstone_and_lost_databases_are_refused() {
+        for artifact in ["codegraph.db", "codegraph.db-wal", "codegraph.db-shm"] {
+            let dir = TempDir::new("ns-stray");
+            let paths = index_paths(&dir);
+            fs::create_dir(paths.current_root()).unwrap();
+            fs::write(paths.current_root().join(artifact), b"").unwrap();
+            let reason = refused(&paths);
+            assert!(
+                reason.contains("database file without a complete index"),
+                "{reason}"
+            );
+            assert!(reason.contains(artifact), "{reason}");
+        }
+        let dir = TempDir::new("ns-tombstone");
+        let paths = index_paths(&dir);
+        fs::create_dir(paths.current_root()).unwrap();
+        fs::write(paths.tombstone(), b"uninitialized\n").unwrap();
+        assert!(refused(&paths).contains("codegraph uninit --force"));
+
+        let dir = TempDir::new("ns-lost-db");
+        let paths = index_paths(&dir);
+        let lease = exclusive(&paths);
+        publish_index_state(&paths, &lease, StatePhase::Building).unwrap();
+        publish_index_state(&paths, &lease, StatePhase::Current).unwrap();
+        drop(lease);
+        assert!(refused(&paths).contains("database is missing"));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod session_support {
+    //! A stdio handler with automatic initialization, a client over an
+    //! in-memory stream, and an initializer whose builds end when a test
+    //! says.
+
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use rmcp::ServiceExt;
+    use rmcp::model::CallToolRequestParams;
+    use serde_json::Value;
+
+    use super::{AutoInit, AutoInitPolicy, AutoInitializer, BuildExit, BuildWaiter};
+    use crate::rmcp_handler::CodeGraphHandler;
+
+    pub(crate) const ASK_BEFORE_INIT: &str = "If the project has no CodeGraph index yet, tell the user so, offer to run `codegraph init .` in the project directory, and do not run it without the user's consent.";
+    pub(crate) const BUILDING: &str = "CodeGraph is building the index for ";
+
+    /// Builds that end when the test sends an exit; a build waiting when the
+    /// test drops its sender fails.
+    pub(crate) struct FakeInit {
+        pub(crate) starts: AtomicUsize,
+        pub(crate) projects: Mutex<Vec<PathBuf>>,
+        pub(crate) replaced: AtomicBool,
+        /// What a build does when it starts, as `codegraph init` writes.
+        pub(crate) on_start: Option<fn(&Path)>,
+        exits: Arc<Mutex<mpsc::Receiver<BuildExit>>>,
+    }
+
+    impl FakeInit {
+        pub(crate) fn new(on_start: Option<fn(&Path)>) -> (Arc<Self>, mpsc::Sender<BuildExit>) {
+            let (sender, exits) = mpsc::channel();
+            let init = Arc::new(Self {
+                starts: AtomicUsize::new(0),
+                projects: Mutex::new(Vec::new()),
+                replaced: AtomicBool::new(false),
+                on_start,
+                exits: Arc::new(Mutex::new(exits)),
+            });
+            (init, sender)
+        }
+
+        pub(crate) fn starts(&self) -> usize {
+            self.starts.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AutoInitializer for FakeInit {
+        fn install_replaced(&self) -> bool {
+            self.replaced.load(Ordering::SeqCst)
+        }
+
+        fn start(&self, project: &Path) -> std::io::Result<BuildWaiter> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.projects.lock().unwrap().push(project.to_path_buf());
+            if let Some(on_start) = self.on_start {
+                on_start(project);
+            }
+            let exits = Arc::clone(&self.exits);
+            Ok(Box::new(move || {
+                exits.lock().unwrap().recv().unwrap_or(BuildExit::Failed {
+                    detail: "the test ended".to_string(),
+                })
+            }))
+        }
+    }
+
+    /// A stdio handler started in `launch`, with the policy when `wait` is
+    /// given.
+    pub(crate) fn handler(
+        launch: &Path,
+        wait: Option<Duration>,
+        init: &Arc<FakeInit>,
+    ) -> CodeGraphHandler {
+        let auto_init = AutoInit {
+            policy: wait.map(|wait| AutoInitPolicy {
+                launch_root: launch.to_path_buf(),
+                wait,
+            }),
+            initializer: Arc::clone(init) as Arc<dyn AutoInitializer>,
+        };
+        CodeGraphHandler::serve_with_roots_and_auto_init(
+            Some(launch.to_path_buf()),
+            Some(launch.to_path_buf()),
+            None,
+            auto_init,
+        )
+    }
+
+    pub(crate) fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Serve `handler` to a client `client` over an in-memory stream.
+    pub(crate) async fn connect<C: rmcp::ClientHandler>(
+        handler: CodeGraphHandler,
+        client: C,
+    ) -> (
+        rmcp::service::RunningService<rmcp::RoleClient, C>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            if let Ok(running) = handler.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let client = client.serve(client_io).await.expect("client handshake");
+        (client, server)
+    }
+
+    pub(crate) fn params(tool: &str, arguments: Value) -> CallToolRequestParams {
+        CallToolRequestParams::new(tool.to_string())
+            .with_arguments(arguments.as_object().cloned().unwrap_or_default())
+    }
+
+    /// A call's text and whether it is a tool error.
+    pub(crate) async fn call(
+        peer: &rmcp::service::Peer<rmcp::RoleClient>,
+        tool: &str,
+        arguments: Value,
+    ) -> (String, bool) {
+        let result = peer
+            .call_tool(params(tool, arguments))
+            .await
+            .expect("a tool result");
+        let text = result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+            .collect::<String>();
+        (text, result.is_error == Some(true))
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use std::path::Path;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use rmcp::model::ClientConfig;
+    use serde_json::json;
+
+    use super::BuildExit;
+    use super::session_support::{
+        ASK_BEFORE_INIT, BUILDING, FakeInit, call, connect, handler, runtime,
+    };
+    use super::test_support::{TempDir, git_root};
+
+    /// What `codegraph init` leaves: a current index of the mini corpus.
+    fn write_mini_index(project: &Path) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
+        std::fs::create_dir_all(paths.current_root()).unwrap();
+        std::fs::copy(
+            root.join("reference/golden/mini/colby.db"),
+            paths.current_db(),
+        )
+        .unwrap();
+        let fixtures = root.join("crates/codegraph-bench/fixtures/mini");
+        for relative in ["src/app.ts", "src/math.ts"] {
+            let to = project.join(relative);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(fixtures.join(relative), &to).unwrap();
+        }
+        codegraph_store::test_support::finalize_current_test_fixture(&paths).unwrap();
+    }
+
+    #[test]
+    fn concurrent_calls_start_one_build() {
+        let dir = TempDir::new("one-build");
+        let launch = git_root(dir.path());
+        let (init, exits) = FakeInit::new(None);
+        runtime().block_on(async {
+            let (client, server) = connect(
+                handler(&launch, Some(Duration::ZERO), &init),
+                ClientConfig::default(),
+            )
+            .await;
+            let mut calls = tokio::task::JoinSet::new();
+            for _ in 0..8 {
+                let peer = client.peer().clone();
+                calls.spawn(async move { call(&peer, "codegraph_status", json!({})).await });
+            }
+            while let Some(answer) = calls.join_next().await {
+                let (text, is_error) = answer.unwrap();
+                assert!(text.starts_with(BUILDING) && !is_error, "{text}");
+            }
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        assert_eq!(init.starts(), 1, "one build for eight calls");
+        drop(exits);
+    }
+
+    #[test]
+    fn a_build_that_does_not_finish_is_answered_within_the_wait() {
+        let dir = TempDir::new("wait");
+        let launch = git_root(dir.path());
+        let (init, exits) = FakeInit::new(None);
+        let wait = Duration::from_millis(1000);
+        runtime().block_on(async {
+            let (client, server) =
+                connect(handler(&launch, Some(wait), &init), ClientConfig::default()).await;
+            let asked = Instant::now();
+            let (text, is_error) =
+                call(client.peer(), "codegraph_search", json!({ "query": "add" })).await;
+            let took = asked.elapsed();
+            assert!(text.starts_with(BUILDING) && !is_error, "{text}");
+            assert!(took >= wait, "the first call waits for the build: {took:?}");
+            assert!(
+                took <= wait + Duration::from_millis(500),
+                "it took {took:?}"
+            );
+            let asked = Instant::now();
+            let arguments = json!({ "query": "add", "projectPath": launch.to_str().unwrap() });
+            let (text, is_error) = call(client.peer(), "codegraph_search", arguments).await;
+            assert!(text.contains(BUILDING) && is_error, "{text}");
+            assert!(asked.elapsed() < wait, "a later call answers at once");
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        assert_eq!(init.starts(), 1);
+        drop(exits);
+    }
+
+    #[test]
+    fn a_failed_build_is_not_retried_in_the_session() {
+        let dir = TempDir::new("failed");
+        let launch = git_root(dir.path());
+        let (init, exits) = FakeInit::new(None);
+        exits
+            .send(BuildExit::Failed {
+                detail: "exit status 1".to_string(),
+            })
+            .unwrap();
+        runtime().block_on(async {
+            let (client, server) = connect(
+                handler(&launch, Some(Duration::from_secs(30)), &init),
+                ClientConfig::default(),
+            )
+            .await;
+            for id in 0..2 {
+                let (text, is_error) = call(client.peer(), "codegraph_status", json!({})).await;
+                assert!(
+                    text.contains(
+                        "did not finish (exit status 1); it is not retried in this session."
+                    ) && text.ends_with(ASK_BEFORE_INIT)
+                        && !is_error,
+                    "call {id}: {text}"
+                );
+            }
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        assert_eq!(init.starts(), 1, "a failure is not retried");
+    }
+
+    #[test]
+    fn without_a_policy_the_initializer_is_never_called() {
+        let dir = TempDir::new("no-policy");
+        let launch = git_root(dir.path());
+        let (init, _exits) = FakeInit::new(None);
+        runtime().block_on(async {
+            let (client, server) =
+                connect(handler(&launch, None, &init), ClientConfig::default()).await;
+            let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
+            assert!(
+                text.starts_with("No indexed project resolved.")
+                    && text.ends_with(ASK_BEFORE_INIT)
+                    && !text.contains("Automatic initialization"),
+                "{text}"
+            );
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        assert_eq!(init.starts(), 0);
+        assert!(!dir.path().join(".codegraph").exists());
+    }
+
+    #[test]
+    fn a_build_that_succeeds_is_answered_from_its_index() {
+        let dir = TempDir::new("built");
+        let launch = git_root(dir.path());
+        let (init, exits) = FakeInit::new(Some(write_mini_index));
+        exits.send(BuildExit::Succeeded).unwrap();
+        runtime().block_on(async {
+            let (client, server) = connect(
+                handler(&launch, Some(Duration::from_secs(30)), &init),
+                ClientConfig::default(),
+            )
+            .await;
+            for _ in 0..2 {
+                let (text, is_error) =
+                    call(client.peer(), "codegraph_search", json!({ "query": "add" })).await;
+                assert!(!is_error && !text.contains(BUILDING), "{text}");
+                assert!(text.contains("add"), "{text}");
+            }
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        assert_eq!(init.starts(), 1);
+    }
+
+    #[test]
+    fn the_index_a_running_build_writes_is_not_read() {
+        let dir = TempDir::new("running");
+        let launch = git_root(dir.path());
+        let (init, exits) = FakeInit::new(Some(write_mini_index));
+        runtime().block_on(async {
+            let (client, server) = connect(
+                handler(&launch, Some(Duration::ZERO), &init),
+                ClientConfig::default(),
+            )
+            .await;
+            for _ in 0..2 {
+                let (text, _) =
+                    call(client.peer(), "codegraph_search", json!({ "query": "add" })).await;
+                assert!(text.starts_with(BUILDING), "{text}");
+            }
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        assert_eq!(init.starts(), 1);
+        drop(exits);
+    }
+
+    #[test]
+    fn a_build_that_stepped_aside_is_tried_again_and_a_replaced_install_builds_nothing() {
+        let dir = TempDir::new("busy");
+        let launch = git_root(dir.path());
+        let (init, exits) = FakeInit::new(None);
+        exits.send(BuildExit::Busy).unwrap();
+        runtime().block_on(async {
+            let (client, server) = connect(
+                handler(&launch, Some(Duration::from_secs(30)), &init),
+                ClientConfig::default(),
+            )
+            .await;
+            let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
+            assert!(text.to_lowercase().contains("another process"), "{text}");
+            init.replaced.store(true, Ordering::SeqCst);
+            let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
+            assert!(
+                text.contains("was replaced") && text.ends_with(ASK_BEFORE_INIT),
+                "{text}"
+            );
+            init.replaced.store(false, Ordering::SeqCst);
+            exits.send(BuildExit::Busy).unwrap();
+            let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
+            assert!(text.to_lowercase().contains("another process"), "{text}");
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        assert_eq!(
+            init.starts(),
+            2,
+            "a build that stepped aside is tried again"
+        );
+    }
+}
+
+#[cfg(test)]
+mod roots_tests {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use rmcp::handler::client::ClientHandler;
+    #[allow(deprecated)] // ListRootsResult/Root: SEP-2577 roots wire types.
+    use rmcp::model::{
+        ClientCapabilities, ClientConfig, Implementation, ListRootsResult, ProtocolVersion, Root,
+    };
+    use rmcp::service::{RequestContext, RoleClient};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    use super::ROOTS_WAIT;
+    use super::session_support::{
+        ASK_BEFORE_INIT, BUILDING, FakeInit, call, connect, handler, runtime,
+    };
+    use super::test_support::{TempDir, git_root};
+
+    /// A client that declares roots and answers `roots/list` with `roots`,
+    /// or never answers when `roots` is `None`.
+    #[derive(Clone)]
+    struct RootsClient {
+        roots: Option<Vec<PathBuf>>,
+    }
+
+    impl ClientHandler for RootsClient {
+        fn get_info(&self) -> ClientConfig {
+            #[allow(deprecated)]
+            let capabilities = ClientCapabilities::builder().enable_roots().build();
+            ClientConfig::new(capabilities, Implementation::new("roots-client", "0"))
+                .with_protocol_version(ProtocolVersion::V_2024_11_05)
+        }
+
+        #[allow(deprecated)]
+        async fn list_roots(
+            &self,
+            _context: RequestContext<RoleClient>,
+        ) -> Result<ListRootsResult, rmcp::ErrorData> {
+            let Some(roots) = &self.roots else {
+                return std::future::pending().await;
+            };
+            Ok(ListRootsResult::new(
+                roots
+                    .iter()
+                    .map(|root| Root::new(format!("file://{}", root.display())).with_name("root"))
+                    .collect(),
+            ))
+        }
+    }
+
+    /// What a call without `projectPath` gets from a session started in
+    /// `launch` whose client reports `roots`, and how long it took.
+    fn bare_answer(
+        launch: &Path,
+        roots: Option<Vec<PathBuf>>,
+        init: &std::sync::Arc<FakeInit>,
+    ) -> (String, Duration) {
+        runtime().block_on(async {
+            let (client, server) = connect(
+                handler(launch, Some(Duration::ZERO), init),
+                RootsClient { roots },
+            )
+            .await;
+            let asked = Instant::now();
+            let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
+            let took = asked.elapsed();
+            let _ = client.cancel().await;
+            server.abort();
+            (text, took)
+        })
+    }
+
+    #[test]
+    fn roots_that_include_the_launch_folder_allow_the_build() {
+        let dir = TempDir::new("roots-in");
+        let launch = git_root(&dir.path().join("launch"));
+        let (init, _exits) = FakeInit::new(None);
+        let (text, _) = bare_answer(&launch, Some(vec![launch.clone()]), &init);
+        assert!(text.starts_with(BUILDING), "{text}");
+        assert_eq!(init.starts(), 1);
+    }
+
+    #[test]
+    fn roots_that_leave_the_launch_folder_out_refuse_the_build() {
+        let dir = TempDir::new("roots-out");
+        let launch = git_root(&dir.path().join("launch"));
+        let other = git_root(&dir.path().join("other"));
+        let (init, _exits) = FakeInit::new(None);
+        for roots in [vec![other.clone()], Vec::new()] {
+            let (text, _) = bare_answer(&launch, Some(roots), &init);
+            assert!(
+                text.contains("Automatic initialization did not run: ")
+                    && text.contains("workspace roots")
+                    && text.ends_with(ASK_BEFORE_INIT),
+                "{text}"
+            );
+        }
+        assert_eq!(init.starts(), 0);
+        assert!(!launch.join(".codegraph").exists() && !other.join(".codegraph").exists());
+    }
+
+    #[test]
+    fn a_client_that_never_reports_its_roots_is_refused_after_the_wait() {
+        let dir = TempDir::new("roots-never");
+        let launch = git_root(dir.path());
+        let (init, _exits) = FakeInit::new(None);
+        let (text, took) = bare_answer(&launch, None, &init);
+        assert!(
+            text.contains("did not report its workspace roots") && text.ends_with(ASK_BEFORE_INIT),
+            "{text}"
+        );
+        assert!(took >= ROOTS_WAIT - Duration::from_millis(100), "{took:?}");
+        assert!(took <= ROOTS_WAIT + Duration::from_secs(2), "{took:?}");
+        assert_eq!(init.starts(), 0);
+    }
+
+    /// A 2026-07-28 request has no handshake and no roots exchange.
+    #[test]
+    fn a_stateless_call_builds_without_a_roots_exchange() {
+        let dir = TempDir::new("roots-stateless");
+        let launch = git_root(dir.path());
+        let (init, _exits) = FakeInit::new(None);
+        let reply: Value = runtime().block_on(async {
+            use rmcp::ServiceExt;
+            let (client_io, server_io) = tokio::io::duplex(1 << 20);
+            let served = handler(&launch, Some(Duration::ZERO), &init);
+            let server = tokio::spawn(async move {
+                if let Ok(running) = served.serve(server_io).await {
+                    let _ = running.waiting().await;
+                }
+            });
+            let (read, mut write) = tokio::io::split(client_io);
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "codegraph_status",
+                    "arguments": {},
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": { "roots": {} }
+                    }
+                }
+            });
+            write
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            write.flush().await.unwrap();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let reply = loop {
+                let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+                    .await
+                    .expect("a reply")
+                    .unwrap()
+                    .expect("the session stays open");
+                let value: Value = serde_json::from_str(&line).unwrap();
+                if value["id"] == json!(7) {
+                    break value;
+                }
+            };
+            server.abort();
+            reply
+        });
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.starts_with(BUILDING), "{reply}");
+        assert_eq!(init.starts(), 1);
+    }
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use std::path::Path;
+
+    use super::shown;
+
+    /// A message shows a path with its control characters escaped and, on
+    /// Windows, a canonical drive path without its `\\?\` prefix.
+    #[test]
+    fn messages_show_paths_escaped_and_without_the_verbatim_prefix() {
+        assert_eq!(shown(Path::new("/a\nb")), "/a\\u{000A}b");
+        assert_eq!(shown(Path::new("/plain/dir")), "/plain/dir");
+        #[cfg(windows)]
+        {
+            assert_eq!(shown(Path::new(r"\\?\C:\Users\x")), r"C:\Users\x");
+            assert_eq!(
+                shown(Path::new(r"\\?\UNC\host\share\x")),
+                r"\\?\UNC\host\share\x"
+            );
+        }
+    }
+}

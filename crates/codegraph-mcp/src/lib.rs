@@ -14,6 +14,7 @@
 //! ([`engine::CodeGraphEngine::build_context`], [`context`]); upstream has no
 //! context tool either.
 
+pub mod auto_init;
 pub mod context;
 pub mod dynamic_boundaries;
 pub mod engine;
@@ -33,6 +34,7 @@ pub(crate) mod roots;
 pub mod schemas;
 pub mod server;
 
+pub use auto_init::{AutoInit, AutoInitPolicy, AutoInitializer, BuildExit, BuildWaiter};
 pub use engine::CodeGraphEngine;
 pub use handover::{AnsweredHandshake, WithoutReplyTo};
 pub use host_output::output_reader_gone;
@@ -42,7 +44,8 @@ pub use project_services::{
 };
 pub use rmcp_handler::{
     negotiated_initialize_version, request_declares_protocol_version, serve_http,
-    serve_http_with_project_services, serve_stdio_rmcp, serve_stdio_rmcp_with_project_services,
+    serve_http_with_project_services, serve_stdio_rmcp, serve_stdio_rmcp_with_auto_init,
+    serve_stdio_rmcp_with_project_services,
 };
 pub use roots::{ServerRootResolution, refusal_message, resolve_server_root};
 pub use server::{McpServer, RunUntilAdoption, initialize_result, initialize_result_for};
