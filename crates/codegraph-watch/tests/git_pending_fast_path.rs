@@ -1192,10 +1192,9 @@ fn skip(reason: &str) {
     eprintln!("skipped: {reason}");
 }
 
-/// Why this git cannot run the sparse-checkout cases, or `None` when it can:
-/// `git sparse-checkout set` takes `--cone`, `--no-cone` and `--sparse-index`,
-/// and `git ls-files` takes `--sparse`, from git 2.35.
-fn sparse_checkout_unsupported() -> Option<String> {
+/// Why this git cannot run a case that needs `needs` from git `major.minor`,
+/// or `None` when it can.
+fn git_older_than(major: u32, minor: u32, needs: &str) -> Option<String> {
     let Ok(output) = Command::new("git").arg("--version").output() else {
         return Some("git is not installed".to_string());
     };
@@ -1209,11 +1208,18 @@ fn sparse_checkout_unsupported() -> Option<String> {
     });
     match version {
         None => Some(format!("cannot read a git version from {text:?}")),
-        Some((major, minor)) if (major, minor) < (2, 35) => Some(format!(
-            "git {major}.{minor} predates the sparse-checkout options these cases use (2.35)"
-        )),
+        Some((found_major, found_minor)) if (found_major, found_minor) < (major, minor) => Some(
+            format!("git {found_major}.{found_minor} predates {needs} ({major}.{minor})"),
+        ),
         Some(_) => None,
     }
+}
+
+/// Why this git cannot run the sparse-checkout cases, or `None` when it can:
+/// `git sparse-checkout set` takes `--cone`, `--no-cone` and `--sparse-index`,
+/// and `git ls-files` takes `--sparse`, from git 2.35.
+fn sparse_checkout_unsupported() -> Option<String> {
+    git_older_than(2, 35, "the sparse-checkout options these cases use")
 }
 
 /// `kept/` and `away/`, two sources each, committed and not yet indexed.
@@ -1532,6 +1538,118 @@ fn a_record_from_before_the_sparse_checkout_stamp_declines_until_a_full_sync() {
     repo.sync_paths(&["src/a.ts"]);
     assert!(
         repo.assert_declines("a version 1 record, then an incremental sync")
+            .is_empty()
+    );
+    repo.sync();
+    assert!(repo.assert_fast("after a full sync").is_empty());
+}
+
+/// After the files under `away/` came back without a change to the sparse
+/// checkout: they read as added, from the full inventory; after a full sync
+/// nothing is pending, from the fast path again.
+fn assert_put_back_reads_as_added(repo: &Repo, context: &str) {
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        pending.added,
+        away(),
+        "{context}: the files put back, answered by {source:?}"
+    );
+    assert_eq!(source, PendingSource::FullInventory, "{context}: declined");
+    assert_eq!(pending, repo.full(), "{context}");
+    repo.sync();
+    assert!(
+        repo.assert_fast(&format!("{context}, then synced"))
+            .is_empty()
+    );
+}
+
+/// Files a sparse checkout left out, put back without changing it: git 2.36
+/// and later drop the skip-worktree bit of a file they find in the work tree,
+/// and a copy equal to the index leaves no status line or commit, so git never
+/// names the files, and the sparse checkout the record holds did not change.
+/// A record made while an entry under the project hid its working-tree state
+/// declines until a full sync finds none; the fast path then answers again,
+/// and sees an edit in the folder put back.
+#[test]
+fn files_put_back_outside_a_sparse_checkout_decline_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    if let Some(reason) = git_older_than(
+        2,
+        36,
+        "dropping the skip-worktree bit of a file found in the work tree",
+    ) {
+        skip(&reason);
+        return;
+    }
+    let repo = Repo::new("sparse-put-back");
+    sparse_layout(&repo);
+    // Git's default, which drops the bit of a file found outside the patterns.
+    repo.git(&["config", "sparse.expectFilesOutsideOfPatterns", "false"]);
+    repo.git(&["sparse-checkout", "set", "--cone", "kept"]);
+    repo.sync();
+    assert!(repo.assert_declines("narrowed and indexed").is_empty());
+
+    repo.git(&["checkout", "--ignore-skip-worktree-bits", "--", "away"]);
+    assert_put_back_reads_as_added(&repo, "checked out past the patterns");
+    repo.write("away/Gone.ts", "export const gone = 22;\n");
+    assert_eq!(
+        repo.assert_fast("an edit in the folder put back").modified,
+        paths(&["away/Gone.ts"])
+    );
+    repo.git(&["checkout", "--", "away/Gone.ts"]);
+
+    repo.git(&["sparse-checkout", "reapply"]);
+    assert_eq!(repo.assert_declines("narrowed again").removed, away());
+    repo.sync();
+    for path in away() {
+        let committed = repo.git(&["show", &format!("HEAD:{path}")]);
+        repo.write(&path, &committed);
+    }
+    assert_put_back_reads_as_added(&repo, "copied back by hand");
+}
+
+/// The same for a file indexed while marked `assume-unchanged`: git did not
+/// compare it, so once the mark is dropped and the file is checked out again,
+/// equal to the index, no status line or commit names it, though the index
+/// holds the edited copy. A record without the flag, as an older build wrote
+/// it, declines as well until a full sync.
+#[test]
+fn a_file_indexed_while_assumed_unchanged_declines_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("assumed-unchanged");
+    repo.write("src/a.ts", "export const a = 1;\n");
+    repo.write("src/b.ts", "export const b = 1;\n");
+    repo.commit("init");
+    repo.git(&["update-index", "--assume-unchanged", "src/a.ts"]);
+    repo.write("src/a.ts", "export const a = 22;\n");
+    repo.sync();
+    assert!(
+        repo.assert_declines("indexed while assumed unchanged")
+            .is_empty()
+    );
+
+    repo.git(&["update-index", "--no-assume-unchanged", "src/a.ts"]);
+    repo.git(&["checkout", "--", "src/a.ts"]);
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        pending.modified,
+        paths(&["src/a.ts"]),
+        "checked out once the mark was dropped: answered by {source:?}"
+    );
+    assert_eq!(source, PendingSource::FullInventory, "declined");
+    assert_eq!(pending, repo.full());
+    repo.sync();
+    assert!(repo.assert_fast("then synced").is_empty());
+
+    let mut record = raw_record(&repo.root).expect("a record");
+    record.as_object_mut().unwrap().remove("hidden");
+    write_raw_record(&repo.root, &record);
+    assert!(
+        repo.assert_declines("a record without the hidden entries")
             .is_empty()
     );
     repo.sync();
