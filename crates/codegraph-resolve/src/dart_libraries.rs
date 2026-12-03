@@ -953,7 +953,10 @@ impl DartLibraries {
                     root: d.clone(),
                 }));
             }
-            if d.is_empty() {
+            // `dirname` keeps `/` as `/`: a walk from a rooted `dir`, which
+            // no stored path gives, ends there in no package (upstream's
+            // `parentDir` cuts `/a` to `""` and goes on to the root).
+            if d.is_empty() || d == "/" {
                 break None;
             }
             d = pathutil::dirname(&d);
@@ -2116,5 +2119,78 @@ mod tests {
         .collect();
         std::fs::remove_dir_all(&root).ok();
         assert!(read.is_empty(), "read outside the root: {read:?}");
+    }
+
+    /// A context holding no file, rooted at `/project`.
+    struct NoFiles;
+
+    impl ResolutionContext for NoFiles {
+        fn get_nodes_in_file(&self, _file_path: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_name(&self, _name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_qualified_name(&self, _qualified_name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_kind(&self, _kind: NodeKind) -> Vec<Node> {
+            Vec::new()
+        }
+        fn file_exists(&self, _file_path: &str) -> bool {
+            false
+        }
+        fn read_file(&self, _file_path: &str) -> Option<String> {
+            None
+        }
+        fn get_project_root(&self) -> &str {
+            "/project"
+        }
+        fn get_all_files(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn get_nodes_by_lower_name(&self, _lower_name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_node_by_id(&self, _id: &str) -> Option<Node> {
+            None
+        }
+        fn get_import_mappings(
+            &self,
+            _file_path: &str,
+            _language: Language,
+        ) -> Vec<crate::types::ImportMapping> {
+            Vec::new()
+        }
+    }
+
+    /// `dirname` keeps `/` as `/`, so a walk up from a rooted directory, which
+    /// only a row not in stored form gives, has to stop there. It once looped
+    /// at `/`, its list of walked directories growing until an allocation
+    /// failed, so the walk runs on a thread the test waits on for 10 s.
+    #[test]
+    fn package_of_dir_ends_at_the_filesystem_root() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found: Vec<Option<String>> = ["/", "/abs/lib"]
+                .into_iter()
+                .flat_map(|dir| {
+                    [
+                        DartLibraries::new(),
+                        DartLibraries::of_state(Vec::new(), HashMap::new(), BTreeMap::new()),
+                    ]
+                    .map(|model| {
+                        model
+                            .package_of_dir(dir, &NoFiles)
+                            .map(|package| package.root.clone())
+                    })
+                })
+                .collect();
+            sender.send(found).ok();
+        });
+        let found = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk from the filesystem root returns");
+        assert_eq!(found, vec![None; 4]);
     }
 }
