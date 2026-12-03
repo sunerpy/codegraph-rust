@@ -59,6 +59,9 @@ fn unindexed_dir(tag: &str) -> TestProject {
 #[derive(Clone)]
 struct RootsClient {
     reported_root: PathBuf,
+    /// The URI reported for `reported_root`; `file://` and its display when
+    /// `None`.
+    reported_uri: Option<String>,
 }
 
 impl ClientHandler for RootsClient {
@@ -77,7 +80,10 @@ impl ClientHandler for RootsClient {
         &self,
         _context: RequestContext<RoleClient>,
     ) -> Result<ListRootsResult, rmcp::ErrorData> {
-        let uri = format!("file://{}", self.reported_root.display());
+        let uri = self
+            .reported_uri
+            .clone()
+            .unwrap_or_else(|| format!("file://{}", self.reported_root.display()));
         Ok(ListRootsResult::new(vec![Root::new(uri).with_name("proj")]))
     }
 }
@@ -99,6 +105,16 @@ async fn search_after_adoption(
     reported_root: PathBuf,
     query: &str,
 ) -> (bool, String) {
+    search_after_reporting(handler, reported_root, None, query).await
+}
+
+/// [`search_after_adoption`] with the root reported as `reported_uri`.
+async fn search_after_reporting(
+    handler: CodeGraphHandler,
+    reported_root: PathBuf,
+    reported_uri: Option<String>,
+    query: &str,
+) -> (bool, String) {
     let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
     let server_task = tokio::spawn(async move {
         if let Ok(running) = handler.serve(server_io).await {
@@ -106,10 +122,13 @@ async fn search_after_adoption(
         }
     });
 
-    let client = RootsClient { reported_root }
-        .serve(client_io)
-        .await
-        .expect("rmcp client handshake");
+    let client = RootsClient {
+        reported_root,
+        reported_uri,
+    }
+    .serve(client_io)
+    .await
+    .expect("rmcp client handshake");
 
     // Give the server's post-initialized roots round-trip time to complete
     // before the first tool call (client sends initialized → server calls
@@ -188,6 +207,56 @@ fn rmcp_adopts_indexed_client_root_and_resolves_tool_call() {
     });
 }
 
+/// The URI a client such as VS Code reports for `path`: `file:///C:/…` on
+/// Windows, or with the colon percent-encoded when `encode_colon`, and
+/// `file:///…` elsewhere; a space is percent-encoded.
+fn client_file_uri(path: &std::path::Path, encode_colon: bool) -> String {
+    let text = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    let text = if encode_colon {
+        text.replacen(':', "%3A", 1)
+    } else {
+        text
+    };
+    if text.starts_with('/') {
+        format!("file://{text}")
+    } else {
+        format!("file:///{text}")
+    }
+}
+
+/// A root reported in the standard form a client writes, `file:///C:/…` on
+/// Windows (also with the colon encoded, as VS Code does), is adopted like the
+/// bare path: a search without `projectPath` finds the project's class. A
+/// root that is not adopted, or is refused, answers without it.
+#[test]
+fn rmcp_adopts_a_root_reported_as_a_standard_file_uri() {
+    rt().block_on(async {
+        let indexed = setup_mini_project();
+        for encode_colon in [false, true] {
+            let cwd = unindexed_dir("uri-cwd");
+            let handler = CodeGraphHandler::serve_with_roots(
+                Some(cwd.path().to_path_buf()),
+                Some(cwd.path().to_path_buf()),
+            );
+            let uri = client_file_uri(indexed.path(), encode_colon);
+            let (is_error, text) = search_after_reporting(
+                handler,
+                indexed.path().to_path_buf(),
+                Some(uri.clone()),
+                "Counter",
+            )
+            .await;
+            assert!(
+                !is_error && text.contains("### Counter (class)\nsrc/math.ts:5"),
+                "the root reported as {uri} must be adopted, got: {text}"
+            );
+        }
+    });
+}
+
 /// NEGATIVE: the same non-pinned handler, but the client reports an UNINDEXED
 /// root → NO adoption; the tool call (no projectPath) falls through to the
 /// no-project error (NOT the wrong project's results).
@@ -210,6 +279,7 @@ fn rmcp_does_not_adopt_unindexed_client_root() {
         });
         let client = RootsClient {
             reported_root: reported.path().to_path_buf(),
+            reported_uri: None,
         }
         .serve(client_io)
         .await
@@ -275,6 +345,7 @@ fn rmcp_http_no_roots_never_adopts() {
         });
         let client = RootsClient {
             reported_root: indexed.path().to_path_buf(),
+            reported_uri: None,
         }
         .serve(client_io)
         .await
@@ -411,6 +482,7 @@ fn rmcp_a_session_in_a_system_folder_adopts_the_clients_indexed_root() {
         });
         let client = RootsClient {
             reported_root: indexed.path().to_path_buf(),
+            reported_uri: None,
         }
         .serve(client_io)
         .await
