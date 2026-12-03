@@ -1505,9 +1505,14 @@ fn a_widened_sparse_checkout_in_a_linked_worktree_declines() {
     };
     linked.git(&["sparse-checkout", "set", "--cone", "kept"]);
     let own = linked.git(&["rev-parse", "--git-path", "info/sparse-checkout"]);
+    // Both sides in one form: on Windows the repository's path is a verbatim
+    // `\\?\C:\...` one, while git prints `C:/...`.
+    let own = Path::new(own.trim()).canonicalize().unwrap();
+    let common = main.top.join(".git").join("info").canonicalize().unwrap();
     assert!(
-        !Path::new(own.trim()).starts_with(main.top.join(".git").join("info")),
-        "the linked worktree's patterns file is its own: {own}"
+        !own.starts_with(&common),
+        "the linked worktree's patterns file is its own: {}",
+        own.display()
     );
     linked.sync();
     assert_widening_reads_as_added(
