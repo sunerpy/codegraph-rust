@@ -1049,8 +1049,11 @@ pub struct WatchOptions {
     pub lock_recovery_interval: Duration,
     /// How often an idle watcher checks the index for changes its events never
     /// reported (the drift sentinel). `None` turns it off. Defaults to
-    /// [`CODEGRAPH_WATCH_SENTINEL_MS`] on Windows, whose backend can lose events
-    /// without saying so, and `None` elsewhere.
+    /// [`CODEGRAPH_WATCH_SENTINEL_MS`] on Windows and `None` elsewhere. notify's
+    /// Windows backend reports a change buffer that overflowed, or one holding a
+    /// record it cannot decode, as a rescan; but when a read of directory
+    /// changes fails it reports the error and ends the watch, so no later change
+    /// under that watch is reported.
     pub drift_sentinel: Option<Duration>,
     /// Override for the sentinel's check. Defaults to the delta `codegraph
     /// status` reports; tests inject a script.
@@ -2477,8 +2480,8 @@ fn begin_lost_event_recovery(
 }
 
 /// Register the recursive root watch again. Only single-root backends need it:
-/// notify's Windows backend can drop that watch on an unexpected error code
-/// without reporting anything, while per-directory backends report failures.
+/// when a read of directory changes fails, notify's Windows backend reports the
+/// error and then ends that watch, and the loop only logs the error.
 fn rewatch_root(
     watcher: &SharedWatcher,
     project_root: &Path,
