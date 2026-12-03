@@ -27682,6 +27682,78 @@ pub fn typescript_angular_drive_letter_directory_source_leaves() -> Case {
         )
 }
 
+/// The root manifest of the drive-named workspace member cases, which names
+/// `C:web` as its one member.
+#[cfg(unix)]
+const DRIVE_NAMED_WORKSPACE_ROOT: &str =
+    "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"C:web\"]}\n";
+/// The same with a glob that matches `C:web`.
+#[cfg(unix)]
+const DRIVE_NAMED_WORKSPACE_GLOB_ROOT: &str =
+    "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"*\"]}\n";
+/// The member's class, and the app module that imports it by package name.
+#[cfg(unix)]
+const DRIVE_NAMED_MEMBER_BUTTON: &str = "export class Button {}\n";
+#[cfg(unix)]
+const DRIVE_NAMED_MEMBER_APP: &str =
+    "import { Button } from '@acme/ui';\n\nexport const b = new Button();\n";
+
+/// A workspace member in a directory named `C:web`, an ordinary name on
+/// Unix, renames its package. The workspace loader reads the member's
+/// manifest whatever the lexical rule framework detection probes by says,
+/// so the import of the old name stops resolving into the member and each
+/// sync equals a fresh index.
+#[cfg(unix)]
+pub fn typescript_drive_named_workspace_member_renames_its_package() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", DRIVE_NAMED_WORKSPACE_ROOT)
+        .file("C:web/package.json", "{\"name\":\"@acme/ui\"}\n")
+        .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
+        .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
+        .write("C:web/package.json", "{\"name\":\"@acme/kit\"}\n")
+        .edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_after("file:src/app.ts", "imports", "class Button")
+}
+
+/// The same member found by a workspace glob.
+#[cfg(unix)]
+pub fn typescript_drive_named_workspace_glob_member_renames_its_package() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", DRIVE_NAMED_WORKSPACE_GLOB_ROOT)
+        .file("C:web/package.json", "{\"name\":\"@acme/ui\"}\n")
+        .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
+        .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
+        .write("C:web/package.json", "{\"name\":\"@acme/kit\"}\n")
+        .edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_after("file:src/app.ts", "imports", "class Button")
+}
+
+/// The drive-named member's manifest deleted: the import of its package
+/// stops resolving into the member.
+#[cfg(unix)]
+pub fn typescript_drive_named_workspace_member_manifest_is_deleted() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", DRIVE_NAMED_WORKSPACE_ROOT)
+        .file("C:web/package.json", "{\"name\":\"@acme/ui\"}\n")
+        .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
+        .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
+        .remove("C:web/package.json")
+        .edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_after("file:src/app.ts", "imports", "class Button")
+}
+
+/// The drive-named member's manifest appears: the import of its package
+/// resolves into the member.
+#[cfg(unix)]
+pub fn typescript_drive_named_workspace_member_manifest_appears() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", DRIVE_NAMED_WORKSPACE_ROOT)
+        .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
+        .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
+        .write("C:web/package.json", "{\"name\":\"@acme/ui\"}\n")
+        .edge_after("file:src/app.ts", "imports", "class Button")
+}
+
 /// W7-24a1: the ohpm member `data` of upstream's test, entry `Index.ets`.
 const OHPM_DATA_MANIFEST: &str = "{\n  \"name\": \"data\",\n  \"main\": \"Index.ets\",\n}\n";
 const OHPM_DATA_INDEX: &str = "export { CartRepository } from './src/main/ets/CartRepository';\n";
