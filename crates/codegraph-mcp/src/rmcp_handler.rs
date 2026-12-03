@@ -272,7 +272,7 @@ impl CodeGraphHandler {
 
     /// This session's automatic initialization, so a test can change what it
     /// asks the system.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn auto_init_session_mut(&mut self) -> Option<&mut Arc<AutoInitSession>> {
         self.auto_init.as_mut()
     }
