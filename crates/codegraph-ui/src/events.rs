@@ -438,3 +438,162 @@ fn ensure_watching(hub: &EventHub, state: &AppState) {
     }
     stop_watchers(leftovers);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records the WARN and ERROR events logged on its thread, each as its
+    /// message followed by its other fields.
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            if let Ok(mut events) = self.0.lock() {
+                events.push(fields.0);
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            if field.name() == "message" {
+                self.0.push_str(&format!("{value:?}"));
+            } else {
+                self.0.push_str(&format!("{}={value:?}", field.name()));
+            }
+        }
+    }
+
+    /// Runs `body` and gives the warnings it logged on this thread.
+    fn warnings_while<T>(body: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let value = tracing::subscriber::with_default(Capture(Arc::clone(&events)), body);
+        let events = events
+            .lock()
+            .map(|events| events.clone())
+            .unwrap_or_default();
+        (value, events)
+    }
+
+    /// The viewer's index refresh rests on one watch of the index directory;
+    /// when the backend refuses it (a missing directory here, a spent FSEvents
+    /// stream-root budget on macOS) the server says so instead of going quiet.
+    #[test]
+    fn a_failed_watch_of_the_index_directory_is_logged() {
+        let project = tempfile::tempdir().unwrap();
+        let paths = IndexPaths::resolve(project.path(), None).unwrap();
+        let dir = paths.current_root().display().to_string();
+        assert!(!paths.current_root().exists(), "{dir} must not exist");
+        let hub = EventHub::new();
+        let (watcher, warnings) = warnings_while(|| {
+            start_index_watcher(&hub, paths.project().to_path_buf(), paths.clone())
+        });
+        assert!(watcher.is_none(), "a missing {dir} cannot be watched");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("index directory") && warning.contains(&dir)),
+            "a warning names the index directory {dir}: {warnings:?}"
+        );
+    }
+
+    /// Gives a directory its permissions back, so its project can be removed.
+    #[cfg(target_os = "linux")]
+    struct ReadableAgain(PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ReadableAgain {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    /// The index directory is one FSEvents stream root, so it is watched
+    /// before the source tree, whose followed links could otherwise spend the
+    /// process's budget first; and what each watcher could not watch reaches
+    /// the log. Linux shows the order: inotify refuses a directory this process
+    /// cannot read, so with no index directory both watchers have a failure
+    /// to log, in the order they started.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_index_directory_is_watched_before_the_source_tree_and_each_failure_is_logged() {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir().unwrap();
+        let unreadable = project.path().join("unreadable");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _readable_again = ReadableAgain(unreadable.clone());
+        if std::fs::read_dir(&unreadable).is_ok() {
+            eprintln!(
+                "skipped: this process reads a directory without permissions, so no watch of it fails"
+            );
+            return;
+        }
+        let paths = IndexPaths::resolve(project.path(), None).unwrap();
+        let index_dir = paths.current_root().display().to_string();
+        let unreadable = paths.project().join("unreadable").display().to_string();
+        let state = AppState {
+            project_root: paths.project().to_path_buf(),
+            paths: paths.clone(),
+            read_only: true,
+            read_only_reason: None,
+            port: std::sync::atomic::AtomicU16::new(0),
+            events: EventHub::new(),
+            caches: crate::caches::Caches::default(),
+            trail_author: std::sync::OnceLock::new(),
+        };
+
+        let ((), warnings) = warnings_while(|| ensure_watching(&state.events, &state));
+        let watching = state.events.watching();
+        let (source, index) = match state.events.inner.lock() {
+            Ok(mut inner) => take_watchers(&mut inner),
+            Err(_) => (None, None),
+        };
+        drop(index);
+        if let Some(source) = source {
+            source.stop();
+        }
+
+        let index_at = warnings.iter().position(|warning| {
+            warning.contains("index directory") && warning.contains(&index_dir)
+        });
+        let source_at = warnings.iter().position(|warning| {
+            warning.contains("file watcher warning") && warning.contains(&unreadable)
+        });
+        assert!(
+            matches!((index_at, source_at), (Some(index), Some(source)) if index < source),
+            "the index directory's warning comes before the source watcher's: \
+             index at {index_at:?}, source at {source_at:?} in {warnings:?}"
+        );
+        assert_eq!(
+            watching,
+            (true, false),
+            "the source watcher runs without one directory; the index watch failed"
+        );
+    }
+}
