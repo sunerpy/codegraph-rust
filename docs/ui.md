@@ -121,9 +121,11 @@ The index half starts first. On macOS both halves take FSEvents stream roots
 from one budget per process (see [Live file watch](cli.md#live-file-watch)),
 and a source tree with many followed links outside the project could
 otherwise spend it before the index directory had its root. A failed watch of
-the index directory is logged on stderr, and so are the source watcher's
-warnings, such as a linked directory it could not watch, as `serve` logs them;
-`hello` says which half came up.
+the index directory is logged on stderr. So are, as `serve` logs them, a project
+watch config the source half cannot load, a source watcher that fails to start
+(`file watcher failed to start`, as when the backend refuses the watch of the
+project root), and the running source watcher's warnings, such as a linked
+directory it could not watch; `hello` says which half came up.
 
 A file that changed since it was indexed is **drifted**: size and millisecond
 mtime first, then a sha256 when those disagree, so a rewrite of identical bytes
