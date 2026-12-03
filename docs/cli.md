@@ -1579,6 +1579,18 @@ also re-indexes the symlink. One exception is not watched: a file symlink whose
 target lies outside every indexed directory. Edits to that target are picked
 up by the next full `sync`.
 
+On macOS a followed directory link that leads out of the project needs an
+FSEvents stream root of its own, as the project root does, and the FSEvents
+backend lets one process hold stream roots up to a twelfth of its soft
+open-file limit (`ulimit -n`), counted across every watcher in the process.
+So the first watcher a process starts raises a lower soft limit to the hard
+limit (`ulimit -Hn`), capped at `OPEN_MAX` and at `kern.maxfilesperproc`. A
+link past the budget is still indexed, but its watch is refused with a warning
+in the log while the other watches keep working, and edits under it are picked
+up by the next full `sync`. To watch more such links, start the process with a
+higher soft limit, raise its hard limit when that is below `OPEN_MAX`, or link
+fewer directories outside the project.
+
 A file or directory whose name the index cannot store exactly is skipped: a
 name with a backslash, a name that is not valid UTF-8, or on Windows a name with
 `:`. Indexing does not store it, follow it as a link or descend into it, the
