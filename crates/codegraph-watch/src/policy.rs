@@ -7,6 +7,10 @@ use codegraph_extract::{ExtensionOverrides, RootGitignore, detect_language_with}
 
 pub const CODEGRAPH_NO_WATCH: &str = "CODEGRAPH_NO_WATCH";
 
+/// Directory names the watcher prunes beside the configured `ignore_dirs`,
+/// which are all the scan prunes by. They prune directories only: a file of
+/// one of these names is skipped only if `ignore_dirs` lists the name too,
+/// as in the scan.
 const WATCH_ONLY_DEFAULT_IGNORE_DIRS: &[&str] = &[
     ".cxx",
     ".externalNativeBuild",
@@ -25,13 +29,14 @@ pub struct WatchPolicy {
     root: PathBuf,
     /// STRUCTURAL skips, mirroring the scan's pre-include prune
     /// (`ScanRules::prunes_by_name`): the NAMES in the project's configured
-    /// `ignore_dirs` and the watch-only defaults, each compared whole with
-    /// every directory name on a path (see
+    /// `ignore_dirs`, the same set the scan prunes by, each compared whole
+    /// with every directory name on a path and with a file's own name; with
+    /// them, the watch-only defaults, which prune directories only (see
     /// [`matches_structural`](Self::matches_structural)). An entry holding a
     /// `/` or a `*` is no path or glob here, as in the scan. Nothing can undo
     /// one — not a `.gitignore` negation, not `include` — exactly as `scan_dir`
     /// `continue`s on them before it evaluates any pattern set.
-    structural_ignores: BTreeSet<String>,
+    ignore_dirs: BTreeSet<String>,
     /// The project's configured `ignore_paths` — the FIRST set of the NEGOTIABLE
     /// last-match-wins stream, ahead of `exclude` and `.gitignore`, mirroring the
     /// scan's `pattern_sets`. Matched with the SHARED whole-path matcher the scan
@@ -83,16 +88,11 @@ impl WatchPolicy {
         // two tiers: the structural prune nothing can undo, then the negotiable
         // `.gitignore` stream whose negations can opt an excluded path back in.
         let root = root.as_ref().to_path_buf();
-        let structural_ignores = ignore_dirs
-            .iter()
-            .map(String::as_str)
-            .chain(WATCH_ONLY_DEFAULT_IGNORE_DIRS.iter().copied())
-            .map(str::to_string)
-            .collect::<BTreeSet<_>>();
+        let ignore_dirs = ignore_dirs.iter().cloned().collect::<BTreeSet<_>>();
         let gitignore = RootGitignore::load(&root);
         Self {
             root,
-            structural_ignores,
+            ignore_dirs,
             ignore_paths: ignore_paths.to_vec(),
             gitignore,
             include: include.to_vec(),
@@ -178,9 +178,10 @@ impl WatchPolicy {
     /// `scan_project`/`scan_dir`, in the SAME order, so `sync`/watch keeps
     /// exactly the files `index --force` keeps.
     fn is_ignored(&self, relative: &str, is_dir: bool) -> bool {
-        // 1. Structural prune. `scan_dir` `continue`s on a configured ignore dir
-        //    before any pattern set or include runs, so neither a `.gitignore`
-        //    negation nor `include` can resurface one here either.
+        // 1. Structural prune. `scan_dir` `continue`s on an entry named in
+        //    `ignore_dirs`, a directory or a file, before any pattern set or
+        //    include runs, so neither a `.gitignore` negation nor `include`
+        //    can resurface one here either.
         if self.matches_structural(relative, is_dir) {
             return true;
         }
@@ -211,12 +212,14 @@ impl WatchPolicy {
         !force
     }
 
-    /// Whether `relative` is pruned by name: a directory on it — `relative`
-    /// itself when it is a directory, the ones above it when it is a file —
-    /// whose whole name is a structural name, as the scan prunes each
-    /// directory it meets by name at any depth. A `build` that is a JVM
-    /// package under a conventional source root is source, not output, so it
-    /// is kept (#1642, mirroring `scan_dir`).
+    /// Whether `relative` is pruned by name, as the scan prunes each entry it
+    /// meets by its whole name, at any depth, before it reads the entry's
+    /// kind: a directory on it — `relative` itself when it is a directory,
+    /// the ones above it when it is a file — named in `ignore_dirs` or the
+    /// watch-only defaults, or a file whose own name is in `ignore_dirs`. A
+    /// `build` directory that is a JVM package under a conventional source
+    /// root is source, not output, so it is kept (#1642, mirroring
+    /// `scan_dir`); a file named `build` is not, as in the scan.
     fn matches_structural(&self, relative: &str, is_dir: bool) -> bool {
         let segments = relative
             .split('/')
@@ -227,14 +230,19 @@ impl WatchPolicy {
         } else {
             segments.len().saturating_sub(1)
         };
-        (0..directories).any(|index| {
+        let directory_pruned = (0..directories).any(|index| {
             let name = segments[index];
-            self.structural_ignores.contains(name)
+            (self.ignore_dirs.contains(name) || WATCH_ONLY_DEFAULT_IGNORE_DIRS.contains(&name))
                 && !(name == "build"
                     && codegraph_core::config::is_jvm_source_build_dir(
                         &segments[..=index].join("/"),
                     ))
-        })
+        });
+        directory_pruned
+            || (!is_dir
+                && segments
+                    .last()
+                    .is_some_and(|name| self.ignore_dirs.contains(*name)))
     }
 
     /// The watcher's port of the scan's `is_path_ignored` fold over its ordered
@@ -745,7 +753,11 @@ mod tests {
     /// `prunes_by_name` compares them: a name prunes its directory at any
     /// depth and a partial name never does. An entry holding a `/` names no
     /// directory and one holding a `*` is no glob, so the scan indexes the
-    /// directories they seem to name, and the watcher must watch them.
+    /// directories they seem to name, and the watcher must watch them. The
+    /// scan prunes an entry by name before it reads the entry's kind, so an
+    /// entry also skips a file whose own whole name it is, a file named
+    /// `build` under a JVM source root too: that exception is for
+    /// directories. A watch-only default never skips a file the scan keeps.
     #[test]
     fn structural_ignores_match_whole_directory_names() {
         let dir = crate::sync::tests::TestDir::new("watch-policy-whole-names");
@@ -757,6 +769,7 @@ mod tests {
             "out/",
             "cmake-build-*",
             "*.egg-info",
+            "gen.ts",
         ]
         .map(str::to_string);
         let policy = WatchPolicy::with_config(dir.path(), &entries, &[], &[], &[]);
@@ -804,9 +817,24 @@ mod tests {
             ("gen/g.ts", true),
             ("cmake-build-debug/g.cpp", true),
             ("foo.egg-info/p.py", true),
+            ("gen.ts", false),
+            ("src/gen.ts", false),
+            ("src/gen.tsx", true),
         ] {
             if policy.should_handle_file(file) != handled {
                 wrong.push(format!("{file}: handled={}, want {handled}", !handled));
+            }
+        }
+        // With no pattern set, a file of any extension is allowed iff no
+        // name prunes it.
+        for (file, allowed) in [
+            ("src/dist", false),
+            ("src/main/java/com/acme/build", false),
+            ("x/.cache", true),
+            ("x/a/b", true),
+        ] {
+            if policy.allows_file_path(file) != allowed {
+                wrong.push(format!("{file}: allowed={}, want {allowed}", !allowed));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

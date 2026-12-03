@@ -67,7 +67,8 @@ pub struct IndexingConfig {
     /// Directory names pruned at any depth, by the index and the watcher
     /// alike: each entry is compared whole with a directory's name, so one
     /// holding a `/` or a `*` is no path or glob (loading one warns; see
-    /// [`Config::load_for_paths`]). Paths and patterns go in `exclude` or
+    /// [`Config::load_for_paths`]). A file whose own name equals an entry is
+    /// skipped too. Paths and patterns go in `exclude` or
     /// [`ignore_paths`](Self::ignore_paths).
     #[serde(default = "default_ignore_dirs")]
     pub ignore_dirs: Vec<String>,
