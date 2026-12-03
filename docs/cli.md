@@ -1188,7 +1188,7 @@ another binding than the one its state slot names is the exception: `status`
 reports it as [replaced](#codegraph-status--a-replaced-database), without the
 WAL fields. One that records no binding or has lost its extraction stamp is
 reported as above, since the published database's last rows can still be in
-the log.
+the log; `codegraph sync` rebuilds it.
 
 A `Current` index beside the uninit tombstone, which an `init` that published
 `Current` but could not remove the tombstone leaves, is reported the same way,

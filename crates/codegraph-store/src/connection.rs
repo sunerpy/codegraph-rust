@@ -879,8 +879,10 @@ impl Store {
             StoreWritePurpose::StaleSidecarRecovery,
         ) {
             Ok(StoreWriteOpen::Current(store)) => store,
-            // A replaced database is no Current one to recover; the gate that
-            // follows refuses it with its recovery.
+            // A replaced database is no Current one to recover. The gate that
+            // follows refuses one that records another binding as replaced,
+            // naming its recovery, and one without its binding or stamp for
+            // the sidecar; a sync rebuilds either.
             Err(
                 StoreError::DatabaseInUse { .. }
                 | StoreError::WritePurposeRejected {
