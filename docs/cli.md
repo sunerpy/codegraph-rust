@@ -63,7 +63,8 @@ reuses full-sync include/exclude/custom-extension rules and the same
 non-empty. Running status acquires only the normal read lease and does not mutate
 the database.
 
-In a git work tree, a full `index` or `sync` also records the commit it started at.
+In a git work tree, a full `index` or `sync` also records the commit it started at
+and the sparse checkout it started under.
 It records every path that may differ from that commit as well: paths git reported
 dirty during the build, files whose size or mtime moved while it ran, and paths a
 fresh scan and the database disagree on. Incremental syncs add the paths they
@@ -78,6 +79,14 @@ inventory still answers whenever git might not see a change:
 - the index was built through symlinks, or the repository has submodules;
 - an untracked nested repository or an `assume-unchanged` or `skip-worktree` entry
   is present;
+- the sparse checkout changed since the record: its patterns file (the one
+  `git rev-parse --git-path info/sparse-checkout` names, which a linked worktree
+  keeps for itself), `core.sparseCheckout` or `core.sparseCheckoutCone`. Widening
+  a sparse checkout brings files in without a `skip-worktree` entry or a
+  `git status` line, so the full inventory answers until the next full `index` or
+  `sync` records the new checkout;
+- the repository ignores the project's own folder, as a root `.gitignore` that
+  names `app/` ignores a project in `app/`: git lists nothing inside it;
 - git ignores a path the scan keeps, such as one under a nested `.gitignore` or an
   `include` override;
 - git might call changed bytes or names clean: `core.autocrlf`, any gitattributes
