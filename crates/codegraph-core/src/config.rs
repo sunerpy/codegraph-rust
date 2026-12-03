@@ -66,7 +66,7 @@ pub struct IndexingConfig {
     pub max_file_size: u64,
     /// Directory names pruned at any depth, by the index and the watcher
     /// alike: each entry is compared whole with a directory's name, so one
-    /// holding a `/` or a `*` is no path or glob (loading one warns; see
+    /// holding a `/`, a `\` or a `*` is no path or glob (loading one warns; see
     /// [`Config::load_for_paths`]). A file whose own name equals an entry is
     /// skipped too. Paths and patterns go in `exclude` or
     /// [`ignore_paths`](Self::ignore_paths).
@@ -355,8 +355,8 @@ impl Config {
     /// explicitly selected CLI or environment path must exist and parse
     /// successfully, and may be any readable file. This API never
     /// consults the process working directory or another project's paths, and it
-    /// does not cache across calls. An `ignore_dirs` entry holding a `/` or a
-    /// `*` warns once per project root in the process.
+    /// does not cache across calls. An `ignore_dirs` entry holding a `/`, a
+    /// `\` or a `*` warns once per project root in the process.
     pub fn load_for_paths(cli_path: Option<&Path>, paths: &IndexPaths) -> Result<Arc<Self>> {
         if let Some(path) = cli_path {
             return Self::from_path(path).map(|config| config.adopted_by(path, paths));
@@ -384,7 +384,7 @@ impl Config {
     }
 
     /// The config read from `origin` as the project at `paths` adopts it. An
-    /// `ignore_dirs` entry holding a `/` or a `*` is kept as written but warns
+    /// `ignore_dirs` entry holding a `/`, a `\` or a `*` is kept as written but warns
     /// once per project root in this process, since a long-lived server loads
     /// the config again for every request and every sync.
     fn adopted_by(self, origin: &Path, paths: &IndexPaths) -> Arc<Self> {
@@ -392,7 +392,7 @@ impl Config {
             .indexing
             .ignore_dirs
             .iter()
-            .filter(|entry| entry.contains(['/', '*']))
+            .filter(|entry| entry.contains(['/', '\\', '*']))
             .map(|entry| format!("{entry:?}"))
             .collect::<Vec<_>>();
         if !listed.is_empty()
@@ -1162,8 +1162,8 @@ ignore_paths = ["custom/gen*"]
         format!("[app]\nname = \"p\"\n\n[indexing]\nignore_dirs = [{entries}]\n")
     }
 
-    /// An `ignore_dirs` entry is one directory name, so one holding a `/` or
-    /// a `*` is no path or glob to the index or the watcher. Loading such a
+    /// An `ignore_dirs` entry is one directory name, so one holding a `/`, a
+    /// `\` or a `*` is no path or glob to the index or the watcher. Loading such a
     /// list warns once per project root in a process, however often a
     /// long-lived server loads it again, naming the file and the entries and
     /// pointing to `exclude` and `ignore_paths`. The list is kept as written.
@@ -1173,7 +1173,7 @@ ignore_paths = ["custom/gen*"]
         let (alpha, alpha_paths) = project_paths("ignore-dirs-alpha");
         let (beta, beta_paths) = project_paths("ignore-dirs-beta");
         let (clean, clean_paths) = project_paths("ignore-dirs-clean");
-        let listed = r#""node_modules", "a/b", "/dist", "dist/", "cmake-build-*""#;
+        let listed = r#""node_modules", "a/b", "/dist", "dist/", "cmake-build-*", 'vendor\gen'"#;
         write_current_config(&alpha_paths, &config_with_ignore_dirs(listed));
         write_current_config(&beta_paths, &config_with_ignore_dirs(r#""dist""#));
         let explicit = beta.join("explicit.toml");
@@ -1182,13 +1182,20 @@ ignore_paths = ["custom/gen*"]
 
         let (config, warnings) =
             logged_warnings(|| Config::load_for_paths(None, &alpha_paths).unwrap());
-        let written = ["node_modules", "a/b", "/dist", "dist/", "cmake-build-*"];
+        let written = [
+            "node_modules",
+            "a/b",
+            "/dist",
+            "dist/",
+            "cmake-build-*",
+            "vendor\\gen",
+        ];
         assert_eq!(config.indexing.ignore_dirs, written);
         assert_eq!(warnings.len(), 1, "{warnings:#?}");
         let origin = alpha_paths.config_toml().display().to_string();
         for part in [
             origin.as_str(),
-            "\"a/b\", \"/dist\", \"dist/\", \"cmake-build-*\"",
+            r#""a/b", "/dist", "dist/", "cmake-build-*", "vendor\\gen""#,
         ]
         .into_iter()
         .chain(["indexing.exclude", "indexing.ignore_paths"])
@@ -1216,7 +1223,24 @@ ignore_paths = ["custom/gen*"]
         let (_, later) = logged_warnings(|| Config::load_for_paths(None, &clean_paths).unwrap());
         assert_eq!(later.len(), 1, "a quiet load records no root: {later:#?}");
 
-        for dir in [alpha, beta, clean] {
+        // APP_CONFIG, the other source a release reads, warns the same way.
+        drop(_env);
+        let (app, app_paths) = project_paths("ignore-dirs-app");
+        let app_config = app.join("app-config.toml");
+        std::fs::write(&app_config, config_with_ignore_dirs(r#""lib/gen""#)).unwrap();
+        let _app_env = AppConfigEnvGuard::set(Some(&app_config));
+        let (_, warnings) = logged_warnings(|| {
+            for _ in 0..2 {
+                Config::load_for_paths(None, &app_paths).unwrap();
+            }
+        });
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(
+            warnings[0].contains(&app_config.display().to_string()),
+            "{warnings:#?}"
+        );
+
+        for dir in [alpha, beta, clean, app] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
