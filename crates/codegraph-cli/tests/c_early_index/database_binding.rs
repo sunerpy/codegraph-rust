@@ -24,9 +24,10 @@
 //! an output: `search` repeats the query in every answer, so the name proves
 //! nothing. Every run keeps the MCP registries inside the test's own directory
 //! and disables the daemon and the watcher, except the cold sessions of the
-//! two daemon-mode tests, which run in the default daemon mode, each test
+//! daemon-mode tests, which run in the default daemon mode, each test
 //! stopping any daemon its session started, and the foreground daemon the last
-//! test runs with the watcher off.
+//! test runs with the watcher off. One test also runs this test binary again
+//! as a child that writes to a database and dies without closing it.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -1230,7 +1231,8 @@ fn a_cold_session_in_daemon_mode_rebuilds_a_replaced_database() {
 }
 
 /// The same with the `-wal` and `-shm` a process killed with the swapped-in
-/// database open leaves beside it: they do not keep the daemon from
+/// database open leaves beside it: `status` and `search` still report the
+/// database as replaced, and the sidecars do not keep the daemon from
 /// rebuilding it.
 #[cfg(unix)]
 #[test]
@@ -1239,6 +1241,16 @@ fn a_cold_session_in_daemon_mode_rebuilds_a_replaced_database_beside_leftover_si
     let (a, b) = two_projects(&sandbox);
     swap_database(&b, &a);
     leave_sidecars_of_a_killed_process(&index_paths(&a).current_db());
+    let problems: Vec<String> = [
+        reported_as_replaced(&lifecycle(&sandbox, "status", &a, &["--json"])),
+        refused_as_replaced(&search(&sandbox, HOME_SYMBOL, &a)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert_no_problems(&problems);
+    // Neither command may have removed or folded them.
+    assert_sidecars_beside(&index_paths(&a).current_db());
     assert_a_cold_session_rebuilds_and_serves(&sandbox, &a);
 }
 
@@ -1272,6 +1284,12 @@ fn leave_sidecars_of_a_killed_process(db: &Path) {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_sidecars_beside(db);
+}
+
+/// Fails unless a non-empty `-wal` and `-shm` sit beside `db`.
+#[cfg(unix)]
+fn assert_sidecars_beside(db: &Path) {
     for suffix in ["-wal", "-shm"] {
         let mut sidecar = db.as_os_str().to_os_string();
         sidecar.push(suffix);

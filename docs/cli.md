@@ -1183,7 +1183,12 @@ reports `initialized: false`, `extractionStatus: "current"`, the typed refusal i
 `extractionStatusDetail`, and the trustworthy path and DB/WAL size fields; it omits
 file/node/edge counts and `journalMode`. Human output identifies this as
 `current (blocked by SQLite sidecar)`. `status` never checkpoints, deletes, or
-otherwise heals the sidecar.
+otherwise heals the sidecar. A database beside the leftover WAL that records
+another binding than the one its state slot names is the exception: `status`
+reports it as [replaced](#codegraph-status--a-replaced-database), without the
+WAL fields. One that records no binding or has lost its extraction stamp is
+reported as above, since the published database's last rows can still be in
+the log.
 
 A `Current` index beside the uninit tombstone, which an `init` that published
 `Current` but could not remove the tombstone leaves, is reported the same way,

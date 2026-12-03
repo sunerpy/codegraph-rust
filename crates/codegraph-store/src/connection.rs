@@ -1161,12 +1161,14 @@ fn corroborate_current_database_with(
 /// `published` is the binding the authoritative state slot names. When it
 /// names one, the database must record the same one; a database that records
 /// another or none, or one that lost its extraction stamp, is not the database
-/// the namespace published and is reported as replaced, ahead of the sidecar
-/// refusal and the stamp and schema checks, since none of them tells anything
-/// about a database the namespace did not publish. A database without the `project_metadata` table records
-/// neither row (see [`project_metadata_value`]). Only a schema positively
-/// newer than this binary's still changes the answer, as it does beside a
-/// tombstone: the rebuild would refuse such a database (see [`replaced`]).
+/// the namespace published and is reported as replaced, ahead of the stamp and
+/// schema checks, since neither tells anything about a database the namespace
+/// did not publish. A database that records another binding is reported so
+/// ahead of the sidecar refusal too; see the comment at that check. A database
+/// without the `project_metadata` table records neither row (see
+/// [`project_metadata_value`]). Only a schema positively newer than this
+/// binary's still changes the answer, as it does beside a tombstone: the
+/// rebuild would refuse such a database (see [`replaced`]).
 ///
 /// `allow_live_sidecar` relaxes ONLY the sidecar check, and only for a
 /// write-capable open. The sidecar-free rule is an artifact contract for the
@@ -1205,19 +1207,34 @@ fn corroborate_current_database_options(
     if !artifact_exists(&db_path)? {
         return Err(StoreError::CurrentDatabaseMissing { path: db_path });
     }
-    // A sidecar is refused only once the main file shows this is the database
-    // the namespace published. The binding and the stamp a slot names are
-    // always in the main file (a publication follows a complete checkpoint),
-    // and the image is read without opening a sidecar, so a database the
-    // namespace did not publish is `Replaced` whatever sits beside it; the
-    // rebuild that recovers it removes the sidecars with it.
     let sidecar = if allow_live_sidecar {
         None
     } else {
         first_existing_database_sidecar(paths)?
     };
-    let (conn, source_conn) = open_read_only_without_sidecars(&db_path)?;
-    if let Some(reason) = binding_mismatch(&conn, &db_path, published)? {
+    // The image is the main file's bytes; reading it opens no sidecar.
+    let image = open_read_only_without_sidecars(&db_path).and_then(|(conn, source_conn)| {
+        let mismatch = binding_mismatch(&conn, &db_path, published)?;
+        Ok((mismatch, conn, source_conn))
+    });
+    if let Some(path) = sidecar {
+        // Beside a sidecar only a database that records another binding than
+        // the slot names is answered as replaced: a published database's
+        // binding never changes, and a rebuild starts from a new file, so that
+        // one is not the published database whatever sits beside it, and the
+        // rebuild that recovers it removes the sidecars with it. A missing
+        // binding or stamp proves nothing here: a checkpoint another
+        // connection held back can leave the published database's last rows
+        // in the log. Every other answer stays the sidecar refusal.
+        return match image {
+            Ok((Some(ReplacedReason::BindingMismatch), ..)) => {
+                replaced(&db_path, check_schema, ReplacedReason::BindingMismatch)
+            }
+            _ => Err(StoreError::CurrentWithDatabaseSidecar { path }),
+        };
+    }
+    let (mismatch, conn, source_conn) = image?;
+    if let Some(reason) = mismatch {
         return replaced(&db_path, check_schema, reason);
     }
     let stamp =
@@ -1230,9 +1247,6 @@ fn corroborate_current_database_options(
     if stamp.is_none() {
         // Every database a rebuild publishes carries its stamp.
         return replaced(&db_path, check_schema, ReplacedReason::StampMissing);
-    }
-    if let Some(path) = sidecar {
-        return Err(StoreError::CurrentWithDatabaseSidecar { path });
     }
     validate_extraction_stamp(&db_path, stamp)?;
     if check_schema {

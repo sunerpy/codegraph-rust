@@ -485,11 +485,13 @@ mod tests {
     }
 
     /// A `-wal` or `-shm` beside the database, as a process killed with it
-    /// open leaves them, does not hide a replaced database: the read and
-    /// status gates still report it as `Replaced`, which is what a starting
-    /// daemon rebuilds, and leave the sidecars where they are. The database
-    /// the slot names, and one that lost its stamp, keep their answers: the
-    /// sidecar refusal and `StampMissing`.
+    /// open leaves them, does not hide a database that records another
+    /// binding than the slot names: reads and status report it as `Replaced`,
+    /// which is what a starting daemon rebuilds, and leave the sidecars where
+    /// they are; the rebuild removes them. A database whose binding or stamp
+    /// is missing is refused for the sidecar instead, as the published
+    /// database beside a sidecar is: a checkpoint another connection held
+    /// back can leave the published database's last rows in the log.
     #[test]
     fn a_replaced_database_beside_a_sidecar_is_still_replaced() {
         let sidecar = |paths: &IndexPaths, suffix: &str| {
@@ -497,16 +499,22 @@ mod tests {
             path.push(suffix);
             PathBuf::from(path)
         };
+        let leave_sidecars = |paths: &IndexPaths| {
+            std::fs::write(sidecar(paths, "-wal"), b"").expect("leave a -wal");
+            std::fs::write(sidecar(paths, "-shm"), b"").expect("leave a -shm");
+        };
+        let refused_for_the_sidecar = |paths: &IndexPaths, what: &str| {
+            let error = Store::open_for_read(paths, deadline(), || false)
+                .expect_err("a database beside a sidecar is not served");
+            assert!(
+                matches!(&error, StoreError::CurrentWithDatabaseSidecar { .. }),
+                "{what}: {error:?}"
+            );
+        };
         let (_home, paths) = indexed("sidecar-home");
         let (_other, other) = indexed("sidecar-other");
-        std::fs::write(sidecar(&paths, "-wal"), b"").expect("leave a -wal");
-        std::fs::write(sidecar(&paths, "-shm"), b"").expect("leave a -shm");
-        let error = Store::open_for_read(&paths, deadline(), || false)
-            .expect_err("the published database beside a sidecar is refused");
-        assert!(
-            matches!(&error, StoreError::CurrentWithDatabaseSidecar { .. }),
-            "{error:?}"
-        );
+        leave_sidecars(&paths);
+        refused_for_the_sidecar(&paths, "the published database");
 
         let staged = paths.current_db().with_file_name(".swap.tmp");
         std::fs::copy(other.current_db(), &staged).expect("stage the other database");
@@ -524,14 +532,29 @@ mod tests {
             sidecar(&paths, "-wal").exists() && sidecar(&paths, "-shm").exists(),
             "a gate removed a sidecar"
         );
+        rebuild(&paths, RebuildKind::Reindex);
+        assert_no_sidecars(&paths.current_db());
+        assert_eq!(replaced(&paths), None, "the rebuilt index is served");
+        assert_ne!(
+            authority(&paths).record.database_binding,
+            authority(&other).record.database_binding
+        );
 
-        let (_project, lost) = indexed("sidecar-lost-stamp");
+        let (_project, lost_binding) = indexed("sidecar-lost-binding");
         alter_database(
-            &lost,
+            &lost_binding,
+            &format!("DELETE FROM project_metadata WHERE key = '{NAMESPACE_BINDING_KEY}';"),
+        );
+        leave_sidecars(&lost_binding);
+        refused_for_the_sidecar(&lost_binding, "a database without its binding");
+
+        let (_project, lost_stamp) = indexed("sidecar-lost-stamp");
+        alter_database(
+            &lost_stamp,
             &format!("DELETE FROM project_metadata WHERE key = '{EXTRACTION_VERSION_KEY}';"),
         );
-        std::fs::write(sidecar(&lost, "-wal"), b"").expect("leave a -wal");
-        assert_eq!(replaced(&lost), Some(ReplacedReason::StampMissing));
+        leave_sidecars(&lost_stamp);
+        refused_for_the_sidecar(&lost_stamp, "a database without its stamp");
     }
 
     /// A database without the binding its bound slot names, one without its
