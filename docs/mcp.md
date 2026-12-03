@@ -842,7 +842,13 @@ The stdio server resolves a default project from these sources:
    advertises (`rootUri`, `rootPath`, or `workspaceFolders[0].uri`) — provided
    that path is already indexed. If the client does not include those fields but
    advertises `capabilities.roots`, the server sends a `roots/list` request and
-   adopts the first indexed root from the response.
+   adopts the first indexed root from the response. A `file://` URI is
+   percent-decoded. On Windows a drive letter after an empty or `localhost` host
+   starts the path (`file:///C:/repo`, or `file:///c%3A/repo` as VS Code writes
+   it, is `C:/repo`), and any other host names a UNC share
+   (`file://server/share/repo` is `\\server\share\repo`), which is refused as a
+   network path ([Sensitive folders](#sensitive-folders)). Elsewhere the host is
+   dropped.
 
 A [sensitive folder](#sensitive-folders) is never the default project, whichever
 source names it.

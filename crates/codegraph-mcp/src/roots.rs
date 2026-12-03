@@ -1038,13 +1038,57 @@ fn default_is_adoptable(default_project: Option<&PathBuf>, cwd: Option<&Path>) -
 }
 
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    file_uri_to_path_on(uri, cfg!(windows))
+}
+
+/// The path a `file://` URI names. What follows `file://` up to the first `/`
+/// is the authority, and the rest, percent-decoded, is the path; a URI with no
+/// `/` after `file://` is read as the path it holds. On Windows a drive letter
+/// after an empty or `localhost` authority (`file:///C:/x`, or `file:///c%3A/x`
+/// as VS Code writes it) starts the path, a drive letter in the authority
+/// itself (`file://C:/x`) does too, and any other authority names a UNC share
+/// (`file://server/share/x` is `\\server\share\x`), which the root guard then
+/// refuses as a network path. Elsewhere the authority is dropped, as upstream
+/// does.
+fn file_uri_to_path_on(uri: &str, windows: bool) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let path_part = rest.find('/').map(|idx| &rest[idx..]).unwrap_or(rest);
+    let Some(slash) = rest.find('/') else {
+        let decoded = percent_decode(rest);
+        return (!decoded.is_empty()).then(|| PathBuf::from(decoded));
+    };
+    let (authority, path_part) = rest.split_at(slash);
     let decoded = percent_decode(path_part);
+    if windows {
+        let authority = percent_decode(authority);
+        if is_drive_designator(&authority) {
+            return Some(PathBuf::from(format!("{authority}{decoded}")));
+        }
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            let share = decoded.replace('/', "\\");
+            return Some(PathBuf::from(format!("\\\\{authority}{share}")));
+        }
+        if let Some(drive_path) = decoded.strip_prefix('/')
+            && starts_with_drive(drive_path)
+        {
+            return Some(PathBuf::from(drive_path));
+        }
+    }
     if decoded.is_empty() {
         return None;
     }
     Some(PathBuf::from(decoded))
+}
+
+/// `C:` alone: one ASCII letter and a colon.
+fn is_drive_designator(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// `C:` alone or followed by a separator.
+fn starts_with_drive(path: &str) -> bool {
+    path.get(..2).is_some_and(is_drive_designator)
+        && matches!(path.as_bytes().get(2), None | Some(b'/' | b'\\'))
 }
 
 fn canonicalize_lenient(path: &Path) -> PathBuf {
@@ -1463,6 +1507,59 @@ mod tests {
         assert_eq!(
             file_uri_to_path("file:///abs/path"),
             Some(PathBuf::from("/abs/path"))
+        );
+    }
+
+    /// A Windows client names its root `file:///C:/…`, or `file:///c%3A/…` as
+    /// VS Code encodes the colon; the drive letter starts the path. A host
+    /// other than `localhost` names a UNC share, which the root guard refuses
+    /// as a network path. The bare `file://C:\…` some callers write is still
+    /// read as the path it holds.
+    #[test]
+    fn a_windows_file_uri_names_its_drive_or_share() {
+        let windows = |uri| file_uri_to_path_on(uri, true);
+        assert_eq!(
+            windows("file:///C:/Users/me/repo"),
+            Some(PathBuf::from("C:/Users/me/repo"))
+        );
+        assert_eq!(
+            windows("file:///c%3A/Users/me/my%20repo"),
+            Some(PathBuf::from("c:/Users/me/my repo"))
+        );
+        assert_eq!(
+            windows("file://localhost/D:/src"),
+            Some(PathBuf::from("D:/src"))
+        );
+        assert_eq!(windows("file:///E:"), Some(PathBuf::from("E:")));
+        assert_eq!(
+            windows("file://C:/Users/me/repo"),
+            Some(PathBuf::from("C:/Users/me/repo"))
+        );
+        assert_eq!(
+            windows("file://fileserver/share/repo"),
+            Some(PathBuf::from(r"\\fileserver\share\repo"))
+        );
+        assert_eq!(
+            windows(r"file://C:\Users\me\repo"),
+            Some(PathBuf::from(r"C:\Users\me\repo"))
+        );
+        assert_eq!(windows("file:///"), Some(PathBuf::from("/")));
+        assert_eq!(windows("file://"), None);
+    }
+
+    /// Elsewhere a URI's path is used as it is and its host is dropped, as
+    /// upstream does.
+    #[test]
+    fn a_unix_file_uri_keeps_its_path() {
+        let unix = |uri| file_uri_to_path_on(uri, false);
+        assert_eq!(unix("file:///C:/x"), Some(PathBuf::from("/C:/x")));
+        assert_eq!(
+            unix("file://fileserver/share/repo"),
+            Some(PathBuf::from("/share/repo"))
+        );
+        assert_eq!(
+            unix("file:///home/me/repo"),
+            Some(PathBuf::from("/home/me/repo"))
         );
     }
 
