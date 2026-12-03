@@ -503,6 +503,266 @@ fn a_plain_init_ignores_the_checked_folder_variable() {
     );
 }
 
+/// The variables of the lease barrier `codegraph-store` compiles into test
+/// builds: the lease to stop at (`shared` or `exclusive`), and the address of
+/// the test's listener, which gets one arrival byte and answers `R`.
+#[cfg(unix)]
+const BARRIER_MODE: &str = "CODEGRAPH_TEST_LEASE_BARRIER_MODE";
+#[cfg(unix)]
+const BARRIER_ADDR: &str = "CODEGRAPH_TEST_LEASE_BARRIER_ADDR";
+
+/// A listener for the lease barrier and its address.
+#[cfg(unix)]
+fn lease_barrier() -> (std::net::TcpListener, String) {
+    let barrier = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the lease barrier");
+    barrier
+        .set_nonblocking(true)
+        .expect("poll the lease barrier");
+    let address = barrier.local_addr().expect("barrier address").to_string();
+    (barrier, address)
+}
+
+/// Wait until `child` stops at the lease barrier and says `marker`; the
+/// returned stream lets it go on. A child that ends first, or does not arrive
+/// within [`LEASE_WAIT`], fails the test.
+#[cfg(unix)]
+fn parked_at(
+    barrier: &std::net::TcpListener,
+    marker: u8,
+    child: &mut Child,
+) -> std::net::TcpStream {
+    let deadline = Instant::now() + LEASE_WAIT;
+    loop {
+        match barrier.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(LEASE_WAIT)).unwrap();
+                let mut arrived = [0_u8; 1];
+                stream
+                    .read_exact(&mut arrived)
+                    .expect("the barrier's arrival byte");
+                assert_eq!(arrived, [marker], "the lease barrier's arrival byte");
+                return stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("accept at the lease barrier: {error}"),
+        }
+        if let Some(status) = child.try_wait().expect("poll codegraph") {
+            let (stdout, stderr) = output_of_ended(child);
+            panic!(
+                "codegraph ended with {status} before it reached the lease barrier\n\
+                 stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "codegraph did not reach the lease barrier within {LEASE_WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// What a child that already ended wrote on stdout and stderr.
+#[cfg(unix)]
+fn output_of_ended(child: &mut Child) -> (String, String) {
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    (stdout, stderr)
+}
+
+/// A `git` for one process: run for a repository command, as a build runs it
+/// before its scan, it marks `arrived`, waits until `go` exists (at most about
+/// 20 s), then runs the real git. With `go` already there it only marks.
+#[cfg(unix)]
+fn gated_git(dir: &Path, arrived: &Path, go: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("find git")
+            .stdout,
+    )
+    .expect("UTF-8 git path");
+    let real = real.trim();
+    assert!(!real.is_empty(), "git must be on PATH");
+    fs::create_dir_all(dir).unwrap();
+    let script = dir.join("git");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  exec '{real}' \"$@\"\nfi\n\
+             : > '{}'\ni=0\nwhile [ ! -e '{}' ] && [ \"$i\" -lt 2000 ]; do\n  sleep 0.01\n  \
+             i=$((i + 1))\ndone\nexec '{real}' \"$@\"\n",
+            arrived.display(),
+            go.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&script);
+    dir.to_path_buf()
+}
+
+/// `PATH` with `dir` first.
+#[cfg(unix)]
+fn path_with(dir: &Path) -> String {
+    format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// The folder the session checked became a link to another folder after the
+/// `init` of the automatic initialization compared its identity, before the
+/// build resolved it again. The build resolves the other folder and stops
+/// there: it creates nothing in it (no index directory, lock or `.gitignore`)
+/// and runs no git in it, so it does not scan it either. The `init` stops at
+/// the check for a running build of the folder's unfinished index, under the
+/// shared lease, while the test swaps the folder.
+#[cfg(unix)]
+#[test]
+fn auto_init_reads_nothing_in_a_folder_the_checked_one_became_a_link_to() {
+    use std::io::Write as _;
+
+    let fixture = Fixture::new("auto-init-relinked");
+    let project = fixture.project();
+    let paths = fixture.paths();
+    drop(fixture.rebuild_elsewhere(&paths));
+    let slots = slot_bytes(&paths);
+    let moved = fixture.base.join("project.orig");
+    let elsewhere = fixture.base.join("notes");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("notes.rs"), "pub fn note() {}\n").unwrap();
+    let ran_git = fixture.base.join("git-ran");
+    let go = fixture.base.join("git-go");
+    fs::write(&go, b"").unwrap();
+    let git = gated_git(&fixture.base.join("gated-git"), &ran_git, &go);
+    let (barrier, address) = lease_barrier();
+    let mut command = auto_init_of_project(&fixture, Some(paths.project_identity()));
+    command
+        .env(BARRIER_MODE, "shared")
+        .env(BARRIER_ADDR, &address)
+        .env("PATH", path_with(&git));
+
+    let started = Instant::now();
+    let mut child = command.spawn().expect("spawn codegraph");
+    let mut release = parked_at(&barrier, b'S', &mut child);
+    fs::rename(&project, &moved).expect("move the checked folder");
+    std::os::unix::fs::symlink(&elsewhere, &project).expect("link its name elsewhere");
+    release.write_all(b"R").expect("release the lease barrier");
+    let run = finish(child, started);
+
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the automatic init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let body = error_body(&run);
+    assert!(
+        body.contains("is not the folder the MCP session checked"),
+        "the error must say that the folder is not the one the session checked: {body}"
+    );
+    assert!(
+        fs::symlink_metadata(elsewhere.join(".codegraph")).is_err(),
+        "nothing may be created in the folder the link leads to"
+    );
+    assert!(
+        !ran_git.exists(),
+        "the init must not run git, or scan, in the folder the link leads to"
+    );
+    let moved_slots = paths
+        .state_slots()
+        .map(|slot| fs::read(moved.join(".codegraph").join(slot.file_name().unwrap())).ok());
+    assert_eq!(
+        moved_slots, slots,
+        "the checked folder's index stays as it was"
+    );
+}
+
+/// The parent of the folder the session checked became a link to another
+/// directory while the build scanned the folder, so the same path now leads
+/// to another folder of the same name. The build creates nothing there (no
+/// index directory, lock or `.gitignore`) and nothing in the folder the
+/// session checked. The `init` stops in the git it runs before its scan while
+/// the test swaps the parent.
+#[cfg(unix)]
+#[test]
+fn auto_init_creates_nothing_where_a_parent_replaced_during_its_scan_leads() {
+    let fixture = Fixture::new("auto-init-parent-relinked");
+    let team = fixture.base.join("team");
+    let checked = team.join("app");
+    let other = fixture.base.join("other");
+    let elsewhere = other.join("app");
+    fs::create_dir_all(&checked).unwrap();
+    fs::write(checked.join("main.rs"), "pub fn main_entry() {}\n").unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("notes.rs"), "pub fn note() {}\n").unwrap();
+    let paths = IndexPaths::resolve(&checked, None).expect("resolve the checked folder");
+    let arrived = fixture.base.join("git-arrived");
+    let go = fixture.base.join("git-go");
+    let git = gated_git(&fixture.base.join("gated-git"), &arrived, &go);
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", checked.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env("CODEGRAPH_AUTO_INIT_INTERNAL", "1")
+        .env(CHECKED_IDENTITY, paths.project_identity())
+        .env("PATH", path_with(&git));
+
+    let started = Instant::now();
+    let mut child = command.spawn().expect("spawn codegraph");
+    while !arrived.exists() {
+        if let Some(status) = child.try_wait().expect("poll codegraph") {
+            let (stdout, stderr) = output_of_ended(&mut child);
+            panic!(
+                "codegraph ended with {status} before it ran git\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        assert!(
+            started.elapsed() < RUN_WATCHDOG,
+            "codegraph neither ran git nor ended"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fs::rename(&team, fixture.base.join("team.orig")).expect("move the checked parent");
+    std::os::unix::fs::symlink(&other, &team).expect("link the parent's name elsewhere");
+    fs::write(&go, b"").unwrap();
+    let run = finish(child, started);
+
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the automatic init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let body = error_body(&run);
+    assert!(
+        body.contains("is not the folder the MCP session checked"),
+        "the error must say that the folder is not the one the session checked: {body}"
+    );
+    assert!(
+        fs::symlink_metadata(elsewhere.join(".codegraph")).is_err(),
+        "nothing may be created in the folder the link leads to"
+    );
+    assert!(
+        fs::symlink_metadata(fixture.base.join("team.orig/app/.codegraph")).is_err(),
+        "nothing may be created in the folder the session checked"
+    );
+}
+
 /// The line `init` prints on stderr before it rebuilds an index whose previous
 /// build did not finish.
 #[cfg(unix)]

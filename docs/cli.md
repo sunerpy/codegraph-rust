@@ -1360,8 +1360,8 @@ The launcher selects a mode in this exact order:
 > session sets it on the same `init` to the project identity of the folder it
 > checked. That `init` reads it only with `CODEGRAPH_AUTO_INIT_INTERNAL=1`, and
 > exits 1 without building when it is unset or empty, or when the folder it
-> resolves has another identity, checked once the folder is resolved and again
-> under the index lock. Do not set it yourself.
+> resolves has another identity, checked each time the folder is resolved, just
+> before the index lock is taken and again under it. Do not set it yourself.
 
 ### Detached daemon lifecycle
 

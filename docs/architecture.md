@@ -768,11 +768,12 @@ CLI binary. That initializer starts `codegraph init <folder>` detached
 the `IndexPaths::project_identity` of the folder the session checked, and every
 standard stream on the null device; a thread waits for it and sends how it
 exited over a watch channel. The `init` compares that identity with the folder
-it resolves before it creates anything, and its rebuild
-(`begin_auto_init_rebuild` in `codegraph-store`) resolves the folder again and
-compares once more as soon as it holds the outer exclusive lease; a mismatch
-ends it with `RebuildError::NotTheCheckedProject` and exit status 1 before any
-database or state is written. The `init` builds as `RebuildKind::AutoInit`:
+it resolves, before it creates anything and again before it scans, and its
+rebuild (`begin_auto_init_rebuild` in `codegraph-store`) resolves the folder
+again and compares once more just before it takes the outer exclusive lease and
+as soon as it holds it; a mismatch ends it with
+`RebuildError::NotTheCheckedProject` and exit status 1 before any database or
+state is written. The `init` builds as `RebuildKind::AutoInit`:
 under the outer exclusive lease it accepts only a missing namespace, returns
 `RebuildError::AlreadyCurrent` without changing a byte when another process
 published the index first, and refuses every other state before it writes. The

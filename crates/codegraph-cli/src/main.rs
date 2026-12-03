@@ -1696,22 +1696,19 @@ fn cmd_init(
 /// (only an index that is still missing once the lease is held), waiting at
 /// most [`auto_init::LEASE_TIMEOUT`] for each lease, and writing no agent
 /// configuration. It builds only the folder the session checked
-/// ([`auto_init::checked_identity`]), compared once it resolved the folder and
-/// again under the rebuild's lease. [`auto_init::outcome`] judges how it ended.
+/// ([`auto_init::checked_identity`]), compared each time it resolves the
+/// folder, before the rebuild takes its lease and again under it.
+/// [`auto_init::outcome`] judges how it ended.
 fn init_for_auto_init(project: &Path, diagnostics: &DiagnosticArgs) -> Result<()> {
     let checked = auto_init::checked_identity(project)?;
     guard_indexable_root(project)?;
     // The folder `project` resolves to must be the one the session checked,
     // the same physical directory, before anything is created: one replaced
     // since then, by a link to another folder for instance, is not built. The
-    // rebuild checks again under its lease.
+    // build compares again when it resolves the folder, and the rebuild before
+    // it takes its lease and under it.
     let paths = index_paths(project)?;
-    if paths.project_identity() != checked {
-        return Err(codegraph_store::RebuildError::NotTheCheckedProject {
-            path: paths.project().to_path_buf(),
-        }
-        .into());
-    }
+    auto_init::refuse_unless_checked(&paths, &checked)?;
     // Another process's running build makes this one step aside. A `building`
     // index nobody holds is left to the rebuild, which refuses it: only an
     // explicit init rebuilds what an unfinished build left behind.
@@ -7839,6 +7836,12 @@ fn index_project_inner(
     let _huge_pages_off = HugePagesOff::begin();
     let started = std::time::Instant::now();
     let paths = index_paths(project)?;
+    // An automatic initialization reads nothing of a folder other than the one
+    // the session checked: the folder may have been replaced since `init`
+    // compared it.
+    if let FullBuild::AutoInit { checked } = build {
+        auto_init::refuse_unless_checked(&paths, checked)?;
+    }
     let index_root = paths.current_root().to_path_buf();
     // THIS project's own immutable config + extension overrides, read from its
     // resolved current index root. Nothing consults a process-global value,

@@ -1144,12 +1144,13 @@ inheritable handles, the pipes the host gave the session for its standard
 streams among them, so after the session exits, a host that waits for those
 pipes to close does not see them close until the build ends.
 
-The session also hands the build the identity of the folder it checked. Once
-the build has resolved the folder, and again once it holds the index lock, it
-checks by file identity that the folder is the one the session checked, the
-same physical directory. When it is not, as when the folder was replaced by a
-link to another folder after the session checked it, the build writes no
-database and no index state and ends as a failed build (`exit status 1`).
+The session also hands the build the identity of the folder it checked. The
+build checks by file identity that the folder is the one the session checked,
+the same physical directory: before it scans the folder, again just before it
+takes the index lock, and once more while it holds the lock. When it is not, as
+when the folder was replaced by a link to another folder after the session
+checked it, the build writes no database and no index state and ends as a
+failed build (`exit status 1`).
 
 The `initialize` instructions and `tools/list` are the same with the switch on
 or off. The call that starts a build waits for it for up to

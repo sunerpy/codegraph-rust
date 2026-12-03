@@ -16,8 +16,9 @@
 //!   only while the running executable's path still resolves to that file.
 //! - That `init` is told the project identity of the folder the session
 //!   checked ([`checked_identity`]). It builds nothing and exits 1 unless the
-//!   folder it resolves has that identity, once it resolved the folder and
-//!   again under the rebuild's lease ([`codegraph_store::begin_auto_init_rebuild`]).
+//!   folder it resolves has that identity ([`refuse_unless_checked`]), each
+//!   time it resolves the folder, before the rebuild takes its lease and again
+//!   under it ([`codegraph_store::begin_auto_init_rebuild`]).
 //! - That `init` builds as [`codegraph_store::RebuildKind::AutoInit`] and
 //!   waits at most [`LEASE_TIMEOUT`] for a lease. [`outcome`] makes an index
 //!   another process finished meanwhile a success, and an index another
@@ -80,6 +81,24 @@ pub(crate) fn checked_identity(project: &Path) -> anyhow::Result<String> {
              {CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY} does not name the folder the MCP session checked",
             codegraph_core::display::escape_path(project)
         ),
+    }
+}
+
+/// Refuse the `paths` an automatic initialization resolved unless they name
+/// the folder the MCP session checked, the one whose project identity is
+/// `checked` ([`checked_identity`]): the same physical directory. A folder
+/// replaced since the session looked, by a link to another one for instance,
+/// resolves to the other folder, which is named in the error.
+pub(crate) fn refuse_unless_checked(
+    paths: &codegraph_core::IndexPaths,
+    checked: &str,
+) -> Result<(), RebuildError> {
+    if paths.project_identity() == checked {
+        Ok(())
+    } else {
+        Err(RebuildError::NotTheCheckedProject {
+            path: paths.project().to_path_buf(),
+        })
     }
 }
 

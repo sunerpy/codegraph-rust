@@ -323,12 +323,14 @@ pub fn begin_full_rebuild(
 /// [`IndexPaths::project_identity`] is `checked`. `codegraph_dir` is the
 /// `CODEGRAPH_DIR` that `paths` were resolved with.
 ///
-/// Once the outer exclusive lease is held, before anything else under it is
-/// read or written, the folder `paths` name is resolved again: unless that
-/// gives `paths` once more and `paths` carry the checked identity, the
-/// rebuild ends with [`RebuildError::NotTheCheckedProject`] and writes no
-/// database and no state. What taking the lease created (a new index
-/// directory with its lock and `.gitignore`) stays.
+/// Before the outer exclusive lease is taken, and again once it is held,
+/// before anything else under it is read or written, the folder `paths` name
+/// is resolved again: unless that gives `paths` once more and `paths` carry
+/// the checked identity, the rebuild ends with
+/// [`RebuildError::NotTheCheckedProject`] and writes no database and no state.
+/// Refused before the lease, it creates nothing; refused under it, what taking
+/// the lease created (a new index directory with its lock and `.gitignore`)
+/// stays.
 pub fn begin_auto_init_rebuild(
     paths: &IndexPaths,
     checked: &str,
@@ -397,8 +399,13 @@ fn begin_checked_full_rebuild(
     cancelled: impl FnMut() -> bool,
     fault: &mut impl RebuildFault,
 ) -> Result<FullRebuild, RebuildError> {
+    // Before the lease is taken, so that a folder replaced since `paths` were
+    // resolved gets no index directory, lock or `.gitignore` from it, and
+    // again first under the lease, before anything of the namespace is read.
+    if let Some(checked) = checked {
+        checked.refuse_unless_named_by(paths)?;
+    }
     let lease = acquire_outer_exclusive(paths, kind, deadline, cancelled)?;
-    // First under the lease, before anything of the namespace is read.
     if let Some(checked) = checked {
         checked.refuse_unless_named_by(paths)?;
     }
@@ -2979,9 +2986,9 @@ mod tests {
     /// The folder the session checked was replaced by a link to another folder
     /// after the build resolved its paths and before it took the lease, as
     /// another local user who can write its parent could do. The other folder
-    /// holds an index directory with its lock and no state, so the lease is
-    /// taken there; resolved again under it, the paths name the other folder,
-    /// and nothing is written in it.
+    /// holds an index directory with its lock and no state, where a lease
+    /// could be taken; resolved again, the paths name the other folder, and
+    /// nothing is written in it.
     #[cfg(unix)]
     #[test]
     fn auto_init_builds_nothing_in_a_folder_replaced_by_a_link_before_its_lease() {
@@ -3014,6 +3021,42 @@ mod tests {
         assert_no_index_written(&elsewhere_paths, "the folder the link leads to");
         assert!(
             std::fs::symlink_metadata(parent.0.join("app.orig").join(".codegraph")).is_err(),
+            "nothing is created in the folder the session checked"
+        );
+    }
+
+    /// The parent of the folder the session checked was replaced by a link
+    /// to another directory after the build resolved its paths, so the same
+    /// path now leads to another folder of the same name, one with no index
+    /// directory. Nothing is created there: no index directory, lock or
+    /// `.gitignore`.
+    #[cfg(unix)]
+    #[test]
+    fn auto_init_creates_nothing_in_a_folder_a_parent_replaced_by_a_link_leads_to() {
+        let parent = TempProject::new("auto-init-parent-replaced");
+        let team = parent.0.join("team");
+        let checked = team.join("app");
+        let elsewhere = parent.0.join("other").join("app");
+        std::fs::create_dir_all(&checked).expect("create the checked folder");
+        std::fs::create_dir_all(&elsewhere).expect("create the other folder");
+        let paths = IndexPaths::resolve(&checked, None).expect("resolve the checked folder");
+        std::fs::rename(&team, parent.0.join("team.orig")).expect("move the checked parent");
+        std::os::unix::fs::symlink(parent.0.join("other"), &team)
+            .expect("link the parent's name elsewhere");
+
+        let error =
+            begin_auto_init_rebuild(&paths, paths.project_identity(), None, deadline(), || false)
+                .expect_err("auto-init must not build the folder the link leads to");
+        assert!(
+            matches!(error, RebuildError::NotTheCheckedProject { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(
+            std::fs::symlink_metadata(elsewhere.join(".codegraph")).is_err(),
+            "nothing may be created in the folder the link leads to"
+        );
+        assert!(
+            std::fs::symlink_metadata(parent.0.join("team.orig/app/.codegraph")).is_err(),
             "nothing is created in the folder the session checked"
         );
     }
