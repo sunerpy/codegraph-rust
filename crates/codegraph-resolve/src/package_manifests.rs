@@ -12,6 +12,7 @@
 
 use std::collections::BTreeSet;
 
+use codegraph_core::project_path::is_stored_form;
 use serde_json::Value;
 
 use crate::types::ResolutionContext;
@@ -251,10 +252,12 @@ pub fn manifest_inputs(files: &[String]) -> Vec<String> {
 }
 
 /// The directory a project-relative file sits in (`""` at the root), or
-/// `None` for a path that could leave the project (absolute, or with a `..`
-/// segment), whose manifests are never read.
+/// `None` for a path whose manifests are never read: one not in the form
+/// the index stores paths in ([`is_stored_form`]), or one that could leave
+/// the project (absolute, a drive prefix, or a `..` segment).
 fn importing_dir(file: &str) -> Option<&str> {
-    if file.starts_with('/')
+    if !is_stored_form(file)
+        || file.starts_with('/')
         || file.as_bytes().get(1) == Some(&b':')
         || file.split('/').any(|segment| segment == "..")
     {

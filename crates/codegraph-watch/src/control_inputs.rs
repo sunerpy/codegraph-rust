@@ -271,6 +271,16 @@ fn digest_within(project_root: &Path, relative: &str) -> Option<String> {
     file_digest(&join_within_root(project_root, relative).ok()?)
 }
 
+/// The digest of `relative`, a project path whose readers probe and read it
+/// only once [`codegraph_resolve::pathutil::lexical_relative`] keeps it:
+/// `None`, with nothing read or probed, for one that rule refuses, which
+/// those readers never read. A kept one is joined to `project_root` as they
+/// join it.
+fn contained_digest(project_root: &Path, relative: &str) -> Option<String> {
+    let normalized = codegraph_resolve::pathutil::lexical_relative(relative)?;
+    file_digest(&project_root.join(normalized))
+}
+
 /// A listing's digest: the names, one per line; `None` for no directory.
 fn listing_digest(dir: &Path, names: &[String]) -> Option<String> {
     dir.is_dir().then(|| hash_content(&names.join("\n")))
@@ -354,18 +364,21 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // (OD-B44), in the directories the manifests are read in: above
             // each JavaScript-family file, which holds every Angular routes
             // file, so a file that comes or goes moves them only where it
-            // moves the manifests too.
+            // moves the manifests too. Their reader probes a marker only
+            // where `lexical_relative` keeps it, so the digest follows that
+            // rule.
             for relative in codegraph_resolve::frameworks::angular_router::app_marker_inputs(&js) {
-                let digest = digest_within(project_root, &relative);
+                let digest = contained_digest(project_root, &relative);
                 out.insert(relative, digest);
             }
             // The manifests framework detection reads (upstream #2395): the
             // root's, the ones one or two directories down from any indexed
-            // file, and the ones deeper above JavaScript-family code.
+            // file, and the ones deeper above JavaScript-family code. Their
+            // reader, too, reads one only where `lexical_relative` keeps it.
             let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
             for relative in codegraph_resolve::frameworks::package_deps::manifest_candidates(&paths)
             {
-                let digest = digest_within(project_root, &relative);
+                let digest = contained_digest(project_root, &relative);
                 out.insert(relative, digest);
             }
         }
