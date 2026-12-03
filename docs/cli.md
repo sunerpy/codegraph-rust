@@ -1574,8 +1574,12 @@ every file behind a link that is new or now points elsewhere, even when the size
 and modification time look unchanged. An index built before that record
 existed is re-read once below every link. The watcher watches the directories
 indexing reached through a link. Creating, removing or retargeting a link
-schedules one full reconcile. An edit to a file that a file symlink points at
-also re-indexes the symlink. One exception is not watched: a file symlink whose
+schedules one full reconcile. A creation or a change reported at a link, or at
+a directory that holds one, schedules none when the links are as they were and
+every directory link still leads to the same directory, not another one made at
+its path: the FSEvents backend, for one, can report a link that was made just
+before the watcher started after the watcher has started. An edit to a file
+that a file symlink points at also re-indexes the symlink. One exception is not watched: a file symlink whose
 target lies outside every indexed directory. Edits to that target are picked
 up by the next full `sync`.
 
