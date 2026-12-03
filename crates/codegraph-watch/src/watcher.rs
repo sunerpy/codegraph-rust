@@ -1108,8 +1108,9 @@ fn quiet_window(
 }
 
 /// Env var name: milliseconds between drift-sentinel checks of an idle watcher
-/// on Windows (default 60000); `0` turns the sentinel off. Other platforms run
-/// no sentinel, because their backends report lost events.
+/// on Windows (default 60000); `0` turns the sentinel off. Windows runs it
+/// because its backend ends a watch whose read of directory changes failed;
+/// other platforms run none.
 pub const CODEGRAPH_WATCH_SENTINEL_MS: &str = "CODEGRAPH_WATCH_SENTINEL_MS";
 const DEFAULT_SENTINEL_MS: u64 = 60_000;
 const MIN_SENTINEL_MS: u64 = 1_000;

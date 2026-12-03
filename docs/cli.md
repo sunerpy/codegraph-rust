@@ -1611,11 +1611,12 @@ runs:
   FSEvents asked for a rescan, the Windows change buffer overflowed or held a
   change record that could not be decoded, or an event arrived without naming
   any path;
-- on Windows, whose backend can lose events without saying so, an idle watcher
-  compares the index with the disk every `CODEGRAPH_WATCH_SENTINEL_MS` (60 s by
-  default; `0` turns this off) and found changes no event reported. It also
-  registers its root watch again: when a read of directory changes fails, the
-  backend ends that watch and the watcher logs the failure as a warning.
+- on Windows, an idle watcher compares the index with the disk every
+  `CODEGRAPH_WATCH_SENTINEL_MS` (60 s by default; `0` turns this off) and found
+  changes no event reported. It also registers its root watch again: when a
+  read of directory changes fails, the backend reports the failure, which the
+  watcher logs as a warning, and ends that watch, so no later change under it
+  is reported.
 
 In each case the watcher reports RECOVERING, naming the cause, until that full
 reconcile commits; a reconcile that fails is retried like any other failed sync.
