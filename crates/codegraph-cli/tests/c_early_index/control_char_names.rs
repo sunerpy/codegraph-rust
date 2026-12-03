@@ -47,8 +47,11 @@
 //!   they cannot read, stat or list ([`LOCKED_DIRECTORY`]): a `chmod 000`
 //!   file, a link to a `chmod 000` file outside the project, and a directory
 //!   that cannot be listed or searched; and what an MCP session answers and
-//!   logs about such a file. The error names the path escaped. Root is not
-//!   stopped by `chmod 000`, so these checks are skipped for root.
+//!   logs about such a file or directory. The warning that names a file the
+//!   index could not read, the pending list and the files tree that hold
+//!   it, and the error about a directory that cannot be listed name the path
+//!   escaped. Root is not stopped by `chmod 000`, so these checks are
+//!   skipped for root.
 //!
 //! A text answer must hold no code point of the escaped set other than the
 //! line feeds and tabs of its own layout, and no raw name; it must show the
@@ -1845,7 +1848,8 @@ fn mcp_errors_name_an_unreadable_file_escaped() {
     let [line_feed, escape, ..] = &NAMES;
     // An indexed file edited and made `chmod 000`, and a link to such a file
     // outside the project that appears beside indexed files. The session's
-    // start-up catch-up sync fails on it and logs that.
+    // start-up catch-up sync records the file without its content, as `sync`
+    // does, and logs no failure; the files tree then lists it.
     for (name, link) in [(escape, false), (line_feed, true)] {
         let project = if link {
             Project::of_names(&[name])
@@ -1861,20 +1865,59 @@ fn mcp_errors_name_an_unreadable_file_escaped() {
             locked.set(&project.root.join(name.stored), 0o000);
         }
         let mut session = Session::start(&project);
+        let what = format!("session stderr, {} unreadable", name.escaped);
+        match session.stderr_holding("caught up 1 file(s)") {
+            Some(stderr) => report.stderr(&what, &stderr, &[]),
+            None => {
+                let problem = "no finished catch-up sync logged".to_string();
+                report.add(&what, &[problem], &session.stderr_tail());
+            }
+        }
         let answer = session.answer("codegraph_status", json!({}));
         report.text(
             &format!("codegraph_status, {} unreadable", name.escaped),
             &answer,
+            &[],
+        );
+        let answer = session.answer("codegraph_files", json!({}));
+        report.text(
+            &format!("codegraph_files, {} unreadable", name.escaped),
+            &answer,
             &[name],
         );
-        let what = format!("session stderr, {} unreadable", name.escaped);
+    }
+    // An indexed directory that cannot be listed still fails the status and
+    // the catch-up sync, and their errors name it escaped.
+    {
+        let project = Project::of_names(&[]);
+        let directory = project.root.join(LOCKED_DIRECTORY.stored);
+        fs::create_dir(&directory).expect("create the directory");
+        fs::write(project.root.join(LOCKED_FILE), "export const inner = 1;\n")
+            .expect("write the file in it");
+        project.run(&["init", project.root_arg()]);
+        let mut locked = Locked::default();
+        locked.set(&directory, 0o000);
+        let mut session = Session::start(&project);
+        let answer = session.answer("codegraph_status", json!({}));
+        report.text(
+            &format!("codegraph_status, {} unlistable", LOCKED_DIRECTORY.escaped),
+            &answer,
+            &[&LOCKED_DIRECTORY],
+        );
+        let what = format!("session stderr, {} unlistable", LOCKED_DIRECTORY.escaped);
         match session.stderr_holding("catch-up sync failed") {
-            Some(stderr) => report.stderr(&what, &stderr, &[name]),
+            Some(stderr) => {
+                report.stderr(&what, &stderr, &[&LOCKED_DIRECTORY]);
+                if stderr.contains(LOCKED_DIRECTORY.file_name()) {
+                    let problem = format!("raw name {:?}", LOCKED_DIRECTORY.file_name());
+                    report.add(&what, &[problem], &stderr);
+                }
+            }
             None => {
                 let problem = "no failed catch-up sync logged".to_string();
                 report.add(&what, &[problem], &session.stderr_tail());
             }
         }
     }
-    report.assert_clean("MCP errors that name an unreadable file");
+    report.assert_clean("MCP answers about an unreadable file or directory");
 }
