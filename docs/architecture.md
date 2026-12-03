@@ -142,12 +142,18 @@ A reader that opens a file named by a stored row checks the row first, since a
 database is not proof of its own contents. The watch lanes read through
 `read_stored_source`, which refuses a path that is not in stored form without
 touching the filesystem. Resolution readers fold the path lexically inside the
-root and read nothing outside it. Godot's dangling-reference probe and the
+root and read nothing outside it. The walks that name the path-alias config
+folders above a file, and the manifest folders a control-input row lists, name
+none for a path not in stored form; the manifest reader reads a `\` in the path
+as `/` first and then does the same. Godot's dangling-reference probe and the
 dead-code source reader prove lexical containment before any probe, so a
 reference that leads outside the root is reported dangling rather than probed.
 The control-input rows a sync compares are computed from the stored rows in
 stored form only, and each project path they digest or list passes
-`join_within_root` first. The git fast path's record, the dependent and
+`join_within_root` first, or, for the Angular workspace markers (`angular.json`,
+`nx.json`) and the `package.json` files framework detection reads,
+`lexical_relative`, as their readers do
+([control inputs](#daemon-and-watch-lifecycle)). The git fast path's record, the dependent and
 binding lanes of a sync, and the Shopify theme lane check a stored row or a
 recorded theme root the same way before they stat or list it. A row that fails
 is read as unreadable. On Linux, the handle check every
@@ -1242,10 +1248,17 @@ Vapor is (`Package.swift`, indexed or not); and the
 frameworks it detects. Each reader reports what it read or probed in the same
 traversal, and every index and sync keeps a `control_inputs:` row per kind
 (`js`, `csharp`, `rust`, `go`, `python`, `jvm`, `php`, `ruby`, `dotnet`, `swift`) holding each input's digest by path (the sha256 of
-its text, or of a listed folder's names; `null` for a missing one; one outside
+its text, or of a listed folder's names; `null` for a missing one, or for a
+project path that could leave the root and that none of its readers reads; one outside
 the project by the absolute path its reader used), and a `frameworks_detected`
 row (the detected frameworks, sorted, and, when a framework runs only in its
-own apps, a digest of where it runs). A sync re-reads a kind's inputs (a CLI sync always; a watcher's when a
+own apps, a digest of where it runs). The `angular.json` and `nx.json` markers
+and the `package.json` files framework detection reads are probed only where
+`lexical_relative`, the rule their readers apply, keeps them; it also refuses a
+first segment shaped like a Windows drive (`C:web`) on every host. A workspace
+member's `package.json` keeps its digest there, since the workspace loader reads
+it without that rule.
+A sync re-reads a kind's inputs (a CLI sync always; a watcher's when a
 path it was handed is a recorded input, a control file of the kind, or a folder
 coming into a workspace glob's listing, or when a file of the kind came, went
 or changed language), whole, with no size or time shortcut; a kind whose inputs

@@ -93,8 +93,9 @@ pub(crate) fn lexical_path_within_root(project_root: &str, file_path: &str) -> O
 
 /// `file_path` normalized as a project-relative path, `\` read as `/`, or
 /// `None` when it could leave the project root lexically: the rule
-/// [`lexical_path_within_root`] applies before it joins the root.
-pub(crate) fn lexical_relative(file_path: &str) -> Option<String> {
+/// `lexical_path_within_root` applies before it joins the root. Public so
+/// that the control-input digests of files read that way follow it too.
+pub fn lexical_relative(file_path: &str) -> Option<String> {
     let normalized_separators = file_path.replace('\\', "/");
     if escapes_at_start(&normalized_separators) {
         return None;

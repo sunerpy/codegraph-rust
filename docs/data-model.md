@@ -672,7 +672,8 @@ files, which are no source files: `control_inputs:<kind>`, one row for each kind
 (`js`, `csharp`, `rust`, `go`, `python`, `jvm`, `php`, `ruby`, `dotnet` and
 `swift`), holds a JSON object from each input's path (project-relative, or the
 absolute path its reader used for one outside the project) to the sha256 of its
-text or of a listed folder's names, `null` for one that is missing.
+text or of a listed folder's names, `null` for one that is missing or for a
+project path that could leave the root and that none of its readers reads.
 `frameworks_detected` holds the detected frameworks, sorted, and, when a
 framework runs only in its own apps, a digest of where it runs. A full index, a
 migration and every sync write the rows, last. `control_inputs_version` (1) is

@@ -2862,6 +2862,68 @@ fn rust_cargo_drive_letter_directory_source_leaves() {
     );
 }
 
+// The same for the JavaScript control inputs, Unix-only for the same
+// reason: the `.ts` file under a directory named `C:web` appearing, then
+// leaving, with the Angular workspace marker beside it never read. Each
+// sync must equal a fresh index.
+#[cfg(unix)]
+#[test]
+fn typescript_angular_drive_letter_directory_source_appears() {
+    run_case(
+        "typescript_angular_drive_letter_directory_source_appears",
+        &cases::typescript_angular_drive_letter_directory_source_appears(),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn typescript_angular_drive_letter_directory_source_leaves() {
+    run_case(
+        "typescript_angular_drive_letter_directory_source_leaves",
+        &cases::typescript_angular_drive_letter_directory_source_leaves(),
+    );
+}
+
+// A workspace member in a directory named `C:web`, Unix-only for the same
+// reason: the workspace loader reads its manifest, so the manifest's edits,
+// deletion and arrival must reach the sync. Each sync must equal a fresh
+// index.
+#[cfg(unix)]
+#[test]
+fn typescript_drive_named_workspace_member_renames_its_package() {
+    run_case(
+        "typescript_drive_named_workspace_member_renames_its_package",
+        &cases::typescript_drive_named_workspace_member_renames_its_package(),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn typescript_drive_named_workspace_glob_member_renames_its_package() {
+    run_case(
+        "typescript_drive_named_workspace_glob_member_renames_its_package",
+        &cases::typescript_drive_named_workspace_glob_member_renames_its_package(),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn typescript_drive_named_workspace_member_manifest_is_deleted() {
+    run_case(
+        "typescript_drive_named_workspace_member_manifest_is_deleted",
+        &cases::typescript_drive_named_workspace_member_manifest_is_deleted(),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn typescript_drive_named_workspace_member_manifest_appears() {
+    run_case(
+        "typescript_drive_named_workspace_member_manifest_appears",
+        &cases::typescript_drive_named_workspace_member_manifest_appears(),
+    );
+}
+
 // Unix-only cases outside the matrix (#363), since only there can a name
 // hold a `\`; the `/proc` link is Linux's. Each sync must equal a fresh
 // index, and no index may hold the name.

@@ -271,6 +271,26 @@ fn digest_within(project_root: &Path, relative: &str) -> Option<String> {
     file_digest(&join_within_root(project_root, relative).ok()?)
 }
 
+/// Record `relative`, a project path whose readers probe and read it only
+/// once [`codegraph_resolve::pathutil::lexical_relative`] keeps it, with its
+/// digest: a kept one joined to `project_root` as they join it. One that
+/// rule refuses is read by none of those readers and nothing is read or
+/// probed for it: it gets no digest unless another list has recorded it,
+/// as the workspace inputs record a member's `package.json`, which the
+/// workspace loader reads whatever that rule says. Either order of the two
+/// lists gives the same row.
+fn record_contained(out: &mut Digests, project_root: &Path, relative: String) {
+    match codegraph_resolve::pathutil::lexical_relative(&relative) {
+        Some(normalized) => {
+            let digest = file_digest(&project_root.join(normalized));
+            out.insert(relative, digest);
+        }
+        None => {
+            out.entry(relative).or_insert(None);
+        }
+    }
+}
+
 /// A listing's digest: the names, one per line; `None` for no directory.
 fn listing_digest(dir: &Path, names: &[String]) -> Option<String> {
     dir.is_dir().then(|| hash_content(&names.join("\n")))
@@ -354,19 +374,22 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // (OD-B44), in the directories the manifests are read in: above
             // each JavaScript-family file, which holds every Angular routes
             // file, so a file that comes or goes moves them only where it
-            // moves the manifests too.
+            // moves the manifests too. Their reader probes a marker only
+            // where `lexical_relative` keeps it, so the digest follows that
+            // rule.
             for relative in codegraph_resolve::frameworks::angular_router::app_marker_inputs(&js) {
-                let digest = digest_within(project_root, &relative);
-                out.insert(relative, digest);
+                record_contained(&mut out, project_root, relative);
             }
             // The manifests framework detection reads (upstream #2395): the
             // root's, the ones one or two directories down from any indexed
-            // file, and the ones deeper above JavaScript-family code.
+            // file, and the ones deeper above JavaScript-family code. Their
+            // reader, too, reads one only where `lexical_relative` keeps it;
+            // a key it refuses keeps the digest the workspace inputs gave a
+            // member's manifest.
             let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
             for relative in codegraph_resolve::frameworks::package_deps::manifest_candidates(&paths)
             {
-                let digest = digest_within(project_root, &relative);
-                out.insert(relative, digest);
+                record_contained(&mut out, project_root, relative);
             }
         }
         ControlKind::Csharp => {
@@ -1344,5 +1367,127 @@ mod tests {
         ] {
             assert_eq!(digest_within(&root, relative), None, "{relative}");
         }
+    }
+
+    /// A TypeScript row at `path`, as the store holds it.
+    fn typescript_row(path: &str) -> FileRecord {
+        FileRecord {
+            path: path.to_string(),
+            content_hash: String::new(),
+            language: Language::TypeScript,
+            size: 0,
+            modified_at: 0,
+            indexed_at: 0,
+            node_count: 0,
+            errors: Vec::new(),
+            generated: false,
+        }
+    }
+
+    /// Beside a stored row, a row that leaves the root by `..` gives the JS
+    /// kind no digest of a file outside it: a key outside the root has no
+    /// digest, no digest holds an outside file's text, and the keys inside
+    /// the root hold what the stored row alone gives them.
+    #[test]
+    fn js_digests_never_read_a_candidate_outside_the_root() {
+        let tree = OutsideTree::new("js-outside-candidates");
+        let root = tree.root();
+        let stored = digests_of(ControlKind::Js, &root, &[typescript_row("src/a.ts")]);
+        let both = digests_of(
+            ControlKind::Js,
+            &root,
+            &[
+                typescript_row("src/a.ts"),
+                typescript_row("../outside/x.ts"),
+            ],
+        );
+        let inside = |key: &str| {
+            let path = key.strip_prefix("dir:").unwrap_or(key);
+            path == "."
+                || (codegraph_core::project_path::check_within_root(path).is_ok()
+                    && !path.contains('\\'))
+        };
+        let mut read_outside = Vec::new();
+        for (key, digest) in &both {
+            if !inside(key) && digest.is_some() {
+                read_outside.push(format!("{key} was read"));
+            }
+            for (file, outside) in &tree.outside {
+                if digest.as_deref() == Some(outside.as_str()) {
+                    read_outside.push(format!("{key} holds {}", file.display()));
+                }
+            }
+        }
+        assert!(read_outside.is_empty(), "{}", read_outside.join("\n"));
+        let kept: Digests = both.into_iter().filter(|(key, _)| inside(key)).collect();
+        assert_eq!(kept, stored);
+    }
+
+    /// On Unix `C:web` is an ordinary directory name, so a TypeScript row in
+    /// it is in stored form. The Angular markers and the manifest the JS kind
+    /// lists in `C:web` are files its readers never read, since their lexical
+    /// rule refuses a drive prefix on every host: each keeps its key with no
+    /// digest, though `angular.json` and `package.json` are there. The root's
+    /// manifest keeps its digest.
+    #[cfg(unix)]
+    #[test]
+    fn js_digests_skip_a_candidate_the_readers_never_read() {
+        let tree = OutsideTree::new("js-drive-directory");
+        let root = tree.root();
+        std::fs::create_dir_all(root.join("C:web")).unwrap();
+        std::fs::write(root.join("C:web/main.ts"), "export const web = 1;\n").unwrap();
+        for manifest in ["C:web/angular.json", "C:web/package.json", "package.json"] {
+            std::fs::write(root.join(manifest), "{}\n").unwrap();
+        }
+        let digests = digests_of(ControlKind::Js, &root, &[typescript_row("C:web/main.ts")]);
+        let keys = [
+            "C:web/angular.json",
+            "C:web/nx.json",
+            "C:web/package.json",
+            "package.json",
+        ];
+        let got: Vec<(&str, Option<&Option<String>>)> =
+            keys.iter().map(|key| (*key, digests.get(*key))).collect();
+        let root_manifest = Some(hash_content("{}\n"));
+        assert_eq!(
+            got,
+            [
+                ("C:web/angular.json", Some(&None)),
+                ("C:web/nx.json", Some(&None)),
+                ("C:web/package.json", Some(&None)),
+                ("package.json", Some(&root_manifest)),
+            ]
+        );
+    }
+
+    /// The same directory as a workspace member on Unix: the workspace
+    /// loader reads `C:web/package.json` without the lexical rule, so the
+    /// manifest keeps the digest the workspace inputs give it, though
+    /// framework detection lists the same key and never reads it. The
+    /// Angular marker there, which only its own reader would read, keeps no
+    /// digest.
+    #[cfg(unix)]
+    #[test]
+    fn js_digests_keep_a_workspace_member_manifest_another_reader_skips() {
+        let tree = OutsideTree::new("js-drive-workspace-member");
+        let root = tree.root();
+        std::fs::create_dir_all(root.join("C:web")).unwrap();
+        std::fs::write(root.join("C:web/index.ts"), "export class Button {}\n").unwrap();
+        let member = "{\"name\":\"@acme/ui\"}\n";
+        std::fs::write(
+            root.join("package.json"),
+            "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"C:web\"]}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("C:web/package.json"), member).unwrap();
+        std::fs::write(root.join("C:web/angular.json"), "{}\n").unwrap();
+        let digests = digests_of(ControlKind::Js, &root, &[typescript_row("C:web/index.ts")]);
+        let member_digest = Some(hash_content(member));
+        assert_eq!(
+            digests.get("C:web/package.json"),
+            Some(&member_digest),
+            "the workspace loader reads the member's manifest"
+        );
+        assert_eq!(digests.get("C:web/angular.json"), Some(&None));
     }
 }
