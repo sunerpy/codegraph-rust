@@ -706,12 +706,16 @@ pub fn read_failure_result(kind: std::io::ErrorKind) -> ExtractionResult {
     }
 }
 
-/// Whether `file` is the row of a file the index could not read: its errors
-/// hold the [`read_failure_result`] one.
+/// Whether `file` is the row of a file the index could not read: the size no
+/// file has ([`codegraph_core::source_file::UNREADABLE_SIZE`]) and the
+/// [`read_failure_result`] error. The error alone does not tell it, since
+/// other errors open with the file's path, which can start the same way.
 pub fn is_read_failure_row(file: &codegraph_core::types::FileRecord) -> bool {
-    file.errors
-        .iter()
-        .any(|error| error.starts_with(READ_FAILURE_PREFIX))
+    file.size == codegraph_core::source_file::UNREADABLE_SIZE
+        && file
+            .errors
+            .iter()
+            .any(|error| error.starts_with(READ_FAILURE_PREFIX))
 }
 
 /// Whether `file` is the row a file whose read failed with `kind` gets, so
@@ -1589,9 +1593,10 @@ fn is_extractable_source_path(relative: &str, overrides: &ExtensionOverrides) ->
             || is_file_level_only_language(language))
 }
 
-/// Why an indexed file whose content is current has none of the symbols it
-/// should have (upstream #2336). A content-hash comparison calls such a file
-/// up to date, so only its stored row can tell.
+/// Why an indexed file has none of the symbols it should have, which only its
+/// stored row tells: the pending-change check calls a file whose content is
+/// current up to date (upstream #2336), and lists nothing for a file the index
+/// still cannot read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingSymbols {
     /// Stored with no nodes and no recorded reason; every parse stores at least
@@ -1600,12 +1605,21 @@ pub enum MissingSymbols {
     /// A recorded parse failure left it without symbols; it stays this way
     /// until the file or the parser changes.
     ParseError,
+    /// The index could not read the file ([`is_read_failure_row`]), whatever
+    /// its language; every sync reads it again and indexes it once a read
+    /// succeeds.
+    ReadError,
 }
 
 /// Classify one stored file row; `None` when it has its symbols or is empty on
-/// purpose (a file over the size limit, a file-level-only language).
+/// purpose (a file over the size limit, a file-level-only language). The row
+/// of a file the index could not read is a [`MissingSymbols::ReadError`] in
+/// every language.
 #[must_use]
 pub fn missing_symbols(file: &codegraph_core::types::FileRecord) -> Option<MissingSymbols> {
+    if is_read_failure_row(file) {
+        return Some(MissingSymbols::ReadError);
+    }
     let collapsed = file
         .errors
         .iter()
@@ -1789,6 +1803,56 @@ mod tests {
             ..unreadable.clone()
         };
         assert!(!is_read_failure_row(&named_like_one), "{named_like_one:?}");
+    }
+
+    /// The row of a file the index could not read is a read error in every
+    /// language, file-level-only ones too, and a parse error of a file named
+    /// the way that error starts stays a parse error.
+    #[test]
+    fn missing_symbols_tells_a_read_failure_in_any_language() {
+        use codegraph_core::source_file::{UNREADABLE_MODIFIED_AT, UNREADABLE_SIZE};
+        use codegraph_core::types::FileRecord;
+        let read_failed = |language: Language| FileRecord {
+            path: "src/a".to_string(),
+            content_hash: String::new(),
+            language,
+            size: UNREADABLE_SIZE,
+            modified_at: UNREADABLE_MODIFIED_AT,
+            indexed_at: 0,
+            node_count: 0,
+            errors: read_failure_result(std::io::ErrorKind::PermissionDenied).errors,
+            generated: false,
+        };
+        for language in [
+            Language::TypeScript,
+            Language::Yaml,
+            Language::Twig,
+            Language::Properties,
+            Language::GodotScene,
+            Language::GodotResource,
+            Language::GodotProject,
+        ] {
+            assert_eq!(
+                missing_symbols(&read_failed(language)),
+                Some(MissingSymbols::ReadError),
+                "{language:?}"
+            );
+        }
+        let named_like_one = FileRecord {
+            path: "read failed: a.ts".to_string(),
+            content_hash: "0".repeat(64),
+            size: 24,
+            modified_at: 1,
+            node_count: 1,
+            errors: vec![format!(
+                "read failed: a.ts: {PARSE_COLLAPSE_WARNING} - the file is indexed but contributes nothing to the graph"
+            )],
+            ..read_failed(Language::TypeScript)
+        };
+        assert_eq!(
+            missing_symbols(&named_like_one),
+            Some(MissingSymbols::ParseError)
+        );
     }
 
     use super::*;

@@ -1184,23 +1184,24 @@ upstream are documented in [the viewer reference](ui.md).
 
 A content-hash comparison calls a file up to date even when its stored row holds
 none of its symbols, so `status` also reads the stored rows (upstream #2336).
-`status --json` reports two counts under `index`:
+`status --json` reports three counts under `index`:
 
 - `filesNeedingReindex`: files stored with no nodes and no recorded reason.
   Every parse stores at least the file node, so such a row was wiped; a
   hash-based `sync` does not revisit it, and `codegraph index` rebuilds it.
 - `filesWithParseErrors`: files whose recorded parse failure left them without
   symbols. They stay that way until the file or the parser changes;
-  `codegraph files --json` shows the errors. A file the index could not read
-  counts here as well, and the warning lists it among the files that could not
-  be parsed, until a sync reads it
+  `codegraph files --json` shows the errors.
+- `filesWithReadErrors`: files the index could not read, in any language
   ([source files the index cannot read](#source-files-the-index-cannot-read)).
+  Every `sync` reads them again and indexes each one once a read succeeds.
 
 A file over `max_file_size` and a file-level-only language (YAML, Twig,
 properties, Godot scenes, resources and project files) are empty on purpose and
-are counted in neither. Human output names up to three files of each group in a
-warning, and says the index is up to date only when both groups are empty and no
-change is pending.
+are counted in neither of the first two groups. When such a file could not be
+read, it counts in `filesWithReadErrors` like any other. Human output names up
+to three files of each group in a warning, and says the index is up to date only
+when all three groups are empty and no change is pending.
 
 ## `codegraph status` — WAL diagnostics
 
@@ -2079,6 +2080,16 @@ Every `codegraph sync` reads such a file again and warns about it while it
 stays unreadable. Once a read succeeds, the file is indexed like any other.
 While the read fails the same way, the sync keeps the row, and `status`
 reports nothing pending for the file.
+
+`status` counts such files apart from the files whose parse failed:
+`status --json` reports them as `index.filesWithReadErrors`
+([files missing their symbols](#codegraph-status--files-missing-their-symbols)),
+and human output names up to three, in path order and escaped, on a line of
+their own that is absent when there are none:
+
+```text
+⚠ 1 file could not be read, so its symbols are missing: src/locked.ts — `codegraph files --json` shows the errors
+```
 
 A file that becomes unreadable is a pending change even when its size and
 modification time stay the same, as they do after a `chmod` or `chown`. A sync

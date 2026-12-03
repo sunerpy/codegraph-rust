@@ -2799,7 +2799,8 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     let resolution_incomplete = store.is_resolution_incomplete()?;
     let pending = codegraph_watch::pending_project_changes(&project, &store)?;
     // Files whose content is current but whose symbols are missing: the content
-    // hash behind "up to date" cannot see them (upstream #2336).
+    // hash behind "up to date" cannot see them (upstream #2336). So are files
+    // the index could not read: nothing lists them pending while that lasts.
     let health = FilesMissingSymbols::of(&store)?;
 
     if json_output {
@@ -2810,6 +2811,7 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             "reindexRecommended": reindex_recommended,
             "filesNeedingReindex": health.needs_reindex.len(),
             "filesWithParseErrors": health.parse_errors.len(),
+            "filesWithReadErrors": health.read_errors.len(),
         });
         // #1187: surface the interrupted-index state ONLY when the marker is set,
         // so a healthy index's status JSON is byte-identical to a pre-#1187 build.
@@ -2922,11 +2924,13 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     Ok(())
 }
 
-/// Indexed files whose content is current but whose symbols are missing,
-/// grouped by what to do about them (upstream #2336). Paths are sorted.
+/// Indexed files whose symbols are missing, grouped by what to do about them:
+/// those whose content is current (upstream #2336), and those the index could
+/// not read. Paths are sorted.
 struct FilesMissingSymbols {
     needs_reindex: Vec<String>,
     parse_errors: Vec<String>,
+    read_errors: Vec<String>,
 }
 
 impl FilesMissingSymbols {
@@ -2934,6 +2938,7 @@ impl FilesMissingSymbols {
         let mut health = Self {
             needs_reindex: Vec::new(),
             parse_errors: Vec::new(),
+            read_errors: Vec::new(),
         };
         for file in store.files_without_nodes_or_with_errors()? {
             match codegraph_extract::engine::missing_symbols(&file) {
@@ -2942,6 +2947,9 @@ impl FilesMissingSymbols {
                 }
                 Some(codegraph_extract::engine::MissingSymbols::ParseError) => {
                     health.parse_errors.push(file.path);
+                }
+                Some(codegraph_extract::engine::MissingSymbols::ReadError) => {
+                    health.read_errors.push(file.path);
                 }
                 None => {}
             }
@@ -2994,6 +3002,19 @@ impl FilesMissingSymbols {
                     "files could not be parsed, so their symbols are"
                 },
                 sample(&self.parse_errors)
+            ));
+        }
+        let unread = self.read_errors.len();
+        if unread > 0 {
+            lines.push(format!(
+                "{} {} missing: {} — `codegraph files --json` shows the errors",
+                format_number(unread as i64),
+                if unread == 1 {
+                    "file could not be read, so its symbols are"
+                } else {
+                    "files could not be read, so their symbols are"
+                },
+                sample(&self.read_errors)
             ));
         }
         lines
