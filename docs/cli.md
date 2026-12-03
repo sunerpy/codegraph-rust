@@ -1575,13 +1575,15 @@ and modification time look unchanged. An index built before that record
 existed is re-read once below every link. The watcher watches the directories
 indexing reached through a link. Creating, removing or retargeting a link
 schedules one full reconcile. A creation or a change reported at a link, or at
-a directory that holds one, schedules none when the links are as they were and
-every directory link still leads to the same directory, not another one made at
-its path: the FSEvents backend, for one, can report a link that was made just
-before the watcher started after the watcher has started. An edit to a file
-that a file symlink points at also re-indexes the symlink. One exception is not watched: a file symlink whose
-target lies outside every indexed directory. Edits to that target are picked
-up by the next full `sync`.
+a directory that was already there and holds one, schedules none when the
+links are as they were and every directory link still leads to the same
+directory, not another one made at its path: the FSEvents backend, for one, can
+report a link that was made just before the watcher started after the watcher
+has started. A directory that arrives holding a link still schedules a full
+reconcile, which finds the files in it. An edit to a file that a file symlink
+points at also re-indexes the symlink. One exception is not watched: a file
+symlink whose target lies outside every indexed directory. Edits to that target
+are picked up by the next full `sync`.
 
 On macOS a followed directory link that leads out of the project needs an
 FSEvents stream root of its own, as the project root does, and the FSEvents
