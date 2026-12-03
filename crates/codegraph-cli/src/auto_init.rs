@@ -9,9 +9,11 @@
 //!   stdio session starts. The daemon is never started with the switch
 //!   ([`codegraph_daemon::spawn_detached_daemon`]), and neither it nor
 //!   `serve --http` builds a handler that could build an index.
-//! - [`DetachedInit`] runs `current_exe() init <project>` with
+//! - [`DetachedInit`] runs `<exe> init <project>` with
 //!   `CODEGRAPH_AUTO_INIT_INTERNAL=1` ([`codegraph_daemon::spawn_detached_auto_init`])
-//!   and reports how it exited.
+//!   and reports how it exited. `<exe>` is the canonical path of the
+//!   executable the session started from, recorded then, and the build runs
+//!   only while the running executable's path still resolves to that file.
 //! - That `init` builds as [`codegraph_store::RebuildKind::AutoInit`] and
 //!   waits at most [`LEASE_TIMEOUT`] for a lease. [`outcome`] makes an index
 //!   another process finished meanwhile a success, and an index another
@@ -21,8 +23,8 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
-use std::path::Path;
-use std::process::ExitStatus;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -111,14 +113,51 @@ struct DetachedInit {
 
 impl AutoInitializer for DetachedInit {
     fn install_replaced(&self) -> bool {
-        // An install that could not be recorded cannot be checked; it counts
-        // as replaced, so no build runs a release this session may not read.
-        self.install.as_ref().is_none_or(InstallIdentity::changed)
+        self.install_replaced_with(std::env::current_exe())
     }
 
     fn start(&self, project: &Path) -> io::Result<BuildWaiter> {
-        let exe = std::env::current_exe()?;
-        let mut child = codegraph_daemon::spawn_detached_auto_init(&exe, project)?;
+        self.start_with(project, codegraph_daemon::spawn_detached_auto_init)
+    }
+}
+
+impl DetachedInit {
+    /// [`AutoInitializer::install_replaced`] with where the running
+    /// executable is now (`current_exe`) given, so a test can say where.
+    ///
+    /// A build runs the file recorded when the session started
+    /// ([`Self::start_with`]), so the install counts as replaced unless that
+    /// file is unchanged and the running executable's path still resolves to
+    /// it. The second half matters where `current_exe` reports the link the
+    /// session started through (macOS): a package manager that points the
+    /// link at another release but keeps the old one leaves the recorded
+    /// file as it was.
+    fn install_replaced_with(&self, current_exe: io::Result<PathBuf>) -> bool {
+        // An install that could not be recorded cannot be checked; it counts
+        // as replaced, so no build runs a release this session may not read.
+        let Some(install) = &self.install else {
+            return true;
+        };
+        install.changed()
+            || current_exe.and_then(std::fs::canonicalize).ok().as_deref() != Some(install.path())
+    }
+
+    /// [`AutoInitializer::start`] with what starts `<exe> init <project>`
+    /// given, so a test can see what would run. It runs the canonical path
+    /// the session recorded, the file [`Self::install_replaced_with`] checks,
+    /// never the path the running executable reports now.
+    fn start_with(
+        &self,
+        project: &Path,
+        spawn: impl FnOnce(&Path, &Path) -> io::Result<Child>,
+    ) -> io::Result<BuildWaiter> {
+        let Some(install) = &self.install else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the installation this session runs from was not recorded",
+            ));
+        };
+        let mut child = spawn(install.path(), project)?;
         Ok(Box::new(move || build_exit(child.wait())))
     }
 }
@@ -234,8 +273,8 @@ mod tests {
     use std::ffi::OsStr;
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::process::ExitStatus;
-    use std::time::Duration;
+    use std::process::{Command, ExitStatus, Stdio};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use anyhow::{Context as _, anyhow};
     use codegraph_mcp::BuildExit;
@@ -430,14 +469,186 @@ mod tests {
             recorded.install.is_some(),
             "the stand-in install is recorded"
         );
-        assert!(!recorded.install_replaced(), "the same install");
+        // The stand-in is the running executable.
+        let running = || Ok(exe.clone());
+        assert!(
+            !recorded.install_replaced_with(running()),
+            "the same install"
+        );
         std::fs::write(&exe, b"another, longer build").unwrap();
-        assert!(recorded.install_replaced(), "a rewritten install");
+        assert!(
+            recorded.install_replaced_with(running()),
+            "a rewritten install"
+        );
         std::fs::remove_file(&exe).unwrap();
-        assert!(recorded.install_replaced(), "a removed install");
+        assert!(
+            recorded.install_replaced_with(running()),
+            "a removed install"
+        );
         assert!(
             DetachedInit { install: None }.install_replaced(),
             "an install that could not be recorded cannot be checked"
         );
+    }
+
+    /// A directory of a test's own in the temporary directory, removed with
+    /// everything in it when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "codegraph-auto-init-{label}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_install_counts_as_replaced_when_the_running_executable_names_another_file() {
+        let dir = TempDir::new("names-another");
+        let recorded = dir.0.join("codegraph-old");
+        let other = dir.0.join("codegraph-new");
+        std::fs::write(&recorded, b"the session's build").unwrap();
+        std::fs::write(&other, b"another build").unwrap();
+        let init = DetachedInit {
+            install: InstallIdentity::of(&recorded),
+        };
+        assert!(
+            !init.install_replaced_with(Ok(recorded.clone())),
+            "the recorded file"
+        );
+        assert!(
+            init.install_replaced_with(Ok(other.clone())),
+            "another file, while the recorded one is untouched"
+        );
+        assert!(
+            init.install_replaced_with(Ok(dir.0.join("absent"))),
+            "a path that names no file"
+        );
+        assert!(
+            init.install_replaced_with(Err(io::Error::other("not located"))),
+            "a running executable that cannot be located"
+        );
+        // A session started through a link, as from a package manager's `bin`
+        // directory: pointing the link at another release replaces the
+        // install, though the release the session recorded stays in place.
+        #[cfg(unix)]
+        {
+            let link = dir.0.join("codegraph");
+            std::os::unix::fs::symlink(&recorded, &link).unwrap();
+            let through_link = DetachedInit {
+                install: InstallIdentity::of(&link),
+            };
+            assert!(
+                !through_link.install_replaced_with(Ok(link.clone())),
+                "a link to the recorded file"
+            );
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+            let install = through_link.install.as_ref().unwrap();
+            assert!(!install.changed(), "the recorded file is untouched");
+            assert!(
+                through_link.install_replaced_with(Ok(link.clone())),
+                "a link pointed at another release"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_runs_the_executable_file_recorded_when_the_session_started() {
+        let dir = TempDir::new("runs-recorded");
+        let recorded = dir.0.join("codegraph-recorded");
+        std::fs::write(&recorded, b"the session's build").unwrap();
+        let init = DetachedInit {
+            install: InstallIdentity::of(&recorded),
+        };
+        let expected = init
+            .install
+            .as_ref()
+            .expect("the stand-in install is recorded")
+            .path()
+            .to_path_buf();
+        let project = dir.0.join("repo");
+        let mut ran = None;
+        let started = init.start_with(&project, |exe, project| {
+            ran = Some((exe.to_path_buf(), project.to_path_buf()));
+            Err(io::Error::other("this test starts nothing"))
+        });
+        assert_eq!(
+            started.err().map(|error| error.to_string()).as_deref(),
+            Some("this test starts nothing")
+        );
+        // The file the install check looks at, not the path the running
+        // executable (here the test binary) reports.
+        assert_eq!(ran, Some((expected, project)));
+    }
+
+    #[test]
+    fn a_build_without_a_recorded_install_starts_nothing() {
+        let mut asked = false;
+        let started = DetachedInit { install: None }.start_with(Path::new("repo"), |_, _| {
+            asked = true;
+            Err(io::Error::other("this test starts nothing"))
+        });
+        assert!(!asked, "only the recorded file may run");
+        let Some(error) = started.err() else {
+            panic!("a build with nothing recorded to run cannot start");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    }
+
+    #[test]
+    fn the_running_executable_is_its_own_unreplaced_install_and_its_canonical_path_runs() {
+        // Recorded as a session records it. On Windows the canonical path is
+        // a verbatim `\\?\` path, which `Command` has to run as well.
+        let init = DetachedInit {
+            install: InstallIdentity::current(),
+        };
+        let recorded = init
+            .install
+            .as_ref()
+            .expect("the running executable is recorded")
+            .path()
+            .to_path_buf();
+        assert!(
+            !init.install_replaced(),
+            "nothing replaced the running executable"
+        );
+        #[cfg(windows)]
+        assert!(
+            recorded.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            recorded.display()
+        );
+        let mut ran = None;
+        let started = init.start_with(Path::new("repo"), |exe, _| {
+            ran = Some(exe.to_path_buf());
+            // The test binary lists its tests and exits 0, running none.
+            Command::new(exe)
+                .arg("--list")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+        assert_eq!(ran.as_deref(), Some(recorded.as_path()));
+        let waiter = match started {
+            Ok(waiter) => waiter,
+            Err(error) => panic!("{} did not start: {error}", recorded.display()),
+        };
+        assert_eq!(waiter(), BuildExit::Succeeded);
     }
 }

@@ -1076,9 +1076,12 @@ these hold:
   reports it and its recovery as before.
 - **The session may still build.** The CodeGraph installation it runs from was
   not replaced after it started, and this session has neither built this index
-  before nor failed to.
+  before nor failed to. Replaced means the executable file the session started
+  from was rewritten or removed, or the path the session started from now
+  leads to another file, as when a package manager points a link at a new
+  release and keeps the old one.
 
-The build is `codegraph init <folder>` of the session's own installation, run
+The build is `codegraph init <folder>` of the session's executable file, run
 as a detached process: no shell, no console window on Windows, and every
 standard stream on the null device, so the session's stdout carries only the
 protocol and a host that ends the session or its process group does not stop
