@@ -6865,4 +6865,45 @@ mod tests {
             "the directory past the ceiling never takes the path-scoped sync"
         );
     }
+
+    /// Real backend: an `ignore_dirs` entry holding a `/` names no directory,
+    /// so the scan indexes what is below `a/b`. A file that arrives there
+    /// after the watcher started must reach a sync, as a file in `src` does.
+    #[test]
+    fn a_file_arriving_under_a_slashed_ignore_dirs_entry_syncs_live() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-slashed-ignore-dir");
+        write_current_config(
+            dir.path(),
+            "[app]\nname = \"watch-slashed\"\n\n[indexing]\nignore_dirs = [\"a/b\"]\n",
+        );
+        fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let mut options = live_project_options(dir.path());
+        assert_eq!(options.ignore_dirs, ["a/b"], "the project's list is read");
+        let synced: Recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&synced);
+        let sync_fn: SyncFn = Arc::new(move |paths| {
+            sink.lock().unwrap().push(paths);
+            Ok(SyncOutcome::default())
+        });
+        let full_sync_fn: FullSyncFn = Arc::new(|| Ok(SyncOutcome::default()));
+        options.debounce = Duration::from_millis(50);
+        options.sync_fn = Some(sync_fn);
+        options.full_sync_fn = Some(full_sync_fn);
+        let watcher = ProjectWatcher::start(dir.path(), options).unwrap().unwrap();
+        // Native backends (FSEvents) need a moment before streams report.
+        std::thread::sleep(Duration::from_millis(300));
+
+        fs::write(dir.path().join("a/b/new.ts"), "export const fresh = 1;\n").unwrap();
+        fs::write(dir.path().join("src/control.ts"), "export const c = 1;\n").unwrap();
+        let reached =
+            wait_until(|| saw_path(&synced, "a/b/new.ts") && saw_path(&synced, "src/control.ts"));
+        watcher.stop();
+        assert!(
+            reached,
+            "a/b/new.ts and src/control.ts must both reach a sync: {:?}",
+            synced.lock().unwrap()
+        );
+    }
 }

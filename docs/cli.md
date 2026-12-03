@@ -1544,6 +1544,21 @@ through a link: a linked worktree or submodule, whose `.git` is a file naming a
 git directory elsewhere, and a project below its repository's root read no
 exclude file, and the user-wide `core.excludesFile` is never read.
 
+An `indexing.ignore_dirs` entry is one directory name. Indexing and the watcher
+both compare it with the whole name of each directory at any depth, so `dist`
+skips `dist/` and `pkg/dist/` with everything below them, but not `distro/`.
+Both also skip a file whose whole name equals an entry, such as `src/gen.ts` for
+an entry `gen.ts`. An entry holding a `/` or a `\`, such as `a/b`, `/dist`,
+`dist/` or `a\b`, matches nothing, and a `*` in an entry is an ordinary
+character, not a wildcard.
+Put a path or a pattern in `indexing.exclude` or `indexing.ignore_paths`
+instead. For example, `exclude = ["a/b/"]` skips `a/b` at the project root and
+everything in it. A list in `ignore_paths` replaces its default Android `res/`
+patterns. Loading a config whose `ignore_dirs` holds a `/`, a `\` or a `*` logs a
+warning on stderr, or in `daemon.log` for the daemon, naming the file and those
+entries. A long-running server loads the config again for every request and
+every sync, so each process warns only once per project root.
+
 Indexing follows symlinked files and directories, including targets outside
 the project, and indexes their files under the link's own path. A directory is
 indexed once, under the path that reaches it through the fewest symlinks; a tie
