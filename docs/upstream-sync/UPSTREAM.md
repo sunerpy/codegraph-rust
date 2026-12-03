@@ -309,6 +309,37 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-03 — `1cb4aab9` (#2932) and `d2e0389b` (#3177) PORTED: status sees changes in a project its repository ignores and after a sparse checkout widens
+
+The v1.6.4 audit recorded `1cb4aab9` (#2932, row 72) and `d2e0389b` (#3177,
+row 204) as `PARTIAL`. The Rust git fast path for pending changes already asked
+for the project's prefix, ran `git status -- .` and rebased git's paths, and it
+declined while a `skip-worktree` entry existed, so a narrowed sparse checkout
+read as removed. Two cases still got an empty answer from it. In a project in a
+folder its repository ignores, `codegraph status` reported nothing after an
+edit and an add that `codegraph sync` then reindexed. A widened sparse checkout
+leaves no `skip-worktree` entry, status line or commit, so the files it brought
+in were never candidates. The watcher's drift check reads the same fast path.
+This change ports both. Rows 72 and 204 are `PORT` from here on. It is on the
+branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `1cb4aab9` ignored project folder | **PORT** (was `PARTIAL`) | `isIgnoredByEnclosingRepo` (`src/extraction/index.ts`) runs `git check-ignore -q <root>` for a folder below its repository's root; `getGitChangedFiles` then returns `null`, so callers take the full scan | `project_folder_ignored` (`crates/codegraph-watch/src/git_pending.rs`) runs `git check-ignore -q -- .` in the project root when `rev-parse --show-prefix` is not empty, under the fast path's 10 s timeout and 64 MiB cap; `git_fast_pending` declines unless git answers that the folder is not ignored (exit 1) | which computation answers `status` and the drift check; no graph or schema change ([`cli.md`](../cli.md#full-subcommand-table)) | `crates/codegraph-watch/tests/git_pending_fast_path.rs` (`a_project_in_a_folder_its_repository_ignores_declines`, Unix `a_failing_check_ignore_below_the_root_declines`) |
+| `d2e0389b` sparse checkout stamp | **PORT** (was `PARTIAL`) | `sparseCheckoutStamp` hashes `info/sparse-checkout` and the lines of the git dir's `config` and `config.worktree` that match `sparsecheckout`; a full index and a full sync store it, read before they scan, and a scoped sync leaves it; when it moved, `getChangedFiles` adds the paths a scan and the index disagree on to git's candidates | `sparse_checkout_stamp` (`git_pending.rs`) digests the patterns file that `rev-parse --git-path info/sparse-checkout` names (a linked worktree's own) with the values git uses for `core.sparseCheckout` and `core.sparseCheckoutCone`; `GitIndexCapture::begin` reads it before the scan, the record keeps it and an incremental sync leaves it; `git_fast_pending` declines when it differs or the record has none | the record under `project_metadata` key `git_pending_state` gains `sparse` and moves to version 2; schema and extraction version unchanged ([`cli.md`](../cli.md#full-subcommand-table)) | `git_pending_fast_path.rs` (`a_widened_cone_sparse_checkout_declines_until_a_full_sync`, `a_widened_sparse_index_checkout_below_the_repository_root_declines`, `a_widened_hand_written_sparse_checkout_declines`, `a_widened_sparse_checkout_in_a_linked_worktree_declines`, `a_record_from_before_the_sparse_checkout_stamp_declines_until_a_full_sync`) |
+
+When the stamp moved, upstream adds the paths a scan and the index disagree on
+to git's candidates; here the fast path hands the whole answer to the full
+inventory, the reference answer, until the next full sync. A record without a
+stamp declines too, where upstream reports no sparse change until its next full
+sync. A `check-ignore` that fails declines, where upstream reads a failure as
+"not ignored". The two switches are the values `git config --list` reports
+across every scope, not lines of two config files. The patterns file is read
+without following a link or blocking, up to 4 MiB, and a larger or unreadable
+one declines. A record an older build wrote (version 1) declines without an
+error until the next full `sync`, `init` or `index`; the binary version in the
+scope fingerprint already does that across releases.
+
 ### 2026-12-03 — `v0.56.3` RELEASED: the 2026-12-02 ports shipped
 
 Release-please PR [#372](https://github.com/sunerpy/codegraph-rust/pull/372)
