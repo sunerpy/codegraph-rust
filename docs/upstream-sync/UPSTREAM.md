@@ -73,6 +73,12 @@
   next round, and the others are `ALREADY-HAVE`, `N/A` or `REJECTED_BY_PROFILE`.
   VB.NET, which `1.2.0 → 1.4.1` recorded as having no crate at all, has one
   now, and it failed that trial.
+- **Shipped in codegraph-rs `v0.56.3`, 2026-12-03:** the 2026-12-02 entries
+  below, ports of v1.6.4 audit rows routed to C-early:
+  `ff5e73a5` (#366), `3f58e343`, `ef05970b` and `96abf099` (#377), `5e0c42cb`
+  and `e7c9ffd0` (#375), `fd2c36b3` (#381), and `e4314919` and `fd57eaaa`
+  (#382). The extraction version stays 24 and the schema 10. See the
+  2026-12-03 release entry below.
 - **Left for the next round** (each by the owner decision named, in the plan of
   the follow-up program):
   - the 2026-10-22 audit's 180 open `PORT` and `PARTIAL` rows (OD-A1), with
@@ -293,6 +299,69 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-03 — `v0.56.3` RELEASED: the 2026-12-02 ports shipped
+
+Release-please PR [#372](https://github.com/sunerpy/codegraph-rust/pull/372)
+merged as `2553c7ec904e49315f1d14e4dc3484ab58301611`, and tag `v0.56.3` was cut
+at that exact commit.
+
+- The merge has the tree of the PR's head `5e51432`, `5efef94…`.
+- The bot's CI run
+  [`47015707956`](https://github.com/sunerpy/codegraph-rust/actions/runs/47015707956)
+  was re-run for the owner (attempt 2, all green), and the PR was approved for
+  the code owner and squash-merged at its head.
+- Since `v0.56.2` the range holds the fixes #366, #370, #371, #374, #375,
+  #377, #378, #379, #381, #382, #383 and #384, the test and CI changes #367,
+  #368, #369, #373, #376 and #380, the audit #364 and the refactor #365, each
+  merged as one squash commit on its reviewed head.
+- The ports the five 2026-12-02 entries below record as on the branch and
+  unreleased shipped here. The two 2026-12-01 entries shipped earlier, in
+  `v0.56.2`: #527 with #363, and the regular-file halves of `329dd12f` and
+  `3ee59947` with #360.
+
+Release workflow run
+[`47032940972`](https://github.com/sunerpy/codegraph-rust/actions/runs/47032940972)
+passed all twelve jobs on its first attempt.
+
+- The push of the release commit triggered it. Its CI gate passed over main CI
+  run
+  [`47032940968`](https://github.com/sunerpy/codegraph-rust/actions/runs/47032940968),
+  whose required `CI Success` passed.
+- The release was published at 2026-12-03T04:32:35Z UTC.
+- The official `codegraph-0.56.3-x86_64-unknown-linux-musl.tar.gz` digest is
+  `eed74fd74d709c37c203045c77e07cd36680646ca6ab9d14a0f31b0a22c09034`.
+
+Black-box acceptance of the downloaded release, one script with 42 checks, all
+passing:
+
+- **Artifacts.** The release is not a draft, and its assets are the six
+  archives and `SHA256SUMS`. `SHA256SUMS` and `gh attestation verify` passed
+  for all six archives, and each attestation's source digest is the tag commit.
+  The binary reports `codegraph 0.56.3`, and its `.comment` section names rustc
+  1.98.0.
+- **Upgrade.** An index the official `v0.56.2` built reads as current and
+  unbound, and `status` and `search` write nothing. Its first `sync` binds it
+  with one state publication and no rebuild, a second `sync` publishes nothing,
+  and the result equals a fresh `init` (schema, extraction stamp and canonical
+  graph). `v0.56.2` reads the bound indexes this release wrote as current and
+  writes nothing. A cold daemon-mode MCP session serves a `v0.56.2` index as it
+  is, and its daemon binds it without a rebuild.
+- **This release's fixes.** A database swapped in from another project is
+  refused by `search`, `status` and MCP, naming `codegraph sync`, which
+  rebuilds it, also after a `v0.56.2` index was bound by one sync. In a private
+  `HOME`, MCP refuses a `projectPath` in `~/.config`, below it, or linked to it
+  or to `~/.ssh`, and serves none of the token `v0.56.2` serves from such an
+  index; a session started in `~/.config` has no default project; `init`
+  refuses `~/.ssh`, `~/.config` and the folder above `HOME`. A direct session
+  whose host closes its stdout exits within 5 s and frees the writer slot. A
+  default-mode session attaches to this user's daemon, and with `writer.pid`
+  replaced under a live daemon one writer remains within 10 s.
+- **Kept.** OD-19's refusal of a newer schema and its `uninit --force`
+  recovery, nine feature seeds from upstream's tests, the JSON contracts of
+  `search`, `callers`, `callees`, `impact` and `export` against `v0.56.2` (only
+  added fields), and the v0.56.2 security probes, whose two `writer.pid` checks
+  follow this release's documented replacement of a link or FIFO there.
 
 ### 2026-12-02 — `e4314919` (#3060) and `fd57eaaa` (#3071) PORTED: a session whose host stops reading ends; tool call arguments must be an object
 
