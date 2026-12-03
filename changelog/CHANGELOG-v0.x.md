@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.56.3](https://github.com/sunerpy/codegraph-rust/compare/v0.56.2...v0.56.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cli:** init says when a rebuild is already running instead of starting another ([#381](https://github.com/sunerpy/codegraph-rust/issues/381)) ([002f428](https://github.com/sunerpy/codegraph-rust/commit/002f428a3a9187212223398c564bbef76e35657d))
+* **cli:** verify self-update downloads against the release checksums ([#378](https://github.com/sunerpy/codegraph-rust/issues/378)) ([8bc7cfb](https://github.com/sunerpy/codegraph-rust/commit/8bc7cfb659baeda207869a0bd4301a240eb86005))
+* **daemon:** attach only to a daemon that runs as this user ([#366](https://github.com/sunerpy/codegraph-rust/issues/366)) ([e578fbd](https://github.com/sunerpy/codegraph-rust/commit/e578fbd1961e64545b608b9a05b89c6a16b63d56))
+* **daemon:** keep one daemon and one writer per project when its state files change ([#377](https://github.com/sunerpy/codegraph-rust/issues/377)) ([bdecca0](https://github.com/sunerpy/codegraph-rust/commit/bdecca010c0aefed2a7ac95952a6bc28ef51bf28))
+* **deps:** drop the unmaintained chrono by taking rmcp 3.12 without default features ([#370](https://github.com/sunerpy/codegraph-rust/issues/370)) ([389fff7](https://github.com/sunerpy/codegraph-rust/commit/389fff7287087e467eae260348cedd56aec59b7d))
+* **mcp:** end a session whose host stopped reading, and answer malformed tool arguments ([#382](https://github.com/sunerpy/codegraph-rust/issues/382)) ([a0ed98d](https://github.com/sunerpy/codegraph-rust/commit/a0ed98df38c82ebb6f01e2a877aaf6bf7502f502))
+* **mcp:** escape control characters in the paths CodeGraph prints ([#383](https://github.com/sunerpy/codegraph-rust/issues/383)) ([5f7ff6b](https://github.com/sunerpy/codegraph-rust/commit/5f7ff6b8aa4f0974a9a9ede944a7d48d923dfc62))
+* **mcp:** never open a sensitive folder as a project ([#375](https://github.com/sunerpy/codegraph-rust/issues/375)) ([0944047](https://github.com/sunerpy/codegraph-rust/commit/0944047f0b65ff5c635a90b2f36a3ba09361f2c7))
+* **store:** rebuild an index whose database is not the one it published ([#379](https://github.com/sunerpy/codegraph-rust/issues/379)) ([a15e6c1](https://github.com/sunerpy/codegraph-rust/commit/a15e6c186734ab2b52847d359144e07aaed9b4d5))
+* **store:** report a database swapped in beside leftover sidecars as replaced ([#384](https://github.com/sunerpy/codegraph-rust/issues/384)) ([6741dea](https://github.com/sunerpy/codegraph-rust/commit/6741deab8b40d79ab73fce6685d21ff55d068ca4))
+* **watch:** forget vanished directories in a burst and let them wait the debounce ([#374](https://github.com/sunerpy/codegraph-rust/issues/374)) ([e2432d1](https://github.com/sunerpy/codegraph-rust/commit/e2432d132eb02a095aaa34a2b443c29f17679c27))
+* **watch:** treat a reported removal under a vanished directory as that directory's removal ([#371](https://github.com/sunerpy/codegraph-rust/issues/371)) ([9975d8a](https://github.com/sunerpy/codegraph-rust/commit/9975d8a6b6dc81cffb65a02c83a9196d2e27a12e))
+
 ## [0.56.2](https://github.com/sunerpy/codegraph-rust/compare/v0.56.1...v0.56.2) (2026-12-01)
 
 
