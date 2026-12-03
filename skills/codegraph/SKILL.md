@@ -70,6 +70,18 @@ is the user's decision: tell the user the project has no index yet, offer to run
 `codegraph init .` in the project directory, and do not run it without the
 user's consent.
 
+The user may have turned on automatic initialization
+(`CODEGRAPH_MCP_AUTO_INIT=1` in the MCP server's configuration). A session
+started in a git repository root that has no index can then build it on its
+own the first time a tool needs it, and while it builds, calls answer
+`CodeGraph is building the index for <folder> …` or
+`Another process is building or changing the CodeGraph index for <folder> …`.
+That build is already the user's choice: do not run `codegraph init` yourself.
+Retry the call after a short wait, or call `codegraph_status` until it reports
+the index, and use your built-in tools meanwhile if the task cannot wait. An
+answer that says `Automatic initialization did not run: …` or
+`… did not finish …` still ends with the consent rule above; follow that rule.
+
 Missing index-state slots and an all-`OwnerMismatch` index after a project move
 or copy are supported `init` recovery cases. When `status`, `sync`, or another
 failed command explicitly prints `codegraph init ...`, run that exact command to

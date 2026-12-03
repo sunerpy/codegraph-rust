@@ -869,7 +869,12 @@ The no-default text and the explicit-path error never tell the agent to run
 has no CodeGraph index yet, the agent should tell the user so, offer to run
 `codegraph init .` in the project directory, and not run it without the user's
 consent. The server instructions in the `initialize` response give the same
-rule.
+rule. When the user turns on
+[automatic initialization](#automatic-initialization-opt-in), the server itself
+may build the index of the git repository root a stdio session started in. The
+agent's rule stays the same: the instructions do not change, an answer given
+during the build tells the agent to retry, and an answer for which no build ran
+says why in one sentence just before the consent sentence, which stays last.
 
 For an explicit path that **does** resolve to an existing index, the first call
 is also the live-service boundary: it waits for catch-up and retains that
@@ -995,6 +1000,158 @@ accept the folder, so the index can be removed. The check is about the project
 root: a link inside an ordinary project to a sensitive folder is followed when
 indexing, like any other link
 ([`SECURITY.md`](../SECURITY.md#security-boundaries)).
+
+### Automatic initialization (opt-in)
+
+A session builds no index unless the user turns this on. To let stdio sessions
+index the git repository they start in, set `CODEGRAPH_MCP_AUTO_INIT=1` in the
+environment the MCP host gives the server:
+
+```jsonc
+{
+  "mcpServers": {
+    "codegraph": {
+      "command": "codegraph",
+      "args": ["serve", "--mcp"],
+      "env": { "CODEGRAPH_MCP_AUTO_INIT": "1" },
+    },
+  },
+}
+```
+
+Only the exact value `1` turns it on. `serve --mcp` reads it once, when the
+stdio session starts. The project's shared daemon is started without it, and
+neither the daemon's sessions nor `serve --http` ever build an index; nor does a
+session launched at a root no index may be built in, which serves without
+background services ([Daemon & live watch](#daemon--live-watch)). CodeGraph has
+no project setting for it. A host configuration file in a repository, such as
+Claude Code's project `.mcp.json`, can set the variable too; the host decides
+whether to start that server, and the build stays limited to the folder the
+session starts in.
+
+With the switch on, a tool call that finds no index starts a build when all of
+these hold:
+
+- **It is about the launch folder.** The launch folder is the `--path` the
+  session was given, or else its working directory. A call without
+  `projectPath` qualifies when the default project is the launch folder. A call
+  with one qualifies when the path, taken as absolute or relative to the
+  working directory, is the launch folder itself, compared by file identity, so
+  a link to it or another spelling of it counts. No other folder is ever built:
+  not a parent, not a child, not another `projectPath`.
+- **The client's roots allow it.** When the session asks the client for its
+  roots with `roots/list` (source 4 above), a call first waits for the answer,
+  at most 3 seconds in the whole session. An indexed root in the answer is
+  adopted as usual, and nothing is built. Otherwise the launch folder must be
+  one of the roots: an answer without it, an empty answer, a failed request or
+  no answer refuses the build. A 2026-07-28 request has no handshake and no
+  roots to wait for.
+- **The session serves nothing else.** Its default project is not another
+  indexed project, and the bounded child scan found no indexed sub-project
+  below the launch folder. A call without `projectPath` then keeps the answer
+  that lists the candidates.
+- **An index may be built there.** The folder is not one `codegraph init`
+  refuses
+  ([Folders `init`, `index` and `sync` refuse](cli.md#folders-init-index-and-sync-refuse)):
+  a filesystem or drive root, the home directory or a folder above it, a WSL
+  drive root, a [sensitive folder](#sensitive-folders), or on Windows a network
+  or device path.
+- **It is the root of a main git checkout.** Its `.git` is a real directory, not
+  a link, a junction or a file, with no `commondir` entry, real `objects` and
+  `refs` directories, and a regular `HEAD` file of at most 256 bytes that names
+  a branch under `refs/` or a 40- or 64-digit object id. CodeGraph looks at
+  those names only and reads only `HEAD`. It runs no git, never looks above the
+  folder, and never reads a `.git` file or what one points to. A subdirectory
+  of a checkout, a bare repository, a linked worktree, a submodule and a
+  `--separate-git-dir` checkout are therefore refused; run `codegraph init`
+  there yourself.
+- **Its index is plainly missing.** The index directory (`.codegraph`, the
+  directory `CODEGRAPH_DIR` names, or `.codegraph-wsl` on a WSL Windows drive)
+  holds no state, no database file or `-wal`/`-shm` sidecar, and no
+  `uninit --force` tombstone. While another process holds the index lock, as
+  a running build or `uninit` does, the call answers that another process is
+  working on the index and starts nothing; a later call checks again. Every
+  other state (`building`, `outdated`, written by a newer CodeGraph, corrupt,
+  replaced, or copied from another folder) is refused, and `codegraph status`
+  reports it and its recovery as before.
+- **The session may still build.** The CodeGraph installation it runs from was
+  not replaced after it started, and this session has neither built this index
+  before nor failed to.
+
+The build is `codegraph init <folder>` of the session's own installation, run
+as a detached process: no shell, no console window on Windows, and every
+standard stream on the null device, so the session's stdout carries only the
+protocol and a host that ends the session or its process group does not stop
+the build. It inherits the session's environment, `CODEGRAPH_DIR` included, and
+builds the index a manual `codegraph init` would. It writes only in the index
+directory, whose new `.gitignore` keeps the index out of git, and writes no
+agent configuration. Under the index lock it builds only an index that is
+still missing. When another process finished one meanwhile, it changes nothing
+and the session uses that index. When another process is rebuilding the index,
+holds its lock for 5 seconds, or creates the index directory or its lock first,
+it steps aside and a later call checks again. A session builds an index once at
+most. The build has no time limit; the session learns how it ended when the
+process exits.
+
+The `initialize` instructions and `tools/list` are the same with the switch on
+or off. The call that starts a build waits for it for up to
+`CODEGRAPH_MCP_AUTO_INIT_WAIT_MS` milliseconds (default 15000, at most 120000),
+and stops waiting at least one second before the tool timeout
+(`CODEGRAPH_MCP_TOOL_TIMEOUT_SECS`), counting the time the call already spent.
+If the build finishes by then, the call gets the tool's normal answer.
+Otherwise it gets this answer, and so does every later call that reaches the
+folder while the build runs:
+
+`CodeGraph is building the index for <folder> because automatic initialization is on (CODEGRAPH_MCP_AUTO_INIT=1). It started <n> s ago. Retry this call shortly; codegraph_status reports when it is ready.`
+
+While another process holds the index, the answer is:
+
+`Another process is building or changing the CodeGraph index for <folder> now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.`
+
+Like the not-indexed answers, both are success-shaped text for a call without
+`projectPath` and an `isError` result, with the usual `Error: ` prefix, for a
+call with one. Calls about other indexed projects are answered as usual
+meanwhile.
+
+When a call that finds no index starts no build for any other reason, it gets
+the not-indexed answer with one more sentence just before its consent sentence,
+which stays last: `Automatic initialization did not run: <reason>.` For
+example:
+`Automatic initialization did not run: /work/app/src is not the root of a git checkout (it has no .git directory).`
+A call without `projectPath` whose answer lists indexed sub-projects keeps that
+answer unchanged.
+
+A build that does not succeed (it could not start, it failed, or it left an
+index that is not current) is not retried in that session. From then on every
+call about the folder, and the call that started the build if it was still
+waiting, gets the not-indexed answer with this sentence before the consent
+sentence:
+`Automatic initialization of <folder> did not finish (<how>); it is not retried in this session.`,
+where `<how>` is, for example, `exit status 1`. A new session tries again when
+the folder still qualifies. A build that was stopped partway leaves the index
+`building`; sessions then refuse it, and `codegraph init` rebuilds it
+([An index whose last build did not finish](cli.md#an-index-whose-last-build-did-not-finish)).
+
+Paths in these answers have their control characters escaped. stderr says when
+the switch is on and the launch folder has no index, when a build starts, and
+how it ended.
+
+After a build, the next call without `projectPath` adopts the folder as the
+default project. Every call that reaches it gets the live services an explicit
+`projectPath` gets: the project's shared daemon, its watcher and one catch-up
+([Daemon & live watch](#daemon--live-watch)). If they cannot start, stderr says
+so once, and the calls still answer from the index. Under
+`CODEGRAPH_NO_DAEMON=1` the session answers from the new index without live
+sync, which starts with the next session.
+
+To turn the feature off, remove the variable from the server's environment. To
+keep one repository without an index while it stays on, run
+`codegraph uninit --force` there once it has one, a session's included: the
+tombstone it leaves is refused like any other state, until `codegraph init`
+builds the index again
+([After `uninit --force`](cli.md#after-uninit---force)). Deleting the index
+directory by hand instead makes the index missing again, so a session builds it
+again.
 
 ---
 

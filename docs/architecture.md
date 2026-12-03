@@ -749,6 +749,27 @@ the MCP handler, owns the watcher and long-lived writer lock. This keeps multipl
 child indexes independent without choosing a default or creating state, while
 several MCP sessions converge on one watcher owner per project.
 
+Opt-in automatic initialization is the one way a session leads to a new index,
+and even then the session's own process does not create it. The CLI reads
+`CODEGRAPH_MCP_AUTO_INIT` once in `cmd_serve` and gives the stdio handler it
+builds a policy that names the launch folder. `codegraph-mcp` reads no switch,
+so the daemon's sessions, `serve --http` and the hand-rolled server for a root
+no index may be built in have no policy. A tool call that finds no index asks
+the `auto_init` module, which checks the launch folder, the client's roots, the
+root guard, the main-checkout git root and the index namespace, without writing
+or running git. To build, it calls the `AutoInitializer` the CLI supplies, as it
+supplies a `ProjectServiceStarter`, because the indexing pipeline lives in the
+CLI binary. That initializer starts `codegraph init <folder>` detached
+(`spawn_detached_auto_init` in `codegraph-daemon`) with
+`CODEGRAPH_AUTO_INIT_INTERNAL=1` and every standard stream on the null device; a
+thread waits for it and sends how it exited over a watch channel. The `init`
+builds as `RebuildKind::AutoInit`: under the outer exclusive lease it accepts
+only a missing namespace, returns `RebuildError::AlreadyCurrent` without
+changing a byte when another process published the index first, and refuses
+every other state before it writes. The kind lives only in memory; the state
+slots do not record it. The behavior a client sees is in
+[`mcp.md`](mcp.md#automatic-initialization-opt-in).
+
 Protocol revisions, default methods, tool schemas, project selection, staleness,
 and HTTP headers are specified in [`mcp.md`](mcp.md).
 
@@ -1340,7 +1361,12 @@ any other version keeps the project. Each daemon also exits once its own
 executable is replaced or removed. Explicit direct mode
 (`CODEGRAPH_NO_DAEMON=1`) may own the writer instead; a second direct process fails
 fast rather than alternating sync mutations. An unindexed explicit path remains
-state-free: only `codegraph init` creates an index namespace.
+state-free: only `codegraph init` creates an index namespace, including the
+detached one a stdio session starts for its launch folder when the user turned
+on [automatic initialization](mcp.md#automatic-initialization-opt-in). That
+`init` takes the same leases with a 5 s budget instead of 30 s and exits 75
+when another process holds the namespace or creates its root or lock first, so
+the session asks again on a later call instead of counting it as a failure.
 
 Every daemon connection checks the operating-system user at the other end
 before any byte moves, in `codegraph-daemon`'s `peer` module. A client checks
