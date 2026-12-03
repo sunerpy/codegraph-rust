@@ -1513,8 +1513,9 @@ mod tests {
     /// A Windows client names its root `file:///C:/…`, or `file:///c%3A/…` as
     /// VS Code encodes the colon; the drive letter starts the path. A host
     /// other than `localhost` names a UNC share, which the root guard refuses
-    /// as a network path. The bare `file://C:\…` some callers write is still
-    /// read as the path it holds.
+    /// as a network path, and `.` or `?`, which would make a device or
+    /// verbatim path, names none. The bare `file://C:\…` some callers write is
+    /// still read as the path it holds.
     #[test]
     fn a_windows_file_uri_names_its_drive_or_share() {
         let windows = |uri| file_uri_to_path_on(uri, true);
@@ -1539,6 +1540,10 @@ mod tests {
             windows("file://fileserver/share/repo"),
             Some(PathBuf::from(r"\\fileserver\share\repo"))
         );
+        // A host that would make a device or verbatim path names no root.
+        for uri in ["file://./C:/repo", "file://?/C:/repo", "file://%3F/C:/repo"] {
+            assert_eq!(windows(uri), None, "{uri}");
+        }
         assert_eq!(
             windows(r"file://C:\Users\me\repo"),
             Some(PathBuf::from(r"C:\Users\me\repo"))
