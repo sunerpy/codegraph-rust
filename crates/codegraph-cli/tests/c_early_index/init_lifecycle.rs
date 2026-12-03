@@ -5,7 +5,9 @@
 //!   `install --init` exit 1 at once and say that another process is
 //!   rebuilding, instead of waiting 30 s for the lease and failing with a
 //!   lease timeout. The test plays that process: it takes the exclusive lease,
-//!   publishes `building`, and keeps the lease while `codegraph` runs.
+//!   publishes `building`, and keeps the lease while `codegraph` runs. The
+//!   `init` an MCP session's automatic initialization starts exits 75 at
+//!   once instead, so the session asks again on a later call.
 //! - When no process holds the lease any more (on Unix: the build was an
 //!   `init` killed with SIGKILL), the next `init` says on stderr that the
 //!   previous build did not finish, then rebuilds the index.
@@ -282,6 +284,87 @@ fn install_init_answers_at_once_while_another_process_rebuilds_the_index() {
         run.stdout
     );
     assert_untouched(&paths, &slots);
+    drop(lease);
+}
+
+/// The `init` an MCP session's automatic initialization starts
+/// (`CODEGRAPH_AUTO_INIT_INTERNAL=1`) steps aside at once while another
+/// process rebuilds the index: it exits 75, which the session takes as
+/// another process building the index and not as a failed build, and changes
+/// nothing.
+#[test]
+fn auto_init_steps_aside_at_once_while_another_process_rebuilds_the_index() {
+    let fixture = Fixture::new("auto-init-busy");
+    let paths = fixture.paths();
+    let lease = fixture.rebuild_elsewhere(&paths);
+    let slots = slot_bytes(&paths);
+    let project = fixture.project();
+
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", project.to_str().expect("UTF-8 project path")],
+    );
+    command.env("CODEGRAPH_AUTO_INIT_INTERNAL", "1");
+    let run = run(command);
+
+    assert!(
+        run.status.code() == Some(75) && run.took < BUSY_ANSWER_WITHIN,
+        "an automatic init must exit 75 within {BUSY_ANSWER_WITHIN:?} while another process \
+         rebuilds the index; it ended with {} after {:?}\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        run.took,
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        run.stdout, "",
+        "a stepped-aside init prints nothing on stdout"
+    );
+    assert_untouched(&paths, &slots);
+    drop(lease);
+}
+
+/// While another process holds the lease of an index that is still missing,
+/// as one creating it does, the `init` of an automatic initialization waits
+/// about 5 s for the lease, not the 30 s of an explicit init, and then steps
+/// aside with exit code 75, leaving the index as it was.
+#[test]
+fn auto_init_steps_aside_after_its_short_lease_wait_for_a_missing_index_held_elsewhere() {
+    // Well above the automatic init's 5 s lease wait, well below the 30 s an
+    // explicit init waits.
+    const STEPS_ASIDE_WITHIN: Duration = Duration::from_secs(20);
+    let fixture = Fixture::new("auto-init-held");
+    let paths = fixture.paths();
+    let lease = IndexLease::create_exclusive(&paths, Instant::now() + LEASE_WAIT, || false)
+        .expect("create the index root and hold its exclusive lease");
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Missing);
+    let project = fixture.project();
+
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", project.to_str().expect("UTF-8 project path")],
+    );
+    command.env("CODEGRAPH_AUTO_INIT_INTERNAL", "1");
+    let run = run(command);
+
+    assert!(
+        run.status.code() == Some(75) && run.took < STEPS_ASIDE_WITHIN,
+        "an automatic init must exit 75 within {STEPS_ASIDE_WITHIN:?} while another process \
+         holds the lease of a missing index; it ended with {} after {:?}\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        run.took,
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("timed out acquiring permanent index lock"),
+        "the step aside names the lease wait:\n{}",
+        run.stderr
+    );
+    assert_eq!(slot_bytes(&paths), [None, None], "no state is published");
+    assert!(!paths.current_db().exists(), "no database may be created");
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Missing);
     drop(lease);
 }
 

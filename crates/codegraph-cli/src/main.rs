@@ -44,6 +44,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+mod auto_init;
 mod diagnostics;
 mod installer;
 #[cfg(unix)]
@@ -245,7 +246,7 @@ fn cli_main() {
         if let Some(guidance) = codegraph_store::wsl_shared_index_guidance(err.as_ref()) {
             eprint!("{guidance}");
         }
-        std::process::exit(1);
+        std::process::exit(auto_init::exit_code(&err));
     }
 }
 
@@ -1629,6 +1630,9 @@ fn cmd_init(
     diagnostics: DiagnosticArgs,
 ) -> Result<()> {
     let project = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    if auto_init::is_internal() {
+        return auto_init::outcome(init_for_auto_init(&project, &diagnostics), &project);
+    }
     // A root no index may be built in is refused before its index is looked
     // at: an index an earlier release built there is not reported as
     // initialized, no agent config is written there, and on Windows a network
@@ -1638,18 +1642,14 @@ fn cmd_init(
     // this init would only wait 30 s for and then fail, or what a build that
     // did not finish left behind, which this init rebuilds.
     let unfinished = match probe_building_index(&index_paths(&project)?) {
-        Ok(BuildingProbe::Running) => bail!(
-            "another process is rebuilding the CodeGraph index in {}; wait for it to finish or \
-             try again later",
-            project.display()
-        ),
+        Ok(BuildingProbe::Running) => return Err(AnotherProcessRebuilding { project }.into()),
         Ok(BuildingProbe::Unfinished) => true,
         // A lease error other than the timeout (an index without its permanent
         // lock, for one) is the rebuild's to report: it takes the lease with
         // the same checks and refuses with its own words.
         Ok(BuildingProbe::NotBuilding) | Err(_) => false,
     };
-    if explicit_init_observes_readable_current(&project)? {
+    if init_observes_readable_current(&project, REBUILD_LEASE_TIMEOUT)? {
         println!("Already initialized in {}", project.display());
         println!("Use \"codegraph index\" to re-index or \"codegraph sync\" to update");
         return installer::run_install_local_targets(project, target);
@@ -1688,6 +1688,39 @@ fn cmd_init(
     }
     print_index_result(&result);
     installer::run_install_local_targets(project, target)
+}
+
+/// `codegraph init` as the automatic initialization of an MCP session runs
+/// it ([`auto_init::is_internal`]): the steps of an explicit init in the same
+/// order, but quiet, building as [`codegraph_store::RebuildKind::AutoInit`]
+/// (only an index that is still missing once the lease is held), waiting at
+/// most [`auto_init::LEASE_TIMEOUT`] for each lease, and writing no agent
+/// configuration. [`auto_init::outcome`] judges how it ended.
+fn init_for_auto_init(project: &Path, diagnostics: &DiagnosticArgs) -> Result<()> {
+    guard_indexable_root(project)?;
+    // Another process's running build makes this one step aside. A `building`
+    // index nobody holds is left to the rebuild, which refuses it: only an
+    // explicit init rebuilds what an unfinished build left behind.
+    if let Ok(BuildingProbe::Running) = probe_building_index(&index_paths(project)?) {
+        return Err(AnotherProcessRebuilding {
+            project: project.to_path_buf(),
+        }
+        .into());
+    }
+    if init_observes_readable_current(project, auto_init::LEASE_TIMEOUT)? {
+        println!("Already initialized in {}", project.display());
+        return Ok(());
+    }
+    index_project_inner(
+        project,
+        codegraph_store::RebuildKind::AutoInit,
+        false,
+        true,
+        diagnostics,
+        "init",
+    )?;
+    println!("Initialized in {}", project.display());
+    Ok(())
 }
 
 fn cmd_uninit(path: Option<PathBuf>, force: bool) -> Result<()> {
@@ -3470,10 +3503,20 @@ fn cmd_serve(
             .unwrap_or(false);
         let mode = select_serve_mode(daemon_opt_out(), is_daemon_internal(), has_codegraph);
         emit_serve_startup_debug(&project_root, explicit_path, has_codegraph, &mode);
+        // Read once, for the handler the stdio front end builds below: the
+        // daemon, the hand-rolled server above and `serve --http` never build
+        // an index.
+        let stdio_auto_init = || auto_init::for_stdio_session(&search_from);
         match mode {
             ServeMode::Direct => {
                 let _registry = register_stdio_mcp_process(project.as_deref(), explicit_path);
-                return serve_direct(project, &project_root, no_watch, explicit_path);
+                return serve_direct(
+                    project,
+                    &project_root,
+                    no_watch,
+                    explicit_path,
+                    stdio_auto_init(),
+                );
             }
             ServeMode::BeDaemon => {
                 // The daemon loads THIS project's own watch config itself, from
@@ -3493,7 +3536,13 @@ fn cmd_serve(
             }
             ServeMode::SpawnOrProxy => {
                 let _registry = register_stdio_mcp_process(project.as_deref(), explicit_path);
-                return serve_spawn_or_proxy(project, &project_root, no_watch, explicit_path);
+                return serve_spawn_or_proxy(
+                    project,
+                    &project_root,
+                    no_watch,
+                    explicit_path,
+                    stdio_auto_init(),
+                );
             }
         }
     }
@@ -4563,6 +4612,7 @@ fn serve_direct(
     project_root: &Path,
     no_watch: bool,
     explicit_path: bool,
+    auto_init: codegraph_mcp::AutoInit,
 ) -> Result<()> {
     let run_services = should_run_serve_services(explicit_path, project_root);
     // The watcher and the catch-up run with the writer slot (see
@@ -4591,7 +4641,7 @@ fn serve_direct(
     // (`watch_disabled_reason`) refuses, saying why.
     let _watcher = (run_services && writer.is_none())
         .then(|| start_direct_watcher(project_root, no_watch, None));
-    serve_direct_stdio(project, explicit_project_services(no_watch))
+    serve_direct_stdio(project, explicit_project_services(no_watch), auto_init)
 }
 
 /// What a direct writer runs while it holds the project's writer slot: the
@@ -4681,11 +4731,17 @@ fn start_direct_writer(
 /// adoption handoff keeps the hand-rolled path (`serve_direct_no_services` →
 /// [`McpServer::run_until_adoption`]), since rmcp owns its read loop and cannot
 /// hand the reader back for the daemon proxy.
+///
+/// Every stdio session that reaches here gets `auto_init`: with its policy (the
+/// host set `CODEGRAPH_MCP_AUTO_INIT=1`), a tool call that finds no index may
+/// build the index of the folder the session started in
+/// ([`codegraph_mcp::auto_init`]).
 fn serve_direct_stdio(
     project: Option<PathBuf>,
     project_services: Option<codegraph_mcp::ProjectServiceBroker>,
+    auto_init: codegraph_mcp::AutoInit,
 ) -> Result<()> {
-    codegraph_mcp::serve_stdio_rmcp_with_project_services(project, project_services)
+    codegraph_mcp::serve_stdio_rmcp_with_auto_init(project, project_services, auto_init)
         .context("running rmcp MCP stdio server")
 }
 
@@ -5073,6 +5129,7 @@ fn serve_spawn_or_proxy(
     project_root: &Path,
     no_watch: bool,
     explicit_path: bool,
+    auto_init: codegraph_mcp::AutoInit,
 ) -> Result<()> {
     tracing::debug!(
         rendezvous = %describe_rendezvous(project_root),
@@ -5097,6 +5154,7 @@ fn serve_spawn_or_proxy(
                             project_root,
                             no_watch,
                             explicit_path,
+                            auto_init,
                         );
                     }
                     DaemonReplacement::Kept(reason) => {
@@ -5106,7 +5164,7 @@ fn serve_spawn_or_proxy(
                     }
                 },
                 WarmAttach::Unproven => {
-                    return serve_unproven_rendezvous(project, project_root, no_watch);
+                    return serve_unproven_rendezvous(project, project_root, no_watch, auto_init);
                 }
                 WarmAttach::Unavailable => {
                     // A record no daemon answers for, naming a process that may
@@ -5122,10 +5180,10 @@ fn serve_spawn_or_proxy(
             // A failed transport attach does not grant a second watcher. Keep the
             // request path available as a read-only direct session while the live
             // daemon retains the sole background-writer capability.
-            serve_direct_stdio(project, explicit_project_services(no_watch))
+            serve_direct_stdio(project, explicit_project_services(no_watch), auto_init)
         }
         ColdStartAction::SpawnDaemonAndServeDirect => {
-            serve_cold_start(project, project_root, no_watch, explicit_path)
+            serve_cold_start(project, project_root, no_watch, explicit_path, auto_init)
         }
     }
 }
@@ -5140,6 +5198,7 @@ fn serve_unproven_rendezvous(
     project: Option<PathBuf>,
     project_root: &Path,
     no_watch: bool,
+    auto_init: codegraph_mcp::AutoInit,
 ) -> Result<()> {
     // stdout carries JSON-RPC only; MCP hosts log stderr.
     eprintln!("[CodeGraph MCP] {UNPROVEN_RENDEZVOUS_NOTICE}");
@@ -5150,7 +5209,7 @@ fn serve_unproven_rendezvous(
             None
         }
     };
-    serve_direct_stdio(project, explicit_project_services(no_watch))
+    serve_direct_stdio(project, explicit_project_services(no_watch), auto_init)
 }
 
 /// Take the project's writer slot for this process and start what a direct
@@ -5196,6 +5255,7 @@ fn serve_cold_start(
     project_root: &Path,
     no_watch: bool,
     explicit_path: bool,
+    auto_init: codegraph_mcp::AutoInit,
 ) -> Result<()> {
     if spawn_shared_daemon_best_effort(project_root, no_watch) {
         // The detached daemon is the sole writer. This foreground process exists
@@ -5214,12 +5274,12 @@ fn serve_cold_start(
             no_watch,
             in_process_writer(project_root, no_watch),
         );
-        serve_direct_stdio(project, explicit_project_services(no_watch))
+        serve_direct_stdio(project, explicit_project_services(no_watch), auto_init)
     } else {
         // If the child could not even be spawned, preserve the established
         // in-process fallback. It takes writer.pid itself, so two fallback
         // processes still cannot run competing watchers.
-        serve_direct(project, project_root, no_watch, explicit_path)
+        serve_direct(project, project_root, no_watch, explicit_path, auto_init)
     }
 }
 
@@ -5231,9 +5291,10 @@ fn serve_after_replacement(
     project_root: &Path,
     no_watch: bool,
     explicit_path: bool,
+    auto_init: codegraph_mcp::AutoInit,
 ) -> Result<()> {
     if !spawn_shared_daemon_best_effort(project_root, no_watch) {
-        return serve_direct(project, project_root, no_watch, explicit_path);
+        return serve_direct(project, project_root, no_watch, explicit_path, auto_init);
     }
     poll_for_daemon_socket(project_root);
     if let WarmAttach::Proxied(result) = proxy_to_running_daemon(project_root, None) {
@@ -5244,7 +5305,7 @@ fn serve_after_replacement(
         no_watch,
         in_process_writer(project_root, no_watch),
     );
-    serve_direct_stdio(project, explicit_project_services(no_watch))
+    serve_direct_stdio(project, explicit_project_services(no_watch), auto_init)
 }
 
 /// What attaching to a running daemon came to.
@@ -7507,12 +7568,24 @@ const REBUILD_LEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const READ_LEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const STATUS_LEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// How long a full rebuild of `kind` waits for its outer exclusive lease. An
+/// automatic initialization steps aside after [`auto_init::LEASE_TIMEOUT`]
+/// instead of queueing behind another process for the full budget.
+fn rebuild_lease_timeout(kind: codegraph_store::RebuildKind) -> std::time::Duration {
+    match kind {
+        codegraph_store::RebuildKind::AutoInit => auto_init::LEASE_TIMEOUT,
+        codegraph_store::RebuildKind::ExplicitInit | codegraph_store::RebuildKind::Reindex => {
+            REBUILD_LEASE_TIMEOUT
+        }
+    }
+}
+
 impl BulkIndexPragmaGuard {
     fn begin(
         paths: &codegraph_core::IndexPaths,
         kind: codegraph_store::RebuildKind,
     ) -> Result<Self> {
-        let deadline = std::time::Instant::now() + REBUILD_LEASE_TIMEOUT;
+        let deadline = std::time::Instant::now() + rebuild_lease_timeout(kind);
         let rebuild = codegraph_store::begin_full_rebuild(paths, kind, deadline, || false)?;
         let rebuild = rebuild.open_store()?;
         Ok(Self {
@@ -9413,17 +9486,21 @@ fn is_initialized(project: &Path) -> bool {
         && paths.current_db().is_file()
 }
 
-/// Explicit init's early-return condition is a fully corroborated readable
-/// Current namespace, never raw DB existence. Current+tombstone is an expected
-/// retryable finalizer residue for explicit init, and a database that is not
-/// the one the namespace published is rebuilt like it, while every other
-/// Current inconsistency remains a typed error.
-fn explicit_init_observes_readable_current(project: &Path) -> Result<bool> {
+/// Init's early-return condition is a fully corroborated readable Current
+/// namespace, never raw DB existence; the read waits at most `lease_timeout`
+/// for its lease. Current+tombstone is an expected retryable finalizer residue
+/// for explicit init, and a database that is not the one the namespace
+/// published is rebuilt like it, while every other Current inconsistency
+/// remains a typed error.
+fn init_observes_readable_current(
+    project: &Path,
+    lease_timeout: std::time::Duration,
+) -> Result<bool> {
     let paths = index_paths(project)?;
     if Store::extraction_status(&paths) != codegraph_store::ExtractionStatus::Current {
         return Ok(false);
     }
-    let deadline = std::time::Instant::now() + REBUILD_LEASE_TIMEOUT;
+    let deadline = std::time::Instant::now() + lease_timeout;
     match Store::open_for_read(&paths, deadline, || false) {
         Ok(store) => {
             drop(store);
@@ -9439,6 +9516,27 @@ fn explicit_init_observes_readable_current(project: &Path) -> Result<bool> {
         Err(error) => Err(error.into()),
     }
 }
+
+/// Another process is rebuilding the index of `project` now: it holds the
+/// lease and the index state is `building` ([`BuildingProbe::Running`]). An
+/// explicit init exits 1 with it; an automatic one steps aside.
+#[derive(Debug)]
+struct AnotherProcessRebuilding {
+    project: PathBuf,
+}
+
+impl std::fmt::Display for AnotherProcessRebuilding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "another process is rebuilding the CodeGraph index in {}; wait for it to finish or \
+             try again later",
+            self.project.display()
+        )
+    }
+}
+
+impl std::error::Error for AnotherProcessRebuilding {}
 
 /// What [`probe_building_index`] finds. It only observes: the caller decides
 /// what to say and how the command exits.
