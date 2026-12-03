@@ -14,20 +14,26 @@
 //!
 //! A path is compared in two forms. The lexical form is the path made absolute
 //! against the current directory with `.` and `..` folded, without asking the
-//! file system. The real form is the folder the path really names: its
-//! `fs::canonicalize`, or for a path that does not exist yet, the real path of
-//! its nearest existing ancestor with the rest appended. On Windows an
-//! NT-namespace path (`\??\C:\x`) is read as the `\\?\` path it names and a
-//! drive designator that is not a letter (`+:\x`) as a device path, both
-//! forms are compared in their plain spelling (`\\?\C:\x` and `\\.\C:\x` are
-//! `C:\x`, `\\?\UNC\server\share` is `\\server\share`), and a path whose either
-//! form is not on a drive letter (UNC, device and volume names) is refused as a
-//! network or device path; the lexical form is judged before the file system is
-//! asked anything. Paths compare component by component, ignoring case on Windows
-//! and macOS, whose file systems ignore it by default. The home credential
-//! folders are also compared by physical identity, which catches an alias whose
-//! spelling matches none of them (a bind mount). Every comparison can only add
-//! a refusal.
+//! file system; on Windows a path that starts with two separators and has no
+//! prefix `Path` can parse is taken exactly as given. The real form is the
+//! folder the path really names: its `fs::canonicalize`, or for a path that
+//! does not exist yet, the real path of its nearest existing ancestor with the
+//! rest appended. On Windows an NT-namespace path (`\??\C:\x`) is read as the
+//! `\\?\` path it names and a drive designator that is not a letter (`+:\x`) as
+//! a device path, both forms are compared in their plain spelling (`\\?\C:\x`
+//! and `\\.\C:\x` are `C:\x`, `\\?\UNC\server\share` is `\\server\share`), and
+//! a path whose either form is not on a drive letter (UNC, device and volume
+//! names) is refused as a network or device path. A path that starts with two
+//! separators counts as a share even where `Path` finds no prefix in it
+//! (`\\server\`, `\\server\\share`): Win32 opens it on the server it names. A
+//! caller that makes such a path absolute with `Path` first has already read it
+//! as a folder on the current drive (`C:\server`), so the guard sees that
+//! folder. The lexical form is judged before the file system is asked anything.
+//! Paths compare component by component, ignoring case on Windows and macOS,
+//! whose file systems ignore it by default. The home credential folders are
+//! also compared by physical identity, which catches an alias whose spelling
+//! matches none of them (a bind mount). Every comparison can only add a
+//! refusal.
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -62,7 +68,8 @@ pub struct Refused {
     /// Why it is refused.
     pub kind: RootRefusal,
     /// The path as given, made absolute against the current directory, with
-    /// `.` and `..` folded.
+    /// `.` and `..` folded. On Windows a path that starts with two separators
+    /// and has no prefix `Path` can parse is kept exactly as given.
     pub spelled: PathBuf,
     /// The form the refusal was decided on, when it differs from `spelled`:
     /// the real path behind a link, or the plain spelling of a `\\?\` path.
@@ -270,9 +277,11 @@ impl HomeCache {
 /// The path being checked, before the file system is asked anything.
 struct Given {
     /// Absolute, `.` and `..` left in: what the file system resolves, so a
-    /// link followed by `..` means what it means on disk.
+    /// link followed by `..` means what it means on disk. A share spelling
+    /// `Path` finds no prefix in ([`is_unparsed_share`]) is kept as given.
     joined: PathBuf,
-    /// Absolute with `.` and `..` folded: what a refusal shows.
+    /// Absolute with `.` and `..` folded: what a refusal shows. A share
+    /// spelling `Path` finds no prefix in is kept as given, nothing folded.
     spelled: PathBuf,
     /// The lexical form compared: `spelled` in its plain spelling.
     lexical: PathBuf,
@@ -281,6 +290,14 @@ struct Given {
 impl Given {
     fn new(path: &Path, cwd: Option<&Path>) -> Self {
         let joined = joined(path, cwd);
+        if is_unparsed_share(&joined) {
+            // `Path` finds no prefix to fold around: judged as given.
+            return Self {
+                spelled: joined.clone(),
+                lexical: joined.clone(),
+                joined,
+            };
+        }
         Self {
             spelled: fold_dots(&joined),
             lexical: plain(&joined),
@@ -548,13 +565,32 @@ fn push_new<T: PartialEq>(items: &mut Vec<T>, item: T) {
 
 /// `path` made absolute against `cwd`, nothing folded. Unchanged when it is
 /// already absolute or there is no current directory, except that on Windows
-/// a spelling Win32 reads as a verbatim path is first written as one.
+/// a spelling Win32 reads as a verbatim path is first written as one, and a
+/// share `Path` finds no prefix in is never joined to the current drive.
 fn joined(path: &Path, cwd: Option<&Path>) -> PathBuf {
     let path = as_win32_reads_it(path);
     match cwd {
-        Some(cwd) if !path.is_absolute() => cwd.join(&path),
+        Some(cwd) if !path.is_absolute() && !is_unparsed_share(&path) => cwd.join(&path),
         _ => path.into_owned(),
     }
+}
+
+/// On Windows, whether `path` starts with two separators while `Path` finds
+/// no prefix in it: a share with no share name, such as `\\server\`,
+/// `\\server\\share\x` or `//server//share/x`. Win32 opens each of them on the
+/// server it names, where `Path` would join it to the current drive.
+#[cfg(windows)]
+fn is_unparsed_share(path: &Path) -> bool {
+    matches!(
+        path.as_os_str().as_encoded_bytes(),
+        [b'\\' | b'/', b'\\' | b'/', ..]
+    ) && !matches!(path.components().next(), Some(Component::Prefix(_)))
+}
+
+/// Only Windows reads two leading separators as a share.
+#[cfg(not(windows))]
+fn is_unparsed_share(_path: &Path) -> bool {
+    false
 }
 
 /// `path` written as the verbatim path Win32 reads it as, where `Path` finds
@@ -1333,12 +1369,51 @@ mod tests {
             "+:x",
             "\u{20ac}:\\x",
             r"1:\x",
+            // Two separators and no share name: `Path` finds no prefix, Win32
+            // opens a share on the server all the same.
+            r"\\server\",
+            r"\\server\\share\proj",
+            "//server/",
+            "//server//share/proj",
+            "///server/share/proj",
+            r"\/server\\share",
+            r"\\127.0.0.1\\C$\Users\u\.ssh",
+            r"\\",
         ] {
             for check in [Check::Sensitive, Check::Indexable] {
                 let kind = setup
                     .run(Path::new(path), check)
                     .map(|refused| refused.kind);
                 assert_eq!(kind, Some(NetworkPath), "{path} {check:?}");
+                let asked = setup.fs.asked.borrow();
+                assert!(asked.is_empty(), "{path}: asked the file system {asked:?}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_share_spelling_with_no_share_prefix_is_refused_as_given() {
+        let setup = windows_setup();
+        for path in [
+            r"\\server",
+            r"\\server\",
+            r"\\server\\share\proj",
+            r"\\server\\share\..\x",
+            "//server//share/proj",
+            r"\\",
+        ] {
+            for check in [Check::Sensitive, Check::Indexable] {
+                let refused = setup.run(Path::new(path), check).expect(path);
+                assert_eq!(refused.kind, NetworkPath, "{path} {check:?}");
+                // Byte for byte: `PathBuf` equality compares components,
+                // which cannot tell `\\server\` from `\server`.
+                assert_eq!(
+                    refused.spelled.as_os_str(),
+                    std::ffi::OsStr::new(path),
+                    "{path} {check:?}"
+                );
+                assert_eq!(refused.resolved, None, "{path} {check:?}");
                 let asked = setup.fs.asked.borrow();
                 assert!(asked.is_empty(), "{path}: asked the file system {asked:?}");
             }

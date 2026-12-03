@@ -9,6 +9,7 @@
 //! configs remain out of scope.
 
 use crate::pathutil;
+use codegraph_core::project_path::is_stored_form;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
@@ -49,11 +50,13 @@ pub fn alias_config_inputs(project_root: &str) -> Vec<PathBuf> {
 /// The directories the nearest-config lookup visits for `from_file`, a
 /// project path, nearest first (upstream #2165 `getNearestAliases`): the
 /// file's directory and each one above it, the project root excluded. Empty
-/// for a file at the root, and for a path that is absolute, has a `..`
-/// segment, or holds a `\` a host may read as a separator, which could leave
-/// the project.
+/// for a file at the root, for a path not in the form the index stores
+/// paths in ([`is_stored_form`]), and for a path that is absolute, has a
+/// drive prefix or a `..` segment, or holds a `\` a host may read as a
+/// separator, which could leave the project.
 pub fn nearest_alias_walk(from_file: &str) -> Vec<&str> {
-    let leaves = from_file.starts_with('/')
+    let leaves = !is_stored_form(from_file)
+        || from_file.starts_with('/')
         || from_file.as_bytes().get(1) == Some(&b':')
         || from_file.contains('\\')
         || from_file.split('/').any(|segment| segment == "..");
@@ -578,6 +581,29 @@ mod tests {
         // A `\` a host may read as a separator could lead out too (S1f).
         assert!(nearest_alias_walk(r"apps/..\..\outside/a.ts").is_empty());
         assert!(nearest_alias_walk(r"apps\a.ts").is_empty());
+    }
+
+    /// A path not in the stored form, as a swapped-in database can hold,
+    /// walks no directory: a `\` a host may read as a separator, a `.`, `..`
+    /// or empty segment, or a root. A stored path still walks its folders.
+    #[test]
+    fn the_nearest_config_walk_is_empty_for_a_non_stored_path() {
+        let walked: Vec<(&str, Vec<&str>)> = [
+            r"\rooted/x.ts",
+            r"a\..\..\up/y.ts",
+            r"\\srv\share/x.ts",
+            "../x.ts",
+            "/abs/x.ts",
+            "./apps/a.ts",
+            "apps/./a.ts",
+            "apps//a.ts",
+        ]
+        .into_iter()
+        .map(|file| (file, nearest_alias_walk(file)))
+        .filter(|(_, dirs)| !dirs.is_empty())
+        .collect();
+        assert!(walked.is_empty(), "{walked:?}");
+        assert_eq!(nearest_alias_walk("apps/web/a.ts"), ["apps/web", "apps"]);
     }
 
     /// W7-09a: a directory's aliases need its own `tsconfig.json` or
