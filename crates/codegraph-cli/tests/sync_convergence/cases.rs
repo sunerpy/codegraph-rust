@@ -27620,6 +27620,68 @@ pub fn typescript_angular_workspace_marker_appears_in_a_subfolder() -> Case {
         )
 }
 
+/// The workspace marker beside
+/// [`typescript_angular_drive_letter_directory_source_appears`]'s `.ts` file.
+#[cfg(unix)]
+const DRIVE_NAMED_ANGULAR_MARKER: &str = "{\"version\":1,\"projects\":{}}\n";
+/// A module under the drive-named directory that imports the app's sign-in
+/// screen.
+#[cfg(unix)]
+const DRIVE_NAMED_SCREENS: &str = "import { AuthComponent } from '../src/app/auth.component';\nexport const screens = [AuthComponent];\n";
+
+/// The drive-letter analog of X08
+/// ([`rust_cargo_drive_letter_directory_source_appears`]) for the JavaScript
+/// control inputs. On Unix `C:web` is an ordinary directory name, but the
+/// Angular app-root walk probes a workspace marker only where
+/// `lexical_relative` keeps its path, and that rule refuses a path that
+/// starts with a Windows drive's name on every host. The first `.ts` file
+/// there makes the folder's `angular.json` and `nx.json`, and the
+/// `package.json` framework detection reads, JavaScript control inputs with
+/// a `null` digest, none of them read; its import binds, and each sync, its
+/// control-input rows included, equals a fresh index.
+#[cfg(unix)]
+pub fn typescript_angular_drive_letter_directory_source_appears() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", ANGULAR_PACKAGE)
+        .file("src/app/auth.component.ts", ANGULAR_AUTH)
+        .file("src/app/x.routes.ts", W723_NX_X_ROUTES)
+        .file("C:web/angular.json", DRIVE_NAMED_ANGULAR_MARKER)
+        .write("C:web/main.ts", DRIVE_NAMED_SCREENS)
+        .edge_throughout(
+            "route src/app/x.routes.ts::route:/x",
+            "references",
+            "class AuthComponent",
+        )
+        .edge_after(
+            "file:C:web/main.ts",
+            "imports",
+            "file:src/app/auth.component.ts",
+        )
+}
+
+/// The same with the last `.ts` file under the drive-named directory
+/// leaving: its markers leave the control inputs, unread before and after.
+#[cfg(unix)]
+pub fn typescript_angular_drive_letter_directory_source_leaves() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::TypeScript])
+        .file("package.json", ANGULAR_PACKAGE)
+        .file("src/app/auth.component.ts", ANGULAR_AUTH)
+        .file("src/app/x.routes.ts", W723_NX_X_ROUTES)
+        .file("C:web/angular.json", DRIVE_NAMED_ANGULAR_MARKER)
+        .file("C:web/main.ts", DRIVE_NAMED_SCREENS)
+        .remove("C:web/main.ts")
+        .edge_before(
+            "file:C:web/main.ts",
+            "imports",
+            "file:src/app/auth.component.ts",
+        )
+        .edge_throughout(
+            "route src/app/x.routes.ts::route:/x",
+            "references",
+            "class AuthComponent",
+        )
+}
+
 /// W7-24a1: the ohpm member `data` of upstream's test, entry `Index.ets`.
 const OHPM_DATA_MANIFEST: &str = "{\n  \"name\": \"data\",\n  \"main\": \"Index.ets\",\n}\n";
 const OHPM_DATA_INDEX: &str = "export { CartRepository } from './src/main/ets/CartRepository';\n";
