@@ -5798,6 +5798,15 @@ mod tests {
 
     /// A real watcher whose syncs only record their paths and count full syncs.
     fn recording_watcher(root: &Path) -> (ProjectWatcher, Recorded, Arc<AtomicUsize>) {
+        recording_watcher_with(root, WatchOptions::default())
+    }
+
+    /// [`recording_watcher`] over `options`, whose debounce and syncs it
+    /// replaces.
+    fn recording_watcher_with(
+        root: &Path,
+        options: WatchOptions,
+    ) -> (ProjectWatcher, Recorded, Arc<AtomicUsize>) {
         let synced: Recorded = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&synced);
         let sync_fn: SyncFn = Arc::new(move |paths| {
@@ -5816,7 +5825,7 @@ mod tests {
                 debounce: Duration::from_millis(50),
                 sync_fn: Some(sync_fn),
                 full_sync_fn: Some(full_sync_fn),
-                ..WatchOptions::default()
+                ..options
             },
         )
         .unwrap()
@@ -5832,6 +5841,60 @@ mod tests {
             .unwrap()
             .iter()
             .any(|paths| paths.iter().any(|path| path == wanted))
+    }
+
+    /// The file a fenced watcher writes at the project root first
+    /// ([`fence_setup_events`]).
+    const SETUP_FENCE: &str = "fence.ts";
+
+    /// Every sync a watcher ran, scoped or full, by the paths that triggered
+    /// it, with the `on_sync_complete` callback that records them.
+    fn sync_completions() -> (Recorded, SyncCallback) {
+        let completed: Recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&completed);
+        let callback: SyncCallback = Arc::new(move |outcome: SyncOutcome| {
+            sink.lock().unwrap().push(outcome.trigger_paths);
+        });
+        (completed, callback)
+    }
+
+    /// Wait until a just-started watcher has handled every event the test's
+    /// own setup caused, so that what it records afterwards is the test's
+    /// doing alone: write [`SETUP_FENCE`] at the project root and wait for a
+    /// sync, scoped or full, that it triggered. The setup's events still to
+    /// come when the watcher started are ahead of the fence's in the stream
+    /// that reports them, so by then the loop has synced them too: notify 9's
+    /// FSEvents backend runs one stream for all of a watcher's watches and
+    /// replays it from the event its first watch began at, and fseventsd can
+    /// number an event well after it happened.
+    fn fence_setup_events(root: &Path, completed: &Recorded) {
+        fs::write(root.join(SETUP_FENCE), "export const fence = 1;\n").unwrap();
+        let fenced = wait_until(|| saw_path(completed, SETUP_FENCE));
+        assert!(
+            fenced,
+            "a sync handed on the setup fence: {:?}",
+            completed.lock().unwrap()
+        );
+    }
+
+    /// A [`recording_watcher_with`] that has handled its setup's events
+    /// ([`fence_setup_events`]), with what it recorded until then cleared.
+    fn fenced_recording_watcher(
+        root: &Path,
+        options: WatchOptions,
+    ) -> (ProjectWatcher, Recorded, Arc<AtomicUsize>) {
+        let (completed, on_sync_complete) = sync_completions();
+        let (watcher, synced, full) = recording_watcher_with(
+            root,
+            WatchOptions {
+                on_sync_complete: Some(on_sync_complete),
+                ..options
+            },
+        );
+        fence_setup_events(root, &completed);
+        synced.lock().unwrap().clear();
+        full.store(0, AtomicOrdering::SeqCst);
+        (watcher, synced, full)
     }
 
     #[test]
@@ -5959,6 +6022,9 @@ mod tests {
         assert_eq!(state.dir_links.len(), 1);
     }
 
+    /// The watcher handles the setup's own events first: otherwise a late
+    /// report of writing `x.ts` or of creating the link could sync `ext/x.ts`
+    /// before the edit, or fold the edit into a full sync.
     #[test]
     fn symlink_edit_inside_a_linked_directory_syncs_its_logical_path() {
         let _env = crate::test_env::env_guard();
@@ -5968,13 +6034,15 @@ mod tests {
         if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
             return;
         }
-        let (watcher, synced, _) = recording_watcher(dir.path());
+        let (watcher, synced, full) = fenced_recording_watcher(dir.path(), WatchOptions::default());
         fs::write(outside.0.join("x.ts"), "export const x = 2;\n").unwrap();
         let seen = wait_until(|| saw_path(&synced, "ext/x.ts"));
         watcher.stop();
         assert!(
             seen,
-            "an edit behind a followed link syncs its logical path"
+            "an edit behind a followed link syncs its logical path: scoped {:?}, full syncs {}",
+            synced.lock().unwrap(),
+            full.load(AtomicOrdering::SeqCst)
         );
     }
 
@@ -5983,6 +6051,14 @@ mod tests {
     /// A real watcher in observe-only mode: what it reports, and how often it
     /// asked for a scan.
     fn observing_watcher(root: &Path) -> (ProjectWatcher, Recorded, Scans) {
+        observing_watcher_with(root, WatchOptions::default())
+    }
+
+    /// [`observing_watcher`] over `options`, whose debounce it replaces.
+    fn observing_watcher_with(
+        root: &Path,
+        options: WatchOptions,
+    ) -> (ProjectWatcher, Recorded, Scans) {
         let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         let scans = Arc::new(AtomicUsize::new(0));
@@ -5991,7 +6067,7 @@ mod tests {
             root,
             WatchOptions {
                 debounce: Duration::from_millis(50),
-                ..WatchOptions::default()
+                ..options
             }
             .observe_only(
                 move |paths| sink.lock().unwrap().push(paths),
@@ -6004,6 +6080,23 @@ mod tests {
         .unwrap();
         // Native backends (FSEvents) need a moment before streams report.
         std::thread::sleep(Duration::from_millis(300));
+        (watcher, seen, scans)
+    }
+
+    /// An [`observing_watcher`] that has handled its setup's events
+    /// ([`fence_setup_events`]), with what it reported until then cleared.
+    fn fenced_observing_watcher(root: &Path) -> (ProjectWatcher, Recorded, Scans) {
+        let (completed, on_sync_complete) = sync_completions();
+        let (watcher, seen, scans) = observing_watcher_with(
+            root,
+            WatchOptions {
+                on_sync_complete: Some(on_sync_complete),
+                ..WatchOptions::default()
+            },
+        );
+        fence_setup_events(root, &completed);
+        seen.lock().unwrap().clear();
+        scans.store(0, AtomicOrdering::SeqCst);
         (watcher, seen, scans)
     }
 
@@ -6048,6 +6141,9 @@ mod tests {
         );
     }
 
+    /// Fenced like [`symlink_edit_inside_a_linked_directory_syncs_its_logical_path`]:
+    /// a late report of the setup could report `ext/x.ts` before the edit,
+    /// or fold the edit into a scan.
     #[test]
     fn symlink_edit_is_observed_by_its_logical_path_without_a_sync() {
         let _env = crate::test_env::env_guard();
@@ -6057,13 +6153,15 @@ mod tests {
         if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
             return;
         }
-        let (watcher, seen, _) = observing_watcher(dir.path());
+        let (watcher, seen, scans) = fenced_observing_watcher(dir.path());
         fs::write(outside.0.join("x.ts"), "export const x = 2;\n").unwrap();
         let reported = wait_until(|| saw_path(&seen, "ext/x.ts"));
         watcher.stop();
         assert!(
             reported,
-            "the logical path is reported, not the link target"
+            "the logical path is reported, not the link target: reported {:?}, scans {}",
+            seen.lock().unwrap(),
+            scans.load(AtomicOrdering::SeqCst)
         );
     }
 
@@ -6092,6 +6190,10 @@ mod tests {
         assert!(renamed, "renaming an ancestor directory asks for a scan");
     }
 
+    /// Fenced like [`symlink_edit_inside_a_linked_directory_syncs_its_logical_path`]:
+    /// a late report of writing `a.ts` would sync both paths before the edit,
+    /// and one of creating `src` or the link could fold the edit into a full
+    /// sync.
     #[test]
     fn symlink_alias_is_reindexed_with_its_target() {
         let _env = crate::test_env::env_guard();
@@ -6105,12 +6207,17 @@ mod tests {
         ) {
             return;
         }
-        let (watcher, synced, _) = recording_watcher(dir.path());
+        let (watcher, synced, full) = fenced_recording_watcher(dir.path(), WatchOptions::default());
         fs::write(dir.path().join("src/real/a.ts"), "export const a = 2;\n").unwrap();
         let seen =
             wait_until(|| saw_path(&synced, "src/real/a.ts") && saw_path(&synced, "src/afile.ts"));
         watcher.stop();
-        assert!(seen, "a file link is re-indexed with the file it aliases");
+        assert!(
+            seen,
+            "a file link is re-indexed with the file it aliases: scoped {:?}, full syncs {}",
+            synced.lock().unwrap(),
+            full.load(AtomicOrdering::SeqCst)
+        );
     }
 
     #[test]
@@ -6234,6 +6341,9 @@ mod tests {
         );
     }
 
+    /// Fenced like [`symlink_edit_inside_a_linked_directory_syncs_its_logical_path`]:
+    /// a late report of creating `src` or the link could run the full sync
+    /// before the target changes.
     #[test]
     fn symlink_file_target_turning_into_a_directory_schedules_a_full_sync() {
         let _env = crate::test_env::env_guard();
@@ -6247,7 +6357,7 @@ mod tests {
         ) {
             return;
         }
-        let (watcher, _, full) = recording_watcher(dir.path());
+        let (watcher, _, full) = fenced_recording_watcher(dir.path(), WatchOptions::default());
         fs::remove_file(dir.path().join("src/real/a.ts")).unwrap();
         fs::create_dir_all(dir.path().join("src/real/a.ts")).unwrap();
         fs::write(
