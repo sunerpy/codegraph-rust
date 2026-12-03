@@ -26,6 +26,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use codegraph_core::IndexPaths;
+use codegraph_core::display::escape_path;
 use codegraph_watch::ProjectWatcher;
 use notify::{RecursiveMode, Watcher};
 use serde_json::{Value, json};
@@ -207,7 +208,16 @@ fn start_source_watcher(hub: &EventHub, project_root: &std::path::Path) -> Optio
     let on_paths = hub.clone();
     let on_scan = hub.clone();
     let on_degraded = hub.clone();
-    let mut options = codegraph_watch::watch_options_for_project(project_root).ok()?;
+    // A config that cannot be loaded and a start that fails are logged as
+    // `serve` logs them; the stream stays, and `hello` reports the half as
+    // not live.
+    let mut options = match codegraph_watch::watch_options_for_project(project_root) {
+        Ok(options) => options,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not load project watch config; watcher disabled");
+            return None;
+        }
+    };
     options.debounce = SOURCE_DEBOUNCE;
     options.on_degraded = Some(Arc::new(move |reason| on_degraded.mark_degraded(reason)));
     // What the watcher could not watch, as `serve` logs it: on stderr.
@@ -218,10 +228,15 @@ fn start_source_watcher(hub: &EventHub, project_root: &std::path::Path) -> Optio
         move |paths| on_paths.announce_changed(Some(paths)),
         move || on_scan.announce_changed(None),
     );
-    // `None` when watching is off by policy (CODEGRAPH_NO_WATCH,
-    // `watch.enabled = false`, a too-broad root) or the OS refused: the stream
-    // stays, and `hello` says which half is live.
-    ProjectWatcher::start(project_root, options).ok().flatten()
+    // `None` as well when watching is off by policy (CODEGRAPH_NO_WATCH,
+    // `watch.enabled = false`, a too-broad root), which `hello` says.
+    match ProjectWatcher::start(project_root, options) {
+        Ok(watcher) => watcher,
+        Err(err) => {
+            tracing::warn!(error = %err, "file watcher failed to start");
+            None
+        }
+    }
 }
 
 /// The index, through one non-recursive watch on its directory (a full
@@ -251,7 +266,7 @@ fn start_index_watcher(
             // The viewer still answers; `hello` reports the index half as not
             // live, and the log says why.
             tracing::warn!(
-                dir = %dir.display(),
+                dir = %escape_path(&dir),
                 error = %err,
                 "could not watch the index directory; the viewer will not refresh when the index changes"
             );
