@@ -250,6 +250,9 @@ const MAX_CONSECUTIVE_SYNC_ERRORS: u32 = 5;
 ///   (`ENOSPC`, #893) or the FSEvents stream-root budget; warn but keep running.
 /// * `Other` — any error without one of those errnos: surfaced as a
 ///   non-degrading sync error.
+///
+/// A start whose own watch of the project root is refused with `Warn` or
+/// `Other` fails instead, since the project would have no watch of its root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchErrorClass {
     Degrade,
@@ -1470,22 +1473,25 @@ impl ProjectWatcher {
                                 }
                             }
                         }
-                        // A user-raisable watch limit: inotify's watch count or the
-                        // FSEvents stream-root budget. Warn and keep the watches we
-                        // did manage to register.
+                        // Without the ROOT's own watch no change at the root is
+                        // seen, and on a recursive backend none at all: its refusal
+                        // fails the start, for a user-raisable limit as for anything
+                        // else. A host logs the error as one line, so its message
+                        // carries the backend's reason.
+                        WatchErrorClass::Warn | WatchErrorClass::Other if is_root => {
+                            return Err(anyhow::anyhow!("watch {}: {err}", escape_path(dir)));
+                        }
+                        // A user-raisable watch limit below the root: inotify's watch
+                        // count or the FSEvents stream-root budget. Warn and keep the
+                        // watches we did manage to register.
                         WatchErrorClass::Warn => {
                             if let Some(cb) = &options.on_sync_error {
                                 cb(format!("watch {} warning: {err}", escape_path(dir)));
                             }
                         }
-                        // A non-recoverable error on the ROOT means we have no watch at
-                        // all: surface it. On a subdir, remember the first one but keep
+                        // Any other error on a subdir: remember the first one but keep
                         // going so a single bad dir doesn't sink the whole watcher.
                         WatchErrorClass::Other => {
-                            if is_root {
-                                return Err(anyhow::Error::new(err)
-                                    .context(format!("watch {}", escape_path(dir))));
-                            }
                             watch_err.get_or_insert(err);
                         }
                     }
