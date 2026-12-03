@@ -1459,7 +1459,10 @@ fn a_widened_sparse_index_checkout_below_the_repository_root_declines() {
     );
 }
 
-/// The same with hand-written patterns rather than cone mode.
+/// The same with hand-written patterns rather than cone mode. Turned off
+/// once every file is in, it moves no file and leaves the patterns and
+/// `core.sparseCheckoutCone` as they were; `core.sparseCheckout` alone says
+/// the checkout changed, and the fast path declines until a full sync.
 #[test]
 fn a_widened_hand_written_sparse_checkout_declines() {
     let _hooks = hooks_guard();
@@ -1482,6 +1485,17 @@ fn a_widened_hand_written_sparse_checkout_declines() {
         &repo,
         &["sparse-checkout", "add", "/away/"],
         "hand-written patterns",
+    );
+
+    repo.git(&["sparse-checkout", "disable"]);
+    assert!(
+        repo.assert_declines("hand-written patterns, turned off")
+            .is_empty()
+    );
+    repo.sync();
+    assert!(
+        repo.assert_fast("hand-written patterns, turned off, then synced")
+            .is_empty()
     );
 }
 
@@ -1659,4 +1673,89 @@ fn a_file_indexed_while_assumed_unchanged_declines_until_a_full_sync() {
     );
     repo.sync();
     assert!(repo.assert_fast("after a full sync").is_empty());
+}
+
+/// A patterns file the stamp cannot read the way every file in the git
+/// directory is read, here one over the 4 MiB cap and, on Unix, a symbolic
+/// link, leaves no record, so status takes the full inventory. The sparse
+/// checkout is off, so git itself never reads the file.
+#[test]
+fn an_unreadable_sparse_checkout_patterns_file_leaves_no_record() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("sparse-unreadable") else {
+        skip("git is not installed");
+        return;
+    };
+    assert!(repo.record().is_some(), "a full build writes the record");
+    let patterns = repo.top.join(".git").join("info").join("sparse-checkout");
+    fs::write(&patterns, "#".repeat(4 * 1024 * 1024 + 1)).unwrap();
+    repo.sync();
+    assert!(repo.record().is_none(), "a patterns file over the cap");
+    assert!(
+        repo.assert_declines("a patterns file over the cap")
+            .is_empty()
+    );
+    #[cfg(unix)]
+    {
+        let target = repo.top.join(".git").join("info").join("shared-patterns");
+        fs::write(&target, "/*\n").unwrap();
+        fs::remove_file(&patterns).unwrap();
+        std::os::unix::fs::symlink(&target, &patterns).unwrap();
+        repo.sync();
+        assert!(repo.record().is_none(), "a patterns file that is a link");
+        assert!(
+            repo.assert_declines("a patterns file that is a link")
+                .is_empty()
+        );
+    }
+    fs::remove_file(&patterns).unwrap();
+    repo.sync();
+    assert!(
+        repo.assert_fast("the patterns file removed, then synced")
+            .is_empty()
+    );
+}
+
+/// A project inside the cone of a linked worktree: the entries the sparse
+/// checkout hides lie outside the project, so the fast path answers, and a
+/// change of the cone around it moves none of its files. Only the recorded
+/// checkout, read from the worktree's own patterns file, says the checkout
+/// changed: the fast path declines until a full sync records the new one.
+#[test]
+fn a_sparse_checkout_changed_around_a_project_inside_the_cone_declines_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    if let Some(reason) = sparse_checkout_unsupported() {
+        skip(&reason);
+        return;
+    }
+    let main = Repo::in_subdir("sparse-around");
+    fs::create_dir_all(main.top.join("other")).unwrap();
+    fs::write(main.top.join("other/Out.ts"), "export const out = 1;\n").unwrap();
+    sparse_layout(&main);
+    let path = main.top.with_extension("around");
+    main.git(&["worktree", "add", "-q", "-b", "around", &git_path(&path)]);
+    let top = path.canonicalize().unwrap();
+    let linked = Repo {
+        root: top.join("packages/app"),
+        top,
+    };
+    linked.git(&["sparse-checkout", "set", "--cone", "packages/app"]);
+    assert!(
+        !linked.top.join("other").exists(),
+        "the cone leaves other/ out"
+    );
+    linked.sync();
+    assert!(linked.assert_fast("a project inside the cone").is_empty());
+    linked.git(&["sparse-checkout", "add", "other"]);
+    assert!(
+        linked
+            .assert_declines("the cone widened around the project")
+            .is_empty()
+    );
+    linked.sync();
+    assert!(
+        linked
+            .assert_fast("widened around the project, then synced")
+            .is_empty()
+    );
 }
