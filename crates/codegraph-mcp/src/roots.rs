@@ -1567,6 +1567,17 @@ mod tests {
         ] {
             assert_eq!(windows(uri), None, "{uri}");
         }
+        // A share path with no share name names no root either: Win32 reads
+        // `\\server\` and `\\server\\share` as a share where the guard
+        // finds no share prefix.
+        for uri in [
+            "file://fileserver/",
+            "file://fileserver//share/repo",
+            "file://fileserver/%5Cshare/repo",
+            "file://fileserver/%2F",
+        ] {
+            assert_eq!(windows(uri), None, "{uri}");
+        }
         assert_eq!(
             windows(r"file://C:\Users\me\repo"),
             Some(PathBuf::from(r"C:\Users\me\repo"))
