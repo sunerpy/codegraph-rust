@@ -210,6 +210,10 @@ fn start_source_watcher(hub: &EventHub, project_root: &std::path::Path) -> Optio
     let mut options = codegraph_watch::watch_options_for_project(project_root).ok()?;
     options.debounce = SOURCE_DEBOUNCE;
     options.on_degraded = Some(Arc::new(move |reason| on_degraded.mark_degraded(reason)));
+    // What the watcher could not watch, as `serve` logs it: on stderr.
+    options.on_sync_error = Some(Arc::new(|reason: String| {
+        tracing::warn!(%reason, "file watcher warning");
+    }));
     let options = options.observe_only(
         move |paths| on_paths.announce_changed(Some(paths)),
         move || on_scan.announce_changed(None),
@@ -231,13 +235,29 @@ fn start_index_watcher(
 ) -> Option<notify::RecommendedWatcher> {
     let (poke, pokes) = std_mpsc::channel::<()>();
     let dir = paths.current_root().to_path_buf();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+    let watched = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if event.is_ok() {
             let _ = poke.send(());
         }
     })
-    .ok()?;
-    watcher.watch(&dir, RecursiveMode::NonRecursive).ok()?;
+    .and_then(|mut watcher| {
+        watcher
+            .watch(&dir, RecursiveMode::NonRecursive)
+            .map(|()| watcher)
+    });
+    let watcher = match watched {
+        Ok(watcher) => watcher,
+        Err(err) => {
+            // The viewer still answers; `hello` reports the index half as not
+            // live, and the log says why.
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %err,
+                "could not watch the index directory; the viewer will not refresh when the index changes"
+            );
+            return None;
+        }
+    };
     let hub = hub.clone();
     std::thread::spawn(move || settle_loop(&hub, &pokes, &project_root, &paths));
     Some(watcher)
@@ -404,13 +424,17 @@ fn ensure_watching(hub: &EventHub, state: &AppState) {
     } else {
         None
     };
-    let source = if need_source {
-        start_source_watcher(hub, &state.project_root)
+    // The index directory first. On macOS it is one FSEvents stream root, and
+    // a process holds roots up to a twelfth of its soft open-file limit: a
+    // source tree with many followed links outside the project, watched
+    // first, could leave it none.
+    let index = if need_index {
+        start_index_watcher(hub, state.project_root.clone(), state.paths.clone())
     } else {
         None
     };
-    let index = if need_index {
-        start_index_watcher(hub, state.project_root.clone(), state.paths.clone())
+    let source = if need_source {
+        start_source_watcher(hub, &state.project_root)
     } else {
         None
     };
