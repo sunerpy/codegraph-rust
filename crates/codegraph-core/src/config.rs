@@ -64,6 +64,11 @@ fn default_log_level() -> String {
 pub struct IndexingConfig {
     #[serde(default = "default_max_file_size")]
     pub max_file_size: u64,
+    /// Directory names pruned at any depth, by the index and the watcher
+    /// alike: each entry is compared whole with a directory's name, so one
+    /// holding a `/` or a `*` is no path or glob (loading one warns; see
+    /// [`Config::load_for_paths`]). Paths and patterns go in `exclude` or
+    /// [`ignore_paths`](Self::ignore_paths).
     #[serde(default = "default_ignore_dirs")]
     pub ignore_dirs: Vec<String>,
     /// Root-relative path patterns excluded by default, expressed in the
@@ -299,6 +304,12 @@ impl Default for Config {
     }
 }
 
+/// The project roots this process has warned of an `ignore_dirs` entry that
+/// is a path or a glob. It holds no configuration: it only keeps that
+/// warning to once per root.
+static WARNED_OF_IGNORE_DIRS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 impl Config {
     /// Read and parse a TOML file at `path`.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
@@ -343,13 +354,15 @@ impl Config {
     /// explicitly selected CLI or environment path must exist and parse
     /// successfully, and may be any readable file. This API never
     /// consults the process working directory or another project's paths, and it
-    /// does not cache across calls.
+    /// does not cache across calls. An `ignore_dirs` entry holding a `/` or a
+    /// `*` warns once per project root in the process.
     pub fn load_for_paths(cli_path: Option<&Path>, paths: &IndexPaths) -> Result<Arc<Self>> {
         if let Some(path) = cli_path {
-            return Self::from_path(path).map(Arc::new);
+            return Self::from_path(path).map(|config| config.adopted_by(path, paths));
         }
         if let Some(path) = std::env::var_os("APP_CONFIG") {
-            return Self::from_path(PathBuf::from(path)).map(Arc::new);
+            let path = PathBuf::from(path);
+            return Self::from_path(&path).map(|config| config.adopted_by(&path, paths));
         }
 
         // The project's own config comes with the checkout, so it is read only
@@ -366,7 +379,37 @@ impl Config {
                     .with_context(|| format!("reading config file: {}", project_config.display()));
             }
         };
-        Self::parse(&raw, &project_config).map(Arc::new)
+        Self::parse(&raw, &project_config).map(|config| config.adopted_by(&project_config, paths))
+    }
+
+    /// The config read from `origin` as the project at `paths` adopts it. An
+    /// `ignore_dirs` entry holding a `/` or a `*` is kept as written but warns
+    /// once per project root in this process, since a long-lived server loads
+    /// the config again for every request and every sync.
+    fn adopted_by(self, origin: &Path, paths: &IndexPaths) -> Arc<Self> {
+        let listed = self
+            .indexing
+            .ignore_dirs
+            .iter()
+            .filter(|entry| entry.contains(['/', '*']))
+            .map(|entry| format!("{entry:?}"))
+            .collect::<Vec<_>>();
+        if !listed.is_empty()
+            && WARNED_OF_IGNORE_DIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(paths.project().to_path_buf())
+        {
+            tracing::warn!(
+                config = %origin.display(),
+                "indexing.ignore_dirs in {} has {}, but an ignore_dirs entry is one directory \
+                 name, matched whole at any depth, not a path or a glob; use indexing.exclude \
+                 or indexing.ignore_paths for a path or a pattern",
+                origin.display(),
+                listed.join(", "),
+            );
+        }
+        Arc::new(self)
     }
 
     /// Load the PROCESS-BOOTSTRAP config, before any project is addressed.
@@ -1112,5 +1155,68 @@ ignore_paths = ["custom/gen*"]
         }
 
         let _ = std::fs::remove_dir_all(project);
+    }
+
+    fn config_with_ignore_dirs(entries: &str) -> String {
+        format!("[app]\nname = \"p\"\n\n[indexing]\nignore_dirs = [{entries}]\n")
+    }
+
+    /// An `ignore_dirs` entry is one directory name, so one holding a `/` or
+    /// a `*` is no path or glob to the index or the watcher. Loading such a
+    /// list warns once per project root in a process, however often a
+    /// long-lived server loads it again, naming the file and the entries and
+    /// pointing to `exclude` and `ignore_paths`. The list is kept as written.
+    #[test]
+    fn an_ignore_dirs_path_or_glob_warns_once_per_project_root() {
+        let _env = AppConfigEnvGuard::unset();
+        let (alpha, alpha_paths) = project_paths("ignore-dirs-alpha");
+        let (beta, beta_paths) = project_paths("ignore-dirs-beta");
+        let (clean, clean_paths) = project_paths("ignore-dirs-clean");
+        let listed = r#""node_modules", "a/b", "/dist", "dist/", "cmake-build-*""#;
+        write_current_config(&alpha_paths, &config_with_ignore_dirs(listed));
+        write_current_config(&beta_paths, &config_with_ignore_dirs(r#""dist""#));
+        let explicit = beta.join("explicit.toml");
+        std::fs::write(&explicit, config_with_ignore_dirs(r#""pkg/gen""#)).unwrap();
+        write_current_config(&clean_paths, &config_with_ignore_dirs(r#""node_modules""#));
+
+        let (config, warnings) =
+            logged_warnings(|| Config::load_for_paths(None, &alpha_paths).unwrap());
+        let written = ["node_modules", "a/b", "/dist", "dist/", "cmake-build-*"];
+        assert_eq!(config.indexing.ignore_dirs, written);
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        let origin = alpha_paths.config_toml().display().to_string();
+        for part in [
+            origin.as_str(),
+            "\"a/b\", \"/dist\", \"dist/\", \"cmake-build-*\"",
+        ]
+        .into_iter()
+        .chain(["indexing.exclude", "indexing.ignore_paths"])
+        {
+            assert!(warnings[0].contains(part), "{part} missing: {warnings:#?}");
+        }
+        assert!(!warnings[0].contains("\"node_modules\""), "{warnings:#?}");
+        let (_, again) = logged_warnings(|| Config::load_for_paths(None, &alpha_paths).unwrap());
+        assert!(again.is_empty(), "the root was warned already: {again:#?}");
+
+        let (_, warnings) = logged_warnings(|| {
+            for _ in 0..2 {
+                Config::load_for_paths(Some(&explicit), &beta_paths).unwrap();
+            }
+        });
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(
+            warnings[0].contains(&explicit.display().to_string()),
+            "{warnings:#?}"
+        );
+
+        let (_, quiet) = logged_warnings(|| Config::load_for_paths(None, &clean_paths).unwrap());
+        assert!(quiet.is_empty(), "names alone: {quiet:#?}");
+        write_current_config(&clean_paths, &config_with_ignore_dirs(r#""a/b""#));
+        let (_, later) = logged_warnings(|| Config::load_for_paths(None, &clean_paths).unwrap());
+        assert_eq!(later.len(), 1, "a quiet load records no root: {later:#?}");
+
+        for dir in [alpha, beta, clean] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

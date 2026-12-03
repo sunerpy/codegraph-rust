@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,18 +23,20 @@ const WATCH_ONLY_DEFAULT_IGNORE_DIRS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct WatchPolicy {
     root: PathBuf,
-    /// STRUCTURAL skips, mirroring the scan's pre-include prune in `scan_dir`:
-    /// the project's configured `ignore_dirs`, the watch-only defaults, and the
-    /// egg/cmake/bazel forms. Matched with the watcher's `.gitignore`-style
-    /// [`rule_matches`]; nothing can undo one — not a `.gitignore` negation, not
-    /// `include` — exactly as `scan_dir` `continue`s on them before it evaluates
-    /// any pattern set.
-    structural_ignores: Vec<String>,
+    /// STRUCTURAL skips, mirroring the scan's pre-include prune
+    /// (`ScanRules::prunes_by_name`): the NAMES in the project's configured
+    /// `ignore_dirs` and the watch-only defaults, each compared whole with
+    /// every directory name on a path (see
+    /// [`matches_structural`](Self::matches_structural)). An entry holding a
+    /// `/` or a `*` is no path or glob here, as in the scan. Nothing can undo
+    /// one — not a `.gitignore` negation, not `include` — exactly as `scan_dir`
+    /// `continue`s on them before it evaluates any pattern set.
+    structural_ignores: BTreeSet<String>,
     /// The project's configured `ignore_paths` — the FIRST set of the NEGOTIABLE
     /// last-match-wins stream, ahead of `exclude` and `.gitignore`, mirroring the
     /// scan's `pattern_sets`. Matched with the SHARED whole-path matcher the scan
-    /// uses, never [`rule_matches`] — whose `*` form compares BASENAMES, so it
-    /// could never match a `res/values*` prefix against `res/values/strings.xml`.
+    /// uses, so a `res/values*` prefix matches `res/values/strings.xml` here
+    /// exactly as it does in the scan.
     ignore_paths: Vec<String>,
     /// The root `.gitignore`, with `.git/info/exclude` read ahead of it — the
     /// NEGOTIABLE tail of the last-match-wins stream (`ignore_paths` and
@@ -84,13 +87,8 @@ impl WatchPolicy {
             .iter()
             .map(String::as_str)
             .chain(WATCH_ONLY_DEFAULT_IGNORE_DIRS.iter().copied())
-            .map(|dir| format!("{dir}/"))
-            .chain(
-                ["*.egg-info/", "cmake-build-*/", "bazel-*/"]
-                    .into_iter()
-                    .map(str::to_string),
-            )
-            .collect::<Vec<_>>();
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>();
         let gitignore = RootGitignore::load(&root);
         Self {
             root,
@@ -213,13 +211,29 @@ impl WatchPolicy {
         !force
     }
 
+    /// Whether `relative` is pruned by name: a directory on it — `relative`
+    /// itself when it is a directory, the ones above it when it is a file —
+    /// whose whole name is a structural name, as the scan prunes each
+    /// directory it meets by name at any depth. A `build` that is a JVM
+    /// package under a conventional source root is source, not output, so it
+    /// is kept (#1642, mirroring `scan_dir`).
     fn matches_structural(&self, relative: &str, is_dir: bool) -> bool {
-        self.structural_ignores.iter().any(|pattern| {
-            if pattern == "build/" {
-                build_segment_is_output(relative, is_dir)
-            } else {
-                rule_matches(pattern, relative, is_dir)
-            }
+        let segments = relative
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect::<Vec<_>>();
+        let directories = if is_dir {
+            segments.len()
+        } else {
+            segments.len().saturating_sub(1)
+        };
+        (0..directories).any(|index| {
+            let name = segments[index];
+            self.structural_ignores.contains(name)
+                && !(name == "build"
+                    && codegraph_core::config::is_jvm_source_build_dir(
+                        &segments[..=index].join("/"),
+                    ))
         })
     }
 
@@ -272,9 +286,8 @@ impl WatchPolicy {
 /// Whether an include `pattern` matches the FILE at root-relative `relative`
 /// (watcher side, byte-identical to the engine's `include_file_matches`): a
 /// `dir/**` (or bare `**`) matches every file under its prefix, and every other
-/// form defers to the SHARED whole-path matcher `include_exclude_pattern_matches`
-/// — NOT the watcher's basename-glob `rule_matches` — so `gen*` matches
-/// `gen/helper.ts` here exactly as it does in the scan.
+/// form defers to the SHARED whole-path matcher `include_exclude_pattern_matches`,
+/// so `gen*` matches `gen/helper.ts` here exactly as it does in the scan.
 fn include_file_matches(relative: &str, pattern: &str) -> bool {
     if let Some(prefix) = pattern
         .strip_suffix("/**")
@@ -436,51 +449,6 @@ fn refused_root(project_root: &Path, refused: &Refused) -> String {
 fn canonicalize_lenient(path: &Path) -> PathBuf {
     path.canonicalize()
         .unwrap_or_else(|_| path.components().collect::<PathBuf>())
-}
-
-/// The `build/` structural rule, segment by segment: a `build` directory on the
-/// path prunes it unless it is a JVM package under a conventional source root
-/// (#1642, mirroring `scan_dir`).
-fn build_segment_is_output(relative: &str, is_dir: bool) -> bool {
-    let segments = relative
-        .trim_end_matches('/')
-        .split('/')
-        .collect::<Vec<_>>();
-    let directories = if is_dir {
-        segments.len()
-    } else {
-        segments.len().saturating_sub(1)
-    };
-    (0..directories).any(|index| {
-        segments[index] == "build"
-            && !codegraph_core::config::is_jvm_source_build_dir(&segments[..=index].join("/"))
-    })
-}
-
-fn rule_matches(pattern: &str, relative: &str, is_dir: bool) -> bool {
-    let candidate = if is_dir {
-        format!("{}/", relative.trim_end_matches('/'))
-    } else {
-        relative.to_string()
-    };
-    let pattern = pattern.trim_start_matches('/');
-    if let Some(dir) = pattern.strip_suffix('/') {
-        // gitignore semantics: a `dir/` rule matches that directory at ANY
-        // segment depth, not just the path root. Match on segment boundaries
-        // (`== "{dir}/"` whole, `"{dir}/"` prefix, `"/{dir}/"` interior) so a
-        // nested `.../node_modules/...` is pruned while a partial-segment name
-        // like `mynode_modules/` never matches the `node_modules/` rule.
-        let dir_slash = format!("{dir}/");
-        let nested = format!("/{dir}/");
-        return candidate == dir_slash
-            || candidate.starts_with(&dir_slash)
-            || candidate.contains(&nested);
-    }
-    if let Some((prefix, suffix)) = pattern.split_once('*') {
-        let tail = relative.rsplit('/').next().unwrap_or(relative);
-        return tail.starts_with(prefix) && tail.ends_with(suffix);
-    }
-    relative == pattern || relative.ends_with(&format!("/{pattern}"))
 }
 
 #[cfg(test)]
@@ -772,6 +740,78 @@ mod tests {
         assert!(policy.should_watch_dir("a/mynode_modules/b"));
     }
 
+    /// `ignore_dirs` entries and the watch-only defaults are directory NAMES,
+    /// compared whole with each directory on a path, as the scan's
+    /// `prunes_by_name` compares them: a name prunes its directory at any
+    /// depth and a partial name never does. An entry holding a `/` names no
+    /// directory and one holding a `*` is no glob, so the scan indexes the
+    /// directories they seem to name, and the watcher must watch them.
+    #[test]
+    fn structural_ignores_match_whole_directory_names() {
+        let dir = crate::sync::tests::TestDir::new("watch-policy-whole-names");
+        let entries = [
+            "dist",
+            "build",
+            "a/b",
+            "/gen",
+            "out/",
+            "cmake-build-*",
+            "*.egg-info",
+        ]
+        .map(str::to_string);
+        let policy = WatchPolicy::with_config(dir.path(), &entries, &[], &[], &[]);
+        let mut wrong = Vec::new();
+        for pruned in [
+            "dist",
+            "pkg/dist",
+            "x/y/dist",
+            "dist/sub",
+            "app/build",
+            "x/.cache",
+        ] {
+            if policy.should_watch_dir(pruned) {
+                wrong.push(format!(
+                    "{pruned}: watched, but it is or is below a listed name"
+                ));
+            }
+        }
+        for watched in [
+            "distro",
+            "pkg/dist-old",
+            "a",
+            "a/b",
+            "x/a/b",
+            "a/b/c",
+            "gen",
+            "pkg/gen",
+            "out",
+            "cmake-build-debug",
+            "foo.egg-info",
+            "bazel-out",
+            "x/.cache-old",
+            "src/main/java/com/acme/build",
+        ] {
+            if !policy.should_watch_dir(watched) {
+                wrong.push(format!(
+                    "{watched}: pruned, but no directory on it is a listed name"
+                ));
+            }
+        }
+        for (file, handled) in [
+            ("pkg/dist/w.ts", false),
+            ("a/b/x.ts", true),
+            ("x/a/b/y.ts", true),
+            ("gen/g.ts", true),
+            ("cmake-build-debug/g.cpp", true),
+            ("foo.egg-info/p.py", true),
+        ] {
+            if policy.should_handle_file(file) != handled {
+                wrong.push(format!("{file}: handled={}, want {handled}", !handled));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn multi_segment_dir_rule_matches_on_boundaries() {
         let dir = crate::sync::tests::TestDir::new("watch-policy-multiseg");
@@ -879,9 +919,9 @@ mod tests {
 
     #[test]
     fn star_glob_rule_matches_on_basename_prefix_and_suffix() {
-        // A slashless gitignore glob like `*.log` matches by basename
-        // prefix/suffix (the `split_once('*')` branch), so a matching leaf file
-        // is ignored while a partial-name sibling is not.
+        // A slash-less `.gitignore` glob like `*.log` or `tmp*` matches a
+        // file's name at any depth, by git's rules as the scan reads them
+        // (the shared `RootGitignore`), while a file it does not name stays.
         let dir = crate::sync::tests::TestDir::new("watch-policy-glob");
         fs::write(dir.path().join(".gitignore"), "*.log\ntmp*\n").unwrap();
         let policy = WatchPolicy::new(dir.path());
