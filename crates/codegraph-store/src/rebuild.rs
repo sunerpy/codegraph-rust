@@ -232,7 +232,8 @@ pub enum RebuildError {
         codegraph_core::display::escape_path(.path)
     )]
     NotTheCheckedProject {
-        /// The canonical project folder the build resolved.
+        /// The folder the build reached: the canonical folder its path leads
+        /// to now, or the one it resolved when the path no longer resolves.
         path: PathBuf,
     },
     /// The tombstone path could not be inspected under the lease.
@@ -366,17 +367,17 @@ impl CheckedProject<'_> {
     /// Refuse `paths` unless they carry the checked identity and resolving
     /// their folder again gives the same paths: a folder replaced since the
     /// paths were resolved, by a link to another one for instance, resolves
-    /// to the other folder now.
+    /// to the other folder now. The error names the folder the path leads
+    /// to now, or the one `paths` name when it no longer resolves.
     fn refuse_unless_named_by(&self, paths: &IndexPaths) -> Result<(), RebuildError> {
-        let named = paths.project_identity() == self.identity
-            && IndexPaths::resolve(paths.project(), self.codegraph_dir)
-                .is_ok_and(|again| again == *paths);
-        if named {
-            Ok(())
-        } else {
-            Err(RebuildError::NotTheCheckedProject {
+        match IndexPaths::resolve(paths.project(), self.codegraph_dir) {
+            Ok(again) if again == *paths && paths.project_identity() == self.identity => Ok(()),
+            Ok(again) => Err(RebuildError::NotTheCheckedProject {
+                path: again.project().to_path_buf(),
+            }),
+            Err(_) => Err(RebuildError::NotTheCheckedProject {
                 path: paths.project().to_path_buf(),
-            })
+            }),
         }
     }
 }
@@ -2983,6 +2984,35 @@ mod tests {
         assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
     }
 
+    /// `error` refuses the folder the session checked and names `folder`.
+    fn assert_names(error: &RebuildError, folder: &std::path::Path) {
+        let RebuildError::NotTheCheckedProject { path } = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert_eq!(path, folder, "the folder the error names: {error}");
+    }
+
+    /// The folder the session checked is gone by the time the rebuild checks
+    /// it, so its path resolves to nothing: the error names the folder as the
+    /// build resolved it, and nothing is created.
+    #[test]
+    fn auto_init_names_the_checked_folder_once_it_no_longer_resolves() {
+        let parent = TempProject::new("auto-init-gone");
+        let checked = parent.0.join("app");
+        std::fs::create_dir(&checked).expect("create the checked folder");
+        let paths = IndexPaths::resolve(&checked, None).expect("resolve the checked folder");
+        std::fs::rename(&checked, parent.0.join("app.orig")).expect("move the checked folder");
+
+        let error =
+            begin_auto_init_rebuild(&paths, paths.project_identity(), None, deadline(), || false)
+                .expect_err("auto-init must not build a folder that is gone");
+        assert_names(&error, paths.project());
+        assert!(
+            std::fs::symlink_metadata(parent.0.join("app.orig").join(".codegraph")).is_err(),
+            "nothing is created in the folder the session checked"
+        );
+    }
+
     /// The folder the session checked was replaced by a link to another folder
     /// after the build resolved its paths and before it took the lease, as
     /// another local user who can write its parent could do. The other folder
@@ -3014,10 +3044,7 @@ mod tests {
         let error =
             begin_auto_init_rebuild(&paths, paths.project_identity(), None, deadline(), || false)
                 .expect_err("auto-init must not build the folder the link leads to");
-        assert!(
-            matches!(error, RebuildError::NotTheCheckedProject { .. }),
-            "unexpected error: {error}"
-        );
+        assert_names(&error, elsewhere_paths.project());
         assert_no_index_written(&elsewhere_paths, "the folder the link leads to");
         assert!(
             std::fs::symlink_metadata(parent.0.join("app.orig").join(".codegraph")).is_err(),
@@ -3047,9 +3074,11 @@ mod tests {
         let error =
             begin_auto_init_rebuild(&paths, paths.project_identity(), None, deadline(), || false)
                 .expect_err("auto-init must not build the folder the link leads to");
-        assert!(
-            matches!(error, RebuildError::NotTheCheckedProject { .. }),
-            "unexpected error: {error}"
+        assert_names(
+            &error,
+            &elsewhere
+                .canonicalize()
+                .expect("canonicalize the other folder"),
         );
         assert!(
             std::fs::symlink_metadata(elsewhere.join(".codegraph")).is_err(),
