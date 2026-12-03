@@ -217,8 +217,10 @@ fn reload_runtime_scope(
 
 // libc errnos used to classify a backend watch failure. Hard-coded (rather than
 // pulling in `libc`) because these three values are stable across every Unix the
-// project targets; on Windows `raw_os_error()` returns the Win32 code, which will
-// never match these, so the error falls through to the non-degrading `Other` arm.
+// project targets. Only a Unix build reads `raw_os_error()` as an errno: on
+// Windows it returns a Win32 code, and 23, 24 and 28 there are ERROR_CRC,
+// ERROR_BAD_LENGTH and ERROR_OUT_OF_PAPER, so a Windows build classifies every
+// io error as `Other`.
 const EMFILE: i32 = 24; // per-process fd table exhausted
 const ENFILE: i32 = 23; // system-wide file table exhausted
 const ENOSPC: i32 = 28; // inotify max_user_watches exhausted (Linux)
@@ -261,8 +263,12 @@ pub fn classify_watch_error(err: &io::Error) -> WatchErrorClass {
 
 /// [`classify_watch_error`] with the platform given: `unix` says whether
 /// `raw_os_error()` holds a Unix errno (on Windows it holds a Win32 code), so a
-/// test can classify a code as either build would.
-fn classify_watch_error_on(err: &io::Error, _unix: bool) -> WatchErrorClass {
+/// test can classify a code as either build would. Without errnos every io
+/// error is `Other`.
+fn classify_watch_error_on(err: &io::Error, unix: bool) -> WatchErrorClass {
+    if !unix {
+        return WatchErrorClass::Other;
+    }
     match err.raw_os_error() {
         Some(EMFILE) | Some(ENFILE) => WatchErrorClass::Degrade,
         Some(ENOSPC) => WatchErrorClass::Warn,
@@ -3887,6 +3893,9 @@ mod tests {
         notify::Error::io(io::Error::from_raw_os_error(errno))
     }
 
+    // The errno tests run on Unix, where these codes are errnos; the next test
+    // reads the same numbers both ways on every build.
+    #[cfg(unix)]
     #[test]
     fn classify_maps_errnos_to_handling_classes() {
         assert_eq!(
@@ -3944,6 +3953,8 @@ mod tests {
 
     #[test]
     fn classify_notify_error_maps_kinds() {
+        // An errno, which only a Unix build reads.
+        #[cfg(unix)]
         assert_eq!(
             classify_notify_error(&notify_io(EMFILE)),
             WatchErrorClass::Degrade
@@ -4004,6 +4015,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn emfile_degrades_and_fires_on_degraded_exactly_once() {
         let state = Arc::new(DegradedState::default());
@@ -4030,6 +4042,7 @@ mod tests {
         assert_eq!(sync_err_calls.load(AtomicOrdering::SeqCst), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn enospc_warns_but_does_not_degrade() {
         let state = Arc::new(DegradedState::default());
