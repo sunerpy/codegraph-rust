@@ -1333,6 +1333,16 @@ mod tests {
             "+:x",
             "\u{20ac}:\\x",
             r"1:\x",
+            // Two separators and no share name: `Path` finds no prefix, Win32
+            // opens a share on the server all the same.
+            r"\\server\",
+            r"\\server\\share\proj",
+            "//server/",
+            "//server//share/proj",
+            "///server/share/proj",
+            r"\/server\\share",
+            r"\\127.0.0.1\\C$\Users\u\.ssh",
+            r"\\",
         ] {
             for check in [Check::Sensitive, Check::Indexable] {
                 let kind = setup
