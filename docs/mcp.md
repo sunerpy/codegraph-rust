@@ -1170,8 +1170,15 @@ session's automatic initialization or by a `codegraph init` run in a terminal,
 and also while this session's own catch-up rebuilds an index an older
 CodeGraph wrote, after an upgrade; the answer does not say which. With the
 switch off, a call during that catch-up waits for the lock instead and then
-answers from the rebuilt index. The call whose own build stepped aside for
-another process gets this answer too:
+answers from the rebuilt index. A call that finds no database file in the
+folder is the exception, as one does in the short moment of the catch-up after
+it removed the old database and before it created the new one. With the switch
+off it gets the not-indexed answer at once. With the switch on it gets this
+answer unless an earlier check stops automatic initialization, for example
+because the launch folder is not the root of a git checkout; then it gets the
+not-indexed answer, whose `Automatic initialization did not run` sentence
+gives the reason. The call whose own build stepped aside for another process
+gets this answer too:
 
 `The CodeGraph index for <folder> is being built or changed now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.`
 
