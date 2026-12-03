@@ -11,6 +11,13 @@
 //! inventory, full or through git, counts such a file as modified. A file
 //! over `max_file_size` is stamped from its stat alone and never opened.
 //!
+//! A symlink the scan cannot follow is no read failure. The scan passes by a
+//! file link whose target it cannot stat and a directory link it cannot list,
+//! so a fresh index has no row for the link or for any file behind it, though
+//! a stat of such a path is refused as one in a directory without its search
+//! bit is. Each sync removes such a row: the in-process one handed the path,
+//! and the one a framework change makes extract every stored file again.
+//!
 //! Each case changes the permissions of an indexed tree, brings a `cli` tree
 //! (`codegraph sync`) and a `watch` tree (`codegraph_watch::sync_changed_paths`
 //! handed the changed path) up to date, and compares each with a fresh
@@ -160,10 +167,51 @@ impl Tree {
         self.root.join(support::checked_relative(relative))
     }
 
+    /// The directory beside the project root, outside the project, which
+    /// holds what a case's links name.
+    fn outside_root(&self) -> PathBuf {
+        self.root
+            .parent()
+            .expect("a project root has a parent")
+            .join("outside")
+    }
+
+    /// `relative` in [`Tree::outside_root`].
+    fn outside(&self, relative: &str) -> PathBuf {
+        self.outside_root()
+            .join(support::checked_relative(relative))
+    }
+
+    /// Writes `contents` to `relative` in [`Tree::outside_root`], stamped
+    /// with [`support::base_mtime`].
+    #[track_caller]
+    fn write_outside(&self, relative: &str, contents: &str) {
+        support::write_file(
+            &self.outside_root(),
+            relative,
+            contents,
+            support::base_mtime(),
+        );
+    }
+
+    /// Creates `relative`, a symlink to `target`.
+    #[track_caller]
+    fn link(&self, relative: &str, target: &Path) {
+        let link = self.path(relative);
+        std::os::unix::fs::symlink(target, &link)
+            .unwrap_or_else(|err| panic!("link {} to {}: {err}", link.display(), target.display()));
+    }
+
     /// Sets the permission bits of `relative`, a file or a directory.
     #[track_caller]
     fn chmod(&mut self, relative: &str, mode: u32) {
-        let path = self.path(relative);
+        self.chmod_path(self.path(relative), mode);
+    }
+
+    /// Sets the permission bits of `path`, a file or a directory inside the
+    /// tree's temporary directory.
+    #[track_caller]
+    fn chmod_path(&mut self, path: PathBuf, mode: u32) {
         let before = fs::symlink_metadata(&path)
             .unwrap_or_else(|err| panic!("stat {}: {err}", path.display()))
             .permissions()
@@ -796,4 +844,353 @@ fn an_oversize_file_that_becomes_unreadable_is_never_opened() {
         );
     }
     assert_converges(CASE, &fresh, &[&cli, &watch]);
+}
+
+/// A module reached through a link, which calls nothing.
+const SHARED_TS: &str = "export function shared(): number {\n  return 2;\n}\n";
+/// A manifest that declares no framework.
+const PLAIN_PACKAGE: &str = "{\"name\":\"app\",\"private\":true,\"dependencies\":{}}\n";
+/// [`PLAIN_PACKAGE`] once it declares Express.
+const EXPRESS_PACKAGE: &str =
+    "{\"name\":\"app\",\"private\":true,\"dependencies\":{\"express\":\"^4.0.0\"}}\n";
+/// An Express app, whose route the index holds once the manifest declares
+/// Express.
+const EXPRESS_SERVER: &str = "const express = require('express');\nconst app = express();\napp.get('/health', health);\nfunction health(req, res) {}\n";
+/// The edge of [`EXPRESS_SERVER`]'s route.
+const HEALTH_ROUTE: (&str, &str, &str) = (
+    "route server/app.js::GET:/health",
+    "references",
+    "function health",
+);
+
+/// What a case's link names, in the directory beside the project
+/// ([`Tree::outside_root`]).
+#[derive(Clone, Copy)]
+enum Linked {
+    /// `src/link.ts`, a link to the file `priv/shared.ts`.
+    File,
+    /// `src/lib`, a link to the directory `priv/lib`, whose `shared.ts` the
+    /// index holds as `src/lib/shared.ts`.
+    Dir,
+}
+
+impl Linked {
+    /// The link, in the project.
+    fn link(self) -> &'static str {
+        match self {
+            Self::File => "src/link.ts",
+            Self::Dir => "src/lib",
+        }
+    }
+
+    /// What the link names.
+    fn target(self) -> &'static str {
+        match self {
+            Self::File => "priv/shared.ts",
+            Self::Dir => "priv/lib",
+        }
+    }
+
+    /// The source file the link reaches.
+    fn target_file(self) -> &'static str {
+        match self {
+            Self::File => "priv/shared.ts",
+            Self::Dir => "priv/lib/shared.ts",
+        }
+    }
+
+    /// The stored path of the file the index holds through the link.
+    fn stored(self) -> &'static str {
+        match self {
+            Self::File => "src/link.ts",
+            Self::Dir => "src/lib/shared.ts",
+        }
+    }
+}
+
+/// The mode change a case makes once the file behind its link is indexed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lock {
+    /// `priv`, which holds what the link names, loses its search bit: the
+    /// link can be looked up, what it names cannot.
+    TargetsDirectory,
+    /// `src`, which holds the link, loses its search bit: `src` still lists
+    /// the link, but neither the link nor what it names can be looked up.
+    LinksDirectory,
+    /// The linked directory `priv/lib` loses every permission: it can be
+    /// looked up, but not listed.
+    LinkedDirectoryUnlisted,
+    /// The linked directory `priv/lib` loses its search bit: it is listed,
+    /// but nothing in it can be looked up. The link is still followed.
+    LinkedDirectoryUnsearched,
+}
+
+/// How the `watch` tree's sync comes to the file behind the link.
+#[derive(Clone, Copy, PartialEq)]
+enum Reach {
+    /// The manifest comes to declare Express: the sync is handed
+    /// `package.json`, and the framework change has it extract every stored
+    /// file again.
+    FrameworkChange,
+    /// The sync is handed the paths whose state the mode change changed.
+    Handed,
+    /// The link appears once the index is built and the sync is handed its
+    /// path, so no full build records it; after the mode change the sync is
+    /// handed the path again.
+    HandedNewLink,
+}
+
+/// Applies `lock` to `tree` and checks what it is for: a stat of the file
+/// behind the link is refused, and the link is refused as `lock` says.
+#[track_caller]
+fn lock_link(tree: &mut Tree, linked: Linked, lock: Lock) {
+    match lock {
+        Lock::TargetsDirectory => tree.chmod_path(tree.outside("priv"), 0o644),
+        Lock::LinksDirectory => tree.chmod("src", 0o644),
+        Lock::LinkedDirectoryUnlisted => tree.chmod_path(tree.outside("priv/lib"), 0o000),
+        Lock::LinkedDirectoryUnsearched => tree.chmod_path(tree.outside("priv/lib"), 0o644),
+    }
+    let denied = |result: &io::Result<fs::Metadata>| {
+        result
+            .as_ref()
+            .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
+    };
+    let stored = linked.stored();
+    let stat = fs::metadata(tree.path(stored));
+    assert!(
+        denied(&stat),
+        "[{}] a stat of {stored} must be refused under {lock:?}: {stat:?}",
+        tree.label
+    );
+    let link = tree.path(linked.link());
+    match lock {
+        Lock::TargetsDirectory => {
+            let own = fs::symlink_metadata(&link);
+            assert!(
+                own.as_ref()
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink()),
+                "[{}] the link itself must still be looked up under {lock:?}: {own:?}",
+                tree.label
+            );
+        }
+        Lock::LinksDirectory => {
+            let name = linked.link().rsplit('/').next().expect("a link name");
+            assert_listed_but_not_stated(tree, "src", name);
+            let own = fs::symlink_metadata(&link);
+            assert!(
+                denied(&own),
+                "[{}] a lookup of the link itself must be refused under {lock:?}: {own:?}",
+                tree.label
+            );
+        }
+        Lock::LinkedDirectoryUnlisted => {
+            let target = fs::metadata(&link);
+            assert!(
+                target.as_ref().is_ok_and(fs::Metadata::is_dir),
+                "[{}] the linked directory must still be looked up under {lock:?}: {target:?}",
+                tree.label
+            );
+            match fs::read_dir(&link) {
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+                other => panic!(
+                    "[{}] a listing of the linked directory must be refused under {lock:?}: \
+                     {other:?}",
+                    tree.label
+                ),
+            }
+        }
+        Lock::LinkedDirectoryUnsearched => {
+            assert_listed_but_not_stated(tree, linked.link(), "shared.ts");
+        }
+    }
+}
+
+/// A file the index holds through a link stops being reachable as `lock`
+/// says: a stat of it is refused, as one in a directory without its search
+/// bit is, but the scan passes by a file link it cannot stat and a directory
+/// link it cannot list, so a fresh index has no row for it. Each sync (the
+/// in-process one reaching the file as `reach` says) removes its row, while a
+/// regular file the same mode change makes unreadable keeps its error row.
+/// Under [`Lock::LinkedDirectoryUnsearched`] the link is still followed, and
+/// every index records the file behind it with its error row.
+fn link_cannot_be_followed(case: &str, linked: Linked, lock: Lock, reach: Reach) {
+    if !modes_apply(case) {
+        return;
+    }
+    let files = [
+        ("package.json", PLAIN_PACKAGE),
+        ("server/app.js", EXPRESS_SERVER),
+        ("src/a.ts", A_TS),
+    ];
+    let stored = linked.stored();
+    let mut cli = Tree::new("cli", &files);
+    let mut watch = Tree::new("watch", &files);
+    for tree in [&cli, &watch] {
+        tree.write_outside(linked.target_file(), SHARED_TS);
+        if reach != Reach::HandedNewLink {
+            tree.link(linked.link(), &tree.outside(linked.target()));
+        }
+        tree.init();
+    }
+    if reach == Reach::HandedNewLink {
+        for tree in [&cli, &watch] {
+            tree.link(linked.link(), &tree.outside(linked.target()));
+        }
+        cli.cli_sync();
+        watch.watch_sync(&[stored]);
+    }
+    for tree in [&mut cli, &mut watch] {
+        let row = tree.file_row(stored);
+        assert!(
+            row.as_ref().is_some_and(|row| row.nodes > 0),
+            "[{case}] the {} index holds {stored} through the link: {row:?}",
+            tree.label
+        );
+        lock_link(tree, linked, lock);
+        if reach == Reach::FrameworkChange {
+            tree.write("package.json", EXPRESS_PACKAGE, 1);
+        }
+    }
+    let followed = lock == Lock::LinkedDirectoryUnsearched;
+    let mut modified = Vec::new();
+    if lock == Lock::LinksDirectory {
+        modified.push("src/a.ts");
+    }
+    if followed {
+        modified.push(stored);
+    }
+    let removed: &[&str] = if followed { &[] } else { &[stored] };
+    let pending = changes(&[], &modified, removed);
+    assert_pending(case, &cli, &watch, &pending, PendingSource::FullInventory);
+    cli.cli_sync();
+    match reach {
+        Reach::FrameworkChange => watch.watch_sync(&["package.json"]),
+        Reach::Handed | Reach::HandedNewLink if lock == Lock::LinksDirectory => {
+            watch.watch_sync(&["src/a.ts", stored]);
+        }
+        Reach::Handed | Reach::HandedNewLink => watch.watch_sync(&[stored]),
+    }
+
+    let package = if reach == Reach::FrameworkChange {
+        EXPRESS_PACKAGE
+    } else {
+        PLAIN_PACKAGE
+    };
+    let mut fresh = Tree::new(
+        "fresh",
+        &[
+            ("package.json", package),
+            ("server/app.js", EXPRESS_SERVER),
+            ("src/a.ts", A_TS),
+        ],
+    );
+    fresh.write_outside(linked.target_file(), SHARED_TS);
+    fresh.link(linked.link(), &fresh.outside(linked.target()));
+    lock_link(&mut fresh, linked, lock);
+    fresh.init();
+    let error_row = FileStamp::read_failed(DENIED);
+    for tree in [&fresh, &cli, &watch] {
+        let row = tree.file_row(stored);
+        if followed {
+            assert_eq!(
+                row.as_ref(),
+                Some(&error_row),
+                "[{case}] the {} index's row of {stored}, behind a link still followed",
+                tree.label
+            );
+        } else {
+            assert_eq!(
+                row, None,
+                "[{case}] the {} index's row of {stored}, behind a link the scan cannot follow",
+                tree.label
+            );
+        }
+    }
+    if lock == Lock::LinksDirectory {
+        assert_rows(case, &[&fresh, &cli, &watch], "src/a.ts", &error_row);
+    }
+    if reach == Reach::FrameworkChange {
+        assert_edge(case, "fresh", &fresh.graph(), HEALTH_ROUTE);
+    }
+    assert_converges(case, &fresh, &[&cli, &watch]);
+}
+
+#[test]
+fn a_link_whose_target_cannot_be_looked_up_leaves_on_a_framework_change() {
+    link_cannot_be_followed(
+        "a_link_whose_target_cannot_be_looked_up_leaves_on_a_framework_change",
+        Linked::File,
+        Lock::TargetsDirectory,
+        Reach::FrameworkChange,
+    );
+}
+
+#[test]
+fn a_link_in_a_directory_without_its_search_bit_leaves_on_a_framework_change() {
+    link_cannot_be_followed(
+        "a_link_in_a_directory_without_its_search_bit_leaves_on_a_framework_change",
+        Linked::File,
+        Lock::LinksDirectory,
+        Reach::FrameworkChange,
+    );
+}
+
+#[test]
+fn a_link_no_full_build_recorded_leaves_once_its_target_cannot_be_looked_up() {
+    link_cannot_be_followed(
+        "a_link_no_full_build_recorded_leaves_once_its_target_cannot_be_looked_up",
+        Linked::File,
+        Lock::TargetsDirectory,
+        Reach::HandedNewLink,
+    );
+}
+
+#[test]
+fn a_link_in_a_directory_without_its_search_bit_leaves_when_handed_to_a_sync() {
+    link_cannot_be_followed(
+        "a_link_in_a_directory_without_its_search_bit_leaves_when_handed_to_a_sync",
+        Linked::File,
+        Lock::LinksDirectory,
+        Reach::Handed,
+    );
+}
+
+#[test]
+fn a_file_behind_a_directory_link_whose_target_cannot_be_looked_up_leaves() {
+    link_cannot_be_followed(
+        "a_file_behind_a_directory_link_whose_target_cannot_be_looked_up_leaves",
+        Linked::Dir,
+        Lock::TargetsDirectory,
+        Reach::FrameworkChange,
+    );
+}
+
+#[test]
+fn a_file_behind_a_directory_link_in_a_directory_without_its_search_bit_leaves() {
+    link_cannot_be_followed(
+        "a_file_behind_a_directory_link_in_a_directory_without_its_search_bit_leaves",
+        Linked::Dir,
+        Lock::LinksDirectory,
+        Reach::FrameworkChange,
+    );
+}
+
+#[test]
+fn a_file_behind_a_directory_link_that_cannot_be_listed_leaves() {
+    link_cannot_be_followed(
+        "a_file_behind_a_directory_link_that_cannot_be_listed_leaves",
+        Linked::Dir,
+        Lock::LinkedDirectoryUnlisted,
+        Reach::FrameworkChange,
+    );
+}
+
+#[test]
+fn a_file_behind_a_directory_link_still_followed_keeps_its_error_row() {
+    link_cannot_be_followed(
+        "a_file_behind_a_directory_link_still_followed_keeps_its_error_row",
+        Linked::Dir,
+        Lock::LinkedDirectoryUnsearched,
+        Reach::FrameworkChange,
+    );
 }
