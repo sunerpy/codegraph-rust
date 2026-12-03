@@ -73,10 +73,13 @@ user's consent.
 The user may have turned on automatic initialization
 (`CODEGRAPH_MCP_AUTO_INIT=1` in the MCP server's configuration). A session
 started in a git repository root that has no index can then build it on its
-own the first time a tool needs it, and while it builds, calls answer
-`CodeGraph is building the index for <folder> …` or
-`Another process is building or changing the CodeGraph index for <folder> …`.
-That build is already the user's choice: do not run `codegraph init` yourself.
+own the first time a tool needs it, and calls answer
+`CodeGraph is building the index for <folder> …` while that build runs. The
+answer
+`Another process is building or changing the CodeGraph index for <folder> …`
+means that another process, such as another session's automatic
+initialization or a `codegraph init` the user ran, is working on that index.
+Either build is already under way, so do not run `codegraph init` yourself.
 Retry the call after a short wait, or call `codegraph_status` until it reports
 the index, and use your built-in tools meanwhile if the task cannot wait. An
 answer that says `Automatic initialization did not run: …` or

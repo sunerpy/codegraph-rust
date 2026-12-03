@@ -1044,13 +1044,17 @@ these hold:
   first waits for the answer, at most 3 seconds in the whole session and no
   later than one second before the tool timeout
   (`CODEGRAPH_MCP_TOOL_TIMEOUT_SECS`). A call about another folder does not
-  wait. An indexed root in the answer is adopted as usual, and nothing is
-  built. Otherwise the launch folder must be one of the roots: an answer
-  without it, an empty answer, a failed request or no answer by then refuses
-  the build. A root that is a [sensitive folder](#sensitive-folders) is not
-  adopted and does not count as the launch folder, and on Windows a network or
-  device spelling of a root is refused before anything asks the share. A
-  2026-07-28 request has no handshake and no roots to wait for.
+  wait, and neither does any call when the launch folder, as the session was
+  given it, is one that **An index may be built there** below refuses. An
+  indexed root in the answer is adopted as usual, and nothing is built.
+  Otherwise the launch folder must be one of the roots: an answer without it,
+  an empty answer, a failed request or no answer by then refuses the build.
+  When no answer came, the refusal says whether the 3 seconds or the tool
+  timeout ended the wait. A root that is a
+  [sensitive folder](#sensitive-folders) is not adopted and does not count as
+  the launch folder, and on Windows a network or device spelling of a root is
+  refused before anything asks the share. A 2026-07-28 request has no handshake
+  and no roots to wait for.
 - **The session serves nothing else.** Its default project is not another
   indexed project, and the bounded child scan found no indexed sub-project
   below the launch folder. A call without `projectPath` then keeps the answer
@@ -1077,13 +1081,14 @@ these hold:
 - **Its index is plainly missing.** The index directory (`.codegraph`, the
   directory `CODEGRAPH_DIR` names, or `.codegraph-wsl` on a WSL Windows drive)
   holds no state, no database file or `-wal`/`-shm` sidecar, and no
-  `uninit --force` tombstone. While another process builds the index, or
-  holds the lock of a missing one, the call answers that another process is
-  working on the index and starts nothing; a later call checks again. A call
-  that finds an index another process finished meanwhile is answered from it.
-  Every other state (`building` with no build running, `outdated`, written by
-  a newer CodeGraph, corrupt, replaced, or copied from another folder) is
-  refused, and `codegraph status` reports it and its recovery as before.
+  `uninit --force` tombstone. While another process holds the lock of the
+  index and the index is missing or `building`, as during a build, the call
+  answers that another process is working on the index and starts nothing; a
+  later call checks again. A call that finds an index another process finished
+  meanwhile is answered from it. Every other state (`building` with no build
+  running, `outdated`, written by a newer CodeGraph, corrupt, replaced, or
+  copied from another folder) is refused, and `codegraph status` reports it and
+  its recovery as before.
 - **The session may still build.** The CodeGraph installation it runs from was
   not replaced after it started, and this session has neither built this index
   before nor failed to. Replaced means the executable file the session started
@@ -1104,22 +1109,27 @@ and the session uses that index. When another process is rebuilding the index,
 holds its lock for 5 seconds, or creates the index directory or its lock first,
 it steps aside and a later call checks again. A session builds an index once at
 most. The build has no time limit; the session learns how it ended when the
-process exits.
+process exits. On Windows the build process also inherits the session's
+inheritable handles, the pipes the host gave the session for its standard
+streams among them, so after the session exits, a host that waits for those
+pipes to close does not see them close until the build ends.
 
 The `initialize` instructions and `tools/list` are the same with the switch on
 or off. The call that starts a build waits for it for up to
 `CODEGRAPH_MCP_AUTO_INIT_WAIT_MS` milliseconds (default 15000, at most 120000),
 and stops waiting at least one second before the tool timeout
 (`CODEGRAPH_MCP_TOOL_TIMEOUT_SECS`), counting the time the call already spent.
-If the build finishes by then, the call gets the tool's normal answer.
-Otherwise it gets this answer, and so does every later call that reaches the
-folder while the build runs:
+If the build succeeds by then, the call gets the tool's normal answer. If it
+is still running, the call gets this answer, and so does every later call that
+reaches the folder while the build runs:
 
 `CodeGraph is building the index for <folder> because automatic initialization is on (CODEGRAPH_MCP_AUTO_INIT=1). It started <n> s ago. Retry this call shortly; codegraph_status reports when it is ready.`
 
-While another process builds the index, or holds the lock of one that is
-missing, a call about the folder gets this answer at once instead of waiting
-for the lock, also after that build created the database:
+While another process holds the lock of the launch folder's index and the
+index is missing or `building`, as during a build by another session's
+automatic initialization or by a `codegraph init` run in a terminal, a call
+about the folder gets this answer at once instead of waiting for the lock. So
+does the call whose own build stepped aside for such a process:
 
 `Another process is building or changing the CodeGraph index for <folder> now, so this session did not start a build. Retry this call shortly; codegraph_status reports when it is ready.`
 
@@ -1138,16 +1148,18 @@ answer unchanged.
 
 A build that does not succeed (it could not start, it failed, or it left an
 index that is not current) is not retried in that session. The call that
-started the build, if it was still waiting, and every later call about the
-folder, those that find the `building` index a failed build leaves included,
-get the not-indexed answer with this sentence before the consent sentence:
+started the build, if it was still waiting, gets the not-indexed answer with
+this sentence before the consent sentence, and so does every later call about
+the folder that finds no index or finds the `building` index a failed build
+leaves:
 `Automatic initialization of <folder> did not finish (<how>); it is not retried in this session.`,
 where `<how>` is, for example, `exit status 1`. While another process then
-builds the index, a call that finds it `building` gets the answer above
-instead, and once the index is current, calls are answered from it. A new
-session tries again when the folder still qualifies. A build that was stopped
-partway leaves the index `building`, which other sessions refuse until
-`codegraph init` rebuilds it
+holds the lock of the `building` index, as during a build, a call that finds
+it gets the answer that another process is working on it instead. Once the
+index is current, calls are answered from it, and an index left in any other
+state gets the answer it gets with the switch off. A new session tries again
+when the folder still qualifies. A build that was stopped partway leaves the
+index `building`, which other sessions refuse until `codegraph init` rebuilds it
 ([An index whose last build did not finish](cli.md#an-index-whose-last-build-did-not-finish)).
 
 Paths in these answers have their control characters escaped. stderr says when
