@@ -850,9 +850,11 @@ The stdio server resolves a default project from these sources:
    it, is `c:/repo`), as does a drive letter written as the host
    (`file://C:/repo`); a host that is `.`, or that holds, once decoded, one of
    `\ / ? * : " < > |` or a control character, names no path; and any other host
-   names a UNC share (`file://server/share/repo` is `\\server\share\repo`),
-   which is refused as a network path ([Sensitive folders](#sensitive-folders)).
-   Elsewhere a host is dropped.
+   followed by a share name names a UNC share (`file://server/share/repo` is
+   `\\server\share\repo`), which is refused as a network path
+   ([Sensitive folders](#sensitive-folders)), while one followed by no share name
+   (`file://server/`, `file://server//repo`) names no path. Elsewhere a host is
+   dropped.
 
 A [sensitive folder](#sensitive-folders) is never the default project, whichever
 source names it.
