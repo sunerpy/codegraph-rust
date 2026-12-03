@@ -1757,6 +1757,40 @@ mod tests {
         );
     }
 
+    /// The row of a file the index could not read is told by its stamp as
+    /// well as by its error: an error that opens with the path of a file
+    /// whose name starts the way the read failure's error does is no read
+    /// failure.
+    #[test]
+    fn a_read_failure_row_is_told_by_its_stamp_as_well_as_its_error() {
+        use codegraph_core::source_file::{UNREADABLE_MODIFIED_AT, UNREADABLE_SIZE};
+        use codegraph_core::types::FileRecord;
+        let unreadable = FileRecord {
+            path: "src/a.ts".to_string(),
+            content_hash: String::new(),
+            language: Language::TypeScript,
+            size: UNREADABLE_SIZE,
+            modified_at: UNREADABLE_MODIFIED_AT,
+            indexed_at: 0,
+            node_count: 0,
+            errors: read_failure_result(std::io::ErrorKind::PermissionDenied).errors,
+            generated: false,
+        };
+        assert!(is_read_failure_row(&unreadable), "{unreadable:?}");
+        let named_like_one = FileRecord {
+            path: "read failed: a.ts".to_string(),
+            content_hash: "0".repeat(64),
+            size: 24,
+            modified_at: 1,
+            node_count: 1,
+            errors: vec![format!(
+                "read failed: a.ts: {PARSE_COLLAPSE_WARNING} - the file is indexed but contributes nothing to the graph"
+            )],
+            ..unreadable.clone()
+        };
+        assert!(!is_read_failure_row(&named_like_one), "{named_like_one:?}");
+    }
+
     use super::*;
 
     #[test]

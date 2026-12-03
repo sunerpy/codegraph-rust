@@ -9,9 +9,13 @@
 //! such files and names at most five of them, in path order, each escaped as
 //! text output escapes a stored name. `status` stays current and lists no such
 //! file as pending while it stays unreadable; once it is readable again, the
-//! next sync indexes it. When no source file can be read, the summary of
-//! `init` and `index` says that no file could be indexed, not that none was
-//! found.
+//! next sync indexes it. `status` counts such files, whatever their language,
+//! apart from the files whose parse failed: `files --json` lists the row's
+//! size and error, `status --json` counts them in `index.filesWithReadErrors`
+//! and not in `index.filesWithParseErrors`, and the text report names up to
+//! three, in path order and escaped, on a line of their own. When no source
+//! file can be read, the summary of `init` and `index` says that no file could
+//! be indexed, not that none was found.
 //!
 //! Every command runs with `CODEGRAPH_NO_DAEMON=1`, `CODEGRAPH_NO_WATCH=1`,
 //! and its own home and MCP and HTTP registries. Root reads a file whatever
@@ -35,6 +39,9 @@ const OPEN_TS: &str = "export function opened(): number {\n  return 1;\n}\n";
 const LOCKED_TS: &str = "export function locked(): number {\n  return 2;\n}\n";
 /// [`LOCKED_TS`] rewritten, of another length.
 const LOCKED_EDITED_TS: &str = "export function relocked(): number {\n  return 22;\n}\n";
+
+/// A TypeScript file whose parse collapses to no symbols.
+const BROKEN_TS: &str = "@@@ ### ((( === }}} <<<\n";
 
 /// The `errors` of the row a denied read leaves.
 const DENIED: &str = "read failed: PermissionDenied";
@@ -100,6 +107,67 @@ fn lines_equal(stderr: &str, line: &str) -> usize {
         .lines()
         .filter(|candidate| *candidate == line)
         .count()
+}
+
+/// The files `status` names on one of its warning lines, as text output
+/// writes their stored paths, in path order: at most three, then how many
+/// more.
+fn status_sample(escaped: &[&str]) -> String {
+    let mut named = escaped
+        .iter()
+        .take(3)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if escaped.len() > 3 {
+        write!(named, " (+{} more)", escaped.len() - 3).expect("write to a String");
+    }
+    named
+}
+
+/// The line the text `status` gives the files named `escaped` that the index
+/// could not read.
+fn status_unreadable_line(escaped: &[&str]) -> String {
+    let named = status_sample(escaped);
+    match escaped.len() {
+        1 => format!(
+            "⚠ 1 file could not be read, so its symbols are missing: {named} — \
+             `codegraph files --json` shows the errors"
+        ),
+        total => format!(
+            "⚠ {total} files could not be read, so their symbols are missing: {named} — \
+             `codegraph files --json` shows the errors"
+        ),
+    }
+}
+
+/// The line the text `status` gives one file whose parse failed, named
+/// `escaped`.
+fn status_parse_error_line(escaped: &str) -> String {
+    format!(
+        "⚠ 1 file could not be parsed, so its symbols are missing: {escaped} — \
+         `codegraph files --json` shows the errors"
+    )
+}
+
+/// The three counts of files missing their symbols under `status --json`'s
+/// `index`.
+fn missing_symbol_counts(status: &Value) -> Value {
+    let index = &status["index"];
+    json!({
+        "filesNeedingReindex": index["filesNeedingReindex"],
+        "filesWithParseErrors": index["filesWithParseErrors"],
+        "filesWithReadErrors": index["filesWithReadErrors"],
+    })
+}
+
+/// The entry of `path` in the output of `files --json`.
+#[track_caller]
+fn listed<'a>(files: &'a [Value], path: &str) -> &'a Value {
+    files
+        .iter()
+        .find(|file| file["path"] == path)
+        .unwrap_or_else(|| panic!("files --json lists no {path:?}: {files:#?}"))
 }
 
 /// One stored file row, with the number of nodes the file holds.
@@ -284,6 +352,22 @@ impl Project {
             status["pendingChanges"], nothing,
             "{when}: status --json lists pending changes"
         );
+    }
+
+    /// `codegraph status --json`.
+    #[track_caller]
+    fn status_json(&self, when: &str) -> Value {
+        let printed = self.run(&["status", "--json"]);
+        serde_json::from_str(&printed.stdout)
+            .unwrap_or_else(|error| panic!("{when}: status --json is not JSON: {error}"))
+    }
+
+    /// `codegraph files --json -p <project>`: one entry per indexed file.
+    #[track_caller]
+    fn files_json(&self, when: &str) -> Vec<Value> {
+        let printed = self.run(&["files", "--json", "-p"]);
+        serde_json::from_str(&printed.stdout)
+            .unwrap_or_else(|error| panic!("{when}: files --json is not a JSON array: {error}"))
     }
 
     /// The index read with `immutable=1`: no lock, and no `-wal` or `-shm`
@@ -649,4 +733,208 @@ fn a_git_project_lists_no_unreadable_file_as_pending() {
     project.run(&["sync"]);
     project.assert_read_failed("sync", &["src/locked.ts"]);
     project.assert_current_and_nothing_pending("sync");
+}
+
+/// `status` counts a file the index could not read apart from the files
+/// whose parse failed. `files --json` lists the row's size -1 and its one
+/// error; `status --json` counts the file in `index.filesWithReadErrors` and
+/// not in `index.filesWithParseErrors`; the text report names it on a line of
+/// its own and does not call the index up to date. Once a sync reads the
+/// file, the count is 0, the line is gone, and the index is up to date.
+#[test]
+fn status_counts_an_unreadable_file_apart_from_parse_errors() {
+    const TEST: &str = "status_counts_an_unreadable_file_apart_from_parse_errors";
+    if !modes_apply(TEST) {
+        return;
+    }
+    let mut project = Project::new(&[("src/open.ts", OPEN_TS), ("src/locked.ts", LOCKED_TS)]);
+    project.chmod("src/locked.ts", 0o000);
+    project.assert_unreadable("src/locked.ts");
+    project.run(&["init"]);
+
+    let files = project.files_json("init");
+    assert_eq!(
+        listed(&files, "src/locked.ts"),
+        &json!({
+            "path": "src/locked.ts",
+            "language": "typescript",
+            "nodeCount": 0,
+            "size": -1,
+            "errors": [DENIED],
+        }),
+        "init: files --json"
+    );
+    let status = project.status_json("init");
+    assert_eq!(
+        missing_symbol_counts(&status),
+        json!({
+            "filesNeedingReindex": 0,
+            "filesWithParseErrors": 0,
+            "filesWithReadErrors": 1,
+        }),
+        "init: status --json: {status:#}"
+    );
+    let text = project.run(&["status"]).stdout;
+    let line = status_unreadable_line(&["src/locked.ts"]);
+    assert_eq!(
+        lines_equal(&text, &line),
+        1,
+        "init: status must name the file on `{line}`:\n{text}"
+    );
+    assert!(
+        !text.contains("could not be parsed") && !text.contains("Index is up to date"),
+        "init: status calls the unreadable file a parse failure or the index up to date:\n{text}"
+    );
+
+    project.chmod("src/locked.ts", 0o644);
+    project.run(&["sync"]);
+    let when = "the sync after the file became readable";
+    let status = project.status_json(when);
+    assert_eq!(
+        missing_symbol_counts(&status),
+        json!({
+            "filesNeedingReindex": 0,
+            "filesWithParseErrors": 0,
+            "filesWithReadErrors": 0,
+        }),
+        "{when}: status --json: {status:#}"
+    );
+    let text = project.run(&["status"]).stdout;
+    assert!(
+        !text.contains("could not be read") && text.contains("Index is up to date"),
+        "{when}: status:\n{text}"
+    );
+}
+
+/// Files the index could not read, of any language, a YAML file among them,
+/// beside a file whose parse failed: `files --json` lists the YAML file's row
+/// as it lists a TypeScript one's, `status --json` counts each group apart,
+/// and the text report names up to three of the unreadable files in path
+/// order, escaped and never raw, on their own line, and the file that did not
+/// parse on the line it has always had.
+#[test]
+fn status_names_unreadable_files_of_any_language_apart_from_a_parse_error() {
+    const TEST: &str = "status_names_unreadable_files_of_any_language_apart_from_a_parse_error";
+    if !modes_apply(TEST) {
+        return;
+    }
+    // Stored path, and as text output writes it; in path order (ESC sorts
+    // before the digits, and `-` before `.`).
+    let locked = [
+        ("config.yaml", "config.yaml"),
+        ("src/locked-\u{1b}[2J.ts", "src/locked-\\u{001B}[2J.ts"),
+        ("src/locked-0.ts", "src/locked-0.ts"),
+        ("src/locked.ts", "src/locked.ts"),
+    ];
+    let mut files = vec![
+        ("src/open.ts", OPEN_TS),
+        ("src/broken.ts", BROKEN_TS),
+        ("config.yaml", "name: locked\n"),
+    ];
+    files.extend(locked[1..].iter().map(|&(stored, _)| (stored, LOCKED_TS)));
+    let mut project = Project::new(&files);
+    for (stored, _) in locked {
+        project.chmod(stored, 0o000);
+        project.assert_unreadable(stored);
+    }
+    project.run(&["init"]);
+
+    let files = project.files_json("init");
+    assert_eq!(
+        listed(&files, "config.yaml"),
+        &json!({
+            "path": "config.yaml",
+            "language": "yaml",
+            "nodeCount": 0,
+            "size": -1,
+            "errors": [DENIED],
+        }),
+        "init: files --json"
+    );
+    let status = project.status_json("init");
+    assert_eq!(
+        missing_symbol_counts(&status),
+        json!({
+            "filesNeedingReindex": 0,
+            "filesWithParseErrors": 1,
+            "filesWithReadErrors": 4,
+        }),
+        "init: status --json: {status:#}"
+    );
+    let text = project.run(&["status"]).stdout;
+    let escaped = locked.map(|(_, escaped)| escaped);
+    let unreadable = status_unreadable_line(&escaped);
+    assert!(
+        unreadable
+            .contains(": config.yaml, src/locked-\\u{001B}[2J.ts, src/locked-0.ts (+1 more) — "),
+        "{unreadable}"
+    );
+    let unparsed = status_parse_error_line("src/broken.ts");
+    for line in [&unreadable, &unparsed] {
+        assert_eq!(
+            lines_equal(&text, line),
+            1,
+            "init: status must print `{line}`:\n{text}"
+        );
+    }
+    assert!(
+        !text.contains('\u{1b}'),
+        "init: status writes a stored name raw:\n{}",
+        text.escape_debug()
+    );
+}
+
+/// A file whose name starts the way the error of a failed read does, and
+/// whose parse failed, is a file that did not parse: `init` does not count it
+/// among the files it could not read, and `status` counts and names it among
+/// the parse failures, apart from the file the index could not read.
+#[test]
+fn a_parse_error_of_a_file_named_like_a_read_failure_stays_a_parse_error() {
+    const TEST: &str = "a_parse_error_of_a_file_named_like_a_read_failure_stays_a_parse_error";
+    if !modes_apply(TEST) {
+        return;
+    }
+    let named_like_one = "read failed: broken.ts";
+    let mut project = Project::new(&[
+        ("src/open.ts", OPEN_TS),
+        ("src/locked.ts", LOCKED_TS),
+        (named_like_one, BROKEN_TS),
+    ]);
+    project.chmod("src/locked.ts", 0o000);
+    project.assert_unreadable("src/locked.ts");
+    let printed = project.run(&["init"]);
+    let warning = unreadable_warning(&["src/locked.ts"]);
+    let read_warnings = printed
+        .stderr
+        .lines()
+        .filter(|line| line.contains("could not be read"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        read_warnings,
+        [warning.as_str()],
+        "init: standard error\n{}",
+        printed.stderr.escape_debug()
+    );
+
+    let status = project.status_json("init");
+    assert_eq!(
+        missing_symbol_counts(&status),
+        json!({
+            "filesNeedingReindex": 0,
+            "filesWithParseErrors": 1,
+            "filesWithReadErrors": 1,
+        }),
+        "init: status --json: {status:#}"
+    );
+    let text = project.run(&["status"]).stdout;
+    for line in [
+        status_unreadable_line(&["src/locked.ts"]),
+        status_parse_error_line(named_like_one),
+    ] {
+        assert_eq!(
+            lines_equal(&text, &line),
+            1,
+            "init: status must print `{line}`:\n{text}"
+        );
+    }
 }
