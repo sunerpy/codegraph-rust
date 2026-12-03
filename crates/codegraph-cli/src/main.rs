@@ -8885,6 +8885,11 @@ fn print_index_result(result: &IndexSummary) {
             "Indexing failed - all {} files had errors",
             result.files_errored
         );
+    } else if result.files_skipped > 0 {
+        // Source files were found and each was skipped, as one that cannot
+        // be read or is over the size limit is: the next line counts them,
+        // so this one must not say that none was found.
+        println!("No files could be indexed");
     } else if result.files_skipped_unsupported > 0 {
         let extensions = result
             .top_unsupported_extensions

@@ -193,6 +193,9 @@ the query, and absolute, `..`, or symlink-escaping paths are never followed.
 > use a language CodeGraph indexes, `init`/`index` prints the total and the five
 > most common extensions, then states that CodeGraph is inactive for the
 > workspace. Empty projects keep the ordinary `No files found to index` output.
+> When discovery finds source files but skips each one, for example because
+> none can be read, the summary opens with `No files could be indexed` and then
+> counts the skipped files, whatever other files the project holds.
 
 > **`affected` output fields.** `codegraph affected` always emits JSON on stdout
 > (there is no `--json` flag). Its keys are `changedFiles` (the input files),
@@ -2059,9 +2062,10 @@ permissions or a directory on its path refuse the read, does not stop the run.
 of the project and exit 0. The file has no symbols and the one error
 `read failed: <kind>`, the error's kind as Rust names it, such as
 `PermissionDenied`; [`data-model.md`](data-model.md#files) describes its row.
-`init` and `index` count it among the skipped files of their summary. Each of
-the three commands prints one line on stderr that counts such files and names
-at most five, in path order, with control characters escaped:
+`init` and `index` count it among the skipped files of their summary, which
+opens with `No files could be indexed` when every source file was skipped. Each
+of the three commands prints one line on stderr that counts such files and
+names at most five, in path order, with control characters escaped:
 
 ```text
 warning: 1 file could not be read, so its symbols are missing: src/locked.ts
