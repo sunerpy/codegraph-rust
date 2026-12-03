@@ -2105,10 +2105,13 @@ symbols until it reads the file again, while a fresh index of the same tree
 records it as a file it could not read. A sync reads the file again when its
 size or modification time changes. It also reads files whatever their stamps,
 this one among them, once the detected frameworks change (every file), once
-the `[lua]` loader functions change (every Lua and Luau file), and once a link
-the file is reached through is new or points elsewhere (every file behind the
-link). A file over `max_file_size` is never opened, so it keeps its
-size-stamp row. The git fast
+the `[lua]` loader functions change or the index has no intact record of the
+ones it was built under (every Lua and Luau file), once a link the file is
+reached through is new or points elsewhere (every file behind the link), and
+when it rebuilds the index from source, as it does one an older extraction
+version built (every file, see
+[Extraction-version upgrades](#extraction-version-upgrades)). A file over
+`max_file_size` is never opened, so it keeps its size-stamp row. The git fast
 path of `status` sees the change only when git lists the file: git can miss a
 mode change made within the second of the change time it recorded for the file,
 and misses every one under `core.trustctime=false`. The next `sync` still
