@@ -1545,8 +1545,20 @@ mod tests {
             windows("file://fileserver/share/repo"),
             Some(PathBuf::from(r"\\fileserver\share\repo"))
         );
-        // A host that would make a device or verbatim path names no root.
-        for uri in ["file://./C:/repo", "file://?/C:/repo", "file://%3F/C:/repo"] {
+        // A host that would make a device, a verbatim or a malformed path
+        // names no root: `.`, or one that holds, once decoded, a separator, a
+        // wildcard, a colon past a drive's or a control character.
+        for uri in [
+            "file://./C:/repo",
+            "file://?/C:/repo",
+            "file://%3F/C:/repo",
+            "file://?%5CC:/Users/me/.ssh",
+            "file://.%5CC:/repo",
+            "file://.%2FC:/repo",
+            "file://%5C%5Cserver%5Cshare/repo",
+            "file://server:445/share/repo",
+            "file://%00server/share/repo",
+        ] {
             assert_eq!(windows(uri), None, "{uri}");
         }
         assert_eq!(
