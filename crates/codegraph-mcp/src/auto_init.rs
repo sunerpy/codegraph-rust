@@ -2014,6 +2014,105 @@ mod refusal_tests {
         assert_eq!(init.0.load(Ordering::SeqCst), 0);
     }
 
+    /// The text of an error the git-root check meets, as one naming a folder
+    /// whose name holds an escape sequence would hold it.
+    const ESCAPED_ERROR: &str = "denied by \u{1b}[2J";
+
+    /// The real file system, except that inspecting a `.git` entry fails
+    /// when `entry` is set, and reading a file fails when `read` is, each
+    /// with [`ESCAPED_ERROR`].
+    struct Failing {
+        entry: bool,
+        read: bool,
+    }
+
+    impl super::GitFs for Failing {
+        fn entry(&self, path: &Path) -> std::io::Result<super::EntryKind> {
+            if self.entry && path.file_name() == Some(std::ffi::OsStr::new(".git")) {
+                return Err(std::io::Error::other(ESCAPED_ERROR));
+            }
+            super::RealGitFs.entry(path)
+        }
+
+        fn read(&self, path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+            if self.read {
+                return Err(std::io::Error::other(ESCAPED_ERROR));
+            }
+            super::RealGitFs.read(path, max_bytes)
+        }
+    }
+
+    /// The note `launch` gets from a session whose git-root check sees the
+    /// file system through `git`, with no build started.
+    fn note_seeing(launch: &Path, git: &dyn super::GitFs) -> String {
+        let init = Arc::new(Counting::default());
+        let admission = session(launch, &init).admit_with(&bare_call(launch), refuses_nothing, git);
+        let Admission::Note(note) = admission else {
+            panic!("{}: {admission:?}", launch.display());
+        };
+        assert_eq!(init.0.load(Ordering::SeqCst), 0, "{note}");
+        note
+    }
+
+    /// `note` says `says` and quotes [`ESCAPED_ERROR`] after it escaped.
+    fn assert_quotes_the_error_escaped(note: &str, says: &str) {
+        let quoted = note
+            .find(says)
+            .map(|at| &note[at + says.len()..])
+            .unwrap_or_else(|| panic!("{says:?} is not in {note:?}"));
+        assert!(!note.contains('\u{1b}'), "a raw ESC in {note:?}");
+        assert!(quoted.contains("denied by \\u{001B}[2J"), "{note:?}");
+    }
+
+    /// An error inspecting the launch folder's `.git` is quoted with its
+    /// control characters escaped.
+    #[test]
+    fn an_error_inspecting_the_git_directory_is_quoted_escaped() {
+        let dir = TempDir::new("escaped-inspect");
+        let launch = git_root(&dir.path().join("launch"));
+        let note = note_seeing(
+            &launch,
+            &Failing {
+                entry: true,
+                read: false,
+            },
+        );
+        assert_quotes_the_error_escaped(&note, "cannot inspect ");
+    }
+
+    /// An error reading the launch folder's `HEAD` is quoted with its
+    /// control characters escaped.
+    #[test]
+    fn an_error_reading_head_is_quoted_escaped() {
+        let dir = TempDir::new("escaped-head");
+        let launch = git_root(&dir.path().join("launch"));
+        let note = note_seeing(
+            &launch,
+            &Failing {
+                entry: false,
+                read: true,
+            },
+        );
+        assert_quotes_the_error_escaped(&note, "cannot read ");
+    }
+
+    /// The error that leaves the launch folder's index location unresolved,
+    /// here that a folder named with an escape sequence is gone, is quoted
+    /// with its control characters escaped.
+    #[test]
+    fn an_index_location_that_cannot_be_resolved_is_quoted_escaped() {
+        let dir = TempDir::new("escaped-location");
+        let launch = dir.path().join("gone\u{1b}[2J");
+        let note = note_seeing(&launch, &Recorder::default());
+        let says = " cannot be resolved: ";
+        let quoted = note
+            .find(says)
+            .map(|at| &note[at + says.len()..])
+            .unwrap_or_else(|| panic!("{says:?} is not in {note:?}"));
+        assert!(!note.contains('\u{1b}'), "a raw ESC in {note:?}");
+        assert!(quoted.contains("gone\\u{001B}[2J"), "{note:?}");
+    }
+
     /// The launch folder reached through another spelling is the launch
     /// folder: a link on Unix, a case-insensitive spelling where the file
     /// system ignores case. Another folder is not.
@@ -2986,6 +3085,91 @@ mod session_tests {
             2,
             "a build that stepped aside is tried again"
         );
+    }
+
+    /// A call whose checks panicked on their blocking thread hears that they
+    /// failed, with the panic's message quoted without raw control
+    /// characters.
+    fn assert_checks_failed_escaped(text: &str) {
+        assert!(
+            text.contains("Automatic initialization did not run: its checks failed: "),
+            "{text}"
+        );
+        assert!(!text.contains('\u{1b}'), "a raw ESC in {text:?}");
+        assert!(
+            text.contains("broke: "),
+            "the panic's message is quoted: {text}"
+        );
+    }
+
+    /// Panics when asked whether the process runs under WSL, with a message
+    /// that holds an escape sequence.
+    #[cfg(unix)]
+    fn panics_when_asked_about_wsl() -> bool {
+        panic!("the WSL check broke: \u{1b}[0m")
+    }
+
+    /// The check that a call is about the launch folder, which asks whether
+    /// the process runs under WSL for a folder spelled as a Windows user
+    /// folder, panics there.
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_check_that_panics_is_quoted_escaped() {
+        let launch = Path::new("/mnt/c/Users/codegraph-escaped-panic");
+        let (init, exits) = FakeInit::new(None);
+        let mut served = handler(launch, Some(Duration::ZERO), &init);
+        let session = served.auto_init_session_mut().expect("a policy");
+        std::sync::Arc::get_mut(session).expect("a new session").wsl = panics_when_asked_about_wsl;
+        runtime().block_on(async {
+            let (client, server) = connect(served, ClientConfig::default()).await;
+            let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
+            assert_checks_failed_escaped(&text);
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
+        assert_eq!(init.starts(), 0);
+        drop(exits);
+    }
+
+    /// Checks the installation the session runs from by panicking, with a
+    /// message that holds an escape sequence.
+    struct PanickingInstallCheck;
+
+    impl super::AutoInitializer for PanickingInstallCheck {
+        fn install_replaced(&self) -> bool {
+            panic!("the installation check broke: \u{1b}[0m")
+        }
+
+        fn start(&self, _project: &Path, _identity: &str) -> std::io::Result<super::BuildWaiter> {
+            panic!("no build starts after the checks panicked")
+        }
+    }
+
+    /// The checks before a build, which ask whether the installation was
+    /// replaced, panic there.
+    #[test]
+    fn an_admission_check_that_panics_is_quoted_escaped() {
+        let dir = TempDir::new("escaped-admission-panic");
+        let launch = git_root(dir.path());
+        let served = crate::rmcp_handler::CodeGraphHandler::serve_with_roots_and_auto_init(
+            Some(launch.clone()),
+            Some(launch.clone()),
+            None,
+            super::AutoInit {
+                policy: Some(super::AutoInitPolicy {
+                    launch_root: launch.clone(),
+                    wait: Duration::ZERO,
+                }),
+                initializer: std::sync::Arc::new(PanickingInstallCheck),
+            },
+        );
+        runtime().block_on(async {
+            let (client, server) = connect(served, ClientConfig::default()).await;
+            let (text, _) = call(client.peer(), "codegraph_status", json!({})).await;
+            assert_checks_failed_escaped(&text);
+            let _ = client.cancel().await;
+            let _ = server.await;
+        });
     }
 }
 

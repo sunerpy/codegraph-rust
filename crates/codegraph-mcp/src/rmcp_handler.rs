@@ -267,6 +267,13 @@ impl CodeGraphHandler {
         handler
     }
 
+    /// This session's automatic initialization, so a test can change what it
+    /// asks the system.
+    #[cfg(test)]
+    pub(crate) fn auto_init_session_mut(&mut self) -> Option<&mut Arc<AutoInitSession>> {
+        self.auto_init.as_mut()
+    }
+
     /// Test-only constructor with an explicit cwd (mirrors
     /// [`crate::McpServer::new_with_cwd`]) so the resolution candidates are
     /// exercised deterministically.
