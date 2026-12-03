@@ -11,14 +11,17 @@
 //! existed, including one that tracked a regular path later replaced by a
 //! link — so every current link is re-read until a full sync records it.
 //!
-//! The record also tells a sync which entries are links where a directory
-//! that lost its search bit refuses to look them up, so that a sync drops a
-//! path behind a link the scan cannot follow, as the scan does
-//! ([`behind_an_unfollowable_link`]). It is as old as the last full build:
-//! an entry it names that the directory now lists as anything but a link,
-//! such as a regular file that has taken a link's place, is no link.
+//! A sync whose stat of a stored path is refused, as one in a directory that
+//! lost its search bit is, removes the path's row when a full scan would
+//! admit no file there ([`scan_admits_no_file`]). Such a directory refuses a
+//! lookup of every entry in it but still lists them with the types the scan
+//! goes by, so the sync takes the types from the same listing, reading each
+//! directory once ([`ListingCache`]). Only where a directory cannot be
+//! listed does it tell a link by the record, which is as old as the last
+//! full build.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -88,22 +91,26 @@ pub fn record_followed_links(store: &Store, links: &[FollowedLink]) -> Result<()
     Ok(())
 }
 
-/// Whether a full scan passes `relative` by because a symlink on its path
-/// cannot be followed: the file is itself such a link, or a directory link
-/// above it leads to nothing the scan can list. Asked once a stat of
-/// `relative` failed for a reason other than its absence. The scan skips a
-/// file link it cannot stat and a directory link it cannot list, so a fresh
-/// index holds no row for such a path: it is gone, not unreadable. An entry
-/// counts as a link as the scan, which takes entry types from the listing,
-/// sees it: by its own `lstat`, or, when a directory above refuses that
-/// lookup too, by the record of the links the index was built through,
-/// unless the listing of its directory shows it as no link any more.
-pub(crate) fn behind_an_unfollowable_link(
+/// Whether a full scan admits no file at `relative`, a stored path whose
+/// stat failed for a reason other than its absence, as a stat in a directory
+/// that lost its search bit does. The scan takes each entry's type from its
+/// directory's listing: it descends into a directory, admits a regular file,
+/// follows a file link whose target it can stat and a directory link it can
+/// list, and passes by anything else. A path that runs through anything else
+/// on the way, ends at anything but a regular file, or names an entry its
+/// directory does not list has no row in a fresh index: it is gone, not
+/// unreadable. Each entry is told by its own `lstat`, or, where a directory
+/// above refuses that lookup too, by the listing of its directory, which
+/// such a directory still gives. Only where the directory cannot be listed,
+/// or gives the entry no type without the lookup it refuses, is the entry a
+/// link by the record of the links the index was built through; no scan can
+/// get past such a directory.
+pub(crate) fn scan_admits_no_file(
     project_root: &Path,
     store: &Store,
     relative: &str,
+    listings: &mut ListingCache,
 ) -> Result<bool> {
-    let recorded = recorded_links(store)?;
     let mut path = project_root.to_path_buf();
     let mut logical = String::new();
     let mut components = relative.split('/').peekable();
@@ -113,35 +120,87 @@ pub(crate) fn behind_an_unfollowable_link(
             logical.push('/');
         }
         logical.push_str(component);
+        let last = components.peek().is_none();
         let is_link = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata.file_type().is_symlink(),
-            Err(_) => recorded.contains_key(&logical) && !listed_as_no_link(&path),
+            Err(_) => match listings.listed(&path) {
+                Listed::Type(kind) if kind.is_symlink() => true,
+                Listed::Type(kind) if kind.is_dir() && !last => false,
+                Listed::Type(kind) if kind.is_file() && last => false,
+                Listed::Type(_) | Listed::Absent => return Ok(true),
+                Listed::Unknown => listings.recorded(store)?.contains_key(&logical),
+            },
         };
         // The file's own stat was refused already; a directory link is
         // followed only into a directory the scan can list.
-        if is_link && (components.peek().is_none() || fs::read_dir(&path).is_err()) {
+        if is_link && (last || fs::read_dir(&path).is_err()) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Whether the directory holding `path` lists it as an entry that is no
-/// symlink, by the type the listing gives, which is the type the scan takes.
-/// False when the directory cannot be listed, lists no such name, or cannot
-/// give the entry's type without the lookup the directory refused.
-fn listed_as_no_link(path: &Path) -> bool {
-    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
-        return false;
-    };
-    let Ok(entries) = fs::read_dir(directory) else {
-        return false;
-    };
-    entries
-        .filter_map(Result::ok)
-        .find(|entry| entry.file_name() == name)
-        .and_then(|entry| entry.file_type().ok())
-        .is_some_and(|kind| !kind.is_symlink())
+/// What one sync has read to judge the stored paths whose lookup a directory
+/// refuses: the listing of each directory it asked about, read once however
+/// many of the directory's entries it asks about, and the record of the
+/// links the index was built through, read once. Each sync makes its own and
+/// drops it at its end, so the next one reads them again.
+#[derive(Debug, Default)]
+pub(crate) struct ListingCache {
+    /// Each directory's entries by name, with the type its listing gives
+    /// (`None` when it gives none without a lookup); `None` for a directory
+    /// that cannot be listed whole.
+    listings: HashMap<PathBuf, Option<HashMap<OsString, Option<fs::FileType>>>>,
+    /// The record of followed links, once read.
+    recorded: Option<BTreeMap<String, (PathBuf, LinkKind)>>,
+}
+
+/// What the listing of an entry's directory says of the entry.
+#[derive(Debug)]
+enum Listed {
+    /// The directory lists the entry with this type.
+    Type(fs::FileType),
+    /// The directory lists no entry of that name.
+    Absent,
+    /// The directory cannot be listed, or gives the entry no type without
+    /// the lookup it refuses.
+    Unknown,
+}
+
+impl ListingCache {
+    /// What the listing of the directory holding `path` says of it.
+    fn listed(&mut self, path: &Path) -> Listed {
+        let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+            return Listed::Unknown;
+        };
+        let listing = self
+            .listings
+            .entry(directory.to_path_buf())
+            .or_insert_with(|| list(directory));
+        match listing.as_ref().map(|entries| entries.get(name)) {
+            None | Some(Some(None)) => Listed::Unknown,
+            Some(None) => Listed::Absent,
+            Some(Some(Some(kind))) => Listed::Type(*kind),
+        }
+    }
+
+    /// The record of the links the index was built through.
+    fn recorded(&mut self, store: &Store) -> Result<&BTreeMap<String, (PathBuf, LinkKind)>> {
+        Ok(match &mut self.recorded {
+            Some(recorded) => recorded,
+            slot => slot.insert(recorded_links(store)?),
+        })
+    }
+}
+
+/// Every entry of `directory` by name, with the type the listing gives;
+/// `None` when the directory cannot be listed whole.
+fn list(directory: &Path) -> Option<HashMap<OsString, Option<fs::FileType>>> {
+    fs::read_dir(directory)
+        .ok()?
+        .map(|entry| entry.map(|entry| (entry.file_name(), entry.file_type().ok())))
+        .collect::<std::io::Result<_>>()
+        .ok()
 }
 
 /// The record's links by logical path; none when it is missing or malformed.
@@ -276,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_is_listed_as_no_link_only_by_the_type_its_directory_gives() {
+    fn a_listing_gives_each_entry_its_type_and_is_read_once_a_sync() {
         struct Scratch(PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
@@ -294,21 +353,48 @@ mod tests {
         let dir = &scratch.0;
         fs::create_dir(dir).expect("create a scratch directory");
         fs::write(dir.join("file.ts"), "export {};\n").expect("write a file");
-        assert!(listed_as_no_link(&dir.join("file.ts")), "a regular file");
+        fs::write(dir.join("later.ts"), "export {};\n").expect("write a file");
+        fs::create_dir(dir.join("sub")).expect("create a directory");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("file.ts"), dir.join("link.ts"))
+            .expect("create a link");
+        let mut listings = ListingCache::default();
+        let mut listed = |name: &str| listings.listed(&dir.join(name));
         assert!(
-            !listed_as_no_link(&dir.join("absent.ts")),
+            matches!(listed("file.ts"), Listed::Type(kind) if kind.is_file()),
+            "a regular file"
+        );
+        assert!(
+            matches!(listed("sub"), Listed::Type(kind) if kind.is_dir()),
+            "a directory"
+        );
+        #[cfg(unix)]
+        assert!(
+            matches!(listed("link.ts"), Listed::Type(kind) if kind.is_symlink()),
+            "a symlink"
+        );
+        assert!(
+            matches!(listed("absent.ts"), Listed::Absent),
             "a name the directory does not list"
         );
         assert!(
-            !listed_as_no_link(&dir.join("missing").join("file.ts")),
+            matches!(listed("missing/file.ts"), Listed::Unknown),
             "a directory that cannot be listed"
         );
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(dir.join("file.ts"), dir.join("link.ts"))
-                .expect("create a link");
-            assert!(!listed_as_no_link(&dir.join("link.ts")), "a symlink");
-        }
+        // The directory was listed once, so an entry removed since is still
+        // listed; the next sync's listings read it again.
+        fs::remove_file(dir.join("later.ts")).expect("remove a file");
+        assert!(
+            matches!(listed("later.ts"), Listed::Type(kind) if kind.is_file()),
+            "an entry of the listing this sync read"
+        );
+        assert!(
+            matches!(
+                ListingCache::default().listed(&dir.join("later.ts")),
+                Listed::Absent
+            ),
+            "an entry a later listing no longer gives"
+        );
     }
 
     #[test]

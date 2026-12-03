@@ -222,14 +222,18 @@ link that loops, or `InvalidInput`, the refusal of an entry that is no regular
 file) gets no row, as a deleted file gets none. Any other failure is
 `SourceText::Unreadable`: the file is recorded with the error's kind and no
 content ([`data-model.md`](data-model.md#files)), and the rest of the project
-is indexed. The scan never reaches a path behind a symlink it cannot follow, a
-file link whose target cannot be looked up or a directory link that cannot be
-listed, so when a sync's stat of a stored path is refused it first walks the
-path for such a link and removes the row if it finds one. It tells a link by
-the entry's own `lstat` or, when a directory above refuses that lookup too, by
-the record of the links the last full build followed, unless the directory's
-listing, which the scan takes entry types from, shows the entry as no link, as
-it does for a regular file that has taken a recorded link's place.
+is indexed. The scan takes each entry's type from its directory's listing and
+admits a file only at a regular file reached through directories and links it
+can follow: it passes by a file link whose target cannot be looked up, a
+directory link that cannot be listed, and any entry that is neither a regular
+file nor a directory. When a sync's stat of a stored path is refused, as it is
+in a directory that lost its search bit, the sync first walks the path the
+same way and removes the row where the scan would admit no file. It tells each
+entry by the entry's own `lstat` or, when a directory above refuses that lookup
+too, by the directory's listing, which such a directory still gives; it lists
+each directory once a sync. Only where a directory cannot be listed, so that a
+full scan fails as well, does it tell a link by the record of the links the
+last full build followed.
 `probe_source_file` opens a file the way `read_source_file` does and closes it
 unread; it never opens a file over the size limit. A sync and the
 pending-change inventories ask it before they take an unchanged size and

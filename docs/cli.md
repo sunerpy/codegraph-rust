@@ -2121,7 +2121,11 @@ file once opened. Nor is a path through a link that indexing cannot follow,
 because a directory on the way to the link's target refuses the lookup or the
 linked directory cannot be listed. Indexing skips such a link as it skips a
 link to a missing target, so the files behind it get no row, and a `sync`
-removes the rows they had.
+removes the rows they had. A directory that lost its search bit refuses a
+lookup of every entry in it, but still lists them with their types, which
+indexing goes by, and so does a `sync` whose stat of a stored path in such a
+directory is refused: a regular file listed there keeps an error row, while a
+link, a FIFO or a name the directory no longer lists gets no row.
 
 ### An index whose last build did not finish
 

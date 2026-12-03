@@ -28,7 +28,7 @@ use codegraph_store::{
 use rayon::prelude::*;
 
 use crate::git_pending::{GitIndexCapture, PendingSource};
-use crate::link_state::{RehashUnder, behind_an_unfollowable_link, record_followed_links};
+use crate::link_state::{ListingCache, RehashUnder, record_followed_links, scan_admits_no_file};
 use crate::policy::WatchPolicy;
 
 /// Bounded wall-clock budget for acquiring the ONE outer exclusive lease a sync
@@ -929,6 +929,10 @@ fn sync_paths_with_store(
     let mut dependent_fallbacks = BTreeSet::new();
     let mut reindexed = HashSet::new();
     let mut changed_names = ChangedNames::default();
+    // The directory listings, and the record of followed links, this sync
+    // reads to judge a stored path whose lookup a directory refuses: each
+    // is read once a sync, however many of its paths the sync judges.
+    let mut listings = ListingCache::default();
     // Whether the synthesis stage may keep the steps whose inputs this sync
     // leaves alone (W9-00 row 27): the marker, read before any change
     // withdraws it as the lanes' markers are, says the stored edges are the
@@ -1115,6 +1119,7 @@ fn sync_paths_with_store(
             &relative,
             scope,
             rehash,
+            &mut listings,
             &mut outcome,
             &mut dependent_sites,
             &mut dependent_fallbacks,
@@ -1249,6 +1254,7 @@ fn sync_paths_with_store(
                 &file.path,
                 scope,
                 rehash,
+                &mut listings,
                 &mut outcome,
                 &mut dependent_sites,
                 &mut dependent_fallbacks,
@@ -1278,6 +1284,7 @@ fn sync_paths_with_store(
                 &path,
                 scope,
                 rehash,
+                &mut listings,
                 &mut outcome,
                 &mut dependent_sites,
                 &mut dependent_fallbacks,
@@ -2989,6 +2996,7 @@ fn sync_one(
     relative: &str,
     scope: &ProjectScope,
     rehash: &RehashUnder,
+    listings: &mut ListingCache,
     outcome: &mut SyncOutcome,
     dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
     dependent_fallbacks: &mut BTreeSet<String>,
@@ -3002,13 +3010,14 @@ fn sync_one(
     // A stat refused for a reason other than the path naming no regular file
     // (a directory on it lost its search permission) leaves a file that is
     // there but cannot be read: it is recorded so, as a failed read is below.
-    // The exception is a path behind a link the scan cannot follow: the scan
-    // passes such a link by as it does a link to a missing target, so a fresh
-    // index has no row for the path either.
+    // The exception is a path at which the scan admits no file, though the
+    // lookup that would tell is refused as well: one behind a link the scan
+    // cannot follow, or one its directory lists as no regular file or does
+    // not list. A fresh index has no row for such a path either.
     let stat = match (!force_absent).then(|| fs::metadata(&full)) {
         Some(Ok(metadata)) if metadata.is_file() => Some(Ok(metadata)),
         Some(Err(error)) if SourceText::of_failed_read(&error).is_some() => {
-            if behind_an_unfollowable_link(project_root, store, relative)? {
+            if scan_admits_no_file(project_root, store, relative, listings)? {
                 None
             } else {
                 Some(Err(error))
