@@ -1046,10 +1046,11 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 /// `/` after `file://` is read as the path it holds. On Windows a drive letter
 /// after an empty or `localhost` authority (`file:///C:/x`, or `file:///c%3A/x`
 /// as VS Code writes it) starts the path, a drive letter in the authority
-/// itself (`file://C:/x`) does too, and any other authority names a UNC share
-/// (`file://server/share/x` is `\\server\share\x`), which the root guard then
-/// refuses as a network path. Elsewhere the authority is dropped, as upstream
-/// does.
+/// itself (`file://C:/x`) does too, an authority of `.` or `?`, which would
+/// start a device or a verbatim path, names none, and any other authority
+/// names a UNC share (`file://server/share/x` is `\\server\share\x`), which the
+/// root guard then refuses as a network path. Elsewhere the authority is
+/// dropped, as upstream does.
 fn file_uri_to_path_on(uri: &str, windows: bool) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let Some(slash) = rest.find('/') else {
@@ -1064,6 +1065,10 @@ fn file_uri_to_path_on(uri: &str, windows: bool) -> Option<PathBuf> {
             return Some(PathBuf::from(format!("{authority}{decoded}")));
         }
         if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            // `\\.\` and `\\?\` would start a device or a verbatim path.
+            if authority == "." || authority == "?" {
+                return None;
+            }
             let share = decoded.replace('/', "\\");
             return Some(PathBuf::from(format!("\\\\{authority}{share}")));
         }
