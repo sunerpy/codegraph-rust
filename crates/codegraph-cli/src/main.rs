@@ -192,8 +192,13 @@ fn main() {
 fn cli_main() {
     // The browser viewer is not part of a release yet: refuse `ui` / `web`
     // (also as `help ui` or `ui --help`) before any startup work unless
-    // CODEGRAPH_UI=1 opts in.
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // CODEGRAPH_UI=1 opts in. The arguments are read as the OS gives them: a
+    // path argument may hold bytes that are not UTF-8, which `env::args`
+    // panics on, and the gate compares command names only.
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     if let Some(command) = viewer_gate::requested_viewer_command(&raw_args)
         && !viewer_gate::viewer_enabled()
     {

@@ -3,3 +3,5 @@
 //! are modules of a few targets instead of one binary each.
 
 mod mcp_auto_init;
+#[cfg(target_os = "linux")]
+mod non_utf8_args;
