@@ -1771,7 +1771,7 @@ fn definition_headings_escape_the_stored_path_a_qualified_name_holds() {
 }
 
 #[test]
-fn cli_errors_name_an_unreadable_file_escaped() {
+fn cli_names_an_unreadable_file_escaped() {
     if !permissions_bind() {
         return;
     }
