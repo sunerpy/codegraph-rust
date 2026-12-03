@@ -4766,6 +4766,17 @@ mod tests {
             notices.lock().unwrap()
         );
         watcher.ingest_event_for_tests("src/other.ts");
+        // Free the lock only once the loop holds the edit. A recovery attempt
+        // takes the pending batch when it starts, so if the lock is freed
+        // while one is under way, its retry commits that batch without the
+        // edit, and the edit is still pending after the commit awaited below.
+        assert!(
+            wait_until(|| watcher
+                .pending_files()
+                .iter()
+                .any(|file| file.path == "src/other.ts")),
+            "a paused watcher still collects changes"
+        );
 
         held.store(false, AtomicOrdering::SeqCst);
         let outcome = outcome_rx
