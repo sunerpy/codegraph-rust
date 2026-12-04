@@ -278,6 +278,37 @@ async fn reports_the_project_the_index_state_and_the_graph_counts() {
     );
 }
 
+/// The frameworks list reads the project's manifests under the project's own
+/// read limit (`indexing.max_file_size`), the one the index was built under:
+/// with the limit raised to 4 MiB, a 2 MiB `package.json` naming React is
+/// read, and React is listed.
+#[tokio::test]
+async fn detects_frameworks_from_a_manifest_under_the_projects_own_size_limit() {
+    let padding = "x".repeat(2 * 1024 * 1024);
+    let package = format!(
+        r#"{{"name":"big","description":"{padding}","dependencies":{{"react":"^18.0.0"}}}}"#
+    );
+    // No `.jsx` or `.tsx` file, so only the manifest can name React.
+    let project = Project::indexed(&[
+        ("package.json", &package),
+        ("src/app.ts", "export function app() { return 1; }\n"),
+    ]);
+    // The configuration lives in the index directory, so it is written once
+    // the index exists; the sync after it builds under the raised limit.
+    project.write(
+        ".codegraph/config.toml",
+        "[app]\nname = \"big\"\n\n[indexing]\nmax_file_size = 4194304\n",
+    );
+    project.index();
+    let body = project.viewer().json("/api/stats").await;
+    let frameworks = body["frameworks"].as_array().unwrap();
+    assert!(
+        frameworks.iter().any(|name| name == "react"),
+        "{}",
+        body["frameworks"]
+    );
+}
+
 #[tokio::test]
 async fn reports_a_blast_radius_scale_the_widest_symbol_in_the_index_reaches() {
     let project = fixture();
