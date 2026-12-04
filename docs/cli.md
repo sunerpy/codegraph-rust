@@ -2331,7 +2331,9 @@ the helpers.
   spill files, then renames them over `daemon.pid`. A directory at one of
   these names makes that write fail: at `.tmp` the daemon does not start, and
   at the other two it keeps running without updating its record. Remove it.
-- **Saved trails.** The viewer writes trails the same way; see
+- **Saved trails.** The viewer creates a trail's temp file exclusively under a
+  name with its pid and a random part, then renames it over the trail, so no
+  entry at a name it could predict makes a save fail; see
   [`ui.md`](ui.md#what-it-reads-and-what-it-writes).
 
 The database and its `-wal` and `-shm` files, `index.lock`, the state slots,

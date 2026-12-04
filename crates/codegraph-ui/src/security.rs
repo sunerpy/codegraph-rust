@@ -169,8 +169,17 @@ fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str>
     }
 }
 
-/// Percent-decode a URL path, rejecting what only ever shows up in an attack:
-/// malformed escapes, invalid UTF-8, C0 control bytes, DEL, and backslashes.
+/// A character no path the viewer serves may hold: a C0 control character (a
+/// NUL cuts a path short in some system calls), DEL, or a backslash, which no
+/// stored name holds and Windows reads as a separator.
+fn is_unusable_char(c: char) -> bool {
+    c <= '\u{1f}' || c == '\u{7f}' || c == '\\'
+}
+
+/// Percent-decode a RAW URL path, rejecting what only ever shows up in an
+/// attack: malformed escapes, invalid UTF-8, and the characters
+/// [`is_unusable_char`] names. A path handed to [`resolve_project_file`] has
+/// been decoded already and is never decoded again.
 pub fn decode_path(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -188,10 +197,7 @@ pub fn decode_path(raw: &str) -> Option<String> {
         }
     }
     let decoded = String::from_utf8(out).ok()?;
-    if decoded
-        .chars()
-        .any(|c| c <= '\u{1f}' || c == '\u{7f}' || c == '\\')
-    {
+    if decoded.chars().any(is_unusable_char) {
         return None;
     }
     Some(decoded)
@@ -324,24 +330,31 @@ fn existing_ancestor_within(path: &Path, real_root: &Path) -> bool {
 /// Resolve a project-relative source path to an absolute path that is safe to
 /// read and hand to the browser. The single read chokepoint for anything served
 /// out of the user's repository.
+///
+/// The path is taken as the index stores it, or as a request value the HTTP
+/// layer has decoded once, and is never decoded again (upstream `2afee00c`):
+/// a second decode refused `100%.ts` and read `a b.ts` for `a%20b.ts`. What
+/// the decode used to refuse on the way is refused here on the path as given
+/// ([`is_unusable_char`]), so a stored name with a control character is not
+/// served either.
 pub fn resolve_project_file(project_root: &Path, relative: &str) -> Result<PathBuf, PathRefusal> {
     if relative.trim().is_empty() {
         return Err(PathRefusal("No file path was given.".to_string()));
     }
-    let Some(decoded) = decode_path(relative) else {
+    if relative.chars().any(is_unusable_char) {
         return Err(PathRefusal(format!(
             "Refusing to read an unusable path: {relative}"
         )));
-    };
+    }
     validate_project_path(project_root)?;
-    if Path::new(&decoded).is_absolute() || decoded.starts_with('/') {
+    if Path::new(relative).is_absolute() || relative.starts_with('/') {
         return Err(PathRefusal(format!(
-            "Refusing to read an absolute path: {decoded}"
+            "Refusing to read an absolute path: {relative}"
         )));
     }
-    path_within_root(project_root, &decoded).ok_or_else(|| {
+    path_within_root(project_root, relative).ok_or_else(|| {
         PathRefusal(format!(
-            "Refusing to read a path outside the project: {decoded}"
+            "Refusing to read a path outside the project: {relative}"
         ))
     })
 }
@@ -424,7 +437,38 @@ mod tests {
         assert!(resolve_project_file(root, "").is_err());
         assert!(resolve_project_file(root, "../outside.rs").is_err());
         assert!(resolve_project_file(root, "/etc/passwd").is_err());
-        assert!(resolve_project_file(root, "a%00.rs").is_err());
+        // `a%00.rs` is a name like any other: the chokepoint decodes nothing
+        // (upstream `2afee00c`). A path that really holds a control
+        // character, DEL or a backslash is refused, however it got here.
+        assert!(resolve_project_file(root, "a%00.rs").is_ok());
+        for unusable in ["a\0.rs", "a\n.rs", "a\u{1f}.rs", "a\u{7f}.rs", "src\\a.rs"] {
+            assert!(
+                resolve_project_file(root, unusable).is_err(),
+                "{unusable:?}"
+            );
+        }
+    }
+
+    /// Upstream `2afee00c` (#2933): a project path is never decoded again,
+    /// so a `%` in a name is part of the name. Decoding it a second time
+    /// refused `100%.ts` and read `a b.ts` for `a%20b.ts`, and a literal
+    /// `%2f` stays in the name rather than becoming a separator.
+    #[test]
+    fn a_name_with_a_percent_sign_resolves_to_that_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let names = ["a%20b.ts", "a b.ts", "100%.ts", "..%2fsecret.txt"];
+        for name in names {
+            std::fs::write(src.join(name), format!("// {name}\n")).unwrap();
+        }
+        for name in names {
+            assert_eq!(
+                resolve_project_file(dir.path(), &format!("src/{name}")),
+                Ok(std::fs::canonicalize(src.join(name)).unwrap()),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(unix)]

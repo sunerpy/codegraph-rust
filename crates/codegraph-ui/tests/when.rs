@@ -208,3 +208,20 @@ export function caller{i:02}(flag: boolean) {{
         }
     }
 }
+
+/// A file whose stored name holds a control character is never read for its
+/// conditions: the read chokepoint refuses the name as given, the check it
+/// made while it still decoded paths. The same file under a plain name is
+/// labelled, so only the name keeps the conditions off.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_whose_name_holds_a_control_character_gives_no_condition() {
+    for (file, labelled) in [("src/app.ts", true), ("src/line\nfeed.ts", false)] {
+        let project = Project::indexed(&[(file, APP_TS)]);
+        let viewer = project.viewer();
+        let run = node(&viewer, "run").await;
+        let edge = &rail_edges(&run["outgoing"], "helper")[0];
+        let expected = labelled.then_some("!busy && ready");
+        assert_eq!(when_of(edge), expected, "{file:?}: {edge}");
+    }
+}

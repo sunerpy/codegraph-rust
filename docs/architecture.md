@@ -267,9 +267,11 @@ The callers are the index spill files, which are read back through the handle
 that wrote them instead of being opened again by path; `daemon.log`, which
 falls back to discarding the daemon's output; the default `diagnostics/`
 directory and the debug logs moved into it, which fall back to a temporary name
-in the project root; the daemon's temporary records `daemon.pid.<pid>.tmp`,
-`.bound` and `.reassert`; and the viewer's trail temp files. Every one is
-renamed or removed as the entry itself. The database and its sidecars,
+in the project root; and the daemon's temporary records `daemon.pid.<pid>.tmp`,
+`.bound` and `.reassert`. Every one is renamed or removed as the entry itself.
+The viewer's trail temp file is created exclusively under a name with the pid
+and a random part, `<slug>.json.<pid>.<random>.tmp`, so a name that is taken is
+passed over rather than removed. The database and its sidecars,
 `index.lock`, the state slots, `.gitignore`, the uninit tombstone and
 `writer.pid` keep their own no-follow handling. When `.codegraph` itself is a
 link, `IndexPaths::resolve` refuses it before any of these writes, including

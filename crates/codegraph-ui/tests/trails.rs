@@ -6,6 +6,7 @@
 mod support;
 
 use axum::http::StatusCode;
+use codegraph_ui::api::trails::MAX_TRAILS;
 use serde_json::{Value, json};
 use support::{Project, Viewer};
 
@@ -581,8 +582,10 @@ async fn never_creates_the_trails_directory_through_a_link_out_of_the_project() 
     assert_ne!(reply.status, StatusCode::OK, "{}", reply.text());
 }
 
-/// A link planted at the save's temp file name (`<id>.json.<pid>.tmp`) is
-/// neither written through nor renamed into place as the trail.
+/// A link planted at `<id>.json.<pid>.tmp`, the name a save's temp file had
+/// before it took a random part, is neither written through nor renamed into
+/// place as the trail. A link at a name the save does draw is passed over
+/// (`create_temp_file`'s unit test).
 #[cfg(unix)]
 async fn assert_save_never_follows_its_temp_file(dangling: bool) {
     let project = project();
@@ -653,4 +656,506 @@ async fn a_trail_file_linked_out_of_the_project_is_neither_listed_nor_read() {
         !body.to_string().contains("a note from outside"),
         "the linked file was read: {body}"
     );
+}
+
+/* ------------------------------------------------- format and temp files -- */
+
+/// A trail file is read only in the format this build writes (upstream
+/// `a565f215`): one that declares another `version` is skipped and counted,
+/// not guessed at. A trail without a `version` predates the field and reads
+/// as the current format.
+#[tokio::test]
+async fn a_trail_that_declares_another_format_version_is_skipped() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let trail = |version: &str, name: &str| {
+        format!(
+            r#"{{{version}"name":"{name}","hops":[{{"dir":"start","name":"read","qualifiedName":"read","kind":"function","file":"src/cache.ts"}}],"createdAt":"2026-01-01T00:00:00.000Z"}}"#
+        )
+    };
+    std::fs::write(
+        dir.join("current.json"),
+        trail(r#""version":1,"#, "Current"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("unversioned.json"), trail("", "Unversioned")).unwrap();
+    std::fs::write(dir.join("future.json"), trail(r#""version":2,"#, "Future")).unwrap();
+    let body = project.viewer().json("/api/trails").await;
+    let mut ids: Vec<&str> = body["trails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["current", "unversioned"], "{body:#}");
+    assert_eq!(body["skipped"], 1, "{body:#}");
+}
+
+/// A `<slug>.json` the list skips, here a trail in another format version, is
+/// not the save's to replace: a new trail whose name slugs the same takes the
+/// next free id and leaves that file as it was. Saving the name of a trail the
+/// list reads still replaces that trail.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_one_it_cannot_read() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let future = r#"{"version":2,"name":"Future tour","hops":[{"dir":"start","name":"read","qualifiedName":"read","kind":"function","file":"src/cache.ts"}],"createdAt":"2026-01-01T00:00:00.000Z"}"#;
+    std::fs::write(dir.join("tour.json"), future).unwrap();
+    let viewer = project.viewer();
+    let hops = walk(&viewer).await;
+    let reply = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["saved"], "tour-2", "{body:#}");
+    assert_eq!(body["replaced"], false, "{body:#}");
+    assert_eq!(
+        std::fs::read(dir.join("tour.json")).unwrap(),
+        future.as_bytes(),
+        "the trail in another format version was rewritten"
+    );
+
+    let again = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    let body = again.json();
+    assert_eq!(body["saved"], "tour-2", "{body:#}");
+    assert_eq!(body["replaced"], true, "{body:#}");
+    assert_eq!(
+        std::fs::read(dir.join("tour.json")).unwrap(),
+        future.as_bytes(),
+        "the trail in another format version was rewritten"
+    );
+}
+
+/// A trail file's text: a trail named `name`, with `note` and one hop.
+fn trail_text(name: &str, note: &str) -> String {
+    format!(
+        r#"{{"version":1,"name":"{name}","note":"{note}","hops":[{{"dir":"start","name":"read","qualifiedName":"read","kind":"function","file":"src/cache.ts"}}],"createdAt":"2026-01-01T00:00:00.000Z"}}"#
+    )
+}
+
+/// Readable trails `a000.json`, `a001.json`, …, as many as the list reads
+/// ([`MAX_TRAILS`]), so a trail file whose name sorts after theirs is not
+/// listed.
+fn plant_listed_trails(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for i in 0..MAX_TRAILS {
+        std::fs::write(
+            dir.join(format!("a{i:03}.json")),
+            trail_text(&format!("A {i:03}"), ""),
+        )
+        .unwrap();
+    }
+}
+
+/// Save a trail named "Tour", whose slug is `tour`, and return the body of
+/// the 200 reply.
+async fn save_tour(viewer: &Viewer) -> Value {
+    let hops = walk(viewer).await;
+    let reply = save(viewer, json!({ "name": "Tour", "hops": hops })).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    reply.json()
+}
+
+/// What a save answered, without the trail list it sends back.
+fn outcome(body: &Value) -> Value {
+    json!({ "saved": body["saved"], "replaced": body["replaced"], "skipped": body["skipped"] })
+}
+
+/// A link at `<slug>.json`, here to a trail beside it, is skipped by the list
+/// and left alone by a save: the new trail takes `<slug>-2`.
+#[cfg(unix)]
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_a_link_at_its_slug() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = trail_text("Real", "");
+    std::fs::write(dir.join("real.json"), &real).unwrap();
+    std::os::unix::fs::symlink("real.json", dir.join("tour.json")).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    let link = dir.join("tour.json");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link at tour.json was replaced"
+    );
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("real.json")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("real.json")).unwrap(),
+        real
+    );
+}
+
+/// A directory at `<slug>.json` is left alone: the new trail takes
+/// `<slug>-2`.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_a_directory_at_its_slug() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(dir.join("tour.json")).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert!(
+        dir.join("tour.json").is_dir(),
+        "the directory at tour.json was replaced"
+    );
+}
+
+/// A `<slug>.json` over 64 KiB, too big to be a trail, is skipped by the list
+/// and left alone by a save.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_one_too_big_to_list() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = trail_text("Other", &"x".repeat(70_000));
+    std::fs::write(dir.join("tour.json"), &big).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour.json")).unwrap(),
+        big,
+        "the file too big to list was rewritten"
+    );
+}
+
+/// The list stops after [`MAX_TRAILS`] trails in file name order. A trail of
+/// another name at `<slug>.json` past them is not listed, and a save leaves it
+/// alone.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_one_past_the_lists_limit() {
+    let project = project();
+    let dir = trails_dir(&project);
+    plant_listed_trails(&dir);
+    let other = trail_text("Other", "past the list");
+    std::fs::write(dir.join("tour.json"), &other).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["bounded"], true, "{}", outcome(&body));
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour.json")).unwrap(),
+        other,
+        "the trail past the list was rewritten"
+    );
+}
+
+/// A trail of the name saved is the one a save replaces also when the list
+/// does not reach it: `tour.json`, named "Tour", sorts after the
+/// [`MAX_TRAILS`] trails the list reads. Saving "Tour" twice replaces it both
+/// times and keeps its creation time, rather than adding a file the list
+/// never shows.
+#[tokio::test]
+async fn replaces_a_trail_of_the_same_name_past_the_lists_limit() {
+    let project = project();
+    let dir = trails_dir(&project);
+    plant_listed_trails(&dir);
+    std::fs::write(dir.join("tour.json"), trail_text("Tour", "past the list")).unwrap();
+    let viewer = project.viewer();
+    for n in 1..=2 {
+        let body = save_tour(&viewer).await;
+        assert_eq!(body["saved"], "tour", "save {n}: {}", outcome(&body));
+        assert_eq!(body["replaced"], true, "save {n}: {}", outcome(&body));
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("tour.json")).unwrap()).unwrap();
+        assert_eq!(raw["name"], "Tour", "save {n}");
+        assert_eq!(raw["createdAt"], "2026-01-01T00:00:00.000Z", "save {n}");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            MAX_TRAILS + 1,
+            "save {n} added a file"
+        );
+    }
+}
+
+/// A trail the list reads under the name saved is replaced where it is, also
+/// when an id the save tries before it is free again: "Tour" is at `tour-2`,
+/// as a save leaves it while `tour.json` holds another trail, and that trail
+/// is then deleted. Saving "Tour" replaces `tour-2` and keeps its creation
+/// time, rather than writing a second "Tour" at `tour`.
+#[tokio::test]
+async fn replaces_a_trail_of_the_same_name_past_its_slug_once_the_slug_is_free() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tour.json"), trail_text("Other", "")).unwrap();
+    std::fs::write(dir.join("tour-2.json"), trail_text("Tour", "")).unwrap();
+    let viewer = project.viewer();
+    let deleted = viewer.write("DELETE", "/api/trails/tour", None).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    let body = save_tour(&viewer).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert_eq!(body["replaced"], true, "{}", outcome(&body));
+    let raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("tour-2.json")).unwrap()).unwrap();
+    assert_eq!(raw["createdAt"], "2026-01-01T00:00:00.000Z");
+    assert_eq!(
+        raw["hops"].as_array().unwrap().len(),
+        3,
+        "tour-2 was not rewritten"
+    );
+    assert!(
+        !dir.join("tour.json").exists(),
+        "a second \"Tour\" was written at tour"
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+/// The same where the trail's id is not one the save tries at all: a trail
+/// named "Tour" in `custom.json`, a file renamed by hand. Saving "Tour"
+/// replaces it there and writes nothing at `tour`.
+#[tokio::test]
+async fn replaces_a_trail_of_the_same_name_at_an_id_its_name_does_not_slug_to() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("custom.json"), trail_text("Tour", "")).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "custom", "{}", outcome(&body));
+    assert_eq!(body["replaced"], true, "{}", outcome(&body));
+    let raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("custom.json")).unwrap()).unwrap();
+    assert_eq!(raw["createdAt"], "2026-01-01T00:00:00.000Z");
+    assert_eq!(
+        raw["hops"].as_array().unwrap().len(),
+        3,
+        "custom was not rewritten"
+    );
+    assert!(
+        !dir.join("tour.json").exists(),
+        "a second \"Tour\" was written at tour"
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+/// A trail of the name saved that the list cannot read is not one a save
+/// replaces: the save reads `<id>.json` as the list does. Here `tour.json` is
+/// a trail named "Tour" in another format version, `tour-2.json` one over 64
+/// KiB, and on Unix `tour-3.json` a link to one outside the project. The new
+/// trail takes the next id and each of them is left as it was.
+#[tokio::test]
+async fn never_replaces_a_trail_of_the_same_name_that_the_list_cannot_read() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let future = trail_text("Tour", "").replace(r#""version":1"#, r#""version":2"#);
+    let big = trail_text("Tour", &"x".repeat(70_000));
+    std::fs::write(dir.join("tour.json"), &future).unwrap();
+    std::fs::write(dir.join("tour-2.json"), &big).unwrap();
+    #[cfg(unix)]
+    let outside = {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("tour.json"), trail_text("Tour", "out")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("tour.json"), dir.join("tour-3.json"))
+            .unwrap();
+        outside
+    };
+    let body = save_tour(&project.viewer()).await;
+    let next = if cfg!(unix) { "tour-4" } else { "tour-3" };
+    assert_eq!(body["saved"], next, "{}", outcome(&body));
+    assert_eq!(body["replaced"], false, "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour.json")).unwrap(),
+        future
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour-2.json")).unwrap(),
+        big
+    );
+    #[cfg(unix)]
+    {
+        assert!(
+            std::fs::symlink_metadata(dir.join("tour-3.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link at tour-3.json was replaced"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("tour.json")).unwrap(),
+            trail_text("Tour", "out")
+        );
+    }
+}
+
+/// A name that differs from `<slug>.json` only in case is the same entry on
+/// a volume that ignores case (macOS's and Windows's by default), where a new
+/// trail written at `<slug>.json` would replace it. `Tour.json` is no trail
+/// id and the list skips it; on every platform a save leaves it alone and
+/// takes `tour-2`.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_its_slug_capitalised() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = trail_text("Other", "");
+    std::fs::write(dir.join("Tour.json"), &other).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert_eq!(body["replaced"], false, "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("Tour.json")).unwrap(),
+        other,
+        "Tour.json was rewritten"
+    );
+}
+
+/// The same for `tour.JSON`, which the list does not count at all, here a
+/// trail of the very name saved: a name in another case only holds the id,
+/// and a save neither takes nor replaces it.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_its_slug_with_the_suffix_in_capitals() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tour = trail_text("Tour", "");
+    std::fs::write(dir.join("tour.JSON"), &tour).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert_eq!(body["replaced"], false, "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour.JSON")).unwrap(),
+        tour,
+        "tour.JSON was rewritten"
+    );
+}
+
+/// An entry whose name is not UTF-8 (Linux; macOS refuses to create one) is
+/// not the entry any `<id>.json` names, so it holds no id and a save goes on
+/// beside it. Here `tour\xff.json`, which a reading that dropped the byte
+/// would take for `tour.json`: the new trail takes `tour`, and the entry is
+/// left as it was.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn saves_beside_an_entry_whose_name_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"tour\xff.json");
+    let other = trail_text("Other", "");
+    std::fs::write(dir.join(name), &other).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour", "{}", outcome(&body));
+    assert_eq!(body["replaced"], false, "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read(dir.join(name)).unwrap(),
+        other.as_bytes(),
+        "the entry whose name is not UTF-8 was rewritten"
+    );
+}
+
+/// Puts a directory's mode back when dropped, so the project's temp dir can
+/// be removed whatever the test found.
+#[cfg(unix)]
+struct RestoreMode {
+    path: std::path::PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
+/// A trails directory the viewer may write in but not list (mode 0300) hides
+/// which ids its entries hold, so a save is refused (HTTP 403, `refused`) and
+/// writes nothing rather than take an id one of them may hold: here
+/// `tour.json`, a trail of another name.
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_a_save_when_the_trails_directory_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = trail_text("Other", "");
+    std::fs::write(dir.join("tour.json"), &other).unwrap();
+    let viewer = project.viewer();
+    let hops = walk(&viewer).await;
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+    let restore = RestoreMode {
+        path: dir.clone(),
+        mode,
+    };
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::read_dir(&dir).is_ok() {
+        // Running as root: the mode does not stop the listing, nothing to prove.
+        eprintln!("skipped: a mode 0300 directory can still be listed (running as root)");
+        return;
+    }
+    let reply = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
+    drop(restore);
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    assert_eq!(reply.json()["code"], "refused", "{}", reply.text());
+    assert!(
+        reply.json()["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Saved trails could not be written"),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour.json")).unwrap(),
+        other,
+        "the trail of another name was rewritten"
+    );
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["tour.json"], "the refused save left a file behind");
+}
+
+/// The save's temp file is named with a random suffix and created
+/// exclusively, so an entry the repository holds at a name the save could
+/// predict (`<id>.json.<pid>.tmp`, the temp name before) cannot make it fail:
+/// here a directory, which can be neither written nor removed as a file.
+#[tokio::test]
+async fn saves_although_a_directory_holds_the_predictable_temp_file_name() {
+    let project = project();
+    let dir = trails_dir(&project);
+    let planted = dir.join(format!("tour.json.{}.tmp", std::process::id()));
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(planted.join("keep"), "KEEP\n").unwrap();
+    let viewer = project.viewer();
+    let hops = walk(&viewer).await;
+    let reply = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let saved = dir.join("tour.json");
+    assert!(
+        std::fs::symlink_metadata(&saved).unwrap().is_file(),
+        "the saved trail is not a regular file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(planted.join("keep")).unwrap(),
+        "KEEP\n",
+        "the planted directory was touched"
+    );
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    let mut expected = vec![
+        planted.file_name().unwrap().to_string_lossy().into_owned(),
+        "tour.json".to_string(),
+    ];
+    expected.sort();
+    assert_eq!(left, expected, "no temp file is left behind");
 }

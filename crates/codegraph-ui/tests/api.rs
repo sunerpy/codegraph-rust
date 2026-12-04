@@ -278,6 +278,37 @@ async fn reports_the_project_the_index_state_and_the_graph_counts() {
     );
 }
 
+/// The frameworks list reads the project's manifests under the project's own
+/// read limit (`indexing.max_file_size`), the one the index was built under:
+/// with the limit raised to 4 MiB, a 2 MiB `package.json` naming React is
+/// read, and React is listed.
+#[tokio::test]
+async fn detects_frameworks_from_a_manifest_under_the_projects_own_size_limit() {
+    let padding = "x".repeat(2 * 1024 * 1024);
+    let package = format!(
+        r#"{{"name":"big","description":"{padding}","dependencies":{{"react":"^18.0.0"}}}}"#
+    );
+    // No `.jsx` or `.tsx` file, so only the manifest can name React.
+    let project = Project::indexed(&[
+        ("package.json", &package),
+        ("src/app.ts", "export function app() { return 1; }\n"),
+    ]);
+    // The configuration lives in the index directory, so it is written once
+    // the index exists; the sync after it builds under the raised limit.
+    project.write(
+        ".codegraph/config.toml",
+        "[app]\nname = \"big\"\n\n[indexing]\nmax_file_size = 4194304\n",
+    );
+    project.index();
+    let body = project.viewer().json("/api/stats").await;
+    let frameworks = body["frameworks"].as_array().unwrap();
+    assert!(
+        frameworks.iter().any(|name| name == "react"),
+        "{}",
+        body["frameworks"]
+    );
+}
+
 #[tokio::test]
 async fn reports_a_blast_radius_scale_the_widest_symbol_in_the_index_reaches() {
     let project = fixture();
@@ -1103,6 +1134,81 @@ async fn refuses_a_nul_byte_in_the_path() {
         ))
         .await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.json()["code"], "refused");
+}
+
+/// Upstream `2afee00c` (#2933): a file whose name holds a `%` opens as
+/// itself, by query and by path. A request path is decoded once, by the URL,
+/// and never again: decoding it a second time refused `100%.ts` and read
+/// `a b.ts` for `a%20b.ts`, which then showed as changed on disk, no lines.
+#[tokio::test]
+async fn serves_a_file_whose_name_holds_a_percent_sign_as_itself() {
+    let files = [
+        (
+            "src/a%20b.ts",
+            "export function percentNamed() { return \"A\"; }",
+        ),
+        (
+            "src/a b.ts",
+            "export function spaceNamed() { return \"B\"; }",
+        ),
+        (
+            "src/100%.ts",
+            "export function hundredPercent() { return \"C\"; }",
+        ),
+    ];
+    let texts: Vec<String> = files.iter().map(|(_, text)| format!("{text}\n")).collect();
+    let written: Vec<(&str, &str)> = files
+        .iter()
+        .zip(&texts)
+        .map(|((name, _), text)| (*name, text.as_str()))
+        .collect();
+    let project = Project::indexed(&written);
+    let viewer = project.viewer();
+    for (name, text) in files {
+        let source = viewer
+            .get(&format!("/api/source?file={}", encode(name)))
+            .await;
+        assert_eq!(source.status, StatusCode::OK, "{name}: {}", source.text());
+        let body = source.json();
+        assert_eq!(body["file"], name, "{body}");
+        assert_eq!(body["drift"], false, "{name}: {body}");
+        assert_eq!(body["lines"], serde_json::json!([text]), "{name}: {body}");
+
+        let path: Vec<String> = name.split('/').map(encode).collect();
+        let view = viewer.get(&format!("/api/file/{}", path.join("/"))).await;
+        assert_eq!(view.status, StatusCode::OK, "{name}: {}", view.text());
+        let view = view.json();
+        assert_eq!(view["file"]["path"], name, "{view}");
+        assert_eq!(view["drift"], false, "{name}: {view}");
+
+        // The file-code view takes its path the same way.
+        let code = viewer
+            .get(&format!("/api/filecode/{}", path.join("/")))
+            .await;
+        assert_eq!(code.status, StatusCode::OK, "{name}: {}", code.text());
+        let code = code.json();
+        assert_eq!(code["file"]["path"], name, "{code}");
+        assert_eq!(code["drift"], false, "{name}: {code}");
+        assert_eq!(code["file"]["totalLines"], 1, "{name}: {code}");
+    }
+}
+
+/// A stored name that holds a control character is refused at the read
+/// chokepoint, as it was while the chokepoint decoded paths: the check that
+/// came with the decoding stays on the name as given.
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_to_serve_a_file_whose_stored_name_holds_a_control_character() {
+    let project =
+        Project::indexed(&[("src/line\nfeed.ts", "export function fed() { return 1; }\n")]);
+    let viewer = project.viewer();
+    // In the index, so only the refusal keeps its source out.
+    viewer.id_of("fed", Some("function")).await;
+    let reply = viewer
+        .get(&format!("/api/source?file={}", encode("src/line\nfeed.ts")))
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
     assert_eq!(reply.json()["code"], "refused");
 }
 
