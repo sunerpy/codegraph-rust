@@ -69,16 +69,21 @@ that trail and keeps its creation time. Any other save tries `<slug>.json`,
 `<slug>-2.json`, … in turn and writes a new trail at the first that no entry in
 the directory holds, unless it first meets a trail of its name that the list
 did not reach (one past the 200), read as the list reads one: that trail it
-replaces in the same way. A name that matches one of these once both are
-lowercased, or once both are uppercased (`Tour.json`, `tour.JSON`), holds it as
-well, since a volume that ignores case (macOS's and Windows's by default) may
-make it the same entry, and is never replaced. So a save never writes over an
-entry the list skips. If the trails directory exists but cannot be listed, a
-save that is not under a listed trail's name is refused before it writes
-anything. A hop is stored by what it is (qualified name, kind, file) with its
-node id only as a fast path, and every hop is re-resolved when the list is read:
-`ok`, `moved`, `ambiguous` (a labelled best guess) or `missing`. `--read-only`
-refuses saving and deleting with HTTP 403 and still lists what is there.
+replaces in the same way. An entry whose name is one of these once lowercased,
+once uppercased and then lowercased, or once lowercased, uppercased and
+lowercased again (`Tour.json`, `tour.JSON`, `ſ.json` for `s`, `ẞ.json` for
+`ss`), holds that id as well: a new trail does not take it, and a save does not
+replace such an entry. The three readings are chosen for APFS and NTFS, the
+volumes macOS and Windows format by default: both ignore case, so there such a
+name may be the entry `<id>.json` names, which a new trail saved at that id
+would replace. A volume that compares names by other rules may take a name none
+of the readings matches for `<id>.json`. If the trails directory exists but
+cannot be listed, a save that is not under a listed trail's name is refused
+before it writes anything. A hop is stored by what it is (qualified name, kind,
+file) with its node id only as a fast path, and every hop is re-resolved when
+the list is read: `ok`, `moved`, `ambiguous` (a labelled best guess) or
+`missing`. `--read-only` refuses saving and deleting with HTTP 403 and still
+lists what is there.
 
 ## Boundary
 
@@ -363,9 +368,10 @@ Rust graph holds different facts, the viewer shows what this index holds:
   creates it with mode `0600`.
 - A new saved trail takes an id that no entry in the trails directory holds,
   an entry the list skips included (another `version`, a file that does not
-  parse, a link, a name that differs only in case). Upstream's save
-  (`a565f215`) avoids only the ids of the trails it lists, so a new trail whose
-  name slugs the same writes over such a file.
+  parse, a link, a name that one of the
+  [three case readings](#what-it-reads-and-what-it-writes) makes `<id>.json`).
+  Upstream's save (`a565f215`) avoids only the ids of the trails it lists, so a
+  new trail whose name slugs the same writes over such a file.
 - A save under the name of a trail past the 200 the list reads, met at one of
   the ids the save tries, replaces that trail and keeps its creation time.
   Upstream does not see that trail: its save writes a new one, over that trail
