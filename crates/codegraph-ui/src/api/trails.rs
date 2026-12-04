@@ -976,6 +976,119 @@ mod tests {
         }
     }
 
+    /// Each save draws its own temp name: the target's name, the pid, then
+    /// 16 hex digits that differ from one name to the next.
+    #[test]
+    fn a_temp_name_carries_the_pid_and_a_random_part() {
+        let target = Path::new("trails").join("tour.json");
+        let prefix = format!("tour.json.{}.", std::process::id());
+        let names: Vec<String> = (0..2)
+            .map(|_| {
+                let name = temp_name(&target);
+                assert_eq!(name.parent(), target.parent());
+                name.file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect();
+        for name in &names {
+            let random = name
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".tmp"))
+                .unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                random.len() == 16 && random.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{name}"
+            );
+        }
+        assert_ne!(names[0], names[1]);
+    }
+
+    /// What a save may find at a temp name it drew: a file another save
+    /// holds, and on Unix a directory, a link and a dangling link the
+    /// repository put there.
+    fn taken_names(dir: &Path) -> Vec<PathBuf> {
+        let file = dir.join("file.tmp");
+        std::fs::write(&file, "OTHER\n").unwrap();
+        #[cfg(unix)]
+        {
+            let directory = dir.join("directory.tmp");
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(dir.join("sentinel"), "SENTINEL\n").unwrap();
+            let link = dir.join("link.tmp");
+            std::os::unix::fs::symlink(dir.join("sentinel"), &link).unwrap();
+            let dangling = dir.join("dangling.tmp");
+            std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+            vec![file, directory, link, dangling]
+        }
+        #[cfg(not(unix))]
+        {
+            let more: Vec<PathBuf> = (1..4)
+                .map(|n| {
+                    let path = dir.join(format!("file{n}.tmp"));
+                    std::fs::write(&path, "OTHER\n").unwrap();
+                    path
+                })
+                .collect();
+            std::iter::once(file).chain(more).collect()
+        }
+    }
+
+    /// Every entry [`taken_names`] planted is as it was.
+    fn assert_untouched(dir: &Path) {
+        assert_eq!(
+            std::fs::read_to_string(dir.join("file.tmp")).unwrap(),
+            "OTHER\n"
+        );
+        #[cfg(unix)]
+        {
+            assert!(dir.join("directory.tmp").is_dir());
+            assert_eq!(
+                std::fs::read_link(dir.join("link.tmp")).unwrap(),
+                dir.join("sentinel")
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("sentinel")).unwrap(),
+                "SENTINEL\n"
+            );
+            assert_eq!(
+                std::fs::read_link(dir.join("dangling.tmp")).unwrap(),
+                dir.join("missing")
+            );
+            assert!(
+                !dir.join("missing").exists(),
+                "the dangling link was followed"
+            );
+        }
+    }
+
+    /// A taken name is passed over and left as it is, three times over;
+    /// the fourth name the save draws is its last.
+    #[test]
+    fn a_taken_temp_name_is_passed_over_three_times_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = taken_names(dir.path());
+        assert_eq!(taken.len(), 4);
+        let free = dir.path().join("free.tmp");
+
+        let mut names = taken[..3].iter().cloned().chain([free.clone()]);
+        let (temp, file) = create_temp_file(|| names.next().expect("asked for a fifth name"))
+            .expect("the fourth name is free");
+        drop(file);
+        assert_eq!(temp, free);
+        let created = std::fs::symlink_metadata(&free).unwrap();
+        assert!(created.is_file() && created.len() == 0);
+        assert_untouched(dir.path());
+
+        let mut names = taken.iter().cloned().chain([dir.path().join("never.tmp")]);
+        let err = create_temp_file(|| names.next().expect("asked for a sixth name"))
+            .expect_err("four taken names are the end of it");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            !dir.path().join("never.tmp").exists(),
+            "a fifth name was tried"
+        );
+        assert_untouched(dir.path());
+    }
+
     #[test]
     fn unique_ids_step_aside_for_other_names_only() {
         let taken: HashSet<String> = ["tour".to_string(), "tour-2".to_string()]
