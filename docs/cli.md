@@ -109,10 +109,14 @@ see a change:
   going makes the theme's unchanged JSON templates source or not;
 - git is missing or does not answer within 10 seconds.
 
-The fast path misses one change the full inventory reports: a file git ignores but
+The fast path misses a change the full inventory reports: a file git ignores but
 the scan keeps, such as one under a nested `.gitignore`, deleted after it was
 indexed. Git lists an ignored path only while it exists, so `status` does not
-report the deletion; the next `sync` still removes the file from the index.
+report the deletion; the next `sync` still removes the file from the index. It
+also misses a file that can no longer be read while its size and modification
+time stay the same, when git does not list the file (see
+[Source files the index cannot read](#source-files-the-index-cannot-read)); the
+next `sync` still finds it.
 
 Git runs without optional locks, so `status` never rewrites `.git/index`.
 

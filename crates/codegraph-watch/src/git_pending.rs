@@ -39,10 +39,14 @@
 //!   a marker's coming or going makes the theme's unchanged JSON templates
 //!   source or not (W4-LIQ-01).
 //!
-//! One change gets past it: git lists an ignored path only while it exists,
+//! Two changes get past it. Git lists an ignored path only while it exists,
 //! so a file git ignores but the scan keeps (one under a nested `.gitignore`,
 //! say), deleted after it was indexed, is no candidate, and the fast path does
-//! not report it removed. The next sync still removes it.
+//! not report it removed. The next sync still removes it. And a file that
+//! became unreadable with its size and modification time unchanged is a
+//! candidate only when git lists its mode change, which git misses under
+//! `core.trustctime=false` and can miss within the second of the change time
+//! it recorded for the file. The next sync still records it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
