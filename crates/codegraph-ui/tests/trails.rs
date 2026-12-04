@@ -692,6 +692,42 @@ async fn a_trail_that_declares_another_format_version_is_skipped() {
     assert_eq!(body["skipped"], 1, "{body:#}");
 }
 
+/// A `<slug>.json` the list skips, here a trail in another format version, is
+/// not the save's to replace: a new trail whose name slugs the same takes the
+/// next free id and leaves that file as it was. Saving the name of a trail the
+/// list reads still replaces that trail.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_one_it_cannot_read() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let future = r#"{"version":2,"name":"Future tour","hops":[{"dir":"start","name":"read","qualifiedName":"read","kind":"function","file":"src/cache.ts"}],"createdAt":"2026-01-01T00:00:00.000Z"}"#;
+    std::fs::write(dir.join("tour.json"), future).unwrap();
+    let viewer = project.viewer();
+    let hops = walk(&viewer).await;
+    let reply = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let body = reply.json();
+    assert_eq!(body["saved"], "tour-2", "{body:#}");
+    assert_eq!(body["replaced"], false, "{body:#}");
+    assert_eq!(
+        std::fs::read(dir.join("tour.json")).unwrap(),
+        future.as_bytes(),
+        "the trail in another format version was rewritten"
+    );
+
+    let again = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    let body = again.json();
+    assert_eq!(body["saved"], "tour-2", "{body:#}");
+    assert_eq!(body["replaced"], true, "{body:#}");
+    assert_eq!(
+        std::fs::read(dir.join("tour.json")).unwrap(),
+        future.as_bytes(),
+        "the trail in another format version was rewritten"
+    );
+}
+
 /// The save's temp file is named with a random suffix and created
 /// exclusively, so an entry the repository holds at a name the save could
 /// predict (`<id>.json.<pid>.tmp`, the temp name before) cannot make it fail:
