@@ -106,8 +106,13 @@ fn route(endpoint: &str, file: &str) -> String {
     format!("/api/{endpoint}/{}", segments.join("/"))
 }
 
-/// An answer about one file with the record's `fields` set aside.
+/// An answer about one file with its `timing` and the record's `fields` set
+/// aside: how long a request took differs between any two of them.
 fn without(mut answer: Value, fields: &[&str]) -> Value {
+    answer
+        .as_object_mut()
+        .expect("an answer object")
+        .remove("timing");
     let file = answer["file"].as_object_mut().expect("a file record");
     for field in fields {
         file.remove(*field);
