@@ -1071,9 +1071,9 @@ impl Drop for RestoreMode {
 }
 
 /// A trails directory the viewer may write in but not list (mode 0300) hides
-/// which ids its entries hold, so a save is refused and writes nothing rather
-/// than take an id one of them may hold: here `tour.json`, a trail of another
-/// name.
+/// which ids its entries hold, so a save is refused (HTTP 403, `refused`) and
+/// writes nothing rather than take an id one of them may hold: here
+/// `tour.json`, a trail of another name.
 #[cfg(unix)]
 #[tokio::test]
 async fn refuses_a_save_when_the_trails_directory_cannot_be_listed() {
@@ -1099,7 +1099,8 @@ async fn refuses_a_save_when_the_trails_directory_cannot_be_listed() {
     }
     let reply = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
     drop(restore);
-    assert_ne!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    assert_eq!(reply.json()["code"], "refused", "{}", reply.text());
     assert!(
         reply.json()["error"]
             .as_str()
