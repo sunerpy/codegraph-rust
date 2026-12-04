@@ -911,8 +911,11 @@ stored path, which always uses `/`:
 | `tests/`                        | everything under any `tests/` folder: `tests/a.py`, `other/tests/b/c.md` | `tests.py`, `contests/a.py`                   |
 
 `*` and `?` stay inside one folder, and so does a class that leaves out its
-members, `[!a]` or `[^a]`: none of them matches a `/`. `**` crosses any number
-of folders, none included. A name that starts with a dot is matched like any
+members, `[!a]` or `[^a]`: none of them matches a `/`. A class such as `[ab]`
+matches a `/` only when it names one, as `[/]` or the range `[.-0]` does. A
+`**` that is a whole folder name, as in `tests/**/*.py` or `tests/**`, crosses
+any number of folders, none included; one beside other characters, as in
+`tests/**.py`, is a `*`. A name that starts with a dot is matched like any
 other, and upper and lower case differ. `?` and a class such as `[abc]` or
 `[!a]` match one byte, not one character, so they are reliable for ASCII names
 only: `src/?.ts` does not match `src/é.ts`, whose `é` takes two bytes in UTF-8,
@@ -930,8 +933,11 @@ SvelteKit names a route, `[*]` matches a `*` or the name `[*]` and no other
 name in brackets, such as a Next.js route folder `[id]`, and a stored path is
 its own filter. Each reading covers the whole glob: `[ab]{c,d}` matches `ac`
 and the name `[ab]{c,d}`, but not `[ab]c`. A glob with a `{` or a `}` that has
-no pair, an inverted range such as `[z-a]`, or braces nested more than 200
-deep has the literal reading only. A `[` that no `]` closes is literal.
+no pair, an inverted range such as `[z-a]`, or braces nested too deeply to
+compile has the literal reading only. Braces nested more than 200 deep are
+never compiled as glob syntax; when every level holds a comma or more than the
+next pair of braces, as in `{a,{b,{c,…}}}`, they stop compiling at about 124
+levels. A `[` that no `]` closes is literal.
 
 A `\` reads as `/`, as Windows writes a path, so `tests\*.py` is `tests/*.py`
 on every platform. The glob therefore has no escape character; `[*]` matches a

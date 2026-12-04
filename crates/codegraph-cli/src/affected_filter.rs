@@ -11,12 +11,13 @@
 //! - A leading `/` or `./` anchors it at the project root.
 //! - A trailing `/` (`tests/`) takes everything under that folder.
 //!
-//! `*` and `?` stay inside one folder, `**` crosses any number of folders, none
-//! included, and a name that starts with a dot is matched like any other. A
-//! `\` reads as `/`, the Windows separator, so `tests\*.py` is `tests/*.py` on
-//! every platform: a stored path never holds a `\`, and the glob has no escape
-//! character (`[*]` matches a literal `*`). A `[` that no `]` closes is
-//! literal.
+//! `*` and `?` stay inside one folder. A `**` that is a whole folder name
+//! crosses any number of folders, none included, and one beside other
+//! characters, as in `tests/**.py`, is a `*`. A name that starts with a dot is
+//! matched like any other. A `\` reads as `/`, the Windows separator, so
+//! `tests\*.py` is `tests/*.py` on every platform: a stored path never holds a
+//! `\`, and the glob has no escape character (`[*]` matches a literal `*`). A
+//! `[` that no `]` closes is literal.
 //!
 //! Brackets and braces are read two ways, and a file matches when either
 //! reading does: as glob syntax, `[abc]` a class, `[!abc]` or `[^abc]` one of
@@ -28,9 +29,9 @@
 //! after a `[` or `{` that nothing closes. So `src/routes/[slug]/` names
 //! SvelteKit's `[slug]` folder, `[*]` a `*` or the name `[*]` itself, and a
 //! stored path is its own filter. A glob with a brace that has no pair, an
-//! inverted range (`[z-a]`) or braces nested more than [`MAX_BRACE_DEPTH`]
-//! deep has the literal reading only; picomatch does not stop on those
-//! either.
+//! inverted range (`[z-a]`) or braces nested too deeply to compile
+//! ([`MAX_BRACE_DEPTH`]) has the literal reading only; picomatch does not stop
+//! on those either.
 //!
 //! The filter is read the way every path argument is ([`path_readings`]): with
 //! its escapes of control characters decoded, and, when it holds any, also as
@@ -57,14 +58,18 @@ const ESCAPE_LEN: usize = 8;
 const LINE_BREAKS: [char; 2] = ['\r', '\n'];
 
 /// How deep braces may nest for a reading to be compiled as glob syntax as
-/// well as literally. Each level is a group of the regex the glob compiles
-/// to, and the regex parser refuses a pattern nested more than 250 deep,
-/// counting the concatenations, repetitions and classes inside the groups as
-/// well, so 200 leaves room for what the innermost alternatives hold. Deeper
-/// braces are not handed to globset at all: it builds that regex by
-/// recursion, which overflows the stack of the CLI thread some 47,000 levels
-/// down, before the regex parser can refuse it. A glob nests braces two or
-/// three deep.
+/// well as literally. Deeper braces are not handed to globset at all: it
+/// builds the regex the glob compiles to by recursion, which overflows the
+/// stack of the CLI thread some 47,000 levels down, before the regex parser
+/// can refuse the pattern. That parser refuses a pattern nested more than 250
+/// deep, counting each group, alternation, concatenation, repetition and
+/// class on the way in. A level of braces that holds one element is one
+/// group, so such braces compile up to this depth, with room left for what
+/// the innermost level holds. A level that also holds a comma or a second
+/// element counts twice, and three times with both, so such braces compile
+/// only up to about 124 levels, or 83 with both; deeper, the reading keeps
+/// its literal glob only, as any reading whose syntax does not compile does.
+/// A glob nests braces two or three deep.
 const MAX_BRACE_DEPTH: usize = 200;
 
 /// A compiled `--filter`.
@@ -116,8 +121,8 @@ impl Reading {
             && let Some(syntax) = glob.syntax()
             && syntax != literal
         {
-            // A brace without its pair or an inverted range leave the literal
-            // glob alone.
+            // A brace without its pair, an inverted range or braces nested
+            // too deeply for the regex parser leave the literal glob alone.
             globs.extend(compile(syntax, glob.has_slash).ok());
         }
         globs.push(compile(literal, glob.has_slash).ok()?);
@@ -750,8 +755,11 @@ mod tests {
         assert!(matches(&deep, &deep));
     }
 
-    /// Braces nested 200 deep are still alternatives; one level more and the
-    /// glob is not compiled as glob syntax at all, only read literally.
+    /// Braces of one element per level nested 200 deep are still
+    /// alternatives; one level more and the glob is not compiled as glob
+    /// syntax at all, only read literally. Braces whose levels each hold a
+    /// comma or a second element stop compiling sooner, at about 124 levels,
+    /// as `MAX_BRACE_DEPTH` says.
     #[test]
     fn braces_nested_more_than_200_deep_read_literally_only() {
         let nested = |depth: usize| format!("{}a{}", "{".repeat(depth), "}".repeat(depth));
