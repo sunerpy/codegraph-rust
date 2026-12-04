@@ -9,6 +9,7 @@ use codegraph_resolve::StoreResolutionContext;
 use serde_json::{Value, json};
 
 use super::Ctx;
+use super::source::max_file_size;
 use super::wire::{BLAST_DEPTH, HUB_THRESHOLD, UNCERTAIN_BELOW};
 use crate::respond::ApiResult;
 
@@ -54,7 +55,8 @@ pub fn blast_scale(ctx: &Ctx<'_>) -> ApiResult<Value> {
 }
 
 /// The framework resolvers this project's sources activate, memoised on the
-/// index revision (detection reads manifests from disk).
+/// index revision. Detection reads manifests from disk, under the project's
+/// own read limit (`indexing.max_file_size`), as the index was built.
 pub fn frameworks(ctx: &Ctx<'_>) -> ApiResult<Vec<String>> {
     let key = revision_key(ctx)?;
     if let Some(Value::Array(names)) = ctx.state.caches.frameworks.get(&key) {
@@ -63,7 +65,8 @@ pub fn frameworks(ctx: &Ctx<'_>) -> ApiResult<Vec<String>> {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect());
     }
-    let context = StoreResolutionContext::new(ctx.store, ctx.project_root().to_string_lossy());
+    let context = StoreResolutionContext::new(ctx.store, ctx.project_root().to_string_lossy())
+        .with_max_file_size(max_file_size(ctx));
     let names: Vec<String> = codegraph_resolve::frameworks::detect_frameworks(&context)
         .iter()
         .map(|resolver| resolver.name().to_string())

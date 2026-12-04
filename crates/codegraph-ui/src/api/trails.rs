@@ -14,12 +14,13 @@
 //! dropped and nothing is silently guessed.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use codegraph_core::managed_file::create_fresh;
 use codegraph_core::source_file::read_regular_file_nofollow;
 use codegraph_core::types::Node;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -207,6 +208,15 @@ fn trail_path(ctx: &Ctx<'_>, id: &str) -> ApiResult<PathBuf> {
 pub fn parse_trail(id: &str, text: &str) -> Option<StoredTrail> {
     let raw: Value = serde_json::from_str(text).ok()?;
     let value = raw.as_object()?;
+    // A trail with no `version` predates the field and is read as the current
+    // format; one that declares another format is not guessed at (upstream
+    // `a565f215`).
+    if let Some(version) = value.get("version")
+        && !is_this_format(version)
+    {
+        tracing::debug!(id, %version, "skipped a saved trail in another format version");
+        return None;
+    }
     let name = value.get("name")?.as_str()?;
     if name.trim().is_empty() {
         return None;
@@ -293,6 +303,13 @@ pub fn parse_trail(id: &str, text: &str) -> Option<StoredTrail> {
     })
 }
 
+/// Whether a declared `version` is [`TRAIL_FORMAT_VERSION`], compared as
+/// upstream compares a JavaScript number: `1`, `1.0` and `1e0` are one value,
+/// and `"1"` is not a number.
+fn is_this_format(version: &Value) -> bool {
+    version.as_f64() == Some(TRAIL_FORMAT_VERSION as f64)
+}
+
 /// A trail file is the regular file itself: a link (which could name a file
 /// outside the project), FIFO or anything else in the trails directory is
 /// skipped, never followed or read. Too big to be a trail: skipped as well,
@@ -365,29 +382,71 @@ fn write_failure_with_hint(ctx: &Ctx<'_>, err: &std::io::Error) -> ApiError {
     failure
 }
 
-/// Write a trail atomically: a temp file beside the target (named with the pid,
-/// so two viewers on one project cannot share one), then a rename. The temp
-/// name is predictable, so whatever already holds it is replaced by a fresh
-/// file rather than written through.
+/// Further names a save tries for its temp file when the one it drew is taken.
+const TEMP_NAME_RETRIES: usize = 3;
+
+/// A sibling name for a save's temp file: `<target>.<pid>.<random>.tmp`. The
+/// random part comes from std's `RandomState`, which is keyed from the
+/// operating system's random source (as the daemon's `writer.pid` staging
+/// name is), so neither another viewer's save nor an entry planted in the
+/// repository can sit at a name a save is about to use.
+fn temp_name(target: &Path) -> PathBuf {
+    use std::hash::{BuildHasher as _, Hasher as _};
+
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let mut name = target.as_os_str().to_os_string();
+    name.push(format!(".{}.{random:016x}.tmp", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// A new temp file under the first name from `names` that nothing holds,
+/// created exclusively, so the create neither follows a link nor reuses a
+/// file. A name already taken is left as it is and the next one is tried, up
+/// to [`TEMP_NAME_RETRIES`] times; any other failure is the answer.
+fn create_temp_file(mut names: impl FnMut() -> PathBuf) -> std::io::Result<(PathBuf, File)> {
+    let mut retries = 0;
+    loop {
+        let temp = names();
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    && retries < TEMP_NAME_RETRIES =>
+            {
+                retries += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Write a trail atomically: a temp file beside the target, created
+/// exclusively under a name with a random part ([`temp_name`]), then a
+/// rename.
 pub fn write_stored_trail(ctx: &Ctx<'_>, trail: &StoredTrail) -> ApiResult<()> {
     let dir = trails_directory(ctx)?;
     std::fs::create_dir_all(&dir).map_err(|e| write_failure_with_hint(ctx, &e))?;
     let target = trail_path(ctx, &trail.id)?;
-    let mut temp = target.clone().into_os_string();
-    temp.push(format!(".{}.tmp", std::process::id()));
-    let temp = PathBuf::from(temp);
     let text = format!(
         "{}\n",
         serde_json::to_string_pretty(trail).map_err(|e| ApiError::internal(e.to_string()))?
     );
-    let written = create_fresh(&temp)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .and_then(|()| std::fs::rename(&temp, &target));
+    let (temp, file) =
+        create_temp_file(|| temp_name(&target)).map_err(|e| write_failure_with_hint(ctx, &e))?;
+    let written = write_and_close(file, &text).and_then(|()| std::fs::rename(&temp, &target));
     if let Err(err) = written {
         let _ = std::fs::remove_file(&temp);
         return Err(write_failure_with_hint(ctx, &err));
     }
     Ok(())
+}
+
+/// Write `text` and close the file, so no handle is open on the temp file
+/// when it is renamed into place.
+fn write_and_close(mut file: File, text: &str) -> std::io::Result<()> {
+    file.write_all(text.as_bytes())
 }
 
 /// Remove a trail. `false` when there was nothing there.
@@ -399,22 +458,129 @@ pub fn delete_stored_trail(ctx: &Ctx<'_>, id: &str) -> ApiResult<bool> {
     }
 }
 
-/// An id nothing in `taken` uses, preferring the plain slug. A save under an
-/// existing NAME replaces that trail, so `taken` holds only the ids of trails
-/// carrying a different name.
-pub fn unique_trail_id(base: &str, taken: &HashSet<String>) -> ApiResult<String> {
-    if !taken.contains(base) {
-        return Ok(base.to_string());
-    }
-    for n in 2..1000 {
-        let candidate = format!("{base}-{n}");
-        if !taken.contains(&candidate) {
-            return Ok(candidate);
+/// The ids the entries of the trails directory hold (`trail_file_ids`).
+#[derive(Debug, Default)]
+struct TrailFileIds {
+    /// Those of entries named exactly `<id>.json`, the names the list reads.
+    exact: HashSet<String>,
+    /// Those and the ids of names that are `<id>.json` once lowercased, once
+    /// uppercased and then lowercased, or once lowercased, uppercased and
+    /// lowercased again (`Tour.json`, `tour.JSON`, the long s for `s`, the
+    /// capital sharp s for `ss`). These readings are chosen for the volumes
+    /// macOS and Windows format by default, APFS and NTFS, which ignore case
+    /// and may then make such a name the entry `<id>.json` names.
+    held: HashSet<String>,
+}
+
+/// The ids the entries of the trails directory hold: an entry whose name
+/// reads as `<id>.json` in one of the ways [`TrailFileIds::held`] lists holds
+/// that id, whether or not it reads as a trail (another format version, a
+/// file that does not parse, a link, a name in another case) and past the
+/// list's [`MAX_TRAILS`] too. A missing directory holds none. One that cannot
+/// be listed, or an entry in it that cannot be read, fails the save before it
+/// writes anything: which ids are free is then unknown.
+fn trail_file_ids(ctx: &Ctx<'_>) -> ApiResult<TrailFileIds> {
+    let dir = trails_directory(ctx)?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TrailFileIds::default());
+        }
+        Err(err) => return Err(write_failure_with_hint(ctx, &err)),
+    };
+    trail_ids_of(entries.map(|entry| entry.map(|e| e.file_name())))
+        .map_err(|err| write_failure_with_hint(ctx, &err))
+}
+
+/// The ids the entry names `names` hold (see [`trail_file_ids`]), or the
+/// first error among them.
+fn trail_ids_of(
+    names: impl IntoIterator<Item = std::io::Result<OsString>>,
+) -> std::io::Result<TrailFileIds> {
+    let id_of = |folded: &str| {
+        folded
+            .strip_suffix(".json")
+            .filter(|id| is_trail_id(id))
+            .map(str::to_string)
+    };
+    let mut ids = TrailFileIds::default();
+    for name in names {
+        let name = name?;
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if let Some(id) = id_of(&lower) {
+            if lower == name {
+                ids.exact.insert(id.clone());
+            }
+            ids.held.insert(id);
+        }
+        // Uppercased first as well: a letter that lowercases to itself can
+        // capitalise to an ASCII one (the long s to `S`), and a volume that
+        // compares names by their capitals or by their folded case may take
+        // the two names for one.
+        if let Some(id) = id_of(&name.to_uppercase().to_lowercase()) {
+            ids.held.insert(id);
+        }
+        // And the lowercased name uppercased and lowercased again: the
+        // capital sharp s (U+1E9E) lowercases to the small one and
+        // capitalises to itself, and only the small one capitalises to `SS`,
+        // so a volume that compares names by their folded case may take it
+        // for `ss`.
+        if let Some(id) = id_of(&lower.to_uppercase().to_lowercase()) {
+            ids.held.insert(id);
         }
     }
-    Err(ApiError::bad_request(format!(
+    Ok(ids)
+}
+
+/// `<base>`, `<base>-2`, … `<base>-999`: the ids a save may take, in the
+/// order it tries them.
+fn trail_id_candidates(base: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(base.to_string()).chain((2..1000).map(move |n| format!("{base}-{n}")))
+}
+
+fn too_many_named_like(base: &str) -> ApiError {
+    ApiError::bad_request(format!(
         "Too many saved trails are already named like \"{base}\"."
-    )))
+    ))
+}
+
+/// An id nothing in `taken` uses, preferring the plain slug, in the order a
+/// save tries ids (`trail_id_candidates`).
+pub fn unique_trail_id(base: &str, taken: &HashSet<String>) -> ApiResult<String> {
+    trail_id_candidates(base)
+        .find(|candidate| !taken.contains(candidate))
+        .ok_or_else(|| too_many_named_like(base))
+}
+
+/// Where a save of a trail named `name` goes when no trail the list reads
+/// has that name, `base` being the name's slug. The ids of
+/// `trail_id_candidates` are tried in order: the first that no entry holds
+/// takes a new trail, unless an earlier one is held by an entry named
+/// exactly `<id>.json` that reads (`read`, the list's reading) as a trail of
+/// that name, one the list did not reach, which the save then replaces. An
+/// id held only by a name in another case is passed over, since on a volume
+/// that ignores case that name may be the entry `<id>.json` names, which the
+/// list does not read.
+fn unlisted_save_target(
+    base: &str,
+    name: &str,
+    ids: &TrailFileIds,
+    mut read: impl FnMut(&str) -> Option<StoredTrail>,
+) -> ApiResult<(String, Option<StoredTrail>)> {
+    for candidate in trail_id_candidates(base) {
+        if !ids.held.contains(&candidate) {
+            return Ok((candidate, None));
+        }
+        if ids.exact.contains(&candidate)
+            && let Some(trail) = read(&candidate).filter(|trail| trail.name == name)
+        {
+            return Ok((candidate, Some(trail)));
+        }
+    }
+    Err(too_many_named_like(base))
 }
 
 /* -------------------------------------------------------------- resolution -- */
@@ -696,8 +862,11 @@ fn parse_save_request(body: &Value) -> ApiResult<SaveRequest> {
 
 /// `POST /api/trails`. The client sends ids and directions only; every hop's
 /// name, kind, file and line is read from the index here, so a trail is always
-/// a claim the index can re-check. A save under an existing name replaces it,
-/// keeping its `createdAt`.
+/// a claim the index can re-check. A save under the name of a trail the list
+/// reads replaces it, keeping its `createdAt`. Any other save tries the ids
+/// its name slugs to (`unlisted_save_target`): it replaces a trail of its
+/// name the list did not reach, or takes an id no entry in the directory
+/// holds (`trail_file_ids`), and fails when the directory cannot be listed.
 pub fn save(ctx: &Ctx<'_>, body: &[u8]) -> ApiResult<Value> {
     let value = parse_json_body(body)?;
     if ctx.state.read_only {
@@ -733,18 +902,19 @@ pub fn save(ctx: &Ctx<'_>, body: &[u8]) -> ApiResult<Value> {
     }
 
     let (existing, _) = list_stored_trails(ctx)?;
-    let same_name = existing.iter().find(|t| t.name == request.name);
-    let taken: HashSet<String> = existing
-        .iter()
-        .filter(|t| t.name != request.name)
-        .map(|t| t.id.clone())
-        .collect();
-    let id = match same_name {
-        Some(trail) => trail.id.clone(),
-        None => unique_trail_id(&slugify(&request.name), &taken)?,
+    let (id, same_name) = match existing.into_iter().find(|t| t.name == request.name) {
+        Some(trail) => (trail.id.clone(), Some(trail)),
+        None => {
+            let ids = trail_file_ids(ctx)?;
+            let dir = trails_directory(ctx)?;
+            unlisted_save_target(&slugify(&request.name), &request.name, &ids, |id| {
+                read_trail_file(&dir.join(format!("{id}.json")), id)
+            })?
+        }
     };
     let now = iso_timestamp(SystemTime::now());
     let created_at = same_name
+        .as_ref()
         .map(|t| t.created_at.clone())
         .filter(|c| !c.is_empty())
         .unwrap_or_else(|| now.clone());
@@ -896,6 +1066,141 @@ mod tests {
         assert!(parse_trail("x", "not json").is_none());
     }
 
+    /// Upstream `a565f215`: a declared format version other than the one
+    /// this build writes is not guessed at; no `version` at all is the
+    /// current format, and a number is read as JavaScript reads it.
+    #[test]
+    fn a_trail_is_read_only_in_the_format_this_build_writes() {
+        let trail = |version: &str| {
+            format!(r#"{{{version}"name":"Tour","hops":[{{"qualifiedName":"a::b"}}]}}"#)
+        };
+        for accepted in ["", r#""version":1,"#, r#""version":1.0,"#] {
+            assert!(parse_trail("t", &trail(accepted)).is_some(), "{accepted}");
+        }
+        for refused in [
+            r#""version":2,"#,
+            r#""version":0,"#,
+            r#""version":1.5,"#,
+            r#""version":"1","#,
+            r#""version":null,"#,
+        ] {
+            assert!(parse_trail("t", &trail(refused)).is_none(), "{refused}");
+        }
+    }
+
+    /// Each save draws its own temp name: the target's name, the pid, then
+    /// 16 hex digits that differ from one name to the next.
+    #[test]
+    fn a_temp_name_carries_the_pid_and_a_random_part() {
+        let target = Path::new("trails").join("tour.json");
+        let prefix = format!("tour.json.{}.", std::process::id());
+        let names: Vec<String> = (0..2)
+            .map(|_| {
+                let name = temp_name(&target);
+                assert_eq!(name.parent(), target.parent());
+                name.file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect();
+        for name in &names {
+            let random = name
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".tmp"))
+                .unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                random.len() == 16 && random.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{name}"
+            );
+        }
+        assert_ne!(names[0], names[1]);
+    }
+
+    /// What a save may find at a temp name it drew: a file another save
+    /// holds, and on Unix a directory, a link and a dangling link the
+    /// repository put there.
+    fn taken_names(dir: &Path) -> Vec<PathBuf> {
+        let file = dir.join("file.tmp");
+        std::fs::write(&file, "OTHER\n").unwrap();
+        #[cfg(unix)]
+        {
+            let directory = dir.join("directory.tmp");
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(dir.join("sentinel"), "SENTINEL\n").unwrap();
+            let link = dir.join("link.tmp");
+            std::os::unix::fs::symlink(dir.join("sentinel"), &link).unwrap();
+            let dangling = dir.join("dangling.tmp");
+            std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+            vec![file, directory, link, dangling]
+        }
+        #[cfg(not(unix))]
+        {
+            let more: Vec<PathBuf> = (1..4)
+                .map(|n| {
+                    let path = dir.join(format!("file{n}.tmp"));
+                    std::fs::write(&path, "OTHER\n").unwrap();
+                    path
+                })
+                .collect();
+            std::iter::once(file).chain(more).collect()
+        }
+    }
+
+    /// Every entry [`taken_names`] planted is as it was.
+    fn assert_untouched(dir: &Path) {
+        assert_eq!(
+            std::fs::read_to_string(dir.join("file.tmp")).unwrap(),
+            "OTHER\n"
+        );
+        #[cfg(unix)]
+        {
+            assert!(dir.join("directory.tmp").is_dir());
+            assert_eq!(
+                std::fs::read_link(dir.join("link.tmp")).unwrap(),
+                dir.join("sentinel")
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("sentinel")).unwrap(),
+                "SENTINEL\n"
+            );
+            assert_eq!(
+                std::fs::read_link(dir.join("dangling.tmp")).unwrap(),
+                dir.join("missing")
+            );
+            assert!(
+                !dir.join("missing").exists(),
+                "the dangling link was followed"
+            );
+        }
+    }
+
+    /// A taken name is passed over and left as it is, three times over;
+    /// the fourth name the save draws is its last.
+    #[test]
+    fn a_taken_temp_name_is_passed_over_three_times_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = taken_names(dir.path());
+        assert_eq!(taken.len(), 4);
+        let free = dir.path().join("free.tmp");
+
+        let mut names = taken[..3].iter().cloned().chain([free.clone()]);
+        let (temp, file) = create_temp_file(|| names.next().expect("asked for a fifth name"))
+            .expect("the fourth name is free");
+        drop(file);
+        assert_eq!(temp, free);
+        let created = std::fs::symlink_metadata(&free).unwrap();
+        assert!(created.is_file() && created.len() == 0);
+        assert_untouched(dir.path());
+
+        let mut names = taken.iter().cloned().chain([dir.path().join("never.tmp")]);
+        let err = create_temp_file(|| names.next().expect("asked for a sixth name"))
+            .expect_err("four taken names are the end of it");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            !dir.path().join("never.tmp").exists(),
+            "a fifth name was tried"
+        );
+        assert_untouched(dir.path());
+    }
+
     #[test]
     fn unique_ids_step_aside_for_other_names_only() {
         let taken: HashSet<String> = ["tour".to_string(), "tour-2".to_string()]
@@ -903,6 +1208,155 @@ mod tests {
             .collect();
         assert_eq!(unique_trail_id("tour", &taken).unwrap(), "tour-3");
         assert_eq!(unique_trail_id("fresh", &taken).unwrap(), "fresh");
+    }
+
+    fn sorted(ids: &HashSet<String>) -> Vec<&str> {
+        let mut out: Vec<&str> = ids.iter().map(String::as_str).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// An entry holds the id its name reads as once lowercased, so a name in
+    /// another case holds it too; only a name that already was `<id>.json`,
+    /// one the list reads, is exact.
+    #[test]
+    fn a_trail_file_name_in_another_case_holds_its_id_but_is_not_exact() {
+        let names = [
+            "tour.json",
+            "Tour-2.json",
+            "tour-3.JSON",
+            "TOUR-4.Json",
+            "Bad Name.json",
+            "notes.txt",
+            "tour.json.12.0123456789abcdef.tmp",
+        ];
+        let ids = trail_ids_of(names.map(|name| Ok(OsString::from(name)))).unwrap();
+        assert_eq!(sorted(&ids.exact), ["tour"]);
+        assert_eq!(sorted(&ids.held), ["tour", "tour-2", "tour-3", "tour-4"]);
+    }
+
+    /// A letter that lowercases to itself can still capitalise to an ASCII
+    /// one: the long s (U+017F) to `S`, the dotless i (U+0131) to `I`. A
+    /// volume that compares names by their capitals or by their folded case
+    /// may take such a name for the ASCII one, so it holds that id too,
+    /// though it is never exact.
+    #[test]
+    fn a_name_that_capitalises_like_a_trail_file_holds_its_id() {
+        for (name, id) in [("\u{17f}.json", "s"), ("\u{131}.json", "i")] {
+            let ids = trail_ids_of([Ok(OsString::from(name))]).unwrap();
+            assert_eq!(sorted(&ids.held), [id], "{name}");
+            assert!(ids.exact.is_empty(), "{name}");
+        }
+    }
+
+    /// The capital sharp s (U+1E9E) lowercases to `ß` and capitalises to
+    /// itself, so the name read lowercased, or uppercased and then
+    /// lowercased, still holds a `ß`; only `ß` capitalises to `SS`. A volume
+    /// that compares names by their folded case (APFS) takes `ẞ` for `ss`, so
+    /// a name with it holds the id spelled with `ss` too, though it is never
+    /// exact.
+    #[test]
+    fn a_capital_sharp_s_holds_the_id_spelled_with_ss() {
+        for (name, id) in [("se\u{1e9e}ion.json", "session"), ("\u{1e9e}.json", "ss")] {
+            assert!(is_trail_id(id), "{id}");
+            let ids = trail_ids_of([Ok(OsString::from(name))]).unwrap();
+            assert_eq!(sorted(&ids.held), [id], "{name}");
+            assert!(ids.exact.is_empty(), "{name}");
+        }
+    }
+
+    /// An entry the directory listing could not read fails the ids: which
+    /// ids are free is then unknown.
+    #[test]
+    fn an_entry_that_cannot_be_read_fails_the_trail_ids() {
+        let names = [
+            Ok(OsString::from("a.json")),
+            Err(std::io::Error::other("unreadable entry")),
+            Ok(OsString::from("b.json")),
+        ];
+        let err = trail_ids_of(names).expect_err("an entry error is the answer");
+        assert_eq!(err.to_string(), "unreadable entry");
+    }
+
+    /// A trail named `name` as its file `<id>.json` would read.
+    fn stored(id: &str, name: &str) -> StoredTrail {
+        parse_trail(
+            id,
+            &format!(r#"{{"name":"{name}","hops":[{{"qualifiedName":"a::b"}}]}}"#),
+        )
+        .unwrap()
+    }
+
+    fn file_ids(exact: &[&str], variants: &[&str]) -> TrailFileIds {
+        TrailFileIds {
+            exact: exact.iter().map(|id| id.to_string()).collect(),
+            held: exact
+                .iter()
+                .chain(variants)
+                .map(|id| id.to_string())
+                .collect(),
+        }
+    }
+
+    /// Where a save of "Tour" goes when no listed trail has the name, and
+    /// which trail it replaces, if any.
+    fn target(
+        ids: &TrailFileIds,
+        read: impl FnMut(&str) -> Option<StoredTrail>,
+    ) -> (String, Option<String>) {
+        let (id, trail) = unlisted_save_target("tour", "Tour", ids, read).unwrap();
+        (id, trail.map(|t| t.id))
+    }
+
+    /// The ids are tried in order: a free one takes a new trail, an exact
+    /// `<id>.json` that reads as a trail of the name is replaced, and the rest
+    /// are passed over, a name in another case even where the volume opens
+    /// it as `<id>.json`, as one that ignores case does.
+    #[test]
+    fn an_unlisted_save_replaces_only_an_exact_trail_of_its_name() {
+        let tour = |id: &str| Some(stored(id, "Tour"));
+        let fresh = |id: &str| (id.to_string(), None);
+        let replaced = |id: &str| (id.to_string(), Some(id.to_string()));
+        assert_eq!(target(&file_ids(&[], &[]), tour), fresh("tour"));
+        assert_eq!(target(&file_ids(&["tour"], &[]), tour), replaced("tour"));
+        assert_eq!(target(&file_ids(&[], &["tour"]), tour), fresh("tour-2"));
+        assert_eq!(
+            target(&file_ids(&["tour-2"], &["tour"]), tour),
+            replaced("tour-2")
+        );
+        let other_then_none_then_tour = |id: &str| match id {
+            "tour" => Some(stored(id, "Other")),
+            "tour-2" => None,
+            _ => Some(stored(id, "Tour")),
+        };
+        assert_eq!(
+            target(
+                &file_ids(&["tour", "tour-2", "tour-3"], &[]),
+                other_then_none_then_tour
+            ),
+            replaced("tour-3")
+        );
+        // A free id before a trail of the name: the free one.
+        assert_eq!(
+            target(
+                &file_ids(&["tour", "tour-3"], &[]),
+                other_then_none_then_tour
+            ),
+            fresh("tour-2")
+        );
+        let every: Vec<String> = trail_id_candidates("tour").collect();
+        assert_eq!(every.len(), 999);
+        let all = TrailFileIds {
+            exact: every.iter().cloned().collect(),
+            held: every.iter().cloned().collect(),
+        };
+        let err = unlisted_save_target("tour", "Tour", &all, |id| Some(stored(id, "Other")))
+            .expect_err("every id held by another name");
+        assert!(
+            err.message.contains("named like \"tour\""),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

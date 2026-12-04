@@ -56,14 +56,38 @@ writes a temp file beside the target and renames it. The trail directory must
 lie in the real project root even before it exists: the nearest part of its path
 that does exist has to resolve inside the root, and a dangling link there is
 refused, so a save never creates `trails/` outside the project. The temp file is
-created fresh and never written through a link. Listing reads each `<slug>.json`
-only as a regular file of at most 64 KiB, opened without following a link; a
-link, a larger file or any other entry is skipped and counted in the
-response's `skipped`. A hop is stored by what it
-is (qualified name, kind, file) with its node id only as a fast path, and every
-hop is re-resolved when the list is read: `ok`, `moved`, `ambiguous` (a labelled
-best guess) or `missing`. `--read-only` refuses saving and deleting with HTTP 403
-and still lists what is there.
+`<slug>.json.<pid>.<random>.tmp`, created exclusively, so it is never written
+through a link and no entry at a name the save could predict makes it fail; a
+name that is taken anyway is passed over for a new one, up to three times.
+Listing reads each `<slug>.json` only as a regular file of at most 64 KiB,
+opened without following a link; a link, a larger file or any other entry is
+skipped and counted in the response's `skipped`. So is a trail that declares a
+`version` other than 1, the format this build writes; one with no `version`
+reads as that format. The list stops after 200 trails in file name order and
+then says `bounded`. A save under the name of a trail the list reads replaces
+that trail and keeps its creation time. Any other save tries `<slug>.json`,
+`<slug>-2.json`, … in turn and writes a new trail at the first that no entry in
+the directory holds, unless it first meets a trail of its name that the list
+did not reach (one past the 200), read as the list reads one: that trail it
+replaces in the same way. An entry whose name is one of these once lowercased,
+once uppercased and then lowercased, or once lowercased, uppercased and
+lowercased again (`Tour.json`, `tour.JSON`, `ſ.json` for `s`, `ẞ.json` for
+`ss`), holds that id as well: a new trail does not take it, and a save does not
+replace such an entry. The three readings are chosen for APFS and NTFS, the
+volumes macOS and Windows format by default: both ignore case, so there such a
+name may be the entry `<id>.json` names, which a new trail saved at that id
+would replace. A volume that compares names by other rules may take a name none
+of the readings matches for `<id>.json`. If the trails directory exists but
+cannot be listed, a save that is not under a listed trail's name is refused
+before it writes anything. The viewer's save form and the toast after a save
+judge from the trails in the list whether a save replaces one, so a save that
+replaces a trail of its name past the 200 is offered as Save, with no warning
+that it replaces a trail, and the toast says Trail saved, while the answer's
+`replaced` is true. A hop is stored by what it is (qualified name, kind, file)
+with its node id only as a fast path, and every hop is re-resolved when the list
+is read: `ok`, `moved`, `ambiguous` (a labelled best guess) or `missing`.
+`--read-only` refuses saving and deleting with HTTP 403 and still lists what is
+there.
 
 ## Boundary
 
@@ -81,7 +105,12 @@ The server binds `127.0.0.1` only and refuses, before anything else is read:
 
 Every file the API reads goes through one chokepoint that refuses an absolute
 path, a traversal and a symlink that resolves outside the project, and only opens
-files the index names. The project root goes through the check the MCP tools use
+files the index names. A request's path is percent-decoded once, where the
+server reads it (a query value by the query parser), and the chokepoint takes
+the path as given: a `%` in a file name is part of the name, so `a%20b.ts` and
+`100%.ts` open as themselves. It refuses a path holding a control character,
+DEL or a backslash, a name the index stored included. The project root goes
+through the check the MCP tools use
 ([Sensitive folders](mcp.md#sensitive-folders)) when the viewer opens it and
 again for every file it reads: a system folder itself, a credential or
 configuration folder in the home directory or anything inside one, and on
@@ -114,7 +143,9 @@ in (such as `$HOME` or a folder above it;
 [`cli.md`](cli.md#folders-init-index-and-sync-refuse)) turn it off, and `hello`
 says so. The index half is one non-recursive watch on the index
 directory: a settled write (400 ms of quiet, at most 3 s) is followed by one
-revision query, and only a revision that moved becomes an event. Both exist only
+revision query, and only a revision that moved becomes an event. An open or a
+read there is not a write and wakes nothing, the viewer's own requests and
+revision queries included (inotify reports every open). Both exist only
 while a browser is subscribed.
 
 The index half starts first. On macOS both halves take FSEvents stream roots
@@ -225,6 +256,25 @@ handler written at the registration, which opens on the route itself and offers
 no Flow. A symbol's members list each member once, never the symbol itself or a
 file.
 
+The routes list's `limit` counts routes. It reads a window of four routes for
+each one it shows, plus one, in file and line order with the node id breaking
+a tie, and every row of each, so an inline handler with dozens of calls takes
+one place. A route dropped only once it is read (a test's or a generated
+file's handler, or an inline handler written in a test) still takes a place in
+the window, so a full window that is mostly such routes lists fewer than
+`limit` routes, or none, and says `truncated`; with fewer than three
+production rows left in it, the answer is `routed: false` instead. `truncated`
+says the list may have been cut: more than `limit` routes remained after the
+drop, or the window came back full, its dropped routes counted, and the routes
+past it went unread, whether or not they would have been dropped. So a full
+window says `truncated` even when every route the list could show is shown.
+Entry points then gives as its total the index's route count, which also
+counts the routes the list drops, and at least one more than it shows.
+
+The detected frameworks, in `/api/stats` and the entry points, come from the
+project's manifests, such as `package.json`, read under the project's
+`indexing.max_file_size`, the limit the index was built under.
+
 The Map, asked for no `root`, opens on the top directory holding a clear
 majority of the non-test symbols, files loose in the repository root counted in
 the whole. When that directory draws one box at every depth (Express's `lib/`,
@@ -314,6 +364,34 @@ Rust graph holds different facts, the viewer shows what this index holds:
   a Calls row grows a line per condition, and a Called by condition wraps inside
   its card. Upstream cuts a condition at the row's right edge, with no ellipsis,
   and its Calls row prints the whole file path before it.
+- The read chokepoint refuses a path with a backslash on every platform;
+  upstream (`2afee00c`) refuses one on Windows only. A name the index stored
+  never holds one.
+- A saved trail's temp file, and so the trail renamed from it, gets the
+  default permissions (on Unix `0666` less the umask); upstream (`a565f215`)
+  creates it with mode `0600`.
+- A new saved trail takes an id that no entry in the trails directory holds,
+  an entry the list skips included (another `version`, a file that does not
+  parse, a link, a name that one of the
+  [three case readings](#what-it-reads-and-what-it-writes) makes `<id>.json`).
+  Upstream's save (`a565f215`) avoids only the ids of the trails it lists, so a
+  new trail whose name slugs the same writes over such a file.
+- A save under the name of a trail past the 200 the list reads, met at one of
+  the ids the save tries, replaces that trail and keeps its creation time.
+  Upstream does not see that trail: its save writes a new one, over that trail
+  when it holds the slug.
+- A save into a trails directory that exists but cannot be listed is refused.
+  Upstream reads such a directory as empty and saves, over a trail of another
+  name when one holds the slug.
+- The routes list counts its window before it drops test and generated
+  handlers, so a full window says `truncated` whatever it dropped, unless
+  fewer than three production rows are left in it, which answers
+  `routed: false`. Upstream (`33dc2ae7`) counts the routes left after the
+  drop, so a full window that dropped some reads as not full, and the list can
+  read as whole while routes past it went unread. Where every route past it
+  would have been dropped too, upstream's list rightly reads as whole and this
+  one says `truncated`. The window breaks a tie of file and line by node id,
+  where upstream leaves the order of such routes to SQLite.
 - The project-root check is the one every entry point shares, and it refuses
   more than upstream's `validateProjectPath` (`v1.6.4`): `.kube`, `.docker`,
   `%SystemRoot%`, a credential folder reached through a bind mount, which only
