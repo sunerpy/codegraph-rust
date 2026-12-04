@@ -458,20 +458,31 @@ pub fn delete_stored_trail(ctx: &Ctx<'_>, id: &str) -> ApiResult<bool> {
     }
 }
 
-/// The id of every entry in the trails directory whose name, lowercased, is
-/// `<id>.json`, whether or not it reads as a trail. A new trail takes none of
-/// them, so a save never replaces a file the list skips (another format
-/// version, a file that does not parse, a link, a name in another case) or
-/// one past the list's [`MAX_TRAILS`]. A name is lowercased because a volume
-/// that ignores case (macOS's and Windows's by default) makes `Tour.json` and
-/// `tour.JSON` the entry `tour.json` names. A missing directory holds none.
-/// One that cannot be listed, or an entry in it that cannot be read, fails
-/// the save before it writes anything: which ids are free is then unknown.
-fn trail_file_ids(ctx: &Ctx<'_>) -> ApiResult<HashSet<String>> {
+/// The ids the entries of the trails directory hold (`trail_file_ids`).
+#[derive(Debug, Default)]
+struct TrailFileIds {
+    /// Those of entries named exactly `<id>.json`, the names the list reads.
+    exact: HashSet<String>,
+    /// Those and the ids of names that differ from `<id>.json` only in case
+    /// (`Tour.json`, `tour.JSON`), which a volume that ignores case (macOS's
+    /// and Windows's by default) makes the entry `<id>.json` names.
+    held: HashSet<String>,
+}
+
+/// The ids the entries of the trails directory hold: an entry whose name,
+/// lowercased, is `<id>.json` holds that id, whether or not it reads as a
+/// trail (another format version, a file that does not parse, a link, a
+/// name in another case) and past the list's [`MAX_TRAILS`] too. A missing
+/// directory holds none. One that cannot be listed, or an entry in it that
+/// cannot be read, fails the save before it writes anything: which ids are
+/// free is then unknown.
+fn trail_file_ids(ctx: &Ctx<'_>) -> ApiResult<TrailFileIds> {
     let dir = trails_directory(ctx)?;
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TrailFileIds::default());
+        }
         Err(err) => return Err(write_failure_with_hint(ctx, &err)),
     };
     trail_ids_of(entries.map(|entry| entry.map(|e| e.file_name())))
@@ -482,37 +493,70 @@ fn trail_file_ids(ctx: &Ctx<'_>) -> ApiResult<HashSet<String>> {
 /// first error among them.
 fn trail_ids_of(
     names: impl IntoIterator<Item = std::io::Result<OsString>>,
-) -> std::io::Result<HashSet<String>> {
-    let mut ids = HashSet::new();
+) -> std::io::Result<TrailFileIds> {
+    let mut ids = TrailFileIds::default();
     for name in names {
         let name = name?;
-        let Some(lower) = name.to_str().map(str::to_lowercase) else {
+        let Some(name) = name.to_str() else {
             continue;
         };
-        if let Some(id) = lower.strip_suffix(".json").filter(|id| is_trail_id(id)) {
-            ids.insert(id.to_string());
+        let lower = name.to_lowercase();
+        let Some(id) = lower.strip_suffix(".json").filter(|id| is_trail_id(id)) else {
+            continue;
+        };
+        if lower == name {
+            ids.exact.insert(id.to_string());
         }
+        ids.held.insert(id.to_string());
     }
     Ok(ids)
 }
 
-/// An id nothing in `taken` uses, preferring the plain slug. A save under the
-/// name of a trail the list reads replaces that trail; any other save draws
-/// its id here, with `taken` holding every id an entry in the directory holds
-/// (`trail_file_ids`).
+/// `<base>`, `<base>-2`, … `<base>-999`: the ids a save may take, in the
+/// order it tries them.
+fn trail_id_candidates(base: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(base.to_string()).chain((2..1000).map(move |n| format!("{base}-{n}")))
+}
+
+fn too_many_named_like(base: &str) -> ApiError {
+    ApiError::bad_request(format!(
+        "Too many saved trails are already named like \"{base}\"."
+    ))
+}
+
+/// An id nothing in `taken` uses, preferring the plain slug, in the order a
+/// save tries ids (`trail_id_candidates`).
 pub fn unique_trail_id(base: &str, taken: &HashSet<String>) -> ApiResult<String> {
-    if !taken.contains(base) {
-        return Ok(base.to_string());
-    }
-    for n in 2..1000 {
-        let candidate = format!("{base}-{n}");
-        if !taken.contains(&candidate) {
-            return Ok(candidate);
+    trail_id_candidates(base)
+        .find(|candidate| !taken.contains(candidate))
+        .ok_or_else(|| too_many_named_like(base))
+}
+
+/// Where a save of a trail named `name` goes when no trail the list reads
+/// has that name, `base` being the name's slug. The ids of
+/// `trail_id_candidates` are tried in order: the first that no entry holds
+/// takes a new trail, unless an earlier one is held by an entry named
+/// exactly `<id>.json` that reads (`read`, the list's reading) as a trail of
+/// that name, one the list did not reach, which the save then replaces. An
+/// id held only by a name in another case is passed over, so a save never
+/// writes over an entry the list skips.
+fn unlisted_save_target(
+    base: &str,
+    name: &str,
+    ids: &TrailFileIds,
+    mut read: impl FnMut(&str) -> Option<StoredTrail>,
+) -> ApiResult<(String, Option<StoredTrail>)> {
+    for candidate in trail_id_candidates(base) {
+        if !ids.held.contains(&candidate) {
+            return Ok((candidate, None));
+        }
+        if ids.exact.contains(&candidate)
+            && let Some(trail) = read(&candidate).filter(|trail| trail.name == name)
+        {
+            return Ok((candidate, Some(trail)));
         }
     }
-    Err(ApiError::bad_request(format!(
-        "Too many saved trails are already named like \"{base}\"."
-    )))
+    Err(too_many_named_like(base))
 }
 
 /* -------------------------------------------------------------- resolution -- */
@@ -795,9 +839,10 @@ fn parse_save_request(body: &Value) -> ApiResult<SaveRequest> {
 /// `POST /api/trails`. The client sends ids and directions only; every hop's
 /// name, kind, file and line is read from the index here, so a trail is always
 /// a claim the index can re-check. A save under the name of a trail the list
-/// reads replaces it, keeping its `createdAt`; any other save takes an id no
-/// file in the directory holds (`trail_file_ids`), and fails when the
-/// directory cannot be listed.
+/// reads replaces it, keeping its `createdAt`. Any other save tries the ids
+/// its name slugs to (`unlisted_save_target`): it replaces a trail of its
+/// name the list did not reach, or takes an id no entry in the directory
+/// holds (`trail_file_ids`), and fails when the directory cannot be listed.
 pub fn save(ctx: &Ctx<'_>, body: &[u8]) -> ApiResult<Value> {
     let value = parse_json_body(body)?;
     if ctx.state.read_only {
@@ -833,13 +878,19 @@ pub fn save(ctx: &Ctx<'_>, body: &[u8]) -> ApiResult<Value> {
     }
 
     let (existing, _) = list_stored_trails(ctx)?;
-    let same_name = existing.iter().find(|t| t.name == request.name);
-    let id = match same_name {
-        Some(trail) => trail.id.clone(),
-        None => unique_trail_id(&slugify(&request.name), &trail_file_ids(ctx)?)?,
+    let (id, same_name) = match existing.into_iter().find(|t| t.name == request.name) {
+        Some(trail) => (trail.id.clone(), Some(trail)),
+        None => {
+            let ids = trail_file_ids(ctx)?;
+            let dir = trails_directory(ctx)?;
+            unlisted_save_target(&slugify(&request.name), &request.name, &ids, |id| {
+                read_trail_file(&dir.join(format!("{id}.json")), id)
+            })?
+        }
     };
     let now = iso_timestamp(SystemTime::now());
     let created_at = same_name
+        .as_ref()
         .map(|t| t.created_at.clone())
         .filter(|c| !c.is_empty())
         .unwrap_or_else(|| now.clone());
