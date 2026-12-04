@@ -1028,6 +1028,32 @@ async fn gives_a_new_trail_its_own_file_beside_its_slug_with_the_suffix_in_capit
     );
 }
 
+/// An entry whose name is not UTF-8 (Linux; macOS refuses to create one) is
+/// not the entry any `<id>.json` names, so it holds no id and a save goes on
+/// beside it. Here `tour\xff.json`, which a reading that dropped the byte
+/// would take for `tour.json`: the new trail takes `tour`, and the entry is
+/// left as it was.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn saves_beside_an_entry_whose_name_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"tour\xff.json");
+    let other = trail_text("Other", "");
+    std::fs::write(dir.join(name), &other).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour", "{}", outcome(&body));
+    assert_eq!(body["replaced"], false, "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read(dir.join(name)).unwrap(),
+        other.as_bytes(),
+        "the entry whose name is not UTF-8 was rewritten"
+    );
+}
+
 /// Puts a directory's mode back when dropped, so the project's temp dir can
 /// be removed whatever the test found.
 #[cfg(unix)]
