@@ -1,0 +1,378 @@
+//! `codegraph affected --filter <GLOB>` matches its glob against whole names
+//! (upstream `60b0d7a9`, #3029).
+//!
+//! The filter was a matcher of its own, anchored at both ends, whose `*` also
+//! crossed `/`: `tests/**/*.py` missed `tests/x.py` and the changed test
+//! itself, `tests/*.py` took the files below `tests/unit/` and missed
+//! `other/tests/`, `e2e/*.spec.ts` missed `apps/web/e2e/`, and a pattern that
+//! starts with `/` or `./`, ends with `/` or names only a file matched
+//! nothing. The cases below are the fourteen of upstream's
+//! `__tests__/cli-affected-filter-globs.test.ts`, on its fixture, against the
+//! built binary. Rust's `affected` always prints JSON and has no `--quiet`, so
+//! each case reads `affectedTests`.
+//!
+//! The rules are upstream's: a pattern without a `/` matches the file name at
+//! any depth, one with a `/` matches from any folder boundary, a leading `/` or
+//! `./` anchors it at the project root, and a trailing `/` takes everything
+//! under the folder; `*` stays inside one folder and `**` crosses folders. A
+//! `\` reads as `/`, the Windows separator, as the other path arguments read it.
+//!
+//! Every `codegraph` here runs with a private `HOME`, registries of its own and
+//! no daemon.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+/// A test of upstream's fixture: it imports the function the cases change.
+const PY_TEST: &str =
+    "from math_utils import add_one\n\ndef test_add_one():\n    assert add_one(1) == 2\n";
+
+/// Every test `tests/**/*.py` and `tests/` name in the fixture.
+const ALL_PY_TESTS: &[&str] = &[
+    "other/tests/test_math_utils.py",
+    "tests/test_math_utils.py",
+    "tests/unit/deep/test_math_utils.py",
+    "tests/unit/test_math_utils.py",
+];
+
+/// The tests below the root's own `tests/` folder.
+const ROOT_PY_TESTS: &[&str] = &[
+    "tests/test_math_utils.py",
+    "tests/unit/deep/test_math_utils.py",
+    "tests/unit/test_math_utils.py",
+];
+
+/// The tests directly in a `tests/` folder, at any depth.
+const DIRECT_PY_TESTS: &[&str] = &["other/tests/test_math_utils.py", "tests/test_math_utils.py"];
+
+/// One case: the changed file, the filter, and the tests `affected` names.
+struct Case {
+    changed: &'static str,
+    filter: &'static str,
+    tests: &'static [&'static str],
+}
+
+static NEXT_FIXTURE: AtomicU32 = AtomicU32::new(0);
+
+/// Upstream's fixture, indexed, in a scratch directory of its own.
+struct Fixture {
+    base: PathBuf,
+    project: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "cg-affected-filter-{}-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = base.join("project");
+        let fixture = Self {
+            project: project.to_str().expect("a UTF-8 temp path").to_string(),
+            base,
+        };
+        fs::create_dir_all(fixture.base.join("home")).unwrap();
+        let spec = |rel: &str| {
+            format!("import {{ login }} from '{rel}';\ntest('logs in', () => login('a'));\n")
+        };
+        let files = [
+            (
+                "math_utils.py",
+                "def add_one(value):\n    return value + 1\n".to_string(),
+            ),
+            ("tests/test_math_utils.py", PY_TEST.to_string()),
+            ("tests/unit/test_math_utils.py", PY_TEST.to_string()),
+            ("tests/unit/deep/test_math_utils.py", PY_TEST.to_string()),
+            ("other/tests/test_math_utils.py", PY_TEST.to_string()),
+            ("checks/math_check.py", PY_TEST.to_string()),
+            (
+                "tests/test_math_utils.py.bak",
+                "# a backup, not a test\n".to_string(),
+            ),
+            (
+                "tests/.hidden.py",
+                "# a dotfile the filter names\n".to_string(),
+            ),
+            (
+                "src/login.ts",
+                "export function login(user: string): boolean { return user.length > 0; }\n"
+                    .to_string(),
+            ),
+            ("e2e/login.spec.ts", spec("../src/login")),
+            ("apps/web/e2e/login.spec.ts", spec("../../../src/login")),
+            ("xe2e/login.spec.ts", spec("../src/login")),
+        ];
+        for (rel, body) in files {
+            let path = project.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, body).unwrap();
+        }
+        let init = fixture.run(&["init", &fixture.project]);
+        assert!(init.status.success(), "init: {}", describe(&init));
+        fixture
+    }
+
+    /// `codegraph <args>` with the private home, registries of its own, no
+    /// daemon, no watcher and none of the switches a developer's shell may set.
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_codegraph"))
+            .args(args)
+            .current_dir(&self.base)
+            .env("HOME", self.base.join("home"))
+            .env("USERPROFILE", self.base.join("home"))
+            .env("XDG_CONFIG_HOME", self.base.join("xdg"))
+            .env("HERMES_HOME", self.base.join("hermes"))
+            .env("CODEGRAPH_MCP_REGISTRY_DIR", self.base.join("mcp-registry"))
+            .env(
+                "CODEGRAPH_HTTP_REGISTRY_DIR",
+                self.base.join("http-registry"),
+            )
+            .env("CODEGRAPH_NO_DAEMON", "1")
+            .env("CODEGRAPH_NO_WATCH", "1")
+            .env_remove("CODEGRAPH_DIR")
+            .env_remove("CODEGRAPH_DEBUG")
+            .env_remove("CODEGRAPH_MCP_TOOLS")
+            .env_remove("APP_CONFIG")
+            .env_remove("RUST_LOG")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("APPDATA")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the codegraph binary")
+    }
+
+    /// `affected <changed> --filter <filter>` and the tests it names, or why
+    /// it gave none.
+    fn affected_tests(&self, changed: &str, filter: &str) -> Result<Vec<String>, String> {
+        let output = self.run(&["affected", changed, "--filter", filter, "-p", &self.project]);
+        if !output.status.success() {
+            return Err(describe(&output));
+        }
+        let answer: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("stdout is not JSON ({error}): {}", describe(&output)))?;
+        let tests = answer["affectedTests"]
+            .as_array()
+            .ok_or_else(|| format!("no affectedTests array: {answer}"))?;
+        Ok(tests
+            .iter()
+            .map(|test| test.as_str().unwrap_or_default().to_string())
+            .collect())
+    }
+
+    /// Every case whose answer is not the one it expects fails the test, named
+    /// with what it got.
+    #[track_caller]
+    fn check(&self, cases: &[Case]) {
+        let failures = cases
+            .iter()
+            .filter_map(|case| {
+                let expected: Vec<String> = case.tests.iter().map(|t| t.to_string()).collect();
+                match self.affected_tests(case.changed, case.filter) {
+                    Ok(got) if got == expected => None,
+                    got => Some(format!(
+                        "affected {} --filter {}: got {got:?}, expected {expected:?}",
+                        case.changed, case.filter
+                    )),
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            failures.is_empty(),
+            "{} of {} cases failed:\n{}",
+            failures.len(),
+            cases.len(),
+            failures.join("\n")
+        );
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn describe(output: &Output) -> String {
+    format!(
+        "{}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
+#[test]
+fn double_star_matches_zero_folders_so_a_test_directly_in_tests_counts() {
+    Fixture::new().check(&[
+        Case {
+            changed: "math_utils.py",
+            filter: "tests/**/*.py",
+            tests: ALL_PY_TESTS,
+        },
+        // The changed test matches its own filter.
+        Case {
+            changed: "tests/test_math_utils.py",
+            filter: "tests/**/*.py",
+            tests: &["tests/test_math_utils.py"],
+        },
+    ]);
+}
+
+#[test]
+fn a_slash_pattern_matches_from_folder_boundaries_at_any_depth() {
+    Fixture::new().check(&[
+        // Not `xe2e/`, a folder whose name only ends in `e2e`.
+        Case {
+            changed: "src/login.ts",
+            filter: "e2e/*.spec.ts",
+            tests: &["apps/web/e2e/login.spec.ts", "e2e/login.spec.ts"],
+        },
+        // `*` stays inside the `tests/` folder, wherever that folder is.
+        Case {
+            changed: "math_utils.py",
+            filter: "tests/*.py",
+            tests: DIRECT_PY_TESTS,
+        },
+    ]);
+}
+
+#[test]
+fn a_leading_slash_or_dot_slash_anchors_the_pattern_at_the_project_root() {
+    Fixture::new().check(&[
+        Case {
+            changed: "math_utils.py",
+            filter: "/tests/*.py",
+            tests: &["tests/test_math_utils.py"],
+        },
+        Case {
+            changed: "math_utils.py",
+            filter: "./tests/*.py",
+            tests: &["tests/test_math_utils.py"],
+        },
+        Case {
+            changed: "math_utils.py",
+            filter: "/tests/**/*.py",
+            tests: ROOT_PY_TESTS,
+        },
+        Case {
+            changed: "src/login.ts",
+            filter: "/e2e/*.spec.ts",
+            tests: &["e2e/login.spec.ts"],
+        },
+    ]);
+}
+
+#[test]
+fn a_trailing_slash_takes_everything_under_the_folder() {
+    Fixture::new().check(&[Case {
+        changed: "math_utils.py",
+        filter: "tests/",
+        tests: ALL_PY_TESTS,
+    }]);
+}
+
+#[test]
+fn a_pattern_without_a_slash_matches_the_file_name_at_any_depth() {
+    Fixture::new().check(&[Case {
+        changed: "math_utils.py",
+        filter: "test_*.py",
+        tests: ALL_PY_TESTS,
+    }]);
+}
+
+/// The four upstream cases the old matcher already answered keep their
+/// answers.
+#[test]
+fn whole_names_folders_outside_the_test_conventions_and_dotfiles_keep_their_answers() {
+    Fixture::new().check(&[
+        // A changed `.bak` file is no test under `tests/*.py`.
+        Case {
+            changed: "tests/test_math_utils.py.bak",
+            filter: "tests/*.py",
+            tests: &[],
+        },
+        Case {
+            changed: "src/login.ts",
+            filter: "*.spec.ts",
+            tests: &[
+                "apps/web/e2e/login.spec.ts",
+                "e2e/login.spec.ts",
+                "xe2e/login.spec.ts",
+            ],
+        },
+        // A folder no test convention names.
+        Case {
+            changed: "math_utils.py",
+            filter: "checks/*.py",
+            tests: &["checks/math_check.py"],
+        },
+        // `*` matches a name that starts with a dot.
+        Case {
+            changed: "tests/.hidden.py",
+            filter: "tests/*.py",
+            tests: &["tests/.hidden.py"],
+        },
+    ]);
+}
+
+/// A `\` in the filter reads as `/`, as Windows writes a path, on every
+/// platform: a stored path always uses `/` and never holds a `\`.
+#[test]
+fn a_backslash_reads_as_a_folder_separator() {
+    Fixture::new().check(&[
+        Case {
+            changed: "math_utils.py",
+            filter: r"tests\*.py",
+            tests: DIRECT_PY_TESTS,
+        },
+        Case {
+            changed: "math_utils.py",
+            filter: r".\tests\*.py",
+            tests: &["tests/test_math_utils.py"],
+        },
+        Case {
+            changed: "math_utils.py",
+            filter: r"\tests\**\*.py",
+            tests: ROOT_PY_TESTS,
+        },
+        Case {
+            changed: "math_utils.py",
+            filter: r"tests\",
+            tests: ALL_PY_TESTS,
+        },
+    ]);
+}
+
+/// A glob that does not parse stops `affected` with an error that names it,
+/// instead of an answer in which nothing is a test.
+#[test]
+fn a_glob_that_does_not_parse_is_an_error_naming_it() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&[
+        "affected",
+        "math_utils.py",
+        "--filter",
+        "tests/{a,b",
+        "-p",
+        &fixture.project,
+    ]);
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert!(output.stdout.is_empty(), "{}", describe(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid --filter glob \"tests/{a,b\""),
+        "{}",
+        describe(&output)
+    );
+}
