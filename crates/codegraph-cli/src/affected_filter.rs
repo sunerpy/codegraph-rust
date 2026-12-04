@@ -19,8 +19,10 @@
 //! literal.
 //!
 //! Brackets and braces are read two ways, and a file matches when either
-//! reading does: as glob syntax, `[abc]` a class and `{a,b}` alternatives, and
-//! as the characters themselves, as picomatch also reads `[abc]`. Read as the
+//! reading does: as glob syntax, `[abc]` a class, `[!abc]` or `[^abc]` one of
+//! every other character but `/`, which it keeps inside one folder as `?`
+//! is, and `{a,b}` alternatives; and as the characters themselves, as
+//! picomatch also reads `[abc]`. Read as the
 //! characters themselves, everything from a `[` or `{` to the `]` or `}` that
 //! closes it is literal, a `*` or `?` inside included, and so is everything
 //! after a `[` or `{` that nothing closes. So `src/routes/[slug]/` names
@@ -223,10 +225,10 @@ impl Glob {
         }
     }
 
-    /// The glob as glob syntax, with the braces of an escape literal, or
-    /// `None` when globset would not read it as [`Glob::read`] did: the `]`
-    /// of an escape's literal brace, `[{]` or `[}]`, would close a `[` that
-    /// nothing else closes.
+    /// The glob as glob syntax, with the braces of an escape literal and each
+    /// negated class leaving out a `/` too, or `None` when globset would not
+    /// read it as [`Glob::read`] did: the `]` of an escape's literal brace,
+    /// `[{]` or `[}]`, would close a `[` that nothing else closes.
     fn syntax(&self) -> Option<String> {
         if let Some(open) = self.unclosed_class
             && self.chars[open..]
@@ -236,11 +238,18 @@ impl Glob {
             return None;
         }
         let mut glob = String::with_capacity(self.chars.len());
-        for c in &self.chars {
-            match *c {
+        let mut at = 0;
+        while at < self.chars.len() {
+            if let (GlobChar::Char('['), Some(end)) = (self.chars[at], self.closes[at]) {
+                push_class(&mut glob, &self.chars[at..=end]);
+                at = end + 1;
+                continue;
+            }
+            match self.chars[at] {
                 GlobChar::Brace(c) => push_literal(&mut glob, c),
                 GlobChar::Char(c) => glob.push(c),
             }
+            at += 1;
         }
         Some(glob)
     }
@@ -273,6 +282,106 @@ impl Glob {
 fn push_literal(glob: &mut String, c: char) {
     glob.push('[');
     glob.push(c);
+    glob.push(']');
+}
+
+/// `class`, from its `[` to its `]`, as globset reads it, with an escape's
+/// braces in it members as any character is. globset writes a negated class
+/// as a regex class that also takes a `/`, so a negated one is written anew
+/// with a `/` among its members: like `?`, it then stays inside one folder,
+/// as picomatch's `[^...]` does. One whose range is inverted is left as it
+/// is, for globset to report.
+fn push_class(glob: &mut String, class: &[GlobChar]) {
+    let negated = matches!(class.get(1), Some(GlobChar::Char('!' | '^')));
+    let members = &class[1 + usize::from(negated)..class.len() - 1];
+    match negated.then(|| class_ranges(members)).flatten() {
+        Some(ranges) => push_negated_with_slash(glob, ranges),
+        None => glob.extend(class.iter().map(|c| c.char())),
+    }
+}
+
+/// The members of a class as globset reads them, as ranges: a `]` or a `-`
+/// first is itself, a `-` last is itself, and a `-` between two characters
+/// makes a range, which a further `-` and character extend. `None` for a
+/// range whose end comes before its start, which globset reports.
+fn class_ranges(members: &[GlobChar]) -> Option<Vec<(char, char)>> {
+    let mut ranges: Vec<(char, char)> = Vec::with_capacity(members.len());
+    let mut in_range = false;
+    for (index, member) in members.iter().enumerate() {
+        let c = member.char();
+        if index == 0 && matches!(c, ']' | '-') {
+            ranges.push((c, c));
+        } else if in_range {
+            // A range follows a member: the first one is always pushed.
+            let range = ranges.last_mut()?;
+            range.1 = c;
+            if range.1 < range.0 {
+                return None;
+            }
+            in_range = false;
+        } else if c == '-' {
+            in_range = true;
+        } else {
+            ranges.push((c, c));
+        }
+    }
+    if in_range {
+        ranges.push(('-', '-'));
+    }
+    Some(ranges)
+}
+
+/// The negated class of `ranges` and `/`, written so that globset reads
+/// exactly those members: the ranges sorted and merged, a `]` taken out of
+/// them and written first, a `-` taken out and written last, where globset
+/// reads each as itself.
+fn push_negated_with_slash(glob: &mut String, ranges: Vec<(char, char)>) {
+    let mut ranges: Vec<(u32, u32)> = ranges
+        .into_iter()
+        .map(|(start, end)| (u32::from(start), u32::from(end)))
+        .chain([(u32::from('/'), u32::from('/'))])
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    let (dash, close) = (u32::from('-'), u32::from(']'));
+    let (mut has_dash, mut has_close) = (false, false);
+    let mut pieces = Vec::with_capacity(merged.len() + 2);
+    for (mut start, end) in merged {
+        for special in [dash, close] {
+            if start <= special && special <= end {
+                if start < special {
+                    pieces.push((start, special - 1));
+                }
+                has_dash |= special == dash;
+                has_close |= special == close;
+                start = special + 1;
+            }
+        }
+        if start <= end {
+            pieces.push((start, end));
+        }
+    }
+    let member = |code: u32| char::from_u32(code).expect("a member of the class is a char");
+    glob.push_str("[!");
+    if has_close {
+        glob.push(']');
+    }
+    for (start, end) in pieces {
+        glob.push(member(start));
+        if end > start {
+            glob.push('-');
+            glob.push(member(end));
+        }
+    }
+    if has_dash {
+        glob.push('-');
+    }
     glob.push(']');
 }
 
