@@ -168,6 +168,17 @@ static NAMES: [Name; 4] = [
     },
 ];
 
+/// A file at the project root whose name starts with a line feed, so its
+/// stored path does too. [`cli_path_arguments_read_printed_paths_back`]
+/// indexes it beside [`NAMES`]; its function calls the first one's.
+static ROOT_LINE_FEED: Name = Name {
+    stored: "\nhotel.ts",
+    escaped: "\\u{000A}hotel.ts",
+    file_query: "hotel.ts",
+    function: "hotelLineFeed",
+    calls: "alphaLineFeed",
+};
+
 /// The decoy project's file a printed path is taken for.
 const DECOY_REAL: &str = "src/a\nb.ts";
 /// How text output prints [`DECOY_REAL`].
@@ -251,7 +262,11 @@ fn all_names() -> Vec<&'static Name> {
 
 /// The names of every project.
 fn every_name() -> impl Iterator<Item = &'static Name> {
-    NAMES.iter().chain(&GODOT).chain(&COLLAPSED)
+    NAMES
+        .iter()
+        .chain(std::iter::once(&ROOT_LINE_FEED))
+        .chain(&GODOT)
+        .chain(&COLLAPSED)
 }
 
 /// Whether text output writes `c` as `\u{XXXX}`.
@@ -377,9 +392,17 @@ impl Project {
 
     /// A project of the files of [`NAMES`] but `skip`, not indexed yet.
     fn of_names(skip: &[&Name]) -> Self {
-        let files: Vec<(&str, String)> = NAMES
-            .iter()
-            .filter(|name| !skip.iter().any(|skipped| skipped.stored == name.stored))
+        Self::of(
+            NAMES
+                .iter()
+                .filter(|name| !skip.iter().any(|skipped| skipped.stored == name.stored)),
+        )
+    }
+
+    /// A project of the files of `names`, each defining its function, which
+    /// calls the one it names, not indexed yet.
+    fn of<'a>(names: impl Iterator<Item = &'a Name>) -> Self {
+        let files: Vec<(&str, String)> = names
             .map(|name| {
                 let source = format!(
                     "export function {}(depth: number): number {{\n  return depth > 0 ? {}(depth - 1) : 0;\n}}\n",
@@ -394,9 +417,16 @@ impl Project {
     /// The project of [`NAMES`]: create the files, index them, and check that
     /// the index stores each name exactly.
     fn indexed() -> Self {
-        let project = Self::of_names(&[]);
+        Self::indexed_with(&[])
+    }
+
+    /// The project of [`NAMES`] and `more`, indexed: [`Project::indexed`]
+    /// with more files.
+    fn indexed_with(more: &[&'static Name]) -> Self {
+        let names: Vec<&Name> = NAMES.iter().chain(more.iter().copied()).collect();
+        let project = Self::of(names.iter().copied());
         project.run(&["init", project.root_arg()]);
-        let mut expected: Vec<String> = NAMES.iter().map(|name| name.stored.to_string()).collect();
+        let mut expected: Vec<String> = names.iter().map(|name| name.stored.to_string()).collect();
         expected.sort();
         assert_eq!(
             project.stored_paths(),
@@ -1501,12 +1531,17 @@ fn index_messages_escape_control_characters_in_stored_names() {
 
 #[test]
 fn cli_path_arguments_read_printed_paths_back() {
-    let project = Project::indexed();
+    // A stored path that starts with a line feed reads back as the others do.
+    let project = Project::indexed_with(&[&ROOT_LINE_FEED]);
+    let names: Vec<&Name> = NAMES
+        .iter()
+        .chain(std::iter::once(&ROOT_LINE_FEED))
+        .collect();
     let root = project.root_arg();
     let mut report = Report::default();
     let flat = ["files", "-p", root, "--format", "flat"];
-    let listing = project.text(&mut report, &flat, &all_names());
-    for name in &NAMES {
+    let listing = project.text(&mut report, &flat, &names);
+    for name in names.iter().copied() {
         let function = name.function;
         let printed = name.printed();
         let given = printed.as_str();

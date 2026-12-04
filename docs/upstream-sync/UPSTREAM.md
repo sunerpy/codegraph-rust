@@ -309,6 +309,89 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-04 — `60b0d7a9` (#3029) and `619b5a62` (#3344) PORTED: `affected --filter` is a real glob; `callers`, `callees` and `impact` name files changed since the last index
+
+The v1.6.4 audit recorded `60b0d7a9` (#3029, row 103) and `619b5a62` (#3344,
+row 256) as `PORT`. `affected --filter` was a matcher of its own, anchored at
+both ends, whose `*` also crossed `/`, so 10 of the 14 cases of upstream's
+`cli-affected-filter-globs.test.ts` failed. `callers`, `callees` and `impact`
+printed the indexed lines of a file edited or deleted since the last sync as
+current, with exit 0, an empty stderr and nothing in `--json` to mark them.
+This change ports both. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `60b0d7a9` affected filter | **PORT** | `affectedFilterMatcher` (`src/bin/codegraph.ts`) compiles the glob with picomatch (`dot: true`, `windows: false`) against the project-relative path: a pattern without a `/` matches the file name, one with a `/` gets an implicit leading `**/`, a leading `/` or `./` anchors it at the root, and a trailing `/` takes the folder; a pattern picomatch rejects is an invalid `--filter` | `AffectedFilter` (`crates/codegraph-cli/src/affected_filter.rs`) compiles each reading of the filter (`path_readings`) with globset after the same four rules, with `*` kept inside one folder, twice, through a `GlobSet`: as glob syntax, with each negated class leaving out `/` as well, dropped when it does not compile or its braces nest more than 200 deep, and with each bracket or brace group literal from its opener to its closer; `cmd_affected` (`crates/codegraph-cli/src/main.rs`) reads an empty filter as none and, before it resolves the project, exits 1 with `invalid --filter glob "<glob>": <reason>` for a filter that ends with a line break or is too long to compile | which files `affectedTests` lists, and an error for a filter that ends with a line break; `files --pattern` keeps its matcher; codegraph-rs depends on the workspace's `globset`; no graph or schema change ([`cli.md`](../cli.md#codegraph-affected--which-files-count-as-tests)) | `crates/codegraph-cli/tests/c_early_cli/affected_filter.rs` (upstream's 14 cases in six tests, `a_backslash_reads_as_a_folder_separator`, `brackets_and_braces_also_match_themselves`, `a_wildcard_between_brackets_names_no_other_route_folder`, `a_wildcard_between_brackets_or_braces_is_literal_in_their_literal_reading`, `a_negated_class_stays_inside_one_folder`, `a_negated_class_of_consecutive_non_ascii_characters_takes_other_non_ascii_names`, `a_glob_whose_braces_or_range_do_not_parse_reads_literally`, `a_glob_nested_too_deeply_to_compile_reads_literally`, `braces_nested_tens_of_thousands_deep_read_literally_without_a_crash`, `an_empty_filter_is_no_filter`, `a_filter_is_used_as_given`, `a_filter_that_ends_with_a_line_break_is_an_error_naming_it`, `a_filter_that_starts_with_a_line_break_matches_as_given`, `a_stored_path_that_starts_with_a_line_break_is_its_own_filter`, `a_filter_that_cannot_be_used_stops_before_the_project_is_read`); `affected_filter::tests` in the `codegraph` binary; `c_early_index/control_char_names.rs::cli_path_arguments_read_printed_paths_back`, whose names include a file at the root that starts with a line feed |
+| `619b5a62` line drift | **PORT** | `fileDrift` and `filesChangedSinceIndexed` (`src/graph/file-drift.ts`): equal size and floored mtime mean current with no read, and a mismatch hashes the file; `warnChangedOnDisk` names the `changed` and `missing` files, before the listing, or on stderr under `--json`, whose answer also gains a top-level `changedOnDisk` list; the MCP stale-slice gate calls the same check | `ChangedOnDisk` (`crates/codegraph-cli/src/line_drift.rs`) checks each file whose lines `cmd_callers`, `cmd_callees` and `cmd_impact` print with `stat_matches` and `source_matches`, which `crates/codegraph-core/src/freshness.rs` now holds for the MCP engine's source probe (`read_contained_source`) too; one `warning:` line on stderr, and `changedOnDisk` on every JSON entry that carries a `filePath` | one stderr line and an added boolean on JSON entries; stdout text, exit status, the other JSON fields and the MCP answers unchanged; no graph or schema change ([`cli.md`](../cli.md#callers-callees-and-impact--files-changed-since-the-last-index)) | `crates/codegraph-cli/tests/c_early_cli/cli_line_drift.rs` (upstream's fixture: the three moved-line cases, the deleted file, the untouched project and the same-bytes rewrite; the contract tests `text_output_is_unchanged_and_the_warning_is_one_line_on_stderr` and `json_entries_carry_changed_on_disk_and_keep_their_other_fields`; the plural, count and escape cases; a same-size edit with its mtime put back and, on Unix, a file that now links out of the project; a printed file replaced by a directory, a changed caller that `--limit 1` leaves out, a file within the project's own `max_file_size`, and the default limit when the project's configuration does not load); `freshness::tests` in `codegraph-core` |
+
+Differences from upstream are deliberate. A `\` in the filter reads as `/` on
+every platform, as the other path arguments read a Windows separator, where
+upstream (picomatch with `windows: false`) reads it as an escape. The Rust
+glob therefore has no escape character, and a class such as `[*]` matches a
+literal metacharacter. Every `[...]` and `{...}` matches both as glob syntax
+and as the characters themselves, each reading taken over the whole glob, so a
+stored name holding brackets or braces is its own filter. In the second
+reading everything from a `[` or `{` to the `]` or `}` that closes it is
+literal, a `*` or `?` inside included, and so is everything after a `[` or `{`
+that nothing closes. picomatch reads a class both ways only when it holds no
+range or other regex character (`[id]`, not `[a-c]`), and mixes the two
+readings bracket by bracket; it reads `{id}` without a comma as literal braces
+around a glob (`{?}` matches `{x}`, where Rust's matches `x` and the name
+`{?}`) and `{a,b}` as alternatives only. A glob with a brace that has no pair,
+an inverted range such as `[z-a]` or braces nested too deeply to compile keeps
+its literal reading only in Rust, where picomatch reads a lone `}` literally
+and the rest as syntax, and lets an unclosed `{` or `[z-a]` match nothing.
+picomatch matches a name that equals the glob before it reads any syntax: the
+file name, for a glob without a `/`, and the path, for an anchored glob once
+its leading `/` or `./` is dropped. So the readings above hold for every name
+but that one: `{a,b}`, `[a-c].ts`, `a{b`, `[z-a].ts` and `/src/{a,b}.ts` match
+the name they spell in both matchers, while `src/{a,b}.ts`, which upstream
+begins with `**/`, matches the path `src/{a,b}.ts` in Rust only. Rust hands no
+braces nested more than 200 deep to globset, which builds its regex by
+recursion and overflows the stack tens of thousands of levels down; braces
+that hold a comma or more than the next pair at every level reach the regex
+parser's nesting limit sooner, well before 200 levels. A `[` that no `]` closes
+is literal in both, but globset takes a `]` right after `[` or `[!` as a
+member, so `[!]` never closes, where picomatch reads it as the class of `!`. A
+negated class matches no `/`, as picomatch's `[^...]` does; Rust negates
+`[!...]` as well, as globset does, where picomatch without `posix` reads its
+`!` as a member. globset reads a `-` after a range as extending it (`[a-c-e]`
+is `a` to `e`). `?` and a class match one byte in Rust (globset compiles to
+byte regexes) and one character in picomatch, so `src/?.ts` misses `src/é.ts`
+and `[é]` never matches `é`. picomatch's `**` matches no name that holds a CR,
+an LF, U+2028 or U+2029, and a `*` that begins a name none that starts with
+one, where Rust's wildcards match them. picomatch reads a `**` that begins a
+name and is followed by a `{` as crossing folders, so `tests/**{a,b}.py`
+matches `tests/u/a.py`, where globset reads a `**` that is not a whole folder
+name as `*`. picomatch's extglobs (`+(a|b)`, `@(...)`, `!(...)`, `?(...)`,
+`*(...)`), a leading `!` that negates the pattern, POSIX classes such as
+`[[:alpha:]]` and the regex characters it passes on, such as a `|` beside a
+brace group, which splits its regex (`{a,b}|c` matches `c`), are no syntax in
+Rust, whose glob reads their characters as ordinary glob characters. globset
+drops an empty alternative (`{a,}` is `a`), where picomatch also matches the
+empty string, and its `x/**`, and a trailing `x/`, need something below `x`,
+where picomatch also matches `x`. A second `./` after the leading `./` or `/`
+(`././tests/*.py`), which picomatch drops, makes the Rust glob match nothing.
+The pattern is not trimmed: an empty one is no filter, as upstream's
+`if (options.filter)` reads it, and one that ends with a CR or an LF is an
+error where upstream trims it; a line break anywhere else, at the start too,
+is part of the glob, so a stored path that starts with one is its own filter.
+Rust's `affected` prints JSON only, so the port reads `affectedTests` where
+upstream's test reads `--quiet`.
+
+The drift warning goes to stderr in text output too, where upstream prints it
+on stdout before the listing, so stdout stays byte for byte what it was. Under
+`--json` every entry with a `filePath` carries `changedOnDisk: true|false`,
+where upstream adds a top-level `changedOnDisk` array only when a file changed.
+A file whose size or mtime moved and that cannot be read, or that the index
+keeps no record of, counts as changed, as the MCP tools' drift gate reads it;
+upstream calls both unknown and says nothing. A file whose size and mtime
+match is current without a read, while the MCP probe, which reads every file
+it serves, reports one it cannot read as possibly drifted. A stored path that
+leads outside the project root, itself or through a link, is not counted, as
+in the MCP tools. Upstream's test that the read commands never load the MCP
+tools module is Node-only.
+
 ### 2026-12-04 — `33dc2ae7`, `a565f215` and `2afee00c` (#2933) PORTED: the viewer's route list counts routes, saved trails keep to their format, and a file named with % opens as itself
 
 The v1.6.4 audit recorded these three viewer commits as `PORT` for C-early

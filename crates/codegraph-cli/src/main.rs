@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use affected_filter::AffectedFilter;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -37,14 +38,17 @@ use codegraph_store::queries::SearchResult;
 use codegraph_store::{CorruptReason, ExtractionStatus, IndexLease, SlotOutcome, Store};
 use diagnostics::{DiagnosticArgs, DiagnosticRun, IndexTracker};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use line_drift::ChangedOnDisk;
 use serde::Serialize;
 use serde_json::json;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+mod affected_filter;
 mod auto_init;
 mod diagnostics;
 mod installer;
+mod line_drift;
 #[cfg(unix)]
 mod sigpipe;
 mod structural_gate;
@@ -476,7 +480,11 @@ enum Command {
         path: Option<PathBuf>,
         #[arg(short, long, default_value_t = 5)]
         depth: usize,
-        /// glob used to classify affectedTests; does NOT filter affectedFiles. Example: tests/*
+        /// Glob for the files that count as tests (affectedTests; it does NOT
+        /// filter affectedFiles), matched against the whole path: `*_test.go`
+        /// matches the file name at any depth, `e2e/*.spec.ts` that folder at
+        /// any depth, `/tests/**/*.py` from the project root only, and
+        /// `tests/` everything under the folder.
         #[arg(short, long, value_name = "GLOB")]
         filter: Option<String>,
     },
@@ -6588,13 +6596,17 @@ fn cmd_callers(
         Related::Callers,
         file.as_deref(),
     )?;
+    let changed = ChangedOnDisk::check(&store, &project, related_report_files(&report))?;
+    changed.warn();
     let godot = godot_honesty_for_symbol(&store, &project, &symbol)?;
     if json_output {
         let targets = report
             .definitions
             .iter()
             .flat_map(|definition| definition.roots.iter())
-            .map(|node| definition_json(std::slice::from_ref(node))["definition"].clone())
+            .map(|node| {
+                changed.marked(definition_json(std::slice::from_ref(node))["definition"].clone())
+            })
             .collect::<Vec<_>>();
         print_json_pretty(&json!({
             "symbol": symbol,
@@ -6604,8 +6616,8 @@ fn cmd_callers(
             "file": file,
             "filteredOut": report.filtered_out,
             "note": report.note,
-            "definitions": related_definitions_json(&report, Related::Callers),
-            "callers": related_union_json(&report, Related::Callers),
+            "definitions": related_definitions_json(&report, Related::Callers, &changed),
+            "callers": related_union_json(&report, Related::Callers, &changed),
             "total": report.total,
             "limit": report.limit,
             "truncated": report.total > report.limit,
@@ -6639,12 +6651,16 @@ fn cmd_callees(
         Related::Callees,
         file.as_deref(),
     )?;
+    let changed = ChangedOnDisk::check(&store, &project, related_report_files(&report))?;
+    changed.warn();
     if json_output {
         let targets = report
             .definitions
             .iter()
             .flat_map(|definition| definition.roots.iter())
-            .map(|node| definition_json(std::slice::from_ref(node))["definition"].clone())
+            .map(|node| {
+                changed.marked(definition_json(std::slice::from_ref(node))["definition"].clone())
+            })
             .collect::<Vec<_>>();
         print_json_pretty(&json!({
             "symbol": symbol,
@@ -6654,8 +6670,8 @@ fn cmd_callees(
             "file": file,
             "filteredOut": report.filtered_out,
             "note": report.note,
-            "definitions": related_definitions_json(&report, Related::Callees),
-            "callees": related_union_json(&report, Related::Callees),
+            "definitions": related_definitions_json(&report, Related::Callees, &changed),
+            "callees": related_union_json(&report, Related::Callees, &changed),
             "total": report.total,
             "limit": report.limit,
             "truncated": report.total > report.limit,
@@ -6749,17 +6765,26 @@ fn cmd_impact(
         }
         resource_referrers.extend(definition.resource_referrers.iter().cloned());
     }
+    let changed = ChangedOnDisk::check(
+        &store,
+        &project,
+        impact_report_files(&definitions, &affected),
+    )?;
+    changed.warn();
     let godot = godot_honesty_for_symbol(&store, &project, &symbol)?;
     if json_output {
         let targets = definitions
             .iter()
             .flat_map(|definition| definition.roots.iter())
-            .map(|node| definition_json(std::slice::from_ref(node))["definition"].clone())
+            .map(|node| {
+                changed.marked(definition_json(std::slice::from_ref(node))["definition"].clone())
+            })
             .collect::<Vec<_>>();
         let definition_json = definitions
             .iter()
             .map(|definition| {
                 let mut value = crate::definition_json(&definition.roots);
+                changed.mark(&mut value["definition"]);
                 let object = value.as_object_mut().expect("definition JSON is object");
                 object.insert("nodeCount".to_string(), json!(definition.affected.len()));
                 object.insert(
@@ -6786,7 +6811,7 @@ fn cmd_impact(
                                         .expect("affected node summary is object")
                                         .insert("id".to_string(), json!(id));
                                 }
-                                value
+                                changed.marked(value)
                             })
                             .collect(),
                     ),
@@ -6796,6 +6821,13 @@ fn cmd_impact(
                     serde_json::to_value(&definition.edges).expect("impact edges serialize"),
                 );
                 value
+            })
+            .collect::<Vec<_>>();
+        let affected_json = affected
+            .iter()
+            .map(|node| {
+                changed
+                    .marked(serde_json::to_value(node).expect("affected node summary serializes"))
             })
             .collect::<Vec<_>>();
         print_json_pretty(&json!({
@@ -6811,7 +6843,7 @@ fn cmd_impact(
             "nodeCount": affected.len(),
             "edgeCount": union_edges.len() + resource_referrers.len(),
             "resourceEdgeCount": resource_referrers.len(),
-            "affected": affected,
+            "affected": affected_json,
             "godotDynamic": godot.as_json(),
         }))?;
     } else {
@@ -6988,6 +7020,13 @@ fn cmd_affected(
     depth: usize,
     filter: Option<String>,
 ) -> Result<()> {
+    // An empty filter is none, as upstream's `if (options.filter)` reads it.
+    // One that cannot be used stops the command before the project is read.
+    let filter = filter
+        .as_deref()
+        .filter(|filter| !filter.is_empty())
+        .map(AffectedFilter::parse)
+        .transpose()?;
     let project = resolve_required_project(path)?;
     let store = open_store(&project)?;
     if files.is_empty() {
@@ -7004,7 +7043,7 @@ fn cmd_affected(
     let mut affected = HashSet::new();
     let mut traversed = HashSet::new();
     for file in &files {
-        if is_test_file(file, filter.as_deref()) {
+        if is_test_file(file, filter.as_ref()) {
             affected.insert(file.clone());
             continue;
         }
@@ -7023,7 +7062,7 @@ fn cmd_affected(
                     continue;
                 }
                 traversed.insert(dependent.clone());
-                if is_test_file(&dependent, filter.as_deref()) {
+                if is_test_file(&dependent, filter.as_ref()) {
                     affected.insert(dependent);
                 } else {
                     queue.push_back((dependent, current_depth + 1));
@@ -9283,7 +9322,11 @@ fn definition_json(roots: &[Node]) -> serde_json::Value {
     })
 }
 
-fn related_definitions_json(report: &RelatedReport, related: Related) -> Vec<serde_json::Value> {
+fn related_definitions_json(
+    report: &RelatedReport,
+    related: Related,
+    changed: &ChangedOnDisk,
+) -> Vec<serde_json::Value> {
     report
         .definitions
         .iter()
@@ -9306,6 +9349,7 @@ fn related_definitions_json(report: &RelatedReport, related: Related) -> Vec<ser
                 })
                 .collect::<Vec<_>>();
             let mut value = definition_json(&definition.roots);
+            changed.mark(&mut value["definition"]);
             let object = value.as_object_mut().expect("definition JSON is object");
             let key = match related {
                 Related::Callers => "callers",
@@ -9325,7 +9369,7 @@ fn related_definitions_json(report: &RelatedReport, related: Related) -> Vec<ser
                                 "relationships".to_string(),
                                 json!(relationships(node, &definition.edges, related)),
                             );
-                            value
+                            changed.marked(value)
                         })
                         .collect(),
                 ),
@@ -9370,7 +9414,11 @@ fn relationships(node: &Node, edges: &[Edge], related: Related) -> Vec<&'static 
 
 /// The legacy union list with each node's relationships across every
 /// definition.
-fn related_union_json(report: &RelatedReport, related: Related) -> Vec<serde_json::Value> {
+fn related_union_json(
+    report: &RelatedReport,
+    related: Related,
+    changed: &ChangedOnDisk,
+) -> Vec<serde_json::Value> {
     let edges = report
         .definitions
         .iter()
@@ -9389,9 +9437,46 @@ fn related_union_json(report: &RelatedReport, related: Related) -> Vec<serde_jso
                     "relationships".to_string(),
                     json!(relationships(node, &edges, related)),
                 );
-            value
+            changed.marked(value)
         })
         .collect()
+}
+
+/// The stored paths whose lines a `callers` or `callees` answer prints: every
+/// definition's roots, the rows each definition shows, and the union's rows.
+fn related_report_files(report: &RelatedReport) -> impl Iterator<Item = &str> {
+    let roots = report
+        .definitions
+        .iter()
+        .flat_map(|definition| &definition.roots);
+    let shown = report
+        .definitions
+        .iter()
+        .flat_map(|definition| definition.nodes.iter().take(report.limit));
+    roots
+        .chain(shown)
+        .chain(&report.union)
+        .map(|node| node.file_path.as_str())
+}
+
+/// The stored paths whose lines an `impact` answer prints: every definition's
+/// roots and affected rows, and the union's rows.
+fn impact_report_files<'a>(
+    definitions: &'a [ImpactDefinitionReport],
+    affected: &'a [NodeSummary],
+) -> impl Iterator<Item = &'a str> {
+    let roots = definitions
+        .iter()
+        .flat_map(|definition| definition.roots.iter().map(|node| node.file_path.as_str()));
+    let rows = definitions.iter().flat_map(|definition| {
+        definition
+            .affected
+            .iter()
+            .map(|node| node.file_path.as_str())
+    });
+    roots
+        .chain(rows)
+        .chain(affected.iter().map(|node| node.file_path.as_str()))
 }
 
 /// Collected Godot honesty signals for the matched symbols of one query: the
@@ -10427,9 +10512,9 @@ fn glob_match_bytes(pattern: &[u8], value: &[u8]) -> bool {
 
 /// An explicit `--filter` glob fully REPLACES the heuristic — a user who names
 /// their test files takes precedence over any pattern table.
-fn is_test_file(file: &str, filter: Option<&str>) -> bool {
+fn is_test_file(file: &str, filter: Option<&AffectedFilter>) -> bool {
     if let Some(filter) = filter {
-        return path_readings(filter).any(|filter| glob_matches(&filter, file));
+        return filter.matches(file);
     }
     codegraph_core::file_class::is_test_file(file)
 }
@@ -11688,8 +11773,9 @@ mod pure_helper_tests {
 
     #[test]
     fn is_test_file_honors_explicit_filter_glob() {
-        assert!(is_test_file("src/a.rs", Some("src/*")));
-        assert!(!is_test_file("lib/a.rs", Some("src/*")));
+        let filter = AffectedFilter::parse("src/*").unwrap();
+        assert!(is_test_file("src/a.rs", Some(&filter)));
+        assert!(!is_test_file("lib/a.rs", Some(&filter)));
     }
 
     #[test]

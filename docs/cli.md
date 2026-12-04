@@ -36,7 +36,7 @@
 | `callers`         | Who calls a symbol (along calls/references/imports)                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `callees`         | What a symbol calls                                                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
 | `impact`          | Blast radius of changing a symbol (incoming deps, transitive)                                                                 | `<symbol>`, `-p`, `-d/--depth`, `-j`, `--strict`, `--file <FILE>`                                                                          |
-| `affected`        | Given changed files, the affected symbol set                                                                                  | `[files...]`, `-p`, `-d/--depth`, `--filter`                                                                                               |
+| `affected`        | Given changed files, the affected symbol set                                                                                  | `[files...]`, `-p`, `-d/--depth`, `--filter <GLOB>`                                                                                        |
 | `check`           | Detect circular dependencies (each cycle as `a.ts -> b.ts -> a.ts`)                                                           | `-p/--path`, `-j/--json`                                                                                                                   |
 | `audit`           | Read-only Godot resource audit: orphan resources, dangling references, impact                                                 | `-p`, `--orphans`, `--dangling`, `--impact <path>` (≥1 required), `--verify-plan`, `--include <PREFIX>`, `--exclude <PREFIX>`, `-j/--json` |
 | `export`          | Export the whole code graph as NetworkX node-link JSON                                                                        | `-p/--path`, `-o/--out <file>`, `--no-centrality`                                                                                          |
@@ -204,11 +204,13 @@ the query, and absolute, `..`, or symlink-escaping paths are never followed.
 > **`affected` output fields.** `codegraph affected` always emits JSON on stdout
 > (there is no `--json` flag). Its keys are `changedFiles` (the input files),
 > `affectedTests` (only the traversed dependents that look like test files, per
-> `--filter` or the default test-path heuristics), `affectedFiles` (the
-> sorted+deduped union of ALL traversed dependents plus the test set, so
-> `affectedFiles ⊇ affectedTests`), and `totalDependentsTraversed` (the traversal
-> count). `affectedFiles` LISTS the complete affected set — agreeing with
-> `impact` / `audit --impact` — where previously only the count was surfaced.
+> `--filter` or the default test-path heuristics; see
+> [which files count as tests](#codegraph-affected--which-files-count-as-tests)),
+> `affectedFiles` (the sorted+deduped union of ALL traversed dependents plus the
+> test set, so `affectedFiles ⊇ affectedTests`), and `totalDependentsTraversed`
+> (the traversal count). `affectedFiles` LISTS the complete affected set —
+> agreeing with `impact` / `audit --impact` — where previously only the count
+> was surfaced.
 
 ### Folders `init`, `index` and `sync` refuse
 
@@ -844,6 +846,138 @@ resource files that have no tree-sitter grammar and so no graph edges of their
 own. Such a target used to report `nodeCount: 13, edgeCount: 0` while listing 12
 referrers under `affected`; it now reports `edgeCount: 12` with
 `resourceEdgeCount: 12`. See [`godot.md`](godot.md#resource-audit-codegraph-audit).
+
+---
+
+## `callers`, `callees` and `impact` — files changed since the last index
+
+These three commands print line numbers from the index. After a file is
+edited, and before `codegraph sync` or a running daemon indexes it again, those
+lines can point at other code. Each command therefore checks the files whose
+lines its answer shows: the file of each definition and of each listed row. The
+check is the one the MCP tools make before they serve source. A file with the
+size and millisecond modification time the index keeps is unchanged and is not
+read. Otherwise its content hash decides, so a file written again with the same
+bytes is not a change. A file that changed or is gone is named in one warning
+line on stderr, with or without `--json`, and so is one whose size or
+modification time differs and that cannot be read, such as a directory in its
+place:
+
+```text
+warning: src/direct.ts changed on disk after it was last indexed, so line numbers from it may be off; run `codegraph sync` to update the index
+warning: 2 files changed on disk after they were last indexed (src/helper.ts, src/direct.ts), so line numbers from them may be off; run `codegraph sync` to update the index
+```
+
+The files are named in this order: first the files of the definitions, in the
+order of `targets`, then those of the rows. Text output can print them in
+another order: it shows each definition followed by its rows, and `impact`
+lists its rows by file name. Past five, the line names the first five and
+counts the rest (`… and 3 more`). A path is written as text output writes it
+([escaped control characters](#color-and-progress-output)). Nothing else
+changes: stdout holds the same answer, and the exit status is the same. A
+stored path that leads outside the project root, itself or through a link, is
+never read and is not flagged.
+
+Since size and modification time decide first, a file that cannot be read but
+still has the size and modification time the index keeps is taken as unchanged.
+The MCP tools read every file they serve, so they report such a file as
+possibly changed.
+
+Under `--json`, every entry that carries a `filePath` also carries
+`changedOnDisk`: `true` when that file changed on disk since it was last
+indexed, `false` otherwise. Those entries are each of `targets`, each
+`definitions[].definition`, each row of `definitions[].callers`,
+`definitions[].callees` or `definitions[].affected`, and each row of the
+top-level `callers`, `callees` or `affected` list. The other fields are
+unchanged.
+
+---
+
+## `codegraph affected` — which files count as tests
+
+`affected <files...>` follows the files that depend on the changed ones, up to
+`--depth` levels (5 by default), and prints JSON: `affectedFiles` lists them
+all and `affectedTests` the tests among them, a changed file that is a test
+included. A file counts as a test by the default test-path heuristics or, with
+`--filter <GLOB>`, by the glob alone. The glob is matched against the whole
+stored path, which always uses `/`:
+
+| `--filter`                      | Matches                                                                  | Does not match                                |
+| ------------------------------- | ------------------------------------------------------------------------ | --------------------------------------------- |
+| `test_*.py` (no `/`)            | the file name, at any depth: `test_a.py`, `tests/unit/test_a.py`         | `tests/unit/a_test.py`, `tests/test_a.py.bak` |
+| `e2e/*.spec.ts`                 | from any folder boundary: `e2e/a.spec.ts`, `apps/web/e2e/a.spec.ts`      | `xe2e/a.spec.ts`, `e2e/flows/a.spec.ts`       |
+| `tests/**/*.py`                 | `tests/a.py`, `tests/unit/deep/a.py`, `other/tests/a.py`                 | `tests.py`, `contests/a.py`                   |
+| `/tests/*.py` or `./tests/*.py` | from the project root only: `tests/a.py`                                 | `other/tests/a.py`, `tests/unit/a.py`         |
+| `tests/`                        | everything under any `tests/` folder: `tests/a.py`, `other/tests/b/c.md` | `tests.py`, `contests/a.py`                   |
+
+`*` and `?` stay inside one folder, and so does a class that leaves out its
+members, `[!a]` or `[^a]`: none of them matches a `/`. A class such as `[ab]`
+matches a `/` only when it names one, as `[/]` or the range `[.-0]` does. A
+`**` that is a whole folder name, as in `tests/**/*.py` or `tests/**`, crosses
+any number of folders, none included; one beside other characters, as in
+`tests/**.py`, is a `*`. A name that starts with a dot is matched like any
+other, and upper and lower case differ. `?` and a class such as `[abc]` or
+`[!a]` match one byte, not one character, so they are reliable for ASCII names
+only: `src/?.ts` does not match `src/é.ts`, whose `é` takes two bytes in UTF-8,
+`src/??.ts` does, and `[é]` matches neither.
+
+A `[...]` or `{...}` matches two ways: as glob syntax, where `[abc]` is one of
+the letters, `[!abc]` or `[^abc]` any other character but `/`, and `{a,b}`
+either word, and as the characters themselves. Read as the characters
+themselves, everything from a `[` or `{` to the `]` or `}` that closes it is
+literal, a `*`, `?` or `,` inside included, and so is everything after a `[`
+or `{` that nothing closes. A class closes at its first `]`, but for a `]`
+right after its `[`, or after its `!` or `^`, which is a member. So
+`src/routes/[slug]/` takes everything under a folder named `[slug]`, as
+SvelteKit names a route, `[*]` matches a `*` or the name `[*]` and no other
+name in brackets, such as a Next.js route folder `[id]`, and a stored path is
+its own filter. Each reading covers the whole glob: `[ab]{c,d}` matches `ac`
+and the name `[ab]{c,d}`, but not `[ab]c`. A glob with a `{` or a `}` that has
+no pair, an inverted range such as `[z-a]`, or braces nested too deeply to
+compile has the literal reading only. Braces nested more than 200 deep are
+never compiled as glob syntax; when every level holds a comma or more than the
+next pair of braces, as in `{a,{b,{c,…}}}`, the regex they compile to reaches
+its own nesting limit well before that depth, so they stop compiling sooner. A
+`[` that no `]` closes is literal.
+
+A `\` reads as `/`, as Windows writes a path, so `tests\*.py` is `tests/*.py`
+on every platform. The glob therefore has no escape character; `[*]` matches a
+literal `*`. The filter reads an escaped control character back as every path
+argument does ([path arguments](#color-and-progress-output)).
+
+`--filter ""` is no filter: the default heuristics decide. Otherwise the filter
+is used as given, not trimmed. One that ends with a line break (CR or LF), such
+as the CR that `"$(cat file)"` keeps from a file with CRLF line endings, stops
+the command before it reads the project: it exits 1 with
+`Error: invalid --filter glob "tests/**/*.py\u{000D}": it ends with a line break (CR or LF), such as the CR a line read from a file with CRLF line endings keeps`.
+No stored path ends with a line break: a file whose name does is not indexed.
+A line break anywhere else is part of the glob, as a stored name can hold one,
+at its start too. A glob too long to compile stops the command the same way,
+ending in `too long to compile`.
+
+These rules replaced a matcher that compared the glob with the whole path from
+the project root and let `*` cross `/`, so a filter written for it can answer
+differently:
+
+- `tests/*` took every file below the root's `tests/` folder, at any depth. It
+  now takes the files directly in any `tests/` folder; `/tests/` gives the old
+  answer.
+- `tests/**/*.py` missed the files directly in `tests/`, a changed one
+  included, and those under `other/tests/`. It takes them now.
+- `e2e/*.spec.ts` matched below the root's `e2e/` at any depth. It now
+  matches `apps/web/e2e/a.spec.ts` too, but no longer `e2e/flows/a.spec.ts`;
+  `e2e/**/*.spec.ts` takes both, and `/e2e/*.spec.ts` keeps to the root's
+  folder.
+- A pattern without a `/`, such as `test_*.py`, matched only from the root,
+  and one that starts with `/` or `./`, or ends with `/`, matched nothing.
+- A `[...]` or `{...}` matched its characters, a `*` or `?` between them still
+  a wildcard. It now also matches as a class or as alternatives, so
+  `src/[ab].ts` takes `src/a.ts` as well, and a `*` or `?` between them is a
+  character in the literal reading: `pages/[*]/*.test.tsx` no longer takes
+  `pages/[id]/a.test.tsx`.
+- `--filter ""` counted no file as a test. It is now no filter.
+- A filter that ends with a line break matched no stored path. It now stops
+  the command with the error above.
 
 ---
 

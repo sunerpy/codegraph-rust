@@ -623,6 +623,7 @@ dependencies = [
  "codegraph-store",
  "codegraph-ui",
  "codegraph-watch",
+ "globset",
  "indicatif",
  "interprocess",
  "jsonc-parser",
