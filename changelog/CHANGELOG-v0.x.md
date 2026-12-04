@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.57.0](https://github.com/sunerpy/codegraph-rust/compare/v0.56.3...v0.57.0) (2026-12-04)
+
+
+### Features
+
+* **mcp:** build the index on first use in a git repository root when CODEGRAPH_MCP_AUTO_INIT=1 is set ([#395](https://github.com/sunerpy/codegraph-rust/issues/395)) ([9cc340c](https://github.com/sunerpy/codegraph-rust/commit/9cc340c4148f2821e6792844467859e321f1952d))
+
+
+### Bug Fixes
+
+* **cli:** match affected --filter as a real glob and warn when printed lines may have moved ([#401](https://github.com/sunerpy/codegraph-rust/issues/401)) ([779a48a](https://github.com/sunerpy/codegraph-rust/commit/779a48a9c283433c47c791b3f215bed83ab920b5))
+* **core:** refuse a share spelling the root guard read as a local folder ([#396](https://github.com/sunerpy/codegraph-rust/issues/396)) ([6e78f55](https://github.com/sunerpy/codegraph-rust/commit/6e78f55409a787035a4b4f56367a91b86f113526))
+* **deps:** bump notify to 9 ([#394](https://github.com/sunerpy/codegraph-rust/issues/394)) ([a48d983](https://github.com/sunerpy/codegraph-rust/commit/a48d983c2c48fcf1d333b1242658c14b56330817))
+* **index:** report a source file the index cannot read instead of failing the whole run ([#399](https://github.com/sunerpy/codegraph-rust/issues/399)) ([02739a3](https://github.com/sunerpy/codegraph-rust/commit/02739a38a4e83de09344f589969c4b23d9c0144e))
+* **mcp:** read a Windows drive or share from a file URI root ([#390](https://github.com/sunerpy/codegraph-rust/issues/390)) ([6ca0943](https://github.com/sunerpy/codegraph-rust/commit/6ca09436c5d572e650dd89542e5e0e65b845397f))
+* **resolve:** never digest or walk a control input that could leave the project root ([#393](https://github.com/sunerpy/codegraph-rust/issues/393)) ([08e98a2](https://github.com/sunerpy/codegraph-rust/commit/08e98a2d6d47474448bb4b9a97f50f3d45e89c46))
+* **ui:** count routes in the route list, keep trails to their format, and open files named with % ([#400](https://github.com/sunerpy/codegraph-rust/issues/400)) ([0b7d8dd](https://github.com/sunerpy/codegraph-rust/commit/0b7d8dd61ad7845e063c3329d88d5a828d63575a))
+* **watch:** judge ignore_dirs by whole directory names, as the index does ([#389](https://github.com/sunerpy/codegraph-rust/issues/389)) ([9326c49](https://github.com/sunerpy/codegraph-rust/commit/9326c49b7b439c40b0b46b609bf10f116ee68b40))
+* **watch:** see changes in a project its repository ignores or a sparse checkout widened ([#398](https://github.com/sunerpy/codegraph-rust/issues/398)) ([654d0b1](https://github.com/sunerpy/codegraph-rust/commit/654d0b1e073ace316025ab0ba2a2927be4d2544a))
+
 ## [0.56.3](https://github.com/sunerpy/codegraph-rust/compare/v0.56.2...v0.56.3) (2026-12-03)
 
 
