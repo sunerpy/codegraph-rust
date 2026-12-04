@@ -7020,8 +7020,13 @@ fn cmd_affected(
     depth: usize,
     filter: Option<String>,
 ) -> Result<()> {
-    // A glob that does not parse stops the command before the project is read.
-    let filter = filter.as_deref().map(AffectedFilter::parse).transpose()?;
+    // An empty filter is none, as upstream's `if (options.filter)` reads it.
+    // One that cannot be used stops the command before the project is read.
+    let filter = filter
+        .as_deref()
+        .filter(|filter| !filter.is_empty())
+        .map(AffectedFilter::parse)
+        .transpose()?;
     let project = resolve_required_project(path)?;
     let store = open_store(&project)?;
     if files.is_empty() {

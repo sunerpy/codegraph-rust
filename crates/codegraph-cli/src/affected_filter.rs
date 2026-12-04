@@ -31,6 +31,11 @@
 //! written, where each escape's `\` is a separator and its braces are literal,
 //! so `src/a\u{000A}b.ts` also reads `src/a/u{000A}b.ts`. A file counts as a
 //! test when any reading matches it.
+//!
+//! The filter is not trimmed. One that starts or ends with a CR or an LF is an
+//! error: such a line break is all but always left over from a line read out
+//! of a file, as `"$(cat file)"` keeps the CR of a CRLF line, while one inside
+//! the glob names one in a stored name.
 
 use std::borrow::Cow;
 
@@ -40,6 +45,9 @@ use globset::{GlobBuilder, GlobSet};
 
 /// The length of an escape of a control character, `\u{XXXX}`.
 const ESCAPE_LEN: usize = 8;
+
+/// The line breaks a filter may not start or end with.
+const LINE_BREAKS: [char; 2] = ['\r', '\n'];
 
 /// A compiled `--filter`.
 pub(crate) struct AffectedFilter {
@@ -56,18 +64,21 @@ struct Reading {
 }
 
 impl AffectedFilter {
-    /// Compile `filter`. A glob too long to compile even with its brackets
-    /// and braces literal is an error that names it.
+    /// Compile `filter`. One that starts or ends with a line break, or a glob
+    /// too long to compile even with its brackets and braces literal, is an
+    /// error that names it.
     pub(crate) fn parse(filter: &str) -> Result<Self> {
+        let invalid =
+            |why: &str| anyhow!("invalid --filter glob \"{}\": {why}", escape_name(filter));
+        if filter.starts_with(LINE_BREAKS) || filter.ends_with(LINE_BREAKS) {
+            return Err(invalid(
+                "it starts or ends with a line break (CR or LF), such as the CR a line read from a file with CRLF line endings keeps",
+            ));
+        }
         let readings = path_readings(filter)
             .map(|reading| Reading::parse(&reading))
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                anyhow!(
-                    "invalid --filter glob \"{}\": too long to compile",
-                    escape_name(filter)
-                )
-            })?;
+            .ok_or_else(|| invalid("too long to compile"))?;
         Ok(Self { readings })
     }
 
