@@ -179,6 +179,8 @@ async fn pipeline(state: &Arc<AppState>, req: Request) -> Response {
         };
     }
 
+    // The one decode a request path gets: `/api/file/<path>` and the other
+    // path routes hand theirs on as decoded here, and nothing decodes it again.
     let Some(pathname) = security::decode_path(&raw_path) else {
         return text(StatusCode::BAD_REQUEST, "Bad request URL.", is_head);
     };

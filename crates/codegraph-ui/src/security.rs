@@ -169,8 +169,17 @@ fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str>
     }
 }
 
-/// Percent-decode a URL path, rejecting what only ever shows up in an attack:
-/// malformed escapes, invalid UTF-8, C0 control bytes, DEL, and backslashes.
+/// A character no path the viewer serves may hold: a C0 control character (a
+/// NUL cuts a path short in some system calls), DEL, or a backslash, which no
+/// stored name holds and Windows reads as a separator.
+fn is_unusable_char(c: char) -> bool {
+    c <= '\u{1f}' || c == '\u{7f}' || c == '\\'
+}
+
+/// Percent-decode a RAW URL path, rejecting what only ever shows up in an
+/// attack: malformed escapes, invalid UTF-8, and the characters
+/// [`is_unusable_char`] names. A path handed to [`resolve_project_file`] has
+/// been decoded already and is never decoded again.
 pub fn decode_path(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -188,10 +197,7 @@ pub fn decode_path(raw: &str) -> Option<String> {
         }
     }
     let decoded = String::from_utf8(out).ok()?;
-    if decoded
-        .chars()
-        .any(|c| c <= '\u{1f}' || c == '\u{7f}' || c == '\\')
-    {
+    if decoded.chars().any(is_unusable_char) {
         return None;
     }
     Some(decoded)
@@ -324,24 +330,31 @@ fn existing_ancestor_within(path: &Path, real_root: &Path) -> bool {
 /// Resolve a project-relative source path to an absolute path that is safe to
 /// read and hand to the browser. The single read chokepoint for anything served
 /// out of the user's repository.
+///
+/// The path is taken as the index stores it, or as a request value the HTTP
+/// layer has decoded once, and is never decoded again (upstream `2afee00c`):
+/// a second decode refused `100%.ts` and read `a b.ts` for `a%20b.ts`. What
+/// the decode used to refuse on the way is refused here on the path as given
+/// ([`is_unusable_char`]), so a stored name with a control character is not
+/// served either.
 pub fn resolve_project_file(project_root: &Path, relative: &str) -> Result<PathBuf, PathRefusal> {
     if relative.trim().is_empty() {
         return Err(PathRefusal("No file path was given.".to_string()));
     }
-    let Some(decoded) = decode_path(relative) else {
+    if relative.chars().any(is_unusable_char) {
         return Err(PathRefusal(format!(
             "Refusing to read an unusable path: {relative}"
         )));
-    };
+    }
     validate_project_path(project_root)?;
-    if Path::new(&decoded).is_absolute() || decoded.starts_with('/') {
+    if Path::new(relative).is_absolute() || relative.starts_with('/') {
         return Err(PathRefusal(format!(
-            "Refusing to read an absolute path: {decoded}"
+            "Refusing to read an absolute path: {relative}"
         )));
     }
-    path_within_root(project_root, &decoded).ok_or_else(|| {
+    path_within_root(project_root, relative).ok_or_else(|| {
         PathRefusal(format!(
-            "Refusing to read a path outside the project: {decoded}"
+            "Refusing to read a path outside the project: {relative}"
         ))
     })
 }
