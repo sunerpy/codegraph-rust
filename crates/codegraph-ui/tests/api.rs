@@ -1106,6 +1106,71 @@ async fn refuses_a_nul_byte_in_the_path() {
     assert_eq!(reply.json()["code"], "refused");
 }
 
+/// Upstream `2afee00c` (#2933): a file whose name holds a `%` opens as
+/// itself, by query and by path. A request path is decoded once, by the URL,
+/// and never again: decoding it a second time refused `100%.ts` and read
+/// `a b.ts` for `a%20b.ts`, which then showed as changed on disk, no lines.
+#[tokio::test]
+async fn serves_a_file_whose_name_holds_a_percent_sign_as_itself() {
+    let files = [
+        (
+            "src/a%20b.ts",
+            "export function percentNamed() { return \"A\"; }",
+        ),
+        (
+            "src/a b.ts",
+            "export function spaceNamed() { return \"B\"; }",
+        ),
+        (
+            "src/100%.ts",
+            "export function hundredPercent() { return \"C\"; }",
+        ),
+    ];
+    let texts: Vec<String> = files.iter().map(|(_, text)| format!("{text}\n")).collect();
+    let written: Vec<(&str, &str)> = files
+        .iter()
+        .zip(&texts)
+        .map(|((name, _), text)| (*name, text.as_str()))
+        .collect();
+    let project = Project::indexed(&written);
+    let viewer = project.viewer();
+    for (name, text) in files {
+        let source = viewer
+            .get(&format!("/api/source?file={}", encode(name)))
+            .await;
+        assert_eq!(source.status, StatusCode::OK, "{name}: {}", source.text());
+        let body = source.json();
+        assert_eq!(body["file"], name, "{body}");
+        assert_eq!(body["drift"], false, "{name}: {body}");
+        assert_eq!(body["lines"], serde_json::json!([text]), "{name}: {body}");
+
+        let path: Vec<String> = name.split('/').map(encode).collect();
+        let view = viewer.get(&format!("/api/file/{}", path.join("/"))).await;
+        assert_eq!(view.status, StatusCode::OK, "{name}: {}", view.text());
+        let view = view.json();
+        assert_eq!(view["file"]["path"], name, "{view}");
+        assert_eq!(view["drift"], false, "{name}: {view}");
+    }
+}
+
+/// A stored name that holds a control character is refused at the read
+/// chokepoint, as it was while the chokepoint decoded paths: the check that
+/// came with the decoding stays on the name as given.
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_to_serve_a_file_whose_stored_name_holds_a_control_character() {
+    let project =
+        Project::indexed(&[("src/line\nfeed.ts", "export function fed() { return 1; }\n")]);
+    let viewer = project.viewer();
+    // In the index, so only the refusal keeps its source out.
+    viewer.id_of("fed", Some("function")).await;
+    let reply = viewer
+        .get(&format!("/api/source?file={}", encode("src/line\nfeed.ts")))
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+    assert_eq!(reply.json()["code"], "refused");
+}
+
 #[tokio::test]
 async fn _404s_a_file_that_exists_but_is_not_indexed() {
     let project = fixture();

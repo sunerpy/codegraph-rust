@@ -424,7 +424,38 @@ mod tests {
         assert!(resolve_project_file(root, "").is_err());
         assert!(resolve_project_file(root, "../outside.rs").is_err());
         assert!(resolve_project_file(root, "/etc/passwd").is_err());
-        assert!(resolve_project_file(root, "a%00.rs").is_err());
+        // `a%00.rs` is a name like any other: the chokepoint decodes nothing
+        // (upstream `2afee00c`). A path that really holds a control
+        // character, DEL or a backslash is refused, however it got here.
+        assert!(resolve_project_file(root, "a%00.rs").is_ok());
+        for unusable in ["a\0.rs", "a\n.rs", "a\u{1f}.rs", "a\u{7f}.rs", "src\\a.rs"] {
+            assert!(
+                resolve_project_file(root, unusable).is_err(),
+                "{unusable:?}"
+            );
+        }
+    }
+
+    /// Upstream `2afee00c` (#2933): a project path is never decoded again,
+    /// so a `%` in a name is part of the name. Decoding it a second time
+    /// refused `100%.ts` and read `a b.ts` for `a%20b.ts`, and a literal
+    /// `%2f` stays in the name rather than becoming a separator.
+    #[test]
+    fn a_name_with_a_percent_sign_resolves_to_that_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let names = ["a%20b.ts", "a b.ts", "100%.ts", "..%2fsecret.txt"];
+        for name in names {
+            std::fs::write(src.join(name), format!("// {name}\n")).unwrap();
+        }
+        for name in names {
+            assert_eq!(
+                resolve_project_file(dir.path(), &format!("src/{name}")),
+                Ok(std::fs::canonicalize(src.join(name)).unwrap()),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(unix)]
