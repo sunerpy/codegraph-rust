@@ -79,8 +79,14 @@
   and `e7c9ffd0` (#375), `fd2c36b3` (#381), and `e4314919` and `fd57eaaa`
   (#382). The extraction version stays 24 and the schema 10. See the
   2026-12-03 release entry below.
+- **Shipped in codegraph-rs `v0.57.0`, 2026-12-04:** the 2026-12-03 and
+  2026-12-04 PORTED entries below, v1.6.4 audit rows routed to C-early:
+  `1cb4aab9` and `d2e0389b` (#398), `983c4df3` and `d139865f` (#399),
+  `33dc2ae7`, `a565f215` and `2afee00c` (#400), and `60b0d7a9` and `619b5a62`
+  (#401). The extraction version stays 24 and the schema 10. See the
+  2026-12-04 release entry below.
 - **Project containment (hard invariant 5 of [`AGENTS.md`](../../AGENTS.md)):**
-  on the branch and unreleased, the JavaScript control-input digests probe no
+  since `v0.57.0` (#393), the JavaScript control-input digests probe no
   path their readers refuse, the walks that name the path-alias config folders
   and the manifest folders above a file name none for a path not in stored form
   (the manifest reader reads a `\` as `/` first), and a Dart package walk that reaches the filesystem root ends there; the C# project
@@ -308,6 +314,95 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-04 — `v0.57.0` RELEASED: the 2026-12-03 and 2026-12-04 ports shipped
+
+Release-please PR [#391](https://github.com/sunerpy/codegraph-rust/pull/391)
+merged as `e79a5beace2c70996c6bca796335d54f5f6f7afe` at 2026-12-04T17:35:05Z
+UTC, and tag `v0.57.0` was cut at that exact commit.
+
+- The merge has the tree of the PR's head `7b3701d`, `b539a28…`.
+- The bot's CI run
+  [`47340400500`](https://github.com/sunerpy/codegraph-rust/actions/runs/47340400500)
+  was re-run for the owner. Attempts 2, 3 and 4 each lost `macOS Watcher` to
+  GitHub's macOS arm64 runner capacity ("not acquired by Runner of type
+  hosted"), and the third re-run of the failed jobs passed (attempt 5, all
+  green). The PR was approved for the code owner and squash-merged at its head.
+- Since `v0.56.3` the range holds the feature #395, the fixes #389, #390, #393,
+  #394, #396, #398, #399, #400 and #401, the test change #392 and the release
+  record #388, each merged as one squash commit.
+- What the four 2026-12-03 and 2026-12-04 PORTED entries below record as on
+  the branch and unreleased shipped here, as did #393's project containment,
+  which Current alignment describes.
+
+Release workflow run
+[`47388573154`](https://github.com/sunerpy/codegraph-rust/actions/runs/47388573154)
+passed all twelve jobs on its second attempt.
+
+- The push of the release commit triggered it. On the first attempt
+  `Build aarch64-apple-darwin` lost its runner to the same macOS arm64
+  capacity and was cancelled, so `Attach release assets` and `Publish Release`
+  were skipped and nothing was published. The re-run of the failed jobs built
+  it and ran those two; the other nine jobs kept their first-attempt results.
+- Its CI gate passed over main CI run
+  [`47388573068`](https://github.com/sunerpy/codegraph-rust/actions/runs/47388573068),
+  whose required `CI Success` passed.
+- The release was published at 2026-12-04T18:20:50Z UTC.
+- The official `codegraph-0.57.0-x86_64-unknown-linux-musl.tar.gz` digest is
+  `7950c97a7d698d236437b11b12a9779e5d1b1955efe4b4b12168a9097551159a`. Its only
+  member, the `codegraph` binary, hashes to
+  `58e49b39fc3ab2ee08d8f5e39fa74cccfc44b70f7535e278fa4b676151b79fb1`, and the
+  release's `SHA256SUMS` to
+  `04a64203669f83b49edd610627d0deaae4b0881920fab122ec04d022a212fd0b`.
+
+Black-box acceptance of the downloaded release, one script with 65 checks, all
+passing:
+
+- **Artifacts.** The release is not a draft or a prerelease, and its assets
+  are the six archives and `SHA256SUMS`. `SHA256SUMS` and `gh attestation
+  verify` passed for all six archives; every attestation names attempt 2 of
+  run `47388573154` and the tag commit. The binary reports `codegraph 0.57.0`,
+  and its `.comment` section names rustc 1.98.0. The old release the checks
+  compare with is the official `v0.56.3` musl binary, from the archive whose
+  digest the 2026-12-03 release entry records.
+- **Upgrade.** An index the official `v0.56.3` built reads as current and
+  bound, and `status` and `search` write nothing. A `sync` of it re-indexes and
+  publishes nothing, its state slot keeping its bytes, mtime and binding, and
+  the result equals a fresh `init` (schema, extraction stamp and canonical
+  graph). `v0.56.3` reads the indexes this release wrote as current and writes
+  nothing. A cold daemon-mode MCP session serves a `v0.56.3` index as it is,
+  and its daemon publishes nothing and rebuilds nothing.
+- **This release's changes.** With `CODEGRAPH_MCP_AUTO_INIT=1`, the first tool
+  call in a git checkout root starts its index build, in a direct session and
+  in default mode, and the session then answers from that index. Without it
+  (unset, or set to `true`), a session builds nothing, and with it, a checkout
+  subdirectory, a `.git` file, the home directory and an `uninit --force`
+  tombstone are refused (#395). The binary was built with notify 9, and a
+  created, an edited and a deleted file are each synced live, in direct and in
+  default mode (#394). With a `chmod 000` source file, `init` exits 0 with a
+  warning and `status` counts one read error; readable again, the file is
+  indexed by one `sync`, and the index equals a fresh `init` (#399). In a
+  project its repository ignores, `status --json` reports an edit and an
+  addition, which `sync` then indexes (#398). `affected --filter` matches as a
+  glob, its brackets and braces also as themselves, and a filter that ends with
+  a line break or is too long to compile exits 1 before the project is read.
+  `callers`, `callees` and `impact` name a file whose lines moved, or that is
+  gone, in one stderr warning and with `changedOnDisk` in `--json`, their
+  stdout otherwise unchanged (#401). The viewer's route list limit counts
+  routes, a file named with `%` opens as itself, a saved trail of another
+  format version is skipped, and a save leaves a trail the list cannot read
+  untouched (#400). The suite does not check #389 and #393, which CI tests
+  cover, or the Windows-only #390 and #396.
+- **Kept.** OD-19's refusal of a newer schema and its `uninit --force`
+  recovery, nine feature seeds from upstream's tests, and the JSON contracts of
+  `search`, `callers`, `callees`, `impact` and `export` against `v0.56.3`,
+  where only `callers`, `callees` and `impact` add a field, `changedOnDisk`.
+  `v0.56.3`'s fixes hold: a database swapped in from another project is
+  refused, MCP and `init` refuse the sensitive folders, a direct session whose
+  host closes its stdout exits within 5 s, default-mode sessions attach to this
+  user's daemon, and one writer remains within 10 s after `writer.pid` is
+  replaced. The v0.56.2 security probes and `v0.56.3`'s `writer.pid` contract
+  pass, and no process the run started was left running.
 
 ### 2026-12-04 — `60b0d7a9` (#3029) and `619b5a62` (#3344) PORTED: `affected --filter` is a real glob; `callers`, `callees` and `impact` name files changed since the last index
 
