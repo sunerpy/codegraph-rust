@@ -309,6 +309,42 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-04 — `60b0d7a9` (#3029) and `619b5a62` (#3344) PORTED: `affected --filter` is a real glob; `callers`, `callees` and `impact` name files changed since the last index
+
+The v1.6.4 audit recorded `60b0d7a9` (#3029, row 103) and `619b5a62` (#3344,
+row 256) as `PORT`. `affected --filter` was a matcher of its own, anchored at
+both ends, whose `*` also crossed `/`, so 10 of the 14 cases of upstream's
+`cli-affected-filter-globs.test.ts` failed. `callers`, `callees` and `impact`
+printed the indexed lines of a file edited or deleted since the last sync as
+current, with exit 0, an empty stderr and nothing in `--json` to mark them.
+This change ports both. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `60b0d7a9` affected filter | **PORT** | `affectedFilterMatcher` (`src/bin/codegraph.ts`) compiles the glob with picomatch (`dot: true`, `windows: false`) against the project-relative path: a pattern without a `/` matches the file name, one with a `/` gets an implicit leading `**/`, a leading `/` or `./` anchors it at the root, and a trailing `/` takes the folder; a pattern picomatch rejects is an invalid `--filter` | `AffectedFilter` (`crates/codegraph-cli/src/affected_filter.rs`) compiles each reading of the filter (`path_readings`) with globset after the same four rules, with `*` kept inside one folder; `cmd_affected` (`crates/codegraph-cli/src/main.rs`) parses it before it resolves the project and exits 1 with `invalid --filter glob "<glob>": <reason>` | which files `affectedTests` lists, and an error for a glob that does not parse; `files --pattern` keeps its matcher; codegraph-rs depends on the workspace's `globset`; no graph or schema change ([`cli.md`](../cli.md#codegraph-affected--which-files-count-as-tests)) | `crates/codegraph-cli/tests/c_early_cli/affected_filter.rs` (upstream's 14 cases in six tests, `a_backslash_reads_as_a_folder_separator`, `a_glob_that_does_not_parse_is_an_error_naming_it`); `affected_filter::tests` in the `codegraph` binary |
+| `619b5a62` line drift | **PORT** | `fileDrift` and `filesChangedSinceIndexed` (`src/graph/file-drift.ts`): equal size and floored mtime mean current with no read, and a mismatch hashes the file; `warnChangedOnDisk` names the `changed` and `missing` files, before the listing, or on stderr under `--json`, whose answer also gains a top-level `changedOnDisk` list; the MCP stale-slice gate calls the same check | `ChangedOnDisk` (`crates/codegraph-cli/src/line_drift.rs`) checks each file whose lines `cmd_callers`, `cmd_callees` and `cmd_impact` print with `stat_matches` and `source_matches`, which `crates/codegraph-core/src/freshness.rs` now holds for the MCP engine's source probe (`read_contained_source`) too; one `warning:` line on stderr, and `changedOnDisk` on every JSON entry that carries a `filePath` | one stderr line and an added boolean on JSON entries; stdout text, exit status, the other JSON fields and the MCP answers unchanged; no graph or schema change ([`cli.md`](../cli.md#callers-callees-and-impact--files-changed-since-the-last-index)) | `crates/codegraph-cli/tests/c_early_cli/cli_line_drift.rs` (upstream's fixture: the three moved-line cases, the deleted file, the untouched project and the same-bytes rewrite; the contract tests `text_output_is_unchanged_and_the_warning_is_one_line_on_stderr` and `json_entries_carry_changed_on_disk_and_keep_their_other_fields`; the plural, count and escape cases; a same-size edit with its mtime put back and, on Unix, a file that now links out of the project); `freshness::tests` in `codegraph-core` |
+
+Differences from upstream are deliberate. A `\` in the filter reads as `/` on
+every platform, as the other path arguments read a Windows separator, where
+upstream (picomatch with `windows: false`) reads it as an escape. The Rust
+glob therefore has no escape character, and a class such as `[*]` matches a
+literal metacharacter. A `[` that no `]` closes is literal, which keeps a
+stored name holding a `[` usable as its own filter. The pattern is not trimmed.
+Rust's `affected` prints JSON only, so the port reads `affectedTests` where
+upstream's test reads `--quiet`.
+
+The drift warning goes to stderr in text output too, where upstream prints it
+on stdout before the listing, so stdout stays byte for byte what it was. Under
+`--json` every entry with a `filePath` carries `changedOnDisk: true|false`,
+where upstream adds a top-level `changedOnDisk` array only when a file changed.
+A file that cannot be read, or that the index keeps no record of, counts as
+changed, as the MCP tools' drift gate reads it; upstream calls both unknown and
+says nothing. A file whose size and mtime match is current without a read,
+while the MCP probe, which reads every file it serves, reports one it cannot
+read as possibly drifted. A stored path that leads outside the project root,
+itself or through a link, is not counted, as in the MCP tools. Upstream's test
+that the read commands never load the MCP tools module is Node-only.
+
 ### 2026-12-03 — `983c4df3` (#2928) and `d139865f` (#3058) PORTED: an unreadable source file is recorded, and a migration waits for another writer
 
 The 2026-11-28 audit recorded both commits as `PARTIAL`, in rows 69 and 120 of
