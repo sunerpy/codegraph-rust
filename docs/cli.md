@@ -936,8 +936,9 @@ and the name `[ab]{c,d}`, but not `[ab]c`. A glob with a `{` or a `}` that has
 no pair, an inverted range such as `[z-a]`, or braces nested too deeply to
 compile has the literal reading only. Braces nested more than 200 deep are
 never compiled as glob syntax; when every level holds a comma or more than the
-next pair of braces, as in `{a,{b,{c,…}}}`, they stop compiling at about 124
-levels. A `[` that no `]` closes is literal.
+next pair of braces, as in `{a,{b,{c,…}}}`, the regex they compile to reaches
+its own nesting limit well before that depth, so they stop compiling sooner. A
+`[` that no `]` closes is literal.
 
 A `\` reads as `/`, as Windows writes a path, so `tests\*.py` is `tests/*.py`
 on every platform. The glob therefore has no escape character; `[*]` matches a

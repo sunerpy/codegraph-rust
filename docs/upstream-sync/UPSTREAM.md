@@ -350,7 +350,7 @@ begins with `**/`, matches the path `src/{a,b}.ts` in Rust only. Rust hands no
 braces nested more than 200 deep to globset, which builds its regex by
 recursion and overflows the stack tens of thousands of levels down; braces
 that hold a comma or more than the next pair at every level reach the regex
-parser's nesting limit sooner, at about 124 levels. A `[` that no `]` closes
+parser's nesting limit sooner, well before 200 levels. A `[` that no `]` closes
 is literal in both, but globset takes a `]` right after `[` or `[!` as a
 member, so `[!]` never closes, where picomatch reads it as the class of `!`. A
 negated class matches no `/`, as picomatch's `[^...]` does; Rust negates
