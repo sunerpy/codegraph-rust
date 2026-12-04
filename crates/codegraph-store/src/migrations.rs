@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::schema::BASE_SCHEMA;
 
@@ -157,13 +157,7 @@ struct Migration {
 pub fn ensure_schema_and_migrations(conn: &mut Connection) -> Result<(), MigrationError> {
     // A newer codegraph's database is refused before anything below writes to
     // it: no table, no migration, no ANALYZE (OD-19).
-    let current = get_current_version(conn)?;
-    if current > CURRENT_SCHEMA_VERSION {
-        return Err(MigrationError::NewerSchema {
-            found: current,
-            supported: CURRENT_SCHEMA_VERSION,
-        });
-    }
+    let current = supported_version(conn)?;
     if current == 0 {
         initialize_fresh_schema(conn)?;
     }
@@ -253,8 +247,31 @@ fn initialize_fresh_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-fn run_pending_migrations(conn: &mut Connection) -> rusqlite::Result<()> {
-    let current = get_current_version(conn)?;
+/// The recorded schema version, refused when a newer codegraph wrote it.
+fn supported_version(conn: &Connection) -> Result<i64, MigrationError> {
+    let found = get_current_version(conn)?;
+    if found > CURRENT_SCHEMA_VERSION {
+        return Err(MigrationError::NewerSchema {
+            found,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    Ok(found)
+}
+
+/// Applies the migrations newer than the recorded version, each in its own
+/// `BEGIN IMMEDIATE` transaction.
+///
+/// Codegraph's own writers migrate only under the exclusive `IndexLease`, so
+/// they never race here; a writer outside that protocol can. It may hold
+/// SQLite's write lock with a migration applied and recorded but not yet
+/// committed. The version read before the loop only picks the candidates.
+/// Each candidate reads it again once it holds the write lock, so a
+/// migration that writer committed meanwhile is skipped instead of failing
+/// on its `schema_versions` row, and a schema it moved past this binary's
+/// is refused.
+fn run_pending_migrations(conn: &mut Connection) -> Result<(), MigrationError> {
+    let mut current = supported_version(conn)?;
     let mut pending = MIGRATIONS
         .iter()
         .copied()
@@ -263,7 +280,16 @@ fn run_pending_migrations(conn: &mut Connection) -> rusqlite::Result<()> {
     pending.sort_by_key(|migration| migration.version);
 
     for migration in pending {
-        let tx = conn.transaction()?;
+        if migration.version <= current {
+            continue;
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        current = supported_version(&tx)?;
+        if migration.version <= current {
+            // Applied by the other writer while this one waited for the lock.
+            tx.rollback()?;
+            continue;
+        }
         let already_applied = match migration.adds_column {
             Some((table, column)) => table_has_column(&tx, table, column)?,
             None => false,
@@ -273,6 +299,7 @@ fn run_pending_migrations(conn: &mut Connection) -> rusqlite::Result<()> {
         }
         record_migration(&tx, migration.version, migration.description)?;
         tx.commit()?;
+        current = migration.version;
     }
 
     Ok(())
@@ -713,5 +740,224 @@ mod tests {
                (6,'f','g','contains',NULL,NULL);",
         )
         .unwrap();
+    }
+
+    /// Another writer is mid-migration when this one starts: it holds the
+    /// write lock with migration 9 applied and recorded, uncommitted. Once it
+    /// commits, 9 is already applied, so it is skipped rather than recorded
+    /// a second time, and 10 is still applied.
+    #[test]
+    fn a_migration_another_writer_commits_meanwhile_is_skipped() {
+        let dir = ScratchDir::new("commit");
+        let db = dir.0.join("index.db");
+        seed_wal_schema_8(&db);
+        let holder = hold_the_write_lock_applying(&db, &[9]);
+
+        let migrator = migrate_until_it_waits(&db);
+        holder.execute_batch("COMMIT").unwrap();
+        let migrated = migrator.join().expect("the migrating thread panicked");
+        drop(holder);
+
+        assert!(
+            migrated.is_ok(),
+            "the migration failed once the other writer committed: {:?}",
+            migrated.err()
+        );
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(get_current_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(recorded(&conn, 9).as_deref(), Some(HOLDER));
+        assert_eq!(
+            recorded(&conn, 10).as_deref(),
+            Some(migration(10).description)
+        );
+        assert!(has_table(&conn, "synthesis_inputs"));
+        assert!(has_index(&conn, "idx_edges_synthesis_site"));
+        assert!(has_index(&conn, "idx_resolved_refs_site"));
+    }
+
+    /// The same writer rolls back instead: once the lock is free, the
+    /// migration applies 9 and 10 itself.
+    #[test]
+    fn a_migration_another_writer_rolls_back_meanwhile_is_applied() {
+        let dir = ScratchDir::new("rollback");
+        let db = dir.0.join("index.db");
+        seed_wal_schema_8(&db);
+        let holder = hold_the_write_lock_applying(&db, &[9]);
+
+        let migrator = migrate_until_it_waits(&db);
+        holder.execute_batch("ROLLBACK").unwrap();
+        let migrated = migrator.join().expect("the migrating thread panicked");
+        drop(holder);
+
+        assert!(
+            migrated.is_ok(),
+            "the migration failed once the other writer rolled back: {:?}",
+            migrated.err()
+        );
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(get_current_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        for version in [9, 10] {
+            assert_eq!(
+                recorded(&conn, version).as_deref(),
+                Some(migration(version).description)
+            );
+        }
+        assert!(has_table(&conn, "synthesis_inputs"));
+        assert!(has_index(&conn, "idx_edges_synthesis_site"));
+        assert!(has_index(&conn, "idx_resolved_refs_site"));
+    }
+
+    /// A newer codegraph migrates past this binary's schema while this one
+    /// waits. The version read under the write lock is newer than supported,
+    /// so the migration stops with `NewerSchema` and records nothing itself.
+    #[test]
+    fn a_newer_schema_another_writer_commits_meanwhile_is_refused() {
+        let dir = ScratchDir::new("newer");
+        let db = dir.0.join("index.db");
+        seed_wal_schema_8(&db);
+        let newer = CURRENT_SCHEMA_VERSION + 1;
+        let versions: Vec<i64> = (9..=newer).collect();
+        let holder = hold_the_write_lock_applying(&db, &versions);
+
+        let migrator = migrate_until_it_waits(&db);
+        holder.execute_batch("COMMIT").unwrap();
+        let migrated = migrator.join().expect("the migrating thread panicked");
+        drop(holder);
+
+        match migrated {
+            Err(MigrationError::NewerSchema { found, supported }) => {
+                assert_eq!(found, newer);
+                assert_eq!(supported, CURRENT_SCHEMA_VERSION);
+            }
+            other => panic!("expected NewerSchema, got {other:?}"),
+        }
+        let conn = Connection::open(&db).unwrap();
+        for version in versions {
+            assert_eq!(recorded(&conn, version).as_deref(), Some(HOLDER));
+        }
+    }
+
+    /// A directory for one test's database file, removed on drop.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "codegraph-migrations-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const HOLDER: &str = "recorded by another writer";
+
+    fn migration(version: i64) -> Migration {
+        MIGRATIONS
+            .iter()
+            .copied()
+            .find(|migration| migration.version == version)
+            .unwrap()
+    }
+
+    /// A WAL database, as the store opens it, at schema 8: the fresh schema
+    /// without migration 9's and 10's objects, 8 recorded as the latest.
+    fn seed_wal_schema_8(db: &std::path::Path) {
+        let mut conn = Connection::open(db).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        ensure_schema_and_migrations(&mut conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE resolved_refs;
+             DROP TABLE synthesis_inputs;
+             DROP INDEX idx_edges_synthesis_site;
+             DELETE FROM schema_versions WHERE version > 8;
+             INSERT INTO schema_versions (version, applied_at, description) VALUES (8, 0, 'v8');",
+        )
+        .unwrap();
+        assert_eq!(get_current_version(&conn).unwrap(), 8);
+    }
+
+    /// Another writer in the middle of a migration, outside the IndexLease
+    /// protocol: inside `BEGIN IMMEDIATE` it has run the SQL of `versions`
+    /// and recorded each one, and has not committed. A version past this
+    /// binary's migrations is only recorded, as a newer codegraph would.
+    fn hold_the_write_lock_applying(db: &std::path::Path, versions: &[i64]) -> Connection {
+        let holder = Connection::open(db).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for &version in versions {
+            if let Some(migration) = MIGRATIONS.iter().find(|m| m.version == version) {
+                holder.execute_batch(migration.sql).unwrap();
+            }
+            holder
+                .execute(
+                    "INSERT INTO schema_versions (version, applied_at, description) VALUES (?, 0, ?)",
+                    params![version, HOLDER],
+                )
+                .unwrap();
+        }
+        holder
+    }
+
+    /// Runs `ensure_schema_and_migrations` on a connection of its own and
+    /// returns once SQLite has made that connection wait for a lock, so what
+    /// the caller does next happens while the migration is under way.
+    fn migrate_until_it_waits(
+        db: &std::path::Path,
+    ) -> std::thread::JoinHandle<Result<(), MigrationError>> {
+        let (waiting, waited) = std::sync::mpsc::channel();
+        let db = db.to_path_buf();
+        let migrator = std::thread::spawn(move || {
+            let mut conn = Connection::open(&db).unwrap();
+            // Retries the way the store's busy_timeout does, and says so.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            conn.busy_handler(Some(move |_attempt: i32| {
+                let _ = waiting.send(());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::time::Instant::now() < deadline
+            }))
+            .unwrap();
+            ensure_schema_and_migrations(&mut conn)
+        });
+        if waited
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .is_err()
+        {
+            panic!(
+                "the migration never waited for the other writer's lock: {:?}",
+                migrator.join()
+            );
+        }
+        migrator
+    }
+
+    fn recorded(conn: &Connection, version: i64) -> Option<String> {
+        conn.query_row(
+            "SELECT description FROM schema_versions WHERE version = ?",
+            [version],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn has_table(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            params![name],
+            |_| Ok(()),
+        )
+        .optional()
+        .unwrap()
+        .is_some()
     }
 }

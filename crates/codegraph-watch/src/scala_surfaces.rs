@@ -53,7 +53,9 @@ pub fn row_of(
 ) -> Option<ScalaSurface> {
     match source {
         SourceText::Text(text) => row_of_text(path, language, text, nodes),
-        SourceText::Oversize(_) | SourceText::MpegTransportStream => None,
+        SourceText::Oversize(_) | SourceText::MpegTransportStream | SourceText::Unreadable(_) => {
+            None
+        }
     }
 }
 

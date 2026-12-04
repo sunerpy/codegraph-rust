@@ -77,7 +77,9 @@ pub fn is_pubspec_path(relative: &str) -> bool {
 pub fn row_of(language: Language, source: &SourceText) -> Option<LibraryRow> {
     match source {
         SourceText::Text(text) => row_of_text(language, text),
-        SourceText::Oversize(_) | SourceText::MpegTransportStream => None,
+        SourceText::Oversize(_) | SourceText::MpegTransportStream | SourceText::Unreadable(_) => {
+            None
+        }
     }
 }
 

@@ -109,10 +109,14 @@ see a change:
   going makes the theme's unchanged JSON templates source or not;
 - git is missing or does not answer within 10 seconds.
 
-The fast path misses one change the full inventory reports: a file git ignores but
+The fast path misses a change the full inventory reports: a file git ignores but
 the scan keeps, such as one under a nested `.gitignore`, deleted after it was
 indexed. Git lists an ignored path only while it exists, so `status` does not
-report the deletion; the next `sync` still removes the file from the index.
+report the deletion; the next `sync` still removes the file from the index. It
+also misses a file that can no longer be read while its size and modification
+time stay the same, when git does not list the file (see
+[Source files the index cannot read](#source-files-the-index-cannot-read)); the
+next `sync` still finds it.
 
 Git runs without optional locks, so `status` never rewrites `.git/index`.
 
@@ -193,6 +197,9 @@ the query, and absolute, `..`, or symlink-escaping paths are never followed.
 > use a language CodeGraph indexes, `init`/`index` prints the total and the five
 > most common extensions, then states that CodeGraph is inactive for the
 > workspace. Empty projects keep the ordinary `No files found to index` output.
+> When discovery finds source files but skips each one, for example because
+> none can be read, the summary opens with `No files could be indexed` and then
+> counts the skipped files, whatever other files the project holds.
 
 > **`affected` output fields.** `codegraph affected` always emits JSON on stdout
 > (there is no `--json` flag). Its keys are `changedFiles` (the input files),
@@ -659,6 +666,9 @@ stored `files.node_count` column, so the golden output is unaffected.
 `files --json` lists each file's `path`, `language`, `nodeCount`, `size` and
 `errors`: the errors extraction recorded for it, such as a parse that produced no
 symbols or a file over `max_file_size` (an empty array when it parsed cleanly).
+A file the index could not read has `size` `-1` and the one error
+`read failed: <kind>`
+([source files the index cannot read](#source-files-the-index-cannot-read)).
 
 ---
 
@@ -1178,7 +1188,7 @@ upstream are documented in [the viewer reference](ui.md).
 
 A content-hash comparison calls a file up to date even when its stored row holds
 none of its symbols, so `status` also reads the stored rows (upstream #2336).
-`status --json` reports two counts under `index`:
+`status --json` reports three counts under `index`:
 
 - `filesNeedingReindex`: files stored with no nodes and no recorded reason.
   Every parse stores at least the file node, so such a row was wiped; a
@@ -1186,12 +1196,16 @@ none of its symbols, so `status` also reads the stored rows (upstream #2336).
 - `filesWithParseErrors`: files whose recorded parse failure left them without
   symbols. They stay that way until the file or the parser changes;
   `codegraph files --json` shows the errors.
+- `filesWithReadErrors`: files the index could not read, in any language
+  ([source files the index cannot read](#source-files-the-index-cannot-read)).
+  Every `sync` reads them again and indexes each one once a read succeeds.
 
 A file over `max_file_size` and a file-level-only language (YAML, Twig,
 properties, Godot scenes, resources and project files) are empty on purpose and
-are counted in neither. Human output names up to three files of each group in a
-warning, and says the index is up to date only when both groups are empty and no
-change is pending.
+are counted in neither of the first two groups. When such a file could not be
+read, it counts in `filesWithReadErrors` like any other. Human output names up
+to three files of each group in a warning, and says the index is up to date only
+when all three groups are empty and no change is pending.
 
 ## `codegraph status` — WAL diagnostics
 
@@ -1628,7 +1642,11 @@ has started. A directory that arrives holding a link still schedules a full
 reconcile, which finds the files in it. An edit to a file that a file symlink
 points at also re-indexes the symlink. One exception is not watched: a file
 symlink whose target lies outside every indexed directory. Edits to that target
-are picked up by the next full `sync`.
+are picked up by the next full `sync`. A change to the permissions or the name
+of a directory above a linked directory outside the project, which no watch
+covers, also waits for the next full `sync`: until then, the index keeps the
+files behind a link that the change leaves unfollowable, as when the directory
+above the link's target loses its search bit or is renamed.
 
 On macOS a followed directory link that leads out of the project needs an
 FSEvents stream root of its own, as the project root does, and the FSEvents
@@ -1795,9 +1813,11 @@ symbol names and source text are shown as they are. A qualified name is escaped
 whole, as many start with the stored path: for the Vue component in
 `src/x<LF>y/Button.vue`, the heading of `callers`, `callees` and `impact` names
 it `src/x\u{000A}y/Button.vue::Button`. An error or a warning that names a file
-or directory of the project writes its path the same way, as when `init`,
-`status` or `sync` cannot read a file:
-`Error: read /repo/src/a\u{000A}b.ts: Permission denied (os error 13)`.
+or directory of the project writes its path the same way, as when `init` or
+`sync` cannot read a file,
+`warning: 1 file could not be read, so its symbols are missing: src/a\u{000A}b.ts`,
+or `status` or `sync` cannot list a directory,
+`Error: read dir /repo/src/x\u{000A}y: Permission denied (os error 13)`.
 
 A path argument reads that form back, so `node src/a\u{000A}b.ts` reads
 `src/a<LF>b.ts`: the `node` target and its `-f`, the `--file` of `callers`,
@@ -2060,12 +2080,97 @@ file or `APP_CONFIG` is clamped to the ceiling, and a warning names the file and
 the configured value. A Godot scene or `.gd.uid` sidecar over the limit is not
 read for its `uid://` handle either, so a `uid://` reference to it resolves as
 an unknown uid. On Linux, a file that resolves into a pseudo filesystem
-such as procfs or sysfs is treated as unreadable: none of its content is read
-or stored. A `.ts` file whose head is an MPEG transport
+such as procfs or sysfs is refused once opened: none of its content is read
+or stored, and it has no row. A `.ts` file whose head is an MPEG transport
 stream is video rather than TypeScript: it is neither indexed nor counted, and a
 tracked file that turns into one leaves the index. Bytes that are not valid
 UTF-8 are decoded with U+FFFD replacements, so a Latin-1 or binary source file
 is indexed like any other instead of failing the run.
+
+### Source files the index cannot read
+
+A source file that is there but cannot be read, for example because its
+permissions refuse the read or a directory on its path lost its search bit,
+does not stop the run. `init`, `index` and `sync` record the file without its
+content, index the rest of the project and exit 0, unless they come to a
+directory they cannot list (see below). The file has no symbols and the one
+error `read failed: <kind>`, the error's kind as Rust names it, such as
+`PermissionDenied`; [`data-model.md`](data-model.md#files) describes its row.
+Rust names no kind for some failures, such as an I/O error (`EIO`) on Linux or
+a sharing or lock violation on Windows, and they are recorded as
+`read failed: Uncategorized`.
+`init` and `index` count it among the skipped files of their summary, which
+opens with `No files could be indexed` when every source file was skipped. Each
+of the three commands prints one line on stderr that counts such files and
+names at most five, in path order, with control characters escaped:
+
+```text
+warning: 1 file could not be read, so its symbols are missing: src/locked.ts
+warning: 7 files could not be read, so their symbols are missing: a.ts, b.ts, c.ts, d.ts, e.ts (+2 more)
+```
+
+`--quiet` leaves the line out. A sync that the daemon, the watcher or an MCP
+session runs records the same row without the warning.
+
+Every `codegraph sync` reads such a file again and warns about it while it
+stays unreadable. Once a read succeeds, the file is indexed like any other.
+While the read fails the same way, the sync keeps the row, and `status`
+reports nothing pending for the file.
+
+`status` counts such files apart from the files whose parse failed:
+`status --json` reports them as `index.filesWithReadErrors`
+([files missing their symbols](#codegraph-status--files-missing-their-symbols)),
+and human output names up to three, in path order and escaped, on a line of
+their own that is absent when there are none:
+
+```text
+⚠ 1 file could not be read, so its symbols are missing: src/locked.ts — `codegraph files --json` shows the errors
+```
+
+A file that can no longer be opened is a pending change even when its size and
+modification time stay the same, as they do after a `chmod` or `chown`. A sync
+and the full inventory of `status` call a file whose stamp matches its row
+unchanged only once they have opened it the way the read does. They open it
+without reading it, so a file that still opens but whose read then fails passes
+that check, such as one under another process's byte-range lock on Windows or
+one whose read fails with an I/O error. A sync keeps such a file's old row and
+symbols until it reads the file again, while a fresh index of the same tree
+records it as a file it could not read. A sync reads the file again when its
+size or modification time changes. It also reads files whatever their stamps,
+this one among them, once the detected frameworks change (every file), once
+the `[lua]` loader functions change or the index has no intact record of the
+ones it was built under (every Lua and Luau file), once a link the file is
+reached through is new or points elsewhere (every file behind the link), and
+when it rebuilds the index from source, as it does one an older extraction
+version built (every file, see
+[Extraction-version upgrades](#extraction-version-upgrades)). A file over
+`max_file_size` is never opened, so it keeps its size-stamp row. The git fast
+path of `status` sees the change only when git lists the file: git can miss a
+mode change made within the second of the change time it recorded for the file,
+and misses every one under `core.trustctime=false`. The next `sync` still
+finds it.
+
+A path that names no regular file is not a read failure and gets no row, as a
+deleted file gets none: a file removed after the scan, a path under a directory
+that was replaced by a file, a link that loops, and an entry that is no regular
+file once opened. Nor is a path through a link that indexing cannot follow,
+because a directory on the way to the link's target refuses the lookup or the
+linked directory cannot be listed. Indexing skips such a link as it skips a
+link to a missing target, so the files behind it get no row, and a `sync`
+removes the rows they had. A directory that lost its search bit refuses a
+lookup of every entry in it, but still lists them with their types, which
+indexing goes by, and so does a `sync` whose stat of a stored path in such a
+directory is refused: a regular file listed there keeps an error row, while a
+link, a FIFO or a name the directory no longer lists gets no row.
+
+A directory that cannot be listed does stop the run: `init`, `index` and `sync`
+exit 1 with `Error: read dir <directory>: Permission denied (os error 13)`. Such
+a directory lacks read permission, as with mode 0000 or 0100, or sits inside a
+directory that lost its search bit, such as one with mode 0644, because that
+directory refuses the lookup needed to open it. So the source files of a
+directory that lost only its search bit get the error row as long as it holds
+no subdirectory that indexing descends into. A link to a directory that cannot
+be listed does not stop the run: indexing skips the link, as described above.
 
 ### An index whose last build did not finish
 
