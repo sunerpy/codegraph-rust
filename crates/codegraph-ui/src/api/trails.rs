@@ -442,8 +442,8 @@ pub fn write_stored_trail(ctx: &Ctx<'_>, trail: &StoredTrail) -> ApiResult<()> {
     Ok(())
 }
 
-/// Write `text` and close the file, before anything renames it (Windows does
-/// not rename an open file).
+/// Write `text` and close the file, so no handle is open on the temp file
+/// when it is renamed into place.
 fn write_and_close(mut file: File, text: &str) -> std::io::Result<()> {
     file.write_all(text.as_bytes())
 }
