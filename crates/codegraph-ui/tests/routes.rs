@@ -378,3 +378,41 @@ app.get('/c', c);
     assert_eq!(urls(&body["entries"]), ["GET /a", "GET /b", "GET /c"]);
     assert_eq!(body["truncated"], false);
 }
+
+/// The extra route fetched says whether there were more, also when every route
+/// in the window is dropped after reading: inline handlers written in a test
+/// whose calls reach production code pass the manifest's filter and are left
+/// out only when the rows fold.
+#[tokio::test]
+async fn says_the_list_was_cut_when_its_window_held_only_routes_it_drops() {
+    let suite: String = (0..13)
+        .map(|i| format!("app.get('/t{i}', (req, res) => {{ helper(); }});\n"))
+        .collect();
+    let project = Project::indexed(&[
+        ("package.json", r#"{"dependencies":{"express":"^4.0.0"}}"#),
+        (
+            "__tests__/inline.test.js",
+            &format!(
+                "const app = require('express')();\nconst {{ helper }} = require('../src/helper');\n{suite}"
+            ),
+        ),
+        (
+            "src/helper.js",
+            "function helper() { return 1; }\nmodule.exports = { helper };\n",
+        ),
+        (
+            "src/app.js",
+            "const app = require('express')();
+function a(req, res) { res.end(); }
+function b(req, res) { res.end(); }
+function c(req, res) { res.end(); }
+app.get('/a', a);
+app.get('/b', b);
+app.get('/c', c);
+",
+        ),
+    ]);
+    let body = project.viewer().json("/api/routes?limit=3").await;
+    assert_eq!(body["routed"], true, "{body:#}");
+    assert_eq!(body["truncated"], true, "{body:#}");
+}
