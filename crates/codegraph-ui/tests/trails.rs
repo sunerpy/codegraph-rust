@@ -848,6 +848,34 @@ async fn gives_a_new_trail_its_own_file_beside_one_past_the_lists_limit() {
     );
 }
 
+/// A trail of the name saved is the one a save replaces also when the list
+/// does not reach it: `tour.json`, named "Tour", sorts after the
+/// [`MAX_TRAILS`] trails the list reads. Saving "Tour" twice replaces it both
+/// times and keeps its creation time, rather than adding a file the list
+/// never shows.
+#[tokio::test]
+async fn replaces_a_trail_of_the_same_name_past_the_lists_limit() {
+    let project = project();
+    let dir = trails_dir(&project);
+    plant_listed_trails(&dir);
+    std::fs::write(dir.join("tour.json"), trail_text("Tour", "past the list")).unwrap();
+    let viewer = project.viewer();
+    for n in 1..=2 {
+        let body = save_tour(&viewer).await;
+        assert_eq!(body["saved"], "tour", "save {n}: {}", outcome(&body));
+        assert_eq!(body["replaced"], true, "save {n}: {}", outcome(&body));
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("tour.json")).unwrap()).unwrap();
+        assert_eq!(raw["name"], "Tour", "save {n}");
+        assert_eq!(raw["createdAt"], "2026-01-01T00:00:00.000Z", "save {n}");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            MAX_TRAILS + 1,
+            "save {n} added a file"
+        );
+    }
+}
+
 /// A name that differs from `<slug>.json` only in case is the same entry on
 /// a volume that ignores case (macOS's and Windows's by default), where a new
 /// trail written at `<slug>.json` would replace it. `Tour.json` is no trail
