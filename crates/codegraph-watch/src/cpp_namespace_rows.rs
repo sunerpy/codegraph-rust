@@ -69,7 +69,9 @@ impl NamespaceScan {
 pub fn scan_of(relative: &str, language: Language, source: &SourceText) -> Option<NamespaceScan> {
     match source {
         SourceText::Text(text) => scan_of_text(relative, language, text),
-        SourceText::Oversize(_) | SourceText::MpegTransportStream => None,
+        SourceText::Oversize(_) | SourceText::MpegTransportStream | SourceText::Unreadable(_) => {
+            None
+        }
     }
 }
 

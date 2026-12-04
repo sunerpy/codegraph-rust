@@ -68,8 +68,10 @@ pub use project_service::{
 pub use proxy::{DaemonPeer, ProxyOutcome, classify_daemon_hello, run_proxy, verify_daemon_hello};
 pub use session::{SessionRegistry, read_daemon_hello, run_session_recv};
 pub use spawn::{
-    CODEGRAPH_HTTP_DETACH_INTERNAL, CODEGRAPH_SKIP_STARTUP_CATCHUP, spawn_detached_daemon,
-    spawn_detached_daemon_for_project_service, spawn_detached_http,
+    CODEGRAPH_AUTO_INIT_INTERNAL, CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY,
+    CODEGRAPH_HTTP_DETACH_INTERNAL, CODEGRAPH_MCP_AUTO_INIT, CODEGRAPH_SKIP_STARTUP_CATCHUP,
+    spawn_detached_auto_init, spawn_detached_daemon, spawn_detached_daemon_for_project_service,
+    spawn_detached_http,
 };
 use tracing::{debug, info, warn};
 /// The descriptor of this user's daemon pipe, exported for tests whose

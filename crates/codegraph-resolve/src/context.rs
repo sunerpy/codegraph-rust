@@ -1301,7 +1301,8 @@ pub(crate) fn read_source_file(path: &Path, relative: &str, max_bytes: u64) -> O
     {
         codegraph_core::source_file::SourceText::Text(text) => Some(text),
         codegraph_core::source_file::SourceText::Oversize(_)
-        | codegraph_core::source_file::SourceText::MpegTransportStream => None,
+        | codegraph_core::source_file::SourceText::MpegTransportStream
+        | codegraph_core::source_file::SourceText::Unreadable(_) => None,
     }
 }
 

@@ -194,7 +194,10 @@ handle again, so an entry replaced in between is refused as well. On Linux
 that handle check, which `read_source_file` shares, also refuses a file on a
 pseudo filesystem (`fstatfs`), so no reader returns content from procfs or
 sysfs, links followed or not. On Windows the no-follow reader also refuses a
-reparse point. A read that would wait fails
+reparse point, and the handle check first asks the handle's type
+(`GetFileType`): a handle that is not a disk file, such as a named pipe or a
+character device like `NUL`, whose metadata can pass for a regular file's, is
+refused with `InvalidInput` before a byte is read. A read that would wait fails
 instead. No reader returns more than its limit, whatever size the file reports:
 reaching the limit plus one byte is an error. A reader that already had a limit
 keeps it; one that had none uses `CONFIG_READ_LIMIT` (4 MiB) for a project input
@@ -212,6 +215,30 @@ The index-state slots keep their own link check and are read through
 not a regular file, is larger than that, or cannot be read makes the index
 `corrupt`. A database path that is a FIFO, device or socket is refused before
 SQLite opens it.
+
+An indexing pass sorts a failed source read with `SourceText::of_failed_read`.
+A path that names no regular file any more (`NotFound`, `NotADirectory`, a
+link that loops, or `InvalidInput`, the refusal of an entry that is no regular
+file) gets no row, as a deleted file gets none. Any other failure is
+`SourceText::Unreadable`: the file is recorded with the error's kind and no
+content ([`data-model.md`](data-model.md#files)), and the rest of the project
+is indexed. The scan takes each entry's type from its directory's listing and
+admits a file only at a regular file reached through directories and links it
+can follow: it passes by a file link whose target cannot be looked up, a
+directory link that cannot be listed, and any entry that is neither a regular
+file nor a directory. When a sync's stat of a stored path is refused, as it is
+in a directory that lost its search bit, the sync first walks the path the
+same way and removes the row where the scan would admit no file. It tells each
+entry by the entry's own `lstat` or, when a directory above refuses that lookup
+too, by the directory's listing, which such a directory still gives; it lists
+each directory once a sync. Only where a directory cannot be listed, so that a
+full scan fails as well, does it tell a link by the record of the links the
+last full build followed.
+`probe_source_file` opens a file the way `read_source_file` does and closes it
+unread; it never opens a file over the size limit. A sync and the
+pending-change inventories ask it before they take an unchanged size and
+modification time for an unchanged file, since a change of mode or owner moves
+neither.
 
 ### Writing index-directory files
 
@@ -750,6 +777,38 @@ connection, and completes one catch-up before query execution. The daemon, not
 the MCP handler, owns the watcher and long-lived writer lock. This keeps multiple
 child indexes independent without choosing a default or creating state, while
 several MCP sessions converge on one watcher owner per project.
+
+Opt-in automatic initialization is the one way a session leads to a new index,
+and even then the session's own process does not create it. The CLI reads
+`CODEGRAPH_MCP_AUTO_INIT` once in `cmd_serve` and gives the stdio handler it
+builds a policy that names the launch folder. `codegraph-mcp` reads no switch,
+so the daemon's sessions, `serve --http` and the hand-rolled server for a root
+no index may be built in have no policy. A tool call that finds no index asks
+the `auto_init` module, which checks the launch folder, the client's roots, the
+root guard, the main-checkout git root and the index namespace, without writing
+or running git. A call that resolves to the launch folder's index while it is
+`building` asks the module too, and is answered without opening the index
+while another process holds its lock or after this session's build failed.
+To build, it calls the `AutoInitializer` the CLI supplies, as it
+supplies a `ProjectServiceStarter`, because the indexing pipeline lives in the
+CLI binary. That initializer starts `codegraph init <folder>` detached
+(`spawn_detached_auto_init` in `codegraph-daemon`) with
+`CODEGRAPH_AUTO_INIT_INTERNAL=1`, `CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY` set to
+the `IndexPaths::project_identity` of the folder the session checked, and every
+standard stream on the null device; a thread waits for it and sends how it
+exited over a watch channel. The `init` compares that identity with the folder
+it resolves, before it creates anything and again before it scans, and its
+rebuild (`begin_auto_init_rebuild` in `codegraph-store`) resolves the folder
+again and compares once more just before it takes the outer exclusive lease and
+as soon as it holds it; a mismatch ends it with
+`RebuildError::NotTheCheckedProject` and exit status 1 before any database or
+state is written. The `init` builds as `RebuildKind::AutoInit`:
+under the outer exclusive lease it accepts only a missing namespace, returns
+`RebuildError::AlreadyCurrent` without changing a byte when another process
+published the index first, and refuses every other state before it writes. The
+kind lives only in memory; the state slots do not record it. The behavior a
+client sees is in
+[`mcp.md`](mcp.md#automatic-initialization-opt-in).
 
 Protocol revisions, default methods, tool schemas, project selection, staleness,
 and HTTP headers are specified in [`mcp.md`](mcp.md).
@@ -1342,7 +1401,12 @@ any other version keeps the project. Each daemon also exits once its own
 executable is replaced or removed. Explicit direct mode
 (`CODEGRAPH_NO_DAEMON=1`) may own the writer instead; a second direct process fails
 fast rather than alternating sync mutations. An unindexed explicit path remains
-state-free: only `codegraph init` creates an index namespace.
+state-free: only `codegraph init` creates an index namespace, including the
+detached one a stdio session starts for its launch folder when the user turned
+on [automatic initialization](mcp.md#automatic-initialization-opt-in). That
+`init` takes the same leases with a 5 s budget instead of 30 s and exits 75
+when another process holds the namespace or creates its root or lock first, so
+the session asks again on a later call instead of counting it as a failure.
 
 Every daemon connection checks the operating-system user at the other end
 before any byte moves, in `codegraph-daemon`'s `peer` module. A client checks

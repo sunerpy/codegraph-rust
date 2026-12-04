@@ -619,14 +619,32 @@ pub(crate) fn not_indexed_message(
     candidates: &[PathBuf],
     scan_truncated: bool,
 ) -> String {
+    not_indexed_message_noting(raw_project, search_from, candidates, scan_truncated, None)
+}
+
+/// [`not_indexed_message`] with `note`, a sentence about automatic
+/// initialization ([`crate::auto_init`]), said just before the consent
+/// sentence, which stays the last thing the answer asks. An answer that lists
+/// indexed sub-projects asks nothing and says no note.
+pub(crate) fn not_indexed_message_noting(
+    raw_project: Option<&str>,
+    search_from: Option<&Path>,
+    candidates: &[PathBuf],
+    scan_truncated: bool,
+    note: Option<&str>,
+) -> String {
+    let ask = match note {
+        Some(note) => format!("{note} {ASK_BEFORE_INIT}"),
+        None => ASK_BEFORE_INIT.to_string(),
+    };
     if let Some(raw) = raw_project {
         return format!(
-            "No indexed project found for projectPath {raw:?}. Pass an absolute path to an indexed project. {ASK_BEFORE_INIT}"
+            "No indexed project found for projectPath {raw:?}. Pass an absolute path to an indexed project. {ask}"
         );
     }
     let mut message = if candidates.is_empty() {
         format!(
-            "No indexed project resolved. Pass a `projectPath` argument, or start the server with `--path <project>`. {ASK_BEFORE_INIT}"
+            "No indexed project resolved. Pass a `projectPath` argument, or start the server with `--path <project>`. {ask}"
         )
     } else {
         let listed = format_subproject_candidates(search_from, candidates);
@@ -966,12 +984,7 @@ impl WorkspaceRoots {
             .and_then(|r| r.get("roots"))
             .and_then(Value::as_array)?;
         for root in roots {
-            let Some(path) = root
-                .get("uri")
-                .and_then(Value::as_str)
-                .and_then(file_uri_to_path)
-                .or_else(|| root.get("path").and_then(Value::as_str).map(PathBuf::from))
-            else {
+            let Some(path) = root_path(root) else {
                 continue;
             };
             if let Some(adopted) = self.adopt_path(default_project, cwd, path) {
@@ -1005,6 +1018,25 @@ impl WorkspaceRoots {
         }
         None
     }
+}
+
+/// The folder one entry of a `roots/list` result names: its `file://` `uri`,
+/// or a `path`.
+fn root_path(root: &Value) -> Option<PathBuf> {
+    root.get("uri")
+        .and_then(Value::as_str)
+        .and_then(file_uri_to_path)
+        .or_else(|| root.get("path").and_then(Value::as_str).map(PathBuf::from))
+}
+
+/// Every folder a `roots/list` result names, in its order, read as adoption
+/// reads them.
+pub(crate) fn reported_root_paths(result: &Value) -> Vec<PathBuf> {
+    result
+        .get("roots")
+        .and_then(Value::as_array)
+        .map(|roots| roots.iter().filter_map(root_path).collect())
+        .unwrap_or_default()
 }
 
 pub fn roots_list_request() -> Value {

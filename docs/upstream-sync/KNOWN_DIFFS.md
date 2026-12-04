@@ -1650,3 +1650,18 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   checks every child it finds: a refused child is neither listed nor adopted,
   and it still counts, so a second child found beside it is not adopted
   either (`roots.rs`).
+
+### MCP sessions
+
+- **Automatic initialization (sunerpy/codegraph-rust#269).** colby never
+  builds an index for an MCP session: its server instructions tell the agent
+  to stop calling codegraph tools for a project that has no index and not to
+  run `codegraph init` itself (`src/mcp/server-instructions.ts` at
+  `461a5d87`, `v1.6.4`). The port's instructions have the agent tell the
+  user, offer `codegraph init .` and run it only with the user's consent
+  (`instructions.rs`). In addition, a user who sets
+  `CODEGRAPH_MCP_AUTO_INIT=1` in a stdio server's environment lets a session
+  build the index of the main git checkout root it started in, in a detached
+  `codegraph init` (`auto_init.rs` in `codegraph-mcp` and in the CLI; the
+  [MCP reference](../mcp.md#automatic-initialization-opt-in)). It is off by
+  default, and while it is off no session builds an index.

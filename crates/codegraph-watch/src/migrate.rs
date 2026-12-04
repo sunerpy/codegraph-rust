@@ -32,13 +32,12 @@
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use codegraph_core::IndexPaths;
-use codegraph_core::display::escape_path;
 use codegraph_core::generated_header::detect_generated_file;
-use codegraph_core::node_id::hash_content;
+use codegraph_core::source_file::{UNREADABLE_MODIFIED_AT, UNREADABLE_SIZE};
 use codegraph_core::types::{Edge, FileRecord, Node, UnresolvedRef};
-use codegraph_extract::detect_language_of;
+use codegraph_extract::{SourceText, detect_language_of};
 use codegraph_resolve::ReferenceResolver;
 use codegraph_store::StoreWriteAuthorization;
 
@@ -134,22 +133,40 @@ pub(crate) fn migrate_project(
         let full = project_root.join(relative);
         // One bounded read per file through the reader the CLI producer uses, so
         // the oversized-file skip message and the size stamp are byte-identical.
+        // A file that is there but cannot be read gets the row the CLI records
+        // for it; one gone since the scan gets none, as in the CLI.
         let (metadata, source) =
-            codegraph_extract::read_source_file(&full, relative, options.max_file_size)
-                .with_context(|| format!("reading source file {}", escape_path(&full)))?;
+            match codegraph_extract::read_source_file(&full, relative, options.max_file_size) {
+                Ok((metadata, source)) => (Some(metadata), source),
+                Err(error) => match SourceText::of_failed_read(&error) {
+                    Some(unreadable) => (None, unreadable),
+                    None => {
+                        on_progress(done + 1, total);
+                        continue;
+                    }
+                },
+            };
         // A video clip named `.ts` is not source, so it gets no record (#1910).
-        let Some(hash_input) = source.hash_input() else {
+        let Some(content_hash) = source.content_hash() else {
             on_progress(done + 1, total);
             continue;
         };
+        if let SourceText::Unreadable(_) = source {
+            outcome.note_unreadable(relative);
+        }
+        let hash_input = source.hash_input().unwrap_or_default();
         let mut result =
             codegraph_extract::engine::extraction_of(relative, &source, options, |_| {});
         let file = FileRecord {
             path: relative.clone(),
-            content_hash: hash_content(&hash_input),
+            content_hash,
             language: detect_language_of(relative, &source, &options.extensions),
-            size: metadata.len() as i64,
-            modified_at: modified_millis(&metadata),
+            size: metadata
+                .as_ref()
+                .map_or(UNREADABLE_SIZE, |metadata| metadata.len() as i64),
+            modified_at: metadata
+                .as_ref()
+                .map_or(UNREADABLE_MODIFIED_AT, modified_millis),
             indexed_at: now_millis(),
             node_count: result
                 .nodes

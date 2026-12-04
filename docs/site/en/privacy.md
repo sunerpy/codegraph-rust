@@ -11,7 +11,7 @@ The files of the project you index, within the rules described in [Configuration
 
 | Where                                                                                                                             | What                                                                                                                                                      | Written by                                                                                                            |
 | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `<project>/.codegraph/`                                                                                                           | The SQLite index, its settings, a nested `.gitignore` when CodeGraph creates the directory, and the background process's lock, socket and log             | `init`, `index`, `sync`, and the background process                                                                   |
+| `<project>/.codegraph/`                                                                                                           | The SQLite index, its settings, a nested `.gitignore` when CodeGraph creates the directory, and the background process's lock, socket and log             | `init` (also run by an MCP server's automatic initialization), `index`, `sync`, and the background process            |
 | `<project>/.codegraph/ui/trails/`                                                                                                 | Trails you chose to save in the viewer                                                                                                                    | the viewer, only when you save one                                                                                    |
 | `<project>/.codegraph/diagnostics/`                                                                                               | Diagnostic logs                                                                                                                                           | `init`, `index` and `sync`, only with `--debug`                                                                       |
 | The file you name                                                                                                                 | A diagnostic log                                                                                                                                          | `--debug-log <FILE>` on `init`, `index` or `sync`                                                                     |
@@ -27,6 +27,10 @@ The files of the project you index, within the rules described in [Configuration
 
 On a WSL Windows drive the project directory is `.codegraph-wsl/` instead of `.codegraph/`, and `CODEGRAPH_DIR`
 chooses another name.
+
+An MCP server runs `init` on its own only when its configuration sets `CODEGRAPH_MCP_AUTO_INIT=1`, and then only for
+the git repository root it starts in, when that root has no index yet
+([MCP reference](../../mcp.md#automatic-initialization-opt-in)).
 
 [Uninstall](guide/install.md#uninstall) removes all of it.
 

@@ -32,6 +32,8 @@ mod support;
 mod cases;
 #[cfg(unix)]
 mod literal;
+#[cfg(unix)]
+mod unreadable;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

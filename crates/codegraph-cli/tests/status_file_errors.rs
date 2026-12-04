@@ -11,7 +11,10 @@
 //! - files with parse errors: a recorded parse failure and no symbols from it.
 //!
 //! A file over the size limit and a file-level-only language are empty on
-//! purpose and are in neither group.
+//! purpose and are in neither group. Files the index could not read are
+//! counted apart, in `index.filesWithReadErrors`; every file here reads, so
+//! that count is 0 and no line names one (`c_early_index`'s
+//! `unreadable_source` covers the files that do not).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -127,6 +130,10 @@ fn status_json_counts_files_missing_their_symbols() {
         status["index"]["filesWithParseErrors"], 1,
         "the collapsed parse is reported: {status}"
     );
+    assert_eq!(
+        status["index"]["filesWithReadErrors"], 0,
+        "every file was read, and the count says so: {status}"
+    );
 
     wipe_row(&project);
     let (stdout, _) = run(&["status", "--json"], &project);
@@ -136,6 +143,7 @@ fn status_json_counts_files_missing_their_symbols() {
         "the wiped row is reported: {status}"
     );
     assert_eq!(status["index"]["filesWithParseErrors"], 1, "{status}");
+    assert_eq!(status["index"]["filesWithReadErrors"], 0, "{status}");
     for key in [
         "builtWithVersion",
         "builtWithExtractionVersion",
@@ -167,6 +175,10 @@ fn status_text_names_the_files_missing_their_symbols() {
     assert!(
         !stdout.contains("src/huge.ts") && !stdout.contains("settings.yaml"),
         "files that are empty on purpose are not reported: {stdout}"
+    );
+    assert!(
+        !stdout.contains("could not be read"),
+        "every file was read, so no line names a file that could not be: {stdout}"
     );
     assert!(
         !stdout.contains("Index is up to date"),

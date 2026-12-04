@@ -11,9 +11,12 @@
 //! file, never more than a limit plus one byte, and never wait. A FIFO,
 //! device, socket or directory is refused before it is opened, the open does
 //! not block, and the opened handle is checked again, so an entry swapped for
-//! something else in between is refused too.
+//! something else in between is refused too. On Windows, where a named pipe
+//! or a device passes for a regular file until it is opened, that check
+//! refuses it by the type of the handle.
 
 use crate::config::MAX_FILE_SIZE_CEILING;
+use crate::node_id::hash_content;
 use crate::project_path::is_stored_form;
 use std::borrow::Cow;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -49,17 +52,80 @@ pub enum SourceText {
     Oversize(u64),
     /// An MPEG transport stream named `.ts`: video, not source.
     MpegTransportStream,
+    /// A file that is there but could not be read (its mode, a directory's
+    /// on its path, or another process's lock refused it): the kind of the
+    /// error stands in for its content. No reader here returns it; an
+    /// indexing pass records a failed read as it ([`Self::of_failed_read`]),
+    /// so the file keeps a row without content until a read succeeds.
+    Unreadable(io::ErrorKind),
 }
 
 impl SourceText {
+    /// What an indexing pass records of a source file whose read failed with
+    /// `error`: [`Self::Unreadable`] when the file is there but could not be
+    /// read, and `None` when the path names no regular file the scan admits,
+    /// which then has no row, as a deleted file has none: the file is gone
+    /// (removed, or a directory on its path replaced by a file), the path is
+    /// a link that loops, or it is no regular file once opened (refused with
+    /// `InvalidInput` here).
+    pub fn of_failed_read(error: &io::Error) -> Option<Self> {
+        match error.kind() {
+            io::ErrorKind::NotFound
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::InvalidInput => None,
+            _ if is_link_loop(error) => None,
+            kind => Some(Self::Unreadable(kind)),
+        }
+    }
+
     /// What the index hashes for this file: its text within the limit, its
-    /// size stamp over it, and nothing for a file that is not source.
+    /// size stamp over it, and nothing for a file that is not source or was
+    /// not read.
     pub fn hash_input(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::Text(text) => Some(Cow::Borrowed(text)),
             Self::Oversize(size) => Some(Cow::Owned(oversize_stamp(*size))),
-            Self::MpegTransportStream => None,
+            Self::MpegTransportStream | Self::Unreadable(_) => None,
         }
+    }
+
+    /// The content hash the index records for this file: the hash of
+    /// [`Self::hash_input`], and an empty one for a file it could not read,
+    /// which no content hashes to, so the row never passes for the file once
+    /// a read succeeds. `None` for a file that is not source, which has no
+    /// row.
+    pub fn content_hash(&self) -> Option<String> {
+        match self {
+            Self::Unreadable(_) => Some(String::new()),
+            _ => self.hash_input().map(|input| hash_content(&input)),
+        }
+    }
+}
+
+/// The size an index records for a file it could not read
+/// ([`SourceText::Unreadable`]): no file has it, so a sync never takes the
+/// row's stamp for the file's stat and reads the file again.
+pub const UNREADABLE_SIZE: i64 = -1;
+
+/// The modification time an index records beside [`UNREADABLE_SIZE`].
+pub const UNREADABLE_MODIFIED_AT: i64 = 0;
+
+/// Whether `error` reports a link that loops (ELOOP, or Windows'
+/// `ERROR_CANT_RESOLVE_FILENAME`), a kind stable Rust does not name.
+fn is_link_loop(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+        error.raw_os_error() == Some(ERROR_CANT_RESOLVE_FILENAME)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
     }
 }
 
@@ -160,13 +226,29 @@ pub fn is_source_file(path: &Path, relative: &str, max_bytes: u64) -> io::Result
     Ok(!is_mpeg_transport_stream(&head))
 }
 
+/// Open the file at `path`, whose `stat` is `metadata`, the way
+/// [`read_source_file`] opens it, and close it unread: whether a read would
+/// get past its open. A change of mode or owner moves neither a file's size
+/// nor its modification time, so a pass that takes an unchanged stat for an
+/// unchanged file asks this first. A file the `stat` shows over the limit is
+/// never opened, as the read stamps it unopened.
+pub fn probe_source_file(path: &Path, metadata: &Metadata, max_bytes: u64) -> io::Result<()> {
+    if metadata.len() > max_bytes.min(MAX_FILE_SIZE_CEILING) {
+        return Ok(());
+    }
+    let file = open_following(path, OpenOptions::new().read(true))?;
+    check_opened_regular(&file)?;
+    Ok(())
+}
+
 /// Open `path` with `options` if it names a regular file, following links as
 /// [`File::open`] does. A FIFO, device, socket or directory is refused from
 /// its `stat` (InvalidInput, naming what it is) without being opened. The open
 /// does not wait: on Unix it carries `O_NONBLOCK | O_NOCTTY`, replacing any
 /// custom flags already set on `options`, so a FIFO swapped in meanwhile does
 /// not block it (only a file under a write lease is waited for, as a plain
-/// open waits). The opened handle must be a regular file as well.
+/// open waits). The opened handle must be a regular file as well; on Windows
+/// that is where a named pipe or a device is refused, as its `stat` passes.
 pub fn open_regular(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     regular_entry(path)?;
     let file = open_following(path, options)?;
@@ -245,16 +327,54 @@ fn regular_entry(path: &Path) -> io::Result<Metadata> {
 }
 
 /// The check every opened handle passes before it is read or handed out,
-/// however it was opened, links followed or not: its own `fstat` must show a
+/// however it was opened, links followed or not: on Windows the handle must
+/// be a disk file (`reject_non_disk_handle`), its own `fstat` must show a
 /// regular file, and that file must not live on a pseudo filesystem
 /// ([`reject_pseudo_filesystem`]).
 pub(crate) fn check_opened_regular(file: &File) -> io::Result<Metadata> {
+    #[cfg(windows)]
+    reject_non_disk_handle(file)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(not_regular(&metadata));
     }
     reject_pseudo_filesystem(file)?;
     Ok(metadata)
+}
+
+/// Refuse an opened handle that Windows does not report as a disk file
+/// (`GetFileType`), with `InvalidInput` naming what it is: a named pipe, or a
+/// character device such as `NUL` or a console. There `FileType::is_file`
+/// means only neither a directory nor a link, so a pipe's metadata passes for
+/// a regular file's, and a read on a pipe can wait without end. The type is
+/// asked before any metadata: the metadata query is not meant for a pipe.
+#[cfg(windows)]
+fn reject_non_disk_handle(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    // GetFileType results (fileapi.h). Anything else, FILE_TYPE_UNKNOWN
+    // included, is no disk file either.
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const FILE_TYPE_CHAR: u32 = 0x0002;
+    const FILE_TYPE_PIPE: u32 = 0x0003;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(h_file: isize) -> u32;
+    }
+
+    // SAFETY: `file` owns a live handle for the whole call, and GetFileType
+    // only reports the kind of object it refers to.
+    let kind = match unsafe { GetFileType(file.as_raw_handle() as isize) } {
+        FILE_TYPE_DISK => return Ok(()),
+        FILE_TYPE_CHAR => "char device",
+        FILE_TYPE_PIPE => "pipe",
+        _ => "unknown file type",
+    };
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("not a regular file ({kind})"),
+    ))
 }
 
 /// Open `path`, which its `stat` showed to be a regular file, without waiting
@@ -988,6 +1108,174 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// A named pipe server of `instances` instances, each waiting for a
+    /// client. Every open of its path takes one, a `stat` included, and keeps
+    /// it: an instance whose client has closed takes no other.
+    #[cfg(windows)]
+    struct TestPipe {
+        path: std::path::PathBuf,
+        servers: Vec<std::os::windows::io::OwnedHandle>,
+    }
+
+    #[cfg(windows)]
+    impl TestPipe {
+        fn new(tag: &str, instances: usize) -> Self {
+            use std::os::windows::ffi::OsStrExt as _;
+            use std::os::windows::io::{FromRawHandle as _, OwnedHandle, RawHandle};
+
+            const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+            const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+            const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+            const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+            const INVALID_HANDLE_VALUE: isize = -1;
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CreateNamedPipeW(
+                    lp_name: *const u16,
+                    dw_open_mode: u32,
+                    dw_pipe_mode: u32,
+                    n_max_instances: u32,
+                    n_out_buffer_size: u32,
+                    n_in_buffer_size: u32,
+                    n_default_time_out: u32,
+                    lp_security_attributes: *mut core::ffi::c_void,
+                ) -> isize;
+            }
+
+            let path = std::path::PathBuf::from(format!(
+                r"\\.\pipe\codegraph-source-file-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+            name.push(0);
+            let servers = (0..instances)
+                .map(|instance| {
+                    // The first instance claims the name: no other pipe answers it.
+                    let first = if instance == 0 {
+                        FILE_FLAG_FIRST_PIPE_INSTANCE
+                    } else {
+                        0
+                    };
+                    // SAFETY: `name` is a NUL-terminated UTF-16 name that
+                    // outlives the call; no security attributes are passed.
+                    let raw = unsafe {
+                        CreateNamedPipeW(
+                            name.as_ptr(),
+                            PIPE_ACCESS_DUPLEX | first,
+                            PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_UNLIMITED_INSTANCES,
+                            512,
+                            512,
+                            0,
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    assert_ne!(
+                        raw,
+                        INVALID_HANDLE_VALUE,
+                        "create instance {instance} of {}: {}",
+                        path.display(),
+                        io::Error::last_os_error()
+                    );
+                    // SAFETY: CreateNamedPipeW succeeded, so `raw` is a handle
+                    // nobody else owns.
+                    unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) }
+                })
+                .collect();
+            Self { path, servers }
+        }
+
+        /// Close every server end, which ends a read waiting on the pipe.
+        fn close(&mut self) {
+            self.servers.clear();
+        }
+    }
+
+    /// Run `read` on a worker thread and return its result. A read still
+    /// running after two seconds waits on the pipe: the test closes `pipe`,
+    /// which ends that read, and fails.
+    #[cfg(windows)]
+    fn returns_without_waiting<T: Send + 'static>(
+        what: &str,
+        pipe: &mut TestPipe,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read());
+        });
+        match receiver.recv_timeout(Duration::from_secs(2)) {
+            Ok(value) => return value,
+            Err(RecvTimeoutError::Disconnected) => panic!("{what}: the read panicked"),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        pipe.close();
+        let after = match receiver.recv_timeout(Duration::from_secs(5)) {
+            Err(RecvTimeoutError::Timeout) => "it was still waiting 5 s after the pipe closed",
+            _ => "it returned only once the pipe closed",
+        };
+        panic!(
+            "{what}: waited on the named pipe {} for 2 s; {after}",
+            pipe.path.display()
+        );
+    }
+
+    /// Every reader that follows links, `open_regular_file` among them,
+    /// refuses a named pipe as what it is without waiting on it: on Windows a
+    /// pipe's metadata passes for a regular file's, so only the type of the
+    /// opened handle tells them apart.
+    #[cfg(windows)]
+    #[test]
+    fn the_following_readers_refuse_a_named_pipe() {
+        let readers = following_readers();
+        // A reader's `stat` and its open take an instance apiece.
+        let mut pipe = TestPipe::new("following", 2 * readers.len() + 2);
+        for (what, read) in readers {
+            let path = pipe.path.clone();
+            let result = returns_without_waiting(what, &mut pipe, move || read(&path));
+            assert_refused(what, result, "pipe");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_nofollow_reader_refuses_a_named_pipe() {
+        // Its `lstat` and its open take an instance apiece.
+        let mut pipe = TestPipe::new("nofollow", 4);
+        let path = pipe.path.clone();
+        let what = "read_regular_file_nofollow";
+        let result = returns_without_waiting(what, &mut pipe, move || read_nofollow(&path));
+        assert_refused(what, result, "pipe");
+    }
+
+    /// The check on an opened handle, without the `stat` the readers run
+    /// before it: a named pipe and the NUL device are refused as what they are.
+    #[cfg(windows)]
+    #[test]
+    fn the_handle_check_refuses_a_pipe_and_a_char_device() {
+        let pipe = TestPipe::new("handle", 2);
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&pipe.path)
+            .expect("open the pipe");
+        let checked = outcome(check_opened_regular(&file), |_| Vec::new());
+        assert_refused("a named pipe handle", checked, "pipe");
+        let nul = OpenOptions::new()
+            .read(true)
+            .open(r"\\.\NUL")
+            .expect("open the NUL device");
+        let checked = outcome(check_opened_regular(&nul), |_| Vec::new());
+        assert_refused("the NUL device", checked, "char device");
+    }
+
     /// Bytes this thread has read from files, as the kernel counts them.
     #[cfg(target_os = "linux")]
     fn thread_rchar() -> u64 {
@@ -1051,6 +1339,108 @@ mod tests {
         assert_eq!(read.unwrap(), SourceText::Oversize(65));
         assert!(is_source.unwrap());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A failed read is recorded as unreadable unless the path names no
+    /// regular file the scan admits: gone, under a file, a looping link, or
+    /// refused as no regular file.
+    #[test]
+    fn a_failed_read_is_unreadable_unless_the_path_names_no_regular_file() {
+        let failed = |kind: io::ErrorKind| SourceText::of_failed_read(&io::Error::from(kind));
+        for gone in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::NotADirectory,
+            io::ErrorKind::InvalidInput,
+        ] {
+            assert_eq!(failed(gone), None, "{gone:?}");
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ResourceBusy,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Other,
+        ] {
+            assert_eq!(failed(kind), Some(SourceText::Unreadable(kind)), "{kind:?}");
+        }
+        let dir = temp_dir("failed-read");
+        let missing = read_source_file(&dir.join("missing.ts"), "missing.ts", 64).unwrap_err();
+        assert_eq!(SourceText::of_failed_read(&missing), None);
+        let folder = dir.join("folder.ts");
+        fs::create_dir(&folder).unwrap();
+        let folder = read_source_file(&folder, "folder.ts", 64).unwrap_err();
+        assert_eq!(SourceText::of_failed_read(&folder), None);
+        fs::write(dir.join("file.ts"), "x").unwrap();
+        let under = dir.join("file.ts").join("under.ts");
+        let under = read_source_file(&under, "file.ts/under.ts", 64).unwrap_err();
+        assert_eq!(SourceText::of_failed_read(&under), None, "{under}");
+        #[cfg(unix)]
+        {
+            let link = dir.join("loop.ts");
+            std::os::unix::fs::symlink(&link, &link).unwrap();
+            let looped = read_source_file(&link, "loop.ts", 64).unwrap_err();
+            assert_eq!(SourceText::of_failed_read(&looped), None, "{looped}");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An unreadable file records no hash input and an empty content hash,
+    /// which no content hashes to; a text and a size stamp record their hash.
+    #[test]
+    fn an_unreadable_file_records_an_empty_content_hash() {
+        let unreadable = SourceText::Unreadable(io::ErrorKind::PermissionDenied);
+        assert_eq!(unreadable.hash_input(), None);
+        assert_eq!(unreadable.content_hash(), Some(String::new()));
+        assert_ne!(hash_content(""), "", "an empty file still hashes");
+        assert_eq!(
+            SourceText::Text(String::new()).content_hash(),
+            Some(hash_content(""))
+        );
+        assert_eq!(
+            SourceText::Oversize(65).content_hash(),
+            Some(hash_content("codegraph:oversize:65"))
+        );
+        assert_eq!(SourceText::MpegTransportStream.content_hash(), None);
+    }
+
+    /// The probe opens a file within the limit the way a read does, so a file
+    /// whose mode denies the read fails it with the read's error; a file over
+    /// the limit is not opened at all.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_opens_a_file_the_way_a_read_does() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("probe");
+        let small = dir.join("small.ts");
+        let big = dir.join("big.ts");
+        fs::write(&small, "a".repeat(64)).unwrap();
+        fs::write(&big, "a".repeat(65)).unwrap();
+        let probe = |path: &Path| probe_source_file(path, &fs::metadata(path).unwrap(), 64);
+        probe(&small).expect("a readable file opens");
+        probe(&big).expect("a file over the limit is not opened");
+        for path in [&small, &big] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let denied = File::open(&small).is_err();
+        let small_probe = probe(&small);
+        let big_probe = probe(&big);
+        let small_read = read_source_file(&small, "small.ts", 64);
+        for path in [&small, &big] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::remove_dir_all(&dir).ok();
+        if !denied {
+            eprintln!("skipped: this process reads a file whatever its mode (root)");
+            return;
+        }
+        let error = small_probe.expect_err("a file whose mode denies the read");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert_eq!(small_read.unwrap_err().kind(), error.kind());
+        big_probe.expect("a file over the limit is not opened, whatever its mode");
+        let pagemap = Path::new("/proc/self/pagemap");
+        if cfg!(target_os = "linux") && pagemap.exists() {
+            let error = probe(pagemap).expect_err("a pseudo filesystem file");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        }
     }
 
     const CEILING: u64 = MAX_FILE_SIZE_CEILING;

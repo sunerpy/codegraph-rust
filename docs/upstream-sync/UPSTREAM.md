@@ -345,6 +345,45 @@ framework manifests under `indexing.max_file_size` and stops the viewer's watch
 of the index directory from waking on its own reads, which notify 9 reports as
 opens; neither comes from an upstream commit.
 
+### 2026-12-03 — `983c4df3` (#2928) and `d139865f` (#3058) PORTED: an unreadable source file is recorded, and a migration waits for another writer
+
+The 2026-11-28 audit recorded both commits as `PARTIAL`, in rows 69 and 120 of
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md), and planned the
+missing half of each in C-early. This change ports those halves. It is on the
+branch and unreleased. Rust's scan walks the disk, so the four gone-file cases
+that row 69 found present never reach the read this change touches. The
+extraction version and the schema version do not move.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `983c4df3` unreadable file | **PORT** | a file the listing names that is there but cannot be read is reported (`read_error`) and the rest of the project is indexed; only `ENOENT` and `ENOTDIR` count as nothing at the path | `codegraph_core::source_file::SourceText::of_failed_read` sorts a failed read: `NotFound`, `NotADirectory`, `InvalidInput` and a link loop get no row, and any other failure is `SourceText::Unreadable`; the full index (`index_project_inner`) and the migration rebuild (`migrate_project`) record such a file with a fixed stamp, and `init`, `index` and `sync` exit 0 with one stderr warning that names at most five | no change to the graph of a file that reads; the unreadable file's row has `size` -1, `modified_at` 0, an empty `content_hash` and the error `read failed: <kind>`, with no node and no lane row ([`data-model.md`](../data-model.md#files), [`cli.md`](../cli.md#source-files-the-index-cannot-read)) | `crates/codegraph-cli/tests/c_early_index/unreadable_source.rs` (`init_records_an_unreadable_file_and_indexes_the_rest`, `the_warning_names_at_most_five_files_each_escaped`, `a_git_project_lists_no_unreadable_file_as_pending`); `source_file` tests `a_failed_read_is_unreadable_unless_the_path_names_no_regular_file` and `an_unreadable_file_records_an_empty_content_hash` |
+| `983c4df3` single-file half (`indexFile`) | **PORT** | `indexFile` returns an empty result for a missing path and a `read_error` result for any other read failure | a sync's `sync_one` sorts a failed stat or read by the same rule, so a stat refused because a directory on the path lost its search permission records the row instead of dropping the file | the same row | `c_early_index/unreadable_source.rs` `sync_records_a_file_that_becomes_unreadable_and_indexes_it_once_readable`; `crates/codegraph-cli/tests/sync_convergence/unreadable.rs` (`an_unreadable_file_appears`, `an_unreadable_file_becomes_readable`, `a_directory_loses_its_search_permission`) |
+| a file that becomes unreadable with its stat unchanged | **KEEP-RUST** addition | upstream stores no row for an unreadable file | `probe_source_file` opens a file whose size and modification time match its row, the way the read does, before a sync, `full_inventory` or the git fast path takes the file as unchanged; a file over `max_file_size` is never opened | `status` lists such a file as modified, and a sync then records the row a fresh index records | `sync_convergence/unreadable.rs` (`a_file_becomes_unreadable_with_its_stat_unchanged`, `a_committed_file_becomes_unreadable_with_its_stat_unchanged`, `an_oversize_file_that_becomes_unreadable_is_never_opened`); `source_file` test `the_probe_opens_a_file_the_way_a_read_does` |
+| `d139865f` migration under another writer | **PORT** | each migration runs in a `BEGIN IMMEDIATE` transaction that reads the version again inside it and skips a migration another process applied | `run_pending_migrations` (`crates/codegraph-store/src/migrations.rs`) opens each migration with `TransactionBehavior::Immediate`, reads the version again under the lock, skips a migration committed meanwhile, and refuses a schema newer than this binary's | no graph or schema change; a sync that meets such a writer waits for its lock, within the connection's busy timeout, instead of failing on `schema_versions` ([`data-model.md`](../data-model.md#initialization-and-migration)) | `codegraph-store` `migrations::tests` (`a_migration_another_writer_commits_meanwhile_is_skipped`, `a_migration_another_writer_rolls_back_meanwhile_is_applied`, `a_newer_schema_another_writer_commits_meanwhile_is_refused`) |
+
+Rust records the unreadable file where upstream stores nothing for it, so a
+fresh index and a sync of the same tree write the same row, and `status`
+compares the file with that row like any other. The fixed stamp never matches a
+stat, so every sync reads the file again and indexes it once it reads, even when
+its permissions come back without a change of modification time. Before this
+change, a file that a `chmod` made unreadable kept its old nodes through every
+sync while a fresh index of the same tree failed; the open probe of the third
+row closes that gap. Rust's set of paths with nothing to record is wider than
+upstream's `ENOENT` and `ENOTDIR`: a link that loops and an entry refused as no
+regular file get no row either, as a fresh scan admits neither. The git fast
+path sees a mode change only when git lists the file: git can miss one made
+within the second of the change time it recorded, and misses every one under
+`core.trustctime=false`. The full inventory and every sync still find it.
+
+Codegraph's own writers still migrate only under the exclusive index lease, so
+the migration change matters only for a writer outside that protocol, such as
+the holder of upstream's first case. The refusal of a newer schema inside the
+lock goes beyond upstream: without it, a newer codegraph that migrated the
+database while this one waited would leave this one's pending migrations taken
+for applied ones. Upstream's fourth case, an open of a current index under a raw
+writer, stays as row 120 records it: reads do not wait, and they refuse under
+the sidecar read gate.
+
 ### 2026-12-03 — `1cb4aab9` (#2932) and `d2e0389b` (#3177) PORTED: status sees changes in a project its repository ignores and after a sparse checkout widens
 
 The v1.6.4 audit recorded `1cb4aab9` (#2932, row 72) and `d2e0389b` (#3177,

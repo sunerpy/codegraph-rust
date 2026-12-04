@@ -111,7 +111,9 @@ pub fn is_row_file(path: &str) -> bool {
 pub fn row_of(path: &str, source: &SourceText, nodes: &[Node]) -> Option<BridgeFacts> {
     match source {
         SourceText::Text(text) => row_of_text(path, text, nodes),
-        SourceText::Oversize(_) | SourceText::MpegTransportStream => None,
+        SourceText::Oversize(_) | SourceText::MpegTransportStream | SourceText::Unreadable(_) => {
+            None
+        }
     }
 }
 

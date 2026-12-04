@@ -5,7 +5,9 @@
 //!   `install --init` exit 1 at once and say that another process is
 //!   rebuilding, instead of waiting 30 s for the lease and failing with a
 //!   lease timeout. The test plays that process: it takes the exclusive lease,
-//!   publishes `building`, and keeps the lease while `codegraph` runs.
+//!   publishes `building`, and keeps the lease while `codegraph` runs. The
+//!   `init` an MCP session's automatic initialization starts exits 75 at
+//!   once instead, so the session asks again on a later call.
 //! - When no process holds the lease any more (on Unix: the build was an
 //!   `init` killed with SIGKILL), the next `init` says on stderr that the
 //!   previous build did not finish, then rebuilds the index.
@@ -39,6 +41,9 @@ const LEASE_WAIT: Duration = Duration::from_secs(10);
 /// after the project path.
 const BUSY_PREFIX: &str = "another process is rebuilding the CodeGraph index in ";
 const BUSY_SUFFIX: &str = "; wait for it to finish or try again later";
+/// The variable an MCP session sets on the `init` of its automatic
+/// initialization: the project identity of the folder the session checked.
+const CHECKED_IDENTITY: &str = "CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY";
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_codegraph"))
@@ -283,6 +288,561 @@ fn install_init_answers_at_once_while_another_process_rebuilds_the_index() {
     );
     assert_untouched(&paths, &slots);
     drop(lease);
+}
+
+/// The `init` an MCP session's automatic initialization starts
+/// (`CODEGRAPH_AUTO_INIT_INTERNAL=1`) steps aside at once while another
+/// process rebuilds the index: it exits 75, which the session takes as
+/// another process building the index and not as a failed build, and changes
+/// nothing.
+#[test]
+fn auto_init_steps_aside_at_once_while_another_process_rebuilds_the_index() {
+    let fixture = Fixture::new("auto-init-busy");
+    let paths = fixture.paths();
+    let lease = fixture.rebuild_elsewhere(&paths);
+    let slots = slot_bytes(&paths);
+    let project = fixture.project();
+
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", project.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env("CODEGRAPH_AUTO_INIT_INTERNAL", "1")
+        .env(CHECKED_IDENTITY, paths.project_identity());
+    let run = run(command);
+
+    assert!(
+        run.status.code() == Some(75) && run.took < BUSY_ANSWER_WITHIN,
+        "an automatic init must exit 75 within {BUSY_ANSWER_WITHIN:?} while another process \
+         rebuilds the index; it ended with {} after {:?}\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        run.took,
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        run.stdout, "",
+        "a stepped-aside init prints nothing on stdout"
+    );
+    assert_untouched(&paths, &slots);
+    drop(lease);
+}
+
+/// While another process holds the lease of an index that is still missing,
+/// as one creating it does, the `init` of an automatic initialization waits
+/// about 5 s for the lease, not the 30 s of an explicit init, and then steps
+/// aside with exit code 75, leaving the index as it was.
+#[test]
+fn auto_init_steps_aside_after_its_short_lease_wait_for_a_missing_index_held_elsewhere() {
+    // Well above the automatic init's 5 s lease wait, well below the 30 s an
+    // explicit init waits.
+    const STEPS_ASIDE_WITHIN: Duration = Duration::from_secs(20);
+    let fixture = Fixture::new("auto-init-held");
+    let paths = fixture.paths();
+    let lease = IndexLease::create_exclusive(&paths, Instant::now() + LEASE_WAIT, || false)
+        .expect("create the index root and hold its exclusive lease");
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Missing);
+    let project = fixture.project();
+
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", project.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env("CODEGRAPH_AUTO_INIT_INTERNAL", "1")
+        .env(CHECKED_IDENTITY, paths.project_identity());
+    let run = run(command);
+
+    assert!(
+        run.status.code() == Some(75) && run.took < STEPS_ASIDE_WITHIN,
+        "an automatic init must exit 75 within {STEPS_ASIDE_WITHIN:?} while another process \
+         holds the lease of a missing index; it ended with {} after {:?}\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        run.took,
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("timed out acquiring permanent index lock"),
+        "the step aside names the lease wait:\n{}",
+        run.stderr
+    );
+    assert_eq!(slot_bytes(&paths), [None, None], "no state is published");
+    assert!(!paths.current_db().exists(), "no database may be created");
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Missing);
+    drop(lease);
+}
+
+/// `codegraph init <project>` as an MCP session's automatic initialization
+/// runs it, told that the session checked the folder whose project identity
+/// is `checked` (`None`: told nothing).
+fn auto_init_of_project(fixture: &Fixture, checked: Option<&str>) -> Command {
+    let project = fixture.project();
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", project.to_str().expect("UTF-8 project path")],
+    );
+    command.env("CODEGRAPH_AUTO_INIT_INTERNAL", "1");
+    match checked {
+        Some(identity) => command.env(CHECKED_IDENTITY, identity),
+        None => command.env_remove(CHECKED_IDENTITY),
+    };
+    command
+}
+
+/// `run` exited 1 and no index directory appeared in the project.
+fn assert_built_nothing(run: &Run, fixture: &Fixture, case: &str) {
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{case}: the automatic init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let root = fixture.paths().current_root().to_path_buf();
+    assert!(
+        fs::symlink_metadata(&root).is_err(),
+        "{case}: nothing may be created, but {} exists",
+        root.display()
+    );
+}
+
+/// The `init` of an automatic initialization builds the folder the MCP
+/// session checked.
+#[test]
+fn auto_init_builds_the_folder_the_session_checked() {
+    let fixture = Fixture::new("auto-init-checked");
+    let paths = fixture.paths();
+
+    let run = run(auto_init_of_project(
+        &fixture,
+        Some(paths.project_identity()),
+    ));
+
+    assert!(
+        run.status.success(),
+        "the automatic init of the checked folder must build it\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+}
+
+/// Told that the session checked another folder, as when the folder it is
+/// given was replaced by a link to another one after the session looked, the
+/// `init` of an automatic initialization exits 1 and creates nothing.
+#[test]
+fn auto_init_builds_nothing_in_a_folder_the_session_did_not_check() {
+    let fixture = Fixture::new("auto-init-other-folder");
+    let other = IndexPaths::resolve(&fixture.home(), None).expect("resolve another folder");
+
+    let run = run(auto_init_of_project(
+        &fixture,
+        Some(other.project_identity()),
+    ));
+
+    assert_built_nothing(&run, &fixture, "another folder");
+    let body = error_body(&run);
+    assert!(
+        body.contains("is not the folder the MCP session checked"),
+        "the error must say that the folder is not the one the session checked: {body}"
+    );
+    assert!(
+        fs::symlink_metadata(fixture.home().join(".codegraph")).is_err(),
+        "nothing may be created in the other folder either"
+    );
+}
+
+/// Told no folder, or an empty identity, the `init` of an automatic
+/// initialization exits 1 and creates nothing.
+#[test]
+fn auto_init_told_no_checked_folder_builds_nothing() {
+    for (case, checked) in [("no identity", None), ("an empty identity", Some(""))] {
+        let fixture = Fixture::new("auto-init-unchecked");
+
+        let run = run(auto_init_of_project(&fixture, checked));
+
+        assert_built_nothing(&run, &fixture, case);
+        assert!(
+            error_body(&run).contains(CHECKED_IDENTITY),
+            "{case}: the error must name the missing variable:\n{}",
+            run.stderr
+        );
+    }
+}
+
+/// A `codegraph init` that is not the one of an automatic initialization
+/// does not read the variable: told another folder, it builds the folder it
+/// is given.
+#[test]
+fn a_plain_init_ignores_the_checked_folder_variable() {
+    let fixture = Fixture::new("plain-init-checked");
+    let other = IndexPaths::resolve(&fixture.home(), None).expect("resolve another folder");
+    let project = fixture.project();
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", project.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env_remove("CODEGRAPH_AUTO_INIT_INTERNAL")
+        .env(CHECKED_IDENTITY, other.project_identity());
+
+    let run = run(command);
+
+    assert!(
+        run.status.success(),
+        "a plain init must build the folder it is given\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        Store::extraction_status(&fixture.paths()),
+        ExtractionStatus::Current
+    );
+}
+
+/// The variables of the lease barrier `codegraph-store` compiles into test
+/// builds: the lease to stop at (`shared` or `exclusive`), and the address of
+/// the test's listener, which gets one arrival byte and answers `R`.
+#[cfg(unix)]
+const BARRIER_MODE: &str = "CODEGRAPH_TEST_LEASE_BARRIER_MODE";
+#[cfg(unix)]
+const BARRIER_ADDR: &str = "CODEGRAPH_TEST_LEASE_BARRIER_ADDR";
+
+/// A listener for the lease barrier and its address.
+#[cfg(unix)]
+fn lease_barrier() -> (std::net::TcpListener, String) {
+    let barrier = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the lease barrier");
+    barrier
+        .set_nonblocking(true)
+        .expect("poll the lease barrier");
+    let address = barrier.local_addr().expect("barrier address").to_string();
+    (barrier, address)
+}
+
+/// Wait until `child` stops at the lease barrier and says `marker`; the
+/// returned stream lets it go on. A child that ends first, or does not arrive
+/// within [`LEASE_WAIT`], fails the test.
+#[cfg(unix)]
+fn parked_at(
+    barrier: &std::net::TcpListener,
+    marker: u8,
+    child: &mut Child,
+) -> std::net::TcpStream {
+    let deadline = Instant::now() + LEASE_WAIT;
+    loop {
+        match barrier.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(LEASE_WAIT)).unwrap();
+                let mut arrived = [0_u8; 1];
+                stream
+                    .read_exact(&mut arrived)
+                    .expect("the barrier's arrival byte");
+                assert_eq!(arrived, [marker], "the lease barrier's arrival byte");
+                return stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("accept at the lease barrier: {error}"),
+        }
+        if let Some(status) = child.try_wait().expect("poll codegraph") {
+            let (stdout, stderr) = output_of_ended(child);
+            panic!(
+                "codegraph ended with {status} before it reached the lease barrier\n\
+                 stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "codegraph did not reach the lease barrier within {LEASE_WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// What a child that already ended wrote on stdout and stderr.
+#[cfg(unix)]
+fn output_of_ended(child: &mut Child) -> (String, String) {
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    (stdout, stderr)
+}
+
+/// A `git` for one process: run for a repository command, as a build runs it
+/// before its scan, it marks `arrived`, waits until `go` exists (at most about
+/// 20 s), then runs the real git. With `go` already there it only marks.
+#[cfg(unix)]
+fn gated_git(dir: &Path, arrived: &Path, go: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("find git")
+            .stdout,
+    )
+    .expect("UTF-8 git path");
+    let real = real.trim();
+    assert!(!real.is_empty(), "git must be on PATH");
+    fs::create_dir_all(dir).unwrap();
+    let script = dir.join("git");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  exec '{real}' \"$@\"\nfi\n\
+             : > '{}'\ni=0\nwhile [ ! -e '{}' ] && [ \"$i\" -lt 2000 ]; do\n  sleep 0.01\n  \
+             i=$((i + 1))\ndone\nexec '{real}' \"$@\"\n",
+            arrived.display(),
+            go.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&script);
+    dir.to_path_buf()
+}
+
+/// `PATH` with `dir` first.
+#[cfg(unix)]
+fn path_with(dir: &Path) -> String {
+    format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// The folder the session checked became a link to another folder after the
+/// `init` of the automatic initialization compared its identity, before the
+/// build resolved it again. The build resolves the other folder and stops
+/// there: it creates nothing in it (no index directory, lock or `.gitignore`)
+/// and runs no git in it, so it does not scan it either. The `init` stops at
+/// the check for a running build of the folder's unfinished index, under the
+/// shared lease, while the test swaps the folder.
+#[cfg(unix)]
+#[test]
+fn auto_init_reads_nothing_in_a_folder_the_checked_one_became_a_link_to() {
+    use std::io::Write as _;
+
+    let fixture = Fixture::new("auto-init-relinked");
+    let project = fixture.project();
+    let paths = fixture.paths();
+    drop(fixture.rebuild_elsewhere(&paths));
+    let slots = slot_bytes(&paths);
+    let moved = fixture.base.join("project.orig");
+    let elsewhere = fixture.base.join("notes");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("notes.rs"), "pub fn note() {}\n").unwrap();
+    let ran_git = fixture.base.join("git-ran");
+    let go = fixture.base.join("git-go");
+    fs::write(&go, b"").unwrap();
+    let git = gated_git(&fixture.base.join("gated-git"), &ran_git, &go);
+    let (barrier, address) = lease_barrier();
+    let mut command = auto_init_of_project(&fixture, Some(paths.project_identity()));
+    command
+        .env(BARRIER_MODE, "shared")
+        .env(BARRIER_ADDR, &address)
+        .env("PATH", path_with(&git));
+
+    let started = Instant::now();
+    let mut child = command.spawn().expect("spawn codegraph");
+    let mut release = parked_at(&barrier, b'S', &mut child);
+    fs::rename(&project, &moved).expect("move the checked folder");
+    std::os::unix::fs::symlink(&elsewhere, &project).expect("link its name elsewhere");
+    release.write_all(b"R").expect("release the lease barrier");
+    let run = finish(child, started);
+
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the automatic init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let body = error_body(&run);
+    assert!(
+        body.contains("is not the folder the MCP session checked"),
+        "the error must say that the folder is not the one the session checked: {body}"
+    );
+    assert!(
+        fs::symlink_metadata(elsewhere.join(".codegraph")).is_err(),
+        "nothing may be created in the folder the link leads to"
+    );
+    assert!(
+        !ran_git.exists(),
+        "the init must not run git, or scan, in the folder the link leads to"
+    );
+    let moved_slots = paths
+        .state_slots()
+        .map(|slot| fs::read(moved.join(".codegraph").join(slot.file_name().unwrap())).ok());
+    assert_eq!(
+        moved_slots, slots,
+        "the checked folder's index stays as it was"
+    );
+}
+
+/// The parent of the folder the session checked became a link to another
+/// directory while the build scanned the folder, so the same path now leads
+/// to another folder of the same name. The build creates nothing there (no
+/// index directory, lock or `.gitignore`) and nothing in the folder the
+/// session checked. The `init` stops in the git it runs before its scan while
+/// the test swaps the parent.
+#[cfg(unix)]
+#[test]
+fn auto_init_creates_nothing_where_a_parent_replaced_during_its_scan_leads() {
+    let fixture = Fixture::new("auto-init-parent-relinked");
+    let team = fixture.base.join("team");
+    let checked = team.join("app");
+    let other = fixture.base.join("other");
+    let elsewhere = other.join("app");
+    fs::create_dir_all(&checked).unwrap();
+    fs::write(checked.join("main.rs"), "pub fn main_entry() {}\n").unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("notes.rs"), "pub fn note() {}\n").unwrap();
+    let paths = IndexPaths::resolve(&checked, None).expect("resolve the checked folder");
+    let arrived = fixture.base.join("git-arrived");
+    let go = fixture.base.join("git-go");
+    let git = gated_git(&fixture.base.join("gated-git"), &arrived, &go);
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", checked.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env("CODEGRAPH_AUTO_INIT_INTERNAL", "1")
+        .env(CHECKED_IDENTITY, paths.project_identity())
+        .env("PATH", path_with(&git));
+
+    let started = Instant::now();
+    let mut child = command.spawn().expect("spawn codegraph");
+    while !arrived.exists() {
+        if let Some(status) = child.try_wait().expect("poll codegraph") {
+            let (stdout, stderr) = output_of_ended(&mut child);
+            panic!(
+                "codegraph ended with {status} before it ran git\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        assert!(
+            started.elapsed() < RUN_WATCHDOG,
+            "codegraph neither ran git nor ended"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fs::rename(&team, fixture.base.join("team.orig")).expect("move the checked parent");
+    std::os::unix::fs::symlink(&other, &team).expect("link the parent's name elsewhere");
+    fs::write(&go, b"").unwrap();
+    let run = finish(child, started);
+
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the automatic init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let body = error_body(&run);
+    assert!(
+        body.contains("is not the folder the MCP session checked"),
+        "the error must say that the folder is not the one the session checked: {body}"
+    );
+    assert!(
+        fs::symlink_metadata(elsewhere.join(".codegraph")).is_err(),
+        "nothing may be created in the folder the link leads to"
+    );
+    assert!(
+        fs::symlink_metadata(fixture.base.join("team.orig/app/.codegraph")).is_err(),
+        "nothing may be created in the folder the session checked"
+    );
+}
+
+/// The parent of the folder the session checked became a link to another
+/// directory after the rebuild of the automatic initialization took the
+/// exclusive index lease in the folder. Checking under the lease, the rebuild
+/// refuses: no database and no index state are written, neither in the folder
+/// the link leads to nor in the one the session checked, where only what
+/// taking the lease created stays. The `init` stops right after it takes the
+/// lease while the test swaps the parent.
+#[cfg(unix)]
+#[test]
+fn auto_init_writes_no_index_where_a_parent_replaced_under_its_lease_leads() {
+    use std::io::Write as _;
+
+    let fixture = Fixture::new("auto-init-relinked-under-lease");
+    let team = fixture.base.join("team");
+    let checked = team.join("app");
+    let other = fixture.base.join("other");
+    let elsewhere = other.join("app");
+    fs::create_dir_all(&checked).unwrap();
+    fs::write(checked.join("main.rs"), "pub fn main_entry() {}\n").unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("notes.rs"), "pub fn note() {}\n").unwrap();
+    let paths = IndexPaths::resolve(&checked, None).expect("resolve the checked folder");
+    let elsewhere_paths = IndexPaths::resolve(&elsewhere, None).expect("resolve the other folder");
+    let (barrier, address) = lease_barrier();
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", checked.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env("CODEGRAPH_AUTO_INIT_INTERNAL", "1")
+        .env(CHECKED_IDENTITY, paths.project_identity())
+        .env(BARRIER_MODE, "exclusive")
+        .env(BARRIER_ADDR, &address);
+
+    let started = Instant::now();
+    let mut child = command.spawn().expect("spawn codegraph");
+    let mut release = parked_at(&barrier, b'X', &mut child);
+    fs::rename(&team, fixture.base.join("team.orig")).expect("move the checked parent");
+    std::os::unix::fs::symlink(&other, &team).expect("link the parent's name elsewhere");
+    release.write_all(b"R").expect("release the lease barrier");
+    let run = finish(child, started);
+
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the automatic init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let body = error_body(&run);
+    assert!(
+        body.contains("is not the folder the MCP session checked"),
+        "the error must say that the folder is not the one the session checked: {body}"
+    );
+    assert!(
+        !elsewhere_paths.current_db().exists(),
+        "no database may be written in the folder the link leads to"
+    );
+    for slot in elsewhere_paths.state_slots() {
+        assert!(
+            fs::symlink_metadata(&slot).is_err(),
+            "no state may be published in the folder the link leads to, but {} exists",
+            slot.display()
+        );
+    }
+    let moved_root = fixture.base.join("team.orig/app/.codegraph");
+    let names = paths
+        .state_slots()
+        .map(|slot| slot.file_name().unwrap().to_owned());
+    for name in names
+        .iter()
+        .chain([paths.current_db().file_name().unwrap().to_owned()].iter())
+    {
+        assert!(
+            fs::symlink_metadata(moved_root.join(name)).is_err(),
+            "nothing but the lease's own files may stay in the folder the session checked, \
+             but {} exists",
+            moved_root.join(name).display()
+        );
+    }
 }
 
 /// The line `init` prints on stderr before it rebuilds an index whose previous
