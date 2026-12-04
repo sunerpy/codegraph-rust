@@ -6,6 +6,7 @@
 mod support;
 
 use axum::http::StatusCode;
+use codegraph_ui::api::trails::MAX_TRAILS;
 use serde_json::{Value, json};
 use support::{Project, Viewer};
 
@@ -725,6 +726,125 @@ async fn gives_a_new_trail_its_own_file_beside_one_it_cannot_read() {
         std::fs::read(dir.join("tour.json")).unwrap(),
         future.as_bytes(),
         "the trail in another format version was rewritten"
+    );
+}
+
+/// A trail file's text: a trail named `name`, with `note` and one hop.
+fn trail_text(name: &str, note: &str) -> String {
+    format!(
+        r#"{{"version":1,"name":"{name}","note":"{note}","hops":[{{"dir":"start","name":"read","qualifiedName":"read","kind":"function","file":"src/cache.ts"}}],"createdAt":"2026-01-01T00:00:00.000Z"}}"#
+    )
+}
+
+/// Readable trails `a000.json`, `a001.json`, …, as many as the list reads
+/// ([`MAX_TRAILS`]), so a trail file whose name sorts after theirs is not
+/// listed.
+fn plant_listed_trails(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for i in 0..MAX_TRAILS {
+        std::fs::write(
+            dir.join(format!("a{i:03}.json")),
+            trail_text(&format!("A {i:03}"), ""),
+        )
+        .unwrap();
+    }
+}
+
+/// Save a trail named "Tour", whose slug is `tour`, and return the body of
+/// the 200 reply.
+async fn save_tour(viewer: &Viewer) -> Value {
+    let hops = walk(viewer).await;
+    let reply = save(viewer, json!({ "name": "Tour", "hops": hops })).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    reply.json()
+}
+
+/// What a save answered, without the trail list it sends back.
+fn outcome(body: &Value) -> Value {
+    json!({ "saved": body["saved"], "replaced": body["replaced"], "skipped": body["skipped"] })
+}
+
+/// A link at `<slug>.json`, here to a trail beside it, is skipped by the list
+/// and left alone by a save: the new trail takes `<slug>-2`.
+#[cfg(unix)]
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_a_link_at_its_slug() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = trail_text("Real", "");
+    std::fs::write(dir.join("real.json"), &real).unwrap();
+    std::os::unix::fs::symlink("real.json", dir.join("tour.json")).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    let link = dir.join("tour.json");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link at tour.json was replaced"
+    );
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("real.json")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("real.json")).unwrap(),
+        real
+    );
+}
+
+/// A directory at `<slug>.json` is left alone: the new trail takes
+/// `<slug>-2`.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_a_directory_at_its_slug() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(dir.join("tour.json")).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert!(
+        dir.join("tour.json").is_dir(),
+        "the directory at tour.json was replaced"
+    );
+}
+
+/// A `<slug>.json` over 64 KiB, too big to be a trail, is skipped by the list
+/// and left alone by a save.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_one_too_big_to_list() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = trail_text("Other", &"x".repeat(70_000));
+    std::fs::write(dir.join("tour.json"), &big).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour.json")).unwrap(),
+        big,
+        "the file too big to list was rewritten"
+    );
+}
+
+/// The list stops after [`MAX_TRAILS`] trails in file name order. A trail of
+/// another name at `<slug>.json` past them is not listed, and a save leaves it
+/// alone.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_one_past_the_lists_limit() {
+    let project = project();
+    let dir = trails_dir(&project);
+    plant_listed_trails(&dir);
+    let other = trail_text("Other", "past the list");
+    std::fs::write(dir.join("tour.json"), &other).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["bounded"], true, "{}", outcome(&body));
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour.json")).unwrap(),
+        other,
+        "the trail past the list was rewritten"
     );
 }
 
