@@ -457,9 +457,30 @@ pub fn delete_stored_trail(ctx: &Ctx<'_>, id: &str) -> ApiResult<bool> {
     }
 }
 
-/// An id nothing in `taken` uses, preferring the plain slug. A save under an
-/// existing NAME replaces that trail, so `taken` holds only the ids of trails
-/// carrying a different name.
+/// The id of every `<id>.json` in the trails directory, whether or not it
+/// reads as a trail. A new trail takes none of them, so a save never replaces
+/// a file the list skips (another format version, a file that does not parse,
+/// a link) or one past the list's [`MAX_TRAILS`].
+fn trail_file_ids(ctx: &Ctx<'_>) -> ApiResult<HashSet<String>> {
+    let dir = trails_directory(ctx)?;
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(HashSet::new());
+    };
+    Ok(entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .filter(|id| is_trail_id(id))
+                .map(str::to_string)
+        })
+        .collect())
+}
+
+/// An id nothing in `taken` uses, preferring the plain slug. A save under the
+/// name of a trail the list reads replaces that trail; any other save draws
+/// its id here, with `taken` holding every `<id>.json` in the directory.
 pub fn unique_trail_id(base: &str, taken: &HashSet<String>) -> ApiResult<String> {
     if !taken.contains(base) {
         return Ok(base.to_string());
@@ -754,8 +775,9 @@ fn parse_save_request(body: &Value) -> ApiResult<SaveRequest> {
 
 /// `POST /api/trails`. The client sends ids and directions only; every hop's
 /// name, kind, file and line is read from the index here, so a trail is always
-/// a claim the index can re-check. A save under an existing name replaces it,
-/// keeping its `createdAt`.
+/// a claim the index can re-check. A save under the name of a trail the list
+/// reads replaces it, keeping its `createdAt`; any other save takes an id no
+/// file in the directory holds (`trail_file_ids`).
 pub fn save(ctx: &Ctx<'_>, body: &[u8]) -> ApiResult<Value> {
     let value = parse_json_body(body)?;
     if ctx.state.read_only {
@@ -792,14 +814,9 @@ pub fn save(ctx: &Ctx<'_>, body: &[u8]) -> ApiResult<Value> {
 
     let (existing, _) = list_stored_trails(ctx)?;
     let same_name = existing.iter().find(|t| t.name == request.name);
-    let taken: HashSet<String> = existing
-        .iter()
-        .filter(|t| t.name != request.name)
-        .map(|t| t.id.clone())
-        .collect();
     let id = match same_name {
         Some(trail) => trail.id.clone(),
-        None => unique_trail_id(&slugify(&request.name), &taken)?,
+        None => unique_trail_id(&slugify(&request.name), &trail_file_ids(ctx)?)?,
     };
     let now = iso_timestamp(SystemTime::now());
     let created_at = same_name
