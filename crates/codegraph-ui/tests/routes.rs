@@ -416,3 +416,41 @@ app.get('/c', c);
     assert_eq!(body["routed"], true, "{body:#}");
     assert_eq!(body["truncated"], true, "{body:#}");
 }
+
+/// Routes dropped once their rows are read still take their places in the
+/// window. Ten routes whose handlers are a test suite's sort first, so the
+/// window of 13 routes ends after the third of five production routes, and
+/// `truncated` says the two past it went unread. Entry points, which counts
+/// on that answer, says the same.
+#[tokio::test]
+async fn says_the_list_was_cut_when_routes_it_dropped_filled_its_window() {
+    let suite: String = (0..10)
+        .map(|i| format!("function t{i}(req, res) {{ res.end(); }}\napp.get('/t{i}', t{i});\n"))
+        .collect();
+    let app: String = (1..=5)
+        .map(|i| format!("function p{i}(req, res) {{ res.end(); }}\napp.get('/p{i}', p{i});\n"))
+        .collect();
+    let project = Project::indexed(&[
+        ("package.json", r#"{"dependencies":{"express":"^4.0.0"}}"#),
+        (
+            "__tests__/routes.test.js",
+            &format!("const app = require('express')();\n{suite}"),
+        ),
+        (
+            "src/app.js",
+            &format!("const app = require('express')();\n{app}"),
+        ),
+    ]);
+    let viewer = project.viewer();
+    let body = viewer.json("/api/routes?limit=3").await;
+    assert_eq!(
+        urls(&body["entries"]),
+        ["GET /p1", "GET /p2", "GET /p3"],
+        "{body:#}"
+    );
+    assert_eq!(body["truncated"], true, "{body:#}");
+    let entry = viewer.json("/api/entrypoints?routes=3").await;
+    let items = &entry["routes"]["items"];
+    assert_eq!(items["truncated"], true, "{entry:#}");
+    assert!(items["total"].as_u64().unwrap() > 3, "{entry:#}");
+}
