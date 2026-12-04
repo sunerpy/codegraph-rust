@@ -16,6 +16,8 @@
 //! `./` anchors it at the project root, and a trailing `/` takes everything
 //! under the folder; `*` stays inside one folder and `**` crosses folders. A
 //! `\` reads as `/`, the Windows separator, as the other path arguments read it.
+//! A `[...]` or `{...}` matches as glob syntax and also literally, and one
+//! that does not parse or compile reads literally only.
 //!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own and
 //! no daemon.
@@ -59,33 +61,19 @@ struct Case {
 
 static NEXT_FIXTURE: AtomicU32 = AtomicU32::new(0);
 
-/// Upstream's fixture, indexed, in a scratch directory of its own.
+/// A fixture project, indexed, in a scratch directory of its own.
 struct Fixture {
     base: PathBuf,
     project: String,
 }
 
 impl Fixture {
+    /// Upstream's fixture.
     fn new() -> Self {
-        let base = std::env::temp_dir().join(format!(
-            "cg-affected-filter-{}-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let project = base.join("project");
-        let fixture = Self {
-            project: project.to_str().expect("a UTF-8 temp path").to_string(),
-            base,
-        };
-        fs::create_dir_all(fixture.base.join("home")).unwrap();
         let spec = |rel: &str| {
             format!("import {{ login }} from '{rel}';\ntest('logs in', () => login('a'));\n")
         };
-        let files = [
+        Self::with_files(vec![
             (
                 "math_utils.py",
                 "def add_one(value):\n    return value + 1\n".to_string(),
@@ -111,7 +99,47 @@ impl Fixture {
             ("e2e/login.spec.ts", spec("../src/login")),
             ("apps/web/e2e/login.spec.ts", spec("../../../src/login")),
             ("xe2e/login.spec.ts", spec("../src/login")),
-        ];
+        ])
+    }
+
+    /// Route folders named the way SvelteKit names them, `[slug]` and `{id}`,
+    /// one named `x`, and test files whose names hold a brace without its pair
+    /// or an inverted range. Every test imports `src/lib/price.ts`.
+    fn routes() -> Self {
+        let test = |price: &str| {
+            format!("import {{ price }} from '{price}';\ntest('prices', () => price(1));\n")
+        };
+        Self::with_files(vec![
+            (
+                "src/lib/price.ts",
+                "export function price(n: number): number { return n * 2; }\n".to_string(),
+            ),
+            ("src/routes/[slug]/page.test.ts", test("../../lib/price")),
+            ("src/routes/{id}/page.test.ts", test("../../lib/price")),
+            ("src/routes/x/page.test.ts", test("../../lib/price")),
+            ("src/a{b.test.ts", test("./lib/price")),
+            ("src/a}b.test.ts", test("./lib/price")),
+            ("src/[z-a].test.ts", test("./lib/price")),
+        ])
+    }
+
+    /// `files`, indexed, in a scratch directory of its own.
+    fn with_files(files: Vec<(&str, String)>) -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "cg-affected-filter-{}-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = base.join("project");
+        let fixture = Self {
+            project: project.to_str().expect("a UTF-8 temp path").to_string(),
+            base,
+        };
+        fs::create_dir_all(fixture.base.join("home")).unwrap();
         for (rel, body) in files {
             let path = project.join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -354,25 +382,92 @@ fn a_backslash_reads_as_a_folder_separator() {
     ]);
 }
 
-/// A glob that does not parse stops `affected` with an error that names it,
-/// instead of an answer in which nothing is a test.
+/// `[...]` and `{...}` also match themselves, as picomatch's brackets do, so
+/// a filter names a route folder such as SvelteKit's `[slug]`, and a stored
+/// path is its own filter. The class and the alternatives keep matching what
+/// they name.
 #[test]
-fn a_glob_that_does_not_parse_is_an_error_naming_it() {
-    let fixture = Fixture::new();
-    let output = fixture.run(&[
-        "affected",
-        "math_utils.py",
-        "--filter",
-        "tests/{a,b",
-        "-p",
-        &fixture.project,
+fn brackets_and_braces_also_match_themselves() {
+    const SLUG: &[&str] = &["src/routes/[slug]/page.test.ts"];
+    const ID: &[&str] = &["src/routes/{id}/page.test.ts"];
+    let price = "src/lib/price.ts";
+    Fixture::routes().check(&[
+        Case {
+            changed: price,
+            filter: "src/routes/[slug]/*.test.ts",
+            tests: SLUG,
+        },
+        // The stored path itself.
+        Case {
+            changed: price,
+            filter: "src/routes/[slug]/page.test.ts",
+            tests: SLUG,
+        },
+        Case {
+            changed: price,
+            filter: "src/routes/[slug]/",
+            tests: SLUG,
+        },
+        Case {
+            changed: price,
+            filter: "src/routes/{id}/*.test.ts",
+            tests: ID,
+        },
+        Case {
+            changed: price,
+            filter: "src/routes/{id}/page.test.ts",
+            tests: ID,
+        },
+        // A class and a group of alternatives, as globs.
+        Case {
+            changed: price,
+            filter: "src/routes/[wxyz]/*.test.ts",
+            tests: &["src/routes/x/page.test.ts"],
+        },
+        Case {
+            changed: price,
+            filter: "src/routes/{x,y}/*.test.ts",
+            tests: &["src/routes/x/page.test.ts"],
+        },
     ]);
-    assert!(!output.status.success(), "{}", describe(&output));
-    assert!(output.stdout.is_empty(), "{}", describe(&output));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("invalid --filter glob \"tests/{a,b\""),
-        "{}",
-        describe(&output)
-    );
+}
+
+/// A `{` or a `}` without its pair, or an inverted range such as `[z-a]`, is
+/// no glob syntax: the filter reads it literally instead of stopping, so a
+/// stored name that holds one is its own filter. picomatch does not stop
+/// either.
+#[test]
+fn a_glob_whose_braces_or_range_do_not_parse_reads_literally() {
+    let price = "src/lib/price.ts";
+    Fixture::routes().check(&[
+        Case {
+            changed: price,
+            filter: "src/a{b.test.ts",
+            tests: &["src/a{b.test.ts"],
+        },
+        Case {
+            changed: price,
+            filter: "src/a}b.test.ts",
+            tests: &["src/a}b.test.ts"],
+        },
+        Case {
+            changed: price,
+            filter: "src/[z-a].test.ts",
+            tests: &["src/[z-a].test.ts"],
+        },
+        Case {
+            changed: price,
+            filter: "tests/{a,b",
+            tests: &[],
+        },
+    ]);
+}
+
+/// Braces nested past what a glob compiles to read literally as well,
+/// instead of stopping `codegraph` with a panic.
+#[test]
+fn a_glob_nested_too_deeply_to_compile_reads_literally() {
+    let deep = format!("{}a{}", "{".repeat(300), "}".repeat(300));
+    let fixture = Fixture::routes();
+    assert_eq!(fixture.affected_tests(&deep, &deep), Ok(vec![deep.clone()]));
 }

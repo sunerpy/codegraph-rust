@@ -220,25 +220,56 @@ mod tests {
     }
 
     #[test]
-    fn a_glob_that_does_not_parse_names_itself() {
-        for filter in ["tests/{a,b", "tests/a}", "tests/[z-a].py"] {
-            let error = AffectedFilter::parse(filter)
-                .err()
-                .unwrap_or_else(|| panic!("{filter} parsed"));
-            let message = error.to_string();
-            assert!(
-                message.starts_with(&format!("invalid --filter glob \"{filter}\": ")),
-                "{message}"
-            );
-        }
-        let error = AffectedFilter::parse("a\u{1b}{b")
-            .err()
-            .expect("unclosed group");
-        assert!(
-            error
-                .to_string()
-                .starts_with("invalid --filter glob \"a\\u{001B}{b\": "),
-            "{error}"
-        );
+    fn brackets_and_braces_also_match_themselves() {
+        assert!(matches("src/[id].ts", "src/[id].ts"));
+        assert!(matches("src/[id].ts", "src/i.ts"));
+        assert!(!matches("src/[id].ts", "src/[i].ts"));
+        assert!(matches("src/[a-c].ts", "src/[a-c].ts"));
+        assert!(matches("src/[a-c].ts", "src/b.ts"));
+        assert!(matches("src/{a,b}.ts", "src/b.ts"));
+        assert!(matches("src/{a,b}.ts", "src/{a,b}.ts"));
+        assert!(!matches("src/{a,b}.ts", "src/{a}.ts"));
+        assert!(matches("src/{id}.ts", "src/{id}.ts"));
+        // A name without a `/`, at any depth; `*` and `?` stay wildcards.
+        assert!(matches("[draft]*.md", "notes/[draft] one.md"));
+        assert!(matches("{id}?.ts", "src/{id}1.ts"));
+        // A `]` alone.
+        assert!(matches("src/a]b.ts", "src/a]b.ts"));
     }
+
+    #[test]
+    fn a_glob_that_does_not_parse_or_compile_reads_literally() {
+        for (filter, file) in [
+            ("tests/{a,b", "tests/{a,b"),
+            ("tests/a}", "tests/a}"),
+            ("tests/[z-a].py", "tests/[z-a].py"),
+            ("a{b.ts", "src/a{b.ts"),
+            ("src/[z-a]*.ts", "src/[z-a]x.ts"),
+        ] {
+            assert!(matches(filter, file), "{filter} must match {file}");
+        }
+        assert!(!matches("tests/[z-a].py", "tests/z.py"));
+        // Nested past the depth a regex compiles to.
+        let deep = format!("{}a{}", "{".repeat(300), "}".repeat(300));
+        assert!(matches(&deep, &deep));
+    }
+
+    #[test]
+    fn a_glob_too_long_to_compile_names_itself() {
+        let filter = format!("\u{1b}{}", "?".repeat(TOO_LONG));
+        let error = AffectedFilter::parse(&filter)
+            .err()
+            .expect("a glob too long to compile");
+        let message = error.to_string();
+        let head: String = message.chars().take(60).collect();
+        let tail: String = message.chars().skip(message.chars().count().saturating_sub(60)).collect();
+        assert!(
+            message.starts_with("invalid --filter glob \"\\u{001B}???"),
+            "{head}"
+        );
+        assert!(message.ends_with("?\": too long to compile"), "{tail}");
+    }
+
+    /// More `?` than one glob compiles: each is a state of the regex.
+    const TOO_LONG: usize = 1_000_000;
 }
