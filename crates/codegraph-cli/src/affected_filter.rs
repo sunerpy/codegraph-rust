@@ -20,11 +20,14 @@
 //!
 //! Brackets and braces are read two ways, and a file matches when either
 //! reading does: as glob syntax, `[abc]` a class and `{a,b}` alternatives, and
-//! as the characters themselves, as picomatch also reads `[abc]`. So
-//! `src/routes/[slug]/` names SvelteKit's `[slug]` folder, and a stored path
-//! is its own filter. A glob with a brace that has no pair, an inverted range
-//! (`[z-a]`) or braces nested too deeply to compile has the literal reading
-//! only; picomatch does not stop on those either.
+//! as the characters themselves, as picomatch also reads `[abc]`. Read as the
+//! characters themselves, everything from a `[` or `{` to the `]` or `}` that
+//! closes it is literal, a `*` or `?` inside included, and so is everything
+//! after a `[` or `{` that nothing closes. So `src/routes/[slug]/` names
+//! SvelteKit's `[slug]` folder, `[*]` a `*` or the name `[*]` itself, and a
+//! stored path is its own filter. A glob with a brace that has no pair, an
+//! inverted range (`[z-a]`) or braces nested too deeply to compile has the
+//! literal reading only; picomatch does not stop on those either.
 //!
 //! The filter is read the way every path argument is ([`path_readings`]): with
 //! its escapes of control characters decoded, and, when it holds any, also as
@@ -91,19 +94,20 @@ impl AffectedFilter {
 impl Reading {
     /// `reading` compiled, or `None` when its literal glob does not compile.
     fn parse(reading: &str) -> Option<Self> {
-        let glob = to_glob(reading, Brackets::Syntax);
-        let literal = to_glob(reading, Brackets::Literal);
-        let file_name_only = !glob.contains('/');
+        let glob = Glob::read(reading);
+        let literal = glob.literal();
         let mut globs = Vec::with_capacity(2);
-        if literal != glob {
+        if let Some(syntax) = glob.syntax()
+            && syntax != literal
+        {
             // A brace without its pair, an inverted range or braces nested too
             // deeply leave the literal glob alone.
-            globs.extend(compile(glob).ok());
+            globs.extend(compile(syntax, glob.has_slash).ok());
         }
-        globs.push(compile(literal).ok()?);
+        globs.push(compile(literal, glob.has_slash).ok()?);
         Some(Self {
             globs,
-            file_name_only,
+            file_name_only: !glob.has_slash,
         })
     }
 
@@ -117,14 +121,15 @@ impl Reading {
     }
 }
 
-/// `glob` shaped by the four rules of the module docs and compiled. A set
-/// reports a regex that does not compile as an error, where the matcher of a
-/// single glob panics.
-fn compile(mut glob: String) -> Result<GlobSet, globset::Error> {
+/// `glob` shaped by the four rules of the module docs and compiled;
+/// `has_slash` says whether the reading it was written from holds a `/`. A
+/// set reports a regex that does not compile as an error, where the matcher
+/// of a single glob panics.
+fn compile(mut glob: String, has_slash: bool) -> Result<GlobSet, globset::Error> {
     if glob.ends_with('/') {
         glob.push_str("**");
     }
-    if glob.contains('/') {
+    if has_slash {
         glob = match glob.strip_prefix("./").or_else(|| glob.strip_prefix('/')) {
             Some(rooted) => rooted.trim_start_matches('/').to_string(),
             None if glob.starts_with("**/") => glob,
@@ -139,50 +144,183 @@ fn compile(mut glob: String) -> Result<GlobSet, globset::Error> {
     GlobSet::new([glob])
 }
 
-/// How [`to_glob`] writes the brackets and braces of a reading.
+/// A character of a reading.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Brackets {
-    /// As glob syntax: `[abc]` a class, `{a,b}` alternatives.
-    Syntax,
-    /// As the characters themselves, each a class of one: `[[]`, `[]]`,
-    /// `[{]`, `[}]`.
-    Literal,
+enum GlobChar {
+    /// A character as the reading holds it, a `\` read as `/`.
+    Char(char),
+    /// A brace of an escape of a control character left in a reading taken
+    /// as written ([`escape_name`]). The escape spells the name segment
+    /// `u{XXXX}`, so its braces are never glob syntax.
+    Brace(char),
 }
 
-/// `reading` as a glob, with each `\` read as `/` and its brackets and braces
-/// written as `brackets` says. An escape of a control character left in a
-/// reading taken as written ([`escape_name`]) spells the name segment
-/// `u{XXXX}`, so it becomes `/u[{]XXXX[}]`, whose braces are not a group of
-/// alternatives.
-fn to_glob(reading: &str, brackets: Brackets) -> String {
-    let mut glob = String::with_capacity(reading.len());
+impl GlobChar {
+    fn char(self) -> char {
+        match self {
+            Self::Char(c) | Self::Brace(c) => c,
+        }
+    }
+}
+
+/// One reading as a glob: its characters, and the classes and pairs of braces
+/// that glob syntax makes of them, found the way globset parses a glob.
+struct Glob {
+    chars: Vec<GlobChar>,
+    /// For each `[` that opens a class and each `{` that opens a pair of
+    /// braces, the index of the `]` or `}` that closes it.
+    closes: Vec<Option<usize>>,
+    /// The first `[` that no `]` closes.
+    unclosed_class: Option<usize>,
+    /// The first `[` or `{` that nothing closes.
+    unclosed: Option<usize>,
+    /// Whether the reading holds a `/`, so it is matched against the whole
+    /// path.
+    has_slash: bool,
+}
+
+impl Glob {
+    fn read(reading: &str) -> Self {
+        let chars = glob_chars(reading);
+        let mut closes = vec![None; chars.len()];
+        let mut open_braces = Vec::new();
+        let mut unclosed_class = None;
+        let mut at = 0;
+        while at < chars.len() {
+            match chars[at] {
+                // As in globset, no class opens after one that no `]` closes:
+                // no `]` is left to close it.
+                GlobChar::Char('[') if unclosed_class.is_none() => match class_end(&chars, at) {
+                    Some(end) => {
+                        closes[at] = Some(end);
+                        // A brace in a class is one of its members.
+                        at = end + 1;
+                        continue;
+                    }
+                    None => unclosed_class = Some(at),
+                },
+                GlobChar::Char('{') => open_braces.push(at),
+                GlobChar::Char('}') => {
+                    if let Some(open) = open_braces.pop() {
+                        closes[open] = Some(at);
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        let unclosed = unclosed_class
+            .into_iter()
+            .chain(open_braces.first().copied())
+            .min();
+        let has_slash = chars.contains(&GlobChar::Char('/'));
+        Self {
+            chars,
+            closes,
+            unclosed_class,
+            unclosed,
+            has_slash,
+        }
+    }
+
+    /// The glob as glob syntax, with the braces of an escape literal, or
+    /// `None` when globset would not read it as [`Glob::read`] did: the `]`
+    /// of an escape's literal brace, `[{]` or `[}]`, would close a `[` that
+    /// nothing else closes.
+    fn syntax(&self) -> Option<String> {
+        if let Some(open) = self.unclosed_class
+            && self.chars[open..]
+                .iter()
+                .any(|c| matches!(c, GlobChar::Brace(_)))
+        {
+            return None;
+        }
+        let mut glob = String::with_capacity(self.chars.len());
+        for c in &self.chars {
+            match *c {
+                GlobChar::Brace(c) => push_literal(&mut glob, c),
+                GlobChar::Char(c) => glob.push(c),
+            }
+        }
+        Some(glob)
+    }
+
+    /// The glob with its brackets and braces read as the characters
+    /// themselves: everything from a `[` or `{` to the `]` or `}` that closes
+    /// it is literal, and so is everything after a `[` or `{` that nothing
+    /// closes. Elsewhere `*` and `?` stay wildcards.
+    fn literal(&self) -> String {
+        let mut glob = String::with_capacity(self.chars.len() * 3);
+        let mut group_end = None;
+        for (at, c) in self.chars.iter().enumerate() {
+            if group_end.is_none_or(|end| at > end) {
+                group_end = self.closes[at];
+            }
+            let literal = group_end.is_some_and(|end| at <= end)
+                || self.unclosed.is_some_and(|open| at >= open);
+            match c.char() {
+                c @ ('[' | ']' | '{' | '}') => push_literal(&mut glob, c),
+                c @ ('*' | '?') if literal => push_literal(&mut glob, c),
+                c => glob.push(c),
+            }
+        }
+        glob
+    }
+}
+
+/// A character globset reads as glob syntax, written as a class of one,
+/// which it reads as the character itself.
+fn push_literal(glob: &mut String, c: char) {
+    glob.push('[');
+    glob.push(c);
+    glob.push(']');
+}
+
+/// The characters of `reading`, with each `\` read as `/`. An escape of a
+/// control character left in a reading taken as written ([`escape_name`])
+/// spells the name segment `u{XXXX}`, so it becomes `/u{XXXX}` with braces
+/// that are no glob syntax.
+fn glob_chars(reading: &str) -> Vec<GlobChar> {
+    let mut chars = Vec::with_capacity(reading.len());
     let mut rest = reading;
     while let Some(c) = rest.chars().next() {
         let mut len = c.len_utf8();
-        match c {
-            '\\' => {
-                let escape = rest
-                    .get(..ESCAPE_LEN)
-                    .filter(|candidate| matches!(unescape_name(candidate), Cow::Owned(_)));
-                if let Some(escape) = escape {
-                    glob.push_str("/u[{]");
-                    glob.push_str(&escape[3..7]);
-                    glob.push_str("[}]");
-                    len = ESCAPE_LEN;
-                } else {
-                    glob.push('/');
-                }
+        if c == '\\' {
+            chars.push(GlobChar::Char('/'));
+            let escape = rest
+                .get(..ESCAPE_LEN)
+                .filter(|candidate| matches!(unescape_name(candidate), Cow::Owned(_)));
+            if let Some(escape) = escape {
+                chars.push(GlobChar::Char('u'));
+                chars.push(GlobChar::Brace('{'));
+                chars.extend(escape[3..7].chars().map(GlobChar::Char));
+                chars.push(GlobChar::Brace('}'));
+                len = ESCAPE_LEN;
             }
-            '[' | ']' | '{' | '}' if brackets == Brackets::Literal => {
-                glob.push('[');
-                glob.push(c);
-                glob.push(']');
-            }
-            c => glob.push(c),
+        } else {
+            chars.push(GlobChar::Char(c));
         }
         rest = &rest[len..];
     }
-    glob
+    chars
+}
+
+/// Where the class that the `[` at `open` opens closes, read as globset
+/// reads a class: at the first `]` after it, but for one right after the `[`,
+/// or after its `!` or `^`, which is a member.
+fn class_end(chars: &[GlobChar], open: usize) -> Option<usize> {
+    let mut first = open + 1;
+    if matches!(chars.get(first), Some(GlobChar::Char('!' | '^'))) {
+        first += 1;
+    }
+    if chars.get(first) == Some(&GlobChar::Char(']')) {
+        first += 1;
+    }
+    let after = chars.get(first..)?;
+    after
+        .iter()
+        .position(|c| *c == GlobChar::Char(']'))
+        .map(|offset| first + offset)
 }
 
 #[cfg(test)]
