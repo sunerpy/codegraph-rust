@@ -14,12 +14,12 @@
 //! dropped and nothing is silently guessed.
 
 use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use codegraph_core::managed_file::create_fresh;
 use codegraph_core::source_file::read_regular_file_nofollow;
 use codegraph_core::types::Node;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -207,6 +207,15 @@ fn trail_path(ctx: &Ctx<'_>, id: &str) -> ApiResult<PathBuf> {
 pub fn parse_trail(id: &str, text: &str) -> Option<StoredTrail> {
     let raw: Value = serde_json::from_str(text).ok()?;
     let value = raw.as_object()?;
+    // A trail with no `version` predates the field and is read as the current
+    // format; one that declares another format is not guessed at (upstream
+    // `a565f215`).
+    if let Some(version) = value.get("version")
+        && !is_this_format(version)
+    {
+        tracing::debug!(id, %version, "skipped a saved trail in another format version");
+        return None;
+    }
     let name = value.get("name")?.as_str()?;
     if name.trim().is_empty() {
         return None;
@@ -293,6 +302,13 @@ pub fn parse_trail(id: &str, text: &str) -> Option<StoredTrail> {
     })
 }
 
+/// Whether a declared `version` is [`TRAIL_FORMAT_VERSION`], compared as
+/// upstream compares a JavaScript number: `1`, `1.0` and `1e0` are one value,
+/// and `"1"` is not a number.
+fn is_this_format(version: &Value) -> bool {
+    version.as_f64() == Some(TRAIL_FORMAT_VERSION as f64)
+}
+
 /// A trail file is the regular file itself: a link (which could name a file
 /// outside the project), FIFO or anything else in the trails directory is
 /// skipped, never followed or read. Too big to be a trail: skipped as well,
@@ -365,29 +381,71 @@ fn write_failure_with_hint(ctx: &Ctx<'_>, err: &std::io::Error) -> ApiError {
     failure
 }
 
-/// Write a trail atomically: a temp file beside the target (named with the pid,
-/// so two viewers on one project cannot share one), then a rename. The temp
-/// name is predictable, so whatever already holds it is replaced by a fresh
-/// file rather than written through.
+/// Further names a save tries for its temp file when the one it drew is taken.
+const TEMP_NAME_RETRIES: usize = 3;
+
+/// A sibling name for a save's temp file: `<target>.<pid>.<random>.tmp`. The
+/// random part comes from std's `RandomState`, which is keyed from the
+/// operating system's random source (as the daemon's `writer.pid` staging
+/// name is), so neither another viewer's save nor an entry planted in the
+/// repository can sit at a name a save is about to use.
+fn temp_name(target: &Path) -> PathBuf {
+    use std::hash::{BuildHasher as _, Hasher as _};
+
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let mut name = target.as_os_str().to_os_string();
+    name.push(format!(".{}.{random:016x}.tmp", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// A new temp file under the first name from `names` that nothing holds,
+/// created exclusively, so the create neither follows a link nor reuses a
+/// file. A name already taken is left as it is and the next one is tried, up
+/// to [`TEMP_NAME_RETRIES`] times; any other failure is the answer.
+fn create_temp_file(mut names: impl FnMut() -> PathBuf) -> std::io::Result<(PathBuf, File)> {
+    let mut retries = 0;
+    loop {
+        let temp = names();
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    && retries < TEMP_NAME_RETRIES =>
+            {
+                retries += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Write a trail atomically: a temp file beside the target, created
+/// exclusively under a name with a random part ([`temp_name`]), then a
+/// rename.
 pub fn write_stored_trail(ctx: &Ctx<'_>, trail: &StoredTrail) -> ApiResult<()> {
     let dir = trails_directory(ctx)?;
     std::fs::create_dir_all(&dir).map_err(|e| write_failure_with_hint(ctx, &e))?;
     let target = trail_path(ctx, &trail.id)?;
-    let mut temp = target.clone().into_os_string();
-    temp.push(format!(".{}.tmp", std::process::id()));
-    let temp = PathBuf::from(temp);
     let text = format!(
         "{}\n",
         serde_json::to_string_pretty(trail).map_err(|e| ApiError::internal(e.to_string()))?
     );
-    let written = create_fresh(&temp)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .and_then(|()| std::fs::rename(&temp, &target));
+    let (temp, file) =
+        create_temp_file(|| temp_name(&target)).map_err(|e| write_failure_with_hint(ctx, &e))?;
+    let written = write_and_close(file, &text).and_then(|()| std::fs::rename(&temp, &target));
     if let Err(err) = written {
         let _ = std::fs::remove_file(&temp);
         return Err(write_failure_with_hint(ctx, &err));
     }
     Ok(())
+}
+
+/// Write `text` and close the file, before anything renames it (Windows does
+/// not rename an open file).
+fn write_and_close(mut file: File, text: &str) -> std::io::Result<()> {
+    file.write_all(text.as_bytes())
 }
 
 /// Remove a trail. `false` when there was nothing there.
