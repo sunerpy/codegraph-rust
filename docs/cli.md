@@ -1337,10 +1337,13 @@ attaches that project's shared daemon, retains one connection for the MCP
 session, and waits for catch-up before returning the tool result. Subsequent
 edits use the daemon's watcher. Multiple MCP sessions share the same per-project
 daemon, and one session closing does not stop synchronization retained by
-another. The session cap is 32 explicit projects; no index is created and no
-candidate becomes an implicit default. `CODEGRAPH_NO_DAEMON=1` opts out of this
-lazy lifecycle, while `--no-watch` keeps first-access catch-up but disables later
-watch events.
+another. The session cap is 32 explicit projects; no candidate becomes an
+implicit default, and an explicit path creates no index. The one exception is
+[automatic initialization](mcp.md#automatic-initialization-opt-in): when the
+user turned it on, a `projectPath` that names the session's launch folder
+itself, a git repository root without an index, may start that folder's build.
+`CODEGRAPH_NO_DAEMON=1` opts out of this lazy lifecycle, while `--no-watch`
+keeps first-access catch-up but disables later watch events.
 
 ### How `serve --mcp` chooses a run mode
 
@@ -1354,13 +1357,32 @@ The launcher selects a mode in this exact order:
    adopt)
 2. `CODEGRAPH_NO_DAEMON=1` is set → **Direct** (foreground, no daemon ever spawned)
 3. No `.codegraph/` directory in the project → **Direct read-only/no-services**
-   for that launch root (an explicit `--path` pins queries but never creates
-   index state; a later per-call path to a different existing index may still
-   acquire its own lazy shared-daemon services)
+   for that launch root (an explicit `--path` pins queries and creates no index
+   state; a later per-call path to a different existing index may still
+   acquire its own lazy shared-daemon services). The exception is
+   [automatic initialization](mcp.md#automatic-initialization-opt-in): with
+   `CODEGRAPH_MCP_AUTO_INIT=1`, a tool call may build the launch root's index
+   in a detached `codegraph init` when the root is a git repository root, and
+   the session then serves that index with the same lazy shared-daemon
+   services
 4. Otherwise → **SpawnOrProxy**: spawn a new shared detached daemon, or proxy to one already running
 
 > `CODEGRAPH_DAEMON_INTERNAL=1` is **internal-only** — it is set automatically on
 > the daemon child process by the spawner. Do not set it yourself.
+
+> `CODEGRAPH_AUTO_INIT_INTERNAL=1` is **internal-only** too. A stdio session
+> sets it on the `codegraph init` it starts for
+> [automatic initialization](mcp.md#automatic-initialization-opt-in). That
+> `init` builds quietly and only an index that is still missing, waits at most
+> 5 s for each lease on the index, and exits 75 when another process holds the
+> index or is creating it. Do not set it yourself.
+>
+> `CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY` is **internal-only** as well. The
+> session sets it on the same `init` to the project identity of the folder it
+> checked. That `init` reads it only with `CODEGRAPH_AUTO_INIT_INTERNAL=1`, and
+> exits 1 without building when it is unset or empty, or when the folder it
+> resolves has another identity, checked each time the folder is resolved, just
+> before the index lock is taken and again under it. Do not set it yourself.
 
 ### Detached daemon lifecycle
 
@@ -1743,6 +1765,8 @@ Three escape hatches:
 | `CODEGRAPH_WAL_VALVE_MB`            | `256`        | >0; invalid→default           | Shared MB threshold for the active WAL valve, resetting `journal_size_limit`, and `status` WAL warning                                                                                                                                                                                             |
 | `CODEGRAPH_PHASE_TIMINGS`           | —            | `1` enables                   | Print one stderr line per timed phase of `init`, `index`, and `sync`, in microseconds (see [Index diagnostics](#index-diagnostics))                                                                                                                                                                |
 | `CODEGRAPH_MCP_TOOL_TIMEOUT_SECS`   | `60`         | ≥0; `0` disables              | How long an MCP client waits for one tool call, in seconds; past it the call returns an `isError` result while its work finishes in the background. Empty or malformed values use the default                                                                                                      |
+| `CODEGRAPH_MCP_AUTO_INIT`           | —            | `1` enables                   | Let a stdio `serve --mcp` session build the index of the git repository root it started in when a tool call finds none ([automatic initialization](mcp.md#automatic-initialization-opt-in)); any other value leaves it off. The daemon is started without it, and `serve --http` never reads it    |
+| `CODEGRAPH_MCP_AUTO_INIT_WAIT_MS`   | `15000`      | 0–120000                      | How long the tool call that starts an automatic initialization waits for the build before it answers that the index is being built; always at least one second less than `CODEGRAPH_MCP_TOOL_TIMEOUT_SECS`. Empty, malformed, or negative values use the default                                   |
 | `CODEGRAPH_MCP_REGISTRY_DIR`        | —            | —                             | Override the stdio MCP registry directory read by `mcp list`                                                                                                                                                                                                                                       |
 | `CODEGRAPH_UI`                      | —            | `1` enables                   | Enable the browser viewer commands `ui` / `web` (preview); otherwise they are refused and hidden from `--help`                                                                                                                                                                                     |
 | `CODEGRAPH_BROWSER`                 | —            | —                             | The program `codegraph ui` opens its URL with; `none`, `0`, `false`, `off` or empty open nothing                                                                                                                                                                                                   |
@@ -2070,13 +2094,17 @@ way: `init` refuses it with a message that says to run `codegraph status`.
 `uninit --force` deletes the database and leaves `.codegraph/` holding its
 state slots, its lock and an `uninitialized` tombstone, so nothing rebuilds the
 index on its own: `status` reports `uninitialized`, and `sync`, `index --force`,
-an MCP session and the daemon refuse it. `codegraph init` rebuilds it and then
-removes the tombstone. Until that `init` finishes, every other rebuild refuses
-the index, even one an interrupted `init` left `building`, because only `init`
-removes the tombstone; `status` and the read errors name `codegraph init` as the
-recovery then. A `sync`, a watcher or a catch-up refuses such an index before
-it runs git or reads the project, so it holds the index lock only for that
-check, and an `init` started meanwhile rebuilds the index.
+an MCP session and the daemon refuse it.
+[Automatic initialization](mcp.md#automatic-initialization-opt-in) refuses it as
+well, before it starts a build and again in that build under the index lock,
+so `uninit --force` keeps a repository from being indexed automatically.
+`codegraph init` rebuilds it and then removes the tombstone. Until that `init`
+finishes, every other rebuild refuses the index, even one an interrupted `init`
+left `building`, because only `init` removes the tombstone; `status` and the
+read errors name `codegraph init` as the recovery then. A `sync`, a watcher or
+a catch-up refuses such an index before it runs git or reads the project, so it
+holds the index lock only for that check, and an `init` started meanwhile
+rebuilds the index.
 
 ### An index a newer CodeGraph wrote
 

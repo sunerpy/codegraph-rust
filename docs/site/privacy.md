@@ -10,7 +10,7 @@
 
 | 位置                                                                                                                     | 内容                                                                                                                                 | 写入者                                                                          |
 | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| `<项目>/.codegraph/`                                                                                                     | SQLite 索引、索引设置、CodeGraph 新建该目录时写入的嵌套 `.gitignore`，以及后台进程的锁、socket 和日志                                | `init`、`index`、`sync` 和后台进程                                              |
+| `<项目>/.codegraph/`                                                                                                     | SQLite 索引、索引设置、CodeGraph 新建该目录时写入的嵌套 `.gitignore`，以及后台进程的锁、socket 和日志                                | `init`（包括 MCP 服务自动初始化时运行的）、`index`、`sync` 和后台进程           |
 | `<项目>/.codegraph/ui/trails/`                                                                                           | 你在查看器中主动保存的 Trail                                                                                                         | 查看器，仅在你保存时                                                            |
 | `<项目>/.codegraph/diagnostics/`                                                                                         | 诊断日志                                                                                                                             | `init`、`index` 和 `sync`，仅在使用 `--debug` 时                                |
 | 你指定的文件                                                                                                             | 诊断日志                                                                                                                             | `init`、`index` 或 `sync` 的 `--debug-log <文件>`                               |
@@ -25,6 +25,8 @@
 | `codegraph` 可执行文件                                                                                                   | 新版本                                                                                                                               | `codegraph self-update`                                                         |
 
 在 WSL 的 Windows 驱动器上，项目目录是 `.codegraph-wsl/` 而不是 `.codegraph/`；`CODEGRAPH_DIR` 可以指定其他名称。
+
+只有在配置中设置了 `CODEGRAPH_MCP_AUTO_INIT=1` 时，MCP 服务才会自行运行 `init`，而且只针对它启动时所在、尚无索引的 git 仓库根目录（[MCP 参考](../mcp.md#automatic-initialization-opt-in)）。
 
 按[卸载](guide/install.md#卸载)的步骤可以移除以上全部内容。
 

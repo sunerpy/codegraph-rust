@@ -33,15 +33,22 @@ use rmcp::model::{
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
+use crate::auto_init::{
+    Admission, AutoInit, AutoInitSession, CallFacts, Finished, RootsSeen, Unfinished,
+    building_message, busy_message, did_not_run, failed_note, same_directory, shown, shown_text,
+    stepped_aside_message,
+};
 use crate::engine::CodeGraphEngine;
 use crate::host_output::BrokenPipeAwareWriter;
 use crate::instructions::server_instructions;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::ToolResult;
 use crate::roots::{
-    ServerRootDiscovery, WorkspaceRoots, db_path_for, default_refused_message,
-    format_subproject_candidates, has_indexed_default, not_indexed_message, refusal_message,
+    ServerRootDiscovery, WorkspaceRoots, db_exists_for, db_path_for, default_refused_message,
+    format_subproject_candidates, has_indexed_default, not_indexed_message_noting, refusal_message,
+    reported_root_paths,
 };
 use crate::schemas;
 
@@ -110,6 +117,40 @@ fn tool_timeout() -> Option<Duration> {
 type DefaultProject = Arc<Mutex<Option<PathBuf>>>;
 type RootDiscovery = Arc<Mutex<ServerRootDiscovery>>;
 
+/// Where the session's exchange of the client's workspace roots stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RootsExchange {
+    /// `on_initialized` has not finished with the client's roots yet.
+    Pending,
+    /// The session did not ask the client for its roots.
+    NotAsked,
+    /// The client answered `roots/list` with `reported` roots, of which
+    /// these folders are the ones that name a folder; `adopted` is the one
+    /// that, being indexed, became the default project.
+    Answered {
+        roots: Vec<PathBuf>,
+        reported: usize,
+        adopted: Option<PathBuf>,
+    },
+    /// The `roots/list` request failed.
+    Failed,
+}
+
+/// What automatic initialization makes of a tool call that found no index.
+enum AutoInitCall {
+    /// The not-indexed answer as it is.
+    Unchanged,
+    /// The not-indexed answer, with this sentence before its consent sentence.
+    Note(String),
+    /// This answer instead.
+    Answer(String),
+    /// An index appeared, or the client's indexed root was adopted: resolve
+    /// the call again. A call that still finds no index gets the
+    /// not-indexed answer with this sentence, when there is one, before its
+    /// consent sentence.
+    Resolve(Option<String>),
+}
+
 /// rmcp handler state: the default project / cwd used to resolve a per-call
 /// `projectPath`. `no_roots` mirrors the
 /// [`crate::McpServer::http`] pin — when set, roots adoption is OFF (HTTP /
@@ -120,6 +161,14 @@ pub struct CodeGraphHandler {
     no_roots: bool,
     root_discovery: Option<RootDiscovery>,
     project_services: Option<ProjectServiceBroker>,
+    /// Automatic initialization of the launch folder: only a stdio session
+    /// the front end handed a policy has it.
+    auto_init: Option<Arc<AutoInitSession>>,
+    roots_exchange: watch::Sender<RootsExchange>,
+    /// What a test holds each tool call with after the call resolved its
+    /// project ([`Self::hold_calls_after_resolution`]).
+    #[cfg(test)]
+    resolution_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl CodeGraphHandler {
@@ -140,6 +189,10 @@ impl CodeGraphHandler {
             no_roots: true,
             root_discovery: None,
             project_services,
+            auto_init: None,
+            roots_exchange: watch::Sender::new(RootsExchange::Pending),
+            #[cfg(test)]
+            resolution_gate: None,
         }
     }
 
@@ -176,6 +229,87 @@ impl CodeGraphHandler {
         Self::stdio(default_project, cwd, false, project_services)
     }
 
+    /// [`Self::serve_with_roots_and_project_services`] for a stdio session
+    /// that builds an index for the folder it started in when
+    /// `auto_init.policy` turns that on ([`crate::auto_init`]). Only the stdio
+    /// front end makes one: the daemon's sessions, HTTP and the hand-rolled
+    /// server never build an index.
+    pub fn serve_with_roots_and_auto_init(
+        default_project: Option<PathBuf>,
+        cwd: Option<PathBuf>,
+        project_services: Option<ProjectServiceBroker>,
+        auto_init: AutoInit,
+    ) -> Self {
+        Self::serve_with_auto_init_under(
+            default_project,
+            cwd,
+            project_services,
+            auto_init,
+            tool_timeout(),
+        )
+    }
+
+    /// [`Self::serve_with_roots_and_auto_init`] whose automatic
+    /// initialization counts on the tool timeout `tool_timeout` instead of
+    /// the one [`TOOL_TIMEOUT_ENV`] sets, so a test can shorten it.
+    pub(crate) fn serve_with_auto_init_under(
+        default_project: Option<PathBuf>,
+        cwd: Option<PathBuf>,
+        project_services: Option<ProjectServiceBroker>,
+        auto_init: AutoInit,
+        tool_timeout: Option<Duration>,
+    ) -> Self {
+        let mut handler = Self::stdio(default_project, cwd, false, project_services);
+        if let Some(policy) = auto_init.policy {
+            if !db_exists_for(&policy.launch_root) {
+                eprintln!(
+                    "[CodeGraph MCP] Automatic initialization is on (CODEGRAPH_MCP_AUTO_INIT=1): a tool call that finds no index may build one for {}.",
+                    shown(&policy.launch_root)
+                );
+            }
+            handler.auto_init = Some(AutoInitSession::new(
+                policy,
+                auto_init.initializer,
+                tool_timeout,
+            ));
+        }
+        handler
+    }
+
+    /// This session's automatic initialization, so a test can change what it
+    /// asks the system.
+    #[cfg(all(test, unix))]
+    pub(crate) fn auto_init_session_mut(&mut self) -> Option<&mut Arc<AutoInitSession>> {
+        self.auto_init.as_mut()
+    }
+
+    /// Hold each tool call, once it resolved its project, until the roots
+    /// exchange ended, opening `gate` first: a client that answers
+    /// `roots/list` only once `gate` opens then has its indexed root adopted
+    /// at that point of the call, the moment a session's own exchange may
+    /// end at.
+    #[cfg(test)]
+    pub(crate) fn hold_calls_after_resolution(&mut self, gate: Arc<tokio::sync::Notify>) {
+        self.resolution_gate = Some(gate);
+    }
+
+    /// The hold [`Self::hold_calls_after_resolution`] set, if any; it ends
+    /// after 30 s whatever the exchange does, so a test fails instead of
+    /// hanging.
+    #[cfg(test)]
+    async fn hold_after_resolution(&self) {
+        let Some(gate) = &self.resolution_gate else {
+            return;
+        };
+        gate.notify_one();
+        let mut exchange = self.roots_exchange.subscribe();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(30),
+            exchange.wait_for(|exchange| *exchange != RootsExchange::Pending),
+        )
+        .await;
+    }
+
     /// Test-only constructor with an explicit cwd (mirrors
     /// [`crate::McpServer::new_with_cwd`]) so the resolution candidates are
     /// exercised deterministically.
@@ -200,6 +334,10 @@ impl CodeGraphHandler {
             no_roots,
             root_discovery: Some(Arc::new(Mutex::new(discovery))),
             project_services,
+            auto_init: None,
+            roots_exchange: watch::Sender::new(RootsExchange::Pending),
+            #[cfg(test)]
+            resolution_gate: None,
         }
     }
 
@@ -254,6 +392,10 @@ impl CodeGraphHandler {
             no_roots,
             root_discovery: Some(Arc::new(Mutex::new(discovery))),
             project_services,
+            auto_init: None,
+            roots_exchange: watch::Sender::new(RootsExchange::Pending),
+            #[cfg(test)]
+            resolution_gate: None,
         }
     }
 
@@ -328,6 +470,16 @@ impl CodeGraphHandler {
     /// unsafe configured root fails closed with the real diagnostic instead of a
     /// generic miss (the Failure-B fix).
     fn resolve_project_arg(&self, raw: Option<&str>) -> crate::roots::ProjectArg {
+        self.resolve_project_arg_against(raw, self.default_project_snapshot().as_deref())
+    }
+
+    /// [`Self::resolve_project_arg`] against `default_project`, a snapshot
+    /// of the default project the caller took.
+    fn resolve_project_arg_against(
+        &self,
+        raw: Option<&str>,
+        default_project: Option<&Path>,
+    ) -> crate::roots::ProjectArg {
         let default_refusal = self.root_discovery.as_ref().and_then(|discovery| {
             discovery
                 .lock()
@@ -338,7 +490,7 @@ impl CodeGraphHandler {
         crate::roots::resolve_project_arg(
             raw,
             self.cwd.as_deref(),
-            self.default_project_snapshot().as_deref(),
+            default_project,
             default_refusal.as_ref(),
         )
     }
@@ -385,6 +537,237 @@ impl CodeGraphHandler {
         }
         adopted
     }
+
+    /// Ask a client that declared roots for them and adopt an indexed one
+    /// (the Phase-B behavior), and say where the exchange ended.
+    async fn exchange_roots(&self, context: NotificationContext<RoleServer>) -> RootsExchange {
+        // HTTP / pinned (`no_roots`) mode NEVER requests roots — leave the pin
+        // as-is. Only the non-pinned stdio path adopts.
+        if self.no_roots {
+            return RootsExchange::NotAsked;
+        }
+
+        // The client's declared capabilities live in the negotiated peer info
+        // (`context.peer.peer_info()`). Gate on `should_request_roots`, reusing
+        // the SAME rule the hand-rolled server uses (adoptable default + the
+        // client declaring `capabilities.roots`).
+        let Some(peer_info) = context.peer.peer_info() else {
+            return RootsExchange::NotAsked;
+        };
+        let capabilities = serde_json::to_value(&peer_info.capabilities).unwrap_or(Value::Null);
+        let init_params = json!({ "capabilities": capabilities });
+        let default_project = self.default_project_snapshot();
+        if !WorkspaceRoots::new().should_request_roots(
+            default_project.as_ref(),
+            self.cwd.as_deref(),
+            Some(&init_params),
+        ) {
+            return RootsExchange::NotAsked;
+        }
+
+        // `Peer::list_roots` is `#[deprecated]` (SEP-2577); it is still THE
+        // mechanism in rmcp 3.5.0 for a server to ask the client for its roots and
+        // still has no non-deprecated replacement, so the deprecation is allowed
+        // at this one call site.
+        #[allow(deprecated)]
+        let roots = match context.peer.list_roots().await {
+            Ok(result) => result,
+            Err(_) => return RootsExchange::Failed,
+        };
+        let roots_value = serde_json::to_value(&roots).unwrap_or(Value::Null);
+        let adopted = self.adopt_client_roots(&roots_value);
+        RootsExchange::Answered {
+            roots: reported_root_paths(&roots_value),
+            reported: roots_value
+                .get("roots")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            adopted,
+        }
+    }
+
+    /// The roots exchange as a call that may build an index, begun at
+    /// `asked`, finds it. A client that declared roots in its handshake is
+    /// waited for, until [`AutoInitSession::roots_deadline`]; a call without
+    /// a handshake (a stateless request) has no exchange to wait for. The
+    /// path is the client's indexed root, when the session adopted it.
+    async fn roots_for_auto_init(
+        &self,
+        session: &AutoInitSession,
+        context: &RequestContext<RoleServer>,
+        asked: std::time::Instant,
+    ) -> (RootsSeen, Option<PathBuf>) {
+        let declared = context.peer.peer_info().is_some_and(|info| {
+            serde_json::to_value(&info.capabilities)
+                .ok()
+                .is_some_and(|capabilities| capabilities.get("roots").is_some())
+        });
+        if !declared {
+            return (RootsSeen::Settled, None);
+        }
+        let mut exchange = self.roots_exchange.subscribe();
+        let (deadline, out_of_time) = session.roots_deadline(asked);
+        let settled = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            exchange.wait_for(|exchange| *exchange != RootsExchange::Pending),
+        )
+        .await;
+        let exchange = match settled {
+            Ok(Ok(exchange)) => exchange.clone(),
+            Ok(Err(_)) | Err(_) => RootsExchange::Pending,
+        };
+        match exchange {
+            RootsExchange::Pending if out_of_time => (RootsSeen::OutOfTime, None),
+            RootsExchange::Pending => (RootsSeen::Unanswered, None),
+            RootsExchange::NotAsked => (RootsSeen::Settled, None),
+            RootsExchange::Answered {
+                roots,
+                reported,
+                adopted,
+            } => (RootsSeen::Reported { roots, reported }, adopted),
+            RootsExchange::Failed => (RootsSeen::Failed, None),
+        }
+    }
+}
+
+impl CodeGraphHandler {
+    /// What automatic initialization makes of a call that found no index:
+    /// check on a blocking thread that the call is about the launch folder,
+    /// only then wait for the roots exchange, decide on a blocking thread
+    /// (the checks read the disk and may wait 100 ms for the index lock), and
+    /// when the call started a build, wait for it as long as the policy and
+    /// the tool timeout allow. `default_project` is the default project the
+    /// call was resolved against.
+    async fn auto_init_call(
+        &self,
+        session: &Arc<AutoInitSession>,
+        raw_project: Option<&str>,
+        default_project: Option<&Path>,
+        context: &RequestContext<RoleServer>,
+    ) -> AutoInitCall {
+        let asked = std::time::Instant::now();
+        // Without `projectPath`, the default project the call was resolved
+        // against, not the one now: the roots exchange may have adopted the
+        // client's root since. Else the first two `resolve_project_arg`
+        // candidates: the path itself when it is absolute, else joined to
+        // the cwd.
+        let target = match raw_project.map(Path::new) {
+            None => default_project.map(Path::to_path_buf),
+            Some(raw) if raw.is_absolute() => Some(raw.to_path_buf()),
+            Some(raw) => self.cwd.as_ref().map(|cwd| cwd.join(raw)),
+        };
+        // A call that cannot start a build whatever the client's roots are
+        // does not wait for them.
+        let checking = Arc::clone(session);
+        let checked = target.clone();
+        match tokio::task::spawn_blocking(move || checking.launch_refusal(checked.as_deref())).await
+        {
+            Ok(None) => {}
+            Ok(Some(note)) => return AutoInitCall::Note(note),
+            Err(error) => {
+                return AutoInitCall::Note(did_not_run(&format!(
+                    "its checks failed: {}",
+                    shown_text(&error)
+                )));
+            }
+        }
+        let (roots, adopted) = self.roots_for_auto_init(session, context, asked).await;
+        if let Some(adopted) = adopted {
+            // A call without `projectPath` is answered from the adopted root.
+            // One about the launch folder still finds no index there, and
+            // hears why none was built.
+            return AutoInitCall::Resolve(Some(did_not_run(&format!(
+                "this session adopted the indexed workspace root the client reported, {}, so it builds no index for {}",
+                shown(&adopted),
+                shown(&session.policy().launch_root)
+            ))));
+        }
+        // A call without `projectPath` ran the retry already; this one runs
+        // it so the search for indexed sub-projects below the root ran.
+        if raw_project.is_some() {
+            self.retry_default_project();
+        }
+        let (search_from, candidates, _) = self.discovery_snapshot();
+        let indexed_default = self
+            .has_default_codegraph()
+            .then(|| self.default_project_snapshot())
+            .flatten();
+        let facts = CallFacts {
+            target,
+            explicit: raw_project.is_some(),
+            roots,
+            indexed_default,
+            search_from,
+            candidates,
+        };
+        let deciding = Arc::clone(session);
+        let admission = match tokio::task::spawn_blocking(move || deciding.admit(&facts)).await {
+            Ok(admission) => admission,
+            Err(error) => {
+                return AutoInitCall::Note(did_not_run(&format!(
+                    "its checks failed: {}",
+                    shown_text(&error)
+                )));
+            }
+        };
+        let (project, started, mut finished) = match admission {
+            Admission::Unchanged => return AutoInitCall::Unchanged,
+            Admission::Note(note) => return AutoInitCall::Note(note),
+            Admission::Answer(answer) => return AutoInitCall::Answer(answer),
+            Admission::Resolve => return AutoInitCall::Resolve(None),
+            Admission::Started {
+                project,
+                started,
+                finished,
+            } => (project, started, finished),
+        };
+        // The build is not waited for past the tool timeout less one second,
+        // counting what the call spent before.
+        let mut wait = session.policy().wait;
+        if let Some(budget) = session.call_budget() {
+            wait = wait.min(budget.saturating_sub(asked.elapsed()));
+        }
+        let outcome = match tokio::time::timeout(wait, finished.wait_for(Option::is_some)).await {
+            Ok(Ok(outcome)) => outcome.clone(),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        match outcome {
+            Some(Finished::Built) => AutoInitCall::Resolve(None),
+            Some(Finished::Busy) => AutoInitCall::Answer(stepped_aside_message(&project)),
+            Some(Finished::Failed(detail)) => AutoInitCall::Note(failed_note(&project, &detail)),
+            None => AutoInitCall::Answer(building_message(&project, started)),
+        }
+    }
+}
+
+/// A tool answer in the convention of the not-indexed one: a normal result
+/// for a call without `projectPath`, an error for a call that named one.
+fn answer_for(explicit_project: bool, text: String) -> ToolResult {
+    if explicit_project {
+        ToolResult::error(text)
+    } else {
+        ToolResult::text(text)
+    }
+}
+
+/// The not-indexed answer to a call whose `projectPath` is `raw_project`,
+/// from what the sub-project search found (`discovery`, as
+/// `discovery_snapshot` returns it), with `note` about automatic
+/// initialization before its consent sentence.
+fn not_indexed_answer(
+    raw_project: Option<&str>,
+    discovery: &(Option<PathBuf>, Vec<PathBuf>, bool),
+    note: Option<&str>,
+) -> ToolResult {
+    let (search_from, candidates, truncated) = discovery;
+    let message = not_indexed_message_noting(
+        raw_project,
+        search_from.as_deref(),
+        candidates,
+        *truncated,
+        note,
+    );
+    answer_for(raw_project.is_some(), message)
 }
 
 /// Convert the raw schema JSON array into a `Vec<rmcp::model::Tool>`, feeding
@@ -518,41 +901,9 @@ impl ServerHandler for CodeGraphHandler {
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        // HTTP / pinned (`no_roots`) mode NEVER requests roots — leave the pin
-        // as-is. Only the non-pinned stdio path adopts.
-        if self.no_roots {
-            return;
-        }
-
-        // The client's declared capabilities live in the negotiated peer info
-        // (`context.peer.peer_info()`). Gate on `should_request_roots`, reusing
-        // the SAME rule the hand-rolled server uses (adoptable default + the
-        // client declaring `capabilities.roots`).
-        let Some(peer_info) = context.peer.peer_info() else {
-            return;
-        };
-        let capabilities = serde_json::to_value(&peer_info.capabilities).unwrap_or(Value::Null);
-        let init_params = json!({ "capabilities": capabilities });
-        let default_project = self.default_project_snapshot();
-        if !WorkspaceRoots::new().should_request_roots(
-            default_project.as_ref(),
-            self.cwd.as_deref(),
-            Some(&init_params),
-        ) {
-            return;
-        }
-
-        // `Peer::list_roots` is `#[deprecated]` (SEP-2577); it is still THE
-        // mechanism in rmcp 3.5.0 for a server to ask the client for its roots and
-        // still has no non-deprecated replacement, so the deprecation is allowed
-        // at this one call site.
-        #[allow(deprecated)]
-        let roots = match context.peer.list_roots().await {
-            Ok(result) => result,
-            Err(_) => return,
-        };
-        let roots_value = serde_json::to_value(&roots).unwrap_or(Value::Null);
-        let _ = self.adopt_client_roots(&roots_value);
+        let exchange = self.exchange_roots(context).await;
+        // A call deciding whether to build an index waits for this.
+        self.roots_exchange.send_replace(exchange);
     }
 
     async fn list_tools(
@@ -572,7 +923,7 @@ impl ServerHandler for CodeGraphHandler {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let tool_name = request.name.to_string();
 
@@ -597,7 +948,50 @@ impl ServerHandler for CodeGraphHandler {
         if raw_project.is_none() {
             self.retry_default_project();
         }
-        let project_path = match self.resolve_project_arg(raw_project) {
+        // The call is resolved, and checked by automatic initialization,
+        // against one snapshot of the default project. The roots exchange
+        // may adopt the client's indexed root between the two. Were the check
+        // to read the default project again, a call that found the launch
+        // folder unindexed would be checked as a call about that root, and
+        // told that automatic initialization runs only for the launch folder.
+        // Checked against the snapshot, it is a call about the launch folder:
+        // automatic initialization waits for the roots, finds the adoption,
+        // and the call is resolved again, to the adopted root.
+        let default_project = self.default_project_snapshot();
+        let mut resolved =
+            self.resolve_project_arg_against(raw_project, default_project.as_deref());
+        #[cfg(test)]
+        self.hold_after_resolution().await;
+        // Only a call that found no index may build one, in a session the
+        // stdio front end handed a policy; its wait counts against the tool
+        // timeout below.
+        let mut auto_init_note = None;
+        let mut auto_init_spent = Duration::ZERO;
+        if matches!(resolved, crate::roots::ProjectArg::NotIndexed)
+            && let Some(session) = &self.auto_init
+        {
+            let asked = std::time::Instant::now();
+            match self
+                .auto_init_call(session, raw_project, default_project.as_deref(), &context)
+                .await
+            {
+                AutoInitCall::Unchanged => {}
+                AutoInitCall::Note(note) => auto_init_note = Some(note),
+                AutoInitCall::Answer(answer) => {
+                    let result = answer_for(raw_project.is_some(), answer);
+                    return Ok(tool_result_to_call_result(&result).into());
+                }
+                AutoInitCall::Resolve(note) => {
+                    if raw_project.is_none() {
+                        self.retry_default_project();
+                    }
+                    resolved = self.resolve_project_arg(raw_project);
+                    auto_init_note = note;
+                }
+            }
+            auto_init_spent = asked.elapsed();
+        }
+        let project_path = match resolved {
             crate::roots::ProjectArg::Resolved(p) => p,
             crate::roots::ProjectArg::InvalidConfig(detail) => {
                 return Ok(tool_result_to_call_result(&ToolResult::error(
@@ -606,18 +1000,11 @@ impl ServerHandler for CodeGraphHandler {
                 .into());
             }
             crate::roots::ProjectArg::NotIndexed => {
-                let (search_from, candidates, truncated) = self.discovery_snapshot();
-                let message = not_indexed_message(
+                let result = not_indexed_answer(
                     raw_project,
-                    search_from.as_deref(),
-                    &candidates,
-                    truncated,
+                    &self.discovery_snapshot(),
+                    auto_init_note.as_deref(),
                 );
-                let result = if raw_project.is_some() {
-                    ToolResult::error(message)
-                } else {
-                    ToolResult::text(message)
-                };
                 return Ok(tool_result_to_call_result(&result).into());
             }
             crate::roots::ProjectArg::Refused(refused) => {
@@ -659,7 +1046,48 @@ impl ServerHandler for CodeGraphHandler {
         let outcome_tool = tool_name.clone();
         let explicit_project = raw_project.is_some();
         let project_services = self.project_services.clone();
+        let auto_init = self.auto_init.clone();
+        // What a not-indexed answer lists, for a call about an index a failed
+        // build of this session left.
+        let discovery = auto_init.as_ref().map(|_| self.discovery_snapshot());
         let join_future = tokio::task::spawn_blocking(move || {
+            if let Some(session) = &auto_init {
+                // The index this session's build is writing is not read until
+                // the build exits: the call says it is building.
+                if let Some((project, started)) = session.running()
+                    && same_directory(&project_path, &project)
+                {
+                    return answer_for(explicit_project, building_message(&project, started));
+                }
+                // Nor is a `building` index of the launch folder: opening it
+                // would wait for the lock another process holds, or refuse
+                // what a failed build of this session left without saying how
+                // that build ended.
+                match session.unfinished_index(&project_path) {
+                    Some(Unfinished::Busy(project)) => {
+                        return answer_for(explicit_project, busy_message(&project));
+                    }
+                    Some(Unfinished::Failed(note)) => {
+                        let raw_project = args.get("projectPath").and_then(Value::as_str);
+                        let discovery = discovery.unwrap_or_default();
+                        return not_indexed_answer(raw_project, &discovery, Some(&note));
+                    }
+                    None => {}
+                }
+                // The index this session built gets the live services an
+                // explicit path gets, for every call that reaches it; failing
+                // to start them only goes to stderr.
+                if let Some(project) = session.built()
+                    && same_directory(&project_path, &project)
+                {
+                    if let Some(project_services) = &project_services
+                        && let Err(error) = project_services.ensure(&project_path)
+                    {
+                        session.report_services_failure(&project, &error);
+                    }
+                    return execute_owned(&project_path, &tool_name, &args);
+                }
+            }
             // Default-project reads keep the established startup lifecycle. An
             // explicit path is unambiguous and may lazily attach its EXISTING
             // index to a shared watcher owner. Keep the catch-up in this blocking
@@ -679,7 +1107,13 @@ impl ServerHandler for CodeGraphHandler {
 
         let timed_out;
         let join = match tool_timeout() {
-            Some(dur) => match tokio::time::timeout(dur, join_future).await {
+            Some(dur) => match tokio::time::timeout(
+                dur.saturating_sub(auto_init_spent)
+                    .max(Duration::from_secs(1)),
+                join_future,
+            )
+            .await
+            {
                 Ok(join_result) => {
                     timed_out = false;
                     join_result
@@ -830,6 +1264,25 @@ pub fn serve_stdio_rmcp_with_project_services(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
 ) -> anyhow::Result<()> {
+    serve_stdio(project, project_services, None)
+}
+
+/// [`serve_stdio_rmcp_with_project_services`] for a session that builds an
+/// index for the folder it started in when `auto_init.policy` turns that on
+/// ([`crate::auto_init`]).
+pub fn serve_stdio_rmcp_with_auto_init(
+    project: Option<PathBuf>,
+    project_services: Option<ProjectServiceBroker>,
+    auto_init: AutoInit,
+) -> anyhow::Result<()> {
+    serve_stdio(project, project_services, Some(auto_init))
+}
+
+fn serve_stdio(
+    project: Option<PathBuf>,
+    project_services: Option<ProjectServiceBroker>,
+    auto_init: Option<AutoInit>,
+) -> anyhow::Result<()> {
     use rmcp::ServiceExt;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -839,8 +1292,19 @@ pub fn serve_stdio_rmcp_with_project_services(
     let reader_gone = host_stopped_reading.clone();
     let served = runtime.block_on(async move {
         let cwd = std::env::current_dir().ok();
-        let handler =
-            CodeGraphHandler::serve_with_roots_and_project_services(project, cwd, project_services);
+        let handler = match auto_init {
+            Some(auto_init) => CodeGraphHandler::serve_with_roots_and_auto_init(
+                project,
+                cwd,
+                project_services,
+                auto_init,
+            ),
+            None => CodeGraphHandler::serve_with_roots_and_project_services(
+                project,
+                cwd,
+                project_services,
+            ),
+        };
         let (stdin, stdout) = rmcp::transport::stdio();
         let stdout = BrokenPipeAwareWriter::new(stdout, reader_gone.clone());
         // A child token: the running service cancels its own token when it

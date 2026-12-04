@@ -518,3 +518,116 @@ fn serve_http_debug_off_emits_no_per_request_lines() {
         "debug-off stderr must NOT contain any handler tool line: {stderr}"
     );
 }
+
+/// The switch an MCP host sets to opt in to automatic initialization, with a
+/// first-call wait long enough for a build started by mistake to finish.
+const AUTO_INIT: [(&str, &str); 2] = [
+    ("CODEGRAPH_MCP_AUTO_INIT", "1"),
+    ("CODEGRAPH_MCP_AUTO_INIT_WAIT_MS", "30000"),
+];
+
+/// An unindexed copy of the mini fixture at `dir/name`, the root of a
+/// synthetic git checkout.
+fn unindexed_git_root(dir: &TestDir, name: &str) -> PathBuf {
+    let project = dir.path().join(name);
+    copy_tree(&mini_fixture(), &project);
+    std::fs::create_dir_all(project.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(project.join(".git/refs")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    project
+}
+
+/// (6) Automatic initialization belongs to the stdio front end: a GLOBAL
+/// `serve --http` started in an unindexed git root with the switch on answers
+/// a call naming that root, and one with no projectPath, with the
+/// not-indexed errors, and creates no index root.
+#[test]
+fn serve_http_global_never_auto_initializes() {
+    let dir = TestDir::new("auto-init-global");
+    let project = unindexed_git_root(&dir, "repo");
+    let addr = format!("127.0.0.1:{}", free_port());
+
+    let mut child = Command::new(bin())
+        .args(["serve", "--http", "--http-addr", &addr])
+        .current_dir(&project)
+        .envs(AUTO_INIT)
+        .env("CODEGRAPH_NO_DAEMON", "1")
+        .env(
+            "CODEGRAPH_MCP_REGISTRY_DIR",
+            dir.path().join("mcp-registry"),
+        )
+        .env(
+            "CODEGRAPH_HTTP_REGISTRY_DIR",
+            dir.path().join("http-registry"),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn global serve --http");
+    let reachable = wait_reachable(&addr);
+    let explicit = call_search(&addr, "Counter", Some(project.to_str().unwrap()));
+    let bare = call_search(&addr, "Counter", None);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(reachable, "global serve --http must start");
+    assert!(
+        explicit.contains("No indexed project found for projectPath"),
+        "a projectPath naming the unindexed root gets the not-indexed error: {explicit}"
+    );
+    assert!(
+        bare.contains("No indexed project resolved"),
+        "a call without projectPath gets the not-indexed error: {bare}"
+    );
+    assert!(
+        !project.join(".codegraph").exists(),
+        "serve --http must never build an index, whatever the switch says"
+    );
+}
+
+/// (7) `serve --http --path <unindexed git root>` with the switch on still
+/// refuses to start without an index, and creates none.
+#[test]
+fn serve_http_pinned_with_auto_init_still_requires_an_index() {
+    let dir = TestDir::new("auto-init-pinned");
+    let project = unindexed_git_root(&dir, "repo");
+    let addr = format!("127.0.0.1:{}", free_port());
+
+    let output = Command::new(bin())
+        .args([
+            "serve",
+            "--http",
+            "--path",
+            project.to_str().unwrap(),
+            "--http-addr",
+            &addr,
+        ])
+        .envs(AUTO_INIT)
+        .env("CODEGRAPH_NO_DAEMON", "1")
+        .env(
+            "CODEGRAPH_MCP_REGISTRY_DIR",
+            dir.path().join("mcp-registry"),
+        )
+        .env(
+            "CODEGRAPH_HTTP_REGISTRY_DIR",
+            dir.path().join("http-registry"),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .expect("run serve --http --path");
+
+    assert!(
+        !output.status.success(),
+        "serve --http --path <unindexed> must exit non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("requires an indexed project"),
+        "the pinned server still requires an indexed project: {stderr}"
+    );
+    assert!(
+        !project.join(".codegraph").exists(),
+        "serve --http --path must never build an index, whatever the switch says"
+    );
+}

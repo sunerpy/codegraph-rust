@@ -539,6 +539,29 @@ impl Store {
             StoreWritePurpose::FullRebuild,
             true,
             true,
+            false,
+            || {},
+        )
+    }
+
+    /// Authorize the rebuild an automatic initialization runs, which builds
+    /// only a namespace still `Missing` under `lease`. The gate is a reindex's,
+    /// except that a `Current` namespace is corroborated the way an incremental
+    /// sync corroborates one: a live reader's `-wal`/`-shm` beside the
+    /// checkpointed database do not refuse it. `crate::rebuild` reports such a
+    /// namespace already current and changes nothing, so this never authorizes
+    /// replacing a database a reader has open.
+    pub(crate) fn open_for_auto_init_rebuild(
+        paths: &IndexPaths,
+        lease: IndexLease,
+    ) -> Result<StoreWriteOpen> {
+        Self::open_for_write_with_options(
+            paths,
+            lease,
+            StoreWritePurpose::FullRebuild,
+            false,
+            false,
+            true,
             || {},
         )
     }
@@ -549,7 +572,15 @@ impl Store {
         purpose: StoreWritePurpose,
         before_write_open: impl FnOnce(),
     ) -> Result<StoreWriteOpen> {
-        Self::open_for_write_with_options(paths, lease, purpose, false, false, before_write_open)
+        Self::open_for_write_with_options(
+            paths,
+            lease,
+            purpose,
+            false,
+            false,
+            false,
+            before_write_open,
+        )
     }
 
     fn open_for_write_with_options(
@@ -558,6 +589,7 @@ impl Store {
         purpose: StoreWritePurpose,
         allow_current_tombstone: bool,
         allow_missing_database_artifacts: bool,
+        allow_current_live_sidecar: bool,
         before_write_open: impl FnOnce(),
     ) -> Result<StoreWriteOpen> {
         lease.validate_exclusive(paths)?;
@@ -712,10 +744,12 @@ impl Store {
             }
             StoreWritePurpose::FullRebuild => {
                 let status = if status == ExtractionStatus::Current {
-                    corroborate_current_database_with(
+                    corroborate_current_database_options(
                         paths,
                         published.as_deref(),
+                        true,
                         allow_current_tombstone,
+                        allow_current_live_sidecar,
                     )?
                     .into_status()
                 } else {
@@ -1173,8 +1207,10 @@ fn corroborate_current_database_with(
 /// rebuild would refuse such a database (see [`replaced`]).
 ///
 /// `allow_live_sidecar` relaxes ONLY the sidecar check, and only for a
-/// write-capable open. The sidecar-free rule is an artifact contract for the
-/// PUBLICATION and READ paths: the rebuild finalizer checkpoints the stamp into
+/// write-capable open or for an automatic initialization's gate, which reports
+/// a corroborated `Current` namespace already current and writes nothing. The
+/// sidecar-free rule is an artifact contract for the PUBLICATION and READ
+/// paths: the rebuild finalizer checkpoints the stamp into
 /// the main file and closes its connection before publishing `Current`, and a
 /// reader refuses a namespace whose sidecars reappeared without a state change.
 /// A live in-process reader (the MCP engine holds one for the server's whole
