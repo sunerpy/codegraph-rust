@@ -254,18 +254,24 @@ async fn lists_a_nuxt_page_with_the_component_that_serves_it() {
     );
 }
 
+/// An Express app whose first route is an inline handler with 24 calls in its
+/// body, then two routes bound to named handlers: 26 manifest rows.
+fn dense_app() -> String {
+    let tasks: String = (0..24)
+        .map(|i| format!("function task{i}() {{ return {i}; }}\n"))
+        .collect();
+    let calls: String = (0..24).map(|i| format!("task{i}();\n")).collect();
+    format!(
+        "const express = require('express'); const app = express();\n{tasks}function second(req, res) {{ res.end(); }}\nfunction third(req, res) {{ res.end(); }}\napp.get('/dense', (req, res) => {{\n{calls}}});\napp.get('/second', second);\napp.get('/third', third);\n"
+    )
+}
+
 /// The routes half of upstream `__tests__/ui-repeated-keys.test.ts`
 /// (`33dc2ae7`): an Express app whose first route is an inline handler with 24
 /// calls in its body, then two routes bound to named handlers; a second app
 /// with an inline route and two bound ones; and the suite's Astro components.
 fn repeated_keys() -> Project {
-    let tasks: String = (0..24)
-        .map(|i| format!("function task{i}() {{ return {i}; }}\n"))
-        .collect();
-    let calls: String = (0..24).map(|i| format!("task{i}();\n")).collect();
-    let dense = format!(
-        "const express = require('express'); const app = express();\n{tasks}function second(req, res) {{ res.end(); }}\nfunction third(req, res) {{ res.end(); }}\napp.get('/dense', (req, res) => {{\n{calls}}});\napp.get('/second', second);\napp.get('/third', third);\n"
-    );
+    let dense = dense_app();
     Project::indexed(&[
         (
             "package.json",
@@ -382,7 +388,8 @@ app.get('/c', c);
 /// The extra route fetched says whether there were more, also when every route
 /// in the window is dropped after reading: inline handlers written in a test
 /// whose calls reach production code pass the manifest's filter and are left
-/// out only when the rows fold.
+/// out only when the rows fold. The window ends before the production routes,
+/// so the page is empty.
 #[tokio::test]
 async fn says_the_list_was_cut_when_its_window_held_only_routes_it_drops() {
     let suite: String = (0..13)
@@ -415,6 +422,8 @@ app.get('/c', c);
     let body = project.viewer().json("/api/routes?limit=3").await;
     assert_eq!(body["routed"], true, "{body:#}");
     assert_eq!(body["truncated"], true, "{body:#}");
+    assert_eq!(urls(&body["entries"]), Vec::<String>::new(), "{body:#}");
+    assert_eq!(body["shown"], 0, "{body:#}");
 }
 
 /// Routes dropped once their rows are read still take their places in the
@@ -453,4 +462,63 @@ async fn says_the_list_was_cut_when_routes_it_dropped_filled_its_window() {
     let items = &entry["routes"]["items"];
     assert_eq!(items["truncated"], true, "{entry:#}");
     assert!(items["total"].as_u64().unwrap() > 3, "{entry:#}");
+}
+
+/// The window counts routes, not rows: three routes, one of them an inline
+/// handler with 24 calls, are 26 manifest rows, and with `limit=3` the list
+/// holds all three and is whole.
+#[tokio::test]
+async fn says_the_list_is_whole_when_its_routes_fit_however_many_rows_they_have() {
+    let dense = dense_app();
+    let project = Project::indexed(&[
+        (
+            "package.json",
+            r#"{"name":"app","private":true,"dependencies":{"express":"^4.0.0"}}"#,
+        ),
+        ("dense/app.js", &dense),
+    ]);
+    let body = project.viewer().json("/api/routes?limit=3").await;
+    assert_eq!(
+        urls(&body["entries"]),
+        ["GET /dense", "GET /second", "GET /third"],
+        "{body:#}"
+    );
+    assert_eq!(body["truncated"], false, "{body:#}");
+}
+
+/// Two routes on one line are the window's 13th and 14th; the one with the
+/// smaller node id (`/a`) takes the last place, whichever the index wrote
+/// first (`/z`, written first here). Ten routes whose handlers are a test
+/// suite's sort before them and are dropped, so that route is the third one
+/// listed.
+#[tokio::test]
+async fn breaks_a_tie_of_file_and_line_at_the_windows_edge_by_node_id() {
+    let suite: String = (0..10)
+        .map(|i| format!("function t{i}(req, res) {{ res.end(); }}\napp.get('/t{i}', t{i});\n"))
+        .collect();
+    let project = Project::indexed(&[
+        ("package.json", r#"{"dependencies":{"express":"^4.0.0"}}"#),
+        (
+            "__tests__/routes.test.js",
+            &format!("const app = require('express')();\n{suite}"),
+        ),
+        (
+            "src/app.js",
+            "const app = require('express')();
+function p1(req, res) { res.end(); }
+function p2(req, res) { res.end(); }
+function z(req, res) { res.end(); }
+function a(req, res) { res.end(); }
+app.get('/p1', p1);
+app.get('/p2', p2);
+app.get('/z', z); app.get('/a', a);
+",
+        ),
+    ]);
+    let body = project.viewer().json("/api/routes?limit=3").await;
+    assert_eq!(
+        urls(&body["entries"]),
+        ["GET /p1", "GET /p2", "GET /a"],
+        "{body:#}"
+    );
 }
