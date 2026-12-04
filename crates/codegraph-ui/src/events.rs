@@ -613,7 +613,7 @@ mod tests {
                         event.kind,
                         notify::EventKind::Access(notify::event::AccessKind::Open(_))
                     )
-                    && event.paths.iter().any(|path| *path == database)
+                    && event.paths.contains(&database)
                 {
                     counted.fetch_add(1, Ordering::SeqCst);
                 }
