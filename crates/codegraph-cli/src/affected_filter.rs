@@ -594,6 +594,13 @@ mod tests {
             ("tests/{x*", "tests/{xyz", false),
             (r"src/[a\u{000A}b.ts", "src/[a\nb.ts", true),
             (r"src/[a\u{000A}b.ts", "src/a000A}b.ts", false),
+            // The literal part starts at a `[` that nothing closes as it
+            // does at a `{`, and at the first of two `{` that nothing
+            // closes; a group nested in another ends no literal part, which
+            // runs to the outer group's end.
+            ("src/a[b*}", "src/a[bxyz}", false),
+            ("src/{a*,{b", "src/{axyz,{b", false),
+            ("src/{a,{b},c*}", "src/{a,{b},cxyz}", false),
         ];
         let wrong: Vec<_> = cases
             .iter()
@@ -636,7 +643,7 @@ mod tests {
         for class in [
             "[!x]", "[!a-]", "[!-]", "[!]]", "[^-]", "[!]-a]", "[!]-]", "[!]a-]", "[^]a]",
             "[!--0]", "[!+--]", "[!a-c-e]", "[!!]", "[^^]", "[!.-0]", "[!/]", "[![]", "[!{},]",
-            "[!*?]",
+            "[!*?]", "[!-a]", "[^-_]",
         ] {
             let glob = format!("d/x{class}y");
             let globset = GlobBuilder::new(&glob)
@@ -752,6 +759,8 @@ mod tests {
         assert!(matches(&nested(200), &nested(200)));
         assert!(!matches(&nested(201), "a"));
         assert!(matches(&nested(201), &nested(201)));
+        // The depth is how deep braces nest, not how many there are.
+        assert!(matches(&"{a}".repeat(201), &"a".repeat(201)));
         // Braces in a class are members, and nest nothing.
         let in_class = format!("[{}]{{a,b}}", "{".repeat(201));
         assert!(matches(&in_class, "{a"));

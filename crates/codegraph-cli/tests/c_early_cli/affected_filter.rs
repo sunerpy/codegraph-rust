@@ -590,6 +590,11 @@ fn a_negated_class_stays_inside_one_folder() {
             tests: &["d/xby"],
         },
         Names {
+            filter: "d/x[!-a]y",
+            names: &["d/x-y", "d/x/y", "d/xay", "d/xby"],
+            tests: &["d/xby"],
+        },
+        Names {
             filter: "d/x[!]]y",
             names: &["d/x/y", "d/x]y", "d/xby"],
             tests: &["d/xby"],
@@ -722,9 +727,10 @@ fn an_empty_filter_is_no_filter() {
 }
 
 /// The filter is used as given. It is not trimmed, so a space at either end
-/// is part of the glob and `" "` is a glob, not an empty filter. Its line
-/// breaks are checked as written: an escape of one decodes after the check,
-/// so an escaped line break at either end names a name that holds one there.
+/// or a tab is part of the glob and `" "` is a glob, not an empty filter.
+/// Its line breaks are checked as written: an escape of one decodes after
+/// the check, so an escaped line break at either end names a name that holds
+/// one there.
 #[test]
 fn a_filter_is_used_as_given() {
     let fixture = Fixture::new();
@@ -750,6 +756,11 @@ fn a_filter_is_used_as_given() {
             filter: " ",
             names: &[" ", "a.py"],
             tests: &[" "],
+        },
+        Names {
+            filter: "\ttests/**",
+            names: &["\ttests/a.py", "tests/a.py"],
+            tests: &["\ttests/a.py"],
         },
         Names {
             filter: r"\u{000A}lib/a.ts",
