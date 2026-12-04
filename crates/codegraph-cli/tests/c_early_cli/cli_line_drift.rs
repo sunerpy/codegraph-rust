@@ -717,6 +717,41 @@ fn a_changed_file_the_answer_leaves_out_is_not_named() {
     assert_none_marked(&json.what, &json.json());
 }
 
+/// A file is hashed against the default size limit when the project's
+/// configuration does not load, here for want of its `[app]` table: a file
+/// only touched is still the indexed file.
+#[test]
+fn a_file_is_hashed_against_the_default_limit_when_the_configuration_does_not_load() {
+    let project = Project::upstream();
+    project.write(
+        ".codegraph/config.toml",
+        "[indexing]\nmax_file_size = 2097152\n",
+    );
+    let later = SystemTime::now() + Duration::from_secs(5);
+    File::options()
+        .write(true)
+        .open(project.path("src/direct.ts"))
+        .and_then(|file| file.set_modified(later))
+        .expect("move the mtime of src/direct.ts");
+    for (command, symbol) in COMMANDS {
+        let text = project.ask(command, symbol, false);
+        assert!(
+            !text.stderr.contains(CHANGED_ON_DISK),
+            "{}: {}",
+            text.what,
+            text.stderr
+        );
+        let json = project.ask(command, symbol, true);
+        assert!(
+            !json.stderr.contains(CHANGED_ON_DISK),
+            "{}: {}",
+            json.what,
+            json.stderr
+        );
+        assert_none_marked(&json.what, &json.json());
+    }
+}
+
 /// A file is hashed against the project's own `max_file_size`: one over the
 /// default limit but within the project's, only touched, is still the indexed
 /// file.
