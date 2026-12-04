@@ -353,27 +353,24 @@ fn class_ranges(members: &[GlobChar]) -> Option<Vec<(char, char)>> {
 }
 
 /// The negated class of `ranges` and `/`, written so that globset reads
-/// exactly those members: the ranges sorted and merged, a `]` taken out of
-/// them and written first, a `-` taken out and written last, where globset
-/// reads each as itself.
+/// exactly those members: each range as globset read it, with a `]` taken
+/// out of it and written first and a `-` taken out and written last, where
+/// globset reads each as itself. globset matches a class against one byte
+/// and writes each end of a range as its UTF-8 bytes, so the ranges are
+/// neither sorted nor merged: a range merged from characters that are not
+/// ASCII would leave out other bytes than they do. Taking a `-` or a `]` out
+/// of a range leaves out the same bytes, since a range that holds one starts
+/// at an ASCII character, and so does each of its pieces.
 fn push_negated_with_slash(glob: &mut String, ranges: Vec<(char, char)>) {
-    let mut ranges: Vec<(u32, u32)> = ranges
+    let ranges: Vec<(u32, u32)> = ranges
         .into_iter()
         .map(|(start, end)| (u32::from(start), u32::from(end)))
         .chain([(u32::from('/'), u32::from('/'))])
         .collect();
-    ranges.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match merged.last_mut() {
-            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
     let (dash, close) = (u32::from('-'), u32::from(']'));
     let (mut has_dash, mut has_close) = (false, false);
-    let mut pieces = Vec::with_capacity(merged.len() + 2);
-    for (mut start, end) in merged {
+    let mut pieces = Vec::with_capacity(ranges.len() + 2);
+    for (mut start, end) in ranges {
         for special in [dash, close] {
             if start <= special && special <= end {
                 if start < special {
