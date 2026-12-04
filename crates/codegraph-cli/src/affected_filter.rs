@@ -649,7 +649,10 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{glob}: {error}"))
                 .compile_matcher();
             let filter = AffectedFilter::parse(&glob).unwrap_or_else(|error| panic!("{error}"));
-            for c in (' '..='~').chain(['\t', '\n', 'é']) {
+            // No stored path holds a `\`, and on Windows globset reads one in
+            // a path as `/`.
+            let characters = (' '..='~').filter(|c| *c != '\\');
+            for c in characters.chain(['\t', '\n', 'é']) {
                 let file = format!("d/x{c}y");
                 let expected = c != '/' && globset.is_match(&file);
                 if filter.matches(&file) != expected {
