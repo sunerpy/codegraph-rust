@@ -1181,6 +1181,16 @@ async fn serves_a_file_whose_name_holds_a_percent_sign_as_itself() {
         let view = view.json();
         assert_eq!(view["file"]["path"], name, "{view}");
         assert_eq!(view["drift"], false, "{name}: {view}");
+
+        // The file-code view takes its path the same way.
+        let code = viewer
+            .get(&format!("/api/filecode/{}", path.join("/")))
+            .await;
+        assert_eq!(code.status, StatusCode::OK, "{name}: {}", code.text());
+        let code = code.json();
+        assert_eq!(code["file"]["path"], name, "{code}");
+        assert_eq!(code["drift"], false, "{name}: {code}");
+        assert_eq!(code["file"]["totalLines"], 1, "{name}: {code}");
     }
 }
 
