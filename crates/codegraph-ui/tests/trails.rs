@@ -876,6 +876,56 @@ async fn replaces_a_trail_of_the_same_name_past_the_lists_limit() {
     }
 }
 
+/// A trail of the name saved that the list cannot read is not one a save
+/// replaces: the save reads `<id>.json` as the list does. Here `tour.json` is
+/// a trail named "Tour" in another format version, `tour-2.json` one over 64
+/// KiB, and on Unix `tour-3.json` a link to one outside the project. The new
+/// trail takes the next id and each of them is left as it was.
+#[tokio::test]
+async fn never_replaces_a_trail_of_the_same_name_that_the_list_cannot_read() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let future = trail_text("Tour", "").replace(r#""version":1"#, r#""version":2"#);
+    let big = trail_text("Tour", &"x".repeat(70_000));
+    std::fs::write(dir.join("tour.json"), &future).unwrap();
+    std::fs::write(dir.join("tour-2.json"), &big).unwrap();
+    #[cfg(unix)]
+    let outside = {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("tour.json"), trail_text("Tour", "out")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("tour.json"), dir.join("tour-3.json"))
+            .unwrap();
+        outside
+    };
+    let body = save_tour(&project.viewer()).await;
+    let next = if cfg!(unix) { "tour-4" } else { "tour-3" };
+    assert_eq!(body["saved"], next, "{}", outcome(&body));
+    assert_eq!(body["replaced"], false, "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour.json")).unwrap(),
+        future
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour-2.json")).unwrap(),
+        big
+    );
+    #[cfg(unix)]
+    {
+        assert!(
+            std::fs::symlink_metadata(dir.join("tour-3.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link at tour-3.json was replaced"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("tour.json")).unwrap(),
+            trail_text("Tour", "out")
+        );
+    }
+}
+
 /// A name that differs from `<slug>.json` only in case is the same entry on
 /// a volume that ignores case (macOS's and Windows's by default), where a new
 /// trail written at `<slug>.json` would replace it. `Tour.json` is no trail

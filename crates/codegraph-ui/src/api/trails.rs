@@ -1186,6 +1186,125 @@ mod tests {
         assert_eq!(unique_trail_id("fresh", &taken).unwrap(), "fresh");
     }
 
+    fn sorted(ids: &HashSet<String>) -> Vec<&str> {
+        let mut out: Vec<&str> = ids.iter().map(String::as_str).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// An entry holds the id its name reads as once lowercased, so a name in
+    /// another case holds it too; only a name that already was `<id>.json`,
+    /// one the list reads, is exact.
+    #[test]
+    fn a_trail_file_name_in_another_case_holds_its_id_but_is_not_exact() {
+        let names = [
+            "tour.json",
+            "Tour-2.json",
+            "tour-3.JSON",
+            "TOUR-4.Json",
+            "Bad Name.json",
+            "notes.txt",
+            "tour.json.12.0123456789abcdef.tmp",
+        ];
+        let ids = trail_ids_of(names.map(|name| Ok(OsString::from(name)))).unwrap();
+        assert_eq!(sorted(&ids.exact), ["tour"]);
+        assert_eq!(sorted(&ids.held), ["tour", "tour-2", "tour-3", "tour-4"]);
+    }
+
+    /// An entry the directory listing could not read fails the ids: which
+    /// ids are free is then unknown.
+    #[test]
+    fn an_entry_that_cannot_be_read_fails_the_trail_ids() {
+        let names = [
+            Ok(OsString::from("a.json")),
+            Err(std::io::Error::other("unreadable entry")),
+            Ok(OsString::from("b.json")),
+        ];
+        let err = trail_ids_of(names).expect_err("an entry error is the answer");
+        assert_eq!(err.to_string(), "unreadable entry");
+    }
+
+    /// A trail named `name` as its file `<id>.json` would read.
+    fn stored(id: &str, name: &str) -> StoredTrail {
+        parse_trail(
+            id,
+            &format!(r#"{{"name":"{name}","hops":[{{"qualifiedName":"a::b"}}]}}"#),
+        )
+        .unwrap()
+    }
+
+    fn file_ids(exact: &[&str], variants: &[&str]) -> TrailFileIds {
+        TrailFileIds {
+            exact: exact.iter().map(|id| id.to_string()).collect(),
+            held: exact
+                .iter()
+                .chain(variants)
+                .map(|id| id.to_string())
+                .collect(),
+        }
+    }
+
+    /// Where a save of "Tour" goes when no listed trail has the name, and
+    /// which trail it replaces, if any.
+    fn target(
+        ids: &TrailFileIds,
+        read: impl FnMut(&str) -> Option<StoredTrail>,
+    ) -> (String, Option<String>) {
+        let (id, trail) = unlisted_save_target("tour", "Tour", ids, read).unwrap();
+        (id, trail.map(|t| t.id))
+    }
+
+    /// The ids are tried in order: a free one takes a new trail, an exact
+    /// `<id>.json` that reads as a trail of the name is replaced, and the rest
+    /// are passed over, a name in another case even where the volume opens
+    /// it as `<id>.json`, as one that ignores case does.
+    #[test]
+    fn an_unlisted_save_replaces_only_an_exact_trail_of_its_name() {
+        let tour = |id: &str| Some(stored(id, "Tour"));
+        let fresh = |id: &str| (id.to_string(), None);
+        let replaced = |id: &str| (id.to_string(), Some(id.to_string()));
+        assert_eq!(target(&file_ids(&[], &[]), tour), fresh("tour"));
+        assert_eq!(target(&file_ids(&["tour"], &[]), tour), replaced("tour"));
+        assert_eq!(target(&file_ids(&[], &["tour"]), tour), fresh("tour-2"));
+        assert_eq!(
+            target(&file_ids(&["tour-2"], &["tour"]), tour),
+            replaced("tour-2")
+        );
+        let other_then_none_then_tour = |id: &str| match id {
+            "tour" => Some(stored(id, "Other")),
+            "tour-2" => None,
+            _ => Some(stored(id, "Tour")),
+        };
+        assert_eq!(
+            target(
+                &file_ids(&["tour", "tour-2", "tour-3"], &[]),
+                other_then_none_then_tour
+            ),
+            replaced("tour-3")
+        );
+        // A free id before a trail of the name: the free one.
+        assert_eq!(
+            target(
+                &file_ids(&["tour", "tour-3"], &[]),
+                other_then_none_then_tour
+            ),
+            fresh("tour-2")
+        );
+        let every: Vec<String> = trail_id_candidates("tour").collect();
+        assert_eq!(every.len(), 999);
+        let all = TrailFileIds {
+            exact: every.iter().cloned().collect(),
+            held: every.iter().cloned().collect(),
+        };
+        let err = unlisted_save_target("tour", "Tour", &all, |id| Some(stored(id, "Other")))
+            .expect_err("every id held by another name");
+        assert!(
+            err.message.contains("named like \"tour\""),
+            "{}",
+            err.message
+        );
+    }
+
     #[test]
     fn the_run_is_consecutive_and_starts_at_start() {
         let hop = |id: Option<&str>, dir: &str| json!({ "id": id, "dir": dir });
