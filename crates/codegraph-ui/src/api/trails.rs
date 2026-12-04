@@ -458,13 +458,15 @@ pub fn delete_stored_trail(ctx: &Ctx<'_>, id: &str) -> ApiResult<bool> {
     }
 }
 
-/// The id of every `<id>.json` in the trails directory, whether or not it
-/// reads as a trail. A new trail takes none of them, so a save never replaces
-/// a file the list skips (another format version, a file that does not parse,
-/// a link) or one past the list's [`MAX_TRAILS`]. A missing directory holds
-/// none. One that cannot be listed, or an entry in it that cannot be read,
-/// fails the save before it writes anything: which ids are free is then
-/// unknown.
+/// The id of every entry in the trails directory whose name, lowercased, is
+/// `<id>.json`, whether or not it reads as a trail. A new trail takes none of
+/// them, so a save never replaces a file the list skips (another format
+/// version, a file that does not parse, a link, a name in another case) or
+/// one past the list's [`MAX_TRAILS`]. A name is lowercased because a volume
+/// that ignores case (macOS's and Windows's by default) makes `Tour.json` and
+/// `tour.JSON` the entry `tour.json` names. A missing directory holds none.
+/// One that cannot be listed, or an entry in it that cannot be read, fails
+/// the save before it writes anything: which ids are free is then unknown.
 fn trail_file_ids(ctx: &Ctx<'_>) -> ApiResult<HashSet<String>> {
     let dir = trails_directory(ctx)?;
     let entries = match std::fs::read_dir(&dir) {
@@ -484,8 +486,10 @@ fn trail_ids_of(
     let mut ids = HashSet::new();
     for name in names {
         let name = name?;
-        let id = name.to_str().and_then(|name| name.strip_suffix(".json"));
-        if let Some(id) = id.filter(|id| is_trail_id(id)) {
+        let Some(lower) = name.to_str().map(str::to_lowercase) else {
+            continue;
+        };
+        if let Some(id) = lower.strip_suffix(".json").filter(|id| is_trail_id(id)) {
             ids.insert(id.to_string());
         }
     }
@@ -494,7 +498,8 @@ fn trail_ids_of(
 
 /// An id nothing in `taken` uses, preferring the plain slug. A save under the
 /// name of a trail the list reads replaces that trail; any other save draws
-/// its id here, with `taken` holding every `<id>.json` in the directory.
+/// its id here, with `taken` holding every id an entry in the directory holds
+/// (`trail_file_ids`).
 pub fn unique_trail_id(base: &str, taken: &HashSet<String>) -> ApiResult<String> {
     if !taken.contains(base) {
         return Ok(base.to_string());
