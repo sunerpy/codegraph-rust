@@ -39,13 +39,13 @@ large trees.
 ```sh
 export CODEGRAPH_NO_DAEMON=1        # stay in the foreground; start no background process
 codegraph init .                    # or `codegraph sync .` on a cached index
-codegraph affected src/pricing.ts -p . --filter 'tests/'
+codegraph affected src/pricing.ts -p . --filter 'tests/**'
 ```
 
 `affected` takes changed files and lists the files that depend on them, transitively, and the test files among them,
 so a pipeline can run only the tests a change can reach. `--depth` limits how far it follows dependents.
-`--filter 'tests/'` counts every file under a `tests/` folder as a test, in place of the default test-path rules; the
-[CLI reference](../../../cli.md#codegraph-affected--which-files-count-as-tests) lists what a filter matches.
+`--filter 'tests/**'` counts the files below `tests/`, at any depth, as tests, in place of the default test-path
+rules; the [CLI reference](../../../cli.md#codegraph-affected--which-files-count-as-tests) lists what a filter matches.
 
 With `CODEGRAPH_NO_DAEMON=1`, `serve --mcp` also stays in the foreground. Only one such server may keep a project's
 index up to date at a time; a second one exits and names the first. `serve --no-watch` keeps a server's first
