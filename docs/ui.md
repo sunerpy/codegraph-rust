@@ -56,10 +56,14 @@ writes a temp file beside the target and renames it. The trail directory must
 lie in the real project root even before it exists: the nearest part of its path
 that does exist has to resolve inside the root, and a dangling link there is
 refused, so a save never creates `trails/` outside the project. The temp file is
-created fresh and never written through a link. Listing reads each `<slug>.json`
-only as a regular file of at most 64 KiB, opened without following a link; a
-link, a larger file or any other entry is skipped and counted in the
-response's `skipped`. A hop is stored by what it
+`<slug>.json.<pid>.<random>.tmp`, created exclusively, so it is never written
+through a link and no entry at a name the save could predict makes it fail; a
+name that is taken anyway is passed over for a new one, up to three times.
+Listing reads each `<slug>.json` only as a regular file of at most 64 KiB,
+opened without following a link; a link, a larger file or any other entry is
+skipped and counted in the response's `skipped`. So is a trail that declares a
+`version` other than 1, the format this build writes; one with no `version`
+reads as that format. A hop is stored by what it
 is (qualified name, kind, file) with its node id only as a fast path, and every
 hop is re-resolved when the list is read: `ok`, `moved`, `ambiguous` (a labelled
 best guess) or `missing`. `--read-only` refuses saving and deleting with HTTP 403
@@ -81,7 +85,12 @@ The server binds `127.0.0.1` only and refuses, before anything else is read:
 
 Every file the API reads goes through one chokepoint that refuses an absolute
 path, a traversal and a symlink that resolves outside the project, and only opens
-files the index names. The project root goes through the check the MCP tools use
+files the index names. A request's path is percent-decoded once, where the
+server reads it (a query value by the query parser), and the chokepoint takes
+the path as given: a `%` in a file name is part of the name, so `a%20b.ts` and
+`100%.ts` open as themselves. It refuses a path holding a control character,
+DEL or a backslash, a name the index stored included. The project root goes
+through the check the MCP tools use
 ([Sensitive folders](mcp.md#sensitive-folders)) when the viewer opens it and
 again for every file it reads: a system folder itself, a credential or
 configuration folder in the home directory or anything inside one, and on
@@ -114,7 +123,9 @@ in (such as `$HOME` or a folder above it;
 [`cli.md`](cli.md#folders-init-index-and-sync-refuse)) turn it off, and `hello`
 says so. The index half is one non-recursive watch on the index
 directory: a settled write (400 ms of quiet, at most 3 s) is followed by one
-revision query, and only a revision that moved becomes an event. Both exist only
+revision query, and only a revision that moved becomes an event. An open or a
+read there is not a write and wakes nothing, the viewer's own requests and
+revision queries included (inotify reports every open). Both exist only
 while a browser is subscribed.
 
 The index half starts first. On macOS both halves take FSEvents stream roots
@@ -225,6 +236,16 @@ handler written at the registration, which opens on the route itself and offers
 no Flow. A symbol's members list each member once, never the symbol itself or a
 file.
 
+The routes list's `limit` counts routes. It reads four routes for each one it
+shows, in file and line order, with every row of each, so an inline handler
+with dozens of calls takes one place, and routes left out only once they are
+read (a test's handlers) do not empty the page. `truncated` says the list was
+cut: it folded to more than `limit` routes, or that window came back full.
+
+The detected frameworks, in `/api/stats` and the entry points, come from the
+project's manifests, such as `package.json`, read under the project's
+`indexing.max_file_size`, the limit the index was built under.
+
 The Map, asked for no `root`, opens on the top directory holding a clear
 majority of the non-test symbols, files loose in the repository root counted in
 the whole. When that directory draws one box at every depth (Express's `lib/`,
@@ -314,6 +335,12 @@ Rust graph holds different facts, the viewer shows what this index holds:
   a Calls row grows a line per condition, and a Called by condition wraps inside
   its card. Upstream cuts a condition at the row's right edge, with no ellipsis,
   and its Calls row prints the whole file path before it.
+- The read chokepoint refuses a path with a backslash on every platform;
+  upstream (`2afee00c`) refuses one on Windows only. A name the index stored
+  never holds one.
+- A saved trail's temp file, and so the trail renamed from it, gets the
+  default permissions (on Unix `0666` less the umask); upstream (`a565f215`)
+  creates it with mode `0600`.
 - The project-root check is the one every entry point shares, and it refuses
   more than upstream's `validateProjectPath` (`v1.6.4`): `.kube`, `.docker`,
   `%SystemRoot%`, a credential folder reached through a bind mount, which only
