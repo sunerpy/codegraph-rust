@@ -29,8 +29,11 @@ const HTTP_METHODS: &[&str] = &[
 /// The smallest window a caller may ask for — also the routed-app floor.
 const MIN_LIMIT: i64 = 3;
 
-/// Manifest rows fetched per route shown, so folding repeats still fills the page.
-const ROWS_PER_ROUTE: i64 = 4;
+/// Routes fetched per route shown. Some routes in the window are dropped only
+/// after their rows come back (a test or generated handler, an inline route
+/// written in a test), so the window is over-fetched for them, or a project
+/// whose first routes are its tests' would list few or none of its own.
+const ROUTES_PER_ROUTE_SHOWN: i64 = 4;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,9 +127,10 @@ struct Manifest {
     top_handler_file_count: usize,
 }
 
-/// The manifest, or `None` when fewer than three production routes remain.
-fn routing_manifest(ctx: &Ctx<'_>, limit: i64) -> ApiResult<Option<Manifest>> {
-    let rows = ctx.store.routing_manifest_rows(limit)?;
+/// The manifest of the first `routes` routes, or `None` when fewer than three
+/// production rows remain.
+fn routing_manifest(ctx: &Ctx<'_>, routes: i64) -> ApiResult<Option<Manifest>> {
+    let rows = ctx.store.routing_manifest_rows(routes)?;
     let handler_files: Vec<String> = rows.iter().map(|r| r.handler_file.clone()).collect();
     let generated = ctx.store.generated_paths_among(&handler_files)?;
     let filtered: Vec<RoutingRow> = rows
@@ -221,10 +225,12 @@ pub fn build_routes(ctx: &Ctx<'_>, limit: i64) -> ApiResult<WireRoutes> {
     // The manifest is a row per (route, edge): a route bound to two symbols,
     // or an inline handler whose every call reads as a "handler", repeats, and
     // a repeated route id stops the viewer drawing the list (upstream #2264).
-    // A route has ONE answer to "what serves this", route_roots.rs's, so rows
-    // are over-fetched and folded onto it; the extra row says whether there
-    // were more.
-    let fetched = limit * ROWS_PER_ROUTE + 1;
+    // A route has ONE answer to "what serves this", route_roots.rs's, so every
+    // row of a route is fetched and folded onto it. The window counts routes,
+    // not rows (upstream `33dc2ae7`): one inline handler with dozens of calls
+    // must not push the routes after it off the page. The extra route says
+    // whether there were more.
+    let fetched = limit * ROUTES_PER_ROUTE_SHOWN + 1;
     let manifest = routing_manifest(ctx, fetched)?;
     let route_count = ctx.store.count_nodes_of_kind(NodeKind::Route)?;
     let Some(Manifest {
@@ -243,14 +249,14 @@ pub fn build_routes(ctx: &Ctx<'_>, limit: i64) -> ApiResult<WireRoutes> {
             entries: Vec::new(),
         });
     };
-    let fetched_rows = entries.len() as i64;
     let mut route_ids: Vec<String> = entries.iter().map(|row| row.route_id.clone()).collect();
     route_ids.sort();
     route_ids.dedup();
+    let fetched_routes = route_ids.len() as i64;
     let routes: Vec<_> = ctx.store.nodes_by_ids(&route_ids)?.into_values().collect();
     let roots = route_roots(ctx, &routes)?;
     let folded = fold_rows(entries, &roots);
-    let truncated = folded.len() as i64 > limit || fetched_rows >= fetched;
+    let truncated = folded.len() as i64 > limit || fetched_routes >= fetched;
     let rows: Vec<(RoutingRow, bool)> = folded.into_iter().take(limit as usize).collect();
 
     // Every row's handler file in one batched query, so a project that

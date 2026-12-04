@@ -424,10 +424,13 @@ impl Store {
         rows.collect()
     }
 
-    /// `getRoutingManifest`'s SELECT: route → handler rows, routes in file and
-    /// line order, at most `limit`. A screen in a Vue app is served by a
+    /// `getRoutingManifest(limit, perRoute)`'s SELECT (upstream `33dc2ae7`):
+    /// route → handler rows of the first `routes` routes that serve anything,
+    /// in file and line order, with every row of each. A route has a row per
+    /// symbol it reaches, so a limit on rows let one inline handler's calls
+    /// take the other routes' places. A screen in a Vue app is served by a
     /// `component` (upstream #2267).
-    pub fn routing_manifest_rows(&self, limit: i64) -> rusqlite::Result<Vec<RoutingRow>> {
+    pub fn routing_manifest_rows(&self, routes: i64) -> rusqlite::Result<Vec<RoutingRow>> {
         let mut stmt = self.connection().prepare(
             "SELECT r.name, r.id, r.file_path, r.start_line,
                     h.name, h.file_path, h.start_line, h.kind
@@ -437,10 +440,19 @@ impl Store {
               WHERE r.kind = 'route'
                 AND e.kind IN ('references', 'calls')
                 AND h.kind IN ('function', 'method', 'class', 'constant', 'variable', 'component')
-           ORDER BY r.file_path, r.start_line, r.id, h.id
-              LIMIT ?",
+                AND r.id IN (
+                    SELECT s.id FROM nodes s
+                     WHERE s.kind = 'route'
+                       AND EXISTS (
+                           SELECT 1 FROM edges se JOIN nodes sh ON se.target = sh.id
+                            WHERE se.source = s.id
+                              AND se.kind IN ('references', 'calls')
+                              AND sh.kind IN ('function', 'method', 'class', 'constant', 'variable', 'component'))
+                  ORDER BY s.file_path, s.start_line, s.id
+                     LIMIT ?)
+           ORDER BY r.file_path, r.start_line, r.id, h.id",
         )?;
-        let rows = stmt.query_map([limit], |row| {
+        let rows = stmt.query_map([routes], |row| {
             Ok(RoutingRow {
                 url: row.get(0)?,
                 route_id: row.get(1)?,
