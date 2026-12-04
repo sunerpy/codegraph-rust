@@ -552,6 +552,50 @@ fn a_wildcard_between_brackets_or_braces_is_literal_in_their_literal_reading() {
     ]);
 }
 
+/// A negated class, `[!...]` or `[^...]`, stays inside one folder as `?`
+/// does: it matches no `/`. Its members are the ones globset reads, a `-` at
+/// either end, a `]` first or a range that starts at `]` included.
+#[test]
+fn a_negated_class_stays_inside_one_folder() {
+    Fixture::pages().check_names(&[
+        Names {
+            filter: "lib/src[!x]a.ts",
+            names: &["lib/src/a.ts", "lib/srcxa.ts", "lib/srcya.ts"],
+            tests: &["lib/srcya.ts"],
+        },
+        Names {
+            filter: "lib/src[^x]a.ts",
+            names: &["lib/src/a.ts", "lib/srcxa.ts", "lib/srcya.ts"],
+            tests: &["lib/srcya.ts"],
+        },
+        Names {
+            filter: "src/tests[!_]*/a.py",
+            names: &["src/tests/x/a.py", "src/testsX/a.py", "src/tests_x/a.py"],
+            tests: &["src/testsX/a.py"],
+        },
+        Names {
+            filter: "d/x[!a-]y",
+            names: &["d/x-y", "d/x/y", "d/xay", "d/xby"],
+            tests: &["d/xby"],
+        },
+        Names {
+            filter: "d/x[!]]y",
+            names: &["d/x/y", "d/x]y", "d/xby"],
+            tests: &["d/xby"],
+        },
+        Names {
+            filter: "d/x[^-]y",
+            names: &["d/x-y", "d/x/y", "d/xby"],
+            tests: &["d/xby"],
+        },
+        Names {
+            filter: "d/x[!]-a]y",
+            names: &["d/x/y", "d/x]y", "d/x^y", "d/xay", "d/xby"],
+            tests: &["d/xby"],
+        },
+    ]);
+}
+
 /// A `{` or a `}` without its pair, or an inverted range such as `[z-a]`, is
 /// no glob syntax: the filter reads it literally instead of stopping, so a
 /// stored name that holds one is its own filter. picomatch does not stop

@@ -469,6 +469,59 @@ mod tests {
     }
 
     #[test]
+    fn a_negated_class_matches_no_slash() {
+        let cases = [
+            ("lib/src[!x]a.ts", "lib/src/a.ts", false),
+            ("lib/src[^x]a.ts", "lib/src/a.ts", false),
+            ("lib/src[!x]a.ts", "lib/srcya.ts", true),
+            ("lib/src[!x]a.ts", "lib/srcxa.ts", false),
+            ("src/tests[!_]*/a.py", "src/tests/x/a.py", false),
+            ("src/tests[!_]*/a.py", "src/testsX/a.py", true),
+            ("src/e2e[^_]*/", "src/e2e/flows/a.ts", false),
+            // An inverted range still leaves the literal reading alone.
+            ("d/x[!z-a]y", "d/x[!z-a]y", true),
+            ("d/x[!z-a]y", "d/xby", false),
+            // A class read as written holds an escape's braces as members:
+            // their `]` closes nothing.
+            (r"src/[x\u{000A}].ts", "src/\n.ts", true),
+            (r"src/[x\u{000A}].ts", "src/x000A}].ts", false),
+        ];
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter(|(filter, file, expected)| matches(filter, file) != *expected)
+            .collect();
+        assert!(wrong.is_empty(), "(filter, file, expected): {wrong:?}");
+    }
+
+    /// A negated class keeps the members globset reads in it, a `]` first or
+    /// a `-` at either end included, and leaves out a `/` as well.
+    #[test]
+    fn a_negated_class_keeps_its_members_and_leaves_out_the_slash() {
+        let mut wrong = Vec::new();
+        for class in [
+            "[!x]", "[!a-]", "[!-]", "[!]]", "[^-]", "[!]-a]", "[!]-]", "[!]a-]", "[^]a]", "[!--0]",
+            "[!+--]", "[!a-c-e]", "[!!]", "[^^]", "[!.-0]", "[!/]", "[![]", "[!{},]", "[!*?]",
+        ] {
+            let glob = format!("d/x{class}y");
+            let globset = GlobBuilder::new(&glob)
+                .literal_separator(true)
+                .backslash_escape(false)
+                .build()
+                .unwrap_or_else(|error| panic!("{glob}: {error}"))
+                .compile_matcher();
+            let filter = AffectedFilter::parse(&glob).unwrap_or_else(|error| panic!("{error}"));
+            for c in (' '..='~').chain(['\t', '\n', 'é']) {
+                let file = format!("d/x{c}y");
+                let expected = c != '/' && globset.is_match(&file);
+                if filter.matches(&file) != expected {
+                    wrong.push((class, c, expected));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "(class, character, expected): {wrong:?}");
+    }
+
+    #[test]
     fn a_glob_that_does_not_parse_or_compile_reads_literally() {
         for (filter, file) in [
             ("tests/{a,b", "tests/{a,b"),
