@@ -663,6 +663,72 @@ mod tests {
         assert!(wrong.is_empty(), "(class, character, expected): {wrong:?}");
     }
 
+    /// A negated class leaves out every byte that globset's own reading of
+    /// it leaves out, and `/` as well. globset matches a class against one
+    /// byte and writes each end of a range as its UTF-8 bytes, so the bytes
+    /// a class leaves out hang on how its members are written: consecutive
+    /// characters that are not ASCII, a range across a `-` or a `]`, a `]`
+    /// first and a `-` at either end. Every byte is asked at the class's
+    /// place, in a path that need not be UTF-8.
+    #[cfg(unix)]
+    #[test]
+    fn a_negated_class_leaves_out_the_bytes_of_its_own_reading_and_the_slash() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+
+        let mut wrong = Vec::new();
+        for class in [
+            "[^аб]",
+            "[!èé]",
+            "[^éê]",
+            "[!αβ]",
+            "[^一丁]",
+            "[!😀😁]",
+            "[^\u{7f}\u{80}]",
+            "[!ÿĀ]",
+            "[^а-ӿҀ]",
+            "[!бва]",
+            "[!+-0]",
+            "[^Z-a]",
+            "[!!-é]",
+            "[^,-~]",
+            "[!]é]",
+            "[^]-a]",
+            "[!]-]",
+            "[!-é]",
+            "[^é-]",
+            "[!-аб-]",
+            "[!a-]",
+            "[^-]",
+            "[!]]",
+            "[!--0]",
+            "[!+--]",
+            "[!a-c-e]",
+        ] {
+            let glob = format!("d/x{class}y");
+            let read = Glob::read(&glob);
+            let written = read.syntax().expect("a glob without an escape");
+            let compiled = |glob: &str| {
+                compile(glob.to_string(), read.has_slash)
+                    .unwrap_or_else(|error| panic!("{glob}: {error}"))
+            };
+            let (own, new) = (compiled(&glob), compiled(&written));
+            for byte in 0..=u8::MAX {
+                let file = [b'd', b'/', b'x', byte, b'y'];
+                let file = Path::new(OsStr::from_bytes(&file));
+                let expected = byte != b'/' && own.is_match(file);
+                if new.is_match(file) != expected {
+                    wrong.push((class, written.clone(), byte, expected));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "(class, written, byte, expected): {wrong:?}"
+        );
+    }
+
     #[test]
     fn a_glob_that_does_not_parse_or_compile_reads_literally() {
         for (filter, file) in [

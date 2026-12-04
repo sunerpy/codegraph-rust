@@ -607,6 +607,33 @@ fn a_negated_class_stays_inside_one_folder() {
     ]);
 }
 
+/// A negated class of consecutive characters that are not ASCII, such as
+/// `[^аб]` or `[^èé]`, leaves out what globset's own reading of it leaves
+/// out, and `/`: a class matches one byte and globset reads each member as
+/// its UTF-8 bytes, so a name with another such character still matches.
+/// picomatch, which matches a class against one character, gives each of
+/// these answers too.
+#[test]
+fn a_negated_class_of_consecutive_non_ascii_characters_takes_other_non_ascii_names() {
+    Fixture::pages().check_names(&[
+        Names {
+            filter: "[^аб]*.py",
+            names: &["x.py", "é.py", "γ.py", "а.py", "б.py"],
+            tests: &["x.py", "é.py", "γ.py"],
+        },
+        Names {
+            filter: "*[^аб].py",
+            names: &["x.py", "аа.py", "в.py", "тв.py"],
+            tests: &["x.py", "в.py", "тв.py"],
+        },
+        Names {
+            filter: "*[^èé].txt",
+            names: &["cafe.txt", "café.txt", "cafê.txt", "menü.txt"],
+            tests: &["cafe.txt", "cafê.txt", "menü.txt"],
+        },
+    ]);
+}
+
 /// A `{` or a `}` without its pair, or an inverted range such as `[z-a]`, is
 /// no glob syntax: the filter reads it literally instead of stopping, so a
 /// stored name that holds one is its own filter. picomatch does not stop
