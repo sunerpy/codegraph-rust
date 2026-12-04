@@ -136,6 +136,13 @@ impl Project {
         if json {
             args.push("--json");
         }
+        self.ask_args(&args)
+    }
+
+    /// `codegraph <args> -p <root>`, which must exit 0.
+    #[track_caller]
+    fn ask_args(&self, args: &[&str]) -> Answer {
+        let mut args = args.to_vec();
         args.extend(["-p", self.root.as_str()]);
         let output = self.codegraph(&args);
         assert!(
@@ -634,6 +641,112 @@ fn a_file_that_now_links_out_of_the_project_is_not_flagged() {
         text.stderr
     );
     let json = project.ask("callers", "plainHelper", true);
+    assert!(
+        !json.stderr.contains(CHANGED_ON_DISK),
+        "{}: {}",
+        json.what,
+        json.stderr
+    );
+    assert_none_marked(&json.what, &json.json());
+}
+
+/// A file the answer prints that is now a directory cannot be read, so it is
+/// named, as a missing one is.
+#[test]
+fn a_printed_file_replaced_by_a_directory_is_named() {
+    let project = Project::upstream();
+    let direct = project.path("src/direct.ts");
+    fs::remove_file(&direct).unwrap();
+    fs::create_dir(&direct).unwrap();
+    let text = project.ask("callers", "plainHelper", false);
+    assert_eq!(text.stderr, format!("{DIRECT_WARNING}\n"), "{}", text.what);
+    let json = project.ask("callers", "plainHelper", true);
+    assert_marked(&json.what, &json.json(), &["src/direct.ts"]);
+}
+
+/// Only the files whose lines the answer prints are checked: a caller that
+/// `--limit 1` leaves out is not read, and its change is not named.
+#[test]
+fn a_changed_file_the_answer_leaves_out_is_not_named() {
+    let callers: Vec<(String, String)> = (1..=3)
+        .map(|n| {
+            (
+                format!("src/caller{n}.ts"),
+                format!(
+                    "import {{ plainHelper }} from './helper';\nexport function caller{n}() {{ return plainHelper({{ name: '{n}' }}); }}\n"
+                ),
+            )
+        })
+        .collect();
+    let mut files: Vec<(&str, &str)> = vec![("src/helper.ts", HELPER)];
+    files.extend(
+        callers
+            .iter()
+            .map(|(rel, body)| (rel.as_str(), body.as_str())),
+    );
+    let project = Project::with_files(&files);
+    let limited = ["callers", "plainHelper", "--limit", "1"];
+    let json_args = [&limited[..], &["--json"]].concat();
+    let before = project.ask_args(&json_args);
+    let listed: Vec<String> = entries(&before.json())
+        .iter()
+        .map(|(_, entry)| entry["filePath"].as_str().unwrap_or_default().to_string())
+        .collect();
+    let left_out: Vec<&(String, String)> = callers
+        .iter()
+        .filter(|(rel, _)| !listed.contains(rel))
+        .collect();
+    assert_eq!(left_out.len(), 2, "{}: {}", before.what, before.stdout);
+    for (rel, body) in &left_out {
+        project.write(rel, &format!("// moved\n{body}"));
+    }
+    let text = project.ask_args(&limited);
+    assert!(
+        !text.stderr.contains(CHANGED_ON_DISK),
+        "{}: {}",
+        text.what,
+        text.stderr
+    );
+    let json = project.ask_args(&json_args);
+    assert!(
+        !json.stderr.contains(CHANGED_ON_DISK),
+        "{}: {}",
+        json.what,
+        json.stderr
+    );
+    assert_none_marked(&json.what, &json.json());
+}
+
+/// A file is hashed against the project's own `max_file_size`: one over the
+/// default limit but within the project's, only touched, is still the indexed
+/// file.
+#[test]
+fn a_file_within_the_projects_size_limit_is_hashed_against_it() {
+    let big = format!(
+        "import {{ plainHelper }} from './helper';\nexport function bigCaller() {{ return plainHelper({{ name: 'b' }}); }}\n// {}\n",
+        "x".repeat(1_100_000)
+    );
+    let project = Project::with_files(&[("src/helper.ts", HELPER), ("src/big.ts", &big)]);
+    assert!(big.len() as u64 > 1024 * 1024, "over the default limit");
+    project.write(
+        ".codegraph/config.toml",
+        "[app]\nname = \"line-drift\"\n\n[indexing]\nmax_file_size = 2097152\n",
+    );
+    let index = project.codegraph(&["index", "--force", &project.root]);
+    assert!(index.status.success(), "index: {}", describe(&index));
+    let later = SystemTime::now() + Duration::from_secs(5);
+    File::options()
+        .write(true)
+        .open(project.path("src/big.ts"))
+        .and_then(|file| file.set_modified(later))
+        .expect("move the mtime of src/big.ts");
+    let json = project.ask("callers", "plainHelper", true);
+    assert!(
+        json.stdout.contains("src/big.ts"),
+        "{}: {}",
+        json.what,
+        json.stdout
+    );
     assert!(
         !json.stderr.contains(CHANGED_ON_DISK),
         "{}: {}",

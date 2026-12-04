@@ -526,3 +526,24 @@ fn a_filter_that_starts_or_ends_with_a_line_break_is_an_error_naming_it() {
         );
     }
 }
+
+/// A filter that cannot be used stops `affected` before it reads the project:
+/// in a folder with no index, the error is the filter's, not the missing
+/// index's, and the folder is left as it was.
+#[test]
+fn a_filter_that_cannot_be_used_stops_before_the_project_is_read() {
+    let fixture = Fixture::new();
+    let bare = fixture.base.join("bare");
+    fs::create_dir_all(&bare).unwrap();
+    let bare_arg = bare.to_str().expect("a UTF-8 temp path");
+    let output = fixture.run(&["affected", "a.ts", "--filter", "tests/\r", "-p", bare_arg]);
+    let what = describe(&output);
+    assert_eq!(output.status.code(), Some(1), "{what}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid --filter glob \"tests/\\u{000D}\": "),
+        "{what}"
+    );
+    assert!(!stderr.contains("not initialized"), "{what}");
+    assert_eq!(fs::read_dir(&bare).unwrap().count(), 0, "{what}");
+}
