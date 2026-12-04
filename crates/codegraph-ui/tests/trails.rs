@@ -848,6 +848,48 @@ async fn gives_a_new_trail_its_own_file_beside_one_past_the_lists_limit() {
     );
 }
 
+/// A name that differs from `<slug>.json` only in case is the same entry on
+/// a volume that ignores case (macOS's and Windows's by default), where a new
+/// trail written at `<slug>.json` would replace it. `Tour.json` is no trail
+/// id and the list skips it; on every platform a save leaves it alone and
+/// takes `tour-2`.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_its_slug_capitalised() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = trail_text("Other", "");
+    std::fs::write(dir.join("Tour.json"), &other).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert_eq!(body["replaced"], false, "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("Tour.json")).unwrap(),
+        other,
+        "Tour.json was rewritten"
+    );
+}
+
+/// The same for `tour.JSON`, which the list does not count at all, here a
+/// trail of the very name saved: a name in another case only holds the id,
+/// and a save neither takes nor replaces it.
+#[tokio::test]
+async fn gives_a_new_trail_its_own_file_beside_its_slug_with_the_suffix_in_capitals() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tour = trail_text("Tour", "");
+    std::fs::write(dir.join("tour.JSON"), &tour).unwrap();
+    let body = save_tour(&project.viewer()).await;
+    assert_eq!(body["saved"], "tour-2", "{}", outcome(&body));
+    assert_eq!(body["replaced"], false, "{}", outcome(&body));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour.JSON")).unwrap(),
+        tour,
+        "tour.JSON was rewritten"
+    );
+}
+
 /// Puts a directory's mode back when dropped, so the project's temp dir can
 /// be removed whatever the test found.
 #[cfg(unix)]
