@@ -560,6 +560,82 @@ mod tests {
         );
     }
 
+    /// Reading the index wakes no watch of its directory. inotify reports
+    /// every open there, and each revision query opens the database, so a
+    /// watch that took an open for a write queried the index every 400 ms for
+    /// as long as a browser was subscribed, once any read had started it. A
+    /// sync's writes still wake it and reach the browser.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reading_the_index_does_not_wake_the_watch_of_its_directory() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let project = tempfile::tempdir().unwrap();
+        let source = project.path().join("app.ts");
+        std::fs::write(&source, "export function app() { return 1; }\n").unwrap();
+        codegraph_watch::sync_project_once(project.path()).expect("index the fixture");
+        let paths = IndexPaths::resolve(project.path(), None).unwrap();
+        let hub = EventHub::new();
+        // A subscribed browser: the watch queries only while one is attached.
+        let (tx, mut rx) = mpsc::unbounded_channel::<Bytes>();
+        if let Ok(mut inner) = hub.inner.lock() {
+            inner.clients.insert(0, tx);
+            inner.revision = probe(paths.project(), &paths);
+        }
+        let watch = start_index_watcher(&hub, paths.project().to_path_buf(), paths.clone())
+            .expect("the index directory is watched");
+
+        // What every API request does.
+        drop(session::open_store(paths.project(), &paths).expect("the index opens"));
+        // From here on, every open of the database is the watch querying.
+        let opens = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&opens);
+        let database = paths.current_db();
+        let mut observer =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event
+                    && matches!(
+                        event.kind,
+                        notify::EventKind::Access(notify::event::AccessKind::Open(_))
+                    )
+                    && event.paths.iter().any(|path| *path == database)
+                {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .unwrap();
+        observer
+            .watch(paths.current_root(), RecursiveMode::NonRecursive)
+            .unwrap();
+        // A fixed window, not a wait: a woken watch settles (400 ms) and
+        // queries several times within its 3 s ceiling.
+        std::thread::sleep(INDEX_SETTLE_MAX);
+        let queried = opens.load(Ordering::SeqCst);
+
+        std::fs::write(&source, "export function app() { return 2; }\n").unwrap();
+        codegraph_watch::sync_project_once(project.path()).expect("sync the edit");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let frame = loop {
+            match rx.try_recv() {
+                Ok(frame) => break Some(frame),
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break None,
+            }
+        };
+        drop(observer);
+        drop(watch);
+
+        assert_eq!(
+            queried, 0,
+            "with nothing written, the index was opened {queried} times by its own watch"
+        );
+        let frame = frame.expect("an index event within 20 s of a sync");
+        let frame = String::from_utf8_lossy(&frame);
+        assert!(frame.contains("event: index"), "{frame}");
+    }
+
     /// Gives a directory its permissions back, so its project can be removed.
     #[cfg(target_os = "linux")]
     struct ReadableAgain(PathBuf);
