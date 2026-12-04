@@ -63,10 +63,18 @@ Listing reads each `<slug>.json` only as a regular file of at most 64 KiB,
 opened without following a link; a link, a larger file or any other entry is
 skipped and counted in the response's `skipped`. So is a trail that declares a
 `version` other than 1, the format this build writes; one with no `version`
-reads as that format. A save under the name of a trail the list reads replaces
-that trail and keeps its creation time; any other save takes the first of
-`<slug>.json`, `<slug>-2.json`, … that no entry in the directory holds, so it
-never writes over an entry the list skips. A hop is stored by what it
+reads as that format. The list stops after 200 trails in file name order and
+then says `bounded`. A save under the name of a trail the list reads replaces
+that trail and keeps its creation time. Any other save tries `<slug>.json`,
+`<slug>-2.json`, … in turn and writes a new trail at the first that no entry in
+the directory holds, unless it first meets a trail of its name that the list
+did not reach (one past the 200), read as the list reads one: that trail it
+replaces in the same way. A name that differs from one of these only in case
+(`Tour.json`, `tour.JSON`) holds it as well, since a volume that ignores case
+(macOS's and Windows's by default) makes it the same entry, and is never
+replaced. So a save never writes over an entry the list skips. If the trails
+directory exists but cannot be listed, a save that is not under a listed
+trail's name is refused before it writes anything. A hop is stored by what it
 is (qualified name, kind, file) with its node id only as a fast path, and every
 hop is re-resolved when the list is read: `ok`, `moved`, `ambiguous` (a labelled
 best guess) or `missing`. `--read-only` refuses saving and deleting with HTTP 403
@@ -353,11 +361,18 @@ Rust graph holds different facts, the viewer shows what this index holds:
 - A saved trail's temp file, and so the trail renamed from it, gets the
   default permissions (on Unix `0666` less the umask); upstream (`a565f215`)
   creates it with mode `0600`.
-- A new saved trail takes an id that no `<id>.json` in the trails directory
-  holds, an entry the list skips included (another `version`, a file that does
-  not parse, a link). Upstream's save (`a565f215`) avoids only the ids of the
-  trails it lists, so a new trail whose name slugs the same writes over such a
-  file.
+- A new saved trail takes an id that no entry in the trails directory holds,
+  an entry the list skips included (another `version`, a file that does not
+  parse, a link, a name that differs only in case). Upstream's save
+  (`a565f215`) avoids only the ids of the trails it lists, so a new trail whose
+  name slugs the same writes over such a file.
+- A save under the name of a trail past the 200 the list reads, met at one of
+  the ids the save tries, replaces that trail and keeps its creation time.
+  Upstream does not see that trail: its save writes a new one, over that trail
+  when it holds the slug.
+- A save into a trails directory that exists but cannot be listed is refused.
+  Upstream reads such a directory as empty and saves, over a trail of another
+  name when one holds the slug.
 - The routes list counts its window before it drops test and generated
   handlers, so a full window says `truncated` whatever it dropped, unless
   fewer than three production rows are left in it, which answers
