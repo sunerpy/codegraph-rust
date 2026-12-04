@@ -720,10 +720,10 @@ async fn saves_although_a_directory_holds_the_predictable_temp_file_name() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     left.sort();
-    let planted_name = planted.file_name().unwrap().to_string_lossy().into_owned();
-    assert_eq!(
-        left,
-        [planted_name, "tour.json".to_string()],
-        "no temp file is left behind"
-    );
+    let mut expected = vec![
+        planted.file_name().unwrap().to_string_lossy().into_owned(),
+        "tour.json".to_string(),
+    ];
+    expected.sort();
+    assert_eq!(left, expected, "no temp file is left behind");
 }
