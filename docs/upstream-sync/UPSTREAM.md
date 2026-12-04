@@ -321,29 +321,46 @@ This change ports both. It is on the branch and unreleased.
 
 | Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
 | --- | --- | --- | --- | --- | --- |
-| `60b0d7a9` affected filter | **PORT** | `affectedFilterMatcher` (`src/bin/codegraph.ts`) compiles the glob with picomatch (`dot: true`, `windows: false`) against the project-relative path: a pattern without a `/` matches the file name, one with a `/` gets an implicit leading `**/`, a leading `/` or `./` anchors it at the root, and a trailing `/` takes the folder; a pattern picomatch rejects is an invalid `--filter` | `AffectedFilter` (`crates/codegraph-cli/src/affected_filter.rs`) compiles each reading of the filter (`path_readings`) with globset after the same four rules, with `*` kept inside one folder; `cmd_affected` (`crates/codegraph-cli/src/main.rs`) parses it before it resolves the project and exits 1 with `invalid --filter glob "<glob>": <reason>` | which files `affectedTests` lists, and an error for a glob that does not parse; `files --pattern` keeps its matcher; codegraph-rs depends on the workspace's `globset`; no graph or schema change ([`cli.md`](../cli.md#codegraph-affected--which-files-count-as-tests)) | `crates/codegraph-cli/tests/c_early_cli/affected_filter.rs` (upstream's 14 cases in six tests, `a_backslash_reads_as_a_folder_separator`, `a_glob_that_does_not_parse_is_an_error_naming_it`); `affected_filter::tests` in the `codegraph` binary |
-| `619b5a62` line drift | **PORT** | `fileDrift` and `filesChangedSinceIndexed` (`src/graph/file-drift.ts`): equal size and floored mtime mean current with no read, and a mismatch hashes the file; `warnChangedOnDisk` names the `changed` and `missing` files, before the listing, or on stderr under `--json`, whose answer also gains a top-level `changedOnDisk` list; the MCP stale-slice gate calls the same check | `ChangedOnDisk` (`crates/codegraph-cli/src/line_drift.rs`) checks each file whose lines `cmd_callers`, `cmd_callees` and `cmd_impact` print with `stat_matches` and `source_matches`, which `crates/codegraph-core/src/freshness.rs` now holds for the MCP engine's source probe (`read_contained_source`) too; one `warning:` line on stderr, and `changedOnDisk` on every JSON entry that carries a `filePath` | one stderr line and an added boolean on JSON entries; stdout text, exit status, the other JSON fields and the MCP answers unchanged; no graph or schema change ([`cli.md`](../cli.md#callers-callees-and-impact--files-changed-since-the-last-index)) | `crates/codegraph-cli/tests/c_early_cli/cli_line_drift.rs` (upstream's fixture: the three moved-line cases, the deleted file, the untouched project and the same-bytes rewrite; the contract tests `text_output_is_unchanged_and_the_warning_is_one_line_on_stderr` and `json_entries_carry_changed_on_disk_and_keep_their_other_fields`; the plural, count and escape cases; a same-size edit with its mtime put back and, on Unix, a file that now links out of the project); `freshness::tests` in `codegraph-core` |
+| `60b0d7a9` affected filter | **PORT** | `affectedFilterMatcher` (`src/bin/codegraph.ts`) compiles the glob with picomatch (`dot: true`, `windows: false`) against the project-relative path: a pattern without a `/` matches the file name, one with a `/` gets an implicit leading `**/`, a leading `/` or `./` anchors it at the root, and a trailing `/` takes the folder; a pattern picomatch rejects is an invalid `--filter` | `AffectedFilter` (`crates/codegraph-cli/src/affected_filter.rs`) compiles each reading of the filter (`path_readings`) with globset after the same four rules, with `*` kept inside one folder, twice, through a `GlobSet`: as glob syntax, dropped when it does not compile, and with its brackets and braces literal; `cmd_affected` (`crates/codegraph-cli/src/main.rs`) reads an empty filter as none and, before it resolves the project, exits 1 with `invalid --filter glob "<glob>": <reason>` for a filter that starts or ends with a line break or is too long to compile | which files `affectedTests` lists, and an error for a filter that starts or ends with a line break; `files --pattern` keeps its matcher; codegraph-rs depends on the workspace's `globset`; no graph or schema change ([`cli.md`](../cli.md#codegraph-affected--which-files-count-as-tests)) | `crates/codegraph-cli/tests/c_early_cli/affected_filter.rs` (upstream's 14 cases in six tests, `a_backslash_reads_as_a_folder_separator`, `brackets_and_braces_also_match_themselves`, `a_glob_whose_braces_or_range_do_not_parse_reads_literally`, `a_glob_nested_too_deeply_to_compile_reads_literally`, `an_empty_filter_is_no_filter`, `a_filter_that_starts_or_ends_with_a_line_break_is_an_error_naming_it`, `a_filter_that_cannot_be_used_stops_before_the_project_is_read`); `affected_filter::tests` in the `codegraph` binary |
+| `619b5a62` line drift | **PORT** | `fileDrift` and `filesChangedSinceIndexed` (`src/graph/file-drift.ts`): equal size and floored mtime mean current with no read, and a mismatch hashes the file; `warnChangedOnDisk` names the `changed` and `missing` files, before the listing, or on stderr under `--json`, whose answer also gains a top-level `changedOnDisk` list; the MCP stale-slice gate calls the same check | `ChangedOnDisk` (`crates/codegraph-cli/src/line_drift.rs`) checks each file whose lines `cmd_callers`, `cmd_callees` and `cmd_impact` print with `stat_matches` and `source_matches`, which `crates/codegraph-core/src/freshness.rs` now holds for the MCP engine's source probe (`read_contained_source`) too; one `warning:` line on stderr, and `changedOnDisk` on every JSON entry that carries a `filePath` | one stderr line and an added boolean on JSON entries; stdout text, exit status, the other JSON fields and the MCP answers unchanged; no graph or schema change ([`cli.md`](../cli.md#callers-callees-and-impact--files-changed-since-the-last-index)) | `crates/codegraph-cli/tests/c_early_cli/cli_line_drift.rs` (upstream's fixture: the three moved-line cases, the deleted file, the untouched project and the same-bytes rewrite; the contract tests `text_output_is_unchanged_and_the_warning_is_one_line_on_stderr` and `json_entries_carry_changed_on_disk_and_keep_their_other_fields`; the plural, count and escape cases; a same-size edit with its mtime put back and, on Unix, a file that now links out of the project; a printed file replaced by a directory, a changed caller that `--limit 1` leaves out, and a file within the project's own `max_file_size`); `freshness::tests` in `codegraph-core` |
 
 Differences from upstream are deliberate. A `\` in the filter reads as `/` on
 every platform, as the other path arguments read a Windows separator, where
 upstream (picomatch with `windows: false`) reads it as an escape. The Rust
 glob therefore has no escape character, and a class such as `[*]` matches a
-literal metacharacter. A `[` that no `]` closes is literal, which keeps a
-stored name holding a `[` usable as its own filter. The pattern is not trimmed.
-Rust's `affected` prints JSON only, so the port reads `affectedTests` where
-upstream's test reads `--quiet`.
+literal metacharacter. Every `[...]` and `{...}` matches both as glob syntax
+and as the characters themselves, each reading taken over the whole glob, so a
+stored name holding brackets or braces is its own filter. picomatch reads a
+class both ways only when it holds no range or other regex character (`[id]`,
+not `[a-c]`), `{id}` without a comma literally only and `{a,b}` as
+alternatives only. A glob with a brace that has no pair, an inverted range
+such as `[z-a]` or braces nested too deeply to compile keeps its literal
+reading in Rust, where picomatch reads a lone `}` literally and lets an
+unclosed `{` or `[z-a]` match nothing. A `[` that no `]` closes is literal in
+both. `?` and a class match one byte in Rust (globset compiles to byte
+regexes) and one character in picomatch, so `src/?.ts` misses `src/é.ts` and
+`[é]` never matches `é`. picomatch's extglobs (`+(a|b)`, `@(...)`, `!(...)`,
+`?(...)`, `*(...)`), a leading `!` that negates the pattern and POSIX classes
+such as `[[:alpha:]]` are no syntax in Rust, whose glob reads their characters
+as ordinary glob characters, and a second `./` after the leading `./` or `/`
+(`././tests/*.py`), which picomatch drops, makes the Rust glob match nothing.
+The pattern is not trimmed: an empty one is no filter, as upstream's
+`if (options.filter)` reads it, and one that starts or ends with a CR or an LF
+is an error where upstream trims it. Rust's `affected` prints JSON only, so the
+port reads `affectedTests` where upstream's test reads `--quiet`.
 
 The drift warning goes to stderr in text output too, where upstream prints it
 on stdout before the listing, so stdout stays byte for byte what it was. Under
 `--json` every entry with a `filePath` carries `changedOnDisk: true|false`,
 where upstream adds a top-level `changedOnDisk` array only when a file changed.
-A file that cannot be read, or that the index keeps no record of, counts as
-changed, as the MCP tools' drift gate reads it; upstream calls both unknown and
-says nothing. A file whose size and mtime match is current without a read,
-while the MCP probe, which reads every file it serves, reports one it cannot
-read as possibly drifted. A stored path that leads outside the project root,
-itself or through a link, is not counted, as in the MCP tools. Upstream's test
-that the read commands never load the MCP tools module is Node-only.
+A file whose size or mtime moved and that cannot be read, or that the index
+keeps no record of, counts as changed, as the MCP tools' drift gate reads it;
+upstream calls both unknown and says nothing. A file whose size and mtime
+match is current without a read, while the MCP probe, which reads every file
+it serves, reports one it cannot read as possibly drifted. A stored path that
+leads outside the project root, itself or through a link, is not counted, as
+in the MCP tools. Upstream's test that the read commands never load the MCP
+tools module is Node-only.
 
 ### 2026-12-03 — `983c4df3` (#2928) and `d139865f` (#3058) PORTED: an unreadable source file is recorded, and a migration waits for another writer
 
