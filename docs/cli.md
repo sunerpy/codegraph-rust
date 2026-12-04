@@ -858,21 +858,30 @@ lines its answer shows: the file of each definition and of each listed row. The
 check is the one the MCP tools make before they serve source. A file with the
 size and millisecond modification time the index keeps is unchanged and is not
 read. Otherwise its content hash decides, so a file written again with the same
-bytes is not a change. A file that changed, is gone, or can no longer be read
-is named in one warning line on stderr, with or without `--json`:
+bytes is not a change. A file that changed or is gone is named in one warning
+line on stderr, with or without `--json`, and so is one whose size or
+modification time differs and that cannot be read, such as a directory in its
+place:
 
 ```text
 warning: src/direct.ts changed on disk after it was last indexed, so line numbers from it may be off; run `codegraph sync` to update the index
 warning: 2 files changed on disk after they were last indexed (src/helper.ts, src/direct.ts), so line numbers from them may be off; run `codegraph sync` to update the index
 ```
 
-The files are named in the order the answer first lists them; past five, the
-line names the first five and counts the rest (`… and 3 more`). A path is
-written as text output writes it
+The files are named in the order the `--json` answer first lists them: the
+files of the definitions, then those of the rows. Text output can print them in
+another order: it shows each definition followed by its rows, and `impact`
+lists its rows by file name. Past five, the line names the first five and
+counts the rest (`… and 3 more`). A path is written as text output writes it
 ([escaped control characters](#color-and-progress-output)). Nothing else
 changes: stdout holds the same answer, and the exit status is the same. A
 stored path that leads outside the project root, itself or through a link, is
 never read and is not flagged.
+
+Since size and modification time decide first, a file that cannot be read but
+still has the size and modification time the index keeps is taken as unchanged.
+The MCP tools read every file they serve, so they report such a file as
+possibly changed.
 
 Under `--json`, every entry that carries a `filePath` also carries
 `changedOnDisk`: `true` when that file changed on disk since it was last
@@ -902,15 +911,34 @@ stored path, which always uses `/`:
 | `tests/`                        | everything under any `tests/` folder: `tests/a.py`, `other/tests/b/c.md` | `tests.py`, `contests/a.py`                   |
 
 `*` and `?` stay inside one folder, and `**` crosses any number of folders,
-none included. `[abc]` and `{a,b}` work as in other globs, and a name that
-starts with a dot is matched like any other. A `\` reads as `/`, as Windows
-writes a path, so `tests\*.py` is `tests/*.py` on every platform. The glob
-therefore has no escape character; `[*]` matches a literal `*`. A `[` that no
-`]` closes is literal. The filter reads an escaped control character back as
-every path argument does ([path arguments](#color-and-progress-output)). A glob
-that does not parse, such as `tests/{a,b`, stops the command before it reads
-the project: it exits 1 with
-`Error: invalid --filter glob "tests/{a,b": unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)`.
+none included. A name that starts with a dot is matched like any other, and
+upper and lower case differ. `?` and a class such as `[abc]` or `[!a]` match
+one byte, not one character, so they are reliable for ASCII names only:
+`src/?.ts` does not match `src/é.ts`, whose `é` takes two bytes in UTF-8,
+`src/??.ts` does, and `[é]` matches neither.
+
+A `[...]` or `{...}` matches two ways: as glob syntax, where `[abc]` is one of
+the letters and `{a,b}` either word, and as the characters themselves. So
+`src/routes/[slug]/` takes everything under a folder named `[slug]`, as
+SvelteKit names a route, and a stored path is its own filter. Each reading
+covers the whole glob: `[ab]{c,d}` matches `ac` and the name `[ab]{c,d}`, but
+not `[ab]c`. A glob with a `{` or a `}` that has no pair, an inverted range
+such as `[z-a]`, or braces nested too deeply to compile has the literal reading
+only. A `[` that no `]` closes is literal.
+
+A `\` reads as `/`, as Windows writes a path, so `tests\*.py` is `tests/*.py`
+on every platform. The glob therefore has no escape character; `[*]` matches a
+literal `*`. The filter reads an escaped control character back as every path
+argument does ([path arguments](#color-and-progress-output)).
+
+`--filter ""` is no filter: the default heuristics decide. Otherwise the filter
+is used as given, not trimmed. One that starts or ends with a line break (CR or
+LF), such as the CR that `"$(cat file)"` keeps from a file with CRLF line
+endings, stops the command before it reads the project: it exits 1 with
+`Error: invalid --filter glob "tests/**/*.py\u{000D}": it starts or ends with a line break (CR or LF), such as the CR a line read from a file with CRLF line endings keeps`.
+A line break inside the glob is kept, as a stored name can hold one. A glob too
+long to compile stops the command the same way, ending in
+`too long to compile`.
 
 These rules replaced a matcher that compared the glob with the whole path from
 the project root and let `*` cross `/`, so a filter written for it can answer
@@ -927,6 +955,9 @@ differently:
   folder.
 - A pattern without a `/`, such as `test_*.py`, matched only from the root,
   and one that starts with `/` or `./`, or ends with `/`, matched nothing.
+- A `[...]` or `{...}` matched only itself. It now also matches as a class or
+  as alternatives, so `src/[ab].ts` takes `src/a.ts` as well.
+- `--filter ""` counted no file as a test. It is now no filter.
 
 ---
 

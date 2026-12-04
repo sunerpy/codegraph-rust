@@ -7,15 +7,19 @@
 //! the way the MCP views check one ([`codegraph_core::freshness`]): the same
 //! size and millisecond mtime mean unchanged, with no read, and only a
 //! mismatch reads the file and compares its hash, so a file written again with
-//! the same bytes is not a change. A file that is gone or cannot be read
-//! counts as changed, and so does one the index keeps no record of. A stored
-//! path that leads outside the project root, lexically or through a link, is
-//! never read and is not counted, as the MCP views list its stored rows as
-//! they are.
+//! the same bytes is not a change. A file that is gone counts as changed, and
+//! so does one whose size or mtime moved and that cannot be read, and one the
+//! index keeps no record of. A file that cannot be read but keeps its indexed
+//! size and mtime is taken as unchanged, where the MCP views, which read every
+//! file they serve, flag it. A stored path that leads outside the project
+//! root, lexically or through a link, is never read and is not counted, as the
+//! MCP views list its stored rows as they are.
 //!
 //! The changed files are named in one warning line on stderr, with or without
-//! `--json`, so stdout stays as it was; under `--json` every entry that
-//! carries a `filePath` carries `changedOnDisk` as well.
+//! `--json`, so stdout stays as it was, in the order the `--json` answer
+//! first lists them: the files of the definitions, then those of the rows.
+//! Under `--json` every entry that carries a `filePath` carries
+//! `changedOnDisk` as well.
 
 use std::collections::HashSet;
 use std::fs;
@@ -36,7 +40,7 @@ const NAMED_IN_WARNING: usize = 5;
 /// The files of one answer that changed on disk since they were last indexed.
 pub(crate) struct ChangedOnDisk {
     changed: HashSet<String>,
-    /// The changed files, in the order the answer first names them.
+    /// The changed files, in the order the `--json` answer first lists them.
     order: Vec<String>,
 }
 

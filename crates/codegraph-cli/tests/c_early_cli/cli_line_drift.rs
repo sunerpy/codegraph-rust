@@ -503,8 +503,8 @@ fn json_entries_carry_changed_on_disk_and_keep_their_other_fields() {
     }
 }
 
-/// Two changed files share one warning line, in the order the answer first
-/// names them.
+/// Two changed files share one warning line, in the order the `--json`
+/// answer first lists them.
 #[test]
 fn two_changed_files_are_named_in_one_line() {
     let project = Project::upstream();
