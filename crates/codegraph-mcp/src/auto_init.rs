@@ -3201,6 +3201,7 @@ mod session_tests {
 #[cfg(test)]
 mod roots_tests {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use rmcp::handler::client::ClientHandler;
@@ -3211,6 +3212,7 @@ mod roots_tests {
     use rmcp::service::{RequestContext, RoleClient};
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
 
     use super::ROOTS_WAIT;
     use super::session_support::{
@@ -3292,12 +3294,22 @@ mod roots_tests {
         roots: Vec<PathBuf>,
         init: &std::sync::Arc<FakeInit>,
     ) -> [(String, bool); 2] {
+        served_bare_and_launch_answers(
+            handler(launch, Some(Duration::ZERO), init),
+            RootsClient { roots: Some(roots) },
+            launch,
+        )
+    }
+
+    /// [`bare_and_launch_answers`] from `served`, a session started in
+    /// `launch`, served to `client`.
+    fn served_bare_and_launch_answers<C: ClientHandler>(
+        served: CodeGraphHandler,
+        client: C,
+        launch: &Path,
+    ) -> [(String, bool); 2] {
         runtime().block_on(async {
-            let (client, server) = connect(
-                handler(launch, Some(Duration::ZERO), init),
-                RootsClient { roots: Some(roots) },
-            )
-            .await;
+            let (client, server) = connect(served, client).await;
             let bare = call(client.peer(), "codegraph_search", json!({ "query": "add" })).await;
             let arguments = json!({ "query": "add", "projectPath": launch.to_str().unwrap() });
             let named = call(client.peer(), "codegraph_search", arguments).await;
@@ -3346,6 +3358,66 @@ mod roots_tests {
         assert!(named_error, "{named}");
         assert_eq!(init.starts(), 0);
         assert!(!launch.join(".codegraph").exists() && !unindexed.join(".codegraph").exists());
+    }
+
+    /// A client that reports its roots as `inner` does, once `gate` opens.
+    struct GatedRootsClient {
+        inner: RootsClient,
+        gate: Arc<Notify>,
+    }
+
+    impl ClientHandler for GatedRootsClient {
+        fn get_info(&self) -> ClientConfig {
+            self.inner.get_info()
+        }
+
+        #[allow(deprecated)]
+        async fn list_roots(
+            &self,
+            context: RequestContext<RoleClient>,
+        ) -> Result<ListRootsResult, rmcp::ErrorData> {
+            self.gate.notified().await;
+            self.inner.list_roots(context).await
+        }
+    }
+
+    /// The session adopts the indexed root its client reported after a
+    /// call without `projectPath` found the launch folder unindexed, before
+    /// automatic initialization takes up that call. The call is still
+    /// answered from the adopted root, not told that automatic
+    /// initialization runs only for the launch folder, and a call about the
+    /// launch folder still hears that the adoption is why no index was built
+    /// there. Each call is held after its resolution until the client
+    /// answered `roots/list` and the session adopted the root.
+    #[test]
+    fn a_call_that_resolved_before_the_clients_root_was_adopted_is_answered_from_it() {
+        let dir = TempDir::new("roots-adopted-mid-call");
+        let launch = git_root(&dir.path().join("launch"));
+        let indexed = git_root(&dir.path().join("indexed"));
+        write_mini_index(&indexed);
+        let (init, _exits) = FakeInit::new(None);
+        let gate = Arc::new(Notify::new());
+        let mut served = handler(&launch, Some(Duration::ZERO), &init);
+        served.hold_calls_after_resolution(Arc::clone(&gate));
+        let client = GatedRootsClient {
+            inner: RootsClient {
+                roots: Some(vec![indexed.clone()]),
+            },
+            gate,
+        };
+        let [(bare, bare_error), (named, named_error)] =
+            served_bare_and_launch_answers(served, client, &launch);
+        assert!(!bare_error && bare.contains("### add ("), "{bare}");
+        assert!(named_error, "{named}");
+        assert!(
+            named.contains(&format!(
+                "Automatic initialization did not run: this session adopted the indexed workspace root the client reported, {}, ",
+                super::shown(&indexed)
+            )) && named.ends_with(ASK_BEFORE_INIT),
+            "{named}"
+        );
+        assert_eq!(init.starts(), 0);
+        assert!(!launch.join(".codegraph").exists());
     }
 
     /// A client that declares roots and answers `roots/list` with roots of

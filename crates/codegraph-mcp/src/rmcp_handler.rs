@@ -165,6 +165,10 @@ pub struct CodeGraphHandler {
     /// the front end handed a policy has it.
     auto_init: Option<Arc<AutoInitSession>>,
     roots_exchange: watch::Sender<RootsExchange>,
+    /// What a test holds each tool call with after the call resolved its
+    /// project ([`Self::hold_calls_after_resolution`]).
+    #[cfg(test)]
+    resolution_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl CodeGraphHandler {
@@ -187,6 +191,8 @@ impl CodeGraphHandler {
             project_services,
             auto_init: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
+            #[cfg(test)]
+            resolution_gate: None,
         }
     }
 
@@ -277,6 +283,33 @@ impl CodeGraphHandler {
         self.auto_init.as_mut()
     }
 
+    /// Hold each tool call, once it resolved its project, until the roots
+    /// exchange ended, opening `gate` first: a client that answers
+    /// `roots/list` only once `gate` opens then has its indexed root adopted
+    /// at that point of the call, the moment a session's own exchange may
+    /// end at.
+    #[cfg(test)]
+    pub(crate) fn hold_calls_after_resolution(&mut self, gate: Arc<tokio::sync::Notify>) {
+        self.resolution_gate = Some(gate);
+    }
+
+    /// The hold [`Self::hold_calls_after_resolution`] set, if any; it ends
+    /// after 30 s whatever the exchange does, so a test fails instead of
+    /// hanging.
+    #[cfg(test)]
+    async fn hold_after_resolution(&self) {
+        let Some(gate) = &self.resolution_gate else {
+            return;
+        };
+        gate.notify_one();
+        let mut exchange = self.roots_exchange.subscribe();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(30),
+            exchange.wait_for(|exchange| *exchange != RootsExchange::Pending),
+        )
+        .await;
+    }
+
     /// Test-only constructor with an explicit cwd (mirrors
     /// [`crate::McpServer::new_with_cwd`]) so the resolution candidates are
     /// exercised deterministically.
@@ -303,6 +336,8 @@ impl CodeGraphHandler {
             project_services,
             auto_init: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
+            #[cfg(test)]
+            resolution_gate: None,
         }
     }
 
@@ -359,6 +394,8 @@ impl CodeGraphHandler {
             project_services,
             auto_init: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
+            #[cfg(test)]
+            resolution_gate: None,
         }
     }
 
@@ -433,6 +470,16 @@ impl CodeGraphHandler {
     /// unsafe configured root fails closed with the real diagnostic instead of a
     /// generic miss (the Failure-B fix).
     fn resolve_project_arg(&self, raw: Option<&str>) -> crate::roots::ProjectArg {
+        self.resolve_project_arg_against(raw, self.default_project_snapshot().as_deref())
+    }
+
+    /// [`Self::resolve_project_arg`] against `default_project`, a snapshot
+    /// of the default project the caller took.
+    fn resolve_project_arg_against(
+        &self,
+        raw: Option<&str>,
+        default_project: Option<&Path>,
+    ) -> crate::roots::ProjectArg {
         let default_refusal = self.root_discovery.as_ref().and_then(|discovery| {
             discovery
                 .lock()
@@ -443,7 +490,7 @@ impl CodeGraphHandler {
         crate::roots::resolve_project_arg(
             raw,
             self.cwd.as_deref(),
-            self.default_project_snapshot().as_deref(),
+            default_project,
             default_refusal.as_ref(),
         )
     }
@@ -589,18 +636,23 @@ impl CodeGraphHandler {
     /// only then wait for the roots exchange, decide on a blocking thread
     /// (the checks read the disk and may wait 100 ms for the index lock), and
     /// when the call started a build, wait for it as long as the policy and
-    /// the tool timeout allow.
+    /// the tool timeout allow. `default_project` is the default project the
+    /// call was resolved against.
     async fn auto_init_call(
         &self,
         session: &Arc<AutoInitSession>,
         raw_project: Option<&str>,
+        default_project: Option<&Path>,
         context: &RequestContext<RoleServer>,
     ) -> AutoInitCall {
         let asked = std::time::Instant::now();
-        // The first two `resolve_project_arg` candidates: the path itself
-        // when it is absolute, else joined to the cwd.
+        // Without `projectPath`, the default project the call was resolved
+        // against, not the one now: the roots exchange may have adopted the
+        // client's root since. Else the first two `resolve_project_arg`
+        // candidates: the path itself when it is absolute, else joined to
+        // the cwd.
         let target = match raw_project.map(Path::new) {
-            None => self.default_project_snapshot(),
+            None => default_project.map(Path::to_path_buf),
             Some(raw) if raw.is_absolute() => Some(raw.to_path_buf()),
             Some(raw) => self.cwd.as_ref().map(|cwd| cwd.join(raw)),
         };
@@ -896,7 +948,20 @@ impl ServerHandler for CodeGraphHandler {
         if raw_project.is_none() {
             self.retry_default_project();
         }
-        let mut resolved = self.resolve_project_arg(raw_project);
+        // The call is resolved, and checked by automatic initialization,
+        // against one snapshot of the default project. The roots exchange
+        // may adopt the client's indexed root between the two. Were the check
+        // to read the default project again, a call that found the launch
+        // folder unindexed would be checked as a call about that root, and
+        // told that automatic initialization runs only for the launch folder.
+        // Checked against the snapshot, it is a call about the launch folder:
+        // automatic initialization waits for the roots, finds the adoption,
+        // and the call is resolved again, to the adopted root.
+        let default_project = self.default_project_snapshot();
+        let mut resolved =
+            self.resolve_project_arg_against(raw_project, default_project.as_deref());
+        #[cfg(test)]
+        self.hold_after_resolution().await;
         // Only a call that found no index may build one, in a session the
         // stdio front end handed a policy; its wait counts against the tool
         // timeout below.
@@ -906,7 +971,10 @@ impl ServerHandler for CodeGraphHandler {
             && let Some(session) = &self.auto_init
         {
             let asked = std::time::Instant::now();
-            match self.auto_init_call(session, raw_project, &context).await {
+            match self
+                .auto_init_call(session, raw_project, default_project.as_deref(), &context)
+                .await
+            {
                 AutoInitCall::Unchanged => {}
                 AutoInitCall::Note(note) => auto_init_note = Some(note),
                 AutoInitCall::Answer(answer) => {
