@@ -649,6 +649,20 @@ mod tests {
         assert!(matches(&deep, &deep));
     }
 
+    /// Braces nested 200 deep are still alternatives; one level more and the
+    /// glob is not compiled as glob syntax at all, only read literally.
+    #[test]
+    fn braces_nested_more_than_200_deep_read_literally_only() {
+        let nested = |depth: usize| format!("{}a{}", "{".repeat(depth), "}".repeat(depth));
+        assert!(matches(&nested(200), "a"));
+        assert!(matches(&nested(200), &nested(200)));
+        assert!(!matches(&nested(201), "a"));
+        assert!(matches(&nested(201), &nested(201)));
+        // Braces in a class are members, and nest nothing.
+        let in_class = format!("[{}]{{a,b}}", "{".repeat(201));
+        assert!(matches(&in_class, "{a"));
+    }
+
     #[test]
     fn a_glob_too_long_to_compile_names_itself() {
         let filter = format!("\u{1b}{}", "?".repeat(TOO_LONG));

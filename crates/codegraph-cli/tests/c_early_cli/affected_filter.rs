@@ -636,6 +636,33 @@ fn a_glob_nested_too_deeply_to_compile_reads_literally() {
     assert_eq!(fixture.affected_tests(&deep, &deep), Ok(vec![deep.clone()]));
 }
 
+/// Braces nested tens of thousands deep read literally too, where compiling
+/// them as glob syntax would overflow the stack and abort `codegraph`. The
+/// glob is one argument of 100,001 bytes, within the 131,072 bytes Linux
+/// allows one argument; Windows' whole command line holds 32,767 characters.
+#[cfg(unix)]
+#[test]
+fn braces_nested_tens_of_thousands_deep_read_literally_without_a_crash() {
+    let deep = format!("{}a{}", "{".repeat(50_000), "}".repeat(50_000));
+    let fixture = Fixture::routes();
+    let output = fixture.run(&["affected", &deep, "--filter", &deep, "-p", &fixture.project]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let excerpt: String = stderr.chars().take(400).collect();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}; stderr: {excerpt}",
+        output.status
+    );
+    assert!(!stderr.contains("overflow"), "stderr: {excerpt}");
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("stdout is JSON");
+    assert!(
+        answer["affectedTests"] == serde_json::json!([deep]),
+        "affectedTests must name the changed file the glob spells: {} entries",
+        answer["affectedTests"].as_array().map_or(0, Vec::len)
+    );
+}
+
 /// `--filter ""` is no filter, as upstream's `if (options.filter)` reads it:
 /// the default test-path heuristics decide, instead of an answer in which
 /// nothing is a test.
