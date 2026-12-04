@@ -848,6 +848,73 @@ async fn gives_a_new_trail_its_own_file_beside_one_past_the_lists_limit() {
     );
 }
 
+/// Puts a directory's mode back when dropped, so the project's temp dir can
+/// be removed whatever the test found.
+#[cfg(unix)]
+struct RestoreMode {
+    path: std::path::PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
+/// A trails directory the viewer may write in but not list (mode 0300) hides
+/// which ids its entries hold, so a save is refused and writes nothing rather
+/// than take an id one of them may hold: here `tour.json`, a trail of another
+/// name.
+#[cfg(unix)]
+#[tokio::test]
+async fn refuses_a_save_when_the_trails_directory_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = trail_text("Other", "");
+    std::fs::write(dir.join("tour.json"), &other).unwrap();
+    let viewer = project.viewer();
+    let hops = walk(&viewer).await;
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+    let restore = RestoreMode {
+        path: dir.clone(),
+        mode,
+    };
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::read_dir(&dir).is_ok() {
+        // Running as root: the mode does not stop the listing, nothing to prove.
+        eprintln!("skipped: a mode 0300 directory can still be listed (running as root)");
+        return;
+    }
+    let reply = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
+    drop(restore);
+    assert_ne!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(
+        reply.json()["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Saved trails could not be written"),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tour.json")).unwrap(),
+        other,
+        "the trail of another name was rewritten"
+    );
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["tour.json"], "the refused save left a file behind");
+}
+
 /// The save's temp file is named with a random suffix and created
 /// exclusively, so an entry the repository holds at a name the save could
 /// predict (`<id>.json.<pid>.tmp`, the temp name before) cannot make it fail:
