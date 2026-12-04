@@ -471,3 +471,58 @@ fn a_glob_nested_too_deeply_to_compile_reads_literally() {
     let fixture = Fixture::routes();
     assert_eq!(fixture.affected_tests(&deep, &deep), Ok(vec![deep.clone()]));
 }
+
+/// `--filter ""` is no filter, as upstream's `if (options.filter)` reads it:
+/// the default test-path heuristics decide, instead of an answer in which
+/// nothing is a test.
+#[test]
+fn an_empty_filter_is_no_filter() {
+    let fixture = Fixture::new();
+    let project = fixture.project.as_str();
+    let unfiltered = fixture.run(&["affected", "math_utils.py", "-p", project]);
+    assert!(unfiltered.status.success(), "{}", describe(&unfiltered));
+    let answer: Value = serde_json::from_slice(&unfiltered.stdout).expect("JSON");
+    assert_eq!(answer["affectedTests"], serde_json::json!(ALL_PY_TESTS));
+    let empty = fixture.run(&["affected", "math_utils.py", "--filter", "", "-p", project]);
+    assert!(empty.status.success(), "{}", describe(&empty));
+    assert_eq!(
+        String::from_utf8_lossy(&empty.stdout),
+        String::from_utf8_lossy(&unfiltered.stdout),
+        "--filter \"\" must answer as no --filter"
+    );
+}
+
+/// A filter that starts or ends with a line break, such as the CR a line read
+/// from a file with CRLF line endings keeps, stops `affected` with an error
+/// that names it, escaped, instead of an answer in which nothing is a test.
+/// The pattern is not trimmed: a line break inside it names one in a stored
+/// name.
+#[test]
+fn a_filter_that_starts_or_ends_with_a_line_break_is_an_error_naming_it() {
+    let fixture = Fixture::new();
+    for (filter, shown) in [
+        ("tests/**/*.py\r", "tests/**/*.py\\u{000D}"),
+        ("tests/**/*.py\r\n", "tests/**/*.py\\u{000D}\\u{000A}"),
+        ("tests/\n", "tests/\\u{000A}"),
+        ("\ntests/", "\\u{000A}tests/"),
+        ("\rtests/", "\\u{000D}tests/"),
+    ] {
+        let output = fixture.run(&[
+            "affected",
+            "math_utils.py",
+            "--filter",
+            filter,
+            "-p",
+            &fixture.project,
+        ]);
+        let what = format!("--filter {filter:?}: {}", describe(&output));
+        assert_eq!(output.status.code(), Some(1), "{what}");
+        assert!(output.stdout.is_empty(), "{what}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("invalid --filter glob \"{shown}\": "))
+                && stderr.contains("line break"),
+            "{what}"
+        );
+    }
+}

@@ -317,6 +317,32 @@ mod tests {
         assert!(message.ends_with("?\": too long to compile"), "{tail}");
     }
 
+    #[test]
+    fn a_line_break_at_either_end_is_an_error_naming_it() {
+        for (filter, shown) in [
+            ("tests/\r", "tests/\\u{000D}"),
+            ("tests/\r\n", "tests/\\u{000D}\\u{000A}"),
+            ("\ntests/", "\\u{000A}tests/"),
+            ("a\u{1b}b\n", "a\\u{001B}b\\u{000A}"),
+        ] {
+            let error = AffectedFilter::parse(filter)
+                .err()
+                .unwrap_or_else(|| panic!("{filter:?} parsed"));
+            let message = error.to_string();
+            assert!(
+                message.starts_with(&format!("invalid --filter glob \"{shown}\": ")),
+                "{message}"
+            );
+            assert!(message.contains("line break"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_line_break_inside_the_glob_is_kept() {
+        assert!(matches("src/a\nb.ts", "src/a\nb.ts"));
+        assert!(matches("a\r*.ts", "src/a\rb.ts"));
+    }
+
     /// About twice as many `?` as one glob compiles to: each is a state of
     /// the regex, whose size is capped.
     const TOO_LONG: usize = 300_000;
