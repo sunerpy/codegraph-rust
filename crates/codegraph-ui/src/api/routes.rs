@@ -59,6 +59,8 @@ pub struct WireRoutes {
     pub routed: bool,
     pub route_count: i64,
     pub shown: usize,
+    /// The list may have been cut: more than `limit` routes were left after
+    /// the drop, or the window came back full.
     pub truncated: bool,
     pub top_handler_file: Option<String>,
     pub top_handler_file_count: usize,
@@ -239,8 +241,11 @@ pub fn build_routes(ctx: &Ctx<'_>, limit: i64) -> ApiResult<WireRoutes> {
     // row of a route is fetched and folded onto it. The window counts routes,
     // not rows (upstream `33dc2ae7`): one inline handler with dozens of calls
     // must not push the routes after it off the page. The extra route says
-    // whether there were more: a window that read all `fetched` routes, the
-    // ones it then dropped counted, may have left routes unread.
+    // whether there may be more: a window that read all `fetched` routes, the
+    // ones it then dropped counted, left the routes past it unread, and they
+    // may be routes the list keeps. So `truncated` says the list may have been
+    // cut, and a full window sets it even when every route the list could
+    // show is shown.
     let fetched = limit * ROUTES_PER_ROUTE_SHOWN + 1;
     let manifest = routing_manifest(ctx, fetched)?;
     let route_count = ctx.store.count_nodes_of_kind(NodeKind::Route)?;

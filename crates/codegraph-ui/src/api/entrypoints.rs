@@ -124,8 +124,12 @@ pub fn build(ctx: &Ctx<'_>, query: &Query) -> ApiResult<Value> {
 fn route_entries(ctx: &Ctx<'_>, limit: i64) -> ApiResult<Value> {
     let manifest = build_routes(ctx, limit)?;
     // `shown` counts the rows; `truncated` is the manifest's own verdict on
-    // whether the window cut anything, more trustworthy than comparing against
-    // `routeCount` (which also counts URLs whose handler never resolved).
+    // whether the list may have been cut (more routes than the limit after
+    // the drop, or a full window, past which nothing was read), more
+    // trustworthy than comparing against `routeCount`, which also counts URLs
+    // whose handler never resolved and the routes the list drops (test and
+    // generated handlers). When it is set, the total is `routeCount`, and at
+    // least one more than shown.
     let total = if manifest.truncated {
         (manifest.shown as i64 + 1).max(manifest.route_count) as usize
     } else {

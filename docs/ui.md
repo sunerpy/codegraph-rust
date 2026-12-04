@@ -247,8 +247,12 @@ file's handler, or an inline handler written in a test) still takes a place in
 the window, so a full window that is mostly such routes lists fewer than
 `limit` routes, or none, and says `truncated`; with fewer than three
 production rows left in it, the answer is `routed: false` instead. `truncated`
-says the list was cut: more than `limit` routes remained after the drop, or
-the window came back full, its dropped routes counted.
+says the list may have been cut: more than `limit` routes remained after the
+drop, or the window came back full, its dropped routes counted, and the routes
+past it went unread, whether or not they would have been dropped. So a full
+window says `truncated` even when every route the list could show is shown.
+Entry points then gives as its total the index's route count, which also
+counts the routes the list drops, and at least one more than it shows.
 
 The detected frameworks, in `/api/stats` and the entry points, come from the
 project's manifests, such as `package.json`, read under the project's
@@ -355,10 +359,13 @@ Rust graph holds different facts, the viewer shows what this index holds:
   trails it lists, so a new trail whose name slugs the same writes over such a
   file.
 - The routes list counts its window before it drops test and generated
-  handlers, so a full window says `truncated` whatever it dropped. Upstream
-  (`33dc2ae7`) counts the routes left after the drop, so a full window that
-  dropped some reads as not full, and the list can read as whole while routes
-  past it went unread. The window breaks a tie of file and line by node id,
+  handlers, so a full window says `truncated` whatever it dropped, unless
+  fewer than three production rows are left in it, which answers
+  `routed: false`. Upstream (`33dc2ae7`) counts the routes left after the
+  drop, so a full window that dropped some reads as not full, and the list can
+  read as whole while routes past it went unread. Where every route past it
+  would have been dropped too, upstream's list rightly reads as whole and this
+  one says `truncated`. The window breaks a tie of file and line by node id,
   where upstream leaves the order of such routes to SQLite.
 - The project-root check is the one every entry point shares, and it refuses
   more than upstream's `validateProjectPath` (`v1.6.4`): `.kube`, `.docker`,
