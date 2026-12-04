@@ -590,6 +590,7 @@ mod tests {
             // An inverted range still leaves the literal reading alone.
             ("d/x[!z-a]y", "d/x[!z-a]y", true),
             ("d/x[!z-a]y", "d/xby", false),
+            ("d/x[!z-a]y", "d/x1y", false),
             // A class read as written holds an escape's braces as members:
             // their `]` closes nothing.
             (r"src/[x\u{000A}].ts", "src/\n.ts", true),
