@@ -581,3 +581,64 @@ fn a_changed_file_is_named_escaped() {
         text.what
     );
 }
+
+/// The size and the millisecond mtime decide first, as they do for `sync`: a
+/// file edited in place to the same size, with its mtime put back, reads as
+/// the indexed one without a read.
+#[test]
+fn a_file_with_its_indexed_size_and_mtime_is_taken_as_indexed() {
+    let project = Project::upstream();
+    let direct = project.path("src/direct.ts");
+    let indexed = fs::metadata(&direct).unwrap().modified().unwrap();
+    let edited = DIRECT.replace("function main()", "function mian()");
+    assert_eq!(edited.len(), DIRECT.len());
+    fs::write(&direct, edited).unwrap();
+    File::options()
+        .write(true)
+        .open(&direct)
+        .and_then(|file| file.set_modified(indexed))
+        .expect("put the mtime of src/direct.ts back");
+    let text = project.ask("callers", "plainHelper", false);
+    assert!(
+        !text.stderr.contains(CHANGED_ON_DISK),
+        "{}: {}",
+        text.what,
+        text.stderr
+    );
+    let json = project.ask("callers", "plainHelper", true);
+    assert!(
+        !json.stderr.contains(CHANGED_ON_DISK),
+        "{}: {}",
+        json.what,
+        json.stderr
+    );
+    assert_none_marked(&json.what, &json.json());
+}
+
+/// A file that now leads out of the project through a link is never read,
+/// and, as in the MCP tools, it is not counted.
+#[cfg(unix)]
+#[test]
+fn a_file_that_now_links_out_of_the_project_is_not_flagged() {
+    let project = Project::upstream();
+    let outside = project.base.join("outside.ts");
+    fs::write(&outside, format!("// a\n// b\n// c\n{DIRECT}")).unwrap();
+    let direct = project.path("src/direct.ts");
+    fs::remove_file(&direct).unwrap();
+    std::os::unix::fs::symlink(&outside, &direct).unwrap();
+    let text = project.ask("callers", "plainHelper", false);
+    assert!(
+        !text.stderr.contains(CHANGED_ON_DISK),
+        "{}: {}",
+        text.what,
+        text.stderr
+    );
+    let json = project.ask("callers", "plainHelper", true);
+    assert!(
+        !json.stderr.contains(CHANGED_ON_DISK),
+        "{}: {}",
+        json.what,
+        json.stderr
+    );
+    assert_none_marked(&json.what, &json.json());
+}
