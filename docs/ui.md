@@ -79,11 +79,15 @@ name may be the entry `<id>.json` names, which a new trail saved at that id
 would replace. A volume that compares names by other rules may take a name none
 of the readings matches for `<id>.json`. If the trails directory exists but
 cannot be listed, a save that is not under a listed trail's name is refused
-before it writes anything. A hop is stored by what it is (qualified name, kind,
-file) with its node id only as a fast path, and every hop is re-resolved when
-the list is read: `ok`, `moved`, `ambiguous` (a labelled best guess) or
-`missing`. `--read-only` refuses saving and deleting with HTTP 403 and still
-lists what is there.
+before it writes anything. The viewer's save form and the toast after a save
+judge from the trails in the list whether a save replaces one, so a save that
+replaces a trail of its name past the 200 is offered as Save, with no warning
+that it replaces a trail, and the toast says Trail saved, while the answer's
+`replaced` is true. A hop is stored by what it is (qualified name, kind, file)
+with its node id only as a fast path, and every hop is re-resolved when the list
+is read: `ok`, `moved`, `ambiguous` (a labelled best guess) or `missing`.
+`--read-only` refuses saving and deleting with HTTP 403 and still lists what is
+there.
 
 ## Boundary
 
