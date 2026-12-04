@@ -1616,7 +1616,11 @@ has started. A directory that arrives holding a link still schedules a full
 reconcile, which finds the files in it. An edit to a file that a file symlink
 points at also re-indexes the symlink. One exception is not watched: a file
 symlink whose target lies outside every indexed directory. Edits to that target
-are picked up by the next full `sync`.
+are picked up by the next full `sync`. A change to the permissions or the name
+of a directory above a linked directory outside the project, which no watch
+covers, also waits for the next full `sync`: until then, the index keeps the
+files behind a link that the change leaves unfollowable, as when the directory
+above the link's target loses its search bit or is renamed.
 
 On macOS a followed directory link that leads out of the project needs an
 FSEvents stream root of its own, as the project root does, and the FSEvents
@@ -2058,10 +2062,11 @@ is indexed like any other instead of failing the run.
 ### Source files the index cannot read
 
 A source file that is there but cannot be read, for example because its
-permissions or a directory on its path refuse the read, does not stop the run.
-`init`, `index` and `sync` record the file without its content, index the rest
-of the project and exit 0. The file has no symbols and the one error
-`read failed: <kind>`, the error's kind as Rust names it, such as
+permissions refuse the read or a directory on its path lost its search bit,
+does not stop the run. `init`, `index` and `sync` record the file without its
+content, index the rest of the project and exit 0, unless they come to a
+directory they cannot list (see below). The file has no symbols and the one
+error `read failed: <kind>`, the error's kind as Rust names it, such as
 `PermissionDenied`; [`data-model.md`](data-model.md#files) describes its row.
 Rust names no kind for some failures, such as an I/O error (`EIO`) on Linux or
 a sharing or lock violation on Windows, and they are recorded as
@@ -2129,6 +2134,15 @@ lookup of every entry in it, but still lists them with their types, which
 indexing goes by, and so does a `sync` whose stat of a stored path in such a
 directory is refused: a regular file listed there keeps an error row, while a
 link, a FIFO or a name the directory no longer lists gets no row.
+
+A directory that cannot be listed does stop the run: `init`, `index` and `sync`
+exit 1 with `Error: read dir <directory>: Permission denied (os error 13)`. Such
+a directory lacks read permission, as with mode 0000 or 0100, or sits inside a
+directory that lost its search bit, such as one with mode 0644, because that
+directory refuses the lookup needed to open it. So the source files of a
+directory that lost only its search bit get the error row as long as it holds
+no subdirectory that indexing descends into. A link to a directory that cannot
+be listed does not stop the run: indexing skips the link, as described above.
 
 ### An index whose last build did not finish
 
