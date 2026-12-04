@@ -1238,6 +1238,22 @@ mod tests {
         }
     }
 
+    /// The capital sharp s (U+1E9E) lowercases to `ß` and capitalises to
+    /// itself, so the name read lowercased, or uppercased and then
+    /// lowercased, still holds a `ß`; only `ß` capitalises to `SS`. A volume
+    /// that compares names by their folded case (APFS) takes `ẞ` for `ss`, so
+    /// a name with it holds the id spelled with `ss` too, though it is never
+    /// exact.
+    #[test]
+    fn a_capital_sharp_s_holds_the_id_spelled_with_ss() {
+        for (name, id) in [("se\u{1e9e}ion.json", "session"), ("\u{1e9e}.json", "ss")] {
+            assert!(is_trail_id(id), "{id}");
+            let ids = trail_ids_of([Ok(OsString::from(name))]).unwrap();
+            assert_eq!(sorted(&ids.held), [id], "{name}");
+            assert!(ids.exact.is_empty(), "{name}");
+        }
+    }
+
     /// An entry the directory listing could not read fails the ids: which
     /// ids are free is then unknown.
     #[test]
