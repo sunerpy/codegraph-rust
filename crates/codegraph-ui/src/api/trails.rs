@@ -463,19 +463,20 @@ pub fn delete_stored_trail(ctx: &Ctx<'_>, id: &str) -> ApiResult<bool> {
 struct TrailFileIds {
     /// Those of entries named exactly `<id>.json`, the names the list reads.
     exact: HashSet<String>,
-    /// Those and the ids of names that differ from `<id>.json` only in case
-    /// (`Tour.json`, `tour.JSON`), which a volume that ignores case (macOS's
-    /// and Windows's by default) makes the entry `<id>.json` names.
+    /// Those and the ids of names that are `<id>.json` once lowercased, or
+    /// once uppercased and then lowercased (`Tour.json`, `tour.JSON`), which
+    /// a volume that ignores case (macOS's and Windows's by default) may make
+    /// the entry `<id>.json` names.
     held: HashSet<String>,
 }
 
 /// The ids the entries of the trails directory hold: an entry whose name,
-/// lowercased, is `<id>.json` holds that id, whether or not it reads as a
-/// trail (another format version, a file that does not parse, a link, a
-/// name in another case) and past the list's [`MAX_TRAILS`] too. A missing
-/// directory holds none. One that cannot be listed, or an entry in it that
-/// cannot be read, fails the save before it writes anything: which ids are
-/// free is then unknown.
+/// lowercased, or uppercased and then lowercased, is `<id>.json` holds that
+/// id, whether or not it reads as a trail (another format version, a file
+/// that does not parse, a link, a name in another case) and past the list's
+/// [`MAX_TRAILS`] too. A missing directory holds none. One that cannot be
+/// listed, or an entry in it that cannot be read, fails the save before it
+/// writes anything: which ids are free is then unknown.
 fn trail_file_ids(ctx: &Ctx<'_>) -> ApiResult<TrailFileIds> {
     let dir = trails_directory(ctx)?;
     let entries = match std::fs::read_dir(&dir) {
@@ -494,6 +495,12 @@ fn trail_file_ids(ctx: &Ctx<'_>) -> ApiResult<TrailFileIds> {
 fn trail_ids_of(
     names: impl IntoIterator<Item = std::io::Result<OsString>>,
 ) -> std::io::Result<TrailFileIds> {
+    let id_of = |folded: &str| {
+        folded
+            .strip_suffix(".json")
+            .filter(|id| is_trail_id(id))
+            .map(str::to_string)
+    };
     let mut ids = TrailFileIds::default();
     for name in names {
         let name = name?;
@@ -501,13 +508,19 @@ fn trail_ids_of(
             continue;
         };
         let lower = name.to_lowercase();
-        let Some(id) = lower.strip_suffix(".json").filter(|id| is_trail_id(id)) else {
-            continue;
-        };
-        if lower == name {
-            ids.exact.insert(id.to_string());
+        if let Some(id) = id_of(&lower) {
+            if lower == name {
+                ids.exact.insert(id.clone());
+            }
+            ids.held.insert(id);
         }
-        ids.held.insert(id.to_string());
+        // Uppercased first as well: a letter that lowercases to itself can
+        // capitalise to an ASCII one (the long s to `S`), and a volume that
+        // compares names by their capitals or by their folded case takes the
+        // two names for one.
+        if let Some(id) = id_of(&name.to_uppercase().to_lowercase()) {
+            ids.held.insert(id);
+        }
     }
     Ok(ids)
 }
