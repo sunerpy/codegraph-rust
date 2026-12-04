@@ -6,6 +6,7 @@ pub mod deprioritize;
 pub mod display;
 pub mod errors;
 pub mod file_class;
+pub mod freshness;
 pub mod generated_header;
 pub mod index_paths;
 pub mod logger;

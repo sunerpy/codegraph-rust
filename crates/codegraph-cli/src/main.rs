@@ -38,6 +38,7 @@ use codegraph_store::queries::SearchResult;
 use codegraph_store::{CorruptReason, ExtractionStatus, IndexLease, SlotOutcome, Store};
 use diagnostics::{DiagnosticArgs, DiagnosticRun, IndexTracker};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use line_drift::ChangedOnDisk;
 use serde::Serialize;
 use serde_json::json;
 use time::OffsetDateTime;
@@ -47,6 +48,7 @@ mod affected_filter;
 mod auto_init;
 mod diagnostics;
 mod installer;
+mod line_drift;
 #[cfg(unix)]
 mod sigpipe;
 mod structural_gate;
@@ -6594,13 +6596,17 @@ fn cmd_callers(
         Related::Callers,
         file.as_deref(),
     )?;
+    let changed = ChangedOnDisk::check(&store, &project, related_report_files(&report))?;
+    changed.warn();
     let godot = godot_honesty_for_symbol(&store, &project, &symbol)?;
     if json_output {
         let targets = report
             .definitions
             .iter()
             .flat_map(|definition| definition.roots.iter())
-            .map(|node| definition_json(std::slice::from_ref(node))["definition"].clone())
+            .map(|node| {
+                changed.marked(definition_json(std::slice::from_ref(node))["definition"].clone())
+            })
             .collect::<Vec<_>>();
         print_json_pretty(&json!({
             "symbol": symbol,
@@ -6610,8 +6616,8 @@ fn cmd_callers(
             "file": file,
             "filteredOut": report.filtered_out,
             "note": report.note,
-            "definitions": related_definitions_json(&report, Related::Callers),
-            "callers": related_union_json(&report, Related::Callers),
+            "definitions": related_definitions_json(&report, Related::Callers, &changed),
+            "callers": related_union_json(&report, Related::Callers, &changed),
             "total": report.total,
             "limit": report.limit,
             "truncated": report.total > report.limit,
@@ -6645,12 +6651,16 @@ fn cmd_callees(
         Related::Callees,
         file.as_deref(),
     )?;
+    let changed = ChangedOnDisk::check(&store, &project, related_report_files(&report))?;
+    changed.warn();
     if json_output {
         let targets = report
             .definitions
             .iter()
             .flat_map(|definition| definition.roots.iter())
-            .map(|node| definition_json(std::slice::from_ref(node))["definition"].clone())
+            .map(|node| {
+                changed.marked(definition_json(std::slice::from_ref(node))["definition"].clone())
+            })
             .collect::<Vec<_>>();
         print_json_pretty(&json!({
             "symbol": symbol,
@@ -6660,8 +6670,8 @@ fn cmd_callees(
             "file": file,
             "filteredOut": report.filtered_out,
             "note": report.note,
-            "definitions": related_definitions_json(&report, Related::Callees),
-            "callees": related_union_json(&report, Related::Callees),
+            "definitions": related_definitions_json(&report, Related::Callees, &changed),
+            "callees": related_union_json(&report, Related::Callees, &changed),
             "total": report.total,
             "limit": report.limit,
             "truncated": report.total > report.limit,
@@ -6755,17 +6765,26 @@ fn cmd_impact(
         }
         resource_referrers.extend(definition.resource_referrers.iter().cloned());
     }
+    let changed = ChangedOnDisk::check(
+        &store,
+        &project,
+        impact_report_files(&definitions, &affected),
+    )?;
+    changed.warn();
     let godot = godot_honesty_for_symbol(&store, &project, &symbol)?;
     if json_output {
         let targets = definitions
             .iter()
             .flat_map(|definition| definition.roots.iter())
-            .map(|node| definition_json(std::slice::from_ref(node))["definition"].clone())
+            .map(|node| {
+                changed.marked(definition_json(std::slice::from_ref(node))["definition"].clone())
+            })
             .collect::<Vec<_>>();
         let definition_json = definitions
             .iter()
             .map(|definition| {
                 let mut value = crate::definition_json(&definition.roots);
+                changed.mark(&mut value["definition"]);
                 let object = value.as_object_mut().expect("definition JSON is object");
                 object.insert("nodeCount".to_string(), json!(definition.affected.len()));
                 object.insert(
@@ -6792,7 +6811,7 @@ fn cmd_impact(
                                         .expect("affected node summary is object")
                                         .insert("id".to_string(), json!(id));
                                 }
-                                value
+                                changed.marked(value)
                             })
                             .collect(),
                     ),
@@ -6802,6 +6821,13 @@ fn cmd_impact(
                     serde_json::to_value(&definition.edges).expect("impact edges serialize"),
                 );
                 value
+            })
+            .collect::<Vec<_>>();
+        let affected_json = affected
+            .iter()
+            .map(|node| {
+                changed
+                    .marked(serde_json::to_value(node).expect("affected node summary serializes"))
             })
             .collect::<Vec<_>>();
         print_json_pretty(&json!({
@@ -6817,7 +6843,7 @@ fn cmd_impact(
             "nodeCount": affected.len(),
             "edgeCount": union_edges.len() + resource_referrers.len(),
             "resourceEdgeCount": resource_referrers.len(),
-            "affected": affected,
+            "affected": affected_json,
             "godotDynamic": godot.as_json(),
         }))?;
     } else {
@@ -9291,7 +9317,11 @@ fn definition_json(roots: &[Node]) -> serde_json::Value {
     })
 }
 
-fn related_definitions_json(report: &RelatedReport, related: Related) -> Vec<serde_json::Value> {
+fn related_definitions_json(
+    report: &RelatedReport,
+    related: Related,
+    changed: &ChangedOnDisk,
+) -> Vec<serde_json::Value> {
     report
         .definitions
         .iter()
@@ -9314,6 +9344,7 @@ fn related_definitions_json(report: &RelatedReport, related: Related) -> Vec<ser
                 })
                 .collect::<Vec<_>>();
             let mut value = definition_json(&definition.roots);
+            changed.mark(&mut value["definition"]);
             let object = value.as_object_mut().expect("definition JSON is object");
             let key = match related {
                 Related::Callers => "callers",
@@ -9333,7 +9364,7 @@ fn related_definitions_json(report: &RelatedReport, related: Related) -> Vec<ser
                                 "relationships".to_string(),
                                 json!(relationships(node, &definition.edges, related)),
                             );
-                            value
+                            changed.marked(value)
                         })
                         .collect(),
                 ),
@@ -9378,7 +9409,11 @@ fn relationships(node: &Node, edges: &[Edge], related: Related) -> Vec<&'static 
 
 /// The legacy union list with each node's relationships across every
 /// definition.
-fn related_union_json(report: &RelatedReport, related: Related) -> Vec<serde_json::Value> {
+fn related_union_json(
+    report: &RelatedReport,
+    related: Related,
+    changed: &ChangedOnDisk,
+) -> Vec<serde_json::Value> {
     let edges = report
         .definitions
         .iter()
@@ -9397,9 +9432,46 @@ fn related_union_json(report: &RelatedReport, related: Related) -> Vec<serde_jso
                     "relationships".to_string(),
                     json!(relationships(node, &edges, related)),
                 );
-            value
+            changed.marked(value)
         })
         .collect()
+}
+
+/// The stored paths whose lines a `callers` or `callees` answer prints: every
+/// definition's roots, the rows each definition shows, and the union's rows.
+fn related_report_files(report: &RelatedReport) -> impl Iterator<Item = &str> {
+    let roots = report
+        .definitions
+        .iter()
+        .flat_map(|definition| &definition.roots);
+    let shown = report
+        .definitions
+        .iter()
+        .flat_map(|definition| definition.nodes.iter().take(report.limit));
+    roots
+        .chain(shown)
+        .chain(&report.union)
+        .map(|node| node.file_path.as_str())
+}
+
+/// The stored paths whose lines an `impact` answer prints: every definition's
+/// roots and affected rows, and the union's rows.
+fn impact_report_files<'a>(
+    definitions: &'a [ImpactDefinitionReport],
+    affected: &'a [NodeSummary],
+) -> impl Iterator<Item = &'a str> {
+    let roots = definitions
+        .iter()
+        .flat_map(|definition| definition.roots.iter().map(|node| node.file_path.as_str()));
+    let rows = definitions.iter().flat_map(|definition| {
+        definition
+            .affected
+            .iter()
+            .map(|node| node.file_path.as_str())
+    });
+    roots
+        .chain(rows)
+        .chain(affected.iter().map(|node| node.file_path.as_str()))
 }
 
 /// Collected Godot honesty signals for the matched symbols of one query: the

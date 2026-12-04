@@ -11,13 +11,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
 use codegraph_core::display::{escape_name, node_name, node_qualified_name, path_readings};
 use codegraph_core::file_class::{is_generated_file, is_test_file};
-use codegraph_core::node_id::hash_content;
 use codegraph_core::types::{Edge, EdgeKind, FileRecord, Node, NodeKind};
 use codegraph_graph::branch_guards::{guard_label, guards_at, supports_branch_guards};
 use codegraph_graph::graph::{GodotReach, GraphTraverser, NodeEdge, group_definitions};
@@ -278,11 +277,9 @@ impl CodeGraphEngine {
                     Ok(Some(file)) => Some(file),
                     Ok(None) | Err(_) => None,
                 };
-                let stat_matches = stored.as_ref().is_some_and(|file| {
-                    file.size == metadata.len() as i64
-                        && metadata_modified_millis(&metadata)
-                            .is_some_and(|mtime| file.modified_at == mtime)
-                });
+                let stat_matches = stored
+                    .as_ref()
+                    .is_some_and(|file| codegraph_core::freshness::stat_matches(file, &metadata));
                 match codegraph_core::source_file::read_source_file(
                     &abs,
                     file_path,
@@ -290,10 +287,8 @@ impl CodeGraphEngine {
                 ) {
                     Ok((_, source)) => {
                         let freshness = if stat_matches
-                            || source.hash_input().is_some_and(|input| {
-                                stored
-                                    .as_ref()
-                                    .is_some_and(|file| file.content_hash == hash_content(&input))
+                            || stored.as_ref().is_some_and(|file| {
+                                codegraph_core::freshness::source_matches(file, &source)
                             }) {
                             SourceFreshness::ProvenFresh
                         } else {
@@ -5037,15 +5032,6 @@ fn canonical_root(root: &Path) -> PathBuf {
     fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
-fn metadata_modified_millis(metadata: &fs::Metadata) -> Option<i64> {
-    metadata
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_millis() as i64)
-}
-
 #[derive(Clone, Copy)]
 enum CallDir {
     Callers,
@@ -9525,8 +9511,9 @@ mod tests {
         let metadata = std::fs::metadata(engine.project_root.join(file)).unwrap();
         let mut stored = engine.store.file_by_path(file).unwrap().unwrap();
         stored.modified_at += 1;
-        stored.content_hash =
-            hash_content(&codegraph_core::source_file::oversize_stamp(metadata.len()));
+        stored.content_hash = codegraph_core::node_id::hash_content(
+            &codegraph_core::source_file::oversize_stamp(metadata.len()),
+        );
         put_file(&engine, &stored);
         Arc::get_mut(&mut engine.config)
             .unwrap()
@@ -16567,7 +16554,7 @@ mod tests {
             file.modified_at = metadata
                 .modified()
                 .unwrap()
-                .duration_since(UNIX_EPOCH)
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as i64;
             put_file(engine, &file);
