@@ -1,0 +1,244 @@
+//! The glob of `affected --filter`, which names the files that count as tests
+//! (upstream `60b0d7a9`, #3029).
+//!
+//! It is matched against the whole stored path, which always uses `/`:
+//!
+//! - A pattern without a `/` (`*_test.go`, `test_*.py`) matches the file name
+//!   at any depth.
+//! - One with a `/` (`e2e/*.spec.ts`, `tests/**/*.py`) matches from any folder
+//!   boundary, as if it began with `**/`: `e2e/*.spec.ts` matches
+//!   `apps/web/e2e/login.spec.ts` and not `xe2e/login.spec.ts`.
+//! - A leading `/` or `./` anchors it at the project root.
+//! - A trailing `/` (`tests/`) takes everything under that folder.
+//!
+//! `*` and `?` stay inside one folder, `**` crosses any number of folders, none
+//! included, and a name that starts with a dot is matched like any other. A
+//! `\` reads as `/`, the Windows separator, so `tests\*.py` is `tests/*.py` on
+//! every platform: a stored path never holds a `\`, and the glob has no escape
+//! character (`[*]` matches a literal `*`). A `[` that no `]` closes is
+//! literal.
+//!
+//! The filter is read the way every path argument is ([`path_readings`]): with
+//! its escapes of control characters decoded, and, when it holds any, also as
+//! written, where each escape's `\` is a separator and its braces are literal,
+//! so `src/a\u{000A}b.ts` also reads `src/a/u{000A}b.ts`. A file counts as a
+//! test when any reading matches it.
+
+use std::borrow::Cow;
+
+use anyhow::{Result, anyhow};
+use codegraph_core::display::{escape_name, path_readings, unescape_name};
+use globset::{GlobBuilder, GlobMatcher};
+
+/// The length of an escape of a control character, `\u{XXXX}`.
+const ESCAPE_LEN: usize = 8;
+
+/// A compiled `--filter`.
+pub(crate) struct AffectedFilter {
+    readings: Vec<Reading>,
+}
+
+/// One reading of the filter, compiled.
+struct Reading {
+    matcher: GlobMatcher,
+    /// The glob holds no `/`, so it is matched against the file name alone.
+    file_name_only: bool,
+}
+
+impl AffectedFilter {
+    /// Compile `filter`. A glob that does not parse is an error that names it.
+    pub(crate) fn parse(filter: &str) -> Result<Self> {
+        let readings = path_readings(filter)
+            .map(|reading| Reading::parse(&reading))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                anyhow!(
+                    "invalid --filter glob \"{}\": {}",
+                    escape_name(filter),
+                    error.kind()
+                )
+            })?;
+        Ok(Self { readings })
+    }
+
+    /// Whether the stored path `file` counts as a test.
+    pub(crate) fn matches(&self, file: &str) -> bool {
+        self.readings.iter().any(|reading| reading.matches(file))
+    }
+}
+
+impl Reading {
+    fn parse(reading: &str) -> Result<Self, globset::Error> {
+        let mut glob = separators_as_slashes(reading);
+        if glob.ends_with('/') {
+            glob.push_str("**");
+        }
+        let file_name_only = !glob.contains('/');
+        if !file_name_only {
+            glob = match glob.strip_prefix("./").or_else(|| glob.strip_prefix('/')) {
+                Some(rooted) => rooted.trim_start_matches('/').to_string(),
+                None if glob.starts_with("**/") => glob,
+                None => format!("**/{glob}"),
+            };
+        }
+        let matcher = GlobBuilder::new(&glob)
+            .literal_separator(true)
+            .backslash_escape(false)
+            .allow_unclosed_class(true)
+            .build()?
+            .compile_matcher();
+        Ok(Self {
+            matcher,
+            file_name_only,
+        })
+    }
+
+    fn matches(&self, file: &str) -> bool {
+        if self.file_name_only {
+            self.matcher
+                .is_match(file.rsplit('/').next().unwrap_or(file))
+        } else {
+            self.matcher.is_match(file)
+        }
+    }
+}
+
+/// `reading` with each `\` read as `/`. An escape of a control character left
+/// in a reading taken as written ([`escape_name`]) spells the name segment
+/// `u{XXXX}`, so it becomes `/u[{]XXXX[}]`, whose braces are not a group of
+/// alternatives.
+fn separators_as_slashes(reading: &str) -> String {
+    let mut glob = String::with_capacity(reading.len());
+    let mut rest = reading;
+    while let Some(at) = rest.find('\\') {
+        glob.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let escape = rest
+            .get(..ESCAPE_LEN)
+            .filter(|candidate| matches!(unescape_name(candidate), Cow::Owned(_)));
+        if let Some(escape) = escape {
+            glob.push_str("/u[{]");
+            glob.push_str(&escape[3..7]);
+            glob.push_str("[}]");
+            rest = &rest[ESCAPE_LEN..];
+        } else {
+            glob.push('/');
+            rest = &rest[1..];
+        }
+    }
+    glob.push_str(rest);
+    glob
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matches(filter: &str, file: &str) -> bool {
+        AffectedFilter::parse(filter)
+            .unwrap_or_else(|error| panic!("{filter}: {error}"))
+            .matches(file)
+    }
+
+    #[test]
+    fn a_pattern_without_a_slash_matches_the_file_name_at_any_depth() {
+        assert!(matches("test_*.py", "test_a.py"));
+        assert!(matches("test_*.py", "tests/unit/test_a.py"));
+        assert!(!matches("test_*.py", "tests/unit/a_test.py"));
+        // The whole name: no `.bak` file, nor a name the glob only starts.
+        assert!(!matches("*.py", "tests/a.py.bak"));
+        assert!(matches("*.py", "tests/.hidden.py"));
+    }
+
+    #[test]
+    fn a_slash_pattern_matches_from_any_folder_boundary() {
+        assert!(matches("e2e/*.spec.ts", "e2e/login.spec.ts"));
+        assert!(matches("e2e/*.spec.ts", "apps/web/e2e/login.spec.ts"));
+        assert!(!matches("e2e/*.spec.ts", "xe2e/login.spec.ts"));
+        assert!(!matches("e2e/*.spec.ts", "e2e/flows/login.spec.ts"));
+        assert!(matches("**/e2e/*.spec.ts", "apps/e2e/login.spec.ts"));
+    }
+
+    #[test]
+    fn double_star_crosses_folders_and_matches_none() {
+        assert!(matches("tests/**/*.py", "tests/a.py"));
+        assert!(matches("tests/**/*.py", "tests/unit/deep/a.py"));
+        assert!(matches("tests/**/*.py", "other/tests/a.py"));
+        assert!(!matches("tests/*.py", "tests/unit/a.py"));
+    }
+
+    #[test]
+    fn a_leading_slash_or_dot_slash_anchors_at_the_root() {
+        for filter in [
+            "/tests/*.py",
+            "./tests/*.py",
+            ".//tests/*.py",
+            "//tests/*.py",
+        ] {
+            assert!(matches(filter, "tests/a.py"), "{filter}");
+            assert!(!matches(filter, "other/tests/a.py"), "{filter}");
+        }
+        assert!(matches("/tests/**/*.py", "tests/unit/a.py"));
+    }
+
+    #[test]
+    fn a_trailing_slash_takes_the_whole_folder() {
+        assert!(matches("tests/", "tests/a.py"));
+        assert!(matches("tests/", "other/tests/unit/a.py"));
+        assert!(!matches("tests/", "tests.py"));
+        assert!(!matches("tests/", "contests/a.py"));
+        assert!(matches("/tests/", "tests/unit/a.py"));
+        assert!(!matches("/tests/", "other/tests/a.py"));
+    }
+
+    #[test]
+    fn a_backslash_reads_as_a_slash() {
+        assert!(matches(r"tests\*.py", "other/tests/a.py"));
+        assert!(!matches(r"tests\*.py", "tests/unit/a.py"));
+        assert!(matches(r".\tests\*.py", "tests/a.py"));
+        assert!(!matches(r".\tests\*.py", "other/tests/a.py"));
+        assert!(matches(r"tests\", "tests/unit/a.py"));
+        // No escape character: a class matches a literal metacharacter.
+        assert!(matches("a[*].py", "a*.py"));
+        assert!(!matches("a[*].py", "ab.py"));
+    }
+
+    #[test]
+    fn an_unclosed_bracket_is_literal() {
+        assert!(matches("src/c\u{1b}[2Jd.ts", "src/c\u{1b}[2Jd.ts"));
+        assert!(matches("[draft", "notes/[draft"));
+    }
+
+    #[test]
+    fn an_escaped_control_character_reads_both_ways() {
+        let filter = r"src/a\u{000A}b.ts";
+        assert!(matches(filter, "src/a\nb.ts"));
+        assert!(matches(filter, "src/a/u{000A}b.ts"));
+        assert!(!matches(filter, "src/a/u000Ab.ts"));
+        // An escape of a character text output does not escape is no escape.
+        assert!(matches(r"src/a\u{0041}b.ts", "src/a/u0041b.ts"));
+    }
+
+    #[test]
+    fn a_glob_that_does_not_parse_names_itself() {
+        for filter in ["tests/{a,b", "tests/a}", "tests/[z-a].py"] {
+            let error = AffectedFilter::parse(filter)
+                .err()
+                .unwrap_or_else(|| panic!("{filter} parsed"));
+            let message = error.to_string();
+            assert!(
+                message.starts_with(&format!("invalid --filter glob \"{filter}\": ")),
+                "{message}"
+            );
+        }
+        let error = AffectedFilter::parse("a\u{1b}{b")
+            .err()
+            .expect("unclosed group");
+        assert!(
+            error
+                .to_string()
+                .starts_with("invalid --filter glob \"a\\u{001B}{b\": "),
+            "{error}"
+        );
+    }
+}

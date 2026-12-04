@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use affected_filter::AffectedFilter;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -42,6 +43,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+mod affected_filter;
 mod auto_init;
 mod diagnostics;
 mod installer;
@@ -476,7 +478,11 @@ enum Command {
         path: Option<PathBuf>,
         #[arg(short, long, default_value_t = 5)]
         depth: usize,
-        /// glob used to classify affectedTests; does NOT filter affectedFiles. Example: tests/*
+        /// Glob for the files that count as tests (affectedTests; it does NOT
+        /// filter affectedFiles), matched against the whole path: `*_test.go`
+        /// matches the file name at any depth, `e2e/*.spec.ts` that folder at
+        /// any depth, `/tests/**/*.py` from the project root only, and
+        /// `tests/` everything under the folder.
         #[arg(short, long, value_name = "GLOB")]
         filter: Option<String>,
     },
@@ -6988,6 +6994,8 @@ fn cmd_affected(
     depth: usize,
     filter: Option<String>,
 ) -> Result<()> {
+    // A glob that does not parse stops the command before the project is read.
+    let filter = filter.as_deref().map(AffectedFilter::parse).transpose()?;
     let project = resolve_required_project(path)?;
     let store = open_store(&project)?;
     if files.is_empty() {
@@ -7004,7 +7012,7 @@ fn cmd_affected(
     let mut affected = HashSet::new();
     let mut traversed = HashSet::new();
     for file in &files {
-        if is_test_file(file, filter.as_deref()) {
+        if is_test_file(file, filter.as_ref()) {
             affected.insert(file.clone());
             continue;
         }
@@ -7023,7 +7031,7 @@ fn cmd_affected(
                     continue;
                 }
                 traversed.insert(dependent.clone());
-                if is_test_file(&dependent, filter.as_deref()) {
+                if is_test_file(&dependent, filter.as_ref()) {
                     affected.insert(dependent);
                 } else {
                     queue.push_back((dependent, current_depth + 1));
@@ -10427,9 +10435,9 @@ fn glob_match_bytes(pattern: &[u8], value: &[u8]) -> bool {
 
 /// An explicit `--filter` glob fully REPLACES the heuristic — a user who names
 /// their test files takes precedence over any pattern table.
-fn is_test_file(file: &str, filter: Option<&str>) -> bool {
+fn is_test_file(file: &str, filter: Option<&AffectedFilter>) -> bool {
     if let Some(filter) = filter {
-        return path_readings(filter).any(|filter| glob_matches(&filter, file));
+        return filter.matches(file);
     }
     codegraph_core::file_class::is_test_file(file)
 }
@@ -11688,8 +11696,9 @@ mod pure_helper_tests {
 
     #[test]
     fn is_test_file_honors_explicit_filter_glob() {
-        assert!(is_test_file("src/a.rs", Some("src/*")));
-        assert!(!is_test_file("lib/a.rs", Some("src/*")));
+        let filter = AffectedFilter::parse("src/*").unwrap();
+        assert!(is_test_file("src/a.rs", Some(&filter)));
+        assert!(!is_test_file("lib/a.rs", Some(&filter)));
     }
 
     #[test]

@@ -30,6 +30,7 @@ codegraph-watch = { path = "../codegraph-watch" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha1_smol = { workspace = true }
+globset = { workspace = true }
 regex = "1.10"
 unicode-normalization = "0.1"
 jsonc-parser = { workspace = true }
