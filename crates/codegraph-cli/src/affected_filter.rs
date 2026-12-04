@@ -556,6 +556,13 @@ mod tests {
         // A name without a `/`, at any depth; `*` and `?` stay wildcards.
         assert!(matches("[draft]*.md", "notes/[draft] one.md"));
         assert!(matches("{id}?.ts", "src/{id}1.ts"));
+        // A glob with a `/` read literally matches from any folder boundary
+        // too, not only from the root.
+        assert!(matches("routes/{id}/x.ts", "apps/web/src/routes/{id}/x.ts"));
+        assert!(matches(
+            "routes/[slug]/*.ts",
+            "apps/web/src/routes/[slug]/x.ts"
+        ));
         // A `]` alone.
         assert!(matches("src/a]b.ts", "src/a]b.ts"));
     }

@@ -465,6 +465,17 @@ fn brackets_and_braces_also_match_themselves() {
             filter: "src/routes/[slug]/",
             tests: SLUG,
         },
+        // From a folder boundary below the root, as every glob with a `/`.
+        Case {
+            changed: price,
+            filter: "routes/[slug]/*.test.ts",
+            tests: SLUG,
+        },
+        Case {
+            changed: price,
+            filter: "routes/{id}/page.test.ts",
+            tests: ID,
+        },
         Case {
             changed: price,
             filter: "src/routes/{id}/*.test.ts",
@@ -681,6 +692,49 @@ fn an_empty_filter_is_no_filter() {
         String::from_utf8_lossy(&unfiltered.stdout),
         "--filter \"\" must answer as no --filter"
     );
+}
+
+/// The filter is used as given. It is not trimmed, so a space at either end
+/// is part of the glob and `" "` is a glob, not an empty filter. Its line
+/// breaks are checked as written: an escape of one decodes after the check,
+/// so an escaped line break at either end names a name that holds one there.
+#[test]
+fn a_filter_is_used_as_given() {
+    let fixture = Fixture::new();
+    fixture.check(&[
+        Case {
+            changed: "math_utils.py",
+            filter: " tests/**",
+            tests: &[],
+        },
+        Case {
+            changed: "math_utils.py",
+            filter: " ",
+            tests: &[],
+        },
+    ]);
+    fixture.check_names(&[
+        Names {
+            filter: " tests/**",
+            names: &[" tests/a.py", "tests/a.py"],
+            tests: &[" tests/a.py"],
+        },
+        Names {
+            filter: " ",
+            names: &[" ", "a.py"],
+            tests: &[" "],
+        },
+        Names {
+            filter: r"\u{000A}lib/a.ts",
+            names: &["\nlib/a.ts", "lib/a.ts"],
+            tests: &["\nlib/a.ts"],
+        },
+        Names {
+            filter: r"tests/\u{000D}",
+            names: &["tests/\r", "tests/a.py"],
+            tests: &["tests/\r"],
+        },
+    ]);
 }
 
 /// A filter that ends with a line break, such as the CR a line read from a
