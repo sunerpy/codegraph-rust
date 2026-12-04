@@ -464,6 +464,64 @@ async fn says_the_list_was_cut_when_routes_it_dropped_filled_its_window() {
     assert!(items["total"].as_u64().unwrap() > 3, "{entry:#}");
 }
 
+/// An Express file with a route `/{prefix}{n}` for each `n`, each bound to
+/// a handler of the same name.
+fn express_routes(prefix: &str, numbers: std::ops::RangeInclusive<usize>) -> String {
+    let routes: String = numbers
+        .map(|n| {
+            format!("function {prefix}{n}(req, res) {{ res.end(); }}\napp.get('/{prefix}{n}', {prefix}{n});\n")
+        })
+        .collect();
+    format!("const app = require('express')();\n{routes}")
+}
+
+/// Three production routes, then nine whose handlers are a test suite's: a
+/// window of 12 routes, one short of the 13 that `limit=3` reads, so no
+/// route went unread and the list is whole. With the case after it, this
+/// pins the window's bound from both sides.
+#[tokio::test]
+async fn says_the_list_is_whole_when_its_window_is_one_route_short_of_full() {
+    let project = Project::indexed(&[
+        ("package.json", r#"{"dependencies":{"express":"^4.0.0"}}"#),
+        ("app/a.js", &express_routes("p", 1..=3)),
+        ("test/routes.test.js", &express_routes("t", 0..=8)),
+    ]);
+    let body = project.viewer().json("/api/routes?limit=3").await;
+    assert_eq!(
+        urls(&body["entries"]),
+        ["GET /p1", "GET /p2", "GET /p3"],
+        "{body:#}"
+    );
+    assert_eq!(body["truncated"], false, "{body:#}");
+}
+
+/// One more test route fills the window of 13: the list then says
+/// `truncated` and Entry points counts the index's 13 routes, although all
+/// three production routes are shown. This is the conservative answer on
+/// purpose: the routes past a full window are not read, so whether one of
+/// them would be kept is not known, and finding out would take another
+/// window.
+#[tokio::test]
+async fn says_the_list_may_be_cut_when_its_window_is_full_after_every_kept_route() {
+    let project = Project::indexed(&[
+        ("package.json", r#"{"dependencies":{"express":"^4.0.0"}}"#),
+        ("app/a.js", &express_routes("p", 1..=3)),
+        ("test/routes.test.js", &express_routes("t", 0..=9)),
+    ]);
+    let viewer = project.viewer();
+    let body = viewer.json("/api/routes?limit=3").await;
+    assert_eq!(
+        urls(&body["entries"]),
+        ["GET /p1", "GET /p2", "GET /p3"],
+        "{body:#}"
+    );
+    assert_eq!(body["truncated"], true, "{body:#}");
+    let entry = viewer.json("/api/entrypoints?routes=3").await;
+    let items = &entry["routes"]["items"];
+    assert_eq!(items["truncated"], true, "{entry:#}");
+    assert_eq!(items["total"], 13, "{entry:#}");
+}
+
 /// The window counts routes, not rows: three routes, one of them an inline
 /// handler with 24 calls, are 26 manifest rows, and with `limit=3` the list
 /// holds all three and is whole.
