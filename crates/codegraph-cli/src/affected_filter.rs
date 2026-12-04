@@ -703,11 +703,10 @@ mod tests {
     }
 
     #[test]
-    fn a_line_break_at_either_end_is_an_error_naming_it() {
+    fn a_line_break_at_the_end_is_an_error_naming_it() {
         for (filter, shown) in [
             ("tests/\r", "tests/\\u{000D}"),
             ("tests/\r\n", "tests/\\u{000D}\\u{000A}"),
-            ("\ntests/", "\\u{000A}tests/"),
             ("a\u{1b}b\n", "a\\u{001B}b\\u{000A}"),
         ] {
             let error = AffectedFilter::parse(filter)
@@ -715,10 +714,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("{filter:?} parsed"));
             let message = error.to_string();
             assert!(
-                message.starts_with(&format!("invalid --filter glob \"{shown}\": ")),
+                message.starts_with(&format!(
+                    "invalid --filter glob \"{shown}\": it ends with a line break (CR or LF), "
+                )),
                 "{message}"
             );
-            assert!(message.contains("line break"), "{message}");
         }
     }
 
@@ -726,6 +726,15 @@ mod tests {
     fn a_line_break_inside_the_glob_is_kept() {
         assert!(matches("src/a\nb.ts", "src/a\nb.ts"));
         assert!(matches("a\r*.ts", "src/a\rb.ts"));
+    }
+
+    /// A stored name can start with a line break, so a glob that does names
+    /// it.
+    #[test]
+    fn a_line_break_at_the_start_is_part_of_the_glob() {
+        assert!(matches("\ntests/", "\ntests/a.py"));
+        assert!(!matches("\ntests/", "tests/a.py"));
+        assert!(matches("\r*.ts", "src/\ra.ts"));
     }
 
     /// About twice as many `?` as one glob compiles to: each is a state of

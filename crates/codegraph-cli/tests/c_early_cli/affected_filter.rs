@@ -683,20 +683,18 @@ fn an_empty_filter_is_no_filter() {
     );
 }
 
-/// A filter that starts or ends with a line break, such as the CR a line read
-/// from a file with CRLF line endings keeps, stops `affected` with an error
-/// that names it, escaped, instead of an answer in which nothing is a test.
-/// The pattern is not trimmed: a line break inside it names one in a stored
-/// name.
+/// A filter that ends with a line break, such as the CR a line read from a
+/// file with CRLF line endings keeps, stops `affected` with an error that
+/// names it, escaped, instead of an answer in which nothing is a test. No
+/// stored name ends with a line break: a file whose name does is never
+/// indexed.
 #[test]
-fn a_filter_that_starts_or_ends_with_a_line_break_is_an_error_naming_it() {
+fn a_filter_that_ends_with_a_line_break_is_an_error_naming_it() {
     let fixture = Fixture::new();
     for (filter, shown) in [
         ("tests/**/*.py\r", "tests/**/*.py\\u{000D}"),
         ("tests/**/*.py\r\n", "tests/**/*.py\\u{000D}\\u{000A}"),
         ("tests/\n", "tests/\\u{000A}"),
-        ("\ntests/", "\\u{000A}tests/"),
-        ("\rtests/", "\\u{000D}tests/"),
     ] {
         let output = fixture.run(&[
             "affected",
@@ -711,11 +709,86 @@ fn a_filter_that_starts_or_ends_with_a_line_break_is_an_error_naming_it() {
         assert!(output.stdout.is_empty(), "{what}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains(&format!("invalid --filter glob \"{shown}\": "))
-                && stderr.contains("line break"),
+            stderr.contains(&format!(
+                "invalid --filter glob \"{shown}\": it ends with a line break (CR or LF), "
+            )),
             "{what}"
         );
     }
+}
+
+/// The pattern is not trimmed, and a line break anywhere but at its end is
+/// part of the glob: a stored name can hold one, and its first folder or a
+/// file at the root can even start with one. A filter that starts with a
+/// line break used to stop `affected` as one that ends with one does; it now
+/// matches the names it spells.
+#[test]
+fn a_filter_that_starts_with_a_line_break_matches_as_given() {
+    Fixture::new().check_names(&[
+        Names {
+            filter: "\ntests/",
+            names: &["\ntests/a.py", "tests/a.py"],
+            tests: &["\ntests/a.py"],
+        },
+        Names {
+            filter: "\rtests/",
+            names: &["\rtests/a.py", "tests/a.py"],
+            tests: &["\rtests/a.py"],
+        },
+        Names {
+            filter: "\ntest_*.py",
+            names: &["test_a.py", "x/\ntest_a.py"],
+            tests: &["x/\ntest_a.py"],
+        },
+    ]);
+}
+
+/// A stored path that starts with a line break, a file at the root or one in
+/// a folder at the root, is its own filter, as every other stored path is.
+#[cfg(unix)]
+#[test]
+fn a_stored_path_that_starts_with_a_line_break_is_its_own_filter() {
+    let test = "import { price } from './lib/price';\ntest('prices', () => price(1));\n";
+    let fixture = Fixture::with_files(vec![
+        (
+            "lib/price.ts",
+            "export function price(n: number): number { return n * 2; }\n".to_string(),
+        ),
+        ("\nedge.test.ts", test.to_string()),
+        ("\rtests/b.test.ts", test.replace("./lib", "../lib")),
+    ]);
+    // Both are indexed, and the default heuristics take them as tests.
+    let unfiltered = fixture.run(&["affected", "lib/price.ts", "-p", &fixture.project]);
+    assert!(unfiltered.status.success(), "{}", describe(&unfiltered));
+    let answer: Value = serde_json::from_slice(&unfiltered.stdout).expect("JSON");
+    assert_eq!(
+        answer["affectedTests"],
+        serde_json::json!(["\nedge.test.ts", "\rtests/b.test.ts"]),
+        "{}",
+        describe(&unfiltered)
+    );
+    fixture.check(&[
+        Case {
+            changed: "lib/price.ts",
+            filter: "\nedge.test.ts",
+            tests: &["\nedge.test.ts"],
+        },
+        Case {
+            changed: "\nedge.test.ts",
+            filter: "\nedge.test.ts",
+            tests: &["\nedge.test.ts"],
+        },
+        Case {
+            changed: "lib/price.ts",
+            filter: "\rtests/b.test.ts",
+            tests: &["\rtests/b.test.ts"],
+        },
+        Case {
+            changed: "lib/price.ts",
+            filter: "\rtests/",
+            tests: &["\rtests/b.test.ts"],
+        },
+    ]);
 }
 
 /// A filter that cannot be used stops `affected` before it reads the project:
