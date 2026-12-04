@@ -654,3 +654,76 @@ async fn a_trail_file_linked_out_of_the_project_is_neither_listed_nor_read() {
         "the linked file was read: {body}"
     );
 }
+
+/* ------------------------------------------------- format and temp files -- */
+
+/// A trail file is read only in the format this build writes (upstream
+/// `a565f215`): one that declares another `version` is skipped and counted,
+/// not guessed at. A trail without a `version` predates the field and reads
+/// as the current format.
+#[tokio::test]
+async fn a_trail_that_declares_another_format_version_is_skipped() {
+    let project = project();
+    let dir = trails_dir(&project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let trail = |version: &str, name: &str| {
+        format!(
+            r#"{{{version}"name":"{name}","hops":[{{"dir":"start","name":"read","qualifiedName":"read","kind":"function","file":"src/cache.ts"}}],"createdAt":"2026-01-01T00:00:00.000Z"}}"#
+        )
+    };
+    std::fs::write(
+        dir.join("current.json"),
+        trail(r#""version":1,"#, "Current"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("unversioned.json"), trail("", "Unversioned")).unwrap();
+    std::fs::write(dir.join("future.json"), trail(r#""version":2,"#, "Future")).unwrap();
+    let body = project.viewer().json("/api/trails").await;
+    let mut ids: Vec<&str> = body["trails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["current", "unversioned"], "{body:#}");
+    assert_eq!(body["skipped"], 1, "{body:#}");
+}
+
+/// The save's temp file is named with a random suffix and created
+/// exclusively, so an entry the repository holds at a name the save could
+/// predict (`<id>.json.<pid>.tmp`, the temp name before) cannot make it fail:
+/// here a directory, which can be neither written nor removed as a file.
+#[tokio::test]
+async fn saves_although_a_directory_holds_the_predictable_temp_file_name() {
+    let project = project();
+    let dir = trails_dir(&project);
+    let planted = dir.join(format!("tour.json.{}.tmp", std::process::id()));
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(planted.join("keep"), "KEEP\n").unwrap();
+    let viewer = project.viewer();
+    let hops = walk(&viewer).await;
+    let reply = save(&viewer, json!({ "name": "Tour", "hops": hops })).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let saved = dir.join("tour.json");
+    assert!(
+        std::fs::symlink_metadata(&saved).unwrap().is_file(),
+        "the saved trail is not a regular file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(planted.join("keep")).unwrap(),
+        "KEEP\n",
+        "the planted directory was touched"
+    );
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    let planted_name = planted.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        left,
+        [planted_name, "tour.json".to_string()],
+        "no temp file is left behind"
+    );
+}

@@ -896,6 +896,28 @@ mod tests {
         assert!(parse_trail("x", "not json").is_none());
     }
 
+    /// Upstream `a565f215`: a declared format version other than the one
+    /// this build writes is not guessed at; no `version` at all is the
+    /// current format, and a number is read as JavaScript reads it.
+    #[test]
+    fn a_trail_is_read_only_in_the_format_this_build_writes() {
+        let trail = |version: &str| {
+            format!(r#"{{{version}"name":"Tour","hops":[{{"qualifiedName":"a::b"}}]}}"#)
+        };
+        for accepted in ["", r#""version":1,"#, r#""version":1.0,"#] {
+            assert!(parse_trail("t", &trail(accepted)).is_some(), "{accepted}");
+        }
+        for refused in [
+            r#""version":2,"#,
+            r#""version":0,"#,
+            r#""version":1.5,"#,
+            r#""version":"1","#,
+            r#""version":null,"#,
+        ] {
+            assert!(parse_trail("t", &trail(refused)).is_none(), "{refused}");
+        }
+    }
+
     #[test]
     fn unique_ids_step_aside_for_other_names_only() {
         let taken: HashSet<String> = ["tour".to_string(), "tour-2".to_string()]
