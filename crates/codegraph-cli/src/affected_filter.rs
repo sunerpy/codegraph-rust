@@ -262,7 +262,10 @@ mod tests {
             .expect("a glob too long to compile");
         let message = error.to_string();
         let head: String = message.chars().take(60).collect();
-        let tail: String = message.chars().skip(message.chars().count().saturating_sub(60)).collect();
+        let tail: String = message
+            .chars()
+            .skip(message.chars().count().saturating_sub(60))
+            .collect();
         assert!(
             message.starts_with("invalid --filter glob \"\\u{001B}???"),
             "{head}"
@@ -270,6 +273,7 @@ mod tests {
         assert!(message.ends_with("?\": too long to compile"), "{tail}");
     }
 
-    /// More `?` than one glob compiles: each is a state of the regex.
-    const TOO_LONG: usize = 1_000_000;
+    /// About twice as many `?` as one glob compiles to: each is a state of
+    /// the regex, whose size is capped.
+    const TOO_LONG: usize = 300_000;
 }
