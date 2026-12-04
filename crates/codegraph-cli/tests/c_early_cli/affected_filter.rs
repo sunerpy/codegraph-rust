@@ -59,6 +59,15 @@ struct Case {
     tests: &'static [&'static str],
 }
 
+/// One filter against changed files given by name: `affected` counts a
+/// changed file the filter matches as a test whether or not it exists, so
+/// `tests` are the names the filter matches.
+struct Names {
+    filter: &'static str,
+    names: &'static [&'static str],
+    tests: &'static [&'static str],
+}
+
 static NEXT_FIXTURE: AtomicU32 = AtomicU32::new(0);
 
 /// A fixture project, indexed, in a scratch directory of its own.
@@ -123,6 +132,20 @@ impl Fixture {
         ])
     }
 
+    /// Page folders named the way Next.js names dynamic routes, `[id]` and
+    /// `[...slug]`, each with a test that imports `lib/price.ts`.
+    fn pages() -> Self {
+        let test = "import { price } from '../../lib/price';\ntest('prices', () => price(1));\n";
+        Self::with_files(vec![
+            (
+                "lib/price.ts",
+                "export function price(n: number): number { return n * 2; }\n".to_string(),
+            ),
+            ("pages/[id]/page.test.tsx", test.to_string()),
+            ("pages/[...slug]/page.test.tsx", test.to_string()),
+        ])
+    }
+
     /// `files`, indexed, in a scratch directory of its own.
     fn with_files(files: Vec<(&str, String)>) -> Self {
         let base = std::env::temp_dir().join(format!(
@@ -183,7 +206,16 @@ impl Fixture {
     /// `affected <changed> --filter <filter>` and the tests it names, or why
     /// it gave none.
     fn affected_tests(&self, changed: &str, filter: &str) -> Result<Vec<String>, String> {
-        let output = self.run(&["affected", changed, "--filter", filter, "-p", &self.project]);
+        self.tests_among(&[changed], filter)
+    }
+
+    /// `affected <changed...> --filter <filter>` and the tests it names, or
+    /// why it gave none.
+    fn tests_among(&self, changed: &[&str], filter: &str) -> Result<Vec<String>, String> {
+        let mut args = vec!["affected"];
+        args.extend(changed);
+        args.extend(["--filter", filter, "-p", self.project.as_str()]);
+        let output = self.run(&args);
         if !output.status.success() {
             return Err(describe(&output));
         }
@@ -211,6 +243,31 @@ impl Fixture {
                     got => Some(format!(
                         "affected {} --filter {}: got {got:?}, expected {expected:?}",
                         case.changed, case.filter
+                    )),
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            failures.is_empty(),
+            "{} of {} cases failed:\n{}",
+            failures.len(),
+            cases.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// [`Fixture::check`] for filters against changed files given by name.
+    #[track_caller]
+    fn check_names(&self, cases: &[Names]) {
+        let failures = cases
+            .iter()
+            .filter_map(|case| {
+                let expected: Vec<String> = case.tests.iter().map(|t| t.to_string()).collect();
+                match self.tests_among(case.names, case.filter) {
+                    Ok(got) if got == expected => None,
+                    got => Some(format!(
+                        "affected {:?} --filter {:?}: got {got:?}, expected {expected:?}",
+                        case.names, case.filter
                     )),
                 }
             })
@@ -428,6 +485,69 @@ fn brackets_and_braces_also_match_themselves() {
             changed: price,
             filter: "src/routes/{x,y}/*.test.ts",
             tests: &["src/routes/x/page.test.ts"],
+        },
+    ]);
+}
+
+/// `[*]` names a `*`, or a folder named `[*]` itself, and no other folder in
+/// brackets, such as Next.js's route folders `[id]` and `[...slug]`.
+#[test]
+fn a_wildcard_between_brackets_names_no_other_route_folder() {
+    let price = "lib/price.ts";
+    Fixture::pages().check(&[
+        Case {
+            changed: price,
+            filter: "pages/[*]/*.test.tsx",
+            tests: &[],
+        },
+        // The folder the glob names as written, and every folder.
+        Case {
+            changed: price,
+            filter: "pages/[id]/*.test.tsx",
+            tests: &["pages/[id]/page.test.tsx"],
+        },
+        Case {
+            changed: price,
+            filter: "pages/*/*.test.tsx",
+            tests: &["pages/[...slug]/page.test.tsx", "pages/[id]/page.test.tsx"],
+        },
+    ]);
+}
+
+/// Read as the characters themselves, a `[...]` or `{...}` is literal from
+/// its `[` or `{` to the `]` or `}` that closes it, a `*` or `?` inside
+/// included, and so is everything after a `[` or `{` that nothing closes.
+#[test]
+fn a_wildcard_between_brackets_or_braces_is_literal_in_their_literal_reading() {
+    Fixture::pages().check_names(&[
+        Names {
+            filter: "a[*].py",
+            names: &["a*.py", "a[*].py", "a[].py", "a[b].py", "ab.py"],
+            tests: &["a*.py", "a[*].py"],
+        },
+        Names {
+            filter: "pages/[*]/*.test.tsx",
+            names: &[
+                "pages/*/a.test.tsx",
+                "pages/[...slug]/a.test.tsx",
+                "pages/[id]/a.test.tsx",
+            ],
+            tests: &["pages/*/a.test.tsx"],
+        },
+        Names {
+            filter: "src/[?].ts",
+            names: &["src/?.ts", "src/[?].ts", "src/[x].ts"],
+            tests: &["src/?.ts", "src/[?].ts"],
+        },
+        Names {
+            filter: "{a*,b}",
+            names: &["axyz", "b", "{a*,b}", "{a,b}", "{axyz,b}"],
+            tests: &["axyz", "b", "{a*,b}"],
+        },
+        Names {
+            filter: "tests/{x*",
+            names: &["tests/{x*", "tests/{xyz"],
+            tests: &["tests/{x*"],
         },
     ]);
 }

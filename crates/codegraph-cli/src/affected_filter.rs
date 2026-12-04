@@ -293,6 +293,44 @@ mod tests {
     }
 
     #[test]
+    fn a_wildcard_between_brackets_or_braces_is_literal_in_their_literal_reading() {
+        let cases = [
+            // `[*]` is the class of a `*`, or the name `[*]` itself.
+            ("a[*].py", "a*.py", true),
+            ("a[*].py", "a[*].py", true),
+            ("a[*].py", "a[b].py", false),
+            ("a[*].py", "a[].py", false),
+            ("src/[?].ts", "src/?.ts", true),
+            ("src/[?].ts", "src/[x].ts", false),
+            ("pages/[*]/*.test.tsx", "pages/*/a.test.tsx", true),
+            ("pages/[*]/*.test.tsx", "pages/[id]/a.test.tsx", false),
+            ("pages/[*]/*.test.tsx", "pages/[...slug]/a.test.tsx", false),
+            // A `]` first in a class is a member: the class ends at the next.
+            ("a[]*].py", "a[]x].py", false),
+            // The alternatives, or the name itself, with its commas and the
+            // braces and brackets nested in it.
+            ("{a*,b}", "axyz", true),
+            ("{a*,b}", "{a*,b}", true),
+            ("{a*,b}", "{axyz,b}", false),
+            ("{a*,b}", "{a,b}", false),
+            ("{a,{b*,c}}", "{a,{bxyz,c}}", false),
+            ("{[*],x}", "{[ab],x}", false),
+            // After a `[` or `{` that nothing closes every character is
+            // literal, and the braces of an escape read as written close no
+            // `[`.
+            ("tests/{x*", "tests/{x*", true),
+            ("tests/{x*", "tests/{xyz", false),
+            (r"src/[a\u{000A}b.ts", "src/[a\nb.ts", true),
+            (r"src/[a\u{000A}b.ts", "src/a000A}b.ts", false),
+        ];
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter(|(filter, file, expected)| matches(filter, file) != *expected)
+            .collect();
+        assert!(wrong.is_empty(), "(filter, file, expected): {wrong:?}");
+    }
+
+    #[test]
     fn a_glob_that_does_not_parse_or_compile_reads_literally() {
         for (filter, file) in [
             ("tests/{a,b", "tests/{a,b"),
