@@ -251,7 +251,7 @@ fn start_index_watcher(
     let (poke, pokes) = std_mpsc::channel::<()>();
     let dir = paths.current_root().to_path_buf();
     let watched = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if event.is_ok() {
+        if event.is_ok_and(|event| may_write(&event.kind)) {
             let _ = poke.send(());
         }
     })
@@ -276,6 +276,21 @@ fn start_index_watcher(
     let hub = hub.clone();
     std::thread::spawn(move || settle_loop(&hub, &pokes, &project_root, &paths));
     Some(watcher)
+}
+
+/// Whether an event in the index directory can be a write. notify's default
+/// event kinds include opens, and its inotify backend reports every open in
+/// the directory (`IN_OPEN`), the viewer's own reads included: a request's,
+/// and each revision query's, which would then wake the watch again for good.
+/// An open changes nothing; of the access events only a close after writing
+/// can follow a write, as `codegraph-watch`'s `changes_content` has it.
+fn may_write(kind: &notify::EventKind) -> bool {
+    match kind {
+        notify::EventKind::Access(access) => {
+            *access == notify::event::AccessKind::Close(notify::event::AccessMode::Write)
+        }
+        _ => true,
+    }
 }
 
 fn settle_loop(
