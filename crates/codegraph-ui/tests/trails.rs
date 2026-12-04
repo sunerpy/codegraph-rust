@@ -581,8 +581,10 @@ async fn never_creates_the_trails_directory_through_a_link_out_of_the_project() 
     assert_ne!(reply.status, StatusCode::OK, "{}", reply.text());
 }
 
-/// A link planted at the save's temp file name (`<id>.json.<pid>.tmp`) is
-/// neither written through nor renamed into place as the trail.
+/// A link planted at `<id>.json.<pid>.tmp`, the name a save's temp file had
+/// before it took a random part, is neither written through nor renamed into
+/// place as the trail. A link at a name the save does draw is passed over
+/// (`create_temp_file`'s unit test).
 #[cfg(unix)]
 async fn assert_save_never_follows_its_temp_file(dangling: bool) {
     let project = project();
