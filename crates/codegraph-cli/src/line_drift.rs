@@ -16,10 +16,10 @@
 //! MCP views list its stored rows as they are.
 //!
 //! The changed files are named in one warning line on stderr, with or without
-//! `--json`, so stdout stays as it was, in the order the `--json` answer
-//! first lists them: the files of the definitions, then those of the rows.
-//! Under `--json` every entry that carries a `filePath` carries
-//! `changedOnDisk` as well.
+//! `--json`, so stdout stays as it was: first the files of the definitions,
+//! in the order of `targets`, then those of the rows. Text output can print
+//! them in another order. Under `--json` every entry that carries a
+//! `filePath` carries `changedOnDisk` as well.
 
 use std::collections::HashSet;
 use std::fs;
@@ -40,7 +40,8 @@ const NAMED_IN_WARNING: usize = 5;
 /// The files of one answer that changed on disk since they were last indexed.
 pub(crate) struct ChangedOnDisk {
     changed: HashSet<String>,
-    /// The changed files, in the order the `--json` answer first lists them.
+    /// The changed files: first the files of the definitions, in the order
+    /// of `targets`, then those of the rows.
     order: Vec<String>,
 }
 

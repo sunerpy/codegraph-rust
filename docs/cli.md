@@ -868,8 +868,8 @@ warning: src/direct.ts changed on disk after it was last indexed, so line number
 warning: 2 files changed on disk after they were last indexed (src/helper.ts, src/direct.ts), so line numbers from them may be off; run `codegraph sync` to update the index
 ```
 
-The files are named in the order the `--json` answer first lists them: the
-files of the definitions, then those of the rows. Text output can print them in
+The files are named in this order: first the files of the definitions, in the
+order of `targets`, then those of the rows. Text output can print them in
 another order: it shows each definition followed by its rows, and `impact`
 lists its rows by file name. Past five, the line names the first five and
 counts the rest (`… and 3 more`). A path is written as text output writes it
