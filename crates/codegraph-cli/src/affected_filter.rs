@@ -18,6 +18,14 @@
 //! character (`[*]` matches a literal `*`). A `[` that no `]` closes is
 //! literal.
 //!
+//! Brackets and braces are read two ways, and a file matches when either
+//! reading does: as glob syntax, `[abc]` a class and `{a,b}` alternatives, and
+//! as the characters themselves, as picomatch also reads `[abc]`. So
+//! `src/routes/[slug]/` names SvelteKit's `[slug]` folder, and a stored path
+//! is its own filter. A glob with a brace that has no pair, an inverted range
+//! (`[z-a]`) or braces nested too deeply to compile has the literal reading
+//! only; picomatch does not stop on those either.
+//!
 //! The filter is read the way every path argument is ([`path_readings`]): with
 //! its escapes of control characters decoded, and, when it holds any, also as
 //! written, where each escape's `\` is a separator and its braces are literal,
@@ -28,7 +36,7 @@ use std::borrow::Cow;
 
 use anyhow::{Result, anyhow};
 use codegraph_core::display::{escape_name, path_readings, unescape_name};
-use globset::{GlobBuilder, GlobMatcher};
+use globset::{GlobBuilder, GlobSet};
 
 /// The length of an escape of a control character, `\u{XXXX}`.
 const ESCAPE_LEN: usize = 8;
@@ -40,22 +48,24 @@ pub(crate) struct AffectedFilter {
 
 /// One reading of the filter, compiled.
 struct Reading {
-    matcher: GlobMatcher,
+    /// The glob as glob syntax, when it compiles, and with its brackets and
+    /// braces literal; a file matches when either matches.
+    globs: Vec<GlobSet>,
     /// The glob holds no `/`, so it is matched against the file name alone.
     file_name_only: bool,
 }
 
 impl AffectedFilter {
-    /// Compile `filter`. A glob that does not parse is an error that names it.
+    /// Compile `filter`. A glob too long to compile even with its brackets
+    /// and braces literal is an error that names it.
     pub(crate) fn parse(filter: &str) -> Result<Self> {
         let readings = path_readings(filter)
             .map(|reading| Reading::parse(&reading))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| {
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
                 anyhow!(
-                    "invalid --filter glob \"{}\": {}",
-                    escape_name(filter),
-                    error.kind()
+                    "invalid --filter glob \"{}\": too long to compile",
+                    escape_name(filter)
                 )
             })?;
         Ok(Self { readings })
@@ -68,65 +78,99 @@ impl AffectedFilter {
 }
 
 impl Reading {
-    fn parse(reading: &str) -> Result<Self, globset::Error> {
-        let mut glob = separators_as_slashes(reading);
-        if glob.ends_with('/') {
-            glob.push_str("**");
-        }
+    /// `reading` compiled, or `None` when its literal glob does not compile.
+    fn parse(reading: &str) -> Option<Self> {
+        let glob = to_glob(reading, Brackets::Syntax);
+        let literal = to_glob(reading, Brackets::Literal);
         let file_name_only = !glob.contains('/');
-        if !file_name_only {
-            glob = match glob.strip_prefix("./").or_else(|| glob.strip_prefix('/')) {
-                Some(rooted) => rooted.trim_start_matches('/').to_string(),
-                None if glob.starts_with("**/") => glob,
-                None => format!("**/{glob}"),
-            };
+        let mut globs = Vec::with_capacity(2);
+        if literal != glob {
+            // A brace without its pair, an inverted range or braces nested too
+            // deeply leave the literal glob alone.
+            globs.extend(compile(glob).ok());
         }
-        let matcher = GlobBuilder::new(&glob)
-            .literal_separator(true)
-            .backslash_escape(false)
-            .allow_unclosed_class(true)
-            .build()?
-            .compile_matcher();
-        Ok(Self {
-            matcher,
+        globs.push(compile(literal).ok()?);
+        Some(Self {
+            globs,
             file_name_only,
         })
     }
 
     fn matches(&self, file: &str) -> bool {
-        if self.file_name_only {
-            self.matcher
-                .is_match(file.rsplit('/').next().unwrap_or(file))
+        let name = if self.file_name_only {
+            file.rsplit('/').next().unwrap_or(file)
         } else {
-            self.matcher.is_match(file)
-        }
+            file
+        };
+        self.globs.iter().any(|glob| glob.is_match(name))
     }
 }
 
-/// `reading` with each `\` read as `/`. An escape of a control character left
-/// in a reading taken as written ([`escape_name`]) spells the name segment
+/// `glob` shaped by the four rules of the module docs and compiled. A set
+/// reports a regex that does not compile as an error, where the matcher of a
+/// single glob panics.
+fn compile(mut glob: String) -> Result<GlobSet, globset::Error> {
+    if glob.ends_with('/') {
+        glob.push_str("**");
+    }
+    if glob.contains('/') {
+        glob = match glob.strip_prefix("./").or_else(|| glob.strip_prefix('/')) {
+            Some(rooted) => rooted.trim_start_matches('/').to_string(),
+            None if glob.starts_with("**/") => glob,
+            None => format!("**/{glob}"),
+        };
+    }
+    let glob = GlobBuilder::new(&glob)
+        .literal_separator(true)
+        .backslash_escape(false)
+        .allow_unclosed_class(true)
+        .build()?;
+    GlobSet::new([glob])
+}
+
+/// How [`to_glob`] writes the brackets and braces of a reading.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Brackets {
+    /// As glob syntax: `[abc]` a class, `{a,b}` alternatives.
+    Syntax,
+    /// As the characters themselves, each a class of one: `[[]`, `[]]`,
+    /// `[{]`, `[}]`.
+    Literal,
+}
+
+/// `reading` as a glob, with each `\` read as `/` and its brackets and braces
+/// written as `brackets` says. An escape of a control character left in a
+/// reading taken as written ([`escape_name`]) spells the name segment
 /// `u{XXXX}`, so it becomes `/u[{]XXXX[}]`, whose braces are not a group of
 /// alternatives.
-fn separators_as_slashes(reading: &str) -> String {
+fn to_glob(reading: &str, brackets: Brackets) -> String {
     let mut glob = String::with_capacity(reading.len());
     let mut rest = reading;
-    while let Some(at) = rest.find('\\') {
-        glob.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let escape = rest
-            .get(..ESCAPE_LEN)
-            .filter(|candidate| matches!(unescape_name(candidate), Cow::Owned(_)));
-        if let Some(escape) = escape {
-            glob.push_str("/u[{]");
-            glob.push_str(&escape[3..7]);
-            glob.push_str("[}]");
-            rest = &rest[ESCAPE_LEN..];
-        } else {
-            glob.push('/');
-            rest = &rest[1..];
+    while let Some(c) = rest.chars().next() {
+        let mut len = c.len_utf8();
+        match c {
+            '\\' => {
+                let escape = rest
+                    .get(..ESCAPE_LEN)
+                    .filter(|candidate| matches!(unescape_name(candidate), Cow::Owned(_)));
+                if let Some(escape) = escape {
+                    glob.push_str("/u[{]");
+                    glob.push_str(&escape[3..7]);
+                    glob.push_str("[}]");
+                    len = ESCAPE_LEN;
+                } else {
+                    glob.push('/');
+                }
+            }
+            '[' | ']' | '{' | '}' if brackets == Brackets::Literal => {
+                glob.push('[');
+                glob.push(c);
+                glob.push(']');
+            }
+            c => glob.push(c),
         }
+        rest = &rest[len..];
     }
-    glob.push_str(rest);
     glob
 }
 
