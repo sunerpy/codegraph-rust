@@ -253,3 +253,128 @@ async fn lists_a_nuxt_page_with_the_component_that_serves_it() {
         "{body:#}"
     );
 }
+
+/// The routes half of upstream `__tests__/ui-repeated-keys.test.ts`
+/// (`33dc2ae7`): an Express app whose first route is an inline handler with 24
+/// calls in its body, then two routes bound to named handlers; a second app
+/// with an inline route and two bound ones; and the suite's Astro components.
+fn repeated_keys() -> Project {
+    let tasks: String = (0..24)
+        .map(|i| format!("function task{i}() {{ return {i}; }}\n"))
+        .collect();
+    let calls: String = (0..24).map(|i| format!("task{i}();\n")).collect();
+    let dense = format!(
+        "const express = require('express'); const app = express();\n{tasks}function second(req, res) {{ res.end(); }}\nfunction third(req, res) {{ res.end(); }}\napp.get('/dense', (req, res) => {{\n{calls}}});\napp.get('/second', second);\napp.get('/third', third);\n"
+    );
+    Project::indexed(&[
+        (
+            "package.json",
+            r#"{"name":"app","private":true,"dependencies":{"express":"^4.0.0","astro":"^4.0.0"}}"#,
+        ),
+        ("dense/app.js", &dense),
+        (
+            "server/app.js",
+            "const express = require('express');
+const app = express();
+
+function loadUser(id) { return { id }; }
+function audit(id) { return id; }
+function render(user) { return user; }
+function listUsers(req, res) { res.json([]); }
+function showUser(req, res) { res.json(loadUser(req.params.id)); }
+
+app.get('/users/:id/card', async (req, res) => {
+  const user = loadUser(req.params.id);
+  audit(user.id);
+  res.send(render(user));
+});
+
+app.get('/users', listUsers);
+app.get('/users/:id', showUser);
+",
+        ),
+        (
+            "src/components/Card.astro",
+            "---
+import Badge from './Badge.astro';
+import { format } from '../lib/format';
+const title = format('card');
+---
+<div><Badge />{title}</div>
+",
+        ),
+        ("src/components/Badge.astro", "<span>badge</span>\n"),
+        (
+            "src/lib/format.ts",
+            "export function format(s: string): string {\n  return s.trim();\n}\n",
+        ),
+    ])
+}
+
+/// Upstream `33dc2ae7`: the limit counts routes. One inline handler has a
+/// manifest row per call in its body, and its 24 rows took the whole window,
+/// so `limit=3` listed `GET /dense` alone.
+#[tokio::test]
+async fn applies_its_limit_to_routes_not_to_the_calls_of_one_inline_handler() {
+    let project = repeated_keys();
+    let body = project.viewer().json("/api/routes?limit=3").await;
+    assert_eq!(
+        urls(&body["entries"]),
+        ["GET /dense", "GET /second", "GET /third"],
+        "{body:#}"
+    );
+    assert_eq!(body["shown"], 3);
+    assert_eq!(body["truncated"], true);
+}
+
+/// A project with one inline route that makes three calls is routed: the
+/// routed-app floor counts the manifest's rows, not its routes.
+#[tokio::test]
+async fn still_calls_a_project_routed_when_its_one_inline_route_has_three_calls() {
+    let project = Project::indexed(&[
+        ("package.json", r#"{"dependencies":{"express":"^4.0.0"}}"#),
+        (
+            "app.js",
+            "const app = require('express')();
+function first() {} function second() {} function third() {}
+app.get('/one', () => { first(); second(); third(); });
+",
+        ),
+    ]);
+    let body = project.viewer().json("/api/routes?limit=3").await;
+    assert_eq!(body["routed"], true, "{body:#}");
+    assert_eq!(urls(&body["entries"]), ["GET /one"]);
+}
+
+/// Routes whose handlers are test code sort first here and are dropped only
+/// once their rows are read, so the window is fetched four routes deep per
+/// route shown: a window of exactly `limit + 1` routes would hold only them,
+/// and the project would read as unrouted.
+#[tokio::test]
+async fn fills_the_page_past_routes_it_drops_after_reading_them_like_a_test_files() {
+    let suite: String = (0..6)
+        .map(|i| format!("function t{i}(req, res) {{ res.end(); }}\napp.get('/t{i}', t{i});\n"))
+        .collect();
+    let project = Project::indexed(&[
+        ("package.json", r#"{"dependencies":{"express":"^4.0.0"}}"#),
+        (
+            "__tests__/routes.test.js",
+            &format!("const app = require('express')();\n{suite}"),
+        ),
+        (
+            "src/app.js",
+            "const app = require('express')();
+function a(req, res) { res.end(); }
+function b(req, res) { res.end(); }
+function c(req, res) { res.end(); }
+app.get('/a', a);
+app.get('/b', b);
+app.get('/c', c);
+",
+        ),
+    ]);
+    let body = project.viewer().json("/api/routes?limit=3").await;
+    assert_eq!(body["routed"], true, "{body:#}");
+    assert_eq!(urls(&body["entries"]), ["GET /a", "GET /b", "GET /c"]);
+    assert_eq!(body["truncated"], false);
+}
