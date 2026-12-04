@@ -27,10 +27,10 @@ codegraph index --force .   # 从头重建，仅在命令要求时使用
 ```sh
 export CODEGRAPH_NO_DAEMON=1        # 保持在前台运行，不启动后台进程
 codegraph init .                    # 已有缓存的索引时改用 `codegraph sync .`
-codegraph affected src/pricing.ts -p . --filter 'tests/*'
+codegraph affected src/pricing.ts -p . --filter 'tests/'
 ```
 
-`affected` 接受一组改动过的文件，列出依赖它们的文件（逐层传递）以及其中的测试文件，流水线因此可以只运行改动可能影响到的测试。`--depth` 限制沿依赖方向追踪的层数。
+`affected` 接受一组改动过的文件，列出依赖它们的文件（逐层传递）以及其中的测试文件，流水线因此可以只运行改动可能影响到的测试。`--depth` 限制沿依赖方向追踪的层数。`--filter 'tests/'` 把任意 `tests/` 目录下的文件都算作测试，取代默认的测试路径规则；过滤模式能匹配哪些文件，见 [CLI 参考](../../cli.md#codegraph-affected--which-files-count-as-tests)。
 
 设置 `CODEGRAPH_NO_DAEMON=1` 后，`serve --mcp` 同样在前台运行。同一时间只能有一个这样的服务负责更新某个项目的索引，第二个会退出并指明第一个是谁。`serve --no-watch` 保留服务启动时的那次追赶更新，但之后不再监听。
 
