@@ -463,19 +463,21 @@ pub fn delete_stored_trail(ctx: &Ctx<'_>, id: &str) -> ApiResult<bool> {
 struct TrailFileIds {
     /// Those of entries named exactly `<id>.json`, the names the list reads.
     exact: HashSet<String>,
-    /// Those and the ids of names that are `<id>.json` once lowercased, or
-    /// once uppercased and then lowercased (`Tour.json`, `tour.JSON`), which
-    /// a volume that ignores case (macOS's and Windows's by default) may make
-    /// the entry `<id>.json` names.
+    /// Those and the ids of names that are `<id>.json` once lowercased, once
+    /// uppercased and then lowercased, or once lowercased, uppercased and
+    /// lowercased again (`Tour.json`, `tour.JSON`, the long s for `s`, the
+    /// capital sharp s for `ss`). These readings are chosen for the volumes
+    /// macOS and Windows format by default, APFS and NTFS, which ignore case
+    /// and may then make such a name the entry `<id>.json` names.
     held: HashSet<String>,
 }
 
-/// The ids the entries of the trails directory hold: an entry whose name,
-/// lowercased, or uppercased and then lowercased, is `<id>.json` holds that
-/// id, whether or not it reads as a trail (another format version, a file
-/// that does not parse, a link, a name in another case) and past the list's
-/// [`MAX_TRAILS`] too. A missing directory holds none. One that cannot be
-/// listed, or an entry in it that cannot be read, fails the save before it
+/// The ids the entries of the trails directory hold: an entry whose name
+/// reads as `<id>.json` in one of the ways [`TrailFileIds::held`] lists holds
+/// that id, whether or not it reads as a trail (another format version, a
+/// file that does not parse, a link, a name in another case) and past the
+/// list's [`MAX_TRAILS`] too. A missing directory holds none. One that cannot
+/// be listed, or an entry in it that cannot be read, fails the save before it
 /// writes anything: which ids are free is then unknown.
 fn trail_file_ids(ctx: &Ctx<'_>) -> ApiResult<TrailFileIds> {
     let dir = trails_directory(ctx)?;
@@ -516,9 +518,17 @@ fn trail_ids_of(
         }
         // Uppercased first as well: a letter that lowercases to itself can
         // capitalise to an ASCII one (the long s to `S`), and a volume that
-        // compares names by their capitals or by their folded case takes the
-        // two names for one.
+        // compares names by their capitals or by their folded case may take
+        // the two names for one.
         if let Some(id) = id_of(&name.to_uppercase().to_lowercase()) {
+            ids.held.insert(id);
+        }
+        // And the lowercased name uppercased and lowercased again: the
+        // capital sharp s (U+1E9E) lowercases to the small one and
+        // capitalises to itself, and only the small one capitalises to `SS`,
+        // so a volume that compares names by their folded case may take it
+        // for `ss`.
+        if let Some(id) = id_of(&lower.to_uppercase().to_lowercase()) {
             ids.held.insert(id);
         }
     }
@@ -551,8 +561,9 @@ pub fn unique_trail_id(base: &str, taken: &HashSet<String>) -> ApiResult<String>
 /// takes a new trail, unless an earlier one is held by an entry named
 /// exactly `<id>.json` that reads (`read`, the list's reading) as a trail of
 /// that name, one the list did not reach, which the save then replaces. An
-/// id held only by a name in another case is passed over, so a save never
-/// writes over an entry the list skips.
+/// id held only by a name in another case is passed over, since on a volume
+/// that ignores case that name may be the entry `<id>.json` names, which the
+/// list does not read.
 fn unlisted_save_target(
     base: &str,
     name: &str,
