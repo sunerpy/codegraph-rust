@@ -28,8 +28,9 @@
 //! after a `[` or `{` that nothing closes. So `src/routes/[slug]/` names
 //! SvelteKit's `[slug]` folder, `[*]` a `*` or the name `[*]` itself, and a
 //! stored path is its own filter. A glob with a brace that has no pair, an
-//! inverted range (`[z-a]`) or braces nested too deeply to compile has the
-//! literal reading only; picomatch does not stop on those either.
+//! inverted range (`[z-a]`) or braces nested more than [`MAX_BRACE_DEPTH`]
+//! deep has the literal reading only; picomatch does not stop on those
+//! either.
 //!
 //! The filter is read the way every path argument is ([`path_readings`]): with
 //! its escapes of control characters decoded, and, when it holds any, also as
@@ -53,6 +54,17 @@ const ESCAPE_LEN: usize = 8;
 
 /// The line breaks a filter may not start or end with.
 const LINE_BREAKS: [char; 2] = ['\r', '\n'];
+
+/// How deep braces may nest for a reading to be compiled as glob syntax as
+/// well as literally. Each level is a group of the regex the glob compiles
+/// to, and the regex parser refuses a pattern nested more than 250 deep,
+/// counting the concatenations, repetitions and classes inside the groups as
+/// well, so 200 leaves room for what the innermost alternatives hold. Deeper
+/// braces are not handed to globset at all: it builds that regex by
+/// recursion, which overflows the stack of the CLI thread some 47,000 levels
+/// down, before the regex parser can refuse it. A glob nests braces two or
+/// three deep.
+const MAX_BRACE_DEPTH: usize = 200;
 
 /// A compiled `--filter`.
 pub(crate) struct AffectedFilter {
@@ -99,11 +111,12 @@ impl Reading {
         let glob = Glob::read(reading);
         let literal = glob.literal();
         let mut globs = Vec::with_capacity(2);
-        if let Some(syntax) = glob.syntax()
+        if glob.brace_depth <= MAX_BRACE_DEPTH
+            && let Some(syntax) = glob.syntax()
             && syntax != literal
         {
-            // A brace without its pair, an inverted range or braces nested too
-            // deeply leave the literal glob alone.
+            // A brace without its pair or an inverted range leave the literal
+            // glob alone.
             globs.extend(compile(syntax, glob.has_slash).ok());
         }
         globs.push(compile(literal, glob.has_slash).ok()?);
@@ -176,6 +189,8 @@ struct Glob {
     unclosed_class: Option<usize>,
     /// The first `[` or `{` that nothing closes.
     unclosed: Option<usize>,
+    /// How deep the braces nest, outside classes.
+    brace_depth: usize,
     /// Whether the reading holds a `/`, so it is matched against the whole
     /// path.
     has_slash: bool,
@@ -186,6 +201,7 @@ impl Glob {
         let chars = glob_chars(reading);
         let mut closes = vec![None; chars.len()];
         let mut open_braces = Vec::new();
+        let mut brace_depth = 0;
         let mut unclosed_class = None;
         let mut at = 0;
         while at < chars.len() {
@@ -201,7 +217,10 @@ impl Glob {
                     }
                     None => unclosed_class = Some(at),
                 },
-                GlobChar::Char('{') => open_braces.push(at),
+                GlobChar::Char('{') => {
+                    open_braces.push(at);
+                    brace_depth = brace_depth.max(open_braces.len());
+                }
                 GlobChar::Char('}') => {
                     if let Some(open) = open_braces.pop() {
                         closes[open] = Some(at);
@@ -221,6 +240,7 @@ impl Glob {
             closes,
             unclosed_class,
             unclosed,
+            brace_depth,
             has_slash,
         }
     }
