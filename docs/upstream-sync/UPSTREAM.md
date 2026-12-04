@@ -309,6 +309,32 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-04 — `33dc2ae7`, `a565f215` and `2afee00c` (#2933) PORTED: the viewer's route list counts routes, saved trails keep to their format, and a file named with % opens as itself
+
+The v1.6.4 audit recorded these three viewer commits as `PORT` for C-early
+(rows 41, 54 and 70). This change ports them. The containment half of
+`a565f215`, a missing trails directory judged by its nearest existing ancestor
+and trail files read only as regular files without following a link, shipped
+in `v0.56.2` (#362); its format version and temp name are ported here. It is on
+the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `33dc2ae7` route list limit | **PORT** | `getRoutingManifest(limit, perRoute)` applies its limit to routes in file and line order and returns every row of those routes; `buildRoutes` fetches `limit * 4 + 1` routes (`ROUTES_PER_ROUTE_SHOWN`) and reads `truncated` from the distinct routes it got | `Store::routing_manifest_rows` (`crates/codegraph-store/src/viewer.rs`) limits the routes in a subquery ordered by file, line and node id; `build_routes` (`crates/codegraph-ui/src/api/routes.rs`) fetches four routes per route shown and counts the distinct routes that came back | `/api/routes` and Entry points list up to `limit` routes, not rows; no graph or schema change ([`ui.md`](../ui.md#api)) | `crates/codegraph-ui/tests/routes.rs` (`applies_its_limit_to_routes_not_to_the_calls_of_one_inline_handler`, `still_calls_a_project_routed_when_its_one_inline_route_has_three_calls`, `fills_the_page_past_routes_it_drops_after_reading_them_like_a_test_files`, `says_the_list_was_cut_when_its_window_held_only_routes_it_drops`) |
+| `a565f215` saved-trail format and temp file | **PORT** (the containment half shipped in `v0.56.2`, #362) | `parseTrail` returns `null` for a declared `version` other than `TRAIL_FORMAT_VERSION`; `writeStoredTrail` writes `${target}.${pid}.${randomUUID()}.tmp` with flag `wx` | `parse_trail` (`crates/codegraph-ui/src/api/trails.rs`) skips a trail whose `version` is present and not the number 1, with a debug log, and the list counts it in `skipped`; `write_stored_trail` creates `<slug>.json.<pid>.<random>.tmp` with `create_new`, the random part from std's `RandomState`, and draws a new name up to three times when one is taken | `GET /api/trails` no longer lists a trail of another format; no graph or schema change ([`ui.md`](../ui.md#what-it-reads-and-what-it-writes)) | `crates/codegraph-ui/tests/trails.rs` (`a_trail_that_declares_another_format_version_is_skipped`, `saves_although_a_directory_holds_the_predictable_temp_file_name`); the unit tests `a_trail_is_read_only_in_the_format_this_build_writes`, `a_temp_name_carries_the_pid_and_a_random_part` and `a_taken_temp_name_is_passed_over_three_times_and_left_alone` in `trails.rs` |
+| `2afee00c` (#2933) file names with `%` | **PORT**; the backslash refusal **KEEP-RUST** | `resolveProjectFile` no longer decodes its path; `isUsableSourcePath` refuses `[\x00-\x1f\x7f]`, and a backslash on Windows | `resolve_project_file` (`crates/codegraph-ui/src/security.rs`) takes the path as given and refuses a C0 character, DEL or a backslash on every platform (`is_unusable_char`, shared with `decode_path`); only the raw request path is decoded, once (`server.rs`) | `/api/source`, `/api/file/<path>` and `/api/filecode/<path>` serve such a file as itself; a stored name with a control character stays refused, conditions on call sites included ([`ui.md`](../ui.md#boundary)) | `security.rs` unit tests `project_reads_stay_inside_the_root`, whose `a%00.rs` case now passes as a plain name beside refused NUL, line feed, DEL and backslash cases, and `a_name_with_a_percent_sign_resolves_to_that_file`; `crates/codegraph-ui/tests/api.rs` (`serves_a_file_whose_name_holds_a_percent_sign_as_itself`, Unix `refuses_to_serve_a_file_whose_stored_name_holds_a_control_character`); `crates/codegraph-ui/tests/when.rs` (Unix `a_file_whose_name_holds_a_control_character_gives_no_condition`) |
+
+Three differences remain. A backslash in a path the viewer reads is refused on
+every platform, where upstream refuses it on Windows only: no stored name holds
+one since `v0.56.2` (#527's stored-form intake), and Windows reads it as a
+separator. Upstream creates the trail's temp file with mode `0600`; here it
+gets the default permissions, as trails did before. The route subquery
+breaks a tie of file and line by node id, where upstream leaves the order of
+such routes to SQLite. The same branch also reads the viewer's framework
+manifests under `indexing.max_file_size` and stops the viewer's watch of the
+index directory from waking on its own reads, which notify 9 reports as opens;
+neither comes from an upstream commit.
+
 ### 2026-12-03 — `1cb4aab9` (#2932) and `d2e0389b` (#3177) PORTED: status sees changes in a project its repository ignores and after a sparse checkout widens
 
 The v1.6.4 audit recorded `1cb4aab9` (#2932, row 72) and `d2e0389b` (#3177,
