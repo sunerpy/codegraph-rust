@@ -1211,6 +1211,20 @@ mod tests {
         assert_eq!(sorted(&ids.held), ["tour", "tour-2", "tour-3", "tour-4"]);
     }
 
+    /// A letter that lowercases to itself can still capitalise to an ASCII
+    /// one: the long s (U+017F) to `S`, the dotless i (U+0131) to `I`. A
+    /// volume that compares names by their capitals or by their folded case
+    /// may take such a name for the ASCII one, so it holds that id too,
+    /// though it is never exact.
+    #[test]
+    fn a_name_that_capitalises_like_a_trail_file_holds_its_id() {
+        for (name, id) in [("\u{17f}.json", "s"), ("\u{131}.json", "i")] {
+            let ids = trail_ids_of([Ok(OsString::from(name))]).unwrap();
+            assert_eq!(sorted(&ids.held), [id], "{name}");
+            assert!(ids.exact.is_empty(), "{name}");
+        }
+    }
+
     /// An entry the directory listing could not read fails the ids: which
     /// ids are free is then unknown.
     #[test]
