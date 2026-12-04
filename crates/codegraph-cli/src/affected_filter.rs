@@ -38,10 +38,11 @@
 //! so `src/a\u{000A}b.ts` also reads `src/a/u{000A}b.ts`. A file counts as a
 //! test when any reading matches it.
 //!
-//! The filter is not trimmed. One that starts or ends with a CR or an LF is an
-//! error: such a line break is all but always left over from a line read out
-//! of a file, as `"$(cat file)"` keeps the CR of a CRLF line, while one inside
-//! the glob names one in a stored name.
+//! The filter is not trimmed. One that ends with a CR or an LF is an error:
+//! such a line break is all but always left over from a line read out of a
+//! file, as `"$(cat file)"` keeps the CR of a CRLF line, and no stored name
+//! ends with one, since a file whose name does is never indexed. A line break
+//! anywhere else names one in a stored name, which can even start with one.
 
 use std::borrow::Cow;
 
@@ -52,7 +53,7 @@ use globset::{GlobBuilder, GlobSet};
 /// The length of an escape of a control character, `\u{XXXX}`.
 const ESCAPE_LEN: usize = 8;
 
-/// The line breaks a filter may not start or end with.
+/// The line breaks a filter may not end with.
 const LINE_BREAKS: [char; 2] = ['\r', '\n'];
 
 /// How deep braces may nest for a reading to be compiled as glob syntax as
@@ -81,15 +82,15 @@ struct Reading {
 }
 
 impl AffectedFilter {
-    /// Compile `filter`. One that starts or ends with a line break, or a glob
-    /// too long to compile even with its brackets and braces literal, is an
-    /// error that names it.
+    /// Compile `filter`. One that ends with a line break, or a glob too long
+    /// to compile even with its brackets and braces literal, is an error that
+    /// names it.
     pub(crate) fn parse(filter: &str) -> Result<Self> {
         let invalid =
             |why: &str| anyhow!("invalid --filter glob \"{}\": {why}", escape_name(filter));
-        if filter.starts_with(LINE_BREAKS) || filter.ends_with(LINE_BREAKS) {
+        if filter.ends_with(LINE_BREAKS) {
             return Err(invalid(
-                "it starts or ends with a line break (CR or LF), such as the CR a line read from a file with CRLF line endings keeps",
+                "it ends with a line break (CR or LF), such as the CR a line read from a file with CRLF line endings keeps",
             ));
         }
         let readings = path_readings(filter)
