@@ -63,7 +63,10 @@ Listing reads each `<slug>.json` only as a regular file of at most 64 KiB,
 opened without following a link; a link, a larger file or any other entry is
 skipped and counted in the response's `skipped`. So is a trail that declares a
 `version` other than 1, the format this build writes; one with no `version`
-reads as that format. A hop is stored by what it
+reads as that format. A save under the name of a trail the list reads replaces
+that trail and keeps its creation time; any other save takes the first of
+`<slug>.json`, `<slug>-2.json`, … that no entry in the directory holds, so it
+never writes over an entry the list skips. A hop is stored by what it
 is (qualified name, kind, file) with its node id only as a fast path, and every
 hop is re-resolved when the list is read: `ok`, `moved`, `ambiguous` (a labelled
 best guess) or `missing`. `--read-only` refuses saving and deleting with HTTP 403
@@ -236,11 +239,16 @@ handler written at the registration, which opens on the route itself and offers
 no Flow. A symbol's members list each member once, never the symbol itself or a
 file.
 
-The routes list's `limit` counts routes. It reads four routes for each one it
-shows, in file and line order, with every row of each, so an inline handler
-with dozens of calls takes one place, and routes left out only once they are
-read (a test's handlers) do not empty the page. `truncated` says the list was
-cut: it folded to more than `limit` routes, or that window came back full.
+The routes list's `limit` counts routes. It reads a window of four routes for
+each one it shows, plus one, in file and line order with the node id breaking
+a tie, and every row of each, so an inline handler with dozens of calls takes
+one place. A route dropped only once it is read (a test's or a generated
+file's handler, or an inline handler written in a test) still takes a place in
+the window, so a full window that is mostly such routes lists fewer than
+`limit` routes, or none, and says `truncated`; with fewer than three
+production rows left in it, the answer is `routed: false` instead. `truncated`
+says the list was cut: more than `limit` routes remained after the drop, or
+the window came back full, its dropped routes counted.
 
 The detected frameworks, in `/api/stats` and the entry points, come from the
 project's manifests, such as `package.json`, read under the project's
@@ -341,6 +349,17 @@ Rust graph holds different facts, the viewer shows what this index holds:
 - A saved trail's temp file, and so the trail renamed from it, gets the
   default permissions (on Unix `0666` less the umask); upstream (`a565f215`)
   creates it with mode `0600`.
+- A new saved trail takes an id that no `<id>.json` in the trails directory
+  holds, an entry the list skips included (another `version`, a file that does
+  not parse, a link). Upstream's save (`a565f215`) avoids only the ids of the
+  trails it lists, so a new trail whose name slugs the same writes over such a
+  file.
+- The routes list counts its window before it drops test and generated
+  handlers, so a full window says `truncated` whatever it dropped. Upstream
+  (`33dc2ae7`) counts the routes left after the drop, so a full window that
+  dropped some reads as not full, and the list can read as whole while routes
+  past it went unread. The window breaks a tie of file and line by node id,
+  where upstream leaves the order of such routes to SQLite.
 - The project-root check is the one every entry point shares, and it refuses
   more than upstream's `validateProjectPath` (`v1.6.4`): `.kube`, `.docker`,
   `%SystemRoot%`, a credential folder reached through a bind mount, which only
