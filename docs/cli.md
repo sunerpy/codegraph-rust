@@ -910,21 +910,28 @@ stored path, which always uses `/`:
 | `/tests/*.py` or `./tests/*.py` | from the project root only: `tests/a.py`                                 | `other/tests/a.py`, `tests/unit/a.py`         |
 | `tests/`                        | everything under any `tests/` folder: `tests/a.py`, `other/tests/b/c.md` | `tests.py`, `contests/a.py`                   |
 
-`*` and `?` stay inside one folder, and `**` crosses any number of folders,
-none included. A name that starts with a dot is matched like any other, and
-upper and lower case differ. `?` and a class such as `[abc]` or `[!a]` match
-one byte, not one character, so they are reliable for ASCII names only:
-`src/?.ts` does not match `src/é.ts`, whose `é` takes two bytes in UTF-8,
+`*` and `?` stay inside one folder, and so does a class that leaves out its
+members, `[!a]` or `[^a]`: none of them matches a `/`. `**` crosses any number
+of folders, none included. A name that starts with a dot is matched like any
+other, and upper and lower case differ. `?` and a class such as `[abc]` or
+`[!a]` match one byte, not one character, so they are reliable for ASCII names
+only: `src/?.ts` does not match `src/é.ts`, whose `é` takes two bytes in UTF-8,
 `src/??.ts` does, and `[é]` matches neither.
 
 A `[...]` or `{...}` matches two ways: as glob syntax, where `[abc]` is one of
-the letters and `{a,b}` either word, and as the characters themselves. So
+the letters, `[!abc]` or `[^abc]` any other character but `/`, and `{a,b}`
+either word, and as the characters themselves. Read as the characters
+themselves, everything from a `[` or `{` to the `]` or `}` that closes it is
+literal, a `*`, `?` or `,` inside included, and so is everything after a `[`
+or `{` that nothing closes. A class closes at its first `]`, but for a `]`
+right after its `[`, or after its `!` or `^`, which is a member. So
 `src/routes/[slug]/` takes everything under a folder named `[slug]`, as
-SvelteKit names a route, and a stored path is its own filter. Each reading
-covers the whole glob: `[ab]{c,d}` matches `ac` and the name `[ab]{c,d}`, but
-not `[ab]c`. A glob with a `{` or a `}` that has no pair, an inverted range
-such as `[z-a]`, or braces nested too deeply to compile has the literal reading
-only. A `[` that no `]` closes is literal.
+SvelteKit names a route, `[*]` matches a `*` or the name `[*]` and no other
+name in brackets, such as a Next.js route folder `[id]`, and a stored path is
+its own filter. Each reading covers the whole glob: `[ab]{c,d}` matches `ac`
+and the name `[ab]{c,d}`, but not `[ab]c`. A glob with a `{` or a `}` that has
+no pair, an inverted range such as `[z-a]`, or braces nested more than 200
+deep has the literal reading only. A `[` that no `]` closes is literal.
 
 A `\` reads as `/`, as Windows writes a path, so `tests\*.py` is `tests/*.py`
 on every platform. The glob therefore has no escape character; `[*]` matches a
@@ -932,13 +939,14 @@ literal `*`. The filter reads an escaped control character back as every path
 argument does ([path arguments](#color-and-progress-output)).
 
 `--filter ""` is no filter: the default heuristics decide. Otherwise the filter
-is used as given, not trimmed. One that starts or ends with a line break (CR or
-LF), such as the CR that `"$(cat file)"` keeps from a file with CRLF line
-endings, stops the command before it reads the project: it exits 1 with
-`Error: invalid --filter glob "tests/**/*.py\u{000D}": it starts or ends with a line break (CR or LF), such as the CR a line read from a file with CRLF line endings keeps`.
-A line break inside the glob is kept, as a stored name can hold one. A glob too
-long to compile stops the command the same way, ending in
-`too long to compile`.
+is used as given, not trimmed. One that ends with a line break (CR or LF), such
+as the CR that `"$(cat file)"` keeps from a file with CRLF line endings, stops
+the command before it reads the project: it exits 1 with
+`Error: invalid --filter glob "tests/**/*.py\u{000D}": it ends with a line break (CR or LF), such as the CR a line read from a file with CRLF line endings keeps`.
+No stored path ends with a line break: a file whose name does is not indexed.
+A line break anywhere else is part of the glob, as a stored name can hold one,
+at its start too. A glob too long to compile stops the command the same way,
+ending in `too long to compile`.
 
 These rules replaced a matcher that compared the glob with the whole path from
 the project root and let `*` cross `/`, so a filter written for it can answer
@@ -955,9 +963,14 @@ differently:
   folder.
 - A pattern without a `/`, such as `test_*.py`, matched only from the root,
   and one that starts with `/` or `./`, or ends with `/`, matched nothing.
-- A `[...]` or `{...}` matched only itself. It now also matches as a class or
-  as alternatives, so `src/[ab].ts` takes `src/a.ts` as well.
+- A `[...]` or `{...}` matched its characters, a `*` or `?` between them still
+  a wildcard. It now also matches as a class or as alternatives, so
+  `src/[ab].ts` takes `src/a.ts` as well, and a `*` or `?` between them is a
+  character in the literal reading: `pages/[*]/*.test.tsx` no longer takes
+  `pages/[id]/a.test.tsx`.
 - `--filter ""` counted no file as a test. It is now no filter.
+- A filter that ends with a line break matched no stored path. It now stops
+  the command with the error above.
 
 ---
 
