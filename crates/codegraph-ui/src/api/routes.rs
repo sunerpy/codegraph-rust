@@ -123,6 +123,8 @@ fn is_low_value_file(file_path: &str, generated: &HashSet<String>) -> bool {
 /// Production route rows and the file holding the most handlers.
 struct Manifest {
     rows: Vec<RoutingRow>,
+    /// Routes the window read, those whose rows were dropped included.
+    window_routes: usize,
     top_handler_file: Option<String>,
     top_handler_file_count: usize,
 }
@@ -131,6 +133,13 @@ struct Manifest {
 /// production rows remain.
 fn routing_manifest(ctx: &Ctx<'_>, routes: i64) -> ApiResult<Option<Manifest>> {
     let rows = ctx.store.routing_manifest_rows(routes)?;
+    // Counted before any row is dropped: whether the window came back full
+    // is a question about what it read.
+    let window_routes = rows
+        .iter()
+        .map(|r| r.route_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
     let handler_files: Vec<String> = rows.iter().map(|r| r.handler_file.clone()).collect();
     let generated = ctx.store.generated_paths_among(&handler_files)?;
     let filtered: Vec<RoutingRow> = rows
@@ -161,6 +170,7 @@ fn routing_manifest(ctx: &Ctx<'_>, routes: i64) -> ApiResult<Option<Manifest>> {
     }
     Ok(Some(Manifest {
         rows: filtered,
+        window_routes,
         top_handler_file: top,
         top_handler_file_count: top_count,
     }))
@@ -229,12 +239,14 @@ pub fn build_routes(ctx: &Ctx<'_>, limit: i64) -> ApiResult<WireRoutes> {
     // row of a route is fetched and folded onto it. The window counts routes,
     // not rows (upstream `33dc2ae7`): one inline handler with dozens of calls
     // must not push the routes after it off the page. The extra route says
-    // whether there were more.
+    // whether there were more: a window that read all `fetched` routes, the
+    // ones it then dropped counted, may have left routes unread.
     let fetched = limit * ROUTES_PER_ROUTE_SHOWN + 1;
     let manifest = routing_manifest(ctx, fetched)?;
     let route_count = ctx.store.count_nodes_of_kind(NodeKind::Route)?;
     let Some(Manifest {
         rows: entries,
+        window_routes,
         top_handler_file,
         top_handler_file_count,
     }) = manifest
@@ -252,11 +264,10 @@ pub fn build_routes(ctx: &Ctx<'_>, limit: i64) -> ApiResult<WireRoutes> {
     let mut route_ids: Vec<String> = entries.iter().map(|row| row.route_id.clone()).collect();
     route_ids.sort();
     route_ids.dedup();
-    let fetched_routes = route_ids.len() as i64;
     let routes: Vec<_> = ctx.store.nodes_by_ids(&route_ids)?.into_values().collect();
     let roots = route_roots(ctx, &routes)?;
     let folded = fold_rows(entries, &roots);
-    let truncated = folded.len() as i64 > limit || fetched_routes >= fetched;
+    let truncated = folded.len() as i64 > limit || window_routes as i64 >= fetched;
     let rows: Vec<(RoutingRow, bool)> = folded.into_iter().take(limit as usize).collect();
 
     // Every row's handler file in one batched query, so a project that
