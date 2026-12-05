@@ -2615,6 +2615,49 @@ fn a_project_file_that_links_out_of_the_project_is_left_alone_and_one_that_links
 }
 
 #[test]
+fn a_project_link_to_a_file_or_folder_not_made_yet_outside_the_project_makes_nothing_there() {
+    if !file_links_work(
+        "a_project_link_to_a_file_or_folder_not_made_yet_outside_the_project_makes_nothing_there",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("link-local-dangling");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    // The file and the folder these links lead to are not there yet; the
+    // folder that would hold them is.
+    let agents_md = fx.project.join("AGENTS.md");
+    let agents_text = fx.link(&agents_md, &outside.join("new.md"));
+    let gemini_dir = fx.project.join(".gemini");
+    make_folder_link(&outside.join("gemini"), &gemini_dir);
+    let gemini_text = fs::read_link(&gemini_dir).unwrap();
+
+    let output = fx.output(&["install", "--target=codex,gemini", "--local", "--yes"]);
+    let out = all_output(&output);
+    let entries: Vec<String> = fs::read_dir(&outside)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(entries.is_empty(), "{entries:?}: {out}");
+    assert_eq!(link_text(&agents_md), Some(agents_text), "{out}");
+    assert_eq!(link_text(&gemini_dir), Some(gemini_text), "{out}");
+    for (file, leads_to) in [
+        (fx.cwd().join("AGENTS.md"), "new.md"),
+        (fx.cwd().join(".gemini").join("settings.json"), "gemini"),
+    ] {
+        let note = out
+            .lines()
+            .find(|line| line.contains(&format!("{} leads through a link to ", file.display())))
+            .unwrap_or_else(|| panic!("no note for {}: {out}", file.display()));
+        assert!(
+            note.contains(&outside.file_name().unwrap().to_string_lossy().into_owned())
+                && note.contains(leads_to),
+            "{note}"
+        );
+    }
+}
+
+#[test]
 fn a_project_folder_that_links_out_of_the_project_gets_nothing_written_into_it() {
     let fx = Fixture::new("link-local-folder");
     let outside = fx.root.join("outside-gemini");

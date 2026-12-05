@@ -4310,6 +4310,9 @@ name = "important-user-tool"
         // An unparseable config through a link out of the project.
         fs::write(outside.join("secret.json"), "{ not json").unwrap();
         symlink(outside.join("secret.json"), &project.join(".mcp.json"));
+        // Links out of the project to a file and a folder not made yet.
+        symlink(outside.join("new.md"), &project.join("GEMINI.md"));
+        symlink(outside.join("kiro"), &project.join(".kiro"));
 
         let _fence = ProjectWrites::fence(&project);
         let refused = |result: io::Result<()>| {
@@ -4341,6 +4344,28 @@ name = "important-user-tool"
         );
         refused(create_dirs(&project.join(".gemini/skills/codegraph")));
         refused(delete_file(&project.join(".gemini/old.json")));
+        let note = refused(atomic_write_file(&project.join("GEMINI.md"), "x\n"));
+        assert!(
+            note.contains(&format!(
+                "leads through a link to {},",
+                outside.join("new.md").display()
+            )),
+            "{note}"
+        );
+        let note = refused(create_dirs(&project.join(".kiro/settings")));
+        assert!(
+            note.contains(&format!(
+                "leads through a link to {},",
+                outside.join("kiro/settings").display()
+            )),
+            "{note}"
+        );
+        refused(atomic_write_file(
+            &project.join(".kiro/settings/mcp.json"),
+            "{}\n",
+        ));
+        assert!(!outside.join("new.md").exists());
+        assert!(!outside.join("kiro").exists());
         // A path that is not in the project at all.
         refused(delete_file(&outside.join("old.json")));
         refused(remove_file_unless_linked(&project.join("AGENTS.md"), ""));
