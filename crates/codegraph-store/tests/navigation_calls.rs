@@ -2,20 +2,73 @@
 //! appears, goes or moves (W7-23b; upstream #2425's `getFailedCallsByTail`
 //! and `getResolvedNavigations`, `sync-navigation-retry.test.ts`).
 
+use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
+
 use codegraph_core::types::{Edge, EdgeKind, Language, Node, NodeKind, UnresolvedRef};
 use codegraph_store::Store;
 use codegraph_store::queries::{FileReferenceSite, LaneReference, NavigationSite, ReferenceSite};
 
-fn store(label: &str) -> Store {
-    let path = std::env::temp_dir().join(format!(
-        "codegraph-store-navigation-calls-{label}-{}-{}.db",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    Store::open(&path).expect("open store")
+/// A fresh database path in the temporary folder. Dropping it removes the
+/// database and the sidecars SQLite may leave beside it.
+struct TempDbPath(PathBuf);
+
+impl Drop for TempDbPath {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut file = self.0.clone().into_os_string();
+            file.push(suffix);
+            let file = PathBuf::from(file);
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // The test is already failing; a second panic would abort.
+                Err(_) if std::thread::panicking() => {}
+                Err(error) => panic!("remove {}: {error}", file.display()),
+            }
+        }
+    }
+}
+
+/// A store on a [`TempDbPath`]. Fields drop in declaration order, so the
+/// store closes its connection before the path removes the files: Windows
+/// refuses to delete a file that is still open.
+struct TempStore {
+    store: Store,
+    _path: TempDbPath,
+}
+
+impl TempStore {
+    fn open(name: &str) -> Self {
+        let path = TempDbPath(std::env::temp_dir().join(format!(
+            "codegraph-store-{name}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let store = Store::open(&path.0).expect("open store");
+        Self { store, _path: path }
+    }
+}
+
+impl Deref for TempStore {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl DerefMut for TempStore {
+    fn deref_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
+}
+
+fn store(label: &str) -> TempStore {
+    TempStore::open(&format!("navigation-calls-{label}"))
 }
 
 fn node(id: &str, kind: NodeKind, name: &str, file: &str) -> Node {
@@ -105,7 +158,7 @@ fn sites(found: &[LaneReference]) -> Vec<(String, i64, String)> {
 /// Two files of calls: some name a router's method (`navigate`, the tail of
 /// `history.push` and `this.router.navigate`), some do not, one is not a
 /// call, and one already resolved.
-fn calls_store(label: &str) -> Store {
+fn calls_store(label: &str) -> TempStore {
     let mut store = store(label);
     store
         .upsert_nodes(&[
