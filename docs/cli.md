@@ -348,7 +348,8 @@ lists only the agents CodeGraph's MCP server was added for. An agent whose MCP
 config was left unchanged, because a JSON config doesn't parse, a Codex or
 Hermes config has a shape that can't take the entry, or the config can't be
 read, is named on a line of its own with that file, and the line says to fix
-the file and run `codegraph install` again. The command still exits 0. An
+the file and run the same command again, as each file's note does. The
+command still exits 0. An
 instructions file or Claude Code's `settings.json` left unchanged does not take
 an agent off the `Done!` line.
 

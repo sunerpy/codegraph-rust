@@ -224,7 +224,7 @@ fn not_added_line(ctx: &InstallContext, not_added: &[(&str, Vec<PathBuf>)]) -> S
         ("those files were", "them")
     };
     format!(
-        "CodeGraph's MCP server was not added for {}: {left} left unchanged. Fix {fix}, then run `codegraph install` again.",
+        "CodeGraph's MCP server was not added for {}: {left} left unchanged. Fix {fix}, then run this again.",
         agents.join(", ")
     )
 }
