@@ -190,14 +190,18 @@ impl AgentTarget for QoderTarget {
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         match loc {
             Location::Global => match qoder_global_mcp_json(ctx) {
-                Some(file) => WriteResult::for_file(
-                    write_mcp_entry(ctx, loc, &file),
-                    vec![
+                Some(file) => {
+                    let mcp = write_mcp_entry(ctx, loc, &file);
+                    let mut notes = vec![
                         "Qoder global entry is read-only off the existing index (no live watch); the agent passes the project path per call.".to_string(),
                         "For live auto-update run `codegraph init --target=qoder` inside each project.".to_string(),
-                        "Restart Qoder for MCP changes to take effect.".to_string(),
-                    ],
-                ),
+                    ];
+                    // Nothing changed when the file was left unchanged.
+                    if mcp.0.action != FileAction::Skipped {
+                        notes.push("Restart Qoder for MCP changes to take effect.".to_string());
+                    }
+                    WriteResult::for_file(mcp, notes)
+                }
                 None => WriteResult {
                     files: vec![FileWrite {
                         path: qoder_global_pattern_path(ctx),
@@ -210,16 +214,20 @@ impl AgentTarget for QoderTarget {
             },
             Location::Local => {
                 let file = qoder_local_mcp_json(ctx);
-                WriteResult::for_file(
-                    write_mcp_entry(ctx, loc, &file),
+                let mcp = write_mcp_entry(ctx, loc, &file);
+                // Nothing was configured when the file was left unchanged.
+                let notes = if mcp.0.action == FileAction::Skipped {
+                    Vec::new()
+                } else {
                     vec![
                         format!(
                             "CodeGraph MCP configured for project {}.",
                             ctx.cwd.display()
                         ),
                         "Restart Qoder for MCP changes to take effect.".to_string(),
-                    ],
-                )
+                    ]
+                };
+                WriteResult::for_file(mcp, notes)
             }
         }
     }

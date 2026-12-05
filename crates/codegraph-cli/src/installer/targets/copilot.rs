@@ -214,34 +214,36 @@ impl AgentTarget for VsCodeTarget {
     }
 
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
+        let mcp = match loc {
+            Location::Global => write_entry(
+                &vscode_global_mcp_json(ctx),
+                "servers",
+                &mcp_server_config(),
+            ),
+            Location::Local => write_entry(
+                &vscode_local_mcp_json(ctx),
+                "servers",
+                &entry_with_project_path(ctx),
+            ),
+        };
+        // Nothing was configured when the file was left unchanged.
+        let configured = mcp.0.action != FileAction::Skipped;
+        let mut notes = Vec::new();
         match loc {
-            Location::Global => WriteResult::for_file(
-                write_entry(
-                    &vscode_global_mcp_json(ctx),
-                    "servers",
-                    &mcp_server_config(),
-                ),
-                vec![
-                    VSCODE_GLOBAL_WHY.to_string(),
-                    VSCODE_GLOBAL_HOWTO.to_string(),
-                    "Reload VS Code for MCP changes to take effect.".to_string(),
-                ],
-            ),
-            Location::Local => WriteResult::for_file(
-                write_entry(
-                    &vscode_local_mcp_json(ctx),
-                    "servers",
-                    &entry_with_project_path(ctx),
-                ),
-                vec![
-                    format!(
-                        "CodeGraph MCP configured for project {}.",
-                        ctx.cwd.display()
-                    ),
-                    "Reload VS Code for MCP changes to take effect.".to_string(),
-                ],
-            ),
+            Location::Global => {
+                notes.push(VSCODE_GLOBAL_WHY.to_string());
+                notes.push(VSCODE_GLOBAL_HOWTO.to_string());
+            }
+            Location::Local if configured => notes.push(format!(
+                "CodeGraph MCP configured for project {}.",
+                ctx.cwd.display()
+            )),
+            Location::Local => {}
         }
+        if configured {
+            notes.push("Reload VS Code for MCP changes to take effect.".to_string());
+        }
+        WriteResult::for_file(mcp, notes)
     }
 
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
@@ -371,13 +373,13 @@ impl AgentTarget for JetBrainsTarget {
         if loc != Location::Global {
             return unsupported_local(self.display_name());
         }
-        WriteResult::for_file(
-            write_entry(&jetbrains_mcp_json(ctx), "servers", &mcp_server_config()),
-            vec![
-                "JetBrains Copilot MCP config is GLOBAL only.".to_string(),
-                "Restart the IDE for MCP changes to take effect.".to_string(),
-            ],
-        )
+        let mcp = write_entry(&jetbrains_mcp_json(ctx), "servers", &mcp_server_config());
+        let mut notes = vec!["JetBrains Copilot MCP config is GLOBAL only.".to_string()];
+        // Nothing changed when the file was left unchanged.
+        if mcp.0.action != FileAction::Skipped {
+            notes.push("Restart the IDE for MCP changes to take effect.".to_string());
+        }
+        WriteResult::for_file(mcp, notes)
     }
 
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {

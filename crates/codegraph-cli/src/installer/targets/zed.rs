@@ -157,6 +157,8 @@ impl AgentTarget for ZedTarget {
             }
         };
         let notes = match loc {
+            // Nothing was configured when the file was left unchanged.
+            Location::Local if action == FileAction::Skipped => Vec::new(),
             Location::Local => vec![
                 format!(
                     "CodeGraph MCP configured for project {}.",

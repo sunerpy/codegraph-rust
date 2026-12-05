@@ -83,6 +83,8 @@ impl AgentTarget for CursorTarget {
     // Ports cursorTarget.install (cursor.ts:108).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let (mcp, note) = write_mcp_entry(ctx, loc);
+        // Nothing changed when the MCP config was left unchanged.
+        let changed = mcp.action != FileAction::Skipped;
         let mut files = vec![mcp];
         if loc == Location::Local {
             let cleanup = remove_rules_entry(ctx);
@@ -91,7 +93,9 @@ impl AgentTarget for CursorTarget {
             }
         }
         let mut notes: Vec<String> = note.into_iter().collect();
-        notes.push("Restart Cursor for MCP changes to take effect.".to_string());
+        if changed {
+            notes.push("Restart Cursor for MCP changes to take effect.".to_string());
+        }
         WriteResult { files, notes }
     }
 

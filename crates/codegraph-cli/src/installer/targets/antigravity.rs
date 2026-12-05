@@ -119,12 +119,18 @@ impl AgentTarget for AntigravityTarget {
             };
         }
         let (mcp, note) = write_mcp_entry(ctx);
+        // Nothing changed when the config was left unchanged and no entry
+        // was swept from the other location.
+        let mut restart = mcp.action != FileAction::Skipped;
         let mut files = vec![mcp];
         if let Some(cleanup) = cleanup_legacy_entry(ctx) {
             files.push(cleanup);
+            restart = true;
         }
         let mut notes: Vec<String> = note.into_iter().collect();
-        notes.push("Restart Antigravity for MCP changes to take effect.".to_string());
+        if restart {
+            notes.push("Restart Antigravity for MCP changes to take effect.".to_string());
+        }
         WriteResult { files, notes }
     }
 

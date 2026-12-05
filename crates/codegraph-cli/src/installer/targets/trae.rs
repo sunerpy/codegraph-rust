@@ -118,21 +118,30 @@ impl AgentTarget for TraeTarget {
 
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let mcp = write_mcp_entry(ctx, loc);
-        let notes = match loc {
-            Location::Global => vec![
-                "Trae expands ${workspaceFolder}, so one global config auto-follows each project window.".to_string(),
-                "Restart Trae for MCP changes to take effect.".to_string(),
-            ],
-            Location::Local => vec![
-                format!(
-                    "CodeGraph MCP configured for project {}.",
-                    ctx.cwd.display()
-                ),
-                "Trae: enable \"Enable project-level MCP / 启用项目级 MCP\" in settings to use the project-level .trae/mcp.json."
+        // Nothing was configured when the file was left unchanged.
+        let configured = mcp.0.action != FileAction::Skipped;
+        let mut notes = Vec::new();
+        match loc {
+            Location::Global => notes.push(
+                "Trae expands ${workspaceFolder}, so one global config auto-follows each project window."
                     .to_string(),
-                "Restart Trae for MCP changes to take effect.".to_string(),
-            ],
-        };
+            ),
+            Location::Local => {
+                if configured {
+                    notes.push(format!(
+                        "CodeGraph MCP configured for project {}.",
+                        ctx.cwd.display()
+                    ));
+                }
+                notes.push(
+                    "Trae: enable \"Enable project-level MCP / 启用项目级 MCP\" in settings to use the project-level .trae/mcp.json."
+                        .to_string(),
+                );
+            }
+        }
+        if configured {
+            notes.push("Restart Trae for MCP changes to take effect.".to_string());
+        }
         WriteResult::for_file(mcp, notes)
     }
 

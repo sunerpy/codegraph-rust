@@ -83,23 +83,33 @@ impl AgentTarget for KiroTarget {
     // Ports kiroTarget.install (kiro.ts:74).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let (mcp, mcp_note) = write_mcp_entry(ctx, loc);
+        // Nothing was configured when the file was left unchanged.
+        let configured = mcp.action != FileAction::Skipped;
         let mut files = vec![mcp];
         let cleanup = remove_steering_entry(ctx, loc);
         if cleanup.action == FileAction::Removed {
             files.push(cleanup);
         }
         let notes = match loc {
-            Location::Local => vec![
-                format!(
-                    "CodeGraph MCP configured for project {}.",
-                    ctx.cwd.display()
-                ),
-                "Restart Kiro for MCP changes to take effect.".to_string(),
-                "Kiro IDE: also enable MCP in Settings (search \"MCP\" → \"Enabled\"). Kiro CLI users can skip this step."
-                    .to_string(),
-                "Each project you open in Kiro needs its own install: cd into it and re-run `codegraph install --target=kiro --local`."
-                    .to_string(),
-            ],
+            Location::Local => {
+                let mut notes = Vec::new();
+                if configured {
+                    notes.push(format!(
+                        "CodeGraph MCP configured for project {}.",
+                        ctx.cwd.display()
+                    ));
+                    notes.push("Restart Kiro for MCP changes to take effect.".to_string());
+                }
+                notes.push(
+                    "Kiro IDE: also enable MCP in Settings (search \"MCP\" → \"Enabled\"). Kiro CLI users can skip this step."
+                        .to_string(),
+                );
+                notes.push(
+                    "Each project you open in Kiro needs its own install: cd into it and re-run `codegraph install --target=kiro --local`."
+                        .to_string(),
+                );
+                notes
+            }
             Location::Global => vec![KIRO_GLOBAL_WHY.to_string(), KIRO_GLOBAL_HOWTO.to_string()],
         };
         WriteResult {

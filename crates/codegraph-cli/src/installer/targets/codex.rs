@@ -103,13 +103,16 @@ impl AgentTarget for CodexTarget {
     // Ports codexTarget.install (codex.ts:76).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let (mcp, mcp_note) = write_mcp_entry(ctx, loc);
+        // Nothing was configured when the file was left unchanged, so there
+        // is nothing for trusting the project to activate.
+        let trust = loc == Location::Local && mcp.action != FileAction::Skipped;
         let (instructions, instructions_note) = upsert_instructions_entry(
             &instructions_path(ctx, loc),
             self.managed_instructions_block(),
         );
         let files = vec![mcp, instructions];
         let mut notes: Vec<String> = mcp_note.into_iter().chain(instructions_note).collect();
-        if loc == Location::Local {
+        if trust {
             notes.push(trust_note(ctx));
         }
         WriteResult { files, notes }
