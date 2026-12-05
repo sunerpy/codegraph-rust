@@ -369,6 +369,13 @@ ambiguous and the answer lists both files.
 
 ## Tool Usage Notes
 
+The answers of `codegraph_search`, `codegraph_callers`, `codegraph_callees`,
+`codegraph_impact`, `codegraph_files`, `codegraph_check` and `codegraph_node`
+for a symbol are capped at 50,000 bytes. A longer answer is cut at its last
+line break before the cap when that break comes after the first 40,000 bytes,
+and otherwise after the last whole character that fits; it ends with
+`... (output truncated)`.
+
 **`codegraph_explore`** is the primary entry point for agent queries. One call
 returns the symbols relevant to a query, their verbatim source grouped by file,
 plus the call/impact graph around them. Prefer it over individual `callers`/

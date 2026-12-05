@@ -931,7 +931,8 @@ fn default_files_request() -> Value {
 }
 
 /// The tree answer of [`index_wide_tree_fixture`], cut at the cap: no error,
-/// at most 50,000 bytes before the closing note, cut at a line break.
+/// at most 50,000 bytes before the closing note, cut at a line break, so the
+/// last line kept is a whole file line.
 fn assert_cut_tree_answer(result: &Value, server: &str) {
     const NOTE: &str = "\n\n... (output truncated)";
     let text = result["content"][0]["text"].as_str().unwrap_or_default();
@@ -959,6 +960,11 @@ fn assert_cut_tree_answer(result: &Value, server: &str) {
     assert!(
         kept.contains("├── "),
         "{server}: the answer is not the tree"
+    );
+    assert!(
+        kept.ends_with(" (typescript, 2 symbols)"),
+        "{server}: the cut is not at a line break: {:?}",
+        kept.lines().last()
     );
 }
 

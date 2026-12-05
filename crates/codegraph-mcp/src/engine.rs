@@ -6200,18 +6200,20 @@ fn number_source_lines_at(slice: &[&str], first_line_number: usize) -> String {
 }
 
 /// `truncateOutput` (`tools.ts:3312-3318`). `MAX_OUTPUT_LENGTH` is 50_000
-/// (`tools.ts` constant).
+/// (`tools.ts` constant). The cap counts bytes here and first rounds down to a
+/// character boundary: upstream slices a JavaScript string, which never splits
+/// a character.
 fn truncate_output(text: &str) -> String {
     const MAX: usize = 50_000;
     if text.len() <= MAX {
         return text.to_string();
     }
-    let truncated = &text[..MAX];
+    let truncated = &text[..text.floor_char_boundary(MAX)];
     let last_newline = truncated.rfind('\n').unwrap_or(0);
     let cut = if last_newline as f64 > MAX as f64 * 0.8 {
         last_newline
     } else {
-        MAX
+        truncated.len()
     };
     format!("{}\n\n... (output truncated)", &truncated[..cut])
 }
@@ -7377,7 +7379,8 @@ fn fit_pointer_lines(candidates: &[String], pointer_budget: usize) -> (Vec<Strin
 /// Cut `output` at the last `#### ` file-section boundary before `ceiling` so
 /// trailing whole sections drop rather than slicing a method body; fall back to
 /// a line boundary in the degenerate single-giant-section case
-/// (`tools.ts:2964-2975`).
+/// (`tools.ts:2964-2975`). The ceiling counts bytes and first rounds down to a
+/// character boundary, so no cut splits a character.
 fn cut_at_section_boundary(
     output: &str,
     ceiling: usize,
@@ -7386,7 +7389,7 @@ fn cut_at_section_boundary(
     if output.len() <= ceiling {
         return (output.to_string(), output.len());
     }
-    let cut = &output[..ceiling];
+    let cut = &output[..output.floor_char_boundary(ceiling)];
     let last_section = cut.rfind("\n#### ");
     let boundary = match last_section {
         Some(i) if (i as f64) > ceiling as f64 * 0.5 => i,
