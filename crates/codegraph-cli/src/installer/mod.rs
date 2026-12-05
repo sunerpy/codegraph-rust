@@ -210,23 +210,29 @@ fn skipped_mcp_configs(
 /// The line that names each agent CodeGraph's MCP server was not added for,
 /// and the file it left unchanged.
 fn not_added_line(ctx: &InstallContext, not_added: &[(&str, Vec<PathBuf>)]) -> String {
-    let files: usize = not_added.iter().map(|(_, paths)| paths.len()).sum();
-    let agents: Vec<String> = not_added
-        .iter()
-        .map(|(name, paths)| {
-            let paths: Vec<String> = paths.iter().map(|path| tildify(ctx, path)).collect();
-            format!("{name} ({})", paths.join(", "))
-        })
-        .collect();
+    let (agents, files) = agents_with_files(ctx, not_added);
     let (left, fix) = if files == 1 {
         ("that file was", "it")
     } else {
         ("those files were", "them")
     };
     format!(
-        "CodeGraph's MCP server was not added for {}: {left} left unchanged. Fix {fix}, then run this again.",
-        agents.join(", ")
+        "CodeGraph's MCP server was not added for {agents}: {left} left unchanged. Fix {fix}, then run this again."
     )
+}
+
+/// `<agent> (<file>, <file>), <agent> (<file>)` for the summary lines, and how
+/// many files that names.
+fn agents_with_files(ctx: &InstallContext, agents: &[(&str, Vec<PathBuf>)]) -> (String, usize) {
+    let files = agents.iter().map(|(_, paths)| paths.len()).sum();
+    let named: Vec<String> = agents
+        .iter()
+        .map(|(name, paths)| {
+            let paths: Vec<String> = paths.iter().map(|path| tildify(ctx, path)).collect();
+            format!("{name} ({})", paths.join(", "))
+        })
+        .collect();
+    (named.join(", "), files)
 }
 
 /// Install project-level (`Location::Local`) MCP config for the given target
@@ -277,6 +283,8 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
 
     let reports = uninstall_targets(&ctx, &targets, location);
     let mut removed_names: Vec<&str> = Vec::new();
+    // Agents with files uninstall left unchanged, and those files.
+    let mut left_unchanged: Vec<(&str, Vec<PathBuf>)> = Vec::new();
     for report in &reports {
         match report.status {
             UninstallStatus::Removed => {
@@ -314,6 +322,9 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
                 tildify(&ctx, path)
             );
         }
+        if !report.skipped_paths.is_empty() {
+            left_unchanged.push((report.display_name, report.skipped_paths.clone()));
+        }
         // What a target could not remove on its own, such as a Codex entry
         // inside an inline table (upstream #2771).
         for note in &report.notes {
@@ -321,12 +332,10 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
         }
     }
 
-    if removed_names.is_empty() {
-        println!(
-            "\nCodeGraph was not configured in any {} agent — nothing to remove.",
-            location.as_str()
-        );
-    } else {
+    // A file left unchanged may still hold CodeGraph's entry, so an uninstall
+    // that left one does not say CodeGraph was not configured; it names those
+    // files instead.
+    if !removed_names.is_empty() {
         println!(
             "\nRemoved CodeGraph from {} agent{}: {}. Restart {} to apply.",
             removed_names.len(),
@@ -338,8 +347,30 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
                 "it"
             }
         );
+    } else if left_unchanged.is_empty() {
+        println!(
+            "\nCodeGraph was not configured in any {} agent — nothing to remove.",
+            location.as_str()
+        );
+    }
+    if !left_unchanged.is_empty() {
+        println!("\n{}", left_unchanged_line(&ctx, &left_unchanged));
     }
     Ok(())
+}
+
+/// The line that names each agent with files uninstall left unchanged, and
+/// those files, which may still hold CodeGraph's entry.
+fn left_unchanged_line(ctx: &InstallContext, left_unchanged: &[(&str, Vec<PathBuf>)]) -> String {
+    let (agents, files) = agents_with_files(ctx, left_unchanged);
+    let (entry, left, fix) = if files == 1 {
+        ("entry", "that file was", "it")
+    } else {
+        ("entries", "those files were", "them")
+    };
+    format!(
+        "CodeGraph's {entry} may still be in {agents}: {left} left unchanged. Fix {fix}, then run this again."
+    )
 }
 
 enum UninstallStatus {

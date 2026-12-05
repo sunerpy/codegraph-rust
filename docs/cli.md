@@ -349,9 +349,12 @@ config was left unchanged, because a JSON config doesn't parse, a Codex or
 Hermes config has a shape that can't take the entry, or the config can't be
 read, is named on a line of its own with that file, and the line says to fix
 the file and run the same command again, as each file's note does. The
-command still exits 0. An
-instructions file or Claude Code's `settings.json` left unchanged does not take
-an agent off the `Done!` line.
+command still exits 0. An instructions file or Claude Code's `settings.json`
+left unchanged does not take an agent off the `Done!` line. Uninstall names
+the files it left unchanged the same way, with their agents, on a line after
+its closing `Removed CodeGraph from …` line that says CodeGraph's entry may
+still be in them; when it removed nothing, that line takes the place of
+`CodeGraph was not configured in any … agent — nothing to remove.`
 
 **Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
 opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in
