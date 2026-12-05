@@ -369,6 +369,15 @@ ambiguous and the answer lists both files.
 
 ## Tool Usage Notes
 
+The answers of `codegraph_search`, `codegraph_callers`, `codegraph_callees`,
+`codegraph_impact`, `codegraph_files`, `codegraph_check` and `codegraph_node`
+for a symbol keep at most 50,000 bytes of their text. When more than 40,000
+bytes come before the last line break inside that limit, a longer answer is
+cut at that line break; otherwise it is cut after the last whole character that
+fits. A cut answer ends with `... (output truncated)` after an empty line, and
+a staleness or sync notice can still be put in front of it, so its full text is
+slightly longer than 50,000 bytes.
+
 **`codegraph_explore`** is the primary entry point for agent queries. One call
 returns the symbols relevant to a query, their verbatim source grouped by file,
 plus the call/impact graph around them. Prefer it over individual `callers`/
@@ -618,6 +627,11 @@ not an error: the view says so in an ordinary result
 A `projectPath` in a [sensitive folder](#sensitive-folders) is refused with the
 same `isError` result, `Error: Refusing to operate on …`, before any index is
 opened.
+
+A tool whose handler panics answers that call with the same `isError` result,
+`Error: tool handler panicked`, and the session answers the next call as usual.
+Every stdio session, one launched at `$HOME` included, and the Streamable HTTP
+server answer this way.
 
 ---
 

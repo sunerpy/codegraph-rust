@@ -6199,19 +6199,22 @@ fn number_source_lines_at(slice: &[&str], first_line_number: usize) -> String {
         .join("\n")
 }
 
-/// `truncateOutput` (`tools.ts:3312-3318`). `MAX_OUTPUT_LENGTH` is 50_000
-/// (`tools.ts` constant).
+/// `truncateOutput` (upstream `tools.ts:9153-9159` at v1.6.4). Rust keeps a
+/// 50,000-byte cap where upstream's `MAX_OUTPUT_LENGTH` is now 15,000
+/// (`tools.ts:163`; noted in the v1.6.4 audit, row 104). The cap counts bytes
+/// here and first rounds down to a character boundary, so no character is
+/// split; upstream slices UTF-16 code units, which can split a surrogate pair.
 fn truncate_output(text: &str) -> String {
     const MAX: usize = 50_000;
     if text.len() <= MAX {
         return text.to_string();
     }
-    let truncated = &text[..MAX];
+    let truncated = &text[..text.floor_char_boundary(MAX)];
     let last_newline = truncated.rfind('\n').unwrap_or(0);
     let cut = if last_newline as f64 > MAX as f64 * 0.8 {
         last_newline
     } else {
-        MAX
+        truncated.len()
     };
     format!("{}\n\n... (output truncated)", &truncated[..cut])
 }
@@ -7377,7 +7380,8 @@ fn fit_pointer_lines(candidates: &[String], pointer_budget: usize) -> (Vec<Strin
 /// Cut `output` at the last `#### ` file-section boundary before `ceiling` so
 /// trailing whole sections drop rather than slicing a method body; fall back to
 /// a line boundary in the degenerate single-giant-section case
-/// (`tools.ts:2964-2975`).
+/// (`tools.ts:2964-2975`). The ceiling counts bytes and first rounds down to a
+/// character boundary, so no cut splits a character.
 fn cut_at_section_boundary(
     output: &str,
     ceiling: usize,
@@ -7386,7 +7390,7 @@ fn cut_at_section_boundary(
     if output.len() <= ceiling {
         return (output.to_string(), output.len());
     }
-    let cut = &output[..ceiling];
+    let cut = &output[..output.floor_char_boundary(ceiling)];
     let last_section = cut.rfind("\n#### ");
     let boundary = match last_section {
         Some(i) if (i as f64) > ceiling as f64 * 0.5 => i,
@@ -10770,6 +10774,50 @@ mod tests {
     }
 
     #[test]
+    fn truncate_output_cuts_a_long_answer_on_a_character_boundary() {
+        const NOTE: &str = "\n\n... (output truncated)";
+        // 60,001 bytes: byte 50,000 is the second byte of the 25,000th `é`.
+        let text = format!("x{}", "é".repeat(30_000));
+        assert!(!text.is_char_boundary(50_000));
+        let out = truncate_output(&text);
+        let kept = out
+            .strip_suffix(NOTE)
+            .unwrap_or_else(|| panic!("no truncation note on a {}-byte answer", out.len()));
+        assert!(kept.len() <= 50_000, "{} bytes kept", kept.len());
+        assert!(text.starts_with(kept), "the kept text is not a prefix");
+        // No line break: the cut is the last character boundary before the cap.
+        assert_eq!(kept.len(), 49_999);
+
+        // A line break in the last fifth still decides the cut.
+        let mut text = "é".repeat(24_000);
+        text.push('\n');
+        text.push_str(&"é".repeat(10_000));
+        assert!(!text.is_char_boundary(50_000));
+        assert_eq!(
+            truncate_output(&text),
+            format!("{}{NOTE}", "é".repeat(24_000))
+        );
+    }
+
+    #[test]
+    fn truncate_output_cuts_ascii_where_it_always_did() {
+        const NOTE: &str = "\n\n... (output truncated)";
+        let mut long = "x".repeat(49_000);
+        long.push('\n');
+        long.push_str(&"y".repeat(5_000));
+        assert_eq!(
+            truncate_output(&long),
+            format!("{}{NOTE}", "x".repeat(49_000))
+        );
+        assert_eq!(
+            truncate_output(&"z".repeat(60_000)),
+            format!("{}{NOTE}", "z".repeat(50_000))
+        );
+        let exact = "w".repeat(50_000);
+        assert_eq!(truncate_output(&exact), exact);
+    }
+
+    #[test]
     fn ext_cut_at_section_boundary_prefers_section() {
         let mut s = String::from("head\n");
         s.push_str(&"a".repeat(100));
@@ -10777,6 +10825,20 @@ mod tests {
         s.push_str(&"b".repeat(400));
         let (out, _) = cut_at_section_boundary(&s, 200, &[]);
         assert!(out.contains("output truncated to budget"), "got: {out}");
+    }
+
+    #[test]
+    fn cut_at_section_boundary_cuts_on_a_character_boundary() {
+        // Byte 200 is the second byte of the 100th `é`, and there is neither a
+        // section nor a line to cut at.
+        let output = format!("x{}", "é".repeat(300));
+        assert!(!output.is_char_boundary(200));
+        let (out, kept) = cut_at_section_boundary(&output, 200, &[]);
+        assert_eq!(kept, 199);
+        assert_eq!(
+            out,
+            format!("x{}{}", "é".repeat(99), truncation_note(false))
+        );
     }
 
     #[test]
