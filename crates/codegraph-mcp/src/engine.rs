@@ -6199,10 +6199,11 @@ fn number_source_lines_at(slice: &[&str], first_line_number: usize) -> String {
         .join("\n")
 }
 
-/// `truncateOutput` (`tools.ts:3312-3318`). `MAX_OUTPUT_LENGTH` is 50_000
-/// (`tools.ts` constant). The cap counts bytes here and first rounds down to a
-/// character boundary: upstream slices a JavaScript string, which never splits
-/// a character.
+/// `truncateOutput` (upstream `tools.ts:9153-9159` at v1.6.4). Rust keeps a
+/// 50,000-byte cap where upstream's `MAX_OUTPUT_LENGTH` is now 15,000
+/// (`tools.ts:163`; noted in the v1.6.4 audit, row 104). The cap counts bytes
+/// here and first rounds down to a character boundary, so no character is
+/// split; upstream slices UTF-16 code units, which can split a surrogate pair.
 fn truncate_output(text: &str) -> String {
     const MAX: usize = 50_000;
     if text.len() <= MAX {

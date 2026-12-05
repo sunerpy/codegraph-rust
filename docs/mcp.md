@@ -371,10 +371,12 @@ ambiguous and the answer lists both files.
 
 The answers of `codegraph_search`, `codegraph_callers`, `codegraph_callees`,
 `codegraph_impact`, `codegraph_files`, `codegraph_check` and `codegraph_node`
-for a symbol are capped at 50,000 bytes. A longer answer is cut at its last
-line break before the cap when that break comes after the first 40,000 bytes,
-and otherwise after the last whole character that fits; it ends with
-`... (output truncated)`.
+for a symbol keep at most 50,000 bytes of their text. When more than 40,000
+bytes come before the last line break inside that limit, a longer answer is
+cut at that line break; otherwise it is cut after the last whole character that
+fits. A cut answer ends with `... (output truncated)` after an empty line, and
+a staleness or sync notice can still be put in front of it, so its full text is
+slightly longer than 50,000 bytes.
 
 **`codegraph_explore`** is the primary entry point for agent queries. One call
 returns the symbols relevant to a query, their verbatim source grouped by file,
