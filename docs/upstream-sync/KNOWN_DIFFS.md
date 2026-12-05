@@ -1665,3 +1665,29 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   `codegraph init` (`auto_init.rs` in `codegraph-mcp` and in the CLI; the
   [MCP reference](../mcp.md#automatic-initialization-opt-in)). It is off by
   default, and while it is off no session builds an index.
+
+### Installer
+
+- **Files the installer can't read.** colby reads an instructions file
+  (`replaceOrAppendMarkedSection` and `removeMarkedSection`,
+  `src/installer/targets/shared.ts`), Codex's `config.toml` (`writeMcpEntry`
+  and `uninstall`, `targets/codex.ts`) and Hermes's `config.yaml` (`readText`,
+  `targets/hermes.ts`) with `readFileSync(path, 'utf-8')`, which decodes bytes
+  that aren't UTF-8 as U+FFFD, and an install that edits the file writes the
+  decoded text back; its Hermes target reads a file it can't open as empty.
+  The port creates such a file only when nothing is at its path. A file in
+  another encoding, or one it can't open, is reported `Skipped (left
+  unchanged)` with a note that names the file and the reason, and install,
+  the `skill update` refresh and uninstall neither write nor delete it
+  (`read_text_file`, `shared.rs`; the
+  [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
+- **A byte-order mark before the first line.** colby's TOML statement scan
+  (`scanTomlStatements`, `targets/toml.ts`) and Hermes's line reader
+  (`splitText`, `targets/hermes.ts`) read the first line with a UTF-8
+  byte-order mark in front of it, so a `[mcp_servers.codegraph]` header, a
+  dotted key or `mcp_servers` written there goes unseen and install adds a
+  second definition: invalid TOML, which Codex then refuses to load, or a
+  second top-level `mcp_servers`, of which a YAML reader keeps one. The port
+  skips the mark when it reads the first line and keeps it in front when it
+  writes the file (`scan_toml_statements`, `shared.rs`; `split_text`,
+  `targets/hermes.rs`).

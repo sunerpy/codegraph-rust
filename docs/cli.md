@@ -332,20 +332,37 @@ codegraph uninstall --target=claude --local      # remove one agent's local conf
 Behavior is idempotent (upsert by the `codegraph` key). `uninstall` removes only
 codegraph's own entry and leaves other MCP servers intact.
 
+**Files install can't read, and the summary.** Install and the `skill update`
+refresh create an instructions file (below), Codex's `config.toml` or Hermes's
+`config.yaml` only when nothing is at its path. Such a file that is there but
+can't be read as UTF-8 text, for example one saved as Latin-1 or UTF-16 or one
+the user has no permission to read, is neither written nor deleted by them or
+by uninstall: it is reported as `Skipped (left unchanged)` with a note that
+names the file and the reason. The sweeps of a stale Cursor rules file and of
+opencode's legacy Windows folder leave such a file alone without a note.
+Install's closing `Done! Restart your agent to use CodeGraph: …` line lists only
+the agents CodeGraph's MCP server was added for. An agent whose MCP config was
+left unchanged, because a JSON config doesn't parse, a Codex or Hermes config
+has a shape that can't take the entry, or the config can't be read, is named on
+a line of its own with that file, and the line says to fix the file and run
+`codegraph install` again. The command still exits 0. An instructions file left
+unchanged does not take an agent off the `Done!` line.
+
 **Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
 opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in
 a section between `<!-- CODEGRAPH_START -->` and `<!-- CODEGRAPH_END -->` lines.
 A marker counts only alone on its line (spaces, tabs, a byte-order mark at the
 start of the file and the `\r` of a CRLF aside), and each end marker closes the
 nearest start marker before it, so a stray marker, such as half of a section
-deleted by hand or a marker quoted in a sentence, stays plain text. Install and
-the `skill update` refresh rewrite only the bytes between the first section's
-markers, in that section's own line breaks. A further section is a duplicate
-and is removed, and the text on either side is rejoined with one blank line.
-With no section yet, the section is appended after the existing bytes, which
-are left exactly as they were; a CRLF file gets CRLF. Uninstall, and the sweep
-of a stale Cursor rules file, strip only well-formed sections and delete a file
-left blank.
+deleted by hand or a marker quoted in a sentence, stays plain text. In a file
+that reads as UTF-8, install and the `skill update` refresh rewrite only the
+bytes between the first section's markers, in that section's own line breaks;
+a file that doesn't is left unchanged, as described above. A further section
+is a duplicate and is removed, and the text on either side is rejoined with
+one blank line. With no section yet, the section is appended after the
+existing bytes, which are left exactly as they were; a CRLF file gets CRLF.
+Uninstall, and the sweep of a stale Cursor rules file, strip only well-formed
+sections and delete a file left blank.
 
 **opencode's section.** OpenCode lists a direct MCP tool as
 `<server key>_<tool name>`, so under the `codegraph` key the installer writes,
@@ -397,10 +414,13 @@ that table. An entry written with dotted keys (`codegraph.command = …` under
 as written, and install says so. When `mcp_servers` itself is a value, an
 inline table or an array of tables, no table can be added without breaking the
 file: install reports `Skipped (left unchanged)` for `config.toml`, with a note
-that names the line and what to change, and exits 0 as for an unparseable JSON
-config. Uninstall removes the table, every copy, its sub-tables and any dotted
-or inline definition as whole statements; it reports, and does not edit, an
-entry inside an inline `mcp_servers` table. The file keeps its line breaks.
+that names the line and what to change, and, as for an unparseable JSON config,
+exits 0 and names Codex CLI apart from the `Done!` line. Uninstall removes the
+table, every copy, its sub-tables and any dotted or inline definition as whole
+statements; it reports, and does not edit, an entry inside an inline
+`mcp_servers` table. A UTF-8 byte-order mark at the start of the file is read
+past, so a header or key on the first line is found, and it stays in front when
+the file is written. The file keeps its line breaks.
 
 **Hermes Agent.** Hermes is global-only: `$HERMES_HOME/config.yaml` (default
 `~/.hermes/config.yaml`) gets one `mcp_servers.codegraph` entry and nothing
@@ -416,9 +436,11 @@ the user's and is not changed, except that a block entry missing `command` or
 siblings, the codegraph key is found quoted or written on one line, and
 `mcp_servers: {}` becomes a block. A one-line `mcp_servers: {…}` that holds
 other servers is reported `Skipped (left unchanged)` with a note; one that holds
-codegraph is left as written, and uninstall says it can't remove it. The file
-keeps its line breaks and is written only when something changed. Uninstall
-also removes a `- codegraph` line from `platform_toolsets.cli`.
+codegraph is left as written, and uninstall says it can't remove it. A UTF-8
+byte-order mark before the first line is read past, so an `mcp_servers:` there
+is found, and it is kept. The file keeps its line breaks and is written only
+when something changed. Uninstall also removes a `- codegraph` line from
+`platform_toolsets.cli`.
 
 **Zuno.** `--target=zuno` supports both locations. Global files are
 `$XDG_CONFIG_HOME/zuno/zuno.json[c]` and
@@ -565,7 +587,9 @@ Gemini CLI, and Zuno. It follows the marker rules of
 [`codegraph install`](#codegraph-install--uninstall--wire-up-ai-agents): only
 the bytes between the first well-formed section's markers are replaced, in that
 section's line breaks, a duplicate section is removed, a stray marker stays
-text, and the user's instructions around the section are kept byte for byte.
+text, and, in a file that reads as UTF-8, the user's instructions around the
+section are kept byte for byte. A file that can't be read as UTF-8 text is
+reported `Skipped (left unchanged)` with a note, with or without `--dry-run`.
 opencode's file gets opencode's section. For example:
 
 ```bash

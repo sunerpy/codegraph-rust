@@ -337,9 +337,10 @@ Five differences remain. A config that can't take CodeGraph's entry without
 being rewritten, a Codex `mcp_servers` set as a value, an inline table or an
 array of tables, or a Hermes one-line `mcp_servers` mapping that holds other
 servers, is reported `Skipped (left unchanged)` with a note and the command
-exits 0, as an unparseable JSON config already is; upstream throws and the
-CLI exits 1. The target's other files are still written, so the notes do not
-say that nothing changed. Rust has no `install --refresh`: `codegraph skill
+exits 0, as an unparseable JSON config already is, with the agent named apart
+from the install summary's `Done!` line; upstream throws and the CLI exits 1.
+The target's other files are still written, so the notes do not say that
+nothing changed. Rust has no `install --refresh`: `codegraph skill
 update` refreshes the instructions, through `managed_instructions_block` for
 opencode, and a re-install refreshes everything. A byte-order mark is allowed
 before a marker only at the start of the file, where upstream accepts U+FEFF
@@ -350,7 +351,13 @@ clause is upstream's. The shared-file case covers Codex and Zuno, the Rust
 targets that write the project's `AGENTS.md`; Rust has no Droid, Kimi or Pi
 target. Hermes's handling of `platform_toolsets` (0.22.2 rejecting the name,
 0.22.4 reading it as an allowlist) is taken from upstream's commit message and
-the hermes-agent source it cites, not checked against Hermes here.
+the hermes-agent source it cites, not checked against Hermes here. Two more
+differences are kept on purpose, in the same files, and listed under
+[Installer in `KNOWN_DIFFS.md`](KNOWN_DIFFS.md#installer): a file the installer
+can't read as UTF-8 text is left unchanged with a note, where upstream decodes
+it lossily and writes it back, and a byte-order mark before the first line of
+`config.toml` or `config.yaml` no longer hides that line, which upstream still
+misses.
 
 ### 2026-12-04 — `v0.57.0` RELEASED: the 2026-12-03 and 2026-12-04 ports shipped
 
