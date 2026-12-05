@@ -36,37 +36,43 @@ pub fn child_by_field<'tree>(node: SyntaxNode<'tree>, field: &str) -> Option<Syn
 /// walking back. `None` for the root, when nothing comes before that run, and
 /// when no named sibling starts at the byte of a `node` that is not named.
 ///
-/// For a named `node` the run ends with `node` itself. Siblings start in
-/// non-decreasing byte order, so the named siblings that share its start
-/// byte are zero-width ones right before it; this steps back over them from
-/// `node`. A tree-sitter node keeps no link to its parent, so every
-/// `prev_named_sibling` call walks down from the root of the tree to
-/// `node`'s parent, then through the parent's children: a step costs more
-/// the deeper `node` sits, and a long run of siblings adds about the
-/// logarithm of its length, as tree-sitter keeps it in a balanced tree. This
-/// makes one such call, plus one per zero-width sibling it steps over.
-/// Scanning the parent's named children from the first instead cost every
-/// declaration the whole list, which is quadratic in a file or class body
-/// that holds thousands of declarations. A `node` that is not named is not
-/// among those children, so it is still placed by that scan, at the first of
-/// them that starts at its byte.
+/// Siblings start in non-decreasing byte order, so only a zero-width sibling
+/// can start at the byte of the one after it. For a named `node` that is not
+/// zero-width, the answer is its previous named sibling, unless that sibling
+/// starts at `node`'s byte. A tree-sitter node keeps no link to its parent,
+/// so `prev_named_sibling` walks down from the root of the tree to `node`'s
+/// parent, then through the parent's children: it costs more the deeper
+/// `node` sits, and a long run of siblings adds about the logarithm of its
+/// length, as tree-sitter keeps it in a balanced tree. Scanning the parent's
+/// named children from the first instead costs the whole list, which made
+/// the decorator lookups quadratic in a file or class body that holds
+/// thousands of declarations.
+///
+/// The scan still answers when `node` is not named (it is not among those
+/// children), when `node` is zero-width, and when its previous named sibling
+/// starts at its byte, which makes that sibling zero-width. Zero-width named
+/// nodes are what error recovery leaves behind, a missing name for one, and
+/// tree-sitter 0.27.1's `prev_named_sibling` can get them wrong: when such a
+/// node ends a hidden node that is not empty, it can skip the named siblings
+/// before it. Dart's `void f(@A final) {}` leaves a missing name after `@A`,
+/// and `prev_named_sibling` answers `None` for it.
 pub(crate) fn named_sibling_before_run(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
     let start = node.start_byte();
-    if !node.is_named() {
-        let parent = node.parent()?;
-        return parent
-            .named_children(&mut parent.walk())
-            .find(|sibling| sibling.start_byte() == start)?
-            .prev_named_sibling();
-    }
-    let mut previous = node.prev_named_sibling();
-    while let Some(sibling) = previous {
-        if sibling.start_byte() != start {
-            break;
+    if node.is_named() && node.end_byte() > start {
+        let previous = node.prev_named_sibling();
+        if previous.is_none_or(|sibling| sibling.start_byte() != start) {
+            return previous;
         }
-        previous = sibling.prev_named_sibling();
     }
-    previous
+    let parent = node.parent()?;
+    let mut before = None;
+    for sibling in parent.named_children(&mut parent.walk()) {
+        if sibling.start_byte() == start {
+            return before;
+        }
+        before = Some(sibling);
+    }
+    None
 }
 
 /// tree-sitter node kinds (across grammars) for a LITERAL expression sitting in
@@ -11663,13 +11669,15 @@ def compute():
     /// where they used to number the parent's named children from the
     /// first. Over trees with decorators and syntax errors, at every node:
     /// `named_child(i)` and each child's `parent` agree with the cursor's
-    /// list of named children; each named child's previous named sibling is
-    /// the one before it in that list, and the sibling before its run is the
-    /// one before the first of the list that starts at its byte; an
-    /// anonymous child gets the one before what a scan of the list finds.
-    /// `D.java` and `f.cs` leave a zero-width name right before the
-    /// parameters or the body, the case where the run holds an earlier
-    /// sibling.
+    /// list of named children; each named child that is not zero-width has
+    /// the one before it in that list as its previous named sibling; the
+    /// sibling before a named child's run is the one before the first of
+    /// the list that starts at its byte; an anonymous child gets the one
+    /// before what a scan of the list finds. `D.java` and `f.cs` leave a
+    /// zero-width name right before the parameters or the body, the case
+    /// where the run holds an earlier sibling. `g.dart` leaves one at the end
+    /// of hidden nodes that are not empty, after `@A`, where tree-sitter's
+    /// `prev_named_sibling` answers `None` instead of the annotation.
     #[test]
     fn named_sibling_before_run_agrees_with_a_scan_of_the_parents_named_children() {
         let typescript = r#"
@@ -11793,8 +11801,10 @@ class K {
             (Language::ArkTs, "src/d.ets", arkts),
             (Language::CSharp, "src/e.cs", csharp),
             (Language::CSharp, "src/f.cs", "[A] class{}\n"),
+            (Language::Dart, "src/g.dart", "void f(@A final) {}\n"),
         ];
         let mut zero_width_runs = 0;
+        let mut zero_width_after_a_sibling = 0;
         for (language, file, source) in sources {
             let spec = crate::lang::spec_for_language(language).expect("spec");
             let parsed = spec.pre_parse(source, file);
@@ -11814,8 +11824,13 @@ class K {
                     let at = || format!("{file}: {} at byte {}", child.kind(), child.start_byte());
                     assert_eq!(node.named_child(j as u32), Some(child), "{}", at());
                     assert_eq!(child.parent(), Some(node), "{}", at());
-                    let previous = j.checked_sub(1).map(|i| named[i]);
-                    assert_eq!(child.prev_named_sibling(), previous, "{}", at());
+                    let zero_width = child.start_byte() == child.end_byte();
+                    // tree-sitter can get a zero-width node's previous named
+                    // sibling wrong (g.dart), so the helper scans for those.
+                    if !zero_width {
+                        let previous = j.checked_sub(1).map(|i| named[i]);
+                        assert_eq!(child.prev_named_sibling(), previous, "{}", at());
+                    }
                     let first = named
                         .iter()
                         .position(|sibling| sibling.start_byte() == child.start_byte())
@@ -11824,6 +11839,9 @@ class K {
                         zero_width_runs += 1;
                     }
                     let before_run = first.checked_sub(1).map(|i| named[i]);
+                    if zero_width && before_run.is_some() {
+                        zero_width_after_a_sibling += 1;
+                    }
                     assert_eq!(
                         super::named_sibling_before_run(child),
                         before_run,
@@ -11855,6 +11873,10 @@ class K {
         assert!(
             zero_width_runs > 0,
             "no zero-width named sibling sat right before a node at its byte"
+        );
+        assert!(
+            zero_width_after_a_sibling > 0,
+            "no zero-width named node had a named sibling before its run"
         );
     }
 
