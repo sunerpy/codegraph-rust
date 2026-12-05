@@ -1748,3 +1748,85 @@ fn claude_settings_that_are_not_utf8_are_left_alone_and_claude_stays_on_the_done
     assert_eq!(out.matches(&skipped).count(), 1, "uninstall: {out}");
     assert_eq!(out.matches(&noted).count(), 1, "uninstall: {out}");
 }
+
+// ===================== The uninstall summary names files left unchanged ======
+//
+// Uninstall leaves a file it can't read as UTF-8 text as it is, and says so
+// for that file. Its closing line did not: it said CodeGraph was removed, or
+// that CodeGraph "was not configured in any agent", while CodeGraph's entry
+// may still be in the file it left. Such files are named on a line of their
+// own, with their agents.
+
+/// A Latin-1 `~/.claude.json` that holds CodeGraph's entry.
+const LATIN1_CLAUDE_JSON: &[u8] = b"{\n  \"mcpServers\": {\n    \"codegraph\": {\n      \"command\": \"codegraph\"\n    }\n  },\n  \"theme\": \"Caf\xe9\"\n}\n";
+
+#[test]
+fn the_uninstall_summary_of_a_normal_uninstall_is_unchanged() {
+    let fx = Fixture::new("uninstall-summary-normal");
+    install_summary(&fx, &["install", "--target=claude", "--global", "--yes"]);
+    let out = install_summary(&fx, &["uninstall", "--target=claude", "--global"]);
+    assert!(
+        out.ends_with("\n\nRemoved CodeGraph from 1 agent: Claude Code. Restart it to apply.\n"),
+        "{out}"
+    );
+    let out = install_summary(&fx, &["uninstall", "--target=claude", "--global"]);
+    assert!(
+        out.ends_with(
+            "\n\nCodeGraph was not configured in any global agent — nothing to remove.\n"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_file_uninstall_left_unchanged_is_named_after_what_it_removed() {
+    let fx = Fixture::new("uninstall-summary-removed-and-left");
+    install_summary(&fx, &["install", "--target=claude", "--global", "--yes"]);
+    let claude_json = fx.home.join(".claude.json");
+    write_bytes(&claude_json, LATIN1_CLAUDE_JSON);
+    let out = install_summary(&fx, &["uninstall", "--target=claude", "--global"]);
+    assert_eq!(fs::read(&claude_json).unwrap(), LATIN1_CLAUDE_JSON, "{out}");
+    assert!(
+        out.ends_with(
+            "\n\nRemoved CodeGraph from 1 agent: Claude Code. Restart it to apply.\n\n\
+             CodeGraph's entry may still be in Claude Code (~/.claude.json): that file was \
+             left unchanged. Fix it, then run this again.\n"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_uninstall_that_only_left_files_unchanged_does_not_say_codegraph_was_not_configured() {
+    let fx = Fixture::new("uninstall-summary-only-left");
+    let claude_json = fx.home.join(".claude.json");
+    write_bytes(&claude_json, LATIN1_CLAUDE_JSON);
+    let out = install_summary(&fx, &["uninstall", "--target=claude", "--global"]);
+    assert_eq!(fs::read(&claude_json).unwrap(), LATIN1_CLAUDE_JSON, "{out}");
+    assert!(!out.contains("was not configured"), "{out}");
+    assert!(!out.contains("Removed CodeGraph"), "{out}");
+    assert!(
+        out.ends_with(
+            "\n\nCodeGraph's entry may still be in Claude Code (~/.claude.json): that file was \
+             left unchanged. Fix it, then run this again.\n"
+        ),
+        "{out}"
+    );
+
+    let fx = Fixture::new("uninstall-summary-only-left-several");
+    write_bytes(&fx.home.join(".claude.json"), LATIN1_CLAUDE_JSON);
+    write_bytes(&global_instructions(&fx, "claude"), LATIN1_NOTES);
+    let codex_bytes = b"# caf\xe9\n[mcp_servers.codegraph]\ncommand = \"codegraph\"\n";
+    write_bytes(&fx.codex_config(), codex_bytes);
+    let out = install_summary(&fx, &["uninstall", "--target=claude,codex", "--global"]);
+    assert_eq!(fs::read(fx.codex_config()).unwrap(), codex_bytes, "{out}");
+    assert!(!out.contains("was not configured"), "{out}");
+    assert!(
+        out.ends_with(
+            "\n\nCodeGraph's entries may still be in Claude Code (~/.claude.json, \
+             ~/.claude/CLAUDE.md), Codex CLI (~/.codex/config.toml): those files were left \
+             unchanged. Fix them, then run this again.\n"
+        ),
+        "{out}"
+    );
+}
