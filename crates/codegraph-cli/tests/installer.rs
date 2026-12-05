@@ -1084,7 +1084,21 @@ fn skill_update_moves_an_opencode_install_onto_its_block_once_and_keeps_the_user
     fx.run(&["install", "--target=opencode", "--global", "--yes"]);
     let agents = global_instructions(&fx, "opencode");
     let notes = "# My opencode rules\n\n";
-    fs::write(&agents, format!("{notes}{plain}\n")).unwrap();
+    let earlier = format!("{notes}{plain}\n");
+    fs::write(&agents, &earlier).unwrap();
+
+    let preview = fx.run(&[
+        "skill",
+        "update",
+        "--target=opencode",
+        "--global",
+        "--dry-run",
+    ]);
+    assert!(
+        preview.contains("would refresh managed instructions"),
+        "{preview}"
+    );
+    assert_eq!(read(&agents), earlier, "a dry run writes nothing");
 
     let out = fx.run(&["skill", "update", "--target=opencode", "--global"]);
     let text = read(&agents);

@@ -164,6 +164,13 @@ pub trait AgentTarget {
         None
     }
 
+    /// The block this target writes into its managed instructions file.
+    /// Default: the plain CodeGraph block; opencode writes its own, which
+    /// names the MCP tools the way OpenCode lists them.
+    fn managed_instructions_block(&self) -> &'static str {
+        shared::CODEGRAPH_INSTRUCTIONS_BLOCK
+    }
+
     /// Preview the marker-block refresh without writing. Used by
     /// `codegraph skill update --dry-run`.
     fn preview_managed_instructions(
@@ -173,7 +180,7 @@ pub trait AgentTarget {
     ) -> Option<FileWrite> {
         self.managed_instructions_path(ctx, loc)
             .map(|path| FileWrite {
-                action: shared::instructions_entry_action(&path),
+                action: shared::instructions_entry_action(&path, self.managed_instructions_block()),
                 path,
             })
     }
@@ -186,7 +193,7 @@ pub trait AgentTarget {
         loc: Location,
     ) -> Option<FileWrite> {
         self.managed_instructions_path(ctx, loc)
-            .map(|path| shared::upsert_instructions_entry(&path))
+            .map(|path| shared::upsert_instructions_entry(&path, self.managed_instructions_block()))
     }
 
     // --- Skill-capability surface (all default; targets opt in) --------------

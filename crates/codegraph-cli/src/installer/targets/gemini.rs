@@ -67,7 +67,10 @@ impl AgentTarget for GeminiTarget {
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let files = vec![
             write_mcp_entry(ctx, loc),
-            upsert_instructions_entry(&instructions_path(ctx, loc)),
+            upsert_instructions_entry(
+                &instructions_path(ctx, loc),
+                self.managed_instructions_block(),
+            ),
         ];
         WriteResult {
             files,

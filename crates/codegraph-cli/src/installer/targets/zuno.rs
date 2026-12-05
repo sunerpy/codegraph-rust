@@ -104,7 +104,10 @@ impl AgentTarget for ZunoTarget {
         WriteResult {
             files: vec![
                 write_mcp_entry(ctx, loc),
-                upsert_instructions_entry(&instructions_path(ctx, loc)),
+                upsert_instructions_entry(
+                    &instructions_path(ctx, loc),
+                    self.managed_instructions_block(),
+                ),
             ],
             notes: Vec::new(),
         }

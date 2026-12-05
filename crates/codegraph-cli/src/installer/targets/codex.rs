@@ -102,7 +102,13 @@ impl AgentTarget for CodexTarget {
     // Ports codexTarget.install (codex.ts:76).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let (mcp, note) = write_mcp_entry(ctx, loc);
-        let files = vec![mcp, upsert_instructions_entry(&instructions_path(ctx, loc))];
+        let files = vec![
+            mcp,
+            upsert_instructions_entry(
+                &instructions_path(ctx, loc),
+                self.managed_instructions_block(),
+            ),
+        ];
         let mut notes: Vec<String> = note.into_iter().collect();
         if loc == Location::Local {
             notes.push(trust_note(ctx));

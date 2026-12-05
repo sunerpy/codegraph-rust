@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, parse_json_object,
-    read_config_file, remove_nested_key_jsonc, remove_three_level_key_jsonc, to_upstream_json,
-    upsert_instructions_entry, upsert_three_level_key_jsonc, write_json_file,
+    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, OPENCODE_INSTRUCTIONS_BLOCK,
+    parse_json_object, read_config_file, remove_nested_key_jsonc, remove_three_level_key_jsonc,
+    to_upstream_json, upsert_instructions_entry, upsert_three_level_key_jsonc, write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -128,7 +128,13 @@ impl AgentTarget for OpencodeTarget {
     // Ports opencodeTarget.install (opencode.ts:151).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let mut files = vec![write_mcp_entry(ctx, loc)];
-        files.push(upsert_instructions_entry(&instructions_path(ctx, loc)));
+        // OpenCode's block names the tools the way OpenCode lists them
+        // (`codegraph_codegraph_explore`, upstream #3403), and replaces the
+        // plain block an earlier install wrote.
+        files.push(upsert_instructions_entry(
+            &instructions_path(ctx, loc),
+            self.managed_instructions_block(),
+        ));
         if loc == Location::Global {
             files.extend(cleanup_legacy_windows_state(ctx));
         }
@@ -163,6 +169,10 @@ impl AgentTarget for OpencodeTarget {
 
     fn managed_instructions_path(&self, ctx: &InstallContext, loc: Location) -> Option<PathBuf> {
         Some(instructions_path(ctx, loc))
+    }
+
+    fn managed_instructions_block(&self) -> &'static str {
+        OPENCODE_INSTRUCTIONS_BLOCK.as_str()
     }
 
     fn supports_skills(&self, _loc: Location) -> bool {

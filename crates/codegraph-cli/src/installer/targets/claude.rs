@@ -110,7 +110,10 @@ impl AgentTarget for ClaudeCodeTarget {
         if opts.front_load_hook {
             files.push(write_prompt_hook_entry(ctx, loc));
         }
-        files.push(upsert_instructions_entry(&instructions_path(ctx, loc)));
+        files.push(upsert_instructions_entry(
+            &instructions_path(ctx, loc),
+            self.managed_instructions_block(),
+        ));
         WriteResult {
             files,
             notes: Vec::new(),

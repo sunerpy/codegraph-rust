@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
@@ -51,6 +51,30 @@ For code research:
 
 If there is no `.codegraph/` directory, do not create one unless the user asks.
 <!-- CODEGRAPH_END -->";
+
+/// OpenCode's block: the same text with each MCP tool named the way OpenCode
+/// lists it, and one sentence more (upstream #3403). OpenCode registers a
+/// direct MCP tool as `<server key>_<tool name>`, so under the key the
+/// installer writes, `codegraph_explore` is `codegraph_codegraph_explore`
+/// there; the plain block sent its agents after tools that do not exist.
+///
+/// The sentence names the tools both ways because the file can be shared: the
+/// project's `AGENTS.md` is read by Codex and Zuno too, and dotfiles often link
+/// several agents' files to one. So this block serves every agent reading it,
+/// and a target writing the plain block keeps this one where it finds it
+/// ([`upsert_instructions_entry`]) rather than trade blocks with OpenCode on
+/// every install. The `codegraph` CLI lines are the same for all.
+pub static OPENCODE_INSTRUCTIONS_BLOCK: LazyLock<String> = LazyLock::new(|| {
+    use codegraph_mcp::opencode::{opencode_tool_name, with_opencode_tool_names};
+    let renamed = with_opencode_tool_names(CODEGRAPH_INSTRUCTIONS_BLOCK);
+    let body = renamed
+        .strip_suffix(CODEGRAPH_SECTION_END)
+        .expect("the instructions block ends with its end marker");
+    format!(
+        "{body}\nOpenCode puts the MCP server's key in front of each tool's name, so it lists every tool above with a second `codegraph_` in front: `{}` where other agents list `codegraph_explore`; if the server is registered under another key, that key replaces the first `codegraph_`.\n{CODEGRAPH_SECTION_END}",
+        opencode_tool_name("codegraph_explore")
+    )
+});
 
 /// The MCP-server config block codegraph injects. Ports `getMcpServerConfig`
 /// (shared.ts:24). The Rust port launches the `codegraph` binary directly with
@@ -880,14 +904,33 @@ pub fn replace_or_append_marked_section(
     FileAction::Updated
 }
 
-/// Preview what [`upsert_instructions_entry`] would do without writing.
-pub fn instructions_entry_action(path: &Path) -> FileAction {
+/// `block`, unless it is the plain block and `content`'s first section is
+/// already OpenCode's, line breaks aside (upstream #3403). Agents share
+/// instructions files, and OpenCode's block names the tools both ways, so
+/// keeping it settles a shared file on one block whatever order the agents
+/// install in; otherwise each install would rewrite the other agent's block.
+fn block_for<'a>(content: &str, block: &'a str) -> &'a str {
+    if block != CODEGRAPH_INSTRUCTIONS_BLOCK {
+        return block;
+    }
+    let opencode = OPENCODE_INSTRUCTIONS_BLOCK.as_str();
+    match find_marked_sections(content, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END).first() {
+        Some(first) if with_line_breaks(&content[first.start..first.end], "\n") == opencode => {
+            opencode
+        }
+        _ => block,
+    }
+}
+
+/// Preview what [`upsert_instructions_entry`] would do with `block` without
+/// writing.
+pub fn instructions_entry_action(path: &Path, block: &str) -> FileAction {
     let Ok(content) = fs::read_to_string(path) else {
         return FileAction::Created;
     };
     let next = with_marked_section(
         &content,
-        CODEGRAPH_INSTRUCTIONS_BLOCK,
+        block_for(&content, block),
         CODEGRAPH_SECTION_START,
         CODEGRAPH_SECTION_END,
     );
@@ -898,14 +941,17 @@ pub fn instructions_entry_action(path: &Path) -> FileAction {
     }
 }
 
-/// Upsert the CodeGraph instructions block. Ports `upsertInstructionsEntry`
-/// (shared.ts:185) — the `appended` action is folded into `Updated` there too.
-/// The one write behind install and the `skill update` refresh: it never
-/// changes a byte outside the section.
-pub fn upsert_instructions_entry(path: &Path) -> FileWrite {
+/// Upsert a CodeGraph instructions block: [`CODEGRAPH_INSTRUCTIONS_BLOCK`],
+/// or OpenCode's [`OPENCODE_INSTRUCTIONS_BLOCK`]. Ports
+/// `upsertInstructionsEntry` (shared.ts:185) — the `appended` action is
+/// folded into `Updated` there too. The one write behind install and the
+/// `skill update` refresh: it never changes a byte outside the section, and
+/// the plain block keeps an OpenCode block it finds (see [`block_for`]).
+pub fn upsert_instructions_entry(path: &Path, block: &str) -> FileWrite {
+    let block = fs::read_to_string(path).map_or(block, |content| block_for(&content, block));
     let action = replace_or_append_marked_section(
         path,
-        CODEGRAPH_INSTRUCTIONS_BLOCK,
+        block,
         CODEGRAPH_SECTION_START,
         CODEGRAPH_SECTION_END,
     );
@@ -1861,9 +1907,70 @@ mod tests {
     }
 
     #[test]
+    fn opencode_block_names_each_tool_the_way_opencode_lists_it() {
+        let opencode = OPENCODE_INSTRUCTIONS_BLOCK.as_str();
+        assert!(opencode.starts_with(&format!("{CODEGRAPH_SECTION_START}\n")));
+        assert!(opencode.ends_with(&format!("\n{CODEGRAPH_SECTION_END}")));
+        for tool in [
+            "codegraph_status",
+            "codegraph_explore",
+            "codegraph_search",
+            "codegraph_node",
+        ] {
+            assert!(
+                opencode.contains(&format!("`codegraph_{tool}`")),
+                "{tool} as OpenCode lists it"
+            );
+        }
+        assert!(opencode.contains(
+            "`codegraph_codegraph_explore` where other agents list `codegraph_explore`; if the server is registered under another key, that key replaces the first `codegraph_`."
+        ));
+        // The CLI lines read the same for every agent.
+        for line in CODEGRAPH_INSTRUCTIONS_BLOCK
+            .lines()
+            .filter(|line| line.contains("`codegraph "))
+        {
+            assert!(opencode.lines().any(|own| own == line), "kept: {line}");
+        }
+        // The block every other agent writes is the one it always wrote.
+        assert!(!CODEGRAPH_INSTRUCTIONS_BLOCK.contains("codegraph_codegraph_"));
+    }
+
+    #[test]
+    fn the_plain_block_keeps_an_opencode_block_it_finds_and_replaces_any_other() {
+        let file = ScratchFile::new("AGENTS.md");
+        let opencode = OPENCODE_INSTRUCTIONS_BLOCK.as_str();
+        let shared = crlf(&format!("# Team rules\n\n{opencode}\n"));
+        fs::write(&file.path, &shared).unwrap();
+        assert_eq!(
+            upsert_instructions_entry(&file.path, CODEGRAPH_INSTRUCTIONS_BLOCK).action,
+            FileAction::Unchanged
+        );
+        assert_eq!(fs::read_to_string(&file.path).unwrap(), shared);
+        assert_eq!(
+            instructions_entry_action(&file.path, CODEGRAPH_INSTRUCTIONS_BLOCK),
+            FileAction::Unchanged
+        );
+
+        fs::write(&file.path, format!("{LEGACY_BLOCK}\n")).unwrap();
+        upsert_instructions_entry(&file.path, CODEGRAPH_INSTRUCTIONS_BLOCK);
+        assert_eq!(
+            fs::read_to_string(&file.path).unwrap(),
+            format!("{CODEGRAPH_INSTRUCTIONS_BLOCK}\n")
+        );
+        upsert_instructions_entry(&file.path, opencode);
+        assert_eq!(
+            fs::read_to_string(&file.path).unwrap(),
+            format!("{opencode}\n"),
+            "OpenCode replaces the plain block with its own"
+        );
+    }
+
+    #[test]
     fn instructions_entry_action_previews_without_writing() {
         let p = tmp_path("AGENTS-preview.md");
-        assert_eq!(instructions_entry_action(&p), FileAction::Created);
+        let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
+        assert_eq!(instructions_entry_action(&p, block), FileAction::Created);
         assert!(!p.exists());
 
         fs::write(
@@ -1871,11 +1978,11 @@ mod tests {
             format!("user content\n\n{CODEGRAPH_SECTION_START}\nold\n{CODEGRAPH_SECTION_END}\n"),
         )
         .unwrap();
-        assert_eq!(instructions_entry_action(&p), FileAction::Updated);
+        assert_eq!(instructions_entry_action(&p, block), FileAction::Updated);
         assert!(fs::read_to_string(&p).unwrap().contains("\nold\n"));
 
-        upsert_instructions_entry(&p);
-        assert_eq!(instructions_entry_action(&p), FileAction::Unchanged);
+        upsert_instructions_entry(&p, block);
+        assert_eq!(instructions_entry_action(&p, block), FileAction::Unchanged);
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
 
@@ -2787,16 +2894,22 @@ name = "important-user-tool"
         let file = ScratchFile::new("AGENTS.md");
         let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
         fs::write(&file.path, crlf(&format!("{NOTES}\n\n{block}\n"))).unwrap();
-        assert_eq!(instructions_entry_action(&file.path), FileAction::Unchanged);
+        assert_eq!(
+            instructions_entry_action(&file.path, block),
+            FileAction::Unchanged
+        );
         fs::write(&file.path, format!("{}{NOTES}\n\n{block}\n", stray_start())).unwrap();
-        assert_eq!(instructions_entry_action(&file.path), FileAction::Unchanged);
+        assert_eq!(
+            instructions_entry_action(&file.path, block),
+            FileAction::Unchanged
+        );
         fs::write(
             &file.path,
             format!("{NOTES}\n\n{block}\n\n{MORE}\n\n{LEGACY_BLOCK}\n"),
         )
         .unwrap();
         assert_eq!(
-            instructions_entry_action(&file.path),
+            instructions_entry_action(&file.path, block),
             FileAction::Updated,
             "a duplicate section is still to be removed"
         );
