@@ -64,6 +64,13 @@ behind it are indexed under the link's path, and their names, signatures
 (including a variable's initial value) and docstrings appear in search and other
 list results. Their source bodies are not returned.
 
+A project install (`codegraph install --local`, `codegraph init --target`)
+writes and deletes an agent's files only where they really are inside the
+project: a file or folder in the project that is a link leading outside it is
+left unchanged, and the install says so
+([`docs/cli.md`](docs/cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
+A global install writes through a link to wherever it leads.
+
 An MCP session attaches only to a project daemon that runs as the same
 operating-system user and names the same project in its hello, and a daemon
 serves only clients that run as its own user. The daemon's Unix socket is

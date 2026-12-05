@@ -315,6 +315,34 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-06 — `0abae119` (#2768) PORTED: installer writes go through a linked file, and a project install writes only inside the project
+
+The 2026-10-22 audit recorded `0abae119` (row 92) as `PORT`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md). This change
+ports it; the audit row stays as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `0abae119` linked files | **PORT** (a project location in a KEEP-RUST shape) | `atomicWriteFileSync`, `linkTarget`, `linkWriteError`, `removeFileUnlessLinked` and `removeMarkedSection` (`src/installer/targets/shared.ts`); the uninstall paths of `targets/claude.ts`, `targets/codex.ts` and `targets/copilot-cli.ts`; `refreshTargets` (`src/installer/index.ts`) and the refresh sweep (`src/bin/codegraph.ts`) | `atomic_write_file`, `link_target`, `link_write_error`, `remove_file_unless_linked`, `delete_file`, `ProjectWrites` and `check_within_project` (`crates/codegraph-cli/src/installer/shared.rs`); `FileAction::Failed` (`types.rs`); every target's write and removal paths report a write that fails (`targets/*.rs`); `run_install`, `run_uninstall` and `run_skill_update` exit 1 once every agent was handled (`installer/mod.rs`); `Containment`, `OutsideReason` and `containment` moved unchanged to `crates/codegraph-core/src/containment.rs`, with the MCP wording kept in `crates/codegraph-mcp/src/outside_root.rs` | what install, `skill update` and uninstall do with a file that is a link: it stays a link and the file it leads to is written; a write that fails is reported and the command exits 1; no graph or schema change ([`cli.md`](../cli.md#codegraph-install--uninstall--wire-up-ai-agents), [`mcp.md`](../mcp.md#codex-cli--global-and-project-local-config)) | `crates/codegraph-cli/tests/installer.rs` (`every_target_keeps_each_of_its_files_that_is_a_link_through_install_and_uninstall`, `linked_files_get_codegraphs_entries_next_to_the_users_and_uninstall_takes_only_those_out`, `a_relative_link_keeps_its_text_and_is_followed_from_the_folder_that_really_holds_it`, `a_link_to_a_missing_file_creates_it_and_a_link_into_a_missing_folder_is_an_error`, `a_link_to_a_file_in_a_read_only_folder_is_an_error_and_nothing_changes`, `uninstall_empties_a_linked_file_that_held_only_codegraphs_part_instead_of_deleting_the_link`, `a_refresh_that_cannot_write_through_one_agents_link_still_refreshes_the_others`, `a_config_folder_that_is_a_link_gets_its_files_inside_the_real_folder_and_keeps_the_link`, `a_link_to_a_file_on_another_volume_is_written_in_that_files_folder`, and for a project `a_project_file_that_links_out_of_the_project_is_left_alone_and_one_that_links_inside_is_written`, `a_project_link_to_a_file_or_folder_not_made_yet_outside_the_project_makes_nothing_there`, `a_project_legacy_file_that_links_out_of_the_project_is_left_alone_and_claude_stays_on_the_done_line`, `a_project_folder_that_links_out_of_the_project_gets_nothing_written_into_it`); `shared.rs` unit tests (`a_dangling_chain_is_followed_hop_by_hop_from_each_links_real_folder`, `a_link_loop_is_an_error_that_names_the_link_and_writes_nothing`, `a_temporary_name_that_is_taken_is_never_written_through`, `without_a_fence_a_link_is_written_through_wherever_it_leads`, `a_fenced_project_keeps_every_change_inside_it`, `the_fence_is_lifted_when_dropped_and_only_on_its_own_thread`) |
+
+Differences remain. A project install, uninstall or refresh changes nothing
+whose real location is outside the project, where upstream writes through
+every link; this is kept on purpose and listed under
+[Installer in `KNOWN_DIFFS.md`](KNOWN_DIFFS.md#installer). A write that fails
+is reported `Failed (left unchanged)` for its file with a note, the other
+agents are still handled, and install, uninstall and `skill update` exit 1 at
+the end; upstream's install and uninstall stop at the first write that throws
+and exit 1, and only its refresh sweep carries on. A write that fails without
+a link, such as one into a folder that can't be made, is reported the same way
+with the error, where it was dropped before. Rust has no `codegraph upgrade`
+refresh (`codegraph self-update` does not touch agent files), so upstream's
+`upgrade.test.ts` case is covered by the `skill update` case. Upstream's two
+tests that simulate a link by spying on `lstat`, `realpath` and `readlink`,
+for machines that can't make file links, have no Rust counterpart: on such a
+Windows machine the real-link tests print why they are skipped. The temporary
+file is always created new beside the file it replaces, with a counter after
+the process id when that name is taken.
+
 ### 2026-12-05 — `d6e8c91e` (#2765), `0de94978` (#2771), `7dfef845` (#2774) and the installer half of `c4ecf345` (#3403) PORTED: the installer keeps the user's text and entries
 
 The 2026-10-22 audit recorded `d6e8c91e` (row 91) and `7dfef845` (row 95) as

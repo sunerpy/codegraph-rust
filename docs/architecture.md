@@ -159,8 +159,10 @@ recorded theme root the same way before they stat or list it. A row that fails
 is read as unreadable. On Linux, the handle check every
 reader shares also refuses an opened file on a pseudo filesystem (procfs,
 sysfs, debugfs, cgroup and similar) before reading a byte. Serving source to a client adds a check
-through the links on disk
-([`mcp.md`](mcp.md#source-outside-the-project-root)).
+through the links on disk, `codegraph_core::containment`
+([`mcp.md`](mcp.md#source-outside-the-project-root)); a project install of
+agent files makes the same check before it writes
+([`cli.md`](cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
 
 ### Storage
 

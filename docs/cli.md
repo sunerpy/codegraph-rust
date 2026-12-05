@@ -334,8 +334,10 @@ codegraph's own entry and leaves other MCP servers intact.
 
 **Files install can't read, and the summary.** Install and the `skill update`
 refresh create an instructions file (below), Codex's `config.toml` or Hermes's
-`config.yaml` only when nothing is at its path, and install does the same with
-a JSON config: an agent's MCP config, or Claude Code's `settings.json`. Such a
+`config.yaml` only when nothing is at its path, or when the path is a link to a
+file that does not exist yet (see **Linked files** below), and install does the
+same with a JSON config: an agent's MCP config, or Claude Code's
+`settings.json`. Such a
 file that is there but can't be read as UTF-8 text, for example one saved as
 Latin-1 or UTF-16 or one the user has no permission to read, is neither
 written, deleted nor backed up by them or by uninstall: it is reported as
@@ -365,6 +367,29 @@ the files it left unchanged the same way, with their agents, on a line after
 its closing `Removed CodeGraph from …` line that says CodeGraph's entry may
 still be in them; when it removed nothing, that line takes the place of
 `CodeGraph was not configured in any … agent — nothing to remove.`
+
+**Linked files.** An agent's instructions or config file that is a symbolic
+link, for example into a dotfiles repository, is written through: install, the
+`skill update` refresh and uninstall change the file at the end of the link, in
+that file's folder, and leave the link as it was, relative or absolute. On
+Windows a junction counts as a link. A link to a file that does not exist yet
+gets that file when the folder it would be in exists; no folder is made where a
+link points. A chain of links to a file not made yet is followed from the real
+folder that holds each link, as the system follows it. When uninstall empties
+a file that is a link, it keeps the link and writes the emptied content through
+it; a regular file it empties is deleted. A stale Cursor rules file or Kiro
+steering file is CodeGraph's own and is deleted even when it is a link. A file
+that a change can't be written to, such as a link to a file in a read-only
+folder, a link into a folder that does not exist, or a chain of more than 40
+links, is reported `Failed (left unchanged)` with a note that names the link and
+the file it leads to. The other agents are still handled, and the command then
+ends with an error that names the files it could not change and exits 1. A
+local install, uninstall, skill install or refresh (`--local`, or `codegraph
+init --target`) changes nothing whose real location is outside the project: a
+file that is a link, or sits in a folder that is a link, leading out of the
+project is reported `Skipped (left unchanged)` with a note that names it and
+where it leads, and the command exits 0, as for a file install can't read. A
+global install writes through links wherever they lead.
 
 **Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
 opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in
@@ -608,6 +633,10 @@ section's line breaks, a duplicate section is removed, a stray marker stays
 text, and, in a file that reads as UTF-8, the user's instructions around the
 section are kept byte for byte. A file that can't be read as UTF-8 text is
 reported `Skipped (left unchanged)` with a note, with or without `--dry-run`.
+An instructions file that is a link is written through it, as for
+[`codegraph install`](#codegraph-install--uninstall--wire-up-ai-agents); one
+the refresh can't write is reported `Failed (left unchanged)` with a note, the
+other agents are still refreshed, and the command exits 1.
 opencode's file gets opencode's section. For example:
 
 ```bash
