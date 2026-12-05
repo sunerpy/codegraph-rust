@@ -1990,3 +1990,749 @@ fn an_install_that_left_the_mcp_config_unchanged_prints_no_note_about_mcp_change
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
+
+// ===================== A link is written through, never replaced =============
+//
+// Instructions and config files are often links into a dotfiles or team
+// repository (`~/.codex/AGENTS.md -> ~/dotfiles/AGENTS.md`). Every write went
+// to `<name>.tmp.<pid>` and was renamed onto the path, and a rename replaces
+// the link itself: install left a detached copy, so the shared file never got
+// CodeGraph's entry and later edits to it no longer reached the agent, and
+// uninstall deleted a link whose file it had emptied. A link is written
+// through instead, and in a project only to a file inside the project.
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Make `link` a file link whose text is `text`, creating the folder that
+/// holds it.
+fn make_file_link(text: &Path, link: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(link.parent().unwrap())?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(text, link)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(text, link)
+    }
+}
+
+/// Make `link` a link to the folder `target`: a symlink, or on Windows a
+/// junction, which needs no special rights.
+fn make_folder_link(target: &Path, link: &Path) {
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(
+            status.success(),
+            "mklink /J {} {}",
+            link.display(),
+            target.display()
+        );
+    }
+}
+
+/// Whether this machine can create a file link. Windows allows one only with
+/// Developer Mode or administrator rights; where it can't, `test` says why it
+/// is skipped rather than passing without running.
+fn file_links_work(test: &str) -> bool {
+    let dir = std::env::temp_dir().join(format!(
+        "cg-link-probe-{}-{}",
+        std::process::id(),
+        now_nanos()
+    ));
+    let made = make_file_link(&dir.join("target"), &dir.join("link"));
+    let _ = fs::remove_dir_all(&dir);
+    match made {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("[{test}] skipped: this machine can't create a file link ({error})");
+            false
+        }
+    }
+}
+
+/// `link`'s text, which install and uninstall must leave as it was.
+fn link_text(link: &Path) -> Option<PathBuf> {
+    is_link(link).then(|| fs::read_link(link).ok()).flatten()
+}
+
+impl Fixture {
+    /// `<root>/dotfiles/<name>`, holding `content` when given; its folder
+    /// always exists.
+    fn dotfile(&self, name: &str, content: Option<&str>) -> PathBuf {
+        let file = self.root.join("dotfiles").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        if let Some(content) = content {
+            fs::write(&file, content).unwrap();
+        }
+        file
+    }
+
+    /// The project as the installer sees its working directory, which on Unix
+    /// is a real path: `/var/...` reads as `/private/var/...` on macOS.
+    fn cwd(&self) -> PathBuf {
+        if cfg!(unix) {
+            fs::canonicalize(&self.project).unwrap()
+        } else {
+            self.project.clone()
+        }
+    }
+
+    /// Make `link` a link to `target`, creating the folder that holds it.
+    fn link(&self, link: &Path, target: &Path) {
+        make_file_link(target, link).unwrap_or_else(|error| {
+            panic!("link {} -> {}: {error}", link.display(), target.display())
+        });
+    }
+}
+
+/// The combined output of a finished command.
+fn all_output(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Every target, and the locations it supports.
+const LINKED_TARGETS: &[(&str, &[&str])] = &[
+    ("claude", &["global", "local"]),
+    ("cursor", &["global", "local"]),
+    ("codex", &["global", "local"]),
+    ("opencode", &["global", "local"]),
+    ("hermes", &["global"]),
+    ("gemini", &["global", "local"]),
+    ("antigravity", &["global"]),
+    ("kiro", &["global", "local"]),
+    ("trae", &["global", "local"]),
+    ("qoder", &["global", "local"]),
+    ("zed", &["global", "local"]),
+    ("zuno", &["global", "local"]),
+    ("vscode", &["global", "local"]),
+    ("copilot-cli", &["global"]),
+    ("jetbrains", &["global"]),
+];
+
+/// The files an install of `id` at `location` creates or updates, relative to
+/// the fixture root, and whether each was there before. The skill is left
+/// out: it is CodeGraph's own file, not the agent's.
+fn installed_files(id: &str, location: &str) -> Vec<(PathBuf, bool)> {
+    let fx = Fixture::new(&format!("link-paths-{id}-{location}"));
+    if (id, location) == ("qoder", "global") {
+        mcp_config_for(&fx, id, location, None);
+    }
+    let target = format!("--target={id}");
+    let at = format!("--{location}");
+    let out = install_summary(&fx, &["install", &target, &at, "--yes"]);
+    out.lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(": ")?;
+            let (existed, shown) = match rest.split_once(' ') {
+                Some(("Created", shown)) => (false, shown),
+                Some(("Updated", shown)) => (true, shown),
+                _ => return None,
+            };
+            let path = match shown.strip_prefix("~/") {
+                Some(tail) => fx.home.join(tail),
+                None => PathBuf::from(shown),
+            };
+            let real_root = fs::canonicalize(&fx.root).unwrap();
+            let relative = path
+                .strip_prefix(&fx.root)
+                .or_else(|_| path.strip_prefix(&real_root))
+                .ok()?
+                .to_path_buf();
+            let skill = relative
+                .components()
+                .any(|part| matches!(part.as_os_str().to_str(), Some("skills" | "skill")));
+            (!skill).then_some((relative, existed))
+        })
+        .collect()
+}
+
+#[test]
+fn every_target_keeps_each_of_its_files_that_is_a_link_through_install_and_uninstall() {
+    if !file_links_work(
+        "every_target_keeps_each_of_its_files_that_is_a_link_through_install_and_uninstall",
+    ) {
+        return;
+    }
+    let mut failures = Vec::new();
+    for &(id, locations) in LINKED_TARGETS {
+        for &location in locations {
+            let context = format!("{id} --{location}");
+            let files = installed_files(id, location);
+            if files.is_empty() {
+                failures.push(format!("{context}: install wrote no file"));
+                continue;
+            }
+            let fx = Fixture::new(&format!("link-every-{id}-{location}"));
+            // A project's links lead to files in the project: one that leads
+            // out of it is not written through.
+            let shared = match location {
+                "local" => fx.project.join("linked"),
+                _ => fx.root.join("dotfiles"),
+            };
+            fs::create_dir_all(&shared).unwrap();
+            let links: Vec<(PathBuf, PathBuf)> = files
+                .iter()
+                .enumerate()
+                .map(|(index, (relative, existed))| {
+                    let link = fx.root.join(relative);
+                    let name = link.file_name().unwrap().to_string_lossy();
+                    let file = shared.join(format!("{index}-{name}"));
+                    if *existed {
+                        fs::write(&file, "{}\n").unwrap();
+                    }
+                    fx.link(&link, &file);
+                    (link, file)
+                })
+                .collect();
+            let target = format!("--target={id}");
+            let at = format!("--{location}");
+
+            let out = fx.output(&["install", &target, &at, "--yes"]);
+            let shown = all_output(&out);
+            if !out.status.success() {
+                failures.push(format!("{context} install failed: {shown}"));
+            }
+            for (link, file) in &links {
+                if link_text(link).as_ref() != Some(file) {
+                    failures.push(format!(
+                        "{context} install: {} is no longer a link to {}: {shown}",
+                        link.display(),
+                        file.display()
+                    ));
+                } else if !file.is_file() {
+                    failures.push(format!(
+                        "{context} install: nothing was written through {} to {}: {shown}",
+                        link.display(),
+                        file.display()
+                    ));
+                }
+            }
+
+            let out = fx.output(&["uninstall", &target, &at]);
+            let shown = all_output(&out);
+            if !out.status.success() {
+                failures.push(format!("{context} uninstall failed: {shown}"));
+            }
+            for (link, file) in &links {
+                if link_text(link).as_ref() != Some(file) {
+                    failures.push(format!(
+                        "{context} uninstall: {} is no longer a link to {}: {shown}",
+                        link.display(),
+                        file.display()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn linked_files_get_codegraphs_entries_next_to_the_users_and_uninstall_takes_only_those_out() {
+    if !file_links_work(
+        "linked_files_get_codegraphs_entries_next_to_the_users_and_uninstall_takes_only_those_out",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("link-shared-files");
+    let claude_json = fx.dotfile("claude.json", Some("{\n  \"numStartups\": 3\n}\n"));
+    let claude_md = fx.dotfile("CLAUDE.md", Some("# my claude notes\n"));
+    let agents_md = fx.dotfile("AGENTS.md", Some("# shared rules\n\nBe terse.\n"));
+    let codex_toml = fx.dotfile("codex.toml", Some("model = \"o3\"\n"));
+    let opencode = fx.dotfile(
+        "opencode.jsonc",
+        Some("{\n  // my theme\n  \"theme\": \"tokyonight\"\n}\n"),
+    );
+    let cursor = fx.dotfile(
+        "cursor-mcp.json",
+        Some("{\n  \"mcpServers\": {\n    \"other\": {\n      \"command\": \"x\"\n    }\n  }\n}\n"),
+    );
+    let shared = [
+        &claude_json,
+        &claude_md,
+        &agents_md,
+        &codex_toml,
+        &opencode,
+        &cursor,
+    ];
+    let original: Vec<String> = shared.iter().map(|file| read(file)).collect();
+    let xdg = fx.root.join("xdg");
+    let links = [
+        (fx.home.join(".claude.json"), &claude_json),
+        (fx.home.join(".claude").join("CLAUDE.md"), &claude_md),
+        // Two agents sharing one instructions file.
+        (fx.home.join(".codex").join("AGENTS.md"), &agents_md),
+        (xdg.join("opencode").join("AGENTS.md"), &agents_md),
+        (fx.home.join(".codex").join("config.toml"), &codex_toml),
+        (xdg.join("opencode").join("opencode.jsonc"), &opencode),
+        (fx.home.join(".cursor").join("mcp.json"), &cursor),
+    ];
+    for (link, file) in &links {
+        fx.link(link, file);
+    }
+    let targets = "--target=claude,codex,opencode,cursor";
+
+    let out = fx.run(&["install", targets, "--global"]);
+    let claude = read_json(&claude_json);
+    assert_eq!(claude["numStartups"], 3, "{out}");
+    assert!(claude["mcpServers"]["codegraph"].is_object(), "{out}");
+    assert_eq!(
+        read(&claude_md),
+        format!(
+            "# my claude notes\n\n{}\n",
+            fresh_section("claude", "global")
+        ),
+        "{out}"
+    );
+    // opencode's section names the tools both ways, so the shared file keeps it.
+    assert_eq!(
+        read(&agents_md),
+        format!(
+            "# shared rules\n\nBe terse.\n\n{}\n",
+            fresh_section("opencode", "global")
+        ),
+        "{out}"
+    );
+    let toml = read(&codex_toml);
+    assert!(
+        toml.contains("model = \"o3\"") && toml.contains("[mcp_servers.codegraph]"),
+        "{toml}\n{out}"
+    );
+    let jsonc = read(&opencode);
+    assert!(jsonc.contains("// my theme"), "{jsonc}\n{out}");
+    assert!(
+        crate_jsonc(&jsonc)["mcp"]["servers"]["codegraph"].is_object(),
+        "{jsonc}\n{out}"
+    );
+    let servers = read_json(&cursor)["mcpServers"].clone();
+    assert_eq!(servers["other"]["command"], "x", "{out}");
+    assert!(servers["codegraph"].is_object(), "{out}");
+    for (link, file) in &links {
+        assert_eq!(link_text(link).as_ref(), Some(*file), "{out}");
+    }
+
+    // Re-running is a no-op through the links too.
+    let again = fx.run(&["install", targets, "--global"]);
+    for (link, _) in &links {
+        let shown = fx.shown(link);
+        assert!(
+            !again.contains(&format!("Created {shown}\n"))
+                && !again.contains(&format!("Updated {shown}\n")),
+            "{shown}: {again}"
+        );
+    }
+
+    let out = fx.run(&["uninstall", targets, "--global"]);
+    assert_eq!(
+        read_json(&claude_json),
+        serde_json::json!({ "numStartups": 3 }),
+        "{out}"
+    );
+    assert_eq!(read(&claude_md), original[1], "{out}");
+    assert_eq!(read(&agents_md), original[2], "{out}");
+    assert_eq!(read(&codex_toml), original[3], "{out}");
+    let jsonc = read(&opencode);
+    assert!(jsonc.contains("// my theme"), "{jsonc}\n{out}");
+    let parsed = crate_jsonc(&jsonc);
+    assert_eq!(parsed["theme"], "tokyonight", "{jsonc}\n{out}");
+    assert!(parsed.get("mcp").is_none(), "{jsonc}\n{out}");
+    assert_eq!(
+        read_json(&cursor),
+        serde_json::json!({ "mcpServers": { "other": { "command": "x" } } }),
+        "{out}"
+    );
+    for (link, file) in &links {
+        assert_eq!(link_text(link).as_ref(), Some(*file), "{out}");
+    }
+}
+
+#[test]
+fn a_relative_link_keeps_its_text_and_is_followed_from_the_folder_that_really_holds_it() {
+    if !file_links_work(
+        "a_relative_link_keeps_its_text_and_is_followed_from_the_folder_that_really_holds_it",
+    ) {
+        return;
+    }
+    // `~/.codex` is itself a folder link into the dotfiles repository, and the
+    // files in it point one level up, relative to the real folder.
+    let fx = Fixture::new("link-relative");
+    let real_codex = fx.root.join("dotfiles").join("codex");
+    fs::create_dir_all(&real_codex).unwrap();
+    let codex_dir = fx.home.join(".codex");
+    make_folder_link(&real_codex, &codex_dir);
+    let agents_text = Path::new("..").join("AGENTS.md");
+    let toml_text = Path::new("..").join("codex.toml");
+    fx.link(&real_codex.join("AGENTS.md"), &agents_text);
+    fx.link(&real_codex.join("config.toml"), &toml_text);
+    let codex_toml = fx.dotfile("codex.toml", Some("model = \"o3\"\n"));
+    // Only the file AGENTS.md leads to is missing: it is created where the
+    // link really points, dotfiles/AGENTS.md, not at a lexical ~/AGENTS.md.
+
+    let out = fx.run(&["install", "--target=codex", "--global"]);
+    assert_eq!(
+        link_text(&real_codex.join("AGENTS.md")),
+        Some(agents_text),
+        "{out}"
+    );
+    assert_eq!(
+        link_text(&real_codex.join("config.toml")),
+        Some(toml_text),
+        "{out}"
+    );
+    assert!(is_link(&codex_dir), "{out}");
+    assert_eq!(
+        read(&fx.root.join("dotfiles").join("AGENTS.md")),
+        format!("{}\n", fresh_section("codex", "global")),
+        "{out}"
+    );
+    assert!(!fx.home.join("AGENTS.md").exists(), "{out}");
+    assert!(
+        read(&codex_toml).contains("[mcp_servers.codegraph]"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_link_to_a_missing_file_creates_it_and_a_link_into_a_missing_folder_is_an_error() {
+    if !file_links_work(
+        "a_link_to_a_missing_file_creates_it_and_a_link_into_a_missing_folder_is_an_error",
+    ) {
+        return;
+    }
+    // The file the link names is missing, its folder is there: it is created.
+    let fx = Fixture::new("link-missing-file");
+    let claude_md = fx.home.join(".claude").join("CLAUDE.md");
+    let shared = fx.dotfile("CLAUDE.md", None);
+    fx.link(&claude_md, &shared);
+    let out = fx.run(&["install", "--target=claude", "--global"]);
+    assert_eq!(link_text(&claude_md), Some(shared.clone()), "{out}");
+    assert_eq!(
+        read(&shared),
+        format!("{}\n", fresh_section("claude", "global")),
+        "{out}"
+    );
+
+    // The folder is missing too: nothing is created, and the error names the
+    // link and where it leads.
+    let fx = Fixture::new("link-missing-folder");
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    let missing = fx.root.join("dotfiles-not-cloned-yet").join("AGENTS.md");
+    fx.link(&agents_md, &missing);
+    let output = fx.output(&["install", "--target=codex", "--global"]);
+    let out = all_output(&output);
+    assert!(!output.status.success(), "{out}");
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} is a link to ", agents_md.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(
+        note.contains("dotfiles-not-cloned-yet") && note.contains("its folder does not exist"),
+        "{note}"
+    );
+    assert_eq!(link_text(&agents_md), Some(missing.clone()), "{out}");
+    assert!(!missing.parent().unwrap().exists(), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_file_in_a_read_only_folder_is_an_error_and_nothing_changes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!(
+            "[a_link_to_a_file_in_a_read_only_folder_is_an_error_and_nothing_changes] \
+             skipped: running as root, who can write into a read-only folder"
+        );
+        return;
+    }
+    let fx = Fixture::new("link-read-only");
+    let shared = fx.dotfile("managed/AGENTS.md", Some("# managed by home-manager\n"));
+    let folder = shared.parent().unwrap().to_path_buf();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    fx.link(&agents_md, &shared);
+
+    let output = fx.output(&["install", "--target=codex", "--global"]);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = all_output(&output);
+    assert!(!output.status.success(), "{out}");
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} is a link to ", agents_md.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(note.contains("it is read-only"), "{note}");
+    assert_eq!(link_text(&agents_md), Some(shared.clone()), "{out}");
+    assert_eq!(read(&shared), "# managed by home-manager\n", "{out}");
+    let names: Vec<String> = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["AGENTS.md"], "{out}");
+}
+
+#[test]
+fn uninstall_empties_a_linked_file_that_held_only_codegraphs_part_instead_of_deleting_the_link() {
+    if !file_links_work(
+        "uninstall_empties_a_linked_file_that_held_only_codegraphs_part_instead_of_deleting_the_link",
+    ) {
+        return;
+    }
+    // The shared files hold just what an install writes.
+    let fx = Fixture::new("link-uninstall-empties");
+    let agents_md = fx.dotfile(
+        "AGENTS.md",
+        Some(&format!("{}\n", fresh_section("codex", "global"))),
+    );
+    let codex_toml = fx.dotfile("codex.toml", Some(&format!("{CODEX_BLOCK}\n")));
+    let copilot = fx.dotfile(
+        "copilot.json",
+        Some("{\n  \"mcpServers\": {\n    \"codegraph\": {\n      \"command\": \"codegraph\"\n    }\n  }\n}\n"),
+    );
+    let links = [
+        (fx.home.join(".codex").join("AGENTS.md"), &agents_md),
+        (fx.home.join(".codex").join("config.toml"), &codex_toml),
+        (fx.home.join(".copilot").join("mcp-config.json"), &copilot),
+    ];
+    for (link, file) in &links {
+        fx.link(link, file);
+    }
+
+    let out = fx.run(&["uninstall", "--target=codex,copilot-cli", "--global"]);
+    for (link, file) in &links {
+        assert_eq!(link_text(link).as_ref(), Some(*file), "{out}");
+    }
+    assert_eq!(read(&agents_md), "", "{out}");
+    assert_eq!(read(&codex_toml), "", "{out}");
+    assert_eq!(read_json(&copilot), serde_json::json!({}), "{out}");
+
+    // Claude Code's project-root `.claude.json` from an older release, a
+    // link to a file in the project that holds only CodeGraph's entry.
+    let fx = Fixture::new("link-legacy-claude-json");
+    let shared = fx.project.join("config").join("claude.json");
+    fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    fs::write(
+        &shared,
+        "{\n  \"mcpServers\": {\n    \"codegraph\": {\n      \"command\": \"codegraph\"\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    let legacy = fx.project.join(".claude.json");
+    fx.link(&legacy, &shared);
+    let out = fx.run(&["install", "--target=claude", "--local"]);
+    assert_eq!(link_text(&legacy), Some(shared.clone()), "{out}");
+    assert_eq!(read_json(&shared), serde_json::json!({}), "{out}");
+}
+
+#[test]
+fn a_project_file_that_links_out_of_the_project_is_left_alone_and_one_that_links_inside_is_written()
+{
+    if !file_links_work(
+        "a_project_file_that_links_out_of_the_project_is_left_alone_and_one_that_links_inside_is_written",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("link-local");
+    let outside = fx.root.join("outside").join("notes.md");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    fs::write(&outside, "# notes outside the project\n").unwrap();
+    let agents_md = fx.project.join("AGENTS.md");
+    fx.link(&agents_md, &outside);
+    // A link from the project to a file in it is written through.
+    let inside = fx.project.join("config").join("codex.toml");
+    fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    let config_toml = fx.project.join(".codex").join("config.toml");
+    fx.link(&config_toml, &inside);
+
+    let output = fx.output(&["install", "--target=codex", "--local", "--yes"]);
+    let out = all_output(&output);
+    let shown = fx.cwd().join("AGENTS.md");
+    assert_eq!(link_text(&agents_md), Some(outside.clone()), "{out}");
+    assert_eq!(read(&outside), "# notes outside the project\n", "{out}");
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} leads through a link to ", shown.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(
+        note.contains(&Path::new("outside").join("notes.md").display().to_string())
+            && note.contains("outside the project"),
+        "{note}"
+    );
+    assert!(
+        out.contains(&format!(
+            "Codex CLI: Skipped (left unchanged) {}\n",
+            shown.display()
+        )),
+        "{out}"
+    );
+    assert_eq!(link_text(&config_toml), Some(inside.clone()), "{out}");
+    assert!(read(&inside).contains("[mcp_servers.codegraph]"), "{out}");
+
+    // Uninstall leaves the link and the file it leads to alone too.
+    fs::write(
+        &outside,
+        format!(
+            "# notes outside the project\n\n{}\n",
+            fresh_section("codex", "local")
+        ),
+    )
+    .unwrap();
+    let before = read(&outside);
+    let out = fx.run(&["uninstall", "--target=codex", "--local"]);
+    assert_eq!(link_text(&agents_md), Some(outside.clone()), "{out}");
+    assert_eq!(read(&outside), before, "{out}");
+    assert!(
+        out.contains(&format!("{} leads through a link to ", shown.display())),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_project_folder_that_links_out_of_the_project_gets_nothing_written_into_it() {
+    let fx = Fixture::new("link-local-folder");
+    let outside = fx.root.join("outside-gemini");
+    fs::create_dir_all(&outside).unwrap();
+    let gemini_dir = fx.project.join(".gemini");
+    make_folder_link(&outside, &gemini_dir);
+
+    let output = fx.output(&["install", "--target=gemini", "--local", "--yes"]);
+    let out = all_output(&output);
+    let entries: Vec<String> = fs::read_dir(&outside)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(entries.is_empty(), "{entries:?}: {out}");
+    assert!(is_link(&gemini_dir), "{out}");
+    let settings = fx.cwd().join(".gemini").join("settings.json");
+    assert!(
+        out.contains(&format!("{} leads through a link to ", settings.display())),
+        "{out}"
+    );
+    // The project-root GEMINI.md is still written.
+    assert!(
+        read(&fx.project.join("GEMINI.md")).contains(SECTION_START),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_refresh_that_cannot_write_through_one_agents_link_still_refreshes_the_others() {
+    if !file_links_work(
+        "a_refresh_that_cannot_write_through_one_agents_link_still_refreshes_the_others",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("link-refresh-failure");
+    fx.run(&["install", "--target=codex,gemini", "--global"]);
+    // Codex's instructions file is now a link into a folder that is gone, and
+    // Gemini's section is out of date.
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    fs::remove_file(&agents_md).unwrap();
+    let gone = fx.root.join("gone").join("AGENTS.md");
+    fx.link(&agents_md, &gone);
+    let gemini_md = global_instructions(&fx, "gemini");
+    fs::write(&gemini_md, format!("{LEGACY_BLOCK}\n")).unwrap();
+
+    let output = fx.output(&["skill", "update", "--target=codex,gemini", "--global"]);
+    let out = all_output(&output);
+    assert!(!output.status.success(), "{out}");
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} is a link to ", agents_md.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(
+        note.starts_with("Codex CLI: ") && note.contains("its folder does not exist"),
+        "{note}"
+    );
+    assert_eq!(
+        read(&gemini_md),
+        format!("{}\n", fresh_section("gemini", "global")),
+        "{out}"
+    );
+    assert_eq!(link_text(&agents_md), Some(gone.clone()), "{out}");
+    assert!(!gone.parent().unwrap().exists(), "{out}");
+}
+
+#[test]
+fn a_config_folder_that_is_a_link_gets_its_files_inside_the_real_folder_and_keeps_the_link() {
+    let fx = Fixture::new("link-config-folder");
+    let real = fx.root.join("dotfiles").join("codex");
+    fs::create_dir_all(&real).unwrap();
+    let codex_dir = fx.home.join(".codex");
+    make_folder_link(&real, &codex_dir);
+
+    let out = fx.run(&["install", "--target=codex", "--global"]);
+    assert!(is_link(&codex_dir), "{out}");
+    assert!(
+        read(&real.join("config.toml")).contains("[mcp_servers.codegraph]"),
+        "{out}"
+    );
+    assert_eq!(
+        read(&real.join("AGENTS.md")),
+        format!("{}\n", fresh_section("codex", "global")),
+        "{out}"
+    );
+
+    let out = fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert!(is_link(&codex_dir), "{out}");
+    assert!(!real.join("AGENTS.md").exists(), "{out}");
+    assert!(!real.join("config.toml").exists(), "{out}");
+}
+
+#[test]
+fn a_link_to_a_file_on_another_volume_is_written_in_that_files_folder() {
+    if !file_links_work("a_link_to_a_file_on_another_volume_is_written_in_that_files_folder") {
+        return;
+    }
+    // The fixture is under the system temporary folder; the file the link
+    // leads to is under the build's target folder, on another volume where
+    // they differ (on Windows CI, C: and D:). A temporary file renamed onto
+    // the target must be made beside the target, not beside the link.
+    let fx = Fixture::new("link-other-volume");
+    let elsewhere = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "installer-link-volume-{}-{}",
+        std::process::id(),
+        now_nanos()
+    ));
+    fs::create_dir_all(&elsewhere).unwrap();
+    let shared = elsewhere.join("AGENTS.md");
+    fs::write(&shared, "# notes\n").unwrap();
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    fx.link(&agents_md, &shared);
+
+    let out = fx.run(&["install", "--target=codex", "--global"]);
+    let written = read(&shared);
+    let left: Vec<String> = [&elsewhere, &fx.home.join(".codex")]
+        .iter()
+        .flat_map(|dir| fs::read_dir(dir).unwrap())
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    let link = link_text(&agents_md);
+    let _ = fs::remove_dir_all(&elsewhere);
+    assert_eq!(link, Some(shared), "{out}");
+    assert_eq!(
+        written,
+        format!("# notes\n\n{}\n", fresh_section("codex", "global")),
+        "{out}"
+    );
+    assert!(left.is_empty(), "{left:?}: {out}");
+}
