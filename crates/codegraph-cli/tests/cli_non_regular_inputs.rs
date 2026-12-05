@@ -563,6 +563,7 @@ fn typescript_workspace(project: &Path) {
     write(project, "packages/x/index.ts", "export const x = 1;\n");
 }
 
+#[cfg(target_os = "linux")]
 fn typescript_alias_import(project: &Path) {
     write(
         project,
@@ -572,6 +573,7 @@ fn typescript_alias_import(project: &Path) {
     write(project, "b.ts", "export const b = 1;\n");
 }
 
+#[cfg(target_os = "linux")]
 fn go_module(project: &Path) {
     write(project, "main.go", "package main\n\nfunc main() {}\n");
 }
