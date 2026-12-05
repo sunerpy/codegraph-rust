@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, parse_json_object,
-    read_config_file, remove_nested_key_jsonc, to_upstream_json, unreadable_note,
-    upsert_instructions_entry, upsert_nested_key_jsonc, write_json_file,
+    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, both_removals, created_json,
+    parse_json_object, read_config_file, remove_nested_key_jsonc, removed_jsonc, reported_jsonc,
+    to_upstream_json, unreadable_note, upsert_instructions_entry, upsert_nested_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -146,55 +146,48 @@ impl AgentTarget for ZunoTarget {
 }
 
 // The config's action, with the note for one that can't be read as UTF-8
-// text.
+// text or written.
 fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = config_path(ctx, loc);
     let entry = server_entry();
-    let write = match read_config_file(&file) {
-        ConfigRead::Unreadable(note) => {
-            let file = FileWrite {
-                path: file,
-                action: FileAction::Skipped,
-            };
-            return (file, Some(note));
-        }
-        ConfigRead::Unparseable => FileWrite {
-            path: file,
-            action: FileAction::Skipped,
-        },
+    let (action, note) = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
+        ConfigRead::Unparseable => (FileAction::Skipped, None),
         ConfigRead::Missing => {
             let mut mcp = Map::new();
             mcp.insert(ENTRY_KEY.to_string(), entry);
             let mut config = Map::new();
             config.insert("mcp".to_string(), Value::Object(mcp));
-            let _ = write_json_file(&file, &config);
-            FileWrite {
-                path: file,
-                action: FileAction::Created,
-            }
+            created_json(&file, &config)
         }
         ConfigRead::Parsed(config) => {
             let had_legacy = config
                 .get("mcp")
                 .and_then(|mcp| mcp.get(LEGACY_ENTRY_KEY))
                 .is_some();
-            let mut action = upsert_nested_key_jsonc(&file, "mcp", ENTRY_KEY, &entry, None)
-                .unwrap_or(FileAction::Skipped);
-            if action != FileAction::Skipped
-                && had_legacy
-                && remove_nested_key_jsonc(&file, "mcp", LEGACY_ENTRY_KEY)
-                    .is_ok_and(|removed| removed == FileAction::Removed)
-            {
-                action = FileAction::Updated;
+            let (action, note) = reported_jsonc(
+                &file,
+                upsert_nested_key_jsonc(&file, "mcp", ENTRY_KEY, &entry, None),
+            );
+            if action.left_alone() || !had_legacy {
+                (action, note)
+            } else {
+                match removed_jsonc(
+                    &file,
+                    remove_nested_key_jsonc(&file, "mcp", LEGACY_ENTRY_KEY),
+                ) {
+                    (FileAction::Removed, _) => (FileAction::Updated, None),
+                    (FileAction::Failed, note) => (FileAction::Failed, note),
+                    _ => (action, None),
+                }
             }
-            FileWrite { path: file, action }
         }
     };
-    (write, None)
+    (FileWrite { path: file, action }, note)
 }
 
 // The config's action, with the note for one that can't be read as UTF-8
-// text, which is left as it is.
+// text, which is left as it is, or can't be written.
 fn remove_mcp_entry(file: &Path) -> (FileWrite, Option<String>) {
     if let Some(note) = unreadable_note(file) {
         let file = FileWrite {
@@ -203,18 +196,18 @@ fn remove_mcp_entry(file: &Path) -> (FileWrite, Option<String>) {
         };
         return (file, Some(note));
     }
-    let canonical = remove_nested_key_jsonc(file, "mcp", ENTRY_KEY).unwrap_or(FileAction::NotFound);
-    let legacy =
-        remove_nested_key_jsonc(file, "mcp", LEGACY_ENTRY_KEY).unwrap_or(FileAction::NotFound);
+    let canonical = removed_jsonc(file, remove_nested_key_jsonc(file, "mcp", ENTRY_KEY));
+    let (action, note) = if canonical.0.left_alone() {
+        canonical
+    } else {
+        let legacy = removed_jsonc(file, remove_nested_key_jsonc(file, "mcp", LEGACY_ENTRY_KEY));
+        both_removals(canonical, legacy)
+    };
     let file = FileWrite {
         path: file.to_path_buf(),
-        action: if canonical == FileAction::Removed || legacy == FileAction::Removed {
-            FileAction::Removed
-        } else {
-            FileAction::NotFound
-        },
+        action,
     };
-    (file, None)
+    (file, note)
 }
 
 fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {

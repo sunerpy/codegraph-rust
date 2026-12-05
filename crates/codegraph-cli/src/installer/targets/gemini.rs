@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use serde_json::{Map, json};
 
 use super::super::shared::{
-    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, mcp_server_config,
-    read_config_file, read_json_file, remove_codegraph_from_config_file, to_upstream_json,
-    upsert_instructions_entry, upsert_nested_key_jsonc, write_json_file,
+    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, create_dirs, created_json,
+    mcp_server_config, read_config_file, read_json_file, remove_codegraph_from_config_file,
+    reported_jsonc, to_upstream_json, upsert_instructions_entry, upsert_nested_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -110,41 +110,27 @@ impl AgentTarget for GeminiTarget {
 }
 
 // Ports writeMcpEntry (gemini.ts:131), with the note for a config that can't
-// be read as UTF-8 text.
+// be read as UTF-8 text or written.
 fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = settings_json_path(ctx, loc);
     if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        let _ = create_dirs(dir);
     }
     let after = mcp_server_config();
-    let write = match read_config_file(&file) {
-        ConfigRead::Unreadable(note) => {
-            let file = FileWrite {
-                path: file,
-                action: FileAction::Skipped,
-            };
-            return (file, Some(note));
-        }
-        ConfigRead::Unparseable => FileWrite {
-            path: file,
-            action: FileAction::Skipped,
-        },
+    let (action, note) = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
+        ConfigRead::Unparseable => (FileAction::Skipped, None),
         ConfigRead::Missing => {
             let mut config = Map::new();
             upsert_mcp_server(&mut config, "codegraph", after);
-            let _ = write_json_file(&file, &config);
-            FileWrite {
-                path: file,
-                action: FileAction::Created,
-            }
+            created_json(&file, &config)
         }
-        ConfigRead::Parsed(_) => {
-            let action = upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None)
-                .unwrap_or(FileAction::Skipped);
-            FileWrite { path: file, action }
-        }
+        ConfigRead::Parsed(_) => reported_jsonc(
+            &file,
+            upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None),
+        ),
     };
-    (write, None)
+    (FileWrite { path: file, action }, note)
 }
 
 // Ports removeInstructionsEntry (gemini.ts:156).

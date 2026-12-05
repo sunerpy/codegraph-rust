@@ -20,15 +20,14 @@
 //! `detect.installed` is true only when the Zed config file/dir actually exists
 //! (mirrors Kiro/Qoder), so `--target=auto` only wires Zed when Zed is present.
 
-use std::fs;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 use super::super::shared::{
-    ConfigRead, inject_zed_remote_comment, read_config_file, read_json_file,
-    remove_nested_key_jsonc, to_upstream_json, unreadable_note, upsert_nested_key_jsonc,
-    write_json_file,
+    ConfigRead, create_dirs, created_json, inject_zed_remote_comment, read_config_file,
+    read_json_file, remove_nested_key_jsonc, removed_jsonc, reported_jsonc, to_upstream_json,
+    unreadable_note, upsert_nested_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -122,18 +121,14 @@ impl AgentTarget for ZedTarget {
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let file = settings_path(ctx, loc);
         if let Some(dir) = file.parent() {
-            let _ = fs::create_dir_all(dir);
+            let _ = create_dirs(dir);
         }
         let entry = build_zed_entry(ctx, loc);
-        let mut mcp_note = None;
-        let action = match read_config_file(&file) {
+        let (action, mcp_note) = match read_config_file(&file) {
             // Never clobber a config we cannot read as UTF-8 text, and say why.
-            ConfigRead::Unreadable(note) => {
-                mcp_note = Some(note);
-                FileAction::Skipped
-            }
+            ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
             // Never clobber a config we cannot parse.
-            ConfigRead::Unparseable => FileAction::Skipped,
+            ConfigRead::Unparseable => (FileAction::Skipped, None),
             // `upsert_nested_key_jsonc` reads the file with `?` and errors on a
             // missing file, so seed it directly under the RIGHT parent
             // (`context_servers`, NOT `mcpServers`).
@@ -142,23 +137,19 @@ impl AgentTarget for ZedTarget {
                 let mut ctx_servers = serde_json::Map::new();
                 ctx_servers.insert("codegraph".to_string(), entry.clone());
                 config.insert("context_servers".to_string(), Value::Object(ctx_servers));
-                let _ = write_json_file(&file, &config);
-                inject_zed_remote_comment(&file);
-                FileAction::Created
+                created_json(&file, &config)
             }
-            ConfigRead::Parsed(_) => {
-                let action =
-                    upsert_nested_key_jsonc(&file, "context_servers", "codegraph", &entry, None)
-                        .unwrap_or(FileAction::Skipped);
-                if action != FileAction::Skipped {
-                    inject_zed_remote_comment(&file);
-                }
-                action
-            }
+            ConfigRead::Parsed(_) => reported_jsonc(
+                &file,
+                upsert_nested_key_jsonc(&file, "context_servers", "codegraph", &entry, None),
+            ),
         };
+        if !action.left_alone() {
+            inject_zed_remote_comment(&file);
+        }
         let notes = match loc {
             // Nothing was configured when the file was left unchanged.
-            Location::Local if action == FileAction::Skipped => Vec::new(),
+            Location::Local if action.left_alone() => Vec::new(),
             Location::Local => vec![
                 format!(
                     "CodeGraph MCP configured for project {}.",
@@ -181,12 +172,11 @@ impl AgentTarget for ZedTarget {
             };
             return WriteResult::for_file((file, Some(note)), Vec::new());
         }
-        let action = remove_nested_key_jsonc(&file, "context_servers", "codegraph")
-            .unwrap_or(FileAction::NotFound);
-        WriteResult {
-            files: vec![FileWrite { path: file, action }],
-            notes: Vec::new(),
-        }
+        let (action, note) = removed_jsonc(
+            &file,
+            remove_nested_key_jsonc(&file, "context_servers", "codegraph"),
+        );
+        WriteResult::for_file((FileWrite { path: file, action }, note), Vec::new())
     }
 
     fn print_config(&self, ctx: &InstallContext, loc: Location) -> String {
@@ -209,6 +199,7 @@ pub static ZED_TARGET: ZedTarget = ZedTarget;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     /// A temp-rooted context so probes never hit the real `~/.config/zed`. Sets
     /// `home`, `cwd`, `app_data`, and `xdg_config_home` under a unique temp base.

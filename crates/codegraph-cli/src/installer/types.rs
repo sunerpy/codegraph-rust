@@ -78,6 +78,10 @@ pub enum FileAction {
     NotFound,
     Kept,
     Skipped,
+    /// The write or deletion went wrong and the file is as it was; the
+    /// target's note says why, and the command exits non-zero. Where the
+    /// upstream throws.
+    Failed,
 }
 
 impl FileAction {
@@ -90,7 +94,14 @@ impl FileAction {
             FileAction::NotFound => "Not found",
             FileAction::Kept => "Kept",
             FileAction::Skipped => "Skipped (left unchanged)",
+            FileAction::Failed => "Failed (left unchanged)",
         }
+    }
+
+    /// The file was left as it was because CodeGraph would not, or could
+    /// not, write it: `Skipped` or `Failed`.
+    pub fn left_alone(self) -> bool {
+        matches!(self, FileAction::Skipped | FileAction::Failed)
     }
 }
 
@@ -507,6 +518,7 @@ mod tests {
             (FileAction::NotFound, "Not found"),
             (FileAction::Kept, "Kept"),
             (FileAction::Skipped, "Skipped (left unchanged)"),
+            (FileAction::Failed, "Failed (left unchanged)"),
         ];
         for (action, expected) in action_pairs {
             assert_eq!(action.verb(), expected);

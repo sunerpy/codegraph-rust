@@ -26,7 +26,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::super::shared::{TextRead, atomic_write_file, read_text_file};
+use super::super::shared::{TextRead, atomic_write_file, read_text_file, reported};
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
     TargetId, WriteResult,
@@ -89,7 +89,7 @@ impl AgentTarget for HermesTarget {
             };
         }
         let (file, mut notes) = write_hermes_config(ctx);
-        if file.action != FileAction::Skipped {
+        if !file.action.left_alone() {
             notes.push("Start a new Hermes session for MCP changes to take effect.".to_string());
         }
         WriteResult {
@@ -146,18 +146,18 @@ impl AgentTarget for HermesTarget {
         if remove_cli_toolset_entries(&mut text.lines, &["mcp-codegraph", "codegraph"]) {
             removed = true;
         }
-        if removed {
-            let _ = atomic_write_file(&file, &join_text(&text));
-        }
+        let action = if removed {
+            let (action, note) = reported(
+                &file,
+                atomic_write_file(&file, &join_text(&text)).map(|()| FileAction::Removed),
+            );
+            notes.extend(note);
+            action
+        } else {
+            FileAction::NotFound
+        };
         WriteResult {
-            files: vec![FileWrite {
-                path: file,
-                action: if removed {
-                    FileAction::Removed
-                } else {
-                    FileAction::NotFound
-                },
-            }],
+            files: vec![FileWrite { path: file, action }],
             notes,
         }
     }
@@ -252,18 +252,17 @@ fn write_hermes_config(ctx: &InstallContext) -> (FileWrite, Vec<String>) {
             notes,
         );
     }
-    let _ = atomic_write_file(&file, &join_text(&text));
-    (
-        FileWrite {
-            path: file,
-            action: if existed {
-                FileAction::Updated
-            } else {
-                FileAction::Created
-            },
-        },
-        notes,
-    )
+    let action = if existed {
+        FileAction::Updated
+    } else {
+        FileAction::Created
+    };
+    let (action, note) = reported(
+        &file,
+        atomic_write_file(&file, &join_text(&text)).map(|()| action),
+    );
+    notes.extend(note);
+    (FileWrite { path: file, action }, notes)
 }
 
 // --- Line-level YAML: just the shapes Hermes and its users write for these keys.

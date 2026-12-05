@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::shared::atomic_write_file;
+use super::shared::{atomic_write_file, delete_empty_dir, delete_file};
 use super::types::{FileAction, FileWrite, WriteResult};
 
 /// The canonical CodeGraph skill, embedded at compile time.
@@ -308,13 +308,13 @@ pub fn uninstall_from_dir(skill_parent_dir: &Path) -> WriteResult {
     let sidecar_path = sidecar_file(skill_parent_dir);
 
     let mut files = Vec::new();
-    if skill_path.exists() && std::fs::remove_file(&skill_path).is_ok() {
+    if skill_path.exists() && delete_file(&skill_path).is_ok() {
         files.push(FileWrite {
             path: skill_path.clone(),
             action: FileAction::Removed,
         });
     }
-    if sidecar_path.exists() && std::fs::remove_file(&sidecar_path).is_ok() {
+    if sidecar_path.exists() && delete_file(&sidecar_path).is_ok() {
         files.push(FileWrite {
             path: sidecar_path,
             action: FileAction::Removed,
@@ -333,7 +333,7 @@ pub fn uninstall_from_dir(skill_parent_dir: &Path) -> WriteResult {
 
     // Best-effort removal of the now-empty skill dir; ignore failures (e.g. the
     // user dropped extra files in there).
-    let _ = std::fs::remove_dir(&dir);
+    let _ = delete_empty_dir(&dir);
     WriteResult {
         files,
         notes: Vec::new(),

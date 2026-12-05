@@ -18,9 +18,9 @@ use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, OPENCODE_INSTRUCTIONS_BLOCK,
-    parse_json_object, read_config_file, remove_nested_key_jsonc, remove_three_level_key_jsonc,
-    to_upstream_json, unreadable_note, upsert_instructions_entry, upsert_three_level_key_jsonc,
-    write_json_file,
+    both_removals, created_json, parse_json_object, read_config_file, remove_nested_key_jsonc,
+    remove_three_level_key_jsonc, removed_jsonc, reported_jsonc, to_upstream_json, unreadable_note,
+    upsert_instructions_entry, upsert_three_level_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -194,22 +194,13 @@ impl AgentTarget for OpencodeTarget {
 }
 
 // Ports writeMcpEntry (opencode.ts:189), with the note for a config that can't
-// be read as UTF-8 text.
+// be read as UTF-8 text or written.
 fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = config_path(ctx, loc);
     let after = opencode_server_entry();
-    let write = match read_config_file(&file) {
-        ConfigRead::Unreadable(note) => {
-            let file = FileWrite {
-                path: file,
-                action: FileAction::Skipped,
-            };
-            return (file, Some(note));
-        }
-        ConfigRead::Unparseable => FileWrite {
-            path: file,
-            action: FileAction::Skipped,
-        },
+    let (action, note) = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
+        ConfigRead::Unparseable => (FileAction::Skipped, None),
         ConfigRead::Missing => {
             let mut config = Map::new();
             config.insert("$schema".to_string(), json!(SCHEMA_URL));
@@ -218,44 +209,43 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<St
             let mut mcp = Map::new();
             mcp.insert("servers".to_string(), Value::Object(servers));
             config.insert("mcp".to_string(), Value::Object(mcp));
-            let _ = write_json_file(&file, &config);
-            FileWrite {
-                path: file,
-                action: FileAction::Created,
-            }
+            created_json(&file, &config)
         }
         ConfigRead::Parsed(config) => {
             let had_legacy = config
                 .get("mcp")
                 .and_then(|mcp| mcp.get("codegraph"))
                 .is_some();
-            if had_legacy && remove_nested_key_jsonc(&file, "mcp", "codegraph").is_err() {
-                let file = FileWrite {
-                    path: file,
-                    action: FileAction::Skipped,
-                };
-                return (file, None);
+            let legacy = if had_legacy {
+                reported_jsonc(&file, remove_nested_key_jsonc(&file, "mcp", "codegraph"))
+            } else {
+                (FileAction::NotFound, None)
+            };
+            if legacy.0.left_alone() {
+                legacy
+            } else {
+                reported_jsonc(
+                    &file,
+                    upsert_three_level_key_jsonc(
+                        &file,
+                        "mcp",
+                        "servers",
+                        "codegraph",
+                        &after,
+                        Some(SCHEMA_URL),
+                    )
+                    .map(|action| {
+                        if had_legacy && action == FileAction::Unchanged {
+                            FileAction::Updated
+                        } else {
+                            action
+                        }
+                    }),
+                )
             }
-            let action = upsert_three_level_key_jsonc(
-                &file,
-                "mcp",
-                "servers",
-                "codegraph",
-                &after,
-                Some(SCHEMA_URL),
-            )
-            .map(|action| {
-                if had_legacy && action == FileAction::Unchanged {
-                    FileAction::Updated
-                } else {
-                    action
-                }
-            })
-            .unwrap_or(FileAction::Skipped);
-            FileWrite { path: file, action }
         }
     };
-    (write, None)
+    (FileWrite { path: file, action }, note)
 }
 
 // Ports removeMcpEntryAt (opencode.ts:233), leaving a config it can't read as
@@ -268,19 +258,21 @@ fn remove_mcp_entry_at(file: &Path) -> (FileWrite, Option<String>) {
         };
         return (file, Some(note));
     }
-    let native = remove_three_level_key_jsonc(file, "mcp", "servers", "codegraph")
-        .unwrap_or(FileAction::NotFound);
-    let legacy = remove_nested_key_jsonc(file, "mcp", "codegraph").unwrap_or(FileAction::NotFound);
-    let action = if native == FileAction::Removed || legacy == FileAction::Removed {
-        FileAction::Removed
+    let native = removed_jsonc(
+        file,
+        remove_three_level_key_jsonc(file, "mcp", "servers", "codegraph"),
+    );
+    let (action, note) = if native.0.left_alone() {
+        native
     } else {
-        FileAction::NotFound
+        let legacy = removed_jsonc(file, remove_nested_key_jsonc(file, "mcp", "codegraph"));
+        both_removals(native, legacy)
     };
     let file = FileWrite {
         path: file.to_path_buf(),
         action,
     };
-    (file, None)
+    (file, note)
 }
 
 // Ports cleanupLegacyWindowsState (opencode.ts:263).

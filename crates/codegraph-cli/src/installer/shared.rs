@@ -3,10 +3,13 @@
 //! Ports `upstream installer/targets/shared.ts`,
 //! `instructions-template.ts`, and `toml.ts`.
 
+use std::cell::RefCell;
 use std::fs;
-use std::path::Path;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 
+use codegraph_core::containment::{Containment, OutsideReason, containment};
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use regex::Regex;
@@ -397,7 +400,7 @@ pub fn parse_json_object(text: &str) -> Option<Map<String, Value>> {
 pub fn read_config_file(path: &Path) -> ConfigRead {
     let read = read_config(path);
     if matches!(read, ConfigRead::Unparseable) {
-        let _ = fs::copy(path, path.with_extension("backup"));
+        backup_copy(path);
     }
     read
 }
@@ -443,8 +446,10 @@ pub fn remove_codegraph_from_config_file(path: &Path) -> (FileAction, Option<Str
     if !remove_codegraph_from_mcp_servers(&mut config) {
         return (FileAction::NotFound, None);
     }
-    let _ = write_json_file(path, &config);
-    (FileAction::Removed, None)
+    reported(
+        path,
+        write_json_file(path, &config).map(|()| FileAction::Removed),
+    )
 }
 
 /// Copy a config about to be replaced to `<path>.backup` when it does not
@@ -459,7 +464,7 @@ fn backup_unparseable_config(path: &Path) {
         .and_then(parse_json_object)
         .is_none()
     {
-        let _ = fs::copy(path, path.with_extension("backup"));
+        backup_copy(path);
     }
 }
 
@@ -507,22 +512,538 @@ pub fn unreadable_note(path: &Path) -> Option<String> {
     }
 }
 
-/// Write a file atomically: write to `<path>.tmp.<pid>`, then rename.
-/// Ports `atomicWriteFileSync` (shared.ts:80).
-pub fn atomic_write_file(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent()
+/// Write a file atomically: write a temporary file beside it, then rename it
+/// onto the file. Ports `atomicWriteFileSync` (shared.ts:80).
+///
+/// A link is written through, never replaced (upstream #2768): renaming onto
+/// the link's own path swapped the link for a regular copy, so a
+/// `~/.codex/AGENTS.md` linked from a dotfiles repository stopped reaching the
+/// shared file. The write lands on the file at the end of the link instead,
+/// and the link, relative or absolute, is left as it was. A link to a file
+/// that does not exist yet gets that file created, but only in a folder that
+/// exists: no folder is ever created where a link points. When the file a
+/// link leads to can't be written, the error names the link and its target,
+/// and nothing changes. During a local install nothing is written whose real
+/// location is outside the project ([`ProjectWrites`]).
+pub fn atomic_write_file(path: &Path, content: &str) -> io::Result<()> {
+    match write_target(path)? {
+        WriteTarget::Path => write_then_rename(path, content, true),
+        WriteTarget::Link(target) => write_then_rename(&target, content, false)
+            .map_err(|error| link_write_error(path, Some(&target), error)),
+    }
+}
+
+/// Where a write to a path lands.
+enum WriteTarget {
+    /// On the path itself, which is not a link.
+    Path,
+    /// On this file, at the end of the link the path is.
+    Link(PathBuf),
+}
+
+/// Where a write to `path` lands, once the project fence allows it.
+fn write_target(path: &Path) -> io::Result<WriteTarget> {
+    if !is_link(path) {
+        check_within_project(path, None)?;
+        return Ok(WriteTarget::Path);
+    }
+    let target = link_target(path)
+        .map_err(|(error, target)| link_write_error(path, target.as_deref(), error))?;
+    check_within_project(path, Some(&target))?;
+    Ok(WriteTarget::Link(target))
+}
+
+/// Write `content` to `path` through a temporary file in the same folder,
+/// so the rename never crosses volumes, creating the folder first when
+/// `create_folder` is set.
+fn write_then_rename(path: &Path, content: &str, create_folder: bool) -> io::Result<()> {
+    if create_folder
+        && let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    match fs::write(&tmp, content).and_then(|()| fs::rename(&tmp, path)) {
+    let (tmp, mut file) = create_temp_beside(path)?;
+    let written = file.write_all(content.as_bytes());
+    drop(file);
+    match written.and_then(|()| fs::rename(&tmp, path)) {
         Ok(()) => Ok(()),
-        Err(err) => {
+        Err(error) => {
             let _ = fs::remove_file(&tmp);
-            Err(err)
+            Err(error)
         }
     }
+}
+
+/// Create the temporary file a write renames onto `path`:
+/// `<name>.tmp.<pid>` beside it, or with a counter after the pid when that
+/// name is taken. It is always a new file, so whatever is already at the
+/// name, a link included, is never written through.
+fn create_temp_beside(path: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    let mut taken = None;
+    for attempt in 0..8 {
+        let extension = if attempt == 0 {
+            format!("tmp.{pid}")
+        } else {
+            format!("tmp.{pid}.{attempt}")
+        };
+        let tmp = path.with_extension(extension);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => taken = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(taken.unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists)))
+}
+
+/// How many links a write follows before it gives up, as Linux does.
+const MAX_LINK_HOPS: usize = 40;
+
+/// True when `path` itself is a symbolic link (on Windows, also a junction).
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// The file the link `link` ends at, through any chain of links. It may not
+/// exist yet: each hop of a dangling chain is resolved from the real folder
+/// that holds the link, as the operating system resolves it, not by joining
+/// names, and the end of the chain must be in a folder that exists. On
+/// failure, the error and the file the chain was found to lead to, if any.
+fn link_target(link: &Path) -> Result<PathBuf, (io::Error, Option<PathBuf>)> {
+    if let Ok(real) = fs::canonicalize(link) {
+        return Ok(real);
+    }
+    let mut current = link.to_path_buf();
+    for _ in 0..MAX_LINK_HOPS {
+        if !is_link(&current) {
+            let Some(name) = current.file_name() else {
+                return Err((io::Error::from(io::ErrorKind::InvalidInput), Some(current)));
+            };
+            return match real_folder_of(&current) {
+                Ok(folder) => Ok(folder.join(name)),
+                Err(error) => Err((error, Some(lexically_normal(&current)))),
+            };
+        }
+        let text = fs::read_link(&current).map_err(|error| (error, None))?;
+        let folder = real_folder_of(&current).map_err(|error| (error, None))?;
+        current = win32_form(folder).join(text);
+    }
+    Err((io::Error::other("too many levels of links"), None))
+}
+
+/// The real path of the folder that holds `path`.
+fn real_folder_of(path: &Path) -> io::Result<PathBuf> {
+    match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => fs::canonicalize(folder),
+        _ => fs::canonicalize("."),
+    }
+}
+
+/// `path` with `.` and `..` folded away by name, for a message about a file
+/// whose folder does not exist and so has no real path.
+fn lexically_normal(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if normal.file_name().is_some() => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    normal
+}
+
+/// `path` as Windows parses it, so that a `..` in a link's text joined onto
+/// it is folded away by name, as Windows does when it follows the link:
+/// without the `\\?\` prefix `canonicalize` puts in front of a drive or UNC
+/// path, under which nothing is folded. Unchanged elsewhere.
+#[cfg(windows)]
+fn win32_form(path: PathBuf) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::path::{Component, Prefix};
+
+    // How many UTF-16 units of the prefix go, and what replaces them:
+    // `\\?\C:\rest` is `C:\rest`, `\\?\UNC\server\share\rest` is
+    // `\\server\share\rest`.
+    let verbatim = match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(_) => Some((4, None)),
+            Prefix::VerbatimUNC(..) => Some((7, Some(u16::from(b'\\')))),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((skip, lead)) = verbatim else {
+        return path;
+    };
+    let mut wide: Vec<u16> = lead.into_iter().collect();
+    wide.extend(path.as_os_str().encode_wide().skip(skip));
+    PathBuf::from(OsString::from_wide(&wide))
+}
+
+#[cfg(not(windows))]
+fn win32_form(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// `path` as a person writes it: on Windows without the `\\?\` prefix
+/// `canonicalize` puts in front.
+fn shown(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return rest.to_string();
+        }
+    }
+    text.into_owned()
+}
+
+/// An error whose text is the whole note for the file: a write through a link
+/// or a deletion that went wrong.
+#[derive(Debug)]
+struct Noted(String);
+
+impl std::fmt::Display for Noted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Noted {}
+
+/// Whether `error` carries its whole note ([`Noted`]).
+fn is_noted(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Noted>())
+}
+
+/// The error for a write through the link `link` that failed with `cause`:
+/// it names the link and, when it is known, the file it leads to.
+fn link_write_error(link: &Path, target: Option<&Path>, cause: io::Error) -> io::Error {
+    let why = match cause.kind() {
+        io::ErrorKind::NotFound => "its folder does not exist".to_string(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            "it is read-only".to_string()
+        }
+        io::ErrorKind::ResourceBusy => "it is in use".to_string(),
+        io::ErrorKind::IsADirectory => "it is a folder".to_string(),
+        _ => cause.to_string(),
+    };
+    let message = match target {
+        Some(target) => format!(
+            "{} is a link to {}, which can't be written ({why}). CodeGraph writes through a link and never replaces it with a copy: fix the link or make its file writable, then run this again.",
+            link.display(),
+            shown(target)
+        ),
+        None => format!(
+            "{} is a link that can't be followed ({why}). CodeGraph writes through a link and never replaces it with a copy: fix the link, then run this again.",
+            link.display()
+        ),
+    };
+    io::Error::new(cause.kind(), Noted(message))
+}
+
+/// Delete a file whose content CodeGraph's change left with nothing of the
+/// user's in it. A link is kept instead and `emptied` is written through it
+/// (upstream #2768): the link is the user's, often into a shared dotfiles
+/// folder, and deleting it would leave CodeGraph's entry in the shared file.
+pub fn remove_file_unless_linked(path: &Path, emptied: &str) -> io::Result<()> {
+    if is_link(path) {
+        return atomic_write_file(path, emptied);
+    }
+    delete_file(path)
+}
+
+/// Delete `path`, `Ok` when nothing is there. A link is deleted itself,
+/// never what it leads to. During a local install a file whose real location
+/// is outside the project is not deleted ([`ProjectWrites`]).
+pub fn delete_file(path: &Path) -> io::Result<()> {
+    let entry = match fs::symlink_metadata(path) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    // A link is an entry in its folder; anything else is the file itself.
+    let changed = if entry.file_type().is_symlink() {
+        path.parent()
+    } else {
+        Some(path)
+    };
+    if let Some(changed) = changed {
+        check_within_project(changed, None)?;
+    }
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(io::Error::new(
+            error.kind(),
+            Noted(format!(
+                "{} can't be deleted ({error}), so CodeGraph left it in place. Fix that, then run this again.",
+                path.display()
+            )),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Delete the folder `dir` if it is empty. During a local install a folder
+/// whose real location is outside the project is not deleted
+/// ([`ProjectWrites`]).
+pub fn delete_empty_dir(dir: &Path) -> io::Result<()> {
+    check_within_project(dir, None)?;
+    fs::remove_dir(dir)
+}
+
+/// `fs::create_dir_all`, except that during a local install no folder is
+/// made whose real location is outside the project ([`ProjectWrites`]).
+pub fn create_dirs(dir: &Path) -> io::Result<()> {
+    check_within_project(dir, None)?;
+    fs::create_dir_all(dir)
+}
+
+/// Copy `path` to `path.backup`, best effort. During a local install no copy
+/// is made of a file outside the project, nor put outside it.
+fn backup_copy(path: &Path) {
+    let backup = path.with_extension("backup");
+    if write_target(path).is_ok() && write_target(&backup).is_ok() {
+        let _ = fs::copy(path, backup);
+    }
+}
+
+// === The project fence of a local install ===
+
+thread_local! {
+    /// The project the local install running on this thread writes into.
+    static PROJECT_FENCE: RefCell<Option<ProjectFence>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone)]
+struct ProjectFence {
+    root: PathBuf,
+    /// `root`'s real path; `None` when it does not resolve, and then nothing
+    /// is written.
+    canonical_root: Option<PathBuf>,
+}
+
+/// While this lives, the installer on this thread writes, creates, backs up
+/// and deletes files only where they really are inside `root`, through the
+/// links on disk: a project's agent files stay in the project. A file that is
+/// a link, or sits under a folder that is one, whose real location is outside
+/// is left alone with a note that names it and where it leads. The commands
+/// set it for a local install, uninstall and refresh; a global one writes
+/// through links as they lead.
+#[must_use = "the fence is lifted when this is dropped"]
+pub struct ProjectWrites {
+    previous: Option<ProjectFence>,
+}
+
+impl ProjectWrites {
+    pub fn fence(root: &Path) -> Self {
+        let fence = ProjectFence {
+            root: root.to_path_buf(),
+            canonical_root: fs::canonicalize(root).ok(),
+        };
+        let previous = PROJECT_FENCE.with(|cell| cell.replace(Some(fence)));
+        Self { previous }
+    }
+}
+
+impl Drop for ProjectWrites {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        PROJECT_FENCE.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+/// A change a local install leaves undone because it would land outside the
+/// project, carried in the `io::Error` the write returns so that the file is
+/// reported `Skipped`, not failed.
+#[derive(Debug)]
+struct OutsideProject(String);
+
+impl std::fmt::Display for OutsideProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutsideProject {}
+
+fn outside_project(path: &Path, root: &Path, target: &Path) -> io::Error {
+    let message = if target == path {
+        format!(
+            "{} is outside the project {}, so CodeGraph left it unchanged: a project's agent files are written only inside the project.",
+            path.display(),
+            root.display()
+        )
+    } else {
+        format!(
+            "{} leads through a link to {}, outside the project {}, so CodeGraph left both unchanged: a project's agent files are written only inside the project. Make the link lead into the project and run this again, or install with --global instead.",
+            path.display(),
+            shown(target),
+            root.display()
+        )
+    };
+    io::Error::new(io::ErrorKind::PermissionDenied, OutsideProject(message))
+}
+
+/// Refuse a change at `path` that would land outside the project of the
+/// local install running on this thread; `Ok` outside a local install.
+/// `link_target` is the file at the end of `path` when `path` is a link.
+///
+/// The change lands where `path` really is when it resolves. Otherwise it
+/// lands under the nearest part of the path that resolves, where missing
+/// folders would be made, or where a link on the way that leads nowhere yet
+/// would lead. [`containment`] decides each part, lexically and through the
+/// links on disk.
+fn check_within_project(path: &Path, link_target: Option<&Path>) -> io::Result<()> {
+    let Some(fence) = PROJECT_FENCE.with(|cell| cell.borrow().clone()) else {
+        return Ok(());
+    };
+    let refuse = |target: &Path| Err(outside_project(path, &fence.root, target));
+    let Some(canonical_root) = fence.canonical_root.as_deref() else {
+        return refuse(path);
+    };
+    let Some(relative) = path.strip_prefix(&fence.root).ok() else {
+        return refuse(path);
+    };
+    // `real` with the rest of `path` below `part` after it.
+    let with_rest = |part: &Path, mut real: PathBuf| {
+        if let Ok(below) = relative.strip_prefix(part)
+            && !below.as_os_str().is_empty()
+        {
+            real.push(below);
+        }
+        real
+    };
+    let mut current = Some(relative);
+    while let Some(part) = current {
+        if part.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let Some(stored) = part.to_str() else {
+            return refuse(path);
+        };
+        match containment(&fence.root, canonical_root, stored) {
+            Containment::Inside => return Ok(()),
+            Containment::Outside(OutsideReason::Lexical) => return refuse(path),
+            Containment::Outside(OutsideReason::Link) => {
+                let at = fence.root.join(part);
+                let real = fs::canonicalize(&at).unwrap_or(at);
+                return refuse(&with_rest(part, real));
+            }
+            Containment::Unresolved => {
+                // A link that leads nowhere yet: where it would lead decides.
+                // One whose folder is missing takes no write at all.
+                let at = fence.root.join(part);
+                if is_link(&at) {
+                    let target = match link_target {
+                        Some(target) if part == relative => Some(target.to_path_buf()),
+                        _ => self::link_target(&at).ok(),
+                    };
+                    return match target {
+                        Some(target) if !target.starts_with(canonical_root) => {
+                            refuse(&with_rest(part, target))
+                        }
+                        _ => Ok(()),
+                    };
+                }
+            }
+        }
+        current = part.parent();
+    }
+    Ok(())
+}
+
+/// Whether `error` is a change [`check_within_project`] refused.
+fn is_outside_project(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<OutsideProject>())
+}
+
+/// How a change to `path` that returned `result` is reported: its action;
+/// `Skipped`, with the note naming the link, for a file a local install
+/// leaves alone because it is outside the project; `Failed`, with the note
+/// that says why, for a write or deletion that went wrong.
+pub fn reported(path: &Path, result: io::Result<FileAction>) -> (FileAction, Option<String>) {
+    match result {
+        Ok(action) => (action, None),
+        Err(error) if is_outside_project(&error) => (FileAction::Skipped, Some(error.to_string())),
+        Err(error) if is_noted(&error) => (FileAction::Failed, Some(error.to_string())),
+        Err(error) => (
+            FileAction::Failed,
+            Some(format!(
+                "{} can't be written ({error}), so CodeGraph left it unchanged. Fix that, then run this again.",
+                path.display()
+            )),
+        ),
+    }
+}
+
+/// Whether `error` is a JSONC edit's refusal of a config whose text or shape
+/// it can't edit (a wrapper that is not an object), rather than a failed
+/// write.
+fn is_jsonc_refusal(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::InvalidData && !is_noted(error)
+}
+
+/// [`reported`] for a JSONC edit that adds CodeGraph's entry: a config it
+/// can't edit is `Skipped`, as an unparseable one is.
+pub fn reported_jsonc(path: &Path, result: io::Result<FileAction>) -> (FileAction, Option<String>) {
+    match result {
+        Err(error) if is_jsonc_refusal(&error) => (FileAction::Skipped, None),
+        result => reported(path, result),
+    }
+}
+
+/// [`reported`] for a JSONC edit that removes CodeGraph's entry: a config it
+/// can't edit holds no entry it can remove (`NotFound`).
+pub fn removed_jsonc(path: &Path, result: io::Result<FileAction>) -> (FileAction, Option<String>) {
+    match result {
+        Err(error) if is_jsonc_refusal(&error) => (FileAction::NotFound, None),
+        result => reported(path, result),
+    }
+}
+
+/// Two removals from one config reported as one: a change left undone first,
+/// with its note, then `Removed` when either removed something, else
+/// `NotFound`.
+pub fn both_removals(
+    first: (FileAction, Option<String>),
+    second: (FileAction, Option<String>),
+) -> (FileAction, Option<String>) {
+    if first.0.left_alone() {
+        return first;
+    }
+    if second.0.left_alone() {
+        return second;
+    }
+    if first.0 == FileAction::Removed || second.0 == FileAction::Removed {
+        (FileAction::Removed, None)
+    } else {
+        (FileAction::NotFound, None)
+    }
+}
+
+/// Write `data` as the JSON config at `path`, which was missing: `Created`,
+/// or how the write went wrong ([`reported`]).
+pub fn created_json(path: &Path, data: &Map<String, Value>) -> (FileAction, Option<String>) {
+    reported(
+        path,
+        write_json_file(path, data).map(|()| FileAction::Created),
+    )
 }
 
 /// Atomic JSON write with a trailing newline. Ports `writeJsonFile`
@@ -535,6 +1056,8 @@ pub fn write_json_file(path: &Path, data: &Map<String, Value>) -> std::io::Resul
     if let Some(note) = unreadable_note(path) {
         return Err(std::io::Error::other(note));
     }
+    // Nothing, not even the backup, is written where the config can't be.
+    write_target(path)?;
     backup_unparseable_config(path);
     let mut content = to_upstream_json(&Value::Object(data.clone()));
     content.push('\n');
@@ -960,27 +1483,28 @@ fn with_marked_section(content: &str, body: &str, start_marker: &str, end_marker
 /// (shared.ts, upstream #2765). `Unchanged` when the file already holds
 /// exactly one section matching `body`; `Skipped`, with nothing written, when
 /// the file is there but can't be read as UTF-8 text (see [`read_text_file`]).
+/// A write that fails is the error.
 pub fn replace_or_append_marked_section(
     path: &Path,
     body: &str,
     start_marker: &str,
     end_marker: &str,
-) -> FileAction {
+) -> io::Result<FileAction> {
     let content = match read_text_file(path) {
         TextRead::Text(content) => content,
         TextRead::Missing => {
-            let _ = atomic_write_file(path, &format!("{body}\n"));
-            return FileAction::Created;
+            atomic_write_file(path, &format!("{body}\n"))?;
+            return Ok(FileAction::Created);
         }
-        TextRead::Unreadable(_) => return FileAction::Skipped,
+        TextRead::Unreadable(_) => return Ok(FileAction::Skipped),
     };
     let next = with_marked_section(&content, body, start_marker, end_marker);
     if next == content {
-        return FileAction::Unchanged;
+        return Ok(FileAction::Unchanged);
     }
-    let _ = atomic_write_file(path, &next);
+    atomic_write_file(path, &next)?;
     // The TS returns 'appended' for a new section; callers fold it into 'updated'.
-    FileAction::Updated
+    Ok(FileAction::Updated)
 }
 
 /// `block`, unless it is the plain block and `content`'s first section is
@@ -1002,25 +1526,27 @@ fn block_for<'a>(content: &str, block: &'a str) -> &'a str {
 }
 
 /// Preview what [`upsert_instructions_entry`] would do with `block` without
-/// writing, and the note it would give.
+/// writing, and the note it would give. A write it can tell would not happen
+/// (a link it can't follow, or one out of the project during a local
+/// refresh) is previewed the way the refresh reports it.
 pub fn instructions_entry_action(path: &Path, block: &str) -> (FileAction, Option<String>) {
-    let content = match read_text_file(path) {
-        TextRead::Text(content) => content,
-        TextRead::Missing => return (FileAction::Created, None),
+    let action = match read_text_file(path) {
+        TextRead::Text(content) => {
+            let next = with_marked_section(
+                &content,
+                block_for(&content, block),
+                CODEGRAPH_SECTION_START,
+                CODEGRAPH_SECTION_END,
+            );
+            if next == content {
+                return (FileAction::Unchanged, None);
+            }
+            FileAction::Updated
+        }
+        TextRead::Missing => FileAction::Created,
         TextRead::Unreadable(note) => return (FileAction::Skipped, Some(note)),
     };
-    let next = with_marked_section(
-        &content,
-        block_for(&content, block),
-        CODEGRAPH_SECTION_START,
-        CODEGRAPH_SECTION_END,
-    );
-    let action = if next == content {
-        FileAction::Unchanged
-    } else {
-        FileAction::Updated
-    };
-    (action, None)
+    reported(path, write_target(path).map(|_| action))
 }
 
 /// Upsert a CodeGraph instructions block: [`CODEGRAPH_INSTRUCTIONS_BLOCK`],
@@ -1041,13 +1567,16 @@ pub fn upsert_instructions_entry(path: &Path, block: &str) -> (FileWrite, Option
         TextRead::Missing => block,
         TextRead::Unreadable(note) => return (file(FileAction::Skipped), Some(note)),
     };
-    let action = replace_or_append_marked_section(
+    let (action, note) = reported(
         path,
-        block,
-        CODEGRAPH_SECTION_START,
-        CODEGRAPH_SECTION_END,
+        replace_or_append_marked_section(
+            path,
+            block,
+            CODEGRAPH_SECTION_START,
+            CODEGRAPH_SECTION_END,
+        ),
     );
-    (file(action), None)
+    (file(action), note)
 }
 
 /// `content` with every well-formed marker section removed, or `None` when it
@@ -1065,7 +1594,8 @@ pub fn strip_marked_sections(
 }
 
 /// Strip every well-formed marker section, deleting the file if nothing but
-/// whitespace is left. Ports `removeMarkedSection` (shared.ts:204). A file
+/// whitespace is left, unless it is a link, which is kept with the remainder
+/// written through it. Ports `removeMarkedSection` (shared.ts:204). A file
 /// that can't be read as UTF-8 text is `Skipped`, neither written nor
 /// deleted, with the note that says why.
 pub fn remove_marked_section(
@@ -1081,12 +1611,12 @@ pub fn remove_marked_section(
     let Some(rest) = strip_marked_sections(&content, start_marker, end_marker) else {
         return (FileAction::NotFound, None);
     };
-    if is_blank(&rest) {
-        let _ = fs::remove_file(path);
+    let changed = if is_blank(&rest) {
+        remove_file_unless_linked(path, &rest)
     } else {
-        let _ = atomic_write_file(path, &rest);
-    }
-    (FileAction::Removed, None)
+        atomic_write_file(path, &rest)
+    };
+    reported(path, changed.map(|()| FileAction::Removed))
 }
 
 /// Remove the `codegraph` MCP server from a `mcpServers` JSON config, pruning an
@@ -1984,14 +2514,14 @@ mod tests {
         let end = CODEGRAPH_SECTION_END;
 
         let block_v1 = format!("{start}\nv1\n{end}");
-        let created = replace_or_append_marked_section(&p, &block_v1, start, end);
+        let created = replace_or_append_marked_section(&p, &block_v1, start, end).unwrap();
         assert_eq!(created, FileAction::Created);
 
-        let unchanged = replace_or_append_marked_section(&p, &block_v1, start, end);
+        let unchanged = replace_or_append_marked_section(&p, &block_v1, start, end).unwrap();
         assert_eq!(unchanged, FileAction::Unchanged);
 
         let block_v2 = format!("{start}\nv2\n{end}");
-        let updated = replace_or_append_marked_section(&p, &block_v2, start, end);
+        let updated = replace_or_append_marked_section(&p, &block_v2, start, end).unwrap();
         assert_eq!(updated, FileAction::Updated);
         assert!(fs::read_to_string(&p).unwrap().contains("v2"));
 
@@ -2115,7 +2645,8 @@ mod tests {
             &block,
             CODEGRAPH_SECTION_START,
             CODEGRAPH_SECTION_END,
-        );
+        )
+        .unwrap();
         assert_eq!(action, FileAction::Updated);
         let out = fs::read_to_string(&p).unwrap();
         assert!(out.contains("existing user content"));
@@ -2831,7 +3362,8 @@ name = "important-user-tool"
             CODEGRAPH_INSTRUCTIONS_BLOCK,
             CODEGRAPH_SECTION_START,
             CODEGRAPH_SECTION_END,
-        );
+        )
+        .unwrap();
         (action, fs::read_to_string(path).unwrap())
     }
 
@@ -3087,7 +3619,8 @@ name = "important-user-tool"
                 CODEGRAPH_INSTRUCTIONS_BLOCK,
                 CODEGRAPH_SECTION_START,
                 CODEGRAPH_SECTION_END,
-            );
+            )
+            .unwrap();
             assert_eq!(action, FileAction::Skipped, "{bytes:?}");
             assert_eq!(fs::read(&file.path).unwrap(), bytes);
         }
@@ -3624,5 +4157,295 @@ name = "important-user-tool"
             remove_toml_table(&later, CODEX_HEADER),
             (later.clone(), false)
         );
+    }
+
+    // ===================== Writing through links, and the project fence ======
+
+    /// A scratch folder for the link tests, with its real path.
+    fn link_dir() -> (ScratchFile, PathBuf) {
+        let scratch = ScratchFile::new("unused");
+        let real = fs::canonicalize(&scratch.dir).unwrap();
+        (scratch, real)
+    }
+
+    #[cfg(unix)]
+    fn symlink(text: impl AsRef<Path>, link: &Path) {
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(text, link).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_chain_is_followed_hop_by_hop_from_each_links_real_folder() {
+        let (_scratch, dir) = link_dir();
+        // `a` is a folder link to `x/real`. Followed from the folders the links
+        // really are in, `a/link1` -> `b/link2` -> `../../c/file.md` ends at
+        // `x/c/file.md`; joined by name from the link's own path it would end
+        // at `c/file.md`, which is there to be written by mistake.
+        fs::create_dir_all(dir.join("x/real/b")).unwrap();
+        fs::create_dir_all(dir.join("c")).unwrap();
+        symlink(dir.join("x/real"), &dir.join("a"));
+        symlink("b/link2", &dir.join("x/real/link1"));
+        symlink("../../c/file.md", &dir.join("x/real/b/link2"));
+        let link = dir.join("a/link1");
+
+        // The folder the chain ends in does not exist yet.
+        let (error, target) = link_target(&link).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(target, Some(dir.join("x/c/file.md")));
+        let note = atomic_write_file(&link, "through\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            note.contains(&format!(
+                "is a link to {}, which can't be written (its folder does not exist)",
+                dir.join("x/c/file.md").display()
+            )),
+            "{note}"
+        );
+        assert!(!dir.join("x/c").exists());
+
+        fs::create_dir_all(dir.join("x/c")).unwrap();
+        assert_eq!(link_target(&link).unwrap(), dir.join("x/c/file.md"));
+        atomic_write_file(&link, "through\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("x/c/file.md")).unwrap(),
+            "through\n"
+        );
+        assert!(!dir.join("c/file.md").exists());
+        assert_eq!(
+            fs::read_link(dir.join("x/real/link1")).unwrap(),
+            Path::new("b/link2")
+        );
+        assert_eq!(
+            fs::read_link(dir.join("x/real/b/link2")).unwrap(),
+            Path::new("../../c/file.md")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_loop_is_an_error_that_names_the_link_and_writes_nothing() {
+        let (_scratch, dir) = link_dir();
+        symlink("y", &dir.join("x"));
+        symlink("x", &dir.join("y"));
+        let error = atomic_write_file(&dir.join("x"), "text\n").unwrap_err();
+        let note = error.to_string();
+        assert!(
+            note.starts_with(&format!(
+                "{} is a link that can't be followed (too many levels of links).",
+                dir.join("x").display()
+            )),
+            "{note}"
+        );
+        assert_eq!(fs::read_link(dir.join("x")).unwrap(), Path::new("y"));
+        assert_eq!(fs::read_link(dir.join("y")).unwrap(), Path::new("x"));
+        assert_eq!(
+            reported(&dir.join("x"), Err(error)),
+            (FileAction::Failed, Some(note))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_name_that_is_taken_is_never_written_through() {
+        let (_scratch, dir) = link_dir();
+        let elsewhere = dir.join("elsewhere.md");
+        fs::write(&elsewhere, "keep me\n").unwrap();
+        let file = dir.join("AGENTS.md");
+        let taken = file.with_extension(format!("tmp.{}", std::process::id()));
+        symlink(&elsewhere, &taken);
+
+        atomic_write_file(&file, "written\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "written\n");
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "keep me\n");
+        assert_eq!(fs::read_link(&taken).unwrap(), elsewhere);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_fence_a_link_is_written_through_wherever_it_leads() {
+        let (_scratch, dir) = link_dir();
+        fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        fs::write(dir.join("dotfiles/AGENTS.md"), "# mine\n").unwrap();
+        let link = dir.join("home/.codex/AGENTS.md");
+        symlink("../../dotfiles/AGENTS.md", &link);
+
+        atomic_write_file(&link, "# mine\nmore\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("dotfiles/AGENTS.md")).unwrap(),
+            "# mine\nmore\n"
+        );
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new("../../dotfiles/AGENTS.md")
+        );
+        // Emptied, it is kept and written through rather than deleted.
+        remove_file_unless_linked(&link, "").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("dotfiles/AGENTS.md")).unwrap(),
+            ""
+        );
+        assert!(is_link(&link));
+        // A file that is not a link is deleted.
+        fs::write(dir.join("plain.md"), "x").unwrap();
+        remove_file_unless_linked(&dir.join("plain.md"), "").unwrap();
+        assert!(!dir.join("plain.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fenced_project_keeps_every_change_inside_it() {
+        let (_scratch, dir) = link_dir();
+        let project = dir.join("project");
+        let outside = dir.join("outside");
+        fs::create_dir_all(project.join("docs")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("notes.md"), "outside\n").unwrap();
+        symlink(outside.join("notes.md"), &project.join("AGENTS.md"));
+        symlink("docs/CLAUDE.md", &project.join("CLAUDE.md"));
+        symlink(&outside, &project.join(".gemini"));
+        fs::write(outside.join("old.json"), "{}").unwrap();
+        symlink(outside.join("notes.md"), &project.join("stale.md"));
+        // An unparseable config through a link out of the project.
+        fs::write(outside.join("secret.json"), "{ not json").unwrap();
+        symlink(outside.join("secret.json"), &project.join(".mcp.json"));
+
+        let _fence = ProjectWrites::fence(&project);
+        let refused = |result: io::Result<()>| {
+            let error = result.unwrap_err();
+            assert!(is_outside_project(&error), "{error}");
+            error.to_string()
+        };
+        // A link out of the project, and a folder that is one.
+        let note = refused(atomic_write_file(&project.join("AGENTS.md"), "x\n"));
+        assert_eq!(
+            note,
+            format!(
+                "{} leads through a link to {}, outside the project {}, so CodeGraph left both unchanged: a project's agent files are written only inside the project. Make the link lead into the project and run this again, or install with --global instead.",
+                project.join("AGENTS.md").display(),
+                outside.join("notes.md").display(),
+                project.display()
+            )
+        );
+        let note = refused(atomic_write_file(
+            &project.join(".gemini/settings.json"),
+            "{}\n",
+        ));
+        assert!(
+            note.contains(&format!(
+                "leads through a link to {}",
+                outside.join("settings.json").display()
+            )),
+            "{note}"
+        );
+        refused(create_dirs(&project.join(".gemini/skills/codegraph")));
+        refused(delete_file(&project.join(".gemini/old.json")));
+        // A path that is not in the project at all.
+        refused(delete_file(&outside.join("old.json")));
+        refused(remove_file_unless_linked(&project.join("AGENTS.md"), ""));
+        assert_eq!(
+            fs::read_to_string(outside.join("notes.md")).unwrap(),
+            "outside\n"
+        );
+        assert!(outside.join("old.json").exists());
+        assert!(!outside.join("skills").exists());
+        assert!(!outside.join("settings.json").exists());
+        // No copy of a file outside the project is made inside it.
+        backup_copy(&project.join(".mcp.json"));
+        assert!(!project.join(".mcp.backup").exists());
+        let mut data = Map::new();
+        data.insert("a".into(), Value::Bool(true));
+        refused(write_json_file(&project.join(".mcp.json"), &data));
+        assert!(!project.join(".mcp.backup").exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.json")).unwrap(),
+            "{ not json"
+        );
+
+        // A link to a file in the project is written through, the link is
+        // kept, and a link itself may be deleted whatever it leads to.
+        atomic_write_file(&project.join("CLAUDE.md"), "inside\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(project.join("docs/CLAUDE.md")).unwrap(),
+            "inside\n"
+        );
+        assert!(is_link(&project.join("CLAUDE.md")));
+        atomic_write_file(&project.join(".codex/config.toml"), "[x]\n").unwrap();
+        delete_file(&project.join("stale.md")).unwrap();
+        assert!(!is_link(&project.join("stale.md")));
+        assert!(outside.join("notes.md").exists());
+    }
+
+    #[test]
+    fn the_fence_is_lifted_when_dropped_and_only_on_its_own_thread() {
+        let (_scratch, dir) = link_dir();
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let outside = dir.join("outside.md");
+        {
+            let _fence = ProjectWrites::fence(&project);
+            assert!(atomic_write_file(&outside, "x").is_err());
+            let other = std::thread::spawn({
+                let outside = outside.clone();
+                move || atomic_write_file(&outside, "from another thread\n")
+            });
+            assert!(other.join().unwrap().is_ok());
+        }
+        atomic_write_file(&outside, "after\n").unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "after\n");
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_with_its_note_and_a_jsonc_refusal_stays_skipped() {
+        let path = Path::new("/p/settings.json");
+        assert_eq!(
+            reported(path, Ok(FileAction::Updated)),
+            (FileAction::Updated, None)
+        );
+        assert_eq!(
+            reported(path, Err(io::Error::from(io::ErrorKind::PermissionDenied))),
+            (
+                FileAction::Failed,
+                Some(format!(
+                    "{} can't be written (permission denied), so CodeGraph left it unchanged. Fix that, then run this again.",
+                    path.display()
+                ))
+            )
+        );
+        let not_an_object = || io::Error::new(io::ErrorKind::InvalidData, "not an object");
+        assert_eq!(
+            reported_jsonc(path, Err(not_an_object())),
+            (FileAction::Skipped, None)
+        );
+        assert_eq!(
+            removed_jsonc(path, Err(not_an_object())),
+            (FileAction::NotFound, None)
+        );
+        let through = link_write_error(
+            path,
+            Some(Path::new("/d/settings.json")),
+            io::Error::from(io::ErrorKind::NotFound),
+        );
+        let note = through.to_string();
+        assert!(
+            note.contains(
+                "is a link to /d/settings.json, which can't be written (its folder does not exist)"
+            ),
+            "{note}"
+        );
+        assert_eq!(
+            reported_jsonc(path, Err(through)),
+            (FileAction::Failed, Some(note))
+        );
+    }
+
+    #[test]
+    fn a_missing_folder_is_named_by_its_path_with_dots_folded() {
+        assert_eq!(
+            lexically_normal(Path::new("/a/b/../c/./d")),
+            PathBuf::from("/a/c/d")
+        );
+        assert_eq!(lexically_normal(Path::new("../x")), PathBuf::from("../x"));
     }
 }

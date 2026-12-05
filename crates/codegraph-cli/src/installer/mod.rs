@@ -109,6 +109,7 @@ fn run_install_with_ctx(ctx: InstallContext, args: InstallArgs) -> Result<()> {
     // Location: explicit flag wins; --yes ⇒ global; else default to global for
     // the non-interactive port (the upstream prompts here).
     let location = explicit_location.unwrap_or(Location::Global);
+    let _fence = project_fence(&ctx, location);
 
     // auto_allow: --no-permissions ⇒ false; --yes ⇒ true; else default false in
     // the non-interactive port (the upstream prompts only when claude is a target).
@@ -134,6 +135,8 @@ fn run_install_with_ctx(ctx: InstallContext, args: InstallArgs) -> Result<()> {
     let mut installed_ids: Vec<TargetId> = Vec::new();
     // Agents whose MCP config the install left unchanged, with those files.
     let mut not_added: Vec<(&'static str, Vec<PathBuf>)> = Vec::new();
+    // Files a write to went wrong, with their agents.
+    let mut failed: Vec<(&'static str, PathBuf)> = Vec::new();
     for target in &targets {
         if !target.supports_location(location) {
             println!(
@@ -149,6 +152,7 @@ fn run_install_with_ctx(ctx: InstallContext, args: InstallArgs) -> Result<()> {
         let result = target.install(&ctx, location, opts);
         installed_ids.push(target.id());
         report_write_result(target.display_name(), &ctx, &result);
+        failed.extend(failed_files(target.display_name(), &result));
         let skipped = skipped_mcp_configs(*target, &ctx, location, &result);
         if !skipped.is_empty() {
             not_added.push((target.display_name(), skipped));
@@ -178,12 +182,58 @@ fn run_install_with_ctx(ctx: InstallContext, args: InstallArgs) -> Result<()> {
     if !not_added.is_empty() {
         println!("\n{}", not_added_line(&ctx, &not_added));
     }
-    Ok(())
+    failed_writes(&ctx, &failed)
+}
+
+/// The fence that keeps a local install's writes in the project
+/// ([`shared::ProjectWrites`]); a global one writes through links as they lead.
+fn project_fence(ctx: &InstallContext, location: Location) -> Option<shared::ProjectWrites> {
+    (location == Location::Local).then(|| shared::ProjectWrites::fence(&ctx.cwd))
+}
+
+/// The files in `result` a write to went wrong, with `display_name`.
+fn failed_files(display_name: &'static str, result: &WriteResult) -> Vec<(&'static str, PathBuf)> {
+    result
+        .files
+        .iter()
+        .filter(|file| file.action == FileAction::Failed)
+        .map(|file| (display_name, file.path.clone()))
+        .collect()
+}
+
+/// `Ok` when every write went through; otherwise the error, which makes the
+/// command exit non-zero once every agent was handled, naming the files
+/// whose notes above say what went wrong.
+fn failed_writes(ctx: &InstallContext, failed: &[(&'static str, PathBuf)]) -> Result<()> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let mut agents: Vec<(&str, Vec<PathBuf>)> = Vec::new();
+    for (name, path) in failed {
+        match agents.iter_mut().find(|(agent, _)| agent == name) {
+            Some((_, paths)) => paths.push(path.clone()),
+            None => agents.push((name, vec![path.clone()])),
+        }
+    }
+    let (named, files) = agents_with_files(ctx, &agents);
+    let (what, them, note) = if files == 1 {
+        ("this file, so it left it", "it", "The note above says why")
+    } else {
+        (
+            "these files, so it left them",
+            "them",
+            "The notes above say why",
+        )
+    };
+    bail!(
+        "CodeGraph could not change {what} unchanged: {named}. {note}; fix {them}, then run this again."
+    )
 }
 
 /// The files holding `target`'s MCP entry that its install left unchanged:
 /// a JSON config that doesn't parse, a Codex or Hermes config whose shape
-/// can't take the entry, a config that can't be read as UTF-8 text. The
+/// can't take the entry, a config that can't be read as UTF-8 text or be
+/// written, one a local install leaves because it is outside the project. The
 /// target's instructions file and its other configs (Claude Code's
 /// `settings.json`) are the other files an install leaves unchanged that way,
 /// and the MCP server is added without them.
@@ -199,7 +249,7 @@ fn skipped_mcp_configs(
         .files
         .iter()
         .filter(|file| {
-            file.action == FileAction::Skipped
+            file.action.left_alone()
                 && instructions.as_ref() != Some(&file.path)
                 && !others.contains(&file.path)
         })
@@ -270,6 +320,7 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
     let explicit_location = parse_location(args.location.as_deref())?;
     let _ = args.yes;
     let location = explicit_location.unwrap_or(Location::Global);
+    let _fence = project_fence(&ctx, location);
 
     // Default target is every agent (index.ts:385); --target subsets it.
     let targets = match &args.target {
@@ -285,6 +336,7 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
     let mut removed_names: Vec<&str> = Vec::new();
     // Agents with files uninstall left unchanged, and those files.
     let mut left_unchanged: Vec<(&str, Vec<PathBuf>)> = Vec::new();
+    let mut failed: Vec<(&'static str, PathBuf)> = Vec::new();
     for report in &reports {
         match report.status {
             UninstallStatus::Removed => {
@@ -312,8 +364,9 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
                 continue;
             }
         }
-        // A file that can't be read as UTF-8 text is left as it is; its note
-        // follows.
+        // A file that can't be read as UTF-8 text, or that a local uninstall
+        // leaves because it is outside the project, is left as it is, and so
+        // is one that could not be written; its note follows.
         for path in &report.skipped_paths {
             println!(
                 "{}: {} {}",
@@ -322,8 +375,23 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
                 tildify(&ctx, path)
             );
         }
-        if !report.skipped_paths.is_empty() {
-            left_unchanged.push((report.display_name, report.skipped_paths.clone()));
+        for path in &report.failed_paths {
+            println!(
+                "{}: {} {}",
+                report.display_name,
+                FileAction::Failed.verb(),
+                tildify(&ctx, path)
+            );
+            failed.push((report.display_name, path.clone()));
+        }
+        let left: Vec<PathBuf> = report
+            .skipped_paths
+            .iter()
+            .chain(&report.failed_paths)
+            .cloned()
+            .collect();
+        if !left.is_empty() {
+            left_unchanged.push((report.display_name, left));
         }
         // What a target could not remove on its own, such as a Codex entry
         // inside an inline table (upstream #2771).
@@ -356,7 +424,7 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
     if !left_unchanged.is_empty() {
         println!("\n{}", left_unchanged_line(&ctx, &left_unchanged));
     }
-    Ok(())
+    failed_writes(&ctx, &failed)
 }
 
 /// The line that names each agent with files uninstall left unchanged, and
@@ -384,6 +452,7 @@ struct UninstallReport {
     status: UninstallStatus,
     removed_paths: Vec<PathBuf>,
     skipped_paths: Vec<PathBuf>,
+    failed_paths: Vec<PathBuf>,
     notes: Vec<String>,
 }
 
@@ -406,6 +475,7 @@ fn uninstall_targets(
                     status: UninstallStatus::Unsupported,
                     removed_paths: Vec::new(),
                     skipped_paths: Vec::new(),
+                    failed_paths: Vec::new(),
                     notes: vec![format!(
                         "no {} config — this agent is {only}-only",
                         location.as_str()
@@ -425,6 +495,7 @@ fn uninstall_targets(
             };
             let removed_paths = paths_with(FileAction::Removed);
             let skipped_paths = paths_with(FileAction::Skipped);
+            let failed_paths = paths_with(FileAction::Failed);
             let status = if removed_paths.is_empty() {
                 UninstallStatus::NotConfigured
             } else {
@@ -435,6 +506,7 @@ fn uninstall_targets(
                 status,
                 removed_paths,
                 skipped_paths,
+                failed_paths,
                 notes: result.notes,
             }
         })
@@ -476,6 +548,7 @@ pub fn run_skill_install(args: SkillArgs) -> Result<()> {
         println!("No agent targets selected — nothing to do.");
         return Ok(());
     }
+    let _fence = project_fence(&ctx, location);
 
     let mut names: Vec<&str> = Vec::new();
     for target in &targets {
@@ -522,8 +595,12 @@ pub fn run_skill_update(args: SkillArgs) -> Result<()> {
         return Ok(());
     }
 
+    let _fence = project_fence(&ctx, location);
     let mut skill_changed_names: Vec<&str> = Vec::new();
     let mut instructions_changed_names: Vec<&str> = Vec::new();
+    // Files a refresh could not write, with their agents: the others are still
+    // refreshed, and the command exits non-zero at the end.
+    let mut failed: Vec<(&'static str, PathBuf)> = Vec::new();
     for target in &targets {
         let Some(skill_dir) = target.resolved_skill_dir(&ctx, location) else {
             println!(
@@ -584,14 +661,12 @@ pub fn run_skill_update(args: SkillArgs) -> Result<()> {
             if matches!(file.action, FileAction::Created | FileAction::Updated) {
                 instructions_changed_names.push(target.display_name());
             }
-            report_write_result(
-                target.display_name(),
-                &ctx,
-                &WriteResult {
-                    files: vec![file],
-                    notes: note.into_iter().collect(),
-                },
-            );
+            let refreshed = WriteResult {
+                files: vec![file],
+                notes: note.into_iter().collect(),
+            };
+            report_write_result(target.display_name(), &ctx, &refreshed);
+            failed.extend(failed_files(target.display_name(), &refreshed));
         }
     }
 
@@ -649,7 +724,7 @@ pub fn run_skill_update(args: SkillArgs) -> Result<()> {
             );
         }
     }
-    Ok(())
+    failed_writes(&ctx, &failed)
 }
 
 fn managed_instructions_preview_line(
@@ -699,6 +774,7 @@ pub fn run_skill_uninstall(args: SkillArgs) -> Result<()> {
         println!("No agent targets selected — nothing to do.");
         return Ok(());
     }
+    let _fence = project_fence(&ctx, location);
 
     let mut removed_names: Vec<&str> = Vec::new();
     for target in &targets {
