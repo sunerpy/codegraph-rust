@@ -1163,3 +1163,196 @@ fn another_agent_still_replaces_any_other_block_with_its_own() {
     fx.run(&["install", "--target=codex", "--local", "--yes"]);
     assert_eq!(read(&agents), format!("{plain}\n"));
 }
+
+// ===================== Files the installer can't read ========================
+//
+// An instructions file or agent config that is there but can't be read as
+// UTF-8 text (another encoding, no permission) was treated as missing: install
+// and the skill update refresh wrote CodeGraph's section or entry in its place,
+// and reported the file as created. Only a path with nothing at it may be
+// created; any other file is left byte for byte, with a note.
+
+/// Notes in Latin-1: `ü` and `é` are single bytes, not UTF-8.
+const LATIN1_NOTES: &[u8] =
+    b"# Meine Notizen\n\nF\xfcr jedes Projekt: erst die Tests, dann der Caf\xe9.\n";
+
+/// `text` in UTF-16LE with a byte-order mark, as Windows editors save "Unicode".
+fn utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xff, 0xfe];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+impl Fixture {
+    /// `path` as the installer prints it: `~/…` under the home directory.
+    fn shown(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.home) {
+            Ok(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+            Err(_) => path.to_string_lossy().into_owned(),
+        }
+    }
+
+    fn hermes_config(&self) -> PathBuf {
+        self.root.join("hermes").join("config.yaml")
+    }
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+/// The note for a file left unchanged because it is not UTF-8 text.
+fn not_utf8_note(path: &Path) -> String {
+    format!(
+        "{} is not UTF-8 text, so CodeGraph left it unchanged. Save it as UTF-8, then run this again.",
+        path.display()
+    )
+}
+
+/// `out` reports `file` as skipped, with `note`.
+fn assert_skipped_with_note(out: &str, name: &str, file: &str, note: &str, context: &str) {
+    assert!(
+        out.contains(&format!("{name}: Skipped (left unchanged) {file}\n")),
+        "{context}: {out}"
+    );
+    assert!(
+        out.contains(&format!("{name}: {note}\n")),
+        "{context}: {out}"
+    );
+}
+
+#[test]
+fn an_instructions_file_in_another_encoding_is_left_byte_for_byte_with_a_note() {
+    let cases = [
+        ("claude", "Claude Code", LATIN1_NOTES.to_vec()),
+        (
+            "codex",
+            "Codex CLI",
+            utf16le_with_bom("# My notes\r\n\r\nAlways run the tests first.\r\n"),
+        ),
+    ];
+    for (id, name, bytes) in cases {
+        let fx = Fixture::new(&format!("not-utf8-{id}"));
+        let target = format!("--target={id}");
+        let file = global_instructions(&fx, id);
+        write_bytes(&file, &bytes);
+        let shown = fx.shown(&file);
+        let note = not_utf8_note(&file);
+
+        let out = fx.run(&["install", &target, "--global", "--yes"]);
+        assert_eq!(fs::read(&file).unwrap(), bytes, "{id}: install: {out}");
+        assert_skipped_with_note(&out, name, &shown, &note, &format!("{id} install"));
+
+        let preview = fx.run(&["skill", "update", &target, "--global", "--dry-run"]);
+        assert!(
+            preview.contains(&format!(
+                "{name}: Skipped (left unchanged) managed instructions {shown}\n"
+            )),
+            "{id}: dry run: {preview}"
+        );
+        assert!(
+            preview.contains(&format!("{name}: {note}\n")),
+            "{id}: dry run: {preview}"
+        );
+        assert!(
+            !preview.contains("would refresh managed CodeGraph instructions"),
+            "{id}: dry run: {preview}"
+        );
+
+        let out = fx.run(&["skill", "update", &target, "--global"]);
+        assert_eq!(fs::read(&file).unwrap(), bytes, "{id}: skill update: {out}");
+        assert_skipped_with_note(&out, name, &shown, &note, &format!("{id} skill update"));
+        assert!(
+            !out.contains("Refreshed managed CodeGraph instructions"),
+            "{id}: skill update: {out}"
+        );
+
+        let out = fx.run(&["uninstall", &target, "--global"]);
+        assert_eq!(fs::read(&file).unwrap(), bytes, "{id}: uninstall: {out}");
+        assert_skipped_with_note(&out, name, &shown, &note, &format!("{id} uninstall"));
+    }
+}
+
+#[test]
+fn a_codex_config_with_a_byte_that_is_not_utf8_is_left_byte_for_byte_with_a_note() {
+    let fx = Fixture::new("codex-config-not-utf8");
+    let bytes = b"model = \"o3\"\n# caf\xe9\n\n[mcp_servers.other]\ncommand = \"other\"\n";
+    let file = fx.codex_config();
+    write_bytes(&file, bytes);
+    let note = not_utf8_note(&file);
+
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "install: {out}");
+    assert_skipped_with_note(&out, "Codex CLI", &fx.shown(&file), &note, "install");
+    let out = fx.run(&["skill", "update", "--target=codex", "--global"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "skill update: {out}");
+    let out = fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "uninstall: {out}");
+    assert_skipped_with_note(&out, "Codex CLI", &fx.shown(&file), &note, "uninstall");
+}
+
+#[test]
+fn a_hermes_config_with_a_byte_that_is_not_utf8_is_left_byte_for_byte_with_a_note() {
+    let fx = Fixture::new("hermes-config-not-utf8");
+    let bytes = b"model: big\n# caf\xe9\nmcp_servers:\n  other:\n    command: other\n";
+    let file = fx.hermes_config();
+    write_bytes(&file, bytes);
+    let note = not_utf8_note(&file);
+
+    let out = fx.run(&["install", "--target=hermes", "--global", "--yes"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "install: {out}");
+    assert_skipped_with_note(&out, "Hermes Agent", &fx.shown(&file), &note, "install");
+    let out = fx.run(&["skill", "update", "--target=hermes", "--global"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "skill update: {out}");
+    let out = fx.run(&["uninstall", "--target=hermes", "--global"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "uninstall: {out}");
+    assert_skipped_with_note(&out, "Hermes Agent", &fx.shown(&file), &note, "uninstall");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_instructions_file_this_user_cannot_read_is_left_alone_with_a_note() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!(
+            "[an_instructions_file_this_user_cannot_read_is_left_alone_with_a_note] skipped: \
+             running as root, whom no file mode keeps out"
+        );
+        return;
+    }
+    let fx = Fixture::new("instructions-mode-000");
+    let file = global_instructions(&fx, "claude");
+    write_bytes(&file, b"# My notes\n");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let shown = fx.shown(&file);
+    let cannot_read = format!("{} can't be read (", file.display());
+
+    for args in [
+        &["install", "--target=claude", "--global", "--yes"][..],
+        &["skill", "update", "--target=claude", "--global"][..],
+        &["uninstall", "--target=claude", "--global"][..],
+    ] {
+        let out = fx.run(args);
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0, "{args:?}: the file was replaced: {out}");
+        assert!(
+            out.contains(&format!("Claude Code: Skipped (left unchanged) {shown}\n")),
+            "{args:?}: {out}"
+        );
+        let note = out
+            .lines()
+            .find(|line| line.contains(&cannot_read))
+            .unwrap_or_else(|| panic!("{args:?}: no note: {out}"));
+        assert!(
+            note.ends_with("), so CodeGraph left it unchanged. Fix that, then run this again."),
+            "{args:?}: {note}"
+        );
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(read(&file), "# My notes\n");
+}

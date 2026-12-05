@@ -1365,6 +1365,28 @@ mod tests {
     }
 
     #[test]
+    fn a_config_that_is_not_utf8_is_skipped_with_a_note_and_left_byte_for_byte() {
+        let fx = TempHermes::new("not-utf8");
+        let bytes = b"model: big\n# caf\xe9\nmcp_servers:\n  other:\n    command: other\n";
+        fs::create_dir_all(fx.config().parent().unwrap()).unwrap();
+        fs::write(fx.config(), bytes).unwrap();
+        let note = format!(
+            "{} is not UTF-8 text, so CodeGraph left it unchanged. Save it as UTF-8, then run this again.",
+            fx.config().display()
+        );
+
+        let installed = fx.install();
+        assert_eq!(installed.files[0].action, FileAction::Skipped);
+        assert_eq!(installed.notes, vec![note.clone()]);
+        assert_eq!(fs::read(fx.config()).unwrap(), bytes);
+
+        let removed = fx.uninstall();
+        assert_eq!(removed.files[0].action, FileAction::Skipped);
+        assert_eq!(removed.notes, vec![note]);
+        assert_eq!(fs::read(fx.config()).unwrap(), bytes);
+    }
+
+    #[test]
     fn uninstall_removes_the_server_and_any_codegraph_toolset_name_and_keeps_the_rest() {
         let fx = TempHermes::new("uninstall-toolset-names");
         fx.write(&format!(

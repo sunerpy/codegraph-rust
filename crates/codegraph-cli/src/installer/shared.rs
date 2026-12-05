@@ -2915,6 +2915,40 @@ name = "important-user-tool"
         );
     }
 
+    // --- A file that can't be read as UTF-8 text is never replaced ---
+    //
+    // A file that failed to read as UTF-8 was taken for a missing one, and the
+    // section was written in its place.
+
+    /// Notes in Latin-1 (`ü` is one byte) and in UTF-16LE with a byte-order mark.
+    fn not_utf8_files() -> [Vec<u8>; 2] {
+        let utf16 = [0xff, 0xfe]
+            .into_iter()
+            .chain(
+                "# Notes\r\n\r\nKeep this.\r\n"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes),
+            )
+            .collect();
+        [b"# Notizen f\xfcr mich\n".to_vec(), utf16]
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_skipped_and_left_byte_for_byte() {
+        let file = ScratchFile::new("CLAUDE.md");
+        for bytes in not_utf8_files() {
+            fs::write(&file.path, &bytes).unwrap();
+            let action = replace_or_append_marked_section(
+                &file.path,
+                CODEGRAPH_INSTRUCTIONS_BLOCK,
+                CODEGRAPH_SECTION_START,
+                CODEGRAPH_SECTION_END,
+            );
+            assert_eq!(action, FileAction::Skipped, "{bytes:?}");
+            assert_eq!(fs::read(&file.path).unwrap(), bytes);
+        }
+    }
+
     // --- The Codex table is found however config.toml writes it ---
     //
     // The header search matched `[mcp_servers.codegraph]` literally, so a

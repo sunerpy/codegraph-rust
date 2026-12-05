@@ -371,6 +371,29 @@ mod tests {
     }
 
     #[test]
+    fn a_config_that_is_not_utf8_is_skipped_with_a_note_and_left_byte_for_byte() {
+        let fx = TempCodex::new("not-utf8");
+        let toml = toml_config_path(&fx.ctx, Location::Global);
+        fs::create_dir_all(toml.parent().unwrap()).unwrap();
+        let bytes = b"model = \"o3\"\n# caf\xe9\n";
+        fs::write(&toml, bytes).unwrap();
+        let note = format!(
+            "{} is not UTF-8 text, so CodeGraph left it unchanged. Save it as UTF-8, then run this again.",
+            toml.display()
+        );
+
+        let (write, written_note) = write_mcp_entry(&fx.ctx, Location::Global);
+        assert_eq!(write.action, FileAction::Skipped);
+        assert_eq!(written_note.as_deref(), Some(note.as_str()));
+        assert_eq!(fs::read(&toml).unwrap(), bytes);
+
+        let removed = CodexTarget.uninstall(&fx.ctx, Location::Global);
+        assert_eq!(removed.files[0].action, FileAction::Skipped);
+        assert_eq!(removed.notes, vec![note]);
+        assert_eq!(fs::read(&toml).unwrap(), bytes);
+    }
+
+    #[test]
     fn detect_uses_toml_lexer_for_real_and_decoy_headers() {
         let fx = TempCodex::new("detect-toml-header");
         let target = CodexTarget;
