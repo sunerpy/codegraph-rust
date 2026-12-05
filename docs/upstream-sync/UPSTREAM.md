@@ -315,6 +315,37 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-05 — A declaration's decorators are found without numbering its siblings
+
+Not an upstream port: a Rust-side performance change. To find the decorators
+written before a function, class, method or property declaration, the walker
+numbered its parent's named children from the first until one started where
+the declaration did, collected them all, and looked back from that index. Each
+declaration walked its parent's whole list of named children, so the work in a
+file, class body or function body grew with the square of the number of
+declarations it holds. ArkTS's decorator names, read for structs, fields,
+methods and functions, were found the same way. Upstream's
+`extractDecoratorsFor` numbers the siblings from the first in the same way
+(`src/extraction/tree-sitter.ts:7529-7552` at `461a5d87`; read, not run), so
+there is no upstream fix to port.
+
+Both lookups now start from the declaration itself.
+`first_named_sibling_at` (`crates/codegraph-extract/src/walker.rs`) steps
+back only over the zero-width named siblings that start at the declaration's
+byte, and the decorators are read from there with `prev_named_sibling`. The
+decorator kinds, the stop at the first sibling of another kind, the
+declaration's own children, the `modifiers` descent and the Dart wrappers are
+unchanged. It is on the branch and unreleased.
+
+The graph is unchanged, so there is no extraction-version bump and no golden
+change. The 32 golden corpora check identical, and fixtures with decorators in
+13 languages, with syntax errors, and with thousands of declarations under
+one parent index to the same canonical nodes, edges, references, files and
+schema as before. A unit test checks the helper against the scan it replaces
+over every node of TypeScript, Python, Java, ArkTS and C# trees with
+decorators and syntax errors, two of which put a zero-width name right before
+the parameters or the body.
+
 ### 2026-12-04 — `v0.57.0` RELEASED: the 2026-12-03 and 2026-12-04 ports shipped
 
 Release-please PR [#391](https://github.com/sunerpy/codegraph-rust/pull/391)
