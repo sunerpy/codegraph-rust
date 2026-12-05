@@ -1484,7 +1484,7 @@ fn an_instructions_file_left_unchanged_does_not_take_the_agent_off_the_done_line
 fn an_agent_whose_mcp_config_was_left_unchanged_is_named_apart_from_the_done_line() {
     let inline = "model = \"o3\"\nmcp_servers = { other = { command = \"x\" } }\n";
     let codex_line = "\n\nCodeGraph's MCP server was not added for Codex CLI (~/.codex/config.toml): \
-         that file was left unchanged. Fix it, then run `codegraph install` again.\n";
+         that file was left unchanged. Fix it, then run this again.\n";
 
     let fx = Fixture::new("not-added-with-another");
     fx.write_codex_config(inline);
@@ -1521,7 +1521,7 @@ fn agents_whose_json_or_unreadable_config_was_left_unchanged_are_named_with_thei
         out.ends_with(&format!(
             "\n\nCodeGraph's MCP server was not added for Claude Code (~/.claude.json), \
              Hermes Agent ({}): those files were left unchanged. Fix them, then run \
-             `codegraph install` again.\n",
+             this again.\n",
             fx.shown(&fx.hermes_config())
         )),
         "{out}"
@@ -1578,7 +1578,7 @@ fn json_config(fx: &Fixture, id: &str, location: &str) -> PathBuf {
 fn not_added_line(name: &str, shown: &str) -> String {
     format!(
         "\n\nCodeGraph's MCP server was not added for {name} ({shown}): that file was left \
-         unchanged. Fix it, then run `codegraph install` again.\n"
+         unchanged. Fix it, then run this again.\n"
     )
 }
 
