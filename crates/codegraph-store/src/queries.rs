@@ -5623,21 +5623,40 @@ mod tests {
                 .unwrap();
         }
 
+        // Stops and joins the churn thread on every way out of the test, a
+        // failed assertion included, so the thread's connection is closed and
+        // it cannot recreate the database after `path` removes it.
+        struct StopAndJoin(
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            Option<std::thread::JoinHandle<()>>,
+        );
+        impl Drop for StopAndJoin {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(handle) = self.1.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
         let churn_path = path.to_path_buf();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let churn_stop = std::sync::Arc::clone(&stop);
-        let churn = std::thread::spawn(move || {
-            let mut churner = Store::open(&churn_path).unwrap();
-            let dst = node("function:dst", "dst", "a.rs");
-            while !churn_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                // Lock contention against the writer's IMMEDIATE transaction is
-                // expected; a real concurrent writer just retries, so ignore it.
-                let _ = churner.upsert_nodes(std::slice::from_ref(&dst));
-                let _ = churner
-                    .connection()
-                    .execute("DELETE FROM nodes WHERE id = 'function:dst'", []);
-            }
-        });
+        let mut churn = StopAndJoin(
+            std::sync::Arc::clone(&stop),
+            Some(std::thread::spawn(move || {
+                let mut churner = Store::open(&churn_path).unwrap();
+                let dst = node("function:dst", "dst", "a.rs");
+                while !churn_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Lock contention against the writer's IMMEDIATE transaction is
+                    // expected; a real concurrent writer just retries, so ignore it.
+                    let _ = churner.upsert_nodes(std::slice::from_ref(&dst));
+                    let _ = churner
+                        .connection()
+                        .execute("DELETE FROM nodes WHERE id = 'function:dst'", []);
+                }
+            })),
+        );
 
         // When: the other writer inserts an edge to the churned endpoint many times.
         let mut writer = Store::open(&path).unwrap();
@@ -5659,7 +5678,7 @@ mod tests {
             }
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        churn.join().unwrap();
+        churn.1.take().expect("the churn thread").join().unwrap();
 
         // Then: no iteration ever aborted with a foreign-key error.
         assert!(
