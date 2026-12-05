@@ -119,18 +119,31 @@ impl AgentTarget for AntigravityTarget {
             };
         }
         let (mcp, note) = write_mcp_entry(ctx);
-        // Nothing changed when the config was left unchanged and no entry
-        // was swept from the other location.
-        let mut restart = mcp.action != FileAction::Skipped;
+        let mut notes: Vec<String> = note.into_iter().collect();
+        if mcp.action == FileAction::Skipped {
+            // The entry an older install wrote to the legacy config stays
+            // until the unified one takes CodeGraph's: removing it now would
+            // leave CodeGraph in neither file. Nothing changed, so there is
+            // nothing to restart for.
+            if let Some((legacy, _)) = legacy_entry(ctx) {
+                notes.push(format!(
+                    "Neither {} nor {} was changed: the entry an earlier install wrote to {} is removed once CodeGraph's entry is added to {}.",
+                    mcp.path.display(),
+                    legacy.display(),
+                    legacy.display(),
+                    mcp.path.display()
+                ));
+            }
+            return WriteResult {
+                files: vec![mcp],
+                notes,
+            };
+        }
         let mut files = vec![mcp];
         if let Some(cleanup) = cleanup_legacy_entry(ctx) {
             files.push(cleanup);
-            restart = true;
         }
-        let mut notes: Vec<String> = note.into_iter().collect();
-        if restart {
-            notes.push("Restart Antigravity for MCP changes to take effect.".to_string());
-        }
+        notes.push("Restart Antigravity for MCP changes to take effect.".to_string());
         WriteResult { files, notes }
     }
 
@@ -230,8 +243,10 @@ fn write_mcp_entry(ctx: &InstallContext) -> (FileWrite, Option<String>) {
     (write, None)
 }
 
-// Ports cleanupLegacyEntry (antigravity.ts:261).
-fn cleanup_legacy_entry(ctx: &InstallContext) -> Option<FileWrite> {
+/// The legacy config and what it holds, when the unified config is the
+/// preferred one and the legacy config still has CodeGraph's entry: the entry
+/// install moves out of it.
+fn legacy_entry(ctx: &InstallContext) -> Option<(PathBuf, Map<String, Value>)> {
     if preferred_mcp_config_path(ctx) != unified_mcp_config_path(ctx) {
         return None;
     }
@@ -239,8 +254,14 @@ fn cleanup_legacy_entry(ctx: &InstallContext) -> Option<FileWrite> {
     if !legacy.exists() {
         return None;
     }
-    let mut config = read_json_file(&legacy);
+    let config = read_json_file(&legacy);
     config.get("mcpServers").and_then(|s| s.get("codegraph"))?;
+    Some((legacy, config))
+}
+
+// Ports cleanupLegacyEntry (antigravity.ts:261).
+fn cleanup_legacy_entry(ctx: &InstallContext) -> Option<FileWrite> {
+    let (legacy, mut config) = legacy_entry(ctx)?;
     remove_codegraph_from_mcp_servers(&mut config);
     let _ = write_json_file(&legacy, &config);
     Some(FileWrite {
