@@ -40,8 +40,9 @@ impl Fixture {
         }
     }
 
-    fn run(&self, args: &[&str]) -> String {
-        let output = Command::new(bin())
+    /// Run the binary with `args`, whatever its exit status.
+    fn output(&self, args: &[&str]) -> std::process::Output {
+        Command::new(bin())
             .args(args)
             .current_dir(&self.project)
             .env("HOME", &self.home)
@@ -53,7 +54,11 @@ impl Fixture {
             .env_remove("CODEX_HOME")
             .env_remove("APPDATA")
             .output()
-            .expect("run codegraph");
+            .expect("run codegraph")
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let output = self.output(args);
         assert!(
             output.status.success(),
             "command {args:?} failed: {}",
@@ -1421,4 +1426,105 @@ fn codex_reads_the_first_line_of_a_config_that_starts_with_a_byte_order_mark() {
         out.contains("as you wrote it (dotted keys, line 1)"),
         "{out}"
     );
+}
+
+// ===================== The install summary names agents left unconnected ====
+//
+// A target whose MCP config was left unchanged (a Codex or Hermes shape that
+// can't take the entry, a JSON config that doesn't parse, a file that can't be
+// read as UTF-8 text) was still listed in "Done! Restart your agent to use
+// CodeGraph: …". The command still exits 0, as it always has for a config it
+// skips, but such an agent is named on a line of its own with the file to
+// look at.
+
+/// `args` run to completion with exit status 0, and their standard output.
+fn install_summary(fx: &Fixture, args: &[&str]) -> String {
+    let output = fx.output(args);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn the_done_line_of_a_normal_install_is_unchanged() {
+    let fx = Fixture::new("done-line-one");
+    let out = install_summary(&fx, &["install", "--target=codex", "--global", "--yes"]);
+    assert!(
+        out.ends_with("\n\nDone! Restart your agent to use CodeGraph: Codex CLI\n"),
+        "{out}"
+    );
+    let fx = Fixture::new("done-line-two");
+    let out = install_summary(
+        &fx,
+        &["install", "--target=claude,codex", "--global", "--yes"],
+    );
+    assert!(
+        out.ends_with("\n\nDone! Restart your agents to use CodeGraph: Claude Code, Codex CLI\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_instructions_file_left_unchanged_does_not_take_the_agent_off_the_done_line() {
+    let fx = Fixture::new("done-line-instructions-skipped");
+    write_bytes(&global_instructions(&fx, "claude"), LATIN1_NOTES);
+    let out = install_summary(&fx, &["install", "--target=claude", "--global", "--yes"]);
+    assert!(
+        out.ends_with("\n\nDone! Restart your agent to use CodeGraph: Claude Code\n"),
+        "{out}"
+    );
+    assert!(!out.contains("was not added"), "{out}");
+}
+
+#[test]
+fn an_agent_whose_mcp_config_was_left_unchanged_is_named_apart_from_the_done_line() {
+    let inline = "model = \"o3\"\nmcp_servers = { other = { command = \"x\" } }\n";
+    let codex_line = "\n\nCodeGraph's MCP server was not added for Codex CLI (~/.codex/config.toml): \
+         that file was left unchanged. Fix it, then run `codegraph install` again.\n";
+
+    let fx = Fixture::new("not-added-with-another");
+    fx.write_codex_config(inline);
+    let out = install_summary(
+        &fx,
+        &["install", "--target=claude,codex", "--global", "--yes"],
+    );
+    assert!(
+        out.contains("\n\nDone! Restart your agent to use CodeGraph: Claude Code\n"),
+        "{out}"
+    );
+    assert!(out.ends_with(codex_line), "{out}");
+    assert_eq!(read(&fx.codex_config()), inline);
+
+    let fx = Fixture::new("not-added-alone");
+    fx.write_codex_config(inline);
+    let out = install_summary(&fx, &["install", "--target=codex", "--global", "--yes"]);
+    assert!(!out.contains("Done!"), "{out}");
+    assert!(out.ends_with(codex_line), "{out}");
+}
+
+#[test]
+fn agents_whose_json_or_unreadable_config_was_left_unchanged_are_named_with_their_files() {
+    let fx = Fixture::new("not-added-json-and-hermes");
+    let claude_json = fx.home.join(".claude.json");
+    write_bytes(&claude_json, b"{ broken");
+    write_bytes(&fx.hermes_config(), b"model: big\n# caf\xe9\n");
+    let out = install_summary(
+        &fx,
+        &["install", "--target=claude,hermes", "--global", "--yes"],
+    );
+    assert!(!out.contains("Done!"), "{out}");
+    assert!(
+        out.ends_with(&format!(
+            "\n\nCodeGraph's MCP server was not added for Claude Code (~/.claude.json), \
+             Hermes Agent ({}): those files were left unchanged. Fix them, then run \
+             `codegraph install` again.\n",
+            fx.shown(&fx.hermes_config())
+        )),
+        "{out}"
+    );
+    assert_eq!(fs::read(&claude_json).unwrap(), b"{ broken");
 }
