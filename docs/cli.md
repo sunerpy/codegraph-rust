@@ -343,8 +343,11 @@ written, deleted nor backed up by them or by uninstall: it is reported as
 sweeps of files an older release wrote elsewhere (a stale Cursor rules file,
 opencode's legacy Windows folder, Claude Code's project-root `.claude.json`,
 Antigravity's config at its other location) leave such a file alone without a
-note. Install's closing `Done! Restart your agent to use CodeGraph: …` line
-lists only the agents CodeGraph's MCP server was added for. An agent whose MCP
+note. Install's closing `Done! Restart your agent to use CodeGraph: …` line,
+printed when CodeGraph's MCP server was added for at least one agent, lists
+those agents. It also still lists an agent skipped because it doesn't support
+the selected `--location` (Hermes with `--local`, for example), as the line
+always has. An agent whose MCP
 config was left unchanged, because a JSON config doesn't parse, a Codex or
 Hermes config has a shape that can't take the entry, or the config can't be
 read, is named on a line of its own with that file, and the line says to fix
