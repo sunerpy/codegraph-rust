@@ -1,12 +1,31 @@
 //! Hermes Agent target. Ports `upstream installer/targets/hermes.ts`.
 //!
-//! Hermes reads MCP servers from `$HERMES_HOME/config.yaml` under `mcp_servers`
-//! and exposes them as `mcp-<server>` toolsets. We add `mcp_servers.codegraph`
-//! and `platform_toolsets.cli: [hermes-cli, mcp-codegraph]`. Done with the same
-//! line-based YAML splicing the upstream uses (no YAML dependency). Global-only.
+//! Hermes reads MCP servers from `$HERMES_HOME/config.yaml` under the top-level
+//! `mcp_servers` key. We add one entry, `mcp_servers.codegraph` running
+//! `codegraph serve --mcp`, and nothing else: in particular no
+//! `platform_toolsets` entry (upstream #2774). With no MCP server named in a
+//! platform's list, Hermes loads every enabled MCP server on that platform;
+//! naming one, as `<server>` or `mcp-<server>`, turns the list into an
+//! allowlist of the servers named. Earlier installs appended `mcp-codegraph` to
+//! `platform_toolsets.cli`: Hermes up to 0.22.2 reported it as an unknown
+//! toolset on every start, and 0.22.4 reads it as naming codegraph, which hides
+//! every other MCP server from CLI sessions. Install takes that line out again
+//! ([`heal_cli_toolset_entry`]).
+//!
+//! An existing `mcp_servers.codegraph` entry belongs to the user: its values (an
+//! absolute command path, timeouts, `enabled: false`, env) are never rewritten,
+//! and a block entry missing `command` or `args` gets just those.
+//!
+//! The file is edited as text, line by line, the way the upstream does (no YAML
+//! dependency), so comments and formatting survive, the file keeps its line
+//! breaks, and it is written only when something changed. Global-only.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 use super::super::shared::atomic_write_file;
 use super::super::types::{
@@ -15,11 +34,6 @@ use super::super::types::{
 };
 
 pub struct HermesTarget;
-
-struct LineRange {
-    start: usize,
-    end: usize,
-}
 
 fn hermes_home(ctx: &InstallContext) -> PathBuf {
     ctx.hermes_home
@@ -58,7 +72,7 @@ impl AgentTarget for HermesTarget {
         }
     }
 
-    // Ports hermesTarget.install (hermes.ts:54).
+    // Ports hermesTarget.install (hermes.ts:64).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         if loc != Location::Global {
             return WriteResult {
@@ -69,13 +83,17 @@ impl AgentTarget for HermesTarget {
                 ],
             };
         }
+        let (file, mut notes) = write_hermes_config(ctx);
+        if file.action != FileAction::Skipped {
+            notes.push("Start a new Hermes session for MCP changes to take effect.".to_string());
+        }
         WriteResult {
-            files: vec![write_hermes_config(ctx)],
-            notes: vec!["Start a new Hermes session for MCP changes to take effect.".to_string()],
+            files: vec![file],
+            notes,
         }
     }
 
-    // Ports hermesTarget.uninstall (hermes.ts:67).
+    // Ports hermesTarget.uninstall (hermes.ts:78).
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
         if loc != Location::Global {
             return WriteResult::default();
@@ -90,37 +108,53 @@ impl AgentTarget for HermesTarget {
                 notes: Vec::new(),
             };
         }
-        let before = read_text(&file);
-        let after = remove_codegraph_toolset(&remove_codegraph_mcp_server(&before));
-        if after == before {
-            return WriteResult {
-                files: vec![FileWrite {
-                    path: file,
-                    action: FileAction::NotFound,
-                }],
-                notes: Vec::new(),
-            };
+
+        let mut text = split_text(&read_text(&file));
+        let mut notes = Vec::new();
+        let mut removed = false;
+        match find_codegraph_server(&text.lines) {
+            Some(server) if server.in_flow_parent => notes.push(format!(
+                "{} sets mcp_servers.codegraph inside a one-line mcp_servers mapping (line {}), which CodeGraph can't edit safely. Remove it from there yourself.",
+                file.display(),
+                server.child.line + 1
+            )),
+            Some(server) => {
+                text.lines.drain(server.child.line..server.child.end);
+                removed = true;
+            }
+            None => {}
         }
-        let _ = atomic_write_file(&file, &ensure_trailing_newline(&after));
+        // The line earlier installs wrote, and `codegraph` (what an install made
+        // of it in an allowlist): with the server gone, either names nothing.
+        if remove_cli_toolset_entries(&mut text.lines, &["mcp-codegraph", "codegraph"]) {
+            removed = true;
+        }
+        if removed {
+            let _ = atomic_write_file(&file, &join_text(&text));
+        }
         WriteResult {
             files: vec![FileWrite {
                 path: file,
-                action: FileAction::Removed,
+                action: if removed {
+                    FileAction::Removed
+                } else {
+                    FileAction::NotFound
+                },
             }],
-            notes: Vec::new(),
+            notes,
         }
     }
 
-    // Ports hermesTarget.printConfig (hermes.ts:83).
+    // Ports hermesTarget.printConfig (hermes.ts:103).
     fn print_config(&self, ctx: &InstallContext, loc: Location) -> String {
         if loc != Location::Global {
             return "# Hermes Agent uses $HERMES_HOME/config.yaml; use --location=global.\n"
                 .to_string();
         }
         format!(
-            "# Add to {}\n\n{}\n\nplatform_toolsets:\n  cli:\n    - hermes-cli\n    - mcp-codegraph\n",
+            "# Add to {}\n\nmcp_servers:\n{}\n",
             config_path(ctx).display(),
-            render_codegraph_mcp_block().join("\n"),
+            render_codegraph_server(2).join("\n"),
         )
     }
 
@@ -136,345 +170,538 @@ impl AgentTarget for HermesTarget {
     }
 }
 
-// Ports writeHermesConfig (hermes.ts:123).
-fn write_hermes_config(ctx: &InstallContext) -> FileWrite {
+// Ports writeHermesConfig (hermes.ts:133). A `mcp_servers` written as a
+// one-line mapping that holds other servers can't take CodeGraph's entry
+// without being rewritten: the file is skipped, left unchanged, with a note.
+fn write_hermes_config(ctx: &InstallContext) -> (FileWrite, Vec<String>) {
     let file = config_path(ctx);
     let existed = file.exists();
     let before = read_text(&file);
-    let after_mcp = upsert_codegraph_mcp_server(&before);
-    let after = upsert_codegraph_toolset(&after_mcp);
-    if after == before {
-        return FileWrite {
+    let mut text = split_text(&before);
+    let mut notes = Vec::new();
+
+    let outcome = upsert_codegraph_server(&mut text.lines);
+    if outcome == ServerOutcome::Blocked {
+        let line = find_top(&text.lines, "mcp_servers").map_or(0, |top| top.line);
+        notes.push(format!(
+            "{} writes mcp_servers as a one-line mapping (line {}), so CodeGraph can't add its server without rewriting it. Add `codegraph: {{command: codegraph, args: [serve, --mcp]}}` to it yourself, or write mcp_servers as a block, then run this again.",
+            file.display(),
+            line + 1
+        ));
+        return (
+            FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            },
+            notes,
+        );
+    }
+    if outcome == ServerOutcome::LeftAsWritten
+        && let Some(server) = find_codegraph_server(&text.lines)
+    {
+        notes.push(format!(
+            "Left the mcp_servers.codegraph entry in {} (line {}) as you wrote it: CodeGraph only fills in a block-style entry.",
+            file.display(),
+            server.child.line + 1
+        ));
+    }
+
+    let toolsets = heal_cli_toolset_entry(&mut text.lines);
+    if toolsets == ToolsetOutcome::AllowlistWithoutCodegraph {
+        notes.push(format!(
+            "platform_toolsets.cli in {} names MCP servers, so CLI sessions load only those. Add `codegraph` to that list to use CodeGraph there.",
+            file.display()
+        ));
+    }
+
+    // Rewrite only what was edited: a file CodeGraph had nothing to change in
+    // is left byte for byte as it is.
+    if outcome != ServerOutcome::Changed && toolsets != ToolsetOutcome::Changed {
+        return (
+            FileWrite {
+                path: file,
+                action: FileAction::Unchanged,
+            },
+            notes,
+        );
+    }
+    let _ = atomic_write_file(&file, &join_text(&text));
+    (
+        FileWrite {
             path: file,
-            action: FileAction::Unchanged,
-        };
-    }
-    let _ = atomic_write_file(&file, &ensure_trailing_newline(&after));
-    FileWrite {
-        path: file,
-        action: if existed {
-            FileAction::Updated
-        } else {
-            FileAction::Created
+            action: if existed {
+                FileAction::Updated
+            } else {
+                FileAction::Created
+            },
         },
-    }
+        notes,
+    )
 }
 
-fn ensure_trailing_newline(text: &str) -> String {
-    if text.ends_with('\n') {
-        text.to_string()
-    } else {
-        format!("{text}\n")
-    }
+// --- Line-level YAML: just the shapes Hermes and its users write for these keys.
+
+/// A file's lines (without their line breaks) and the line break it uses.
+struct Text {
+    lines: Vec<String>,
+    eol: &'static str,
 }
 
-fn split_lines(content: &str) -> Vec<String> {
-    content
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .split('\n')
-        .map(str::to_string)
-        .collect()
-}
-
-fn join_lines(mut lines: Vec<String>) -> String {
-    while lines.last().map(|s| s.is_empty()).unwrap_or(false) {
-        lines.pop();
-    }
-    format!("{}\n", lines.join("\n"))
-}
-
-// Ports topLevelRange (hermes.ts:150).
-fn top_level_range(lines: &[String], key: &str) -> Option<LineRange> {
-    let needle = format!("{key}:");
-    let start = lines.iter().position(|l| l.trim() == needle)?;
-    let mut end = lines.len();
-    for (offset, line) in lines.iter().enumerate().skip(start + 1) {
-        if line.trim().is_empty() {
-            continue;
+/// Split on `\r\n`, `\r` or `\n`; the file's line break is its first one.
+fn split_text(content: &str) -> Text {
+    let eol = match content.find(['\r', '\n']) {
+        Some(at) if content[at..].starts_with("\r\n") => "\r\n",
+        _ => "\n",
+    };
+    let mut lines = Vec::new();
+    if !content.is_empty() {
+        let mut rest = content;
+        while let Some(at) = rest.find(['\r', '\n']) {
+            lines.push(rest[..at].to_string());
+            let width = if rest[at..].starts_with("\r\n") { 2 } else { 1 };
+            rest = &rest[at + width..];
         }
-        if is_top_level_key_line(line) {
-            end = offset;
-            break;
+        lines.push(rest.to_string());
+        if lines.last().is_some_and(String::is_empty) {
+            lines.pop();
         }
     }
-    Some(LineRange { start, end })
+    Text { lines, eol }
 }
 
-// Matches `^[A-Za-z_][A-Za-z0-9_-]*:\s*(?:#.*)?$` (hermes.ts:157).
-fn is_top_level_key_line(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    let first = bytes[0];
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    let mut i = 1;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+/// The lines joined with the file's own line break, ending with one; no
+/// trailing blank lines.
+fn join_text(text: &Text) -> String {
+    let mut lines: &[String] = &text.lines;
+    while let Some((last, rest)) = lines.split_last()
+        && last.trim().is_empty()
     {
-        i += 1;
+        lines = rest;
     }
-    if i >= bytes.len() || bytes[i] != b':' {
-        return false;
+    if lines.is_empty() {
+        return String::new();
     }
-    let rest = line[i + 1..].trim_start();
-    rest.is_empty() || rest.starts_with('#')
+    format!("{}{}", lines.join(text.eol), text.eol)
 }
 
-// Ports childRange (hermes.ts:165).
-fn child_range(lines: &[String], parent: &LineRange, child: &str) -> Option<LineRange> {
-    let prefix = format!("  {child}:");
-    let mut start = None;
-    for (i, line) in lines
-        .iter()
-        .enumerate()
-        .take(parent.end)
-        .skip(parent.start + 1)
-    {
-        if matches_child_header(line, &prefix) {
-            start = Some(i);
-            break;
-        }
-    }
-    let start = start?;
-    let mut end = parent.end;
-    for (i, line) in lines.iter().enumerate().take(parent.end).skip(start + 1) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        // `^  \S` — two-space indent then a non-space.
-        if line.starts_with("  ")
-            && line
-                .as_bytes()
-                .get(2)
-                .is_some_and(|b| !b.is_ascii_whitespace())
-        {
-            end = i;
-            break;
-        }
-    }
-    while end > start + 1 && lines[end - 1].trim().is_empty() {
-        end -= 1;
-    }
-    Some(LineRange { start, end })
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
 }
 
-// Matches `^  <child>:\s*(?:#.*)?$`.
-fn matches_child_header(line: &str, prefix: &str) -> bool {
-    if !line.starts_with(prefix) {
-        return false;
-    }
-    let rest = line[prefix.len()..].trim_start();
-    rest.is_empty() || rest.starts_with('#')
+fn is_blank_or_comment(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.starts_with('#')
 }
 
-struct ListChildBlock {
-    start: usize,
-    end: usize,
-    item_indent: String,
+/// The value text of a `key: value` remainder with any trailing `# comment`
+/// removed; a `#` inside quotes, or not after whitespace, is text.
+fn strip_comment(rest: &str) -> &str {
+    let mut quote = None;
+    let mut previous: Option<char> = None;
+    for (at, c) in rest.char_indices() {
+        match quote {
+            Some(open) => {
+                if c == open {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' && previous.is_none_or(char::is_whitespace) => {
+                return rest[..at].trim();
+            }
+            None => {}
+        }
+        previous = Some(c);
+    }
+    rest.trim()
 }
 
-// Ports listChildBlock (hermes.ts:207).
-fn list_child_block(lines: &[String], parent: &LineRange, child: &str) -> Option<ListChildBlock> {
-    let prefix = format!("  {child}:");
-    let mut start = None;
-    for (i, line) in lines
-        .iter()
-        .enumerate()
-        .take(parent.end)
-        .skip(parent.start + 1)
-    {
-        if matches_child_header(line, &prefix) {
-            start = Some(i);
-            break;
-        }
-    }
-    let start = start?;
-    let mut end = parent.end;
-    for (i, line) in lines.iter().enumerate().take(parent.end).skip(start + 1) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        if indent >= 4 {
-            continue;
-        }
-        if indent == 2 && line.starts_with("  - ") {
-            continue;
-        }
-        end = i;
-        break;
-    }
-    while end > start + 1 && lines[end - 1].trim().is_empty() {
-        end -= 1;
-    }
-
-    let mut item_indent = "    ".to_string();
-    for line in lines.iter().take(end).skip(start + 1) {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("- ") {
-            let indent_len = line.len() - trimmed.len();
-            if indent_len > 0 {
-                item_indent = " ".repeat(indent_len);
-                break;
+fn unquote(key: &str) -> String {
+    if key.len() >= 2 && key.starts_with('"') && key.ends_with('"') {
+        let mut out = String::new();
+        let mut chars = key[1..key.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && let Some(escaped) = chars.next()
+            {
+                out.push(escaped);
+            } else {
+                out.push(c);
             }
         }
+        return out;
     }
-    Some(ListChildBlock {
-        start,
-        end,
-        item_indent,
+    if key.len() >= 2 && key.starts_with('\'') && key.ends_with('\'') {
+        return key[1..key.len() - 1].replace("''", "'");
+    }
+    key.to_string()
+}
+
+/// One `key: value` line: its indent, decoded key and inline value (empty for
+/// a block).
+struct KeyLine {
+    indent: usize,
+    key: String,
+    value: String,
+}
+
+/// `  key: value` → its indent, decoded key and inline value. Not for
+/// `- item` lines. Ports `parseKeyLine`; the key must be followed by `:` and
+/// then a space, a tab or the end of the line.
+fn parse_key_line(line: &str) -> Option<KeyLine> {
+    static KEY_LINE: OnceLock<Regex> = OnceLock::new();
+    let captures = KEY_LINE
+        .get_or_init(|| {
+            Regex::new(
+                r#"^( *)("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#'"\-?:,\[\]{}][^:#]*?|-[^\s:#][^:#]*?)[ \t]*:(.*)$"#,
+            )
+            .expect("static YAML key-line regex must compile")
+        })
+        .captures(line)?;
+    let rest = captures.get(3).map_or("", |rest| rest.as_str());
+    if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    Some(KeyLine {
+        indent: captures[1].len(),
+        key: unquote(&captures[2]),
+        value: strip_comment(rest).to_string(),
     })
 }
 
-// Ports renderCodeGraphMcpChild (hermes.ts:252).
-fn render_codegraph_mcp_child() -> Vec<String> {
+/// A column-0 key: its line, inline value, and where the next column-0 key
+/// starts.
+struct Top {
+    line: usize,
+    value: String,
+    end: usize,
+}
+
+fn find_top(lines: &[String], key: &str) -> Option<Top> {
+    let (line, value) = lines.iter().enumerate().find_map(|(index, line)| {
+        parse_key_line(line)
+            .filter(|parsed| parsed.indent == 0 && parsed.key == key)
+            .map(|parsed| (index, parsed.value))
+    })?;
+    let end = (line + 1..lines.len())
+        .find(|&index| parse_key_line(&lines[index]).is_some_and(|parsed| parsed.indent == 0))
+        .unwrap_or(lines.len());
+    Some(Top { line, value, end })
+}
+
+/// One past the last indented, non-blank line of a block: where a new child
+/// goes.
+fn content_end(lines: &[String], start: usize, end: usize) -> usize {
+    (start + 1..end)
+        .rev()
+        .find(|&index| !lines[index].trim().is_empty() && indent_of(&lines[index]) > 0)
+        .unwrap_or(start)
+        + 1
+}
+
+/// A key one level inside a block.
+#[derive(Debug)]
+struct Child {
+    key: String,
+    line: usize,
+    value: String,
+    /// One past the child's last line.
+    end: usize,
+}
+
+/// The keys one level inside the block `[start, end)`, and the indent they
+/// use (`None` when it has none).
+fn children_of(lines: &[String], start: usize, end: usize) -> (Option<usize>, Vec<Child>) {
+    let stop = content_end(lines, start, end);
+    let indent = (start + 1..stop)
+        .find(|&index| !is_blank_or_comment(&lines[index]))
+        .map(|index| indent_of(&lines[index]))
+        .filter(|&indent| indent > 0);
+    let Some(indent) = indent else {
+        return (None, Vec::new());
+    };
+    let mut children: Vec<Child> = Vec::new();
+    for (index, line) in lines.iter().enumerate().take(stop).skip(start + 1) {
+        if let Some(parsed) = parse_key_line(line)
+            && parsed.indent == indent
+        {
+            if let Some(previous) = children.last_mut() {
+                previous.end = index;
+            }
+            children.push(Child {
+                key: parsed.key,
+                line: index,
+                value: parsed.value,
+                end: stop,
+            });
+        }
+    }
+    // A child's range ends at its last indented line, not on blank lines
+    // before the next sibling.
+    for child in &mut children {
+        while child.end > child.line + 1 && lines[child.end - 1].trim().is_empty() {
+            child.end -= 1;
+        }
+    }
+    (Some(indent), children)
+}
+
+// --- mcp_servers.codegraph
+
+/// The entry CodeGraph writes into a new install, with its key at `indent`
+/// spaces.
+fn render_codegraph_server(indent: usize) -> Vec<String> {
+    let [a, b, c] = [1, 2, 3].map(|depth| " ".repeat(indent * depth));
     vec![
-        "  codegraph:".to_string(),
-        "    command: codegraph".to_string(),
-        "    args:".to_string(),
-        "      - serve".to_string(),
-        "      - --mcp".to_string(),
-        "    timeout: 120".to_string(),
-        "    connect_timeout: 60".to_string(),
-        "    enabled: true".to_string(),
+        format!("{a}codegraph:"),
+        format!("{b}command: codegraph"),
+        format!("{b}args:"),
+        format!("{c}- serve"),
+        format!("{c}- --mcp"),
+        format!("{b}timeout: 120"),
+        format!("{b}connect_timeout: 60"),
+        format!("{b}enabled: true"),
     ]
 }
 
-// Ports renderCodeGraphMcpBlock (hermes.ts:265).
-fn render_codegraph_mcp_block() -> Vec<String> {
-    let mut block = vec!["mcp_servers:".to_string()];
-    block.extend(render_codegraph_mcp_child());
-    block
+/// Where `mcp_servers.codegraph` is written, in any form: a block or a
+/// one-line value under a block `mcp_servers`, at whatever indent its siblings
+/// use and with its key quoted or not; or inside a one-line `mcp_servers: {…}`
+/// mapping (`in_flow_parent`).
+struct CodegraphServer {
+    child: Child,
+    in_flow_parent: bool,
 }
 
-// Ports hasCodeGraphMcpServer (hermes.ts:269).
-fn has_codegraph_mcp_server(content: &str) -> bool {
-    let lines = split_lines(content);
-    top_level_range(&lines, "mcp_servers")
-        .map(|parent| child_range(&lines, &parent, "codegraph").is_some())
-        .unwrap_or(false)
-}
-
-// Ports upsertCodeGraphMcpServer (hermes.ts:275).
-fn upsert_codegraph_mcp_server(content: &str) -> String {
-    let mut lines = split_lines(content);
-    let parent = top_level_range(&lines, "mcp_servers");
-    let replacement = render_codegraph_mcp_child();
-
-    let Some(parent) = parent else {
-        if lines.last().map(|s| s.is_empty()).unwrap_or(false) {
-            lines.pop();
-        }
-        if !lines.is_empty() {
-            lines.push(String::new());
-        }
-        lines.extend(render_codegraph_mcp_block());
-        return join_lines(lines);
-    };
-
-    if let Some(child) = child_range(&lines, &parent, "codegraph") {
-        let existing = &lines[child.start..child.end];
-        if existing == replacement.as_slice() {
-            return join_lines(lines);
-        }
-        lines.splice(child.start..child.end, replacement);
-        return join_lines(lines);
+fn find_codegraph_server(lines: &[String]) -> Option<CodegraphServer> {
+    static MENTIONS_CODEGRAPH: OnceLock<Regex> = OnceLock::new();
+    let top = find_top(lines, "mcp_servers")?;
+    if !top.value.is_empty() {
+        let value = match top.value.strip_prefix('{') {
+            Some(rest) => format!(" {rest}"),
+            None => top.value.clone(),
+        };
+        let mentions = MENTIONS_CODEGRAPH
+            .get_or_init(|| {
+                Regex::new(r#"(?:^|[{,\s])["']?codegraph["']?\s*:"#)
+                    .expect("static codegraph-key regex must compile")
+            })
+            .is_match(&value);
+        return mentions.then(|| CodegraphServer {
+            child: Child {
+                key: "codegraph".to_string(),
+                line: top.line,
+                value: top.value,
+                end: top.line + 1,
+            },
+            in_flow_parent: true,
+        });
     }
-
-    lines.splice(parent.end..parent.end, replacement);
-    join_lines(lines)
-}
-
-// Ports removeCodeGraphMcpServer (hermes.ts:299).
-fn remove_codegraph_mcp_server(content: &str) -> String {
-    let mut lines = split_lines(content);
-    let Some(parent) = top_level_range(&lines, "mcp_servers") else {
-        return content.to_string();
-    };
-    let Some(child) = child_range(&lines, &parent, "codegraph") else {
-        return content.to_string();
-    };
-    lines.splice(child.start..child.end, std::iter::empty());
-    join_lines(lines)
-}
-
-// Ports upsertCodeGraphToolset (hermes.ts:308).
-fn upsert_codegraph_toolset(content: &str) -> String {
-    let mut lines = split_lines(content);
-    let parent = top_level_range(&lines, "platform_toolsets");
-
-    let Some(parent) = parent else {
-        if lines.last().map(|s| s.is_empty()).unwrap_or(false) {
-            lines.pop();
-        }
-        if !lines.is_empty() {
-            lines.push(String::new());
-        }
-        lines.extend([
-            "platform_toolsets:".to_string(),
-            "  cli:".to_string(),
-            "    - hermes-cli".to_string(),
-            "    - mcp-codegraph".to_string(),
-        ]);
-        return join_lines(lines);
-    };
-
-    let Some(cli) = list_child_block(&lines, &parent, "cli") else {
-        lines.splice(
-            parent.end..parent.end,
-            [
-                "  cli:".to_string(),
-                "    - hermes-cli".to_string(),
-                "    - mcp-codegraph".to_string(),
-            ],
-        );
-        return join_lines(lines);
-    };
-
-    let has_entry = lines[(cli.start + 1)..cli.end]
-        .iter()
-        .any(|l| l.trim() == "- mcp-codegraph");
-    if has_entry {
-        return join_lines(lines);
-    }
-    lines.splice(
-        cli.end..cli.end,
-        [format!("{}- mcp-codegraph", cli.item_indent)],
-    );
-    join_lines(lines)
-}
-
-// Ports removeCodeGraphToolset (hermes.ts:334).
-fn remove_codegraph_toolset(content: &str) -> String {
-    let lines = split_lines(content);
-    let Some(parent) = top_level_range(&lines, "platform_toolsets") else {
-        return content.to_string();
-    };
-    let Some(cli) = list_child_block(&lines, &parent, "cli") else {
-        return content.to_string();
-    };
-    let has_entry = lines[(cli.start + 1)..cli.end]
-        .iter()
-        .any(|l| l.trim() == "- mcp-codegraph");
-    if !has_entry {
-        return content.to_string();
-    }
-    let next: Vec<String> = lines
-        .iter()
-        .enumerate()
-        .filter(|(idx, line)| {
-            if *idx <= cli.start || *idx >= cli.end {
-                return true;
-            }
-            line.trim() != "- mcp-codegraph"
+    let (_, children) = children_of(lines, top.line, top.end);
+    children
+        .into_iter()
+        .find(|child| child.key == "codegraph")
+        .map(|child| CodegraphServer {
+            child,
+            in_flow_parent: false,
         })
-        .map(|(_, line)| line.clone())
+}
+
+fn has_codegraph_mcp_server(content: &str) -> bool {
+    find_codegraph_server(&split_text(content).lines).is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerOutcome {
+    Changed,
+    Unchanged,
+    /// A codegraph entry inside a one-line `mcp_servers` mapping.
+    LeftAsWritten,
+    /// A one-line `mcp_servers` mapping holding other servers.
+    Blocked,
+}
+
+/// Add the codegraph server when the file has none. An existing entry is the
+/// user's: nothing in it is changed, except that a block-style entry missing
+/// `command` or `args` (it can't start without them) gets CodeGraph's.
+fn upsert_codegraph_server(lines: &mut Vec<String>) -> ServerOutcome {
+    let Some(top) = find_top(lines, "mcp_servers") else {
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("mcp_servers:".to_string());
+        lines.extend(render_codegraph_server(2));
+        return ServerOutcome::Changed;
+    };
+
+    if !top.value.is_empty() {
+        if find_codegraph_server(lines).is_some() {
+            return ServerOutcome::LeftAsWritten;
+        }
+        // An empty one-line value (`{}`, `null`, `~`) is rewritten as a block;
+        // any other one-line mapping holds the user's servers and is never
+        // rewritten.
+        let empty_braces = top
+            .value
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .is_some_and(|inner| inner.trim().is_empty());
+        if !(empty_braces || matches!(top.value.as_str(), "null" | "Null" | "NULL" | "~")) {
+            return ServerOutcome::Blocked;
+        }
+        let mut block = vec!["mcp_servers:".to_string()];
+        block.extend(render_codegraph_server(2));
+        lines.splice(top.line..=top.line, block);
+        return ServerOutcome::Changed;
+    }
+
+    let (indent, children) = children_of(lines, top.line, top.end);
+    let Some(existing) = children.iter().find(|child| child.key == "codegraph") else {
+        let at = content_end(lines, top.line, top.end);
+        lines.splice(at..at, render_codegraph_server(indent.unwrap_or(2)));
+        return ServerOutcome::Changed;
+    };
+    if !existing.value.is_empty() {
+        return ServerOutcome::Unchanged;
+    }
+
+    let (own_indent, own_children) = children_of(lines, existing.line, existing.end);
+    let key_indent = " ".repeat(own_indent.unwrap_or(indent.unwrap_or(2) * 2));
+    let has = |key: &str| own_children.iter().any(|child| child.key == key);
+    let mut missing = Vec::new();
+    if !has("command") {
+        missing.push(format!("{key_indent}command: codegraph"));
+    }
+    if !has("args") {
+        missing.push(format!("{key_indent}args: [serve, --mcp]"));
+    }
+    if missing.is_empty() {
+        return ServerOutcome::Unchanged;
+    }
+    let at = content_end(lines, existing.line, existing.end);
+    lines.splice(at..at, missing);
+    ServerOutcome::Changed
+}
+
+// --- platform_toolsets.cli
+
+/// A `- item` line's text after the dash and its spaces.
+fn list_item(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(' ').strip_prefix('-')?;
+    let value = rest.trim_start_matches(' ');
+    (value.len() < rest.len()).then_some(value)
+}
+
+/// Each `- item` line of the block-style `platform_toolsets.cli` list and its
+/// unquoted value; `None` when the list is absent or written on one line.
+fn cli_list(lines: &[String]) -> Option<Vec<(usize, String)>> {
+    let top = find_top(lines, "platform_toolsets")?;
+    if !top.value.is_empty() {
+        return None;
+    }
+    let (_, children) = children_of(lines, top.line, top.end);
+    let cli = children.into_iter().find(|child| child.key == "cli")?;
+    if !cli.value.is_empty() {
+        return None;
+    }
+    Some(
+        (cli.line + 1..cli.end)
+            .filter_map(|index| {
+                list_item(&lines[index]).map(|item| (index, unquote(strip_comment(item))))
+            })
+            .collect(),
+    )
+}
+
+/// The names of the servers under a block-style `mcp_servers`.
+fn server_names(lines: &[String]) -> HashSet<String> {
+    let Some(top) = find_top(lines, "mcp_servers").filter(|top| top.value.is_empty()) else {
+        return HashSet::new();
+    };
+    children_of(lines, top.line, top.end)
+        .1
+        .into_iter()
+        .map(|child| child.key)
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolsetOutcome {
+    Unchanged,
+    Changed,
+    AllowlistWithoutCodegraph,
+}
+
+/// Take out the `- mcp-codegraph` line earlier installs appended to
+/// `platform_toolsets.cli`. When the list names no other MCP server, the line
+/// is removed, so every enabled server loads again. When it names others too
+/// (an allowlist the user keeps), it becomes `- codegraph`, the spelling every
+/// Hermes version reads as naming the server, so CodeGraph stays in it.
+/// Reports an allowlist that doesn't include CodeGraph.
+fn heal_cli_toolset_entry(lines: &mut Vec<String>) -> ToolsetOutcome {
+    let Some(items) = cli_list(lines) else {
+        return ToolsetOutcome::Unchanged;
+    };
+    let servers = server_names(lines);
+    let others_named = items
+        .iter()
+        .any(|(_, value)| names_other_server(value, &servers));
+    let ours: Vec<usize> = items
+        .iter()
+        .filter(|(_, value)| value == "mcp-codegraph")
+        .map(|(line, _)| *line)
         .collect();
-    join_lines(next)
+    let bare = items.iter().any(|(_, value)| value == "codegraph");
+
+    let Some((&keep, drop)) = ours.split_first() else {
+        return if others_named && !bare {
+            ToolsetOutcome::AllowlistWithoutCodegraph
+        } else {
+            ToolsetOutcome::Unchanged
+        };
+    };
+    for &line in drop.iter().rev() {
+        lines.remove(line);
+    }
+    if others_named && !bare {
+        let indent = indent_of(&lines[keep]);
+        lines[keep] = format!("{}- codegraph", &lines[keep][..indent]);
+    } else {
+        lines.remove(keep);
+    }
+    ToolsetOutcome::Changed
+}
+
+/// Whether a `platform_toolsets.cli` item names an MCP server other than
+/// codegraph, as `<server>` or `mcp-<server>`.
+fn names_other_server(value: &str, servers: &HashSet<String>) -> bool {
+    let name = if servers.contains(value) {
+        Some(value)
+    } else {
+        value
+            .strip_prefix("mcp-")
+            .filter(|name| servers.contains(*name))
+    };
+    name.is_some_and(|name| name != "codegraph")
+}
+
+/// Remove `- <name>` lines for any of `values` from `platform_toolsets.cli`;
+/// `true` when one was.
+fn remove_cli_toolset_entries(lines: &mut Vec<String>, values: &[&str]) -> bool {
+    let Some(items) = cli_list(lines) else {
+        return false;
+    };
+    let mut removed = false;
+    for (line, value) in items.iter().rev() {
+        if values.contains(&value.as_str()) {
+            lines.remove(*line);
+            removed = true;
+        }
+    }
+    removed
 }
 
 pub static HERMES_TARGET: HermesTarget = HermesTarget;
@@ -537,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn install_creates_config_with_mcp_server_and_toolset() {
+    fn install_creates_config_with_mcp_server_and_no_toolset() {
         let fx = TempHermes::new("install-create");
         let target = HermesTarget;
 
@@ -563,9 +790,9 @@ mod tests {
         assert!(content.contains("    command: codegraph"));
         assert!(content.contains("      - serve"));
         assert!(content.contains("      - --mcp"));
-        assert!(content.contains("platform_toolsets:"));
-        assert!(content.contains("    - hermes-cli"));
-        assert!(content.contains("    - mcp-codegraph"));
+        assert!(!content.contains("platform_toolsets:"));
+        assert!(!content.contains("hermes-cli"));
+        assert!(!content.contains("mcp-codegraph"));
         assert!(content.ends_with('\n'));
 
         let detect = target.detect(&fx.ctx, Location::Global);
@@ -588,11 +815,11 @@ mod tests {
         assert_eq!(second_result.files[0].action, FileAction::Unchanged);
         assert_eq!(fx.read(), first, "re-install must not churn");
         assert_eq!(first.matches("  codegraph:").count(), 1);
-        assert_eq!(first.matches("- mcp-codegraph").count(), 1);
+        assert_eq!(first.matches("- mcp-codegraph").count(), 0);
     }
 
     #[test]
-    fn install_preserves_existing_config_and_adds_to_existing_sections() {
+    fn install_preserves_existing_config_and_adds_only_the_server() {
         let fx = TempHermes::new("preserve");
         let target = HermesTarget;
         fs::create_dir_all(fx.config().parent().unwrap()).unwrap();
@@ -614,8 +841,8 @@ mod tests {
         assert!(content.contains("log_level: info"));
         assert!(content.contains("  other:"));
         assert!(content.contains("  codegraph:"));
-        assert!(content.contains("- hermes-cli"));
-        assert!(content.contains("- mcp-codegraph"));
+        assert!(content.contains("platform_toolsets:\n  cli:\n    - hermes-cli\n"));
+        assert!(!content.contains("mcp-codegraph"));
     }
 
     #[test]
@@ -690,16 +917,16 @@ mod tests {
     }
 
     #[test]
-    fn print_config_global_shows_block_and_toolset() {
+    fn print_config_global_shows_block_and_no_toolset() {
         let fx = TempHermes::new("print");
         let target = HermesTarget;
         let out = target.print_config(&fx.ctx, Location::Global);
         assert!(out.contains("mcp_servers:"));
         assert!(out.contains("codegraph:"));
         assert!(out.contains("command: codegraph"));
-        assert!(out.contains("platform_toolsets:"));
-        assert!(out.contains("- hermes-cli"));
-        assert!(out.contains("- mcp-codegraph"));
+        assert!(!out.contains("platform_toolsets:"));
+        assert!(!out.contains("hermes-cli"));
+        assert!(!out.contains("mcp-codegraph"));
         assert!(out.contains(&config_path(&fx.ctx).display().to_string()));
     }
 
@@ -713,80 +940,111 @@ mod tests {
         );
     }
 
-    #[test]
-    fn crlf_input_is_normalized_to_lf() {
-        let out = upsert_codegraph_mcp_server("mcp_servers:\r\n  other:\r\n    command: foo\r\n");
-        assert!(!out.contains('\r'));
-        assert!(out.contains("  codegraph:"));
-        assert!(out.contains("  other:"));
+    /// Run the server upsert on `content` the way install does.
+    fn upsert_server(content: &str) -> (ServerOutcome, String) {
+        let mut text = split_text(content);
+        let outcome = upsert_codegraph_server(&mut text.lines);
+        (outcome, join_text(&text))
     }
 
     #[test]
-    fn is_top_level_key_line_recognizes_shapes() {
-        assert!(is_top_level_key_line("mcp_servers:"));
-        assert!(is_top_level_key_line("key: # comment"));
-        assert!(is_top_level_key_line("_private:"));
-        assert!(is_top_level_key_line("with-dash:"));
-        assert!(!is_top_level_key_line("  indented:"));
-        assert!(!is_top_level_key_line("key: value"));
-        assert!(!is_top_level_key_line("- item"));
-        assert!(!is_top_level_key_line(""));
-        assert!(!is_top_level_key_line("1nvalid:"));
-        assert!(!is_top_level_key_line("nocolon"));
+    fn crlf_input_keeps_crlf() {
+        let (_, out) = upsert_server("mcp_servers:\r\n  other:\r\n    command: foo\r\n");
+        assert_eq!(out.matches('\n').count(), out.matches("\r\n").count());
+        assert!(out.contains("  codegraph:\r\n"));
+        assert!(out.contains("  other:\r\n"));
     }
 
     #[test]
-    fn upsert_mcp_server_replaces_divergent_existing() {
+    fn parse_key_line_reads_key_shapes() {
+        let read = |line: &str| parse_key_line(line).map(|k| (k.indent, k.key, k.value));
+        let key = |indent: usize, key: &str, value: &str| {
+            Some((indent, key.to_string(), value.to_string()))
+        };
+        assert_eq!(read("mcp_servers:"), key(0, "mcp_servers", ""));
+        assert_eq!(read("key: # comment"), key(0, "key", ""));
+        assert_eq!(read("_private:"), key(0, "_private", ""));
+        assert_eq!(read("with-dash:"), key(0, "with-dash", ""));
+        assert_eq!(read("  indented:"), key(2, "indented", ""));
+        assert_eq!(read("key: value"), key(0, "key", "value"));
+        assert_eq!(read("1nvalid:"), key(0, "1nvalid", ""));
+        assert_eq!(read("\"quoted key\": x # note"), key(0, "quoted key", "x"));
+        assert_eq!(read("url: http://x"), key(0, "url", "http://x"));
+        assert_eq!(read("- item"), None);
+        assert_eq!(read(""), None);
+        assert_eq!(read("nocolon"), None);
+        assert_eq!(read("a:b"), None);
+    }
+
+    #[test]
+    fn upsert_mcp_server_keeps_a_divergent_existing_entry() {
         let existing = "mcp_servers:\n  codegraph:\n    command: OLD\n";
-        let out = upsert_codegraph_mcp_server(existing);
-        assert!(out.contains("    command: codegraph"));
-        assert!(!out.contains("OLD"));
+        let (outcome, out) = upsert_server(existing);
+        assert_eq!(
+            out,
+            "mcp_servers:\n  codegraph:\n    command: OLD\n    args: [serve, --mcp]\n"
+        );
+        assert_eq!(
+            outcome,
+            ServerOutcome::Changed,
+            "only the missing args are added"
+        );
         assert_eq!(out.matches("  codegraph:").count(), 1);
     }
 
+    /// Run the toolset heal on `content` the way install does.
+    fn heal_toolsets(content: &str) -> (ToolsetOutcome, String) {
+        let mut text = split_text(content);
+        let outcome = heal_cli_toolset_entry(&mut text.lines);
+        (outcome, join_text(&text))
+    }
+
     #[test]
-    fn upsert_toolset_creates_cli_when_parent_lacks_it() {
+    fn heal_never_creates_a_cli_list() {
         let existing = "platform_toolsets:\n  other:\n    - thing\n";
-        let out = upsert_codegraph_toolset(existing);
-        assert!(out.contains("  cli:"));
-        assert!(out.contains("    - hermes-cli"));
-        assert!(out.contains("    - mcp-codegraph"));
-        assert!(out.contains("  other:"));
+        assert_eq!(
+            heal_toolsets(existing),
+            (ToolsetOutcome::Unchanged, existing.to_string())
+        );
     }
 
     #[test]
-    fn upsert_toolset_appends_to_existing_cli_list() {
+    fn heal_never_appends_to_an_existing_cli_list() {
         let existing = "platform_toolsets:\n  cli:\n    - hermes-cli\n";
-        let out = upsert_codegraph_toolset(existing);
-        assert_eq!(out.matches("- mcp-codegraph").count(), 1);
-        assert!(out.contains("- hermes-cli"));
+        assert_eq!(
+            heal_toolsets(existing),
+            (ToolsetOutcome::Unchanged, existing.to_string())
+        );
     }
 
     #[test]
-    fn upsert_toolset_idempotent_when_entry_present() {
+    fn heal_removes_the_mcp_codegraph_entry_an_older_install_added() {
         let existing = "platform_toolsets:\n  cli:\n    - hermes-cli\n    - mcp-codegraph\n";
-        let out = upsert_codegraph_toolset(existing);
-        assert_eq!(out.matches("- mcp-codegraph").count(), 1);
+        let (outcome, out) = heal_toolsets(existing);
+        assert_eq!(out, "platform_toolsets:\n  cli:\n    - hermes-cli\n");
+        assert_eq!(outcome, ToolsetOutcome::Changed);
     }
 
     #[test]
     fn remove_toolset_absent_entry_returns_unchanged() {
-        let existing = "platform_toolsets:\n  cli:\n    - hermes-cli\n";
-        assert_eq!(remove_codegraph_toolset(existing), existing);
-        assert_eq!(
-            remove_codegraph_toolset("log_level: info\n"),
-            "log_level: info\n"
-        );
+        for existing in [
+            "platform_toolsets:\n  cli:\n    - hermes-cli\n",
+            "log_level: info\n",
+        ] {
+            let mut text = split_text(existing);
+            assert!(!remove_cli_toolset_entries(
+                &mut text.lines,
+                &["mcp-codegraph", "codegraph"]
+            ));
+            assert_eq!(join_text(&text), existing);
+        }
     }
 
     #[test]
     fn remove_mcp_server_absent_returns_unchanged() {
-        assert_eq!(
-            remove_codegraph_mcp_server("log_level: info\n"),
-            "log_level: info\n"
-        );
+        assert!(find_codegraph_server(&split_text("log_level: info\n").lines).is_none());
         let no_child = "mcp_servers:\n  other:\n    command: foo\n";
-        assert_eq!(remove_codegraph_mcp_server(no_child), no_child);
+        assert!(find_codegraph_server(&split_text(no_child).lines).is_none());
     }
 
     #[test]
@@ -802,13 +1060,13 @@ mod tests {
 
     #[test]
     fn upsert_appends_block_when_no_top_level_key() {
-        let out = upsert_codegraph_mcp_server("log_level: info\n");
+        let (outcome, out) = upsert_server("log_level: info\n");
+        assert_eq!(outcome, ServerOutcome::Changed);
         assert!(out.contains("log_level: info"));
         assert!(out.contains("mcp_servers:"));
         assert!(out.contains("  codegraph:"));
-        let toolset = upsert_codegraph_toolset(&out);
-        assert!(toolset.contains("platform_toolsets:"));
-        assert!(toolset.contains("- mcp-codegraph"));
+        let (toolsets, healed) = heal_toolsets(&out);
+        assert_eq!((toolsets, healed), (ToolsetOutcome::Unchanged, out));
     }
 
     // --- No toolset entry, and the user's MCP entry is theirs ---
