@@ -3467,4 +3467,71 @@ name = "important-user-tool"
         );
         assert!(contains_toml_table(&input, CODEX_HEADER));
     }
+
+    // --- A byte-order mark in front of the first line ---
+    //
+    // The scan read the first line with a UTF-8 byte-order mark in front of
+    // it, so a table header, key or `mcp_servers` on that line went unseen and
+    // install added a second definition.
+
+    #[test]
+    fn a_byte_order_mark_in_front_of_the_first_line_hides_nothing_and_stays() {
+        let block = codex_block();
+
+        // The table itself on the first line: replaced in place, the mark kept.
+        let header = format!("{BOM}[mcp_servers.codegraph]\n{OLD_BODY}\n\n{OTHER_SERVER}\n");
+        assert!(contains_toml_table(&header, CODEX_HEADER));
+        let (installed, action) = upsert_toml_table(&header, CODEX_HEADER, &block);
+        assert_eq!(installed, format!("{BOM}{block}\n\n{OTHER_SERVER}\n"));
+        assert_eq!(action, TomlUpsert::Replaced);
+        parse_toml(&installed).expect("valid TOML");
+        assert_eq!(
+            upsert_toml_table(&installed, CODEX_HEADER, &block),
+            (installed.clone(), TomlUpsert::Unchanged)
+        );
+        assert_eq!(
+            remove_toml_table(&installed, CODEX_HEADER),
+            (format!("{BOM}{OTHER_SERVER}\n"), true)
+        );
+
+        // A file holding only the mark gets the table right after it.
+        assert_eq!(
+            upsert_toml_table(BOM, CODEX_HEADER, &block),
+            (format!("{BOM}{block}\n"), TomlUpsert::Inserted)
+        );
+
+        // mcp_servers set inline on the first line: no table can be added.
+        let inline = format!("{BOM}mcp_servers = {{ other = {{ command = \"x\" }} }}\n");
+        let (out, action) = upsert_toml_table(&inline, CODEX_HEADER, &block);
+        assert_eq!(out, inline);
+        assert_eq!(
+            action,
+            TomlUpsert::Conflict(TomlConflict {
+                kind: TomlConflictKind::Blocked,
+                line: 1,
+                form: "an inline table",
+                key: "mcp_servers".to_string(),
+            })
+        );
+
+        // The entry as dotted keys on the first line: left as written, and
+        // uninstall removes it, keeping the mark.
+        let dotted = format!("{BOM}mcp_servers.codegraph.command = \"x\"\n{TOP}\n");
+        assert!(contains_toml_table(&dotted, CODEX_HEADER));
+        let (out, action) = upsert_toml_table(&dotted, CODEX_HEADER, &block);
+        assert_eq!(out, dotted);
+        assert_eq!(
+            action,
+            TomlUpsert::Conflict(TomlConflict {
+                kind: TomlConflictKind::Defined,
+                line: 1,
+                form: "dotted keys",
+                key: "mcp_servers.codegraph.command".to_string(),
+            })
+        );
+        assert_eq!(
+            remove_toml_table(&dotted, CODEX_HEADER),
+            (format!("{BOM}{TOP}\n"), true)
+        );
+    }
 }

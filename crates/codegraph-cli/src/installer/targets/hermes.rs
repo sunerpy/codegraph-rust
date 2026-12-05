@@ -1393,6 +1393,35 @@ mod tests {
         );
     }
 
+    // The line reader read the first line with a UTF-8 byte-order mark in
+    // front of it, so `mcp_servers:` there went unseen: install added a second
+    // top-level `mcp_servers`, and a YAML reader keeps only one of the two.
+    #[test]
+    fn a_byte_order_mark_in_front_of_mcp_servers_hides_nothing_and_stays() {
+        let fx = TempHermes::new("bom");
+        let text = "\u{feff}mcp_servers:\n  other:\n    command: other\nmodel: big\n";
+        fx.write(text);
+        assert!(!fx.configured());
+        fx.install();
+        let body = fx.read();
+        assert_eq!(
+            body,
+            format!("\u{feff}mcp_servers:\n  other:\n    command: other\n{ENTRY}model: big\n")
+        );
+        let top_level_mcp_servers = body
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .filter(|line| line.starts_with("mcp_servers"))
+            .count();
+        assert_eq!(top_level_mcp_servers, 1, "{body}");
+        assert_eq!(codegraph_keys(&body), 1, "{body}");
+        assert!(fx.configured());
+        assert_eq!(fx.install().files[0].action, FileAction::Unchanged);
+
+        fx.uninstall();
+        assert_eq!(fx.read(), text);
+    }
+
     #[test]
     fn a_config_that_is_not_utf8_is_skipped_with_a_note_and_left_byte_for_byte() {
         let fx = TempHermes::new("not-utf8");

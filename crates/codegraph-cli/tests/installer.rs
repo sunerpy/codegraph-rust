@@ -1357,3 +1357,68 @@ fn an_instructions_file_this_user_cannot_read_is_left_alone_with_a_note() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(read(&file), "# My notes\n");
 }
+
+// ===================== A byte-order mark at the start of config.toml ========
+//
+// The TOML scan read the first line with a UTF-8 byte-order mark in front of
+// it, so a table header, key or `mcp_servers` on that line went unseen and
+// install added a second definition. A table defined twice is invalid TOML,
+// and Codex then loaded none of the file.
+
+#[test]
+fn codex_reads_the_first_line_of_a_config_that_starts_with_a_byte_order_mark() {
+    let header = "\u{feff}[mcp_servers.codegraph]\ncommand = \"x\"\n";
+    let fx = Fixture::new("codex-bom-header");
+    fx.write_codex_config(header);
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    let installed = read(&fx.codex_config());
+    assert_eq!(installed, format!("\u{feff}{CODEX_BLOCK}\n"), "{out}");
+    let table = toml::from_str::<toml::Table>(&installed).expect("valid TOML");
+    assert_eq!(
+        table["mcp_servers"]["codegraph"]["command"].as_str(),
+        Some("codegraph")
+    );
+    assert!(
+        out.contains("Codex CLI: already configured — updating."),
+        "{out}"
+    );
+    fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert!(
+        !fx.codex_config().exists(),
+        "the table was all the file held: {:?}",
+        fs::read(fx.codex_config())
+    );
+
+    let inline = "\u{feff}mcp_servers = { other = { command = \"x\" } }\n";
+    let fx = Fixture::new("codex-bom-inline");
+    fx.write_codex_config(inline);
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert_eq!(read(&fx.codex_config()), inline, "{out}");
+    assert!(
+        out.contains("Codex CLI: Skipped (left unchanged) ~/.codex/config.toml\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "{} sets mcp_servers as an inline table (line 1)",
+            fx.codex_config().display()
+        )),
+        "{out}"
+    );
+
+    let dotted = "\u{feff}mcp_servers.codegraph.command = \"x\"\n";
+    let fx = Fixture::new("codex-bom-dotted");
+    fx.write_codex_config(dotted);
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    let installed = read(&fx.codex_config());
+    assert_eq!(installed, dotted, "{out}");
+    let table = toml::from_str::<toml::Table>(&installed).expect("valid TOML");
+    assert_eq!(
+        table["mcp_servers"]["codegraph"]["command"].as_str(),
+        Some("x")
+    );
+    assert!(
+        out.contains("as you wrote it (dotted keys, line 1)"),
+        "{out}"
+    );
+}
