@@ -131,29 +131,31 @@ impl AgentTarget for OpencodeTarget {
         // OpenCode's block names the tools the way OpenCode lists them
         // (`codegraph_codegraph_explore`, upstream #3403), and replaces the
         // plain block an earlier install wrote.
-        files.push(upsert_instructions_entry(
+        let (instructions, note) = upsert_instructions_entry(
             &instructions_path(ctx, loc),
             self.managed_instructions_block(),
-        ));
+        );
+        files.push(instructions);
         if loc == Location::Global {
             files.extend(cleanup_legacy_windows_state(ctx));
         }
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
     // Ports opencodeTarget.uninstall (opencode.ts:167).
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
         let mut files = vec![remove_mcp_entry_at(&config_path(ctx, loc))];
-        files.push(remove_instructions_entry(ctx, loc));
+        let (instructions, note) = remove_instructions_entry(ctx, loc);
+        files.push(instructions);
         if loc == Location::Global {
             files.extend(cleanup_legacy_windows_state(ctx));
         }
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -275,7 +277,9 @@ fn cleanup_legacy_windows_state(ctx: &InstallContext) -> Vec<FileWrite> {
         }
     }
     let agents = dir.join("AGENTS.md");
-    let action =
+    // The sweep reports only what it removed; a file it can't read is left as
+    // it is.
+    let (action, _) =
         shared::remove_marked_section(&agents, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
     if action == FileAction::Removed {
         out.push(FileWrite {
@@ -287,11 +291,11 @@ fn cleanup_legacy_windows_state(ctx: &InstallContext) -> Vec<FileWrite> {
 }
 
 // Ports removeInstructionsEntry (opencode.ts:282).
-fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = instructions_path(ctx, loc);
-    let action =
+    let (action, note) =
         shared::remove_marked_section(&file, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-    FileWrite { path: file, action }
+    (FileWrite { path: file, action }, note)
 }
 
 pub static OPENCODE_TARGET: OpencodeTarget = OpencodeTarget;

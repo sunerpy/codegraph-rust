@@ -738,6 +738,7 @@ fn global_instructions(fx: &Fixture, id: &str) -> PathBuf {
         "codex" => fx.home.join(".codex").join("AGENTS.md"),
         "gemini" => fx.home.join(".gemini").join("GEMINI.md"),
         "opencode" => fx.root.join("xdg").join("opencode").join("AGENTS.md"),
+        "zuno" => fx.root.join("xdg").join("zuno").join("AGENTS.md"),
         other => panic!("no global instructions file for {other}"),
     }
 }
@@ -1226,13 +1227,13 @@ fn assert_skipped_with_note(out: &str, name: &str, file: &str, note: &str, conte
 
 #[test]
 fn an_instructions_file_in_another_encoding_is_left_byte_for_byte_with_a_note() {
+    let utf16 = utf16le_with_bom("# My notes\r\n\r\nAlways run the tests first.\r\n");
     let cases = [
         ("claude", "Claude Code", LATIN1_NOTES.to_vec()),
-        (
-            "codex",
-            "Codex CLI",
-            utf16le_with_bom("# My notes\r\n\r\nAlways run the tests first.\r\n"),
-        ),
+        ("codex", "Codex CLI", utf16.clone()),
+        ("gemini", "Gemini CLI", LATIN1_NOTES.to_vec()),
+        ("opencode", "opencode", utf16),
+        ("zuno", "Zuno", LATIN1_NOTES.to_vec()),
     ];
     for (id, name, bytes) in cases {
         let fx = Fixture::new(&format!("not-utf8-{id}"));

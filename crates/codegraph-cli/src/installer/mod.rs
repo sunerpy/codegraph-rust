@@ -239,6 +239,16 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
                 continue;
             }
         }
+        // A file that can't be read as UTF-8 text is left as it is; its note
+        // follows.
+        for path in &report.skipped_paths {
+            println!(
+                "{}: {} {}",
+                report.display_name,
+                FileAction::Skipped.verb(),
+                tildify(&ctx, path)
+            );
+        }
         // What a target could not remove on its own, such as a Codex entry
         // inside an inline table (upstream #2771).
         for note in &report.notes {
@@ -277,6 +287,7 @@ struct UninstallReport {
     display_name: &'static str,
     status: UninstallStatus,
     removed_paths: Vec<PathBuf>,
+    skipped_paths: Vec<PathBuf>,
     notes: Vec<String>,
 }
 
@@ -298,6 +309,7 @@ fn uninstall_targets(
                     display_name: target.display_name(),
                     status: UninstallStatus::Unsupported,
                     removed_paths: Vec::new(),
+                    skipped_paths: Vec::new(),
                     notes: vec![format!(
                         "no {} config — this agent is {only}-only",
                         location.as_str()
@@ -306,13 +318,17 @@ fn uninstall_targets(
             }
             let result = target.uninstall(ctx, location);
             let skill_result = target.uninstall_skill(ctx, location);
-            let removed_paths: Vec<PathBuf> = result
-                .files
-                .iter()
-                .chain(skill_result.files.iter())
-                .filter(|f| f.action == FileAction::Removed)
-                .map(|f| f.path.clone())
-                .collect();
+            let paths_with = |action: FileAction| -> Vec<PathBuf> {
+                result
+                    .files
+                    .iter()
+                    .chain(skill_result.files.iter())
+                    .filter(|f| f.action == action)
+                    .map(|f| f.path.clone())
+                    .collect()
+            };
+            let removed_paths = paths_with(FileAction::Removed);
+            let skipped_paths = paths_with(FileAction::Skipped);
             let status = if removed_paths.is_empty() {
                 UninstallStatus::NotConfigured
             } else {
@@ -322,6 +338,7 @@ fn uninstall_targets(
                 display_name: target.display_name(),
                 status,
                 removed_paths,
+                skipped_paths,
                 notes: result.notes,
             }
         })
@@ -432,18 +449,24 @@ pub fn run_skill_update(args: SkillArgs) -> Result<()> {
         }
 
         let instructions_preview = target.preview_managed_instructions(&ctx, location);
-        if let Some(file) = &instructions_preview {
+        if let Some((file, note)) = &instructions_preview {
             println!(
                 "{}",
                 managed_instructions_preview_line(target.display_name(), &ctx, file, args.dry_run)
             );
+            // Without --dry-run the refresh below reports the note.
+            if args.dry_run
+                && let Some(note) = note
+            {
+                println!("{}: {note}", target.display_name());
+            }
         }
 
         if args.dry_run {
             if preview.decision == skill::SkillUpdateDecision::Update {
                 skill_changed_names.push(target.display_name());
             }
-            if instructions_preview.as_ref().is_some_and(|file| {
+            if instructions_preview.as_ref().is_some_and(|(file, _)| {
                 matches!(file.action, FileAction::Created | FileAction::Updated)
             }) {
                 instructions_changed_names.push(target.display_name());
@@ -461,7 +484,7 @@ pub fn run_skill_update(args: SkillArgs) -> Result<()> {
         }
         report_write_result(target.display_name(), &ctx, &result);
 
-        if let Some(file) = target.refresh_managed_instructions(&ctx, location) {
+        if let Some((file, note)) = target.refresh_managed_instructions(&ctx, location) {
             if matches!(file.action, FileAction::Created | FileAction::Updated) {
                 instructions_changed_names.push(target.display_name());
             }
@@ -470,7 +493,7 @@ pub fn run_skill_update(args: SkillArgs) -> Result<()> {
                 &ctx,
                 &WriteResult {
                     files: vec![file],
-                    notes: Vec::new(),
+                    notes: note.into_iter().collect(),
                 },
             );
         }

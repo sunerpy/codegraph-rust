@@ -110,13 +110,14 @@ impl AgentTarget for ClaudeCodeTarget {
         if opts.front_load_hook {
             files.push(write_prompt_hook_entry(ctx, loc));
         }
-        files.push(upsert_instructions_entry(
+        let (instructions, note) = upsert_instructions_entry(
             &instructions_path(ctx, loc),
             self.managed_instructions_block(),
-        ));
+        );
+        files.push(instructions);
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -147,10 +148,11 @@ impl AgentTarget for ClaudeCodeTarget {
 
         files.push(remove_permissions_entry(ctx, loc));
         files.push(remove_prompt_hook_entry(ctx, loc));
-        files.push(remove_instructions_entry(ctx, loc));
+        let (instructions, note) = remove_instructions_entry(ctx, loc);
+        files.push(instructions);
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -319,11 +321,11 @@ fn remove_permissions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
 }
 
 // Ports removeInstructionsEntry (claude.ts:371).
-fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = instructions_path(ctx, loc);
-    let action =
+    let (action, note) =
         shared::remove_marked_section(&file, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-    FileWrite { path: file, action }
+    (FileWrite { path: file, action }, note)
 }
 
 fn prompt_hook_command() -> &'static str {

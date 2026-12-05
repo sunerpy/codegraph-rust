@@ -101,25 +101,23 @@ impl AgentTarget for ZunoTarget {
     }
 
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
+        let mcp = write_mcp_entry(ctx, loc);
+        let (instructions, note) = upsert_instructions_entry(
+            &instructions_path(ctx, loc),
+            self.managed_instructions_block(),
+        );
         WriteResult {
-            files: vec![
-                write_mcp_entry(ctx, loc),
-                upsert_instructions_entry(
-                    &instructions_path(ctx, loc),
-                    self.managed_instructions_block(),
-                ),
-            ],
-            notes: Vec::new(),
+            files: vec![mcp, instructions],
+            notes: note.into_iter().collect(),
         }
     }
 
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
+        let mcp = remove_mcp_entry(&config_path(ctx, loc));
+        let (instructions, note) = remove_instructions_entry(ctx, loc);
         WriteResult {
-            files: vec![
-                remove_mcp_entry(&config_path(ctx, loc)),
-                remove_instructions_entry(ctx, loc),
-            ],
-            notes: Vec::new(),
+            files: vec![mcp, instructions],
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -199,11 +197,11 @@ fn remove_mcp_entry(file: &Path) -> FileWrite {
     }
 }
 
-fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = instructions_path(ctx, loc);
-    let action =
+    let (action, note) =
         shared::remove_marked_section(&file, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-    FileWrite { path: file, action }
+    (FileWrite { path: file, action }, note)
 }
 
 pub static ZUNO_TARGET: ZunoTarget = ZunoTarget;

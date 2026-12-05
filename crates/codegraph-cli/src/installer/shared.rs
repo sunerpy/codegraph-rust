@@ -437,6 +437,40 @@ fn backup_unparseable_config(path: &Path) {
     }
 }
 
+/// A text file the installer edits in place, as read from disk: an
+/// instructions file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`), Codex's
+/// `config.toml` or Hermes's `config.yaml`.
+pub enum TextRead {
+    /// Nothing is at the path, so the installer may create the file.
+    Missing,
+    Text(String),
+    /// A file is there but can't be read as UTF-8 text: another encoding, or
+    /// no permission to read it. Holds the note that names the file and the
+    /// reason. The installer never writes or removes such a file.
+    Unreadable(String),
+}
+
+/// Read a text file the installer edits in place. Only a path with nothing at
+/// it is [`TextRead::Missing`]: a file that fails to read is never taken for a
+/// missing one and written over, and a file in another encoding is not decoded
+/// lossily and written back, as upstream's `readFileSync(…, 'utf-8')` does.
+pub fn read_text_file(path: &Path) -> TextRead {
+    match fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => TextRead::Text(text),
+            Err(_) => TextRead::Unreadable(format!(
+                "{} is not UTF-8 text, so CodeGraph left it unchanged. Save it as UTF-8, then run this again.",
+                path.display()
+            )),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TextRead::Missing,
+        Err(error) => TextRead::Unreadable(format!(
+            "{} can't be read ({error}), so CodeGraph left it unchanged. Fix that, then run this again.",
+            path.display()
+        )),
+    }
+}
+
 /// Write a file atomically: write to `<path>.tmp.<pid>`, then rename.
 /// Ports `atomicWriteFileSync` (shared.ts:80).
 pub fn atomic_write_file(path: &Path, content: &str) -> std::io::Result<()> {
@@ -884,16 +918,21 @@ fn with_marked_section(content: &str, body: &str, start_marker: &str, end_marker
 /// Replace or append a marker-delimited section, changing nothing outside it
 /// (see [`with_marked_section`]). Ports `replaceOrAppendMarkedSection`
 /// (shared.ts, upstream #2765). `Unchanged` when the file already holds
-/// exactly one section matching `body`.
+/// exactly one section matching `body`; `Skipped`, with nothing written, when
+/// the file is there but can't be read as UTF-8 text (see [`read_text_file`]).
 pub fn replace_or_append_marked_section(
     path: &Path,
     body: &str,
     start_marker: &str,
     end_marker: &str,
 ) -> FileAction {
-    let Ok(content) = fs::read_to_string(path) else {
-        let _ = atomic_write_file(path, &format!("{body}\n"));
-        return FileAction::Created;
+    let content = match read_text_file(path) {
+        TextRead::Text(content) => content,
+        TextRead::Missing => {
+            let _ = atomic_write_file(path, &format!("{body}\n"));
+            return FileAction::Created;
+        }
+        TextRead::Unreadable(_) => return FileAction::Skipped,
     };
     let next = with_marked_section(&content, body, start_marker, end_marker);
     if next == content {
@@ -923,10 +962,12 @@ fn block_for<'a>(content: &str, block: &'a str) -> &'a str {
 }
 
 /// Preview what [`upsert_instructions_entry`] would do with `block` without
-/// writing.
-pub fn instructions_entry_action(path: &Path, block: &str) -> FileAction {
-    let Ok(content) = fs::read_to_string(path) else {
-        return FileAction::Created;
+/// writing, and the note it would give.
+pub fn instructions_entry_action(path: &Path, block: &str) -> (FileAction, Option<String>) {
+    let content = match read_text_file(path) {
+        TextRead::Text(content) => content,
+        TextRead::Missing => return (FileAction::Created, None),
+        TextRead::Unreadable(note) => return (FileAction::Skipped, Some(note)),
     };
     let next = with_marked_section(
         &content,
@@ -934,11 +975,12 @@ pub fn instructions_entry_action(path: &Path, block: &str) -> FileAction {
         CODEGRAPH_SECTION_START,
         CODEGRAPH_SECTION_END,
     );
-    if next == content {
+    let action = if next == content {
         FileAction::Unchanged
     } else {
         FileAction::Updated
-    }
+    };
+    (action, None)
 }
 
 /// Upsert a CodeGraph instructions block: [`CODEGRAPH_INSTRUCTIONS_BLOCK`],
@@ -946,19 +988,26 @@ pub fn instructions_entry_action(path: &Path, block: &str) -> FileAction {
 /// `upsertInstructionsEntry` (shared.ts:185) — the `appended` action is
 /// folded into `Updated` there too. The one write behind install and the
 /// `skill update` refresh: it never changes a byte outside the section, and
-/// the plain block keeps an OpenCode block it finds (see [`block_for`]).
-pub fn upsert_instructions_entry(path: &Path, block: &str) -> FileWrite {
-    let block = fs::read_to_string(path).map_or(block, |content| block_for(&content, block));
+/// the plain block keeps an OpenCode block it finds (see [`block_for`]). A file
+/// that can't be read as UTF-8 text is `Skipped`, left as it is, with the
+/// note that says why.
+pub fn upsert_instructions_entry(path: &Path, block: &str) -> (FileWrite, Option<String>) {
+    let file = |action| FileWrite {
+        path: path.to_path_buf(),
+        action,
+    };
+    let block = match read_text_file(path) {
+        TextRead::Text(content) => block_for(&content, block),
+        TextRead::Missing => block,
+        TextRead::Unreadable(note) => return (file(FileAction::Skipped), Some(note)),
+    };
     let action = replace_or_append_marked_section(
         path,
         block,
         CODEGRAPH_SECTION_START,
         CODEGRAPH_SECTION_END,
     );
-    FileWrite {
-        path: path.to_path_buf(),
-        action,
-    }
+    (file(action), None)
 }
 
 /// `content` with every well-formed marker section removed, or `None` when it
@@ -976,23 +1025,28 @@ pub fn strip_marked_sections(
 }
 
 /// Strip every well-formed marker section, deleting the file if nothing but
-/// whitespace is left. Ports `removeMarkedSection` (shared.ts:204).
-pub fn remove_marked_section(path: &Path, start_marker: &str, end_marker: &str) -> FileAction {
-    if !path.exists() {
-        return FileAction::Kept;
-    }
-    let Ok(content) = fs::read_to_string(path) else {
-        return FileAction::Kept;
+/// whitespace is left. Ports `removeMarkedSection` (shared.ts:204). A file
+/// that can't be read as UTF-8 text is `Skipped`, neither written nor
+/// deleted, with the note that says why.
+pub fn remove_marked_section(
+    path: &Path,
+    start_marker: &str,
+    end_marker: &str,
+) -> (FileAction, Option<String>) {
+    let content = match read_text_file(path) {
+        TextRead::Text(content) => content,
+        TextRead::Missing => return (FileAction::Kept, None),
+        TextRead::Unreadable(note) => return (FileAction::Skipped, Some(note)),
     };
     let Some(rest) = strip_marked_sections(&content, start_marker, end_marker) else {
-        return FileAction::NotFound;
+        return (FileAction::NotFound, None);
     };
     if is_blank(&rest) {
         let _ = fs::remove_file(path);
     } else {
         let _ = atomic_write_file(path, &rest);
     }
-    FileAction::Removed
+    (FileAction::Removed, None)
 }
 
 /// Remove the `codegraph` MCP server from a `mcpServers` JSON config, pruning an
@@ -1888,7 +1942,7 @@ mod tests {
         assert!(fs::read_to_string(&p).unwrap().contains("v2"));
 
         let removed = remove_marked_section(&p, start, end);
-        assert_eq!(removed, FileAction::Removed);
+        assert_eq!(removed, (FileAction::Removed, None));
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
 
@@ -1943,13 +1997,15 @@ mod tests {
         let shared = crlf(&format!("# Team rules\n\n{opencode}\n"));
         fs::write(&file.path, &shared).unwrap();
         assert_eq!(
-            upsert_instructions_entry(&file.path, CODEGRAPH_INSTRUCTIONS_BLOCK).action,
+            upsert_instructions_entry(&file.path, CODEGRAPH_INSTRUCTIONS_BLOCK)
+                .0
+                .action,
             FileAction::Unchanged
         );
         assert_eq!(fs::read_to_string(&file.path).unwrap(), shared);
         assert_eq!(
             instructions_entry_action(&file.path, CODEGRAPH_INSTRUCTIONS_BLOCK),
-            FileAction::Unchanged
+            (FileAction::Unchanged, None)
         );
 
         fs::write(&file.path, format!("{LEGACY_BLOCK}\n")).unwrap();
@@ -1970,7 +2026,10 @@ mod tests {
     fn instructions_entry_action_previews_without_writing() {
         let p = tmp_path("AGENTS-preview.md");
         let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
-        assert_eq!(instructions_entry_action(&p, block), FileAction::Created);
+        assert_eq!(
+            instructions_entry_action(&p, block),
+            (FileAction::Created, None)
+        );
         assert!(!p.exists());
 
         fs::write(
@@ -1978,11 +2037,17 @@ mod tests {
             format!("user content\n\n{CODEGRAPH_SECTION_START}\nold\n{CODEGRAPH_SECTION_END}\n"),
         )
         .unwrap();
-        assert_eq!(instructions_entry_action(&p, block), FileAction::Updated);
+        assert_eq!(
+            instructions_entry_action(&p, block),
+            (FileAction::Updated, None)
+        );
         assert!(fs::read_to_string(&p).unwrap().contains("\nold\n"));
 
         upsert_instructions_entry(&p, block);
-        assert_eq!(instructions_entry_action(&p, block), FileAction::Unchanged);
+        assert_eq!(
+            instructions_entry_action(&p, block),
+            (FileAction::Unchanged, None)
+        );
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
 
@@ -2009,7 +2074,7 @@ mod tests {
         let p = tmp_path("nope.md");
         assert_eq!(
             remove_marked_section(&p, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END),
-            FileAction::Kept
+            (FileAction::Kept, None)
         );
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
@@ -2020,7 +2085,7 @@ mod tests {
         fs::write(&p, "no markers here\n").unwrap();
         assert_eq!(
             remove_marked_section(&p, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END),
-            FileAction::NotFound
+            (FileAction::NotFound, None)
         );
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
@@ -2695,7 +2760,9 @@ name = "important-user-tool"
 
     fn remove_marked(path: &Path, content: &str) -> (FileAction, Option<String>) {
         fs::write(path, content).unwrap();
-        let action = remove_marked_section(path, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
+        let (action, note) =
+            remove_marked_section(path, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
+        assert_eq!(note, None);
         (action, fs::read_to_string(path).ok())
     }
 
@@ -2896,12 +2963,12 @@ name = "important-user-tool"
         fs::write(&file.path, crlf(&format!("{NOTES}\n\n{block}\n"))).unwrap();
         assert_eq!(
             instructions_entry_action(&file.path, block),
-            FileAction::Unchanged
+            (FileAction::Unchanged, None)
         );
         fs::write(&file.path, format!("{}{NOTES}\n\n{block}\n", stray_start())).unwrap();
         assert_eq!(
             instructions_entry_action(&file.path, block),
-            FileAction::Unchanged
+            (FileAction::Unchanged, None)
         );
         fs::write(
             &file.path,
@@ -2910,7 +2977,7 @@ name = "important-user-tool"
         .unwrap();
         assert_eq!(
             instructions_entry_action(&file.path, block),
-            FileAction::Updated,
+            (FileAction::Updated, None),
             "a duplicate section is still to be removed"
         );
     }
@@ -2947,6 +3014,50 @@ name = "important-user-tool"
             assert_eq!(action, FileAction::Skipped, "{bytes:?}");
             assert_eq!(fs::read(&file.path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn install_preview_and_uninstall_leave_a_file_they_cannot_read_alone_and_say_why() {
+        let file = ScratchFile::new("AGENTS.md");
+        let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
+        let not_utf8 = format!(
+            "{} is not UTF-8 text, so CodeGraph left it unchanged. Save it as UTF-8, then run this again.",
+            file.path.display()
+        );
+        let skipped = (FileAction::Skipped, Some(not_utf8));
+        for bytes in not_utf8_files() {
+            fs::write(&file.path, &bytes).unwrap();
+            let (write, note) = upsert_instructions_entry(&file.path, block);
+            assert_eq!((write.action, note), skipped);
+            assert_eq!(instructions_entry_action(&file.path, block), skipped);
+            assert_eq!(
+                remove_marked_section(&file.path, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END),
+                skipped
+            );
+            assert_eq!(fs::read(&file.path).unwrap(), bytes);
+        }
+
+        // Only a path with nothing at it is created: a directory there is not.
+        fs::remove_file(&file.path).unwrap();
+        fs::create_dir(&file.path).unwrap();
+        let cannot_read = format!("{} can't be read (", file.path.display());
+        let (write, note) = upsert_instructions_entry(&file.path, block);
+        assert_eq!(write.action, FileAction::Skipped);
+        let note = note.expect("a note");
+        assert!(note.starts_with(&cannot_read), "{note}");
+        assert!(
+            note.ends_with("), so CodeGraph left it unchanged. Fix that, then run this again."),
+            "{note}"
+        );
+        assert_eq!(
+            instructions_entry_action(&file.path, block).0,
+            FileAction::Skipped
+        );
+        assert_eq!(
+            remove_marked_section(&file.path, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END).0,
+            FileAction::Skipped
+        );
+        assert!(file.path.is_dir());
     }
 
     // --- The Codex table is found however config.toml writes it ---

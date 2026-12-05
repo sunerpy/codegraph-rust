@@ -65,16 +65,14 @@ impl AgentTarget for GeminiTarget {
 
     // Ports geminiTarget.install (gemini.ts:84).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
-        let files = vec![
-            write_mcp_entry(ctx, loc),
-            upsert_instructions_entry(
-                &instructions_path(ctx, loc),
-                self.managed_instructions_block(),
-            ),
-        ];
+        let mcp = write_mcp_entry(ctx, loc);
+        let (instructions, note) = upsert_instructions_entry(
+            &instructions_path(ctx, loc),
+            self.managed_instructions_block(),
+        );
         WriteResult {
-            files,
-            notes: Vec::new(),
+            files: vec![mcp, instructions],
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -95,10 +93,11 @@ impl AgentTarget for GeminiTarget {
                 action: FileAction::NotFound,
             });
         }
-        files.push(remove_instructions_entry(ctx, loc));
+        let (instructions, note) = remove_instructions_entry(ctx, loc);
+        files.push(instructions);
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -152,11 +151,11 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
 }
 
 // Ports removeInstructionsEntry (gemini.ts:156).
-fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = instructions_path(ctx, loc);
-    let action =
+    let (action, note) =
         shared::remove_marked_section(&file, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-    FileWrite { path: file, action }
+    (FileWrite { path: file, action }, note)
 }
 
 pub static GEMINI_TARGET: GeminiTarget = GeminiTarget;

@@ -171,27 +171,29 @@ pub trait AgentTarget {
         shared::CODEGRAPH_INSTRUCTIONS_BLOCK
     }
 
-    /// Preview the marker-block refresh without writing. Used by
-    /// `codegraph skill update --dry-run`.
+    /// Preview the marker-block refresh without writing, with the note for a
+    /// file it would leave unchanged. Used by `codegraph skill update`, and
+    /// on its own by `--dry-run`.
     fn preview_managed_instructions(
         &self,
         ctx: &InstallContext,
         loc: Location,
-    ) -> Option<FileWrite> {
-        self.managed_instructions_path(ctx, loc)
-            .map(|path| FileWrite {
-                action: shared::instructions_entry_action(&path, self.managed_instructions_block()),
-                path,
-            })
+    ) -> Option<(FileWrite, Option<String>)> {
+        self.managed_instructions_path(ctx, loc).map(|path| {
+            let (action, note) =
+                shared::instructions_entry_action(&path, self.managed_instructions_block());
+            (FileWrite { path, action }, note)
+        })
     }
 
     /// Refresh only CodeGraph's marker-fenced block, preserving all user-owned
-    /// text outside it. Used by `codegraph skill update`.
+    /// text outside it, with the note for a file it left unchanged. Used by
+    /// `codegraph skill update`.
     fn refresh_managed_instructions(
         &self,
         ctx: &InstallContext,
         loc: Location,
-    ) -> Option<FileWrite> {
+    ) -> Option<(FileWrite, Option<String>)> {
         self.managed_instructions_path(ctx, loc)
             .map(|path| shared::upsert_instructions_entry(&path, self.managed_instructions_block()))
     }

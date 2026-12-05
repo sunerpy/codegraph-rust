@@ -21,13 +21,12 @@
 //! breaks, and it is written only when something changed. Global-only.
 
 use std::collections::HashSet;
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::super::shared::atomic_write_file;
+use super::super::shared::{TextRead, atomic_write_file, read_text_file};
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
     TargetId, WriteResult,
@@ -44,8 +43,14 @@ fn config_path(ctx: &InstallContext) -> PathBuf {
     hermes_home(ctx).join("config.yaml")
 }
 
-fn read_text(file: &PathBuf) -> String {
-    fs::read_to_string(file).unwrap_or_default()
+/// The config's text for detection, which only reads it: empty when the file
+/// is missing or can't be read as UTF-8 text. Install and uninstall leave such
+/// a file alone ([`read_text_file`]).
+fn read_text(file: &Path) -> String {
+    match read_text_file(file) {
+        TextRead::Text(content) => content,
+        TextRead::Missing | TextRead::Unreadable(_) => String::new(),
+    }
 }
 
 impl AgentTarget for HermesTarget {
@@ -99,17 +104,29 @@ impl AgentTarget for HermesTarget {
             return WriteResult::default();
         }
         let file = config_path(ctx);
-        if !file.exists() {
-            return WriteResult {
-                files: vec![FileWrite {
-                    path: file,
-                    action: FileAction::NotFound,
-                }],
-                notes: Vec::new(),
-            };
-        }
+        let content = match read_text_file(&file) {
+            TextRead::Text(content) => content,
+            TextRead::Missing => {
+                return WriteResult {
+                    files: vec![FileWrite {
+                        path: file,
+                        action: FileAction::NotFound,
+                    }],
+                    notes: Vec::new(),
+                };
+            }
+            TextRead::Unreadable(note) => {
+                return WriteResult {
+                    files: vec![FileWrite {
+                        path: file,
+                        action: FileAction::Skipped,
+                    }],
+                    notes: vec![note],
+                };
+            }
+        };
 
-        let mut text = split_text(&read_text(&file));
+        let mut text = split_text(&content);
         let mut notes = Vec::new();
         let mut removed = false;
         match find_codegraph_server(&text.lines) {
@@ -173,10 +190,20 @@ impl AgentTarget for HermesTarget {
 // Ports writeHermesConfig (hermes.ts:133). A `mcp_servers` written as a
 // one-line mapping that holds other servers can't take CodeGraph's entry
 // without being rewritten: the file is skipped, left unchanged, with a note.
+// So is a file that can't be read as UTF-8 text.
 fn write_hermes_config(ctx: &InstallContext) -> (FileWrite, Vec<String>) {
     let file = config_path(ctx);
-    let existed = file.exists();
-    let before = read_text(&file);
+    let (existed, before) = match read_text_file(&file) {
+        TextRead::Text(content) => (true, content),
+        TextRead::Missing => (false, String::new()),
+        TextRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return (file, vec![note]);
+        }
+    };
     let mut text = split_text(&before);
     let mut notes = Vec::new();
 
@@ -708,6 +735,8 @@ pub static HERMES_TARGET: HermesTarget = HermesTarget;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn ctx_with_home(home: PathBuf) -> InstallContext {
