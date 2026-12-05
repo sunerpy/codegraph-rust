@@ -10770,6 +10770,50 @@ mod tests {
     }
 
     #[test]
+    fn truncate_output_cuts_a_long_answer_on_a_character_boundary() {
+        const NOTE: &str = "\n\n... (output truncated)";
+        // 60,001 bytes: byte 50,000 is the second byte of the 25,000th `é`.
+        let text = format!("x{}", "é".repeat(30_000));
+        assert!(!text.is_char_boundary(50_000));
+        let out = truncate_output(&text);
+        let kept = out
+            .strip_suffix(NOTE)
+            .unwrap_or_else(|| panic!("no truncation note on a {}-byte answer", out.len()));
+        assert!(kept.len() <= 50_000, "{} bytes kept", kept.len());
+        assert!(text.starts_with(kept), "the kept text is not a prefix");
+        // No line break: the cut is the last character boundary before the cap.
+        assert_eq!(kept.len(), 49_999);
+
+        // A line break in the last fifth still decides the cut.
+        let mut text = "é".repeat(24_000);
+        text.push('\n');
+        text.push_str(&"é".repeat(10_000));
+        assert!(!text.is_char_boundary(50_000));
+        assert_eq!(
+            truncate_output(&text),
+            format!("{}{NOTE}", "é".repeat(24_000))
+        );
+    }
+
+    #[test]
+    fn truncate_output_cuts_ascii_where_it_always_did() {
+        const NOTE: &str = "\n\n... (output truncated)";
+        let mut long = "x".repeat(49_000);
+        long.push('\n');
+        long.push_str(&"y".repeat(5_000));
+        assert_eq!(
+            truncate_output(&long),
+            format!("{}{NOTE}", "x".repeat(49_000))
+        );
+        assert_eq!(
+            truncate_output(&"z".repeat(60_000)),
+            format!("{}{NOTE}", "z".repeat(50_000))
+        );
+        let exact = "w".repeat(50_000);
+        assert_eq!(truncate_output(&exact), exact);
+    }
+
+    #[test]
     fn ext_cut_at_section_boundary_prefers_section() {
         let mut s = String::from("head\n");
         s.push_str(&"a".repeat(100));
@@ -10777,6 +10821,20 @@ mod tests {
         s.push_str(&"b".repeat(400));
         let (out, _) = cut_at_section_boundary(&s, 200, &[]);
         assert!(out.contains("output truncated to budget"), "got: {out}");
+    }
+
+    #[test]
+    fn cut_at_section_boundary_cuts_on_a_character_boundary() {
+        // Byte 200 is the second byte of the 100th `é`, and there is neither a
+        // section nor a line to cut at.
+        let output = format!("x{}", "é".repeat(300));
+        assert!(!output.is_char_boundary(200));
+        let (out, kept) = cut_at_section_boundary(&output, 200, &[]);
+        assert_eq!(kept, 199);
+        assert_eq!(
+            out,
+            format!("x{}{}", "é".repeat(99), truncation_note(false))
+        );
     }
 
     #[test]

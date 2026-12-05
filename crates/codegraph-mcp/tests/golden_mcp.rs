@@ -17,6 +17,9 @@ use std::sync::{Mutex, MutexGuard};
 use codegraph_mcp::McpServer;
 use serde_json::{Value, json};
 
+#[path = "support/parity.rs"]
+mod parity;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Serializes every test that is sensitive to the PROCESS-GLOBAL
@@ -727,6 +730,50 @@ fn missing_required_arg_returns_tool_iserror() {
     );
 }
 
+/// A tool whose handler panics answers that call with the rmcp handler's
+/// error (`tests/rmcp_l3.rs`), and the same hand-rolled server then answers
+/// the next call as usual. `__panic__` is the `test-hooks` seam.
+#[test]
+fn hand_rolled_server_answers_a_panicking_tool_with_an_error_and_serves_on() {
+    let project = setup_mini_project();
+    let call = |id: u64, name: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": {} }
+        })
+    };
+    let input = format!(
+        "{}\n{}\n",
+        call(1, "__panic__"),
+        call(2, "codegraph_status")
+    );
+    let mut output = Vec::new();
+    let mut server = McpServer::new(Some(project.path().to_path_buf()));
+    server
+        .run_until_adoption(Cursor::new(input.into_bytes()), &mut output)
+        .expect("server run");
+    let text = String::from_utf8(output).expect("utf8 output");
+    let responses: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("response json"))
+        .collect();
+    assert_eq!(responses.len(), 2, "one answer per call:\n{text}");
+    assert_eq!(responses[0]["id"], json!(1));
+    assert_eq!(responses[0]["result"]["isError"], json!(true), "{text}");
+    assert_eq!(
+        responses[0]["result"]["content"][0]["text"],
+        json!("Error: tool handler panicked")
+    );
+    assert_eq!(responses[1]["id"], json!(2));
+    assert_ne!(responses[1]["result"]["isError"], json!(true), "{text}");
+    let status = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(status.starts_with("## CodeGraph Status"), "{status}");
+}
+
 /// Build a minimal indexed project at `<root>/.codegraph/codegraph.db` from
 /// in-test source files. Mirrors the CLI index order (`main.rs:683`): ALL nodes
 /// upsert before ANY edge, files last. Enough to drive explore; no resolution.
@@ -846,6 +893,87 @@ fn check_tool_reports_no_cycles_on_acyclic_mini_corpus() {
         json!(true),
         "check tool must not error on a valid project"
     );
+}
+
+/// 2,400 files: 40 directories of 60, one exported function each. The
+/// default `codegraph_files` answer, the tree, runs past the 50,000-byte
+/// answer cap, and byte 50,000 falls inside a box-drawing `─`.
+fn index_wide_tree_fixture() -> TestProject {
+    let files: Vec<(String, String)> = (1..=40)
+        .flat_map(|dir| {
+            (1..=60).map(move |file| {
+                (
+                    format!("src/module_dir_{dir}/file_number_{file}.ts"),
+                    format!(
+                        "export function handler_{dir}_{file}(): number {{\n  return {file};\n}}\n"
+                    ),
+                )
+            })
+        })
+        .collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, src)| (path.as_str(), src.as_str()))
+        .collect();
+    index_fixture(&files)
+}
+
+fn default_files_request() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 81,
+        "method": "tools/call",
+        "params": {
+            "name": "codegraph_files",
+            "arguments": { "projectPath": "/placeholder" }
+        }
+    })
+}
+
+/// The tree answer of [`index_wide_tree_fixture`], cut at the cap: no error,
+/// at most 50,000 bytes before the closing note, cut at a line break.
+fn assert_cut_tree_answer(result: &Value, server: &str) {
+    const NOTE: &str = "\n\n... (output truncated)";
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "{server}: the files answer is an error: {text}"
+    );
+    let kept = text.strip_suffix(NOTE).unwrap_or_else(|| {
+        panic!(
+            "{server}: no truncation note on a {}-byte answer",
+            text.len()
+        )
+    });
+    assert!(
+        kept.len() <= 50_000 && kept.len() > 40_000,
+        "{server}: {} bytes kept",
+        kept.len()
+    );
+    assert!(
+        kept.starts_with("## Project Structure (2400 files)\n"),
+        "{server}: {}",
+        kept.chars().take(80).collect::<String>()
+    );
+    assert!(
+        kept.contains("├── "),
+        "{server}: the answer is not the tree"
+    );
+}
+
+#[test]
+fn files_tree_past_the_answer_cap_is_cut_on_a_character_boundary() {
+    let project = index_wide_tree_fixture();
+    let resp = roundtrip(project.path(), default_files_request());
+    assert_cut_tree_answer(&resp["result"], "hand-rolled server");
+}
+
+#[test]
+fn files_tree_past_the_answer_cap_is_cut_on_a_character_boundary_over_rmcp() {
+    let project = index_wide_tree_fixture();
+    let resp = parity::run_rmcp_stdio(project.path(), default_files_request());
+    assert_cut_tree_answer(&resp["result"], "rmcp");
 }
 
 /// Synthesize a `.ts` file with `count` exported functions, each `body_lines`
