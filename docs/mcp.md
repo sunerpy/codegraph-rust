@@ -626,6 +626,11 @@ A `projectPath` in a [sensitive folder](#sensitive-folders) is refused with the
 same `isError` result, `Error: Refusing to operate on …`, before any index is
 opened.
 
+A tool whose handler panics answers that call with the same `isError` result,
+`Error: tool handler panicked`, and the session answers the next call as usual.
+Every stdio session, one launched at `$HOME` included, and the Streamable HTTP
+server answer this way.
+
 ---
 
 ## Daemon & live watch

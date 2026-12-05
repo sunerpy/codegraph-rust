@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -692,7 +693,13 @@ impl McpServer {
             }
         };
 
-        let result = execute_tool(&engine, &tool_name, &args);
+        // A tool that panics answers this call with an error and the session
+        // goes on, as on the rmcp paths. Each call opens its own engine, so
+        // nothing the panic left half-updated serves a later call.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            execute_tool(&engine, &tool_name, &args)
+        }))
+        .unwrap_or_else(|_| ToolResult::error("tool handler panicked"));
         let reply = serde_json::to_value(result).expect("ToolResult serializes");
         adopted.map_or(Dispatch::Reply(reply.clone()), |adopted| {
             Dispatch::ReplyWithAdoption { reply, adopted }
