@@ -330,8 +330,33 @@ codegraph uninstall --target=claude --local      # remove one agent's local conf
 ```
 
 Behavior is idempotent (upsert by the `codegraph` key). `uninstall` removes only
-codegraph's own entry and leaves other MCP servers intact. Instruction files are
-delimited by `<!-- CODEGRAPH_START -->`/`<!-- CODEGRAPH_END -->` markers.
+codegraph's own entry and leaves other MCP servers intact.
+
+**Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
+opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in
+a section between `<!-- CODEGRAPH_START -->` and `<!-- CODEGRAPH_END -->` lines.
+A marker counts only alone on its line (spaces, tabs, a byte-order mark at the
+start of the file and the `\r` of a CRLF aside), and each end marker closes the
+nearest start marker before it, so a stray marker, such as half of a section
+deleted by hand or a marker quoted in a sentence, stays plain text. Install and
+the `skill update` refresh rewrite only the bytes between the first section's
+markers, in that section's own line breaks. A further section is a duplicate
+and is removed, and the text on either side is rejoined with one blank line.
+With no section yet, the section is appended after the existing bytes, which
+are left exactly as they were; a CRLF file gets CRLF. Uninstall, and the sweep
+of a stale Cursor rules file, strip only well-formed sections and delete a file
+left blank.
+
+**opencode's section.** OpenCode lists a direct MCP tool as
+`<server key>_<tool name>`, so under the `codegraph` key the installer writes,
+`codegraph_explore` is `codegraph_codegraph_explore` there. opencode's section
+names each MCP tool that way and ends with a sentence that maps the names back
+for other agents and says that another server key replaces the first
+`codegraph_`. The `codegraph` CLI lines are the same as in every other agent's
+section. A target that writes the plain section keeps opencode's when it finds
+it as the file's first section, whatever its line breaks, so a project
+`AGENTS.md` that opencode shares with Codex or Zuno settles on opencode's
+section in either install order, and a re-install changes nothing.
 
 **One-shot bootstrap.** `install -i/--init` runs the normal `init` flow in the
 current directory only after the installer succeeds. It still runs when no
@@ -359,6 +384,41 @@ uninstall all honor the selected location. A local uninstall never edits the
 global files. Codex loads the project layer only after that repository is
 marked trusted; the installer prints this requirement instead of silently
 claiming the local entry is active.
+
+**Codex `config.toml`.** Install finds CodeGraph's `[mcp_servers.codegraph]`
+table however its header is written: indented, with spaces inside the brackets
+or around the dot, with quoted or escaped keys, or followed by a comment. A
+header-shaped line inside a multiline string or array is not a header. Install
+replaces the first table in place and removes further copies, so a file that a
+second table made invalid parses again; it keeps sub-tables such as
+`[mcp_servers.codegraph.env]`, and a comment above the next table stays with
+that table. An entry written with dotted keys (`codegraph.command = …` under
+`[mcp_servers]`), as an inline table or as `[[mcp_servers.codegraph]]` is left
+as written, and install says so. When `mcp_servers` itself is a value, an
+inline table or an array of tables, no table can be added without breaking the
+file: install reports `Skipped (left unchanged)` for `config.toml`, with a note
+that names the line and what to change, and exits 0 as for an unparseable JSON
+config. Uninstall removes the table, every copy, its sub-tables and any dotted
+or inline definition as whole statements; it reports, and does not edit, an
+entry inside an inline `mcp_servers` table. The file keeps its line breaks.
+
+**Hermes Agent.** Hermes is global-only: `$HERMES_HOME/config.yaml` (default
+`~/.hermes/config.yaml`) gets one `mcp_servers.codegraph` entry and nothing
+else. Install never writes `platform_toolsets`: by the Hermes source that
+upstream's change cites, a platform whose list names no MCP server loads every
+enabled one, and naming one turns the list into an allowlist that hides the
+others. A `- mcp-codegraph` line an older install
+added to `platform_toolsets.cli` is removed, or becomes `- codegraph` when the
+list names other MCP servers; a list that names other MCP servers but not
+CodeGraph gets a note, not an edit. An existing `mcp_servers.codegraph` entry is
+the user's and is not changed, except that a block entry missing `command` or
+`args` gets just those, at its own indent. A new entry uses the indent of its
+siblings, the codegraph key is found quoted or written on one line, and
+`mcp_servers: {}` becomes a block. A one-line `mcp_servers: {…}` that holds
+other servers is reported `Skipped (left unchanged)` with a note; one that holds
+codegraph is left as written, and uninstall says it can't remove it. The file
+keeps its line breaks and is written only when something changed. Uninstall
+also removes a `- codegraph` line from `platform_toolsets.cli`.
 
 **Zuno.** `--target=zuno` supports both locations. Global files are
 `$XDG_CONFIG_HOME/zuno/zuno.json[c]` and
@@ -501,9 +561,12 @@ opencode: locally modified (base 0.40.1; embedded 0.47.0)
 
 The same `skill update` command also refreshes CodeGraph's marker-fenced
 instructions for targets that install them: Claude Code, Codex CLI, opencode,
-Gemini CLI, and Zuno. Only the bytes between `<!-- CODEGRAPH_START -->` and
-`<!-- CODEGRAPH_END -->` are replaced; surrounding user instructions are
-preserved. For example:
+Gemini CLI, and Zuno. It follows the marker rules of
+[`codegraph install`](#codegraph-install--uninstall--wire-up-ai-agents): only
+the bytes between the first well-formed section's markers are replaced, in that
+section's line breaks, a duplicate section is removed, a stray marker stays
+text, and the user's instructions around the section are kept byte for byte.
+opencode's file gets opencode's section. For example:
 
 ```bash
 codegraph skill update --target=zuno --global
