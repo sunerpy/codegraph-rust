@@ -27,7 +27,7 @@ use tree_sitter::{Language as TsLanguage, Node};
 
 use crate::lang::typescript::class_field_is_callable;
 use crate::spec::{ImportInfo, LanguageSpec};
-use crate::walker::{child_by_field, node_text};
+use crate::walker::{child_by_field, first_named_sibling_at, node_text};
 
 pub struct ArkTsSpec;
 
@@ -265,26 +265,19 @@ fn collect_decorator_names(node: Node<'_>, source: &str) -> Vec<String> {
             names.push(name);
         }
     }
-    let Some(parent) = node.parent() else {
-        return names;
-    };
-    let siblings: Vec<Node<'_>> = (0..parent.named_child_count())
-        .filter_map(|i| parent.named_child(i as u32))
-        .collect();
-    let Some(index) = siblings
-        .iter()
-        .position(|sibling| sibling.start_byte() == node.start_byte())
-    else {
+    let Some(first) = first_named_sibling_at(node) else {
         return names;
     };
     let mut before: Vec<String> = Vec::new();
-    for sibling in siblings[..index].iter().rev() {
-        if sibling.kind() != "decorator" {
+    let mut sibling = first.prev_named_sibling();
+    while let Some(current) = sibling {
+        if current.kind() != "decorator" {
             break;
         }
-        if let Some(name) = decorator_name(*sibling, source) {
+        if let Some(name) = decorator_name(current, source) {
             before.push(name);
         }
+        sibling = current.prev_named_sibling();
     }
     before.reverse();
     before.extend(names);
