@@ -2658,6 +2658,40 @@ fn a_project_link_to_a_file_or_folder_not_made_yet_outside_the_project_makes_not
 }
 
 #[test]
+fn a_project_legacy_file_that_links_out_of_the_project_is_left_alone_and_claude_stays_on_the_done_line()
+ {
+    if !file_links_work(
+        "a_project_legacy_file_that_links_out_of_the_project_is_left_alone_and_claude_stays_on_the_done_line",
+    ) {
+        return;
+    }
+    // Claude Code's project-root `.claude.json` from an older release, a link
+    // to a file outside the project that holds only CodeGraph's entry.
+    let fx = Fixture::new("link-local-legacy");
+    let outside = fx.root.join("outside").join("claude.json");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    let legacy = "{\n  \"mcpServers\": {\n    \"codegraph\": {\n      \"command\": \"codegraph\"\n    }\n  }\n}\n";
+    fs::write(&outside, legacy).unwrap();
+    let link = fx.project.join(".claude.json");
+    let text = fx.link(&link, &outside);
+
+    let out = install_summary(&fx, &["install", "--target=claude", "--local", "--yes"]);
+    assert_eq!(read(&outside), legacy, "{out}");
+    assert_eq!(link_text(&link), Some(text), "{out}");
+    assert!(
+        out.contains(&format!(
+            "{} leads through a link to ",
+            fx.cwd().join(".claude.json").display()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("\n\nDone! Restart your agent to use CodeGraph: Claude Code\n"),
+        "{out}"
+    );
+}
+
+#[test]
 fn a_project_folder_that_links_out_of_the_project_gets_nothing_written_into_it() {
     let fx = Fixture::new("link-local-folder");
     let outside = fx.root.join("outside-gemini");
