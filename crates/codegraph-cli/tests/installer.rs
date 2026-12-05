@@ -2103,6 +2103,16 @@ impl Fixture {
     }
 }
 
+/// A folder outside the fixture, removed when this is dropped, also when the
+/// test fails.
+struct RemovedOnDrop(PathBuf);
+
+impl Drop for RemovedOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The combined output of a finished command.
 fn all_output(output: &std::process::Output) -> String {
     format!(
@@ -2793,12 +2803,13 @@ fn a_link_to_a_file_on_another_volume_is_written_in_that_files_folder() {
     // they differ (on Windows CI, C: and D:). A temporary file renamed onto
     // the target must be made beside the target, not beside the link.
     let fx = Fixture::new("link-other-volume");
-    let elsewhere = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+    let elsewhere = RemovedOnDrop(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "installer-link-volume-{}-{}",
         std::process::id(),
         now_nanos()
-    ));
-    fs::create_dir_all(&elsewhere).unwrap();
+    )));
+    let elsewhere = &elsewhere.0;
+    fs::create_dir_all(elsewhere).unwrap();
     let shared = elsewhere.join("AGENTS.md");
     fs::write(&shared, "# notes\n").unwrap();
     let agents_md = fx.home.join(".codex").join("AGENTS.md");
@@ -2806,14 +2817,13 @@ fn a_link_to_a_file_on_another_volume_is_written_in_that_files_folder() {
 
     let out = fx.run(&["install", "--target=codex", "--global"]);
     let written = read(&shared);
-    let left: Vec<String> = [&elsewhere, &fx.home.join(".codex")]
+    let left: Vec<String> = [elsewhere, &fx.home.join(".codex")]
         .iter()
         .flat_map(|dir| fs::read_dir(dir).unwrap())
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains(".tmp."))
         .collect();
     let link = link_text(&agents_md);
-    let _ = fs::remove_dir_all(&elsewhere);
     assert_eq!(link, Some(text), "{out}");
     assert_eq!(
         written,
