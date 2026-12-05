@@ -1870,4 +1870,672 @@ name = "important-user-tool"
         assert!(!out.contains("\"codegraph\""), "codegraph removed");
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
+
+    // --- The instructions section keeps everything outside its markers ---
+    //
+    // The section was found by pairing the FIRST start marker with the FIRST
+    // end marker anywhere in the file, so a stray start marker above the real
+    // section (half of an older section deleted by hand, or the marker quoted
+    // in the user's notes) made install and refresh replace everything
+    // between the two, and a lone end marker made every run append another
+    // section.
+
+    /// A section an older release wrote.
+    const LEGACY_BLOCK: &str = concat!(
+        "<!-- CODEGRAPH_START -->\n",
+        "## CodeGraph\n",
+        "\n",
+        "Prefer `codegraph_search` / `codegraph_callers` over grep.\n",
+        "<!-- CODEGRAPH_END -->",
+    );
+    /// A maintained guidance file, with text below the section too.
+    const NOTES: &str = concat!(
+        "# Global agent guidance\n",
+        "\n",
+        "## Toolset inventory\n",
+        "- ripgrep, fd, jq\n",
+        "\n",
+        "## Commit policy\n",
+        "- conventional commits",
+    );
+    const MORE: &str = "## Runtime notes\n\n- prefer the sandbox";
+    const BOM: &str = "\u{feff}";
+
+    /// What is left of an older section whose end marker was deleted by hand.
+    fn stray_start() -> String {
+        format!("{CODEGRAPH_SECTION_START}\n## CodeGraph\n\n")
+    }
+
+    fn crlf(text: &str) -> String {
+        text.replace('\n', "\r\n")
+    }
+
+    /// A file path in a fresh temp directory that is removed on drop, a
+    /// failing assertion included.
+    struct ScratchFile {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+
+    impl ScratchFile {
+        fn new(name: &str) -> Self {
+            let path = tmp_path(name);
+            let dir = path.parent().unwrap().to_path_buf();
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for ScratchFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn upsert_marked(path: &Path, content: &str) -> (FileAction, String) {
+        fs::write(path, content).unwrap();
+        upsert_marked_again(path)
+    }
+
+    fn upsert_marked_again(path: &Path) -> (FileAction, String) {
+        let action = replace_or_append_marked_section(
+            path,
+            CODEGRAPH_INSTRUCTIONS_BLOCK,
+            CODEGRAPH_SECTION_START,
+            CODEGRAPH_SECTION_END,
+        );
+        (action, fs::read_to_string(path).unwrap())
+    }
+
+    fn remove_marked(path: &Path, content: &str) -> (FileAction, Option<String>) {
+        fs::write(path, content).unwrap();
+        let action = remove_marked_section(path, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
+        (action, fs::read_to_string(path).ok())
+    }
+
+    #[test]
+    fn a_stray_start_marker_on_the_first_line_keeps_the_text_below_it() {
+        let file = ScratchFile::new("AGENTS.md");
+        let stray = stray_start();
+        let (action, after) =
+            upsert_marked(&file.path, &format!("{stray}{NOTES}\n\n{LEGACY_BLOCK}\n"));
+        assert_eq!(
+            after,
+            format!("{stray}{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n")
+        );
+        assert_eq!(action, FileAction::Updated);
+        assert_eq!(
+            upsert_marked_again(&file.path),
+            (FileAction::Unchanged, after)
+        );
+    }
+
+    #[test]
+    fn a_stray_start_marker_with_no_section_after_it_gets_one_appended_and_keeps_its_text() {
+        let file = ScratchFile::new("AGENTS.md");
+        let content = format!(
+            "{NOTES}\n\n{}old text, end marker deleted\n\n{MORE}\n",
+            stray_start()
+        );
+        let (action, after) = upsert_marked(&file.path, &content);
+        assert_eq!(
+            after,
+            format!("{content}\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n")
+        );
+        assert_eq!(action, FileAction::Updated);
+        assert_eq!(
+            upsert_marked_again(&file.path),
+            (FileAction::Unchanged, after),
+            "the next run keeps the text below the stray marker"
+        );
+    }
+
+    #[test]
+    fn a_marker_quoted_in_a_sentence_is_the_users_text_not_a_section_edge() {
+        let file = ScratchFile::new("AGENTS.md");
+        let prose = format!("Keep your own notes above the {CODEGRAPH_SECTION_START} line.\n\n");
+        let (_, after) = upsert_marked(&file.path, &format!("{prose}{NOTES}\n\n{LEGACY_BLOCK}\n"));
+        assert_eq!(
+            after,
+            format!("{prose}{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n")
+        );
+    }
+
+    #[test]
+    fn a_lone_end_marker_no_longer_makes_every_install_append_another_section() {
+        let file = ScratchFile::new("AGENTS.md");
+        let content = format!(
+            "{NOTES}\n\nold text, start marker deleted\n{CODEGRAPH_SECTION_END}\n\n{MORE}\n"
+        );
+        let (_, first) = upsert_marked(&file.path, &content);
+        assert_eq!(
+            first,
+            format!("{content}\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n")
+        );
+        let (action, second) = upsert_marked_again(&file.path);
+        assert_eq!(
+            second.matches(CODEGRAPH_SECTION_START).count(),
+            1,
+            "one section after two installs:\n{second}"
+        );
+        assert_eq!((action, second), (FileAction::Unchanged, first));
+    }
+
+    #[test]
+    fn two_sections_keep_the_first_drop_the_duplicate_and_keep_the_text_between() {
+        let file = ScratchFile::new("AGENTS.md");
+        let (action, after) = upsert_marked(
+            &file.path,
+            &format!("{NOTES}\n\n{LEGACY_BLOCK}\n\n{MORE}\n\n{LEGACY_BLOCK}\n"),
+        );
+        assert_eq!(
+            after,
+            format!("{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n\n{MORE}\n")
+        );
+        assert_eq!(action, FileAction::Updated);
+        assert_eq!(
+            upsert_marked_again(&file.path),
+            (FileAction::Unchanged, after)
+        );
+    }
+
+    #[test]
+    fn a_crlf_file_stays_crlf_and_a_current_crlf_section_is_unchanged() {
+        let file = ScratchFile::new("AGENTS.md");
+        let (action, after) = upsert_marked(
+            &file.path,
+            &crlf(&format!("{NOTES}\n\n{LEGACY_BLOCK}\n\n{MORE}\n")),
+        );
+        assert_eq!(
+            after,
+            crlf(&format!(
+                "{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n\n{MORE}\n"
+            ))
+        );
+        assert_eq!(action, FileAction::Updated);
+        assert_eq!(
+            upsert_marked_again(&file.path),
+            (FileAction::Unchanged, after)
+        );
+
+        let current = crlf(&format!("{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n"));
+        assert_eq!(
+            upsert_marked(&file.path, &current),
+            (FileAction::Unchanged, current.clone())
+        );
+    }
+
+    #[test]
+    fn a_file_without_a_final_newline_keeps_that_shape() {
+        let file = ScratchFile::new("AGENTS.md");
+        let (_, after) = upsert_marked(&file.path, &format!("{NOTES}\n\n{LEGACY_BLOCK}"));
+        assert_eq!(after, format!("{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}"));
+    }
+
+    #[test]
+    fn appending_keeps_every_existing_byte_and_only_adds_line_breaks() {
+        let file = ScratchFile::new("AGENTS.md");
+        let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
+        for (input, expected) in [
+            (NOTES.to_string(), format!("{NOTES}\n\n{block}\n")),
+            (format!("{NOTES}\n"), format!("{NOTES}\n\n{block}\n")),
+            (format!("{NOTES}\n\n\n"), format!("{NOTES}\n\n\n{block}\n")),
+            (
+                crlf(&format!("{NOTES}\n")),
+                crlf(&format!("{NOTES}\n\n{block}\n")),
+            ),
+        ] {
+            assert_eq!(
+                upsert_marked(&file.path, &input).1,
+                expected,
+                "appending to {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_survives() {
+        let file = ScratchFile::new("AGENTS.md");
+        let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
+        assert_eq!(
+            upsert_marked(&file.path, &format!("{BOM}{NOTES}\n\n{LEGACY_BLOCK}\n")).1,
+            format!("{BOM}{NOTES}\n\n{block}\n")
+        );
+        assert_eq!(
+            upsert_marked(&file.path, &format!("{BOM}{LEGACY_BLOCK}\n\n{NOTES}\n")).1,
+            format!("{BOM}{block}\n\n{NOTES}\n")
+        );
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_section_never_the_text_after_a_stray_start_marker() {
+        let file = ScratchFile::new("AGENTS.md");
+        let stray = stray_start();
+        let (action, after) = remove_marked(
+            &file.path,
+            &format!("{stray}{NOTES}\n\n{LEGACY_BLOCK}\n\n{MORE}\n"),
+        );
+        assert_eq!(after, Some(format!("{stray}{NOTES}\n\n{MORE}\n")));
+        assert_eq!(action, FileAction::Removed);
+    }
+
+    #[test]
+    fn uninstall_removes_every_section_keeps_crlf_and_leaves_stray_markers_alone() {
+        let file = ScratchFile::new("AGENTS.md");
+        let (_, after) = remove_marked(
+            &file.path,
+            &crlf(&format!(
+                "{NOTES}\n\n{LEGACY_BLOCK}\n\n{MORE}\n\n{LEGACY_BLOCK}\n"
+            )),
+        );
+        assert_eq!(after, Some(crlf(&format!("{NOTES}\n\n{MORE}\n"))));
+
+        let strays =
+            format!("{NOTES}\n{CODEGRAPH_SECTION_START}\n{MORE}\n{CODEGRAPH_SECTION_END}x\n");
+        assert_eq!(
+            remove_marked(&file.path, &strays),
+            (FileAction::NotFound, Some(strays.clone()))
+        );
+        // A file that held nothing but the section is deleted, as before.
+        assert_eq!(
+            remove_marked(&file.path, &format!("{LEGACY_BLOCK}\n")),
+            (FileAction::Removed, None)
+        );
+    }
+
+    #[test]
+    fn the_preview_reads_sections_the_way_the_install_writes_them() {
+        let file = ScratchFile::new("AGENTS.md");
+        let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
+        fs::write(&file.path, crlf(&format!("{NOTES}\n\n{block}\n"))).unwrap();
+        assert_eq!(instructions_entry_action(&file.path), FileAction::Unchanged);
+        fs::write(&file.path, format!("{}{NOTES}\n\n{block}\n", stray_start())).unwrap();
+        assert_eq!(instructions_entry_action(&file.path), FileAction::Unchanged);
+        fs::write(
+            &file.path,
+            format!("{NOTES}\n\n{block}\n\n{MORE}\n\n{LEGACY_BLOCK}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            instructions_entry_action(&file.path),
+            FileAction::Updated,
+            "a duplicate section is still to be removed"
+        );
+    }
+
+    // --- The Codex table is found however config.toml writes it ---
+    //
+    // The header search matched `[mcp_servers.codegraph]` literally, so a
+    // header with spaces inside the brackets or around the dot, a quoted or
+    // escaped key, a sub-table, or a definition written with dotted keys or as
+    // an inline table went unseen: install appended a second table, a table
+    // defined twice is invalid TOML, and Codex then loaded none of its config.
+
+    const CODEX_HEADER: &str = "mcp_servers.codegraph";
+    const OLD_BODY: &str = "command = \"codegraph\"\nargs = [\"serve\"]";
+    const TOP: &str = "model = \"o3\"";
+    const OTHER_SERVER: &str = "[mcp_servers.other]\ncommand = \"other-server\"";
+
+    fn codex_block() -> String {
+        build_toml_table(
+            CODEX_HEADER,
+            &[
+                ("command", TomlValue::Str("codegraph")),
+                ("args", TomlValue::Array(vec!["serve", "--mcp"])),
+            ],
+        )
+    }
+
+    fn parse_toml(content: &str) -> Result<toml::Table, String> {
+        toml::from_str::<toml::Table>(content).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_table_header_written_any_valid_way_is_replaced_in_place_once_and_removed() {
+        let block = codex_block();
+        let forms: [(&str, &str, &str); 8] = [
+            (
+                "indented with spaces",
+                "  [mcp_servers.codegraph]",
+                "    command = \"codegraph\"\n    args = [\"serve\"]",
+            ),
+            ("indented with a tab", "\t[mcp_servers.codegraph]", OLD_BODY),
+            (
+                "spaces inside the brackets",
+                "[ mcp_servers.codegraph ]",
+                OLD_BODY,
+            ),
+            (
+                "spaces around the dot",
+                "[mcp_servers . codegraph]",
+                OLD_BODY,
+            ),
+            ("a quoted key", "[mcp_servers.\"codegraph\"]", OLD_BODY),
+            (
+                "a literal-quoted key",
+                "['mcp_servers'.codegraph]",
+                OLD_BODY,
+            ),
+            (
+                "an escape in a quoted key",
+                "[mcp_servers.\"code\\u0067raph\"]",
+                OLD_BODY,
+            ),
+            (
+                "a comment after it",
+                "[mcp_servers.codegraph] # added by hand",
+                OLD_BODY,
+            ),
+        ];
+        let installed_shape = format!("{TOP}\n\n[mcp_servers]\n\n{block}\n\n{OTHER_SERVER}\n");
+        let removed_shape = format!("{TOP}\n\n[mcp_servers]\n\n{OTHER_SERVER}\n");
+        let mut failures = Vec::new();
+        for (form, header, body) in forms {
+            let input = format!("{TOP}\n\n[mcp_servers]\n\n{header}\n{body}\n\n{OTHER_SERVER}\n");
+            parse_toml(&input).unwrap_or_else(|error| panic!("fixture `{form}`: {error}"));
+
+            let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
+            match parse_toml(&installed) {
+                Err(error) => {
+                    failures.push(format!(
+                        "{form}: install left invalid TOML ({error}):\n{installed}"
+                    ));
+                    continue;
+                }
+                Ok(table) => {
+                    let command = table
+                        .get("mcp_servers")
+                        .and_then(|servers| servers.get("codegraph"))
+                        .and_then(|server| server.get("command"))
+                        .and_then(|command| command.as_str());
+                    if command != Some("codegraph") {
+                        failures.push(format!("{form}: installed command is {command:?}"));
+                    }
+                }
+            }
+            if installed != installed_shape || action != TomlUpsert::Replaced {
+                failures.push(format!("{form}: install gave {action:?}:\n{installed}"));
+                continue;
+            }
+            let (_, again) = upsert_toml_table(&installed, CODEX_HEADER, &block);
+            if again != TomlUpsert::Unchanged {
+                failures.push(format!("{form}: a second install gave {again:?}"));
+            }
+            let (removed, did_remove) = remove_toml_table(&input, CODEX_HEADER);
+            if removed != removed_shape || !did_remove {
+                failures.push(format!("{form}: uninstall gave {did_remove}:\n{removed}"));
+            }
+            if !contains_toml_table(&input, CODEX_HEADER) {
+                failures.push(format!("{form}: not detected as configured"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} header forms failed:\n{}",
+            failures.len(),
+            failures.join("\n---\n")
+        );
+    }
+
+    #[test]
+    fn a_crlf_config_stays_crlf_and_an_up_to_date_crlf_table_is_unchanged() {
+        let block = codex_block();
+        let input = crlf(&format!(
+            "{TOP}\n\n[mcp_servers.codegraph]\n{OLD_BODY}\n\n{OTHER_SERVER}\n"
+        ));
+        let (installed, _) = upsert_toml_table(&input, CODEX_HEADER, &block);
+        assert_eq!(
+            installed,
+            crlf(&format!("{TOP}\n\n{block}\n\n{OTHER_SERVER}\n"))
+        );
+        assert_eq!(
+            upsert_toml_table(&installed, CODEX_HEADER, &block).1,
+            TomlUpsert::Unchanged
+        );
+        assert_eq!(
+            remove_toml_table(&installed, CODEX_HEADER).0,
+            crlf(&format!("{TOP}\n\n{OTHER_SERVER}\n"))
+        );
+        // Inserting into a CRLF file uses CRLF too.
+        assert_eq!(
+            upsert_toml_table(&crlf(&format!("{TOP}\n")), CODEX_HEADER, &block).0,
+            crlf(&format!("{TOP}\n\n{block}\n"))
+        );
+    }
+
+    #[test]
+    fn a_second_table_the_old_install_appended_is_removed_so_the_file_parses_again() {
+        let block = codex_block();
+        let input = format!(
+            "{TOP}\n\n  [mcp_servers.codegraph]\n    command = \"codegraph\"\n    args = [\"serve\"]\n\n{OTHER_SERVER}\n\n{block}\n"
+        );
+        assert!(
+            parse_toml(&input).is_err(),
+            "the fixture is the broken file"
+        );
+        let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
+        assert_eq!(installed, format!("{TOP}\n\n{block}\n\n{OTHER_SERVER}\n"));
+        assert_eq!(action, TomlUpsert::Replaced);
+        assert_eq!(
+            remove_toml_table(&input, CODEX_HEADER).0,
+            format!("{TOP}\n\n{OTHER_SERVER}\n")
+        );
+    }
+
+    #[test]
+    fn look_alikes_are_never_taken_for_the_table() {
+        let block = codex_block();
+        let lookalikes = [
+            TOP,
+            "",
+            "[mcp_servers.codegraph2]",
+            "command = \"x\"",
+            "",
+            "[mcp_servers.other]",
+            "note = \"\"\"",
+            "[mcp_servers.codegraph]",
+            "\"\"\"",
+            "literal = '''",
+            "[mcp_servers.codegraph]",
+            "'''",
+            "args = [",
+            "  \"[mcp_servers.codegraph]\",",
+            "]",
+            "",
+        ]
+        .join("\n");
+        parse_toml(&lookalikes).expect("fixture is valid TOML");
+        let (installed, action) = upsert_toml_table(&lookalikes, CODEX_HEADER, &block);
+        assert_eq!(action, TomlUpsert::Inserted);
+        assert_eq!(installed, format!("{}\n\n{block}\n", lookalikes.trim_end()));
+        assert_eq!(
+            remove_toml_table(&lookalikes, CODEX_HEADER),
+            (lookalikes.clone(), false)
+        );
+        assert!(!contains_toml_table(&lookalikes, CODEX_HEADER));
+    }
+
+    #[test]
+    fn a_sub_table_is_kept_by_install_and_removed_with_the_table() {
+        let block = codex_block();
+        let env = "[mcp_servers.codegraph.env]\nCODEGRAPH_MCP_TOOLS = \"all\"";
+        let input =
+            format!("{TOP}\n\n[mcp_servers.codegraph]\n{OLD_BODY}\n\n{env}\n\n{OTHER_SERVER}\n");
+        assert_eq!(
+            upsert_toml_table(&input, CODEX_HEADER, &block).0,
+            format!("{TOP}\n\n{block}\n\n{env}\n\n{OTHER_SERVER}\n")
+        );
+        assert_eq!(
+            remove_toml_table(&input, CODEX_HEADER).0,
+            format!("{TOP}\n\n{OTHER_SERVER}\n"),
+            "a [mcp_servers.codegraph.env] left alone is a server with no command"
+        );
+        // Only the sub-table left: it is configured, and install adds the table.
+        let only_env = format!("{TOP}\n\n{env}\n");
+        assert!(contains_toml_table(&only_env, CODEX_HEADER));
+        assert_eq!(
+            upsert_toml_table(&only_env, CODEX_HEADER, &block).0,
+            format!("{TOP}\n\n{env}\n\n{block}\n")
+        );
+    }
+
+    #[test]
+    fn a_comment_heading_the_next_table_stays_with_it() {
+        let block = codex_block();
+        let comment = "# the other server, set up by hand";
+        let input =
+            format!("{TOP}\n\n[mcp_servers.codegraph]\n{OLD_BODY}\n\n{comment}\n{OTHER_SERVER}\n");
+        assert_eq!(
+            upsert_toml_table(&input, CODEX_HEADER, &block).0,
+            format!("{TOP}\n\n{block}\n\n{comment}\n{OTHER_SERVER}\n")
+        );
+        assert_eq!(
+            remove_toml_table(&input, CODEX_HEADER).0,
+            format!("{TOP}\n\n{comment}\n{OTHER_SERVER}\n")
+        );
+    }
+
+    /// A definition written other than as a `[mcp_servers.codegraph]` block.
+    struct OtherDefinition {
+        form: &'static str,
+        input: String,
+        /// 1-based line of the statement that defines the entry.
+        #[allow(dead_code)]
+        line: usize,
+        /// How that statement is written.
+        #[allow(dead_code)]
+        written: &'static str,
+        /// What uninstall leaves.
+        removed: String,
+    }
+
+    fn other_definitions() -> [OtherDefinition; 4] {
+        [
+            OtherDefinition {
+                form: "dotted keys at the top level",
+                input: format!(
+                    "mcp_servers.codegraph.command = \"codegraph\"\nmcp_servers.codegraph.args = [\"serve\", \"--mcp\"]\n{TOP}\n\n{OTHER_SERVER}\n"
+                ),
+                line: 1,
+                written: "dotted keys",
+                removed: format!("{TOP}\n\n{OTHER_SERVER}\n"),
+            },
+            OtherDefinition {
+                form: "dotted keys under [mcp_servers]",
+                input: format!(
+                    "{TOP}\n\n[mcp_servers]\ncodegraph.command = \"codegraph\"\ncodegraph.args = [\n  \"serve\",\n  \"--mcp\",\n]\nother.command = \"x\"\n"
+                ),
+                line: 4,
+                written: "dotted keys",
+                removed: format!("{TOP}\n\n[mcp_servers]\nother.command = \"x\"\n"),
+            },
+            OtherDefinition {
+                form: "an inline table under [mcp_servers]",
+                input: format!(
+                    "{TOP}\n\n[mcp_servers]\ncodegraph = {{ command = \"codegraph\", args = [\"serve\", \"--mcp\"] }}\n"
+                ),
+                line: 4,
+                written: "an inline table",
+                removed: format!("{TOP}\n\n[mcp_servers]\n"),
+            },
+            OtherDefinition {
+                form: "[[mcp_servers.codegraph]]",
+                input: format!("{TOP}\n\n[[mcp_servers.codegraph]]\ncommand = \"codegraph\"\n"),
+                line: 3,
+                written: "an array of tables",
+                removed: format!("{TOP}\n"),
+            },
+        ]
+    }
+
+    #[test]
+    fn an_entry_written_with_dotted_keys_or_inline_gets_no_second_table_and_uninstall_removes_it() {
+        let block = codex_block();
+        let mut failures = Vec::new();
+        for definition in other_definitions() {
+            let OtherDefinition {
+                form,
+                input,
+                removed: removed_shape,
+                ..
+            } = definition;
+            parse_toml(&input).unwrap_or_else(|error| panic!("fixture `{form}`: {error}"));
+            let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
+            if installed != input {
+                failures.push(format!(
+                    "{form}: install gave {action:?} and changed the file:\n{installed}"
+                ));
+            }
+            let (removed, did_remove) = remove_toml_table(&input, CODEX_HEADER);
+            if removed != removed_shape || !did_remove {
+                failures.push(format!("{form}: uninstall gave {did_remove}:\n{removed}"));
+            }
+            if !contains_toml_table(&input, CODEX_HEADER) {
+                failures.push(format!("{form}: not detected as configured"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} definitions failed:\n{}",
+            failures.len(),
+            failures.join("\n---\n")
+        );
+    }
+
+    /// `mcp_servers` written so that no `[mcp_servers.codegraph]` header can
+    /// follow it: the input and how it is written.
+    fn blocked_parents() -> [(String, &'static str); 3] {
+        [
+            (
+                format!("{TOP}\nmcp_servers = {{ other = {{ command = \"x\" }} }}\n"),
+                "an inline table",
+            ),
+            (format!("{TOP}\nmcp_servers = 1\n"), "a value"),
+            (
+                format!("{TOP}\n\n[[mcp_servers]]\nname = \"other\"\n"),
+                "an array of tables",
+            ),
+        ]
+    }
+
+    #[test]
+    fn mcp_servers_set_as_a_value_or_an_array_of_tables_gets_no_table_added() {
+        let block = codex_block();
+        let mut failures = Vec::new();
+        for (input, form) in blocked_parents() {
+            parse_toml(&input).unwrap_or_else(|error| panic!("fixture `{form}`: {error}"));
+            let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
+            if installed != input {
+                failures.push(format!(
+                    "mcp_servers as {form}: install gave {action:?} and changed the file:\n{installed}"
+                ));
+            }
+            if remove_toml_table(&input, CODEX_HEADER) != (input.clone(), false) {
+                failures.push(format!("mcp_servers as {form}: uninstall changed the file"));
+            }
+            if contains_toml_table(&input, CODEX_HEADER) {
+                failures.push(format!("mcp_servers as {form}: detected as configured"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} shapes failed:\n{}",
+            failures.len(),
+            failures.join("\n---\n")
+        );
+    }
+
+    #[test]
+    fn codegraph_inside_an_inline_mcp_servers_table_is_left_alone() {
+        let block = codex_block();
+        let input = format!(
+            "{TOP}\nmcp_servers = {{ codegraph = {{ command = \"codegraph\", args = [\"serve\", \"--mcp\"] }} }}\n"
+        );
+        parse_toml(&input).expect("fixture is valid TOML");
+        assert_eq!(upsert_toml_table(&input, CODEX_HEADER, &block).0, input);
+        assert_eq!(
+            remove_toml_table(&input, CODEX_HEADER),
+            (input.clone(), false)
+        );
+        assert!(contains_toml_table(&input, CODEX_HEADER));
+    }
 }

@@ -709,3 +709,443 @@ fn all_three_copilot_ids_resolve_in_print_config() {
         );
     }
 }
+
+// ===================== Instructions files keep the user's text ==============
+//
+// The section in an agent's instructions file was found by pairing the first
+// start marker with the first end marker anywhere in the file, so a stray start
+// marker above the real section made a refresh replace the user's text between
+// the two. Rust's refresh is `codegraph skill update` (and a re-install).
+
+const SECTION_START: &str = "<!-- CODEGRAPH_START -->";
+/// A section an older release wrote.
+const LEGACY_BLOCK: &str = concat!(
+    "<!-- CODEGRAPH_START -->\n",
+    "## CodeGraph\n",
+    "\n",
+    "Prefer `codegraph_search` / `codegraph_callers` over grep.\n",
+    "<!-- CODEGRAPH_END -->",
+);
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+/// The instructions file each target writes at its global location.
+fn global_instructions(fx: &Fixture, id: &str) -> PathBuf {
+    match id {
+        "claude" => fx.home.join(".claude").join("CLAUDE.md"),
+        "codex" => fx.home.join(".codex").join("AGENTS.md"),
+        "gemini" => fx.home.join(".gemini").join("GEMINI.md"),
+        "opencode" => fx.root.join("xdg").join("opencode").join("AGENTS.md"),
+        other => panic!("no global instructions file for {other}"),
+    }
+}
+
+/// The instructions file `id` writes at `location`: the global file, or the
+/// project-root `AGENTS.md`.
+fn instructions_at(fx: &Fixture, id: &str, location: &str) -> PathBuf {
+    match location {
+        "global" => global_instructions(fx, id),
+        _ => fx.project.join("AGENTS.md"),
+    }
+}
+
+/// The section a fresh install of `id` at `location` writes into an
+/// instructions file that did not exist.
+fn fresh_section(id: &str, location: &str) -> String {
+    let fx = Fixture::new(&format!("fresh-{id}-{location}"));
+    fx.run(&[
+        "install",
+        &format!("--target={id}"),
+        &format!("--{location}"),
+        "--yes",
+    ]);
+    let text = read(&instructions_at(&fx, id, location));
+    text.strip_suffix('\n')
+        .unwrap_or_else(|| panic!("{id}: no final newline: {text:?}"))
+        .to_string()
+}
+
+/// The `<name>: Created …` and `<name>: Updated …` lines of an install report.
+fn changed_lines<'a>(out: &'a str, name: &str) -> Vec<&'a str> {
+    out.lines()
+        .filter(|line| {
+            line.starts_with(&format!("{name}: Created "))
+                || line.starts_with(&format!("{name}: Updated "))
+        })
+        .collect()
+}
+
+#[test]
+fn refresh_and_uninstall_change_only_the_section_of_each_instructions_file() {
+    let user =
+        format!("{SECTION_START}\n## CodeGraph\n\n# My notes\n\nAlways run the tests first.\n\n");
+    for id in ["claude", "codex", "gemini", "opencode"] {
+        let fx = Fixture::new(&format!("section-{id}"));
+        let target = format!("--target={id}");
+        fx.run(&["install", &target, "--global", "--yes"]);
+        let file = global_instructions(&fx, id);
+        let section = read(&file)
+            .strip_suffix('\n')
+            .expect("a fresh section ends with a line break")
+            .to_string();
+        fs::write(&file, format!("{user}{LEGACY_BLOCK}\n")).unwrap();
+
+        fx.run(&["skill", "update", &target, "--global"]);
+        let refreshed = format!("{user}{section}\n");
+        assert_eq!(
+            read(&file),
+            refreshed,
+            "{id}: skill update rewrites only the section"
+        );
+        let again = fx.run(&["skill", "update", &target, "--global"]);
+        assert!(
+            again.contains("managed instructions up to date"),
+            "{id}: {again}"
+        );
+        fx.run(&["install", &target, "--global", "--yes"]);
+        assert_eq!(read(&file), refreshed, "{id}: a re-install changes nothing");
+
+        fx.run(&["uninstall", &target, "--global"]);
+        assert_eq!(
+            read(&file),
+            format!("{}\n", user.trim_end()),
+            "{id}: uninstall removes only the section"
+        );
+    }
+}
+
+// ===================== Codex finds its table however it is written ===========
+
+const CODEX_BLOCK: &str =
+    "[mcp_servers.codegraph]\ncommand = \"codegraph\"\nargs = [\"serve\", \"--mcp\"]";
+
+impl Fixture {
+    fn codex_config(&self) -> PathBuf {
+        self.home.join(".codex").join("config.toml")
+    }
+
+    fn write_codex_config(&self, text: &str) {
+        let file = self.codex_config();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+    }
+}
+
+#[test]
+fn codex_finds_an_indented_table_through_install_reinstall_refresh_and_uninstall() {
+    let fx = Fixture::new("codex-indented-lifecycle");
+    let siblings = "model = \"o3\"\n\n[mcp_servers]\n\n  [mcp_servers.other]\n    command = \"other-server\"\n";
+    fx.write_codex_config(&format!(
+        "{siblings}\n  [mcp_servers.codegraph]\n    command = \"codegraph\"\n    args = [\"serve\", \"--mcp\"]\n"
+    ));
+
+    let first = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert!(
+        first.contains("Codex CLI: already configured — updating."),
+        "{first}"
+    );
+    assert!(
+        first.contains("Codex CLI: Updated ~/.codex/config.toml"),
+        "{first}"
+    );
+    let installed = format!("{siblings}\n{CODEX_BLOCK}\n");
+    assert_eq!(read(&fx.codex_config()), installed);
+
+    let second = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert!(
+        second.contains("Codex CLI: Unchanged ~/.codex/config.toml"),
+        "{second}"
+    );
+    fx.run(&["skill", "update", "--target=codex", "--global"]);
+    assert_eq!(read(&fx.codex_config()), installed);
+
+    fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert_eq!(read(&fx.codex_config()), siblings);
+    let after = fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert!(
+        after.contains("Codex CLI: not configured — nothing to remove"),
+        "{after}"
+    );
+}
+
+#[test]
+fn codex_keeps_a_crlf_config_crlf_through_install_and_uninstall() {
+    let fx = Fixture::new("codex-crlf");
+    fx.write_codex_config(
+        "model = \"o3\"\r\n\r\n[mcp_servers.codegraph]\r\ncommand = \"codegraph\"\r\nargs = [\"serve\"]\r\n",
+    );
+    fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert_eq!(
+        read(&fx.codex_config()),
+        format!(
+            "model = \"o3\"\r\n\r\n{}\r\n",
+            CODEX_BLOCK.replace('\n', "\r\n")
+        )
+    );
+    fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert_eq!(read(&fx.codex_config()), "model = \"o3\"\r\n");
+}
+
+#[test]
+fn codex_leaves_an_entry_written_with_dotted_keys_as_written_and_says_so() {
+    let fx = Fixture::new("codex-dotted");
+    let input = "model = \"o3\"\n\n[mcp_servers]\ncodegraph.command = \"codegraph\"\ncodegraph.args = [\"serve\", \"--mcp\"]\n";
+    fx.write_codex_config(input);
+
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert_eq!(read(&fx.codex_config()), input, "no second table: {out}");
+    assert!(
+        out.contains("Codex CLI: already configured — updating."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Codex CLI: Unchanged ~/.codex/config.toml"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "Left the mcp_servers.codegraph entry in {} as you wrote it (dotted keys, line 4)",
+            fx.codex_config().display()
+        )),
+        "{out}"
+    );
+    assert!(read(&fx.home.join(".codex").join("AGENTS.md")).contains("codegraph explore"));
+    fx.run(&["skill", "update", "--target=codex", "--global"]);
+    assert_eq!(read(&fx.codex_config()), input);
+
+    fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert_eq!(
+        read(&fx.codex_config()),
+        "model = \"o3\"\n\n[mcp_servers]\n"
+    );
+}
+
+#[test]
+fn codex_refuses_a_table_beside_an_inline_mcp_servers_and_leaves_the_config_alone() {
+    let fx = Fixture::new("codex-inline-parent");
+    let input = "model = \"o3\"\nmcp_servers = { other = { command = \"x\" } }\n";
+    fx.write_codex_config(input);
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert_eq!(read(&fx.codex_config()), input, "{out}");
+    assert!(
+        out.contains("Codex CLI: Skipped (left unchanged) ~/.codex/config.toml"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "{} sets mcp_servers as an inline table (line 2), so a [mcp_servers.codegraph] table can't be added without breaking the file",
+            fx.codex_config().display()
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn codex_uninstall_says_it_cannot_remove_codegraph_from_an_inline_mcp_servers() {
+    let fx = Fixture::new("codex-inline-codegraph");
+    let input = "model = \"o3\"\nmcp_servers = { codegraph = { command = \"codegraph\", args = [\"serve\", \"--mcp\"] } }\n";
+    fx.write_codex_config(input);
+    let out = fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert_eq!(read(&fx.codex_config()), input);
+    assert!(
+        out.contains(&format!(
+            "{} sets mcp_servers.codegraph inside mcp_servers (an inline table, line 2), which CodeGraph can't edit safely",
+            fx.codex_config().display()
+        )),
+        "{out}"
+    );
+}
+
+// ===================== OpenCode's instructions block =========================
+//
+// OpenCode lists a direct MCP tool as `<server key>_<tool name>`, so under the
+// `codegraph` key the installer writes, `codegraph_explore` is
+// `codegraph_codegraph_explore` there, and the block's `codegraph_explore`
+// sent OpenCode's agents after a tool that does not exist.
+
+/// The sentence of OpenCode's block that maps its tool names back.
+const OPENCODE_MAPPING: &str = "where other agents list `codegraph_explore`; if the server is registered under another key, that key replaces the first `codegraph_`.";
+
+/// Every tool name standing alone in `text` (not inside a longer name), with
+/// its 1-based line.
+fn bare_tool_names(text: &str) -> Vec<(usize, &'static str)> {
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut found = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let bytes = line.as_bytes();
+        for name in codegraph_mcp::schemas::TOOL_NAMES {
+            for (at, _) in line.match_indices(name) {
+                let before = at.checked_sub(1).map(|index| bytes[index]);
+                let after = bytes.get(at + name.len()).copied();
+                if !before.is_some_and(word) && !after.is_some_and(word) {
+                    found.push((number + 1, name));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// `section` names each MCP tool the way OpenCode lists it, maps the names
+/// back in one sentence, and keeps the CLI lines.
+fn assert_opencode_block(section: &str, context: &str) {
+    assert!(
+        section.contains("`codegraph_codegraph_explore`"),
+        "{context}: OpenCode's name for explore:\n{section}"
+    );
+    let lines: Vec<&str> = section.lines().collect();
+    let mapping = lines
+        .iter()
+        .filter(|line| line.contains(OPENCODE_MAPPING))
+        .count();
+    assert_eq!(
+        mapping, 1,
+        "{context}: one sentence maps the names back:\n{section}"
+    );
+    let bare: Vec<(usize, &str)> = bare_tool_names(section)
+        .into_iter()
+        .filter(|(line, _)| !lines[line - 1].contains(OPENCODE_MAPPING))
+        .collect();
+    assert!(
+        bare.is_empty(),
+        "{context}: tool names OpenCode does not list: {bare:?}\n{section}"
+    );
+    assert!(
+        section.contains("`codegraph explore`") && section.contains("`codegraph status . --json`"),
+        "{context}: the CLI lines are kept:\n{section}"
+    );
+}
+
+#[test]
+fn opencode_writes_its_block_naming_the_tools_the_way_opencode_lists_them() {
+    for location in ["global", "local"] {
+        let fx = Fixture::new(&format!("opencode-block-{location}"));
+        let agents = instructions_at(&fx, "opencode", location);
+        let args = [
+            "install",
+            "--target=opencode",
+            &format!("--{location}"),
+            "--yes",
+        ];
+        fx.run(&args);
+        let text = read(&agents);
+        assert_opencode_block(text.strip_suffix('\n').unwrap(), location);
+
+        let again = fx.run(&args);
+        assert_eq!(
+            read(&agents),
+            text,
+            "{location}: a re-install changes nothing"
+        );
+        assert!(changed_lines(&again, "opencode").is_empty(), "{again}");
+    }
+}
+
+#[test]
+fn opencode_replaces_the_plain_block_an_earlier_version_wrote_and_keeps_the_users_text() {
+    let plain = fresh_section("codex", "local");
+    let notes = "# My opencode rules\n\nAlways run the tests.\n\n";
+    for location in ["global", "local"] {
+        let fx = Fixture::new(&format!("opencode-earlier-{location}"));
+        let agents = instructions_at(&fx, "opencode", location);
+        fs::create_dir_all(agents.parent().unwrap()).unwrap();
+        fs::write(&agents, format!("{notes}{plain}\n\n## More\n")).unwrap();
+        let args = [
+            "install",
+            "--target=opencode",
+            &format!("--{location}"),
+            "--yes",
+        ];
+
+        fx.run(&args);
+        let text = read(&agents);
+        let section = text
+            .strip_prefix(notes)
+            .and_then(|rest| rest.strip_suffix("\n\n## More\n"))
+            .unwrap_or_else(|| panic!("{location}: the text around the section is kept:\n{text}"));
+        assert_opencode_block(section, location);
+
+        let again = fx.run(&args);
+        assert_eq!(
+            read(&agents),
+            text,
+            "{location}: the next install is a no-op"
+        );
+        assert!(changed_lines(&again, "opencode").is_empty(), "{again}");
+    }
+}
+
+#[test]
+fn skill_update_moves_an_opencode_install_onto_its_block_once_and_keeps_the_users_text() {
+    let plain = fresh_section("codex", "local");
+    let fx = Fixture::new("opencode-skill-update");
+    fx.run(&["install", "--target=opencode", "--global", "--yes"]);
+    let agents = global_instructions(&fx, "opencode");
+    let notes = "# My opencode rules\n\n";
+    fs::write(&agents, format!("{notes}{plain}\n")).unwrap();
+
+    let out = fx.run(&["skill", "update", "--target=opencode", "--global"]);
+    let text = read(&agents);
+    let section = text
+        .strip_prefix(notes)
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .unwrap_or_else(|| panic!("the user's text is kept:\n{text}"));
+    assert_opencode_block(section, "skill update");
+    assert!(
+        out.contains("Refreshed managed CodeGraph instructions"),
+        "{out}"
+    );
+
+    let again = fx.run(&["skill", "update", "--target=opencode", "--global"]);
+    assert!(again.contains("managed instructions up to date"), "{again}");
+    assert_eq!(read(&agents), text);
+}
+
+#[test]
+fn a_project_agents_md_shared_with_another_agent_settles_on_opencodes_block_in_either_order() {
+    // Codex and Zuno read the project's AGENTS.md too.
+    for other in ["codex", "zuno"] {
+        for order in [[other, "opencode"], ["opencode", other]] {
+            let context = order.join(" then ");
+            let fx = Fixture::new(&format!("shared-agents-{}", order.join("-")));
+            let agents = fx.project.join("AGENTS.md");
+            for id in order {
+                fx.run(&["install", &format!("--target={id}"), "--local", "--yes"]);
+            }
+            let text = read(&agents);
+            assert_opencode_block(text.strip_suffix('\n').unwrap(), &context);
+            for id in order {
+                fx.run(&["install", &format!("--target={id}"), "--local", "--yes"]);
+                assert_eq!(
+                    read(&agents),
+                    text,
+                    "{id}, after {context}: a re-install changes nothing"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn another_agent_leaves_opencodes_block_in_a_crlf_file_byte_for_byte() {
+    let opencode = fresh_section("opencode", "local");
+    assert_opencode_block(&opencode, "a fresh OpenCode install");
+    let fx = Fixture::new("opencode-block-crlf");
+    let agents = fx.project.join("AGENTS.md");
+    let content = format!("# Team rules\r\n\r\n{}\r\n", opencode.replace('\n', "\r\n"));
+    fs::write(&agents, &content).unwrap();
+    let out = fx.run(&["install", "--target=codex", "--local", "--yes"]);
+    assert_eq!(read(&agents), content, "{out}");
+}
+
+#[test]
+fn another_agent_still_replaces_any_other_block_with_its_own() {
+    let plain = fresh_section("codex", "local");
+    let fx = Fixture::new("codex-replaces-legacy");
+    let agents = fx.project.join("AGENTS.md");
+    fs::write(&agents, format!("{LEGACY_BLOCK}\n")).unwrap();
+    fx.run(&["install", "--target=codex", "--local", "--yes"]);
+    assert_eq!(read(&agents), format!("{plain}\n"));
+}

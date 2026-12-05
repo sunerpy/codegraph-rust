@@ -811,6 +811,375 @@ mod tests {
         assert!(toolset.contains("- mcp-codegraph"));
     }
 
+    // --- No toolset entry, and the user's MCP entry is theirs ---
+    //
+    // Install appended `mcp-codegraph` to `platform_toolsets.cli`. Hermes up to
+    // 0.22.2 rejects that name at startup, and 0.22.4 reads it as naming
+    // codegraph, which turns the list into an MCP allowlist and hides every
+    // other server from CLI sessions. A list that names no MCP server loads
+    // every enabled one, so no entry is needed. Install also replaced a
+    // `mcp_servers.codegraph` block that differed from the template, undoing
+    // an absolute command path, timeouts, `enabled: false` and env.
+
+    const OTHERS: &str =
+        "mcp_servers:\n  agentmail:\n    command: npx\n    args:\n    - -y\n    - agentmail-mcp\n";
+    const ENTRY: &str = concat!(
+        "  codegraph:\n",
+        "    command: codegraph\n",
+        "    args:\n",
+        "      - serve\n",
+        "      - --mcp\n",
+        "    timeout: 120\n",
+        "    connect_timeout: 60\n",
+        "    enabled: true\n",
+    );
+
+    fn opts() -> InstallOptions {
+        InstallOptions {
+            auto_allow: false,
+            front_load_hook: false,
+        }
+    }
+
+    impl TempHermes {
+        fn write(&self, text: &str) {
+            fs::create_dir_all(self.config().parent().unwrap()).unwrap();
+            fs::write(self.config(), text).unwrap();
+        }
+        fn install(&self) -> WriteResult {
+            HermesTarget.install(&self.ctx, Location::Global, opts())
+        }
+        fn uninstall(&self) -> WriteResult {
+            HermesTarget.uninstall(&self.ctx, Location::Global)
+        }
+        fn configured(&self) -> bool {
+            HermesTarget
+                .detect(&self.ctx, Location::Global)
+                .already_configured
+        }
+    }
+
+    /// Lines that hold a `codegraph` key, however it is quoted.
+    fn codegraph_keys(text: &str) -> usize {
+        text.lines()
+            .filter(|line| {
+                let key = line.trim_start().trim_start_matches(['"', '\'']);
+                key.strip_prefix("codegraph")
+                    .map(|rest| rest.trim_start_matches(['"', '\'']).trim_start())
+                    .is_some_and(|rest| rest.starts_with(':'))
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_fresh_install_writes_the_server_and_no_platform_toolsets() {
+        let fx = TempHermes::new("fresh-no-toolsets");
+        fx.install();
+        assert_eq!(fx.read(), format!("mcp_servers:\n{ENTRY}"));
+        assert_eq!(fx.install().files[0].action, FileAction::Unchanged);
+        assert!(
+            !HermesTarget
+                .print_config(&fx.ctx, Location::Global)
+                .contains("platform_toolsets")
+        );
+    }
+
+    #[test]
+    fn install_adds_the_server_and_leaves_platform_toolsets_alone() {
+        let fx = TempHermes::new("leave-toolsets");
+        let toolsets =
+            "platform_toolsets:\n  cli:\n    - hermes-cli\n  discord:\n    - hermes-discord\n";
+        fx.write(&format!(
+            "model:\n  default: qwen-3.7\nmcp_servers:\n  other:\n    command: other\n{toolsets}"
+        ));
+
+        let result = fx.install();
+        let body = fx.read();
+        assert!(body.contains("model:\n  default: qwen-3.7"));
+        assert!(body.contains(
+            "mcp_servers:\n  other:\n    command: other\n  codegraph:\n    command: codegraph"
+        ));
+        assert!(body.ends_with(toolsets), "no toolset entry:\n{body}");
+        assert!(!body.contains("mcp-codegraph"));
+        assert_eq!(result.files[0].action, FileAction::Updated);
+        assert_eq!(fx.install().files[0].action, FileAction::Unchanged);
+    }
+
+    #[test]
+    fn the_mcp_codegraph_line_an_earlier_install_added_is_taken_out() {
+        let fx = TempHermes::new("heal-toolset");
+        let healed = format!(
+            "model: big\n{OTHERS}{ENTRY}platform_toolsets:\n  cli:\n  - hermes-cli\n  - browser\n"
+        );
+        fx.write(&format!("{healed}  - mcp-codegraph\n"));
+        let first = fx.install();
+        assert_eq!(fx.read(), healed);
+        assert_eq!(first.files[0].action, FileAction::Updated);
+        assert_eq!(fx.install().files[0].action, FileAction::Unchanged);
+    }
+
+    #[test]
+    fn a_toolset_line_the_user_removed_is_not_put_back_and_the_file_is_not_rewritten() {
+        let fx = TempHermes::new("no-put-back");
+        let text =
+            format!("model: big\n{OTHERS}{ENTRY}platform_toolsets:\n  cli:\n  - hermes-cli\n");
+        fx.write(&text);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(fx.config())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let result = fx.install();
+
+        assert_eq!(fx.read(), text);
+        assert_eq!(
+            fs::metadata(fx.config()).unwrap().modified().unwrap(),
+            old,
+            "a file with nothing to change is not written"
+        );
+        assert_eq!(result.files[0].action, FileAction::Unchanged);
+    }
+
+    #[test]
+    fn in_an_allowlist_mcp_codegraph_becomes_codegraph() {
+        let fx = TempHermes::new("allowlist-rename");
+        fx.write(&format!(
+            "{OTHERS}{ENTRY}platform_toolsets:\n  cli:\n    - hermes-cli\n    - agentmail\n    - mcp-codegraph # added by codegraph\n"
+        ));
+        fx.install();
+        assert_eq!(
+            fx.read(),
+            format!(
+                "{OTHERS}{ENTRY}platform_toolsets:\n  cli:\n    - hermes-cli\n    - agentmail\n    - codegraph\n"
+            )
+        );
+    }
+
+    #[test]
+    fn an_allowlist_that_leaves_codegraph_out_is_left_alone_with_a_note() {
+        let fx = TempHermes::new("allowlist-note");
+        let text =
+            format!("{OTHERS}{ENTRY}platform_toolsets:\n  cli:\n  - hermes-cli\n  - agentmail\n");
+        fx.write(&text);
+        let result = fx.install();
+        assert_eq!(fx.read(), text);
+        let notes = result.notes.join("\n");
+        assert!(
+            notes.contains(&format!(
+                "platform_toolsets.cli in {} names MCP servers, so CLI sessions load only those. Add `codegraph`",
+                fx.config().display()
+            )),
+            "{notes}"
+        );
+        assert_eq!(result.files[0].action, FileAction::Unchanged);
+    }
+
+    #[test]
+    fn a_customized_entry_is_kept_byte_for_byte() {
+        let fx = TempHermes::new("customized");
+        let text = format!(
+            "model: big\n{OTHERS}  codegraph:\n    command: /home/u/.local/bin/codegraph\n    args: [serve, --mcp]\n    timeout: 300\n    connect_timeout: 90\n    enabled: false\n    env:\n      CODEGRAPH_MCP_TOOLS: all\n"
+        );
+        fx.write(&text);
+        assert!(fx.configured());
+        let result = fx.install();
+        assert_eq!(fx.read(), text);
+        assert_eq!(result.files[0].action, FileAction::Unchanged);
+    }
+
+    #[test]
+    fn an_entry_missing_command_or_args_gets_only_those_at_its_own_indent() {
+        let fx = TempHermes::new("fill-missing");
+        fx.write("mcp_servers:\n  codegraph:\n    enabled: true\n    timeout: 300\n");
+        fx.install();
+        assert_eq!(
+            fx.read(),
+            "mcp_servers:\n  codegraph:\n    enabled: true\n    timeout: 300\n    command: codegraph\n    args: [serve, --mcp]\n"
+        );
+    }
+
+    #[test]
+    fn a_four_space_indented_mcp_servers_gets_the_new_entry_at_four_spaces() {
+        let fx = TempHermes::new("four-space");
+        fx.write("mcp_servers:\n    agentmail:\n        command: npx\n");
+        fx.install();
+        assert_eq!(
+            fx.read(),
+            [
+                "mcp_servers:",
+                "    agentmail:",
+                "        command: npx",
+                "    codegraph:",
+                "        command: codegraph",
+                "        args:",
+                "            - serve",
+                "            - --mcp",
+                "        timeout: 120",
+                "        connect_timeout: 60",
+                "        enabled: true",
+                "",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn an_entry_written_on_one_line_or_with_a_quoted_key_is_found() {
+        for entry in [
+            "  codegraph: {command: /opt/bin/codegraph, args: [serve, --mcp]}\n",
+            "  \"codegraph\":\n    command: /opt/bin/codegraph\n    args: [serve, --mcp]\n",
+        ] {
+            let fx = TempHermes::new("one-line-or-quoted");
+            let text = format!("mcp_servers:\n{entry}");
+            fx.write(&text);
+            assert!(fx.configured(), "{entry:?} is detected");
+            fx.install();
+            assert_eq!(fx.read(), text, "no second codegraph key for {entry:?}");
+            fx.uninstall();
+            assert_eq!(codegraph_keys(&fx.read()), 0, "uninstall removes {entry:?}");
+        }
+    }
+
+    #[test]
+    fn a_one_line_mcp_servers_mapping_is_refused_and_an_empty_one_becomes_a_block() {
+        let fx = TempHermes::new("one-line-mapping");
+        let text =
+            "model: big\nmcp_servers: {agentmail: {command: npx, args: [-y, agentmail-mcp]}}\n";
+        fx.write(text);
+        let result = fx.install();
+        assert_eq!(fx.read(), text, "nothing changed");
+        let notes = result.notes.join("\n");
+        assert!(
+            notes.contains(&format!(
+                "{} writes mcp_servers as a one-line mapping (line 2), so CodeGraph can't add its server without rewriting it",
+                fx.config().display()
+            )),
+            "{notes}"
+        );
+        assert_eq!(result.files[0].action, FileAction::Skipped);
+
+        fx.write("model: big\nmcp_servers: {}\n");
+        fx.install();
+        assert_eq!(fx.read(), format!("model: big\nmcp_servers:\n{ENTRY}"));
+    }
+
+    #[test]
+    fn codegraph_inside_a_one_line_mapping_is_left_as_written_and_uninstall_says_so() {
+        let fx = TempHermes::new("one-line-codegraph");
+        let text = "mcp_servers: {codegraph: {command: codegraph, args: [serve, --mcp]}}\n";
+        fx.write(text);
+        assert!(fx.configured());
+        let installed = fx.install().notes.join("\n");
+        assert!(
+            installed.contains(&format!(
+                "Left the mcp_servers.codegraph entry in {} (line 1) as you wrote it",
+                fx.config().display()
+            )),
+            "{installed}"
+        );
+        let removed = fx.uninstall().notes.join("\n");
+        assert!(
+            removed.contains(
+                "inside a one-line mcp_servers mapping (line 1), which CodeGraph can't edit safely"
+            ),
+            "{removed}"
+        );
+        assert_eq!(fx.read(), text);
+    }
+
+    #[test]
+    fn a_crlf_config_stays_crlf() {
+        let fx = TempHermes::new("crlf");
+        fx.write(
+            "model: big\r\nplatform_toolsets:\r\n  cli:\r\n  - hermes-cli\r\n  - mcp-codegraph\r\n",
+        );
+        fx.install();
+        assert_eq!(
+            fx.read(),
+            format!(
+                "model: big\r\nplatform_toolsets:\r\n  cli:\r\n  - hermes-cli\r\n\r\nmcp_servers:\r\n{}",
+                ENTRY.replace('\n', "\r\n")
+            )
+        );
+    }
+
+    #[test]
+    fn uninstall_removes_the_server_and_any_codegraph_toolset_name_and_keeps_the_rest() {
+        let fx = TempHermes::new("uninstall-toolset-names");
+        fx.write(&format!(
+            "{OTHERS}{ENTRY}platform_toolsets:\n  cli:\n  - hermes-cli\n  - agentmail\n  - codegraph\n  telegram:\n  - hermes-telegram\n"
+        ));
+        fx.uninstall();
+        assert_eq!(
+            fx.read(),
+            format!(
+                "{OTHERS}platform_toolsets:\n  cli:\n  - hermes-cli\n  - agentmail\n  telegram:\n  - hermes-telegram\n"
+            )
+        );
+        assert!(!fx.configured());
+    }
+
+    // PyYAML's default block style writes list items at the SAME indent as
+    // their key (`cli:` and `- hermes-cli` both at indent 2). Install no longer
+    // adds to that list, but it still reads it to take out the
+    // `- mcp-codegraph` line an earlier install appended there.
+    const PYYAML_TOOLSETS: [&str; 14] = [
+        "model:",
+        "  default: gpt-4o",
+        "platform_toolsets:",
+        "  cli:",
+        "  - hermes-cli",
+        "  - browser",
+        "  - clarify",
+        "  - terminal",
+        "  - web",
+        "  telegram:",
+        "  - hermes-telegram",
+        "  discord:",
+        "  - hermes-discord",
+        "",
+    ];
+
+    #[test]
+    fn install_reads_the_pyyaml_list_at_the_same_indent() {
+        let fx = TempHermes::new("pyyaml-same-indent");
+        let lines = PYYAML_TOOLSETS;
+        // As an earlier install left it: our entry appended at the items' indent.
+        let mut written = lines[..9].to_vec();
+        written.push("  - mcp-codegraph");
+        written.extend_from_slice(&lines[9..]);
+        fx.write(&written.join("\n"));
+
+        fx.install();
+        let body = fx.read();
+        assert!(!body.contains("mcp-codegraph"), "{body}");
+        assert!(body.starts_with(&lines.join("\n")), "{body}");
+        assert!(!body.lines().any(|line| line.starts_with("- ")), "{body}");
+        assert_eq!(fx.install().files[0].action, FileAction::Unchanged);
+    }
+
+    #[test]
+    fn uninstall_reverses_the_install_on_a_pyyaml_default_config() {
+        let fx = TempHermes::new("pyyaml-round-trip");
+        let original = "platform_toolsets:\n  cli:\n  - hermes-cli\n  - browser\n  telegram:\n  - hermes-telegram\n";
+        fx.write(original);
+
+        fx.install();
+        let installed = fx.read();
+        assert!(!installed.contains("mcp-codegraph"), "{installed}");
+        assert!(installed.starts_with(original), "{installed}");
+        assert!(installed.contains("codegraph:"));
+
+        fx.uninstall();
+        let body = fx.read();
+        assert!(!body.contains("mcp-codegraph"));
+        assert!(!body.contains("command: codegraph"));
+        assert!(body.starts_with(original), "{body}");
+    }
+
     #[test]
     fn hermes_skills_are_global_only() {
         // Given the Hermes target with a default hermes_home (~/.hermes).

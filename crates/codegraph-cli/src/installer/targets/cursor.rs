@@ -420,6 +420,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stray_start_marker_above_the_section_never_takes_the_users_rules_with_it() {
+        let fx = TempCursor::new("rules-stray-start");
+        let rules = rules_path(&fx.ctx);
+        fs::create_dir_all(rules.parent().unwrap()).unwrap();
+        let user_rules = format!("{CODEGRAPH_SECTION_START}\n## My own rule\nkeep me\n");
+        let section = format!(
+            "{CODEGRAPH_SECTION_START}\n## CodeGraph\n\nPrefer `codegraph_search` over grep.\n{CODEGRAPH_SECTION_END}"
+        );
+        fs::write(
+            &rules,
+            format!("{MDC_FRONTMATTER}\n{user_rules}\n{section}\n"),
+        )
+        .unwrap();
+
+        let result = remove_rules_entry(&fx.ctx);
+
+        assert!(rules.exists(), "the user's rules file is kept");
+        assert_eq!(
+            fs::read_to_string(&rules).unwrap(),
+            format!("{MDC_FRONTMATTER}\n{user_rules}")
+        );
+        assert_eq!(result.action, FileAction::Removed);
+    }
+
+    #[test]
     fn remove_rules_entry_deletes_bare_frontmatter_only_file() {
         let fx = TempCursor::new("rules-frontmatter");
         let rules = rules_path(&fx.ctx);
