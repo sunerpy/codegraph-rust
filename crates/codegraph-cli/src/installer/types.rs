@@ -108,6 +108,17 @@ pub struct WriteResult {
     pub notes: Vec<String>,
 }
 
+impl WriteResult {
+    /// The result for a target that edits one file: its action, and the note
+    /// for a file it left unchanged ahead of `notes`.
+    pub fn for_file((file, note): (FileWrite, Option<String>), notes: Vec<String>) -> Self {
+        Self {
+            files: vec![file],
+            notes: note.into_iter().chain(notes).collect(),
+        }
+    }
+}
+
 /// Ports `InstallOptions` (types.ts:64).
 #[derive(Debug, Clone, Copy)]
 pub struct InstallOptions {
@@ -169,6 +180,14 @@ pub trait AgentTarget {
     /// names the MCP tools the way OpenCode lists them.
     fn managed_instructions_block(&self) -> &'static str {
         shared::CODEGRAPH_INSTRUCTIONS_BLOCK
+    }
+
+    /// Configs besides the MCP config and the managed instructions file that
+    /// install edits, such as Claude Code's `settings.json`. An install that
+    /// leaves one of them unchanged still adds CodeGraph's MCP server, so the
+    /// agent stays on the summary's `Done!` line. Default: none.
+    fn other_config_paths(&self, _ctx: &InstallContext, _loc: Location) -> Vec<PathBuf> {
+        Vec::new()
     }
 
     /// Preview the marker-block refresh without writing, with the note for a

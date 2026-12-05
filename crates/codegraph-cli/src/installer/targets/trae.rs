@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     ConfigRead, mcp_server_config, read_config_file, read_json_file,
-    remove_codegraph_from_mcp_servers, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    remove_codegraph_from_config_file, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -117,7 +117,7 @@ impl AgentTarget for TraeTarget {
     }
 
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
-        let files = vec![write_mcp_entry(ctx, loc)];
+        let mcp = write_mcp_entry(ctx, loc);
         let notes = match loc {
             Location::Global => vec![
                 "Trae expands ${workspaceFolder}, so one global config auto-follows each project window.".to_string(),
@@ -133,24 +133,18 @@ impl AgentTarget for TraeTarget {
                 "Restart Trae for MCP changes to take effect.".to_string(),
             ],
         };
-        WriteResult { files, notes }
+        WriteResult::for_file(mcp, notes)
     }
 
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
         let mcp_path = mcp_json_path(ctx, loc);
-        let mut config = read_json_file(&mcp_path);
-        let action = if remove_codegraph_from_mcp_servers(&mut config) {
-            let _ = write_json_file(&mcp_path, &config);
-            FileAction::Removed
-        } else {
-            FileAction::NotFound
-        };
+        let (action, note) = remove_codegraph_from_config_file(&mcp_path);
         WriteResult {
             files: vec![FileWrite {
                 path: mcp_path,
                 action,
             }],
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -189,13 +183,22 @@ impl AgentTarget for TraeTarget {
 // Mirrors cursor.rs / kiro.rs `write_mcp_entry`, but ALWAYS `create_dir_all`s the
 // parent first (mirroring kiro.rs:171-173) — neither `.trae-server/data/Machine/`
 // nor `Trae/User/` is guaranteed to pre-exist on a fresh machine.
-fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+//
+// The note is for a config that can't be read as UTF-8 text.
+fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = mcp_json_path(ctx, loc);
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
     let after = build_trae_mcp_config(ctx, loc);
-    match read_config_file(&file) {
+    let write = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
         ConfigRead::Unparseable => FileWrite {
             path: file,
             action: FileAction::Skipped,
@@ -214,7 +217,8 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
                 .unwrap_or(FileAction::Skipped);
             FileWrite { path: file, action }
         }
-    }
+    };
+    (write, None)
 }
 
 pub static TRAE_TARGET: TraeTarget = TraeTarget;
@@ -569,8 +573,9 @@ mod tests {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         let corrupt = "{ not json";
         fs::write(&file, corrupt).unwrap();
-        let entry = write_mcp_entry(&ctx, Location::Local);
+        let (entry, note) = write_mcp_entry(&ctx, Location::Local);
         assert_eq!(entry.action, FileAction::Skipped);
+        assert_eq!(note, None, "an unparseable config has no note of its own");
         assert_eq!(fs::read_to_string(&file).unwrap(), corrupt);
         let _ = fs::remove_dir_all(base);
     }

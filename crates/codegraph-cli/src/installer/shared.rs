@@ -263,11 +263,16 @@ pub fn codegraph_permissions() -> Vec<&'static str> {
 /// Data-safety invariant: a missing file is safe to treat as empty (fresh
 /// install), but an existing-yet-unparseable file must NEVER become `{}` — that
 /// empty map, written back, destroys the user's real config. Write paths abort
-/// on `Unparseable`.
+/// on `Unparseable` and `Unreadable`.
 pub enum ConfigRead {
+    /// Nothing is at the path.
     Missing,
     Parsed(Map<String, Value>),
     Unparseable,
+    /// A file is there but can't be read as UTF-8 text
+    /// ([`TextRead::Unreadable`]). Holds the note that names the file and the
+    /// reason. The installer never writes, removes or backs up such a file.
+    Unreadable(String),
 }
 
 /// Strip `//` line comments and `/* */` block comments from JSONC, preserving
@@ -381,12 +386,14 @@ pub fn parse_json_object(text: &str) -> Option<Map<String, Value>> {
 }
 
 /// Read an agent config file on a WRITE path, distinguishing missing / parsed /
-/// unparseable.
+/// unparseable / unreadable.
 ///
 /// Tolerates JSONC (comments + trailing commas). A present-but-unparseable file
 /// is backed up to `<path>.backup` and reported as [`ConfigRead::Unparseable`]
 /// WITHOUT being modified, so the caller can skip writing instead of clobbering
-/// the user's config.
+/// the user's config. Only a path with nothing at it is
+/// [`ConfigRead::Missing`]: a file that can't be read as UTF-8 text is
+/// [`ConfigRead::Unreadable`], and is not backed up.
 pub fn read_config_file(path: &Path) -> ConfigRead {
     let read = read_config(path);
     if matches!(read, ConfigRead::Unparseable) {
@@ -407,18 +414,37 @@ pub fn read_config_file(path: &Path) -> ConfigRead {
 pub fn read_json_file(path: &Path) -> Map<String, Value> {
     match read_config(path) {
         ConfigRead::Parsed(map) => map,
-        ConfigRead::Missing | ConfigRead::Unparseable => Map::new(),
+        ConfigRead::Missing | ConfigRead::Unparseable | ConfigRead::Unreadable(_) => Map::new(),
     }
 }
 
 fn read_config(path: &Path) -> ConfigRead {
-    let Ok(text) = fs::read_to_string(path) else {
-        return ConfigRead::Missing;
+    let text = match read_text_file(path) {
+        TextRead::Text(text) => text,
+        TextRead::Missing => return ConfigRead::Missing,
+        TextRead::Unreadable(note) => return ConfigRead::Unreadable(note),
     };
     match parse_json_object(&text) {
         Some(map) => ConfigRead::Parsed(map),
         None => ConfigRead::Unparseable,
     }
+}
+
+/// Remove `mcpServers.codegraph` from the JSON config at `path` and write the
+/// rest back, for an uninstall. `NotFound` when the file is missing, doesn't
+/// parse or holds no such entry; `Skipped`, with the note, when it can't be
+/// read as UTF-8 text, and the file is left as it is.
+pub fn remove_codegraph_from_config_file(path: &Path) -> (FileAction, Option<String>) {
+    let mut config = match read_config(path) {
+        ConfigRead::Parsed(config) => config,
+        ConfigRead::Unreadable(note) => return (FileAction::Skipped, Some(note)),
+        ConfigRead::Missing | ConfigRead::Unparseable => return (FileAction::NotFound, None),
+    };
+    if !remove_codegraph_from_mcp_servers(&mut config) {
+        return (FileAction::NotFound, None);
+    }
+    let _ = write_json_file(path, &config);
+    (FileAction::Removed, None)
 }
 
 /// Copy a config about to be replaced to `<path>.backup` when it does not
@@ -471,6 +497,16 @@ pub fn read_text_file(path: &Path) -> TextRead {
     }
 }
 
+/// The note for a file the installer leaves as it is because it can't be
+/// read as UTF-8 text ([`TextRead::Unreadable`]); `None` when nothing is at
+/// the path or the file reads.
+pub fn unreadable_note(path: &Path) -> Option<String> {
+    match read_text_file(path) {
+        TextRead::Unreadable(note) => Some(note),
+        TextRead::Missing | TextRead::Text(_) => None,
+    }
+}
+
 /// Write a file atomically: write to `<path>.tmp.<pid>`, then rename.
 /// Ports `atomicWriteFileSync` (shared.ts:80).
 pub fn atomic_write_file(path: &Path, content: &str) -> std::io::Result<()> {
@@ -493,8 +529,12 @@ pub fn atomic_write_file(path: &Path, content: &str) -> std::io::Result<()> {
 /// (shared.ts:99) — `JSON.stringify(data, null, 2) + '\n'`.
 ///
 /// The one place a target replaces a JSON config, so it is also where an
-/// unparseable one is preserved (upstream #1870).
+/// unparseable one is preserved (upstream #1870). A file that can't be read as
+/// UTF-8 text is neither replaced nor backed up: the write fails with its note.
 pub fn write_json_file(path: &Path, data: &Map<String, Value>) -> std::io::Result<()> {
+    if let Some(note) = unreadable_note(path) {
+        return Err(std::io::Error::other(note));
+    }
     backup_unparseable_config(path);
     let mut content = to_upstream_json(&Value::Object(data.clone()));
     content.push('\n');

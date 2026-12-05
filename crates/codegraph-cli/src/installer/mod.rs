@@ -184,8 +184,9 @@ fn run_install_with_ctx(ctx: InstallContext, args: InstallArgs) -> Result<()> {
 /// The files holding `target`'s MCP entry that its install left unchanged:
 /// a JSON config that doesn't parse, a Codex or Hermes config whose shape
 /// can't take the entry, a config that can't be read as UTF-8 text. The
-/// target's instructions file is the one other file an install leaves
-/// unchanged that way, and the MCP server is added without it.
+/// target's instructions file and its other configs (Claude Code's
+/// `settings.json`) are the other files an install leaves unchanged that way,
+/// and the MCP server is added without them.
 fn skipped_mcp_configs(
     target: &dyn AgentTarget,
     ctx: &InstallContext,
@@ -193,11 +194,14 @@ fn skipped_mcp_configs(
     result: &WriteResult,
 ) -> Vec<PathBuf> {
     let instructions = target.managed_instructions_path(ctx, location);
+    let others = target.other_config_paths(ctx, location);
     result
         .files
         .iter()
         .filter(|file| {
-            file.action == FileAction::Skipped && instructions.as_ref() != Some(&file.path)
+            file.action == FileAction::Skipped
+                && instructions.as_ref() != Some(&file.path)
+                && !others.contains(&file.path)
         })
         .map(|file| file.path.clone())
         .collect()

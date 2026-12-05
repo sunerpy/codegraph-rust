@@ -11,7 +11,7 @@ use serde_json::{Map, json};
 
 use super::super::shared::{
     self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, mcp_server_config,
-    read_config_file, read_json_file, remove_codegraph_from_mcp_servers, to_upstream_json,
+    read_config_file, read_json_file, remove_codegraph_from_config_file, to_upstream_json,
     upsert_instructions_entry, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
@@ -65,39 +65,27 @@ impl AgentTarget for GeminiTarget {
 
     // Ports geminiTarget.install (gemini.ts:84).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
-        let mcp = write_mcp_entry(ctx, loc);
+        let (mcp, mcp_note) = write_mcp_entry(ctx, loc);
         let (instructions, note) = upsert_instructions_entry(
             &instructions_path(ctx, loc),
             self.managed_instructions_block(),
         );
         WriteResult {
             files: vec![mcp, instructions],
-            notes: note.into_iter().collect(),
+            notes: mcp_note.into_iter().chain(note).collect(),
         }
     }
 
     // Ports geminiTarget.uninstall (gemini.ts:96).
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
-        let mut files = Vec::new();
         let file = settings_json_path(ctx, loc);
-        let mut config = read_json_file(&file);
-        if remove_codegraph_from_mcp_servers(&mut config) {
-            let _ = write_json_file(&file, &config);
-            files.push(FileWrite {
-                path: file,
-                action: FileAction::Removed,
-            });
-        } else {
-            files.push(FileWrite {
-                path: file,
-                action: FileAction::NotFound,
-            });
-        }
+        let (action, mcp_note) = remove_codegraph_from_config_file(&file);
+        let mut files = vec![FileWrite { path: file, action }];
         let (instructions, note) = remove_instructions_entry(ctx, loc);
         files.push(instructions);
         WriteResult {
             files,
-            notes: note.into_iter().collect(),
+            notes: mcp_note.into_iter().chain(note).collect(),
         }
     }
 
@@ -121,14 +109,22 @@ impl AgentTarget for GeminiTarget {
     }
 }
 
-// Ports writeMcpEntry (gemini.ts:131).
-fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+// Ports writeMcpEntry (gemini.ts:131), with the note for a config that can't
+// be read as UTF-8 text.
+fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = settings_json_path(ctx, loc);
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let after = mcp_server_config();
-    match read_config_file(&file) {
+    let write = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
         ConfigRead::Unparseable => FileWrite {
             path: file,
             action: FileAction::Skipped,
@@ -147,7 +143,8 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
                 .unwrap_or(FileAction::Skipped);
             FileWrite { path: file, action }
         }
-    }
+    };
+    (write, None)
 }
 
 // Ports removeInstructionsEntry (gemini.ts:156).
@@ -327,8 +324,9 @@ mod tests {
         let corrupt = "{ this is not json";
         fs::write(&settings, corrupt).unwrap();
 
-        let entry = write_mcp_entry(&fx.ctx, Location::Global);
+        let (entry, note) = write_mcp_entry(&fx.ctx, Location::Global);
         assert_eq!(entry.action, FileAction::Skipped);
+        assert_eq!(note, None, "an unparseable config has no note of its own");
         assert_eq!(fs::read_to_string(&settings).unwrap(), corrupt);
     }
 

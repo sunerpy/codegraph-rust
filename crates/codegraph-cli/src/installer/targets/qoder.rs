@@ -37,7 +37,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     ConfigRead, mcp_server_config, read_config_file, read_json_file,
-    remove_codegraph_from_mcp_servers, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    remove_codegraph_from_config_file, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -190,14 +190,14 @@ impl AgentTarget for QoderTarget {
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         match loc {
             Location::Global => match qoder_global_mcp_json(ctx) {
-                Some(file) => WriteResult {
-                    files: vec![write_mcp_entry(ctx, loc, &file)],
-                    notes: vec![
+                Some(file) => WriteResult::for_file(
+                    write_mcp_entry(ctx, loc, &file),
+                    vec![
                         "Qoder global entry is read-only off the existing index (no live watch); the agent passes the project path per call.".to_string(),
                         "For live auto-update run `codegraph init --target=qoder` inside each project.".to_string(),
                         "Restart Qoder for MCP changes to take effect.".to_string(),
                     ],
-                },
+                ),
                 None => WriteResult {
                     files: vec![FileWrite {
                         path: qoder_global_pattern_path(ctx),
@@ -210,16 +210,16 @@ impl AgentTarget for QoderTarget {
             },
             Location::Local => {
                 let file = qoder_local_mcp_json(ctx);
-                WriteResult {
-                    files: vec![write_mcp_entry(ctx, loc, &file)],
-                    notes: vec![
+                WriteResult::for_file(
+                    write_mcp_entry(ctx, loc, &file),
+                    vec![
                         format!(
                             "CodeGraph MCP configured for project {}.",
                             ctx.cwd.display()
                         ),
                         "Restart Qoder for MCP changes to take effect.".to_string(),
                     ],
-                }
+                )
             }
         }
     }
@@ -241,16 +241,10 @@ impl AgentTarget for QoderTarget {
                 };
             }
         };
-        let mut config = read_json_file(&file);
-        let action = if remove_codegraph_from_mcp_servers(&mut config) {
-            let _ = write_json_file(&file, &config);
-            FileAction::Removed
-        } else {
-            FileAction::NotFound
-        };
+        let (action, note) = remove_codegraph_from_config_file(&file);
         WriteResult {
             files: vec![FileWrite { path: file, action }],
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -292,12 +286,24 @@ impl AgentTarget for QoderTarget {
 // Upsert the codegraph entry into the resolved file. ALWAYS `create_dir_all`s the
 // parent first (mirror kiro.rs / trae.rs) — the SharedClientCache / `.qoder` dir
 // is not guaranteed to pre-exist on the LOCAL path.
-fn write_mcp_entry(ctx: &InstallContext, loc: Location, file: &std::path::Path) -> FileWrite {
+// The note is for a config that can't be read as UTF-8 text.
+fn write_mcp_entry(
+    ctx: &InstallContext,
+    loc: Location,
+    file: &std::path::Path,
+) -> (FileWrite, Option<String>) {
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
     let after = build_qoder_mcp_config(ctx, loc);
-    match read_config_file(file) {
+    let write = match read_config_file(file) {
+        ConfigRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file.to_path_buf(),
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
         ConfigRead::Unparseable => FileWrite {
             path: file.to_path_buf(),
             action: FileAction::Skipped,
@@ -319,7 +325,8 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location, file: &std::path::Path) 
                 action,
             }
         }
-    }
+    };
+    (write, None)
 }
 
 pub static QODER_TARGET: QoderTarget = QoderTarget;
@@ -786,8 +793,9 @@ mod tests {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         let corrupt = "{ not json";
         fs::write(&file, corrupt).unwrap();
-        let entry = write_mcp_entry(&ctx, Location::Local, &file);
+        let (entry, note) = write_mcp_entry(&ctx, Location::Local, &file);
         assert_eq!(entry.action, FileAction::Skipped);
+        assert_eq!(note, None, "an unparseable config has no note of its own");
         assert_eq!(fs::read_to_string(&file).unwrap(), corrupt);
         let _ = fs::remove_dir_all(base);
     }

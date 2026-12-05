@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, mcp_server_config,
-    read_config_file, read_json_file, remove_codegraph_from_mcp_servers, strip_marked_sections,
+    read_config_file, read_json_file, remove_codegraph_from_config_file, strip_marked_sections,
     to_upstream_json, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
@@ -82,42 +82,33 @@ impl AgentTarget for CursorTarget {
 
     // Ports cursorTarget.install (cursor.ts:108).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
-        let mut files = vec![write_mcp_entry(ctx, loc)];
+        let (mcp, note) = write_mcp_entry(ctx, loc);
+        let mut files = vec![mcp];
         if loc == Location::Local {
             let cleanup = remove_rules_entry(ctx);
             if cleanup.action == FileAction::Removed {
                 files.push(cleanup);
             }
         }
-        WriteResult {
-            files,
-            notes: vec!["Restart Cursor for MCP changes to take effect.".to_string()],
-        }
+        let mut notes: Vec<String> = note.into_iter().collect();
+        notes.push("Restart Cursor for MCP changes to take effect.".to_string());
+        WriteResult { files, notes }
     }
 
     // Ports cursorTarget.uninstall (cursor.ts:128).
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
-        let mut files = Vec::new();
         let mcp_path = mcp_json_path(ctx, loc);
-        let mut config = read_json_file(&mcp_path);
-        if remove_codegraph_from_mcp_servers(&mut config) {
-            let _ = write_json_file(&mcp_path, &config);
-            files.push(FileWrite {
-                path: mcp_path,
-                action: FileAction::Removed,
-            });
-        } else {
-            files.push(FileWrite {
-                path: mcp_path,
-                action: FileAction::NotFound,
-            });
-        }
+        let (action, note) = remove_codegraph_from_config_file(&mcp_path);
+        let mut files = vec![FileWrite {
+            path: mcp_path,
+            action,
+        }];
         if loc == Location::Local {
             files.push(remove_rules_entry(ctx));
         }
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -142,11 +133,19 @@ impl AgentTarget for CursorTarget {
     }
 }
 
-// Ports writeMcpEntry (cursor.ts:177).
-fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+// Ports writeMcpEntry (cursor.ts:177), with the note for a config that can't
+// be read as UTF-8 text.
+fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = mcp_json_path(ctx, loc);
     let after = build_cursor_mcp_config(ctx, loc);
-    match read_config_file(&file) {
+    let write = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
         ConfigRead::Unparseable => FileWrite {
             path: file,
             action: FileAction::Skipped,
@@ -165,7 +164,8 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
                 .unwrap_or(FileAction::Skipped);
             FileWrite { path: file, action }
         }
-    }
+    };
+    (write, None)
 }
 
 // Ports removeRulesEntry (cursor.ts:208).
@@ -371,8 +371,9 @@ mod tests {
         fs::create_dir_all(mcp.parent().unwrap()).unwrap();
         let corrupt = "{ not json";
         fs::write(&mcp, corrupt).unwrap();
-        let entry = write_mcp_entry(&fx.ctx, Location::Local);
+        let (entry, note) = write_mcp_entry(&fx.ctx, Location::Local);
         assert_eq!(entry.action, FileAction::Skipped);
+        assert_eq!(note, None, "an unparseable config has no note of its own");
         assert_eq!(fs::read_to_string(&mcp).unwrap(), corrupt);
     }
 

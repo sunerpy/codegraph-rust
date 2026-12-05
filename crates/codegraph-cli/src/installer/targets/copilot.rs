@@ -35,7 +35,7 @@ use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     ConfigRead, mcp_server_config, read_config_file, read_json_file, remove_nested_key_jsonc,
-    to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    to_upstream_json, unreadable_note, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -122,12 +122,20 @@ fn detect_at(file: &Path, marker_dir: &Path, wrapper: &str) -> DetectionResult {
 }
 
 /// JSONC-surgical upsert of `<wrapper>.codegraph = entry`, creating the parent
-/// directory and the file when absent.
-fn write_entry(file: &Path, wrapper: &str, entry: &Value) -> FileWrite {
+/// directory and the file when absent; with the note for a config that can't
+/// be read as UTF-8 text, which is left as it is.
+fn write_entry(file: &Path, wrapper: &str, entry: &Value) -> (FileWrite, Option<String>) {
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    match read_config_file(file) {
+    let write = match read_config_file(file) {
+        ConfigRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file.to_path_buf(),
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
         ConfigRead::Unparseable => FileWrite {
             path: file.to_path_buf(),
             action: FileAction::Skipped,
@@ -151,16 +159,21 @@ fn write_entry(file: &Path, wrapper: &str, entry: &Value) -> FileWrite {
                 action,
             }
         }
-    }
+    };
+    (write, None)
 }
 
-fn remove_entry(file: &Path, wrapper: &str) -> FileWrite {
+/// Remove `<wrapper>.codegraph`, leaving a config that can't be read as UTF-8
+/// text as it is, with the note.
+fn remove_entry(file: &Path, wrapper: &str) -> (FileWrite, Option<String>) {
+    let path = file.to_path_buf();
+    if let Some(note) = unreadable_note(file) {
+        let action = FileAction::Skipped;
+        return (FileWrite { path, action }, Some(note));
+    }
     let action =
         remove_nested_key_jsonc(file, wrapper, "codegraph").unwrap_or(FileAction::NotFound);
-    FileWrite {
-        path: file.to_path_buf(),
-        action,
-    }
+    (FileWrite { path, action }, None)
 }
 
 fn print_snippet(file: &Path, wrapper: &str, entry: &Value, why: Option<&str>) -> String {
@@ -202,32 +215,32 @@ impl AgentTarget for VsCodeTarget {
 
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         match loc {
-            Location::Global => WriteResult {
-                files: vec![write_entry(
+            Location::Global => WriteResult::for_file(
+                write_entry(
                     &vscode_global_mcp_json(ctx),
                     "servers",
                     &mcp_server_config(),
-                )],
-                notes: vec![
+                ),
+                vec![
                     VSCODE_GLOBAL_WHY.to_string(),
                     VSCODE_GLOBAL_HOWTO.to_string(),
                     "Reload VS Code for MCP changes to take effect.".to_string(),
                 ],
-            },
-            Location::Local => WriteResult {
-                files: vec![write_entry(
+            ),
+            Location::Local => WriteResult::for_file(
+                write_entry(
                     &vscode_local_mcp_json(ctx),
                     "servers",
                     &entry_with_project_path(ctx),
-                )],
-                notes: vec![
+                ),
+                vec![
                     format!(
                         "CodeGraph MCP configured for project {}.",
                         ctx.cwd.display()
                     ),
                     "Reload VS Code for MCP changes to take effect.".to_string(),
                 ],
-            },
+            ),
         }
     }
 
@@ -236,10 +249,7 @@ impl AgentTarget for VsCodeTarget {
             Location::Global => vscode_global_mcp_json(ctx),
             Location::Local => vscode_local_mcp_json(ctx),
         };
-        WriteResult {
-            files: vec![remove_entry(&file, "servers")],
-            notes: Vec::new(),
-        }
+        WriteResult::for_file(remove_entry(&file, "servers"), Vec::new())
     }
 
     fn print_config(&self, ctx: &InstallContext, loc: Location) -> String {
@@ -295,27 +305,27 @@ impl AgentTarget for CopilotCliTarget {
         if loc != Location::Global {
             return unsupported_local(self.display_name());
         }
-        WriteResult {
-            files: vec![write_entry(
+        WriteResult::for_file(
+            write_entry(
                 &copilot_cli_mcp_json(ctx),
                 "mcpServers",
                 &copilot_cli_entry(),
-            )],
-            notes: vec![
+            ),
+            vec![
                 "GitHub Copilot CLI supports GLOBAL config only.".to_string(),
                 "The entry sets \"tools\": [\"*\"] — without it the CLI registers the server but exposes no tools.".to_string(),
             ],
-        }
+        )
     }
 
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
         if loc != Location::Global {
             return unsupported_local(self.display_name());
         }
-        WriteResult {
-            files: vec![remove_entry(&copilot_cli_mcp_json(ctx), "mcpServers")],
-            notes: Vec::new(),
-        }
+        WriteResult::for_file(
+            remove_entry(&copilot_cli_mcp_json(ctx), "mcpServers"),
+            Vec::new(),
+        )
     }
 
     fn print_config(&self, ctx: &InstallContext, _loc: Location) -> String {
@@ -361,27 +371,23 @@ impl AgentTarget for JetBrainsTarget {
         if loc != Location::Global {
             return unsupported_local(self.display_name());
         }
-        WriteResult {
-            files: vec![write_entry(
-                &jetbrains_mcp_json(ctx),
-                "servers",
-                &mcp_server_config(),
-            )],
-            notes: vec![
+        WriteResult::for_file(
+            write_entry(&jetbrains_mcp_json(ctx), "servers", &mcp_server_config()),
+            vec![
                 "JetBrains Copilot MCP config is GLOBAL only.".to_string(),
                 "Restart the IDE for MCP changes to take effect.".to_string(),
             ],
-        }
+        )
     }
 
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
         if loc != Location::Global {
             return unsupported_local(self.display_name());
         }
-        WriteResult {
-            files: vec![remove_entry(&jetbrains_mcp_json(ctx), "servers")],
-            notes: Vec::new(),
-        }
+        WriteResult::for_file(
+            remove_entry(&jetbrains_mcp_json(ctx), "servers"),
+            Vec::new(),
+        )
     }
 
     fn print_config(&self, ctx: &InstallContext, _loc: Location) -> String {

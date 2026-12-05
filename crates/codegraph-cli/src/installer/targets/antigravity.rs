@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    ConfigRead, read_config_file, read_json_file, remove_codegraph_from_mcp_servers,
-    to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    ConfigRead, read_config_file, read_json_file, remove_codegraph_from_config_file,
+    remove_codegraph_from_mcp_servers, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -118,14 +118,14 @@ impl AgentTarget for AntigravityTarget {
                 ],
             };
         }
-        let mut files = vec![write_mcp_entry(ctx)];
+        let (mcp, note) = write_mcp_entry(ctx);
+        let mut files = vec![mcp];
         if let Some(cleanup) = cleanup_legacy_entry(ctx) {
             files.push(cleanup);
         }
-        WriteResult {
-            files,
-            notes: vec!["Restart Antigravity for MCP changes to take effect.".to_string()],
-        }
+        let mut notes: Vec<String> = note.into_iter().collect();
+        notes.push("Restart Antigravity for MCP changes to take effect.".to_string());
+        WriteResult { files, notes }
     }
 
     // Ports antigravityTarget.uninstall (antigravity.ts:195).
@@ -135,7 +135,8 @@ impl AgentTarget for AntigravityTarget {
         }
         let mut files = Vec::new();
         let preferred = preferred_mcp_config_path(ctx);
-        files.push(remove_codegraph_from_file(&preferred));
+        let (preferred_result, note) = remove_codegraph_from_file(&preferred);
+        files.push(preferred_result);
 
         let other = if preferred == unified_mcp_config_path(ctx) {
             legacy_mcp_config_path(ctx)
@@ -143,14 +144,16 @@ impl AgentTarget for AntigravityTarget {
             unified_mcp_config_path(ctx)
         };
         if preferred != other {
-            let other_result = remove_codegraph_from_file(&other);
+            // The other location is reported only when CodeGraph was removed
+            // from it.
+            let (other_result, _) = remove_codegraph_from_file(&other);
             if other_result.action == FileAction::Removed {
                 files.push(other_result);
             }
         }
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -183,14 +186,22 @@ impl AgentTarget for AntigravityTarget {
     }
 }
 
-// Ports writeMcpEntry (antigravity.ts:234).
-fn write_mcp_entry(ctx: &InstallContext) -> FileWrite {
+// Ports writeMcpEntry (antigravity.ts:234), with the note for a config that
+// can't be read as UTF-8 text.
+fn write_mcp_entry(ctx: &InstallContext) -> (FileWrite, Option<String>) {
     let file = preferred_mcp_config_path(ctx);
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
     let after = build_antigravity_entry();
-    match read_config_file(&file) {
+    let write = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
         ConfigRead::Unparseable => FileWrite {
             path: file,
             action: FileAction::Skipped,
@@ -209,7 +220,8 @@ fn write_mcp_entry(ctx: &InstallContext) -> FileWrite {
                 .unwrap_or(FileAction::Skipped);
             FileWrite { path: file, action }
         }
-    }
+    };
+    (write, None)
 }
 
 // Ports cleanupLegacyEntry (antigravity.ts:261).
@@ -232,31 +244,15 @@ fn cleanup_legacy_entry(ctx: &InstallContext) -> Option<FileWrite> {
 }
 
 // Ports removeCodegraphFromFile (antigravity.ts:275): leaves an emptied `{}` in
-// place (Antigravity manages the file; a stray empty file is less surprising).
-fn remove_codegraph_from_file(file: &Path) -> FileWrite {
-    if !file.exists() {
-        return FileWrite {
-            path: file.to_path_buf(),
-            action: FileAction::NotFound,
-        };
-    }
-    let mut config = read_json_file(file);
-    if config
-        .get("mcpServers")
-        .and_then(|s| s.get("codegraph"))
-        .is_none()
-    {
-        return FileWrite {
-            path: file.to_path_buf(),
-            action: FileAction::NotFound,
-        };
-    }
-    remove_codegraph_from_mcp_servers(&mut config);
-    let _ = write_json_file(file, &config);
-    FileWrite {
+// place (Antigravity manages the file; a stray empty file is less surprising),
+// and a file it can't read as UTF-8 text as it is, with the note.
+fn remove_codegraph_from_file(file: &Path) -> (FileWrite, Option<String>) {
+    let (action, note) = remove_codegraph_from_config_file(file);
+    let file = FileWrite {
         path: file.to_path_buf(),
-        action: FileAction::Removed,
-    }
+        action,
+    };
+    (file, note)
 }
 
 pub static ANTIGRAVITY_TARGET: AntigravityTarget = AntigravityTarget;
@@ -423,8 +419,9 @@ mod tests {
         let corrupt = "{ not json at all";
         fs::write(&legacy, corrupt).unwrap();
 
-        let entry = write_mcp_entry(&fx.ctx);
+        let (entry, note) = write_mcp_entry(&fx.ctx);
         assert_eq!(entry.action, FileAction::Skipped);
+        assert_eq!(note, None, "an unparseable config has no note of its own");
         assert_eq!(fs::read_to_string(&legacy).unwrap(), corrupt);
     }
 
@@ -466,8 +463,9 @@ mod tests {
             "{\n  \"mcpServers\": { \"other\": { \"command\": \"foo\" } }\n}\n",
         )
         .unwrap();
-        let result = remove_codegraph_from_file(&legacy);
+        let (result, note) = remove_codegraph_from_file(&legacy);
         assert_eq!(result.action, FileAction::NotFound);
+        assert_eq!(note, None);
     }
 
     #[test]
