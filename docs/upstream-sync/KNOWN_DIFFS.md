@@ -1675,11 +1675,16 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   `targets/hermes.ts`) with `readFileSync(path, 'utf-8')`, which decodes bytes
   that aren't UTF-8 as U+FFFD, and an install that edits the file writes the
   decoded text back; its Hermes target reads a file it can't open as empty.
-  The port creates such a file only when nothing is at its path. A file in
-  another encoding, or one it can't open, is reported `Skipped (left
+  Its JSON configs are read the same way (`readJsonFile`, `targets/shared.ts`):
+  a Latin-1 `~/.claude.json` is written back with U+FFFD for each such byte,
+  and one it can't open reads as `{}` and is replaced, after
+  `backupUnparseableJson` warns that it will make a backup it then fails to
+  make. The port creates such a file only when nothing is at its path. A file
+  in another encoding, or one it can't open, is reported `Skipped (left
   unchanged)` with a note that names the file and the reason, and install,
-  the `skill update` refresh and uninstall neither write nor delete it
-  (`read_text_file`, `shared.rs`; the
+  the `skill update` refresh and uninstall neither write nor delete it; a JSON
+  config is not backed up either (`read_text_file` and `read_config`,
+  `shared.rs`; the
   [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
 - **A byte-order mark before the first line.** colby's TOML statement scan
   (`scanTomlStatements`, `targets/toml.ts`) and Hermes's line reader

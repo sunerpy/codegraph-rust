@@ -334,19 +334,23 @@ codegraph's own entry and leaves other MCP servers intact.
 
 **Files install can't read, and the summary.** Install and the `skill update`
 refresh create an instructions file (below), Codex's `config.toml` or Hermes's
-`config.yaml` only when nothing is at its path. Such a file that is there but
-can't be read as UTF-8 text, for example one saved as Latin-1 or UTF-16 or one
-the user has no permission to read, is neither written nor deleted by them or
-by uninstall: it is reported as `Skipped (left unchanged)` with a note that
-names the file and the reason. The sweeps of a stale Cursor rules file and of
-opencode's legacy Windows folder leave such a file alone without a note.
-Install's closing `Done! Restart your agent to use CodeGraph: …` line lists only
-the agents CodeGraph's MCP server was added for. An agent whose MCP config was
-left unchanged, because a JSON config doesn't parse, a Codex or Hermes config
-has a shape that can't take the entry, or the config can't be read, is named on
-a line of its own with that file, and the line says to fix the file and run
-`codegraph install` again. The command still exits 0. An instructions file left
-unchanged does not take an agent off the `Done!` line.
+`config.yaml` only when nothing is at its path, and install does the same with
+a JSON config: an agent's MCP config, or Claude Code's `settings.json`. Such a
+file that is there but can't be read as UTF-8 text, for example one saved as
+Latin-1 or UTF-16 or one the user has no permission to read, is neither
+written, deleted nor backed up by them or by uninstall: it is reported as
+`Skipped (left unchanged)` with a note that names the file and the reason. The
+sweeps of files an older release wrote elsewhere (a stale Cursor rules file,
+opencode's legacy Windows folder, Claude Code's project-root `.claude.json`,
+Antigravity's config at its other location) leave such a file alone without a
+note. Install's closing `Done! Restart your agent to use CodeGraph: …` line
+lists only the agents CodeGraph's MCP server was added for. An agent whose MCP
+config was left unchanged, because a JSON config doesn't parse, a Codex or
+Hermes config has a shape that can't take the entry, or the config can't be
+read, is named on a line of its own with that file, and the line says to fix
+the file and run `codegraph install` again. The command still exits 0. An
+instructions file or Claude Code's `settings.json` left unchanged does not take
+an agent off the `Done!` line.
 
 **Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
 opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in
