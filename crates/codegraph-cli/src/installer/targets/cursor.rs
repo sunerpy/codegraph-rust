@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, mcp_server_config,
-    read_config_file, read_json_file, remove_codegraph_from_mcp_servers, to_upstream_json,
-    upsert_nested_key_jsonc, write_json_file,
+    read_config_file, read_json_file, remove_codegraph_from_mcp_servers, strip_marked_sections,
+    to_upstream_json, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -185,24 +185,20 @@ fn remove_rules_entry(ctx: &InstallContext) -> FileWrite {
     };
     let our_frontmatter = MDC_FRONTMATTER.trim();
 
-    if let (Some(start_idx), Some(end_idx)) = (
-        content.find(CODEGRAPH_SECTION_START),
-        content.find(CODEGRAPH_SECTION_END),
-    ) && end_idx > start_idx
+    // Our marked section is present: strip it, then decide what is left. Only
+    // well-formed sections are stripped, so a stray marker never takes the
+    // user's rules with it.
+    if let Some(remainder) =
+        strip_marked_sections(&content, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END)
     {
-        let before = content[..start_idx].trim_end();
-        let after = content[end_idx + CODEGRAPH_SECTION_END.len()..].trim_start();
-        let sep = if !before.is_empty() && !after.is_empty() {
-            "\n\n"
-        } else {
-            ""
-        };
-        let remainder = format!("{before}{sep}{after}");
-        let remainder = remainder.trim();
-        if remainder.is_empty() || remainder == our_frontmatter {
+        let rest = remainder
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&remainder)
+            .trim();
+        if rest.is_empty() || rest == our_frontmatter {
             let _ = fs::remove_file(&file);
         } else {
-            let _ = super::super::shared::atomic_write_file(&file, &format!("{remainder}\n"));
+            let _ = super::super::shared::atomic_write_file(&file, &remainder);
         }
         return FileWrite {
             path: file,

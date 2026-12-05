@@ -677,8 +677,190 @@ pub fn remove_three_level_key_jsonc(
     Ok(FileAction::Removed)
 }
 
-/// Replace or append a marker-delimited section. Ports
-/// `replaceOrAppendMarkedSection` (shared.ts:141).
+/// One well-formed marker section: `start` is the start marker's byte offset,
+/// `end` is just past the end marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MarkedSection {
+    start: usize,
+    end: usize,
+}
+
+/// True when the marker at `at` is alone on its line: only spaces or tabs
+/// before it (and a byte-order mark at the start of the file), only spaces,
+/// tabs or the `\r` of a CRLF after it. Every section codegraph has written
+/// puts its markers on lines of their own, so a marker the user quotes inside
+/// a sentence is their text, not a section edge.
+fn marker_on_own_line(content: &str, at: usize, len: usize) -> bool {
+    let line_start = content[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let mut before = &content[line_start..at];
+    if line_start == 0 {
+        before = before.strip_prefix('\u{feff}').unwrap_or(before);
+    }
+    let after_start = at + len;
+    let line_end = content[after_start..]
+        .find('\n')
+        .map_or(content.len(), |newline| after_start + newline);
+    before.chars().all(|c| matches!(c, ' ' | '\t'))
+        && content[after_start..line_end]
+            .chars()
+            .all(|c| matches!(c, ' ' | '\t' | '\r'))
+}
+
+/// Every well-formed marker section in `content`, in file order. Each end
+/// marker closes the nearest start marker before it, so a section never holds
+/// another start marker. A start marker left without its end (half of a
+/// section deleted by hand) and an end marker without its start are plain
+/// text: neither can stretch a section over the user's own content. Ports
+/// `findMarkedSections` (upstream #2765).
+fn find_marked_sections(content: &str, start_marker: &str, end_marker: &str) -> Vec<MarkedSection> {
+    let mut marks: Vec<(usize, bool)> = Vec::new();
+    for (marker, is_start) in [(start_marker, true), (end_marker, false)] {
+        marks.extend(
+            content
+                .match_indices(marker)
+                .filter(|(at, _)| marker_on_own_line(content, *at, marker.len()))
+                .map(|(at, _)| (at, is_start)),
+        );
+    }
+    marks.sort_unstable();
+
+    let mut sections = Vec::new();
+    let mut open = None;
+    for (at, is_start) in marks {
+        if is_start {
+            open = Some(at);
+        } else if let Some(start) = open.take() {
+            sections.push(MarkedSection {
+                start,
+                end: at + end_marker.len(),
+            });
+        }
+    }
+    sections
+}
+
+/// The line break `text` uses (its first one); `\n` when it has none.
+fn line_break_of(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(newline) if newline > 0 && text.as_bytes()[newline - 1] == b'\r' => "\r\n",
+        _ => "\n",
+    }
+}
+
+fn with_line_breaks(text: &str, eol: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', eol)
+}
+
+/// True when `text` holds nothing but whitespace (and a byte-order mark).
+fn is_blank(text: &str) -> bool {
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .trim()
+        .is_empty()
+}
+
+const SECTION_EDGE_WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+
+/// `content` without the given sections. Only the whitespace touching a
+/// removed section changes: the text on either side is rejoined with one
+/// blank line, or with nothing at the start or end of the file.
+fn drop_marked_sections(content: &str, sections: &[MarkedSection], eol: &str) -> String {
+    let mut out = content[..sections[0].start].to_string();
+    for (index, section) in sections.iter().enumerate() {
+        let next_start = sections
+            .get(index + 1)
+            .map_or(content.len(), |next| next.start);
+        let left = out.trim_end_matches(SECTION_EDGE_WHITESPACE);
+        let right = content[section.end..next_start].trim_start_matches(SECTION_EDGE_WHITESPACE);
+        out = if right.is_empty() {
+            if is_blank(left) {
+                left.to_string()
+            } else {
+                format!("{left}{eol}")
+            }
+        } else if is_blank(left) {
+            format!("{left}{right}")
+        } else {
+            format!("{left}{eol}{eol}{right}")
+        };
+    }
+    out
+}
+
+/// The line breaks that put one blank line between `content` and a section
+/// appended after it: none after a blank line, one after a final line break,
+/// two otherwise. Spaces, tabs and `\r` after the last line break do not
+/// count.
+fn append_separator(content: &str, eol: &str) -> String {
+    let Some(last_newline) = content.rfind('\n') else {
+        return eol.repeat(2);
+    };
+    if !content[last_newline + 1..]
+        .chars()
+        .all(|c| matches!(c, ' ' | '\t' | '\r'))
+    {
+        return eol.repeat(2);
+    }
+    let before = &content[..last_newline];
+    let before = before.strip_suffix('\r').unwrap_or(before);
+    if before.trim_end_matches([' ', '\t']).ends_with('\n') {
+        String::new()
+    } else {
+        eol.to_string()
+    }
+}
+
+/// What `content` becomes with `body` as its marker section. Only the bytes
+/// between the first section's markers change: everything outside them (the
+/// user's text, their line breaks, a missing final newline, a byte-order mark,
+/// a stray marker) is kept byte for byte, and the section is written with the
+/// line breaks it already had, so a CRLF file stays CRLF. Further sections are
+/// duplicates and are removed, keeping the text around them. With no section
+/// yet, `body` is appended after the existing bytes, which are left exactly
+/// as they were.
+fn with_marked_section(content: &str, body: &str, start_marker: &str, end_marker: &str) -> String {
+    let sections = find_marked_sections(content, start_marker, end_marker);
+    if let Some((first, duplicates)) = sections.split_first() {
+        let block = with_line_breaks(body, line_break_of(&content[first.start..first.end]));
+        let next = format!(
+            "{}{block}{}",
+            &content[..first.start],
+            &content[first.end..]
+        );
+        if duplicates.is_empty() {
+            return next;
+        }
+        // Offsets after the first section move by the rewritten block's size.
+        let moved = |offset: usize| offset - first.end + first.start + block.len();
+        let duplicates: Vec<MarkedSection> = duplicates
+            .iter()
+            .map(|section| MarkedSection {
+                start: moved(section.start),
+                end: moved(section.end),
+            })
+            .collect();
+        return drop_marked_sections(&next, &duplicates, line_break_of(content));
+    }
+
+    // No section yet: append one, separated by a blank line, in the file's own
+    // line breaks. Nothing already in the file is trimmed or rewritten.
+    let eol = line_break_of(content);
+    let block = with_line_breaks(body, eol);
+    if is_blank(content) {
+        let bom = if content.starts_with('\u{feff}') {
+            "\u{feff}"
+        } else {
+            ""
+        };
+        return format!("{bom}{block}{eol}");
+    }
+    format!("{content}{}{block}{eol}", append_separator(content, eol))
+}
+
+/// Replace or append a marker-delimited section, changing nothing outside it
+/// (see [`with_marked_section`]). Ports `replaceOrAppendMarkedSection`
+/// (shared.ts, upstream #2765). `Unchanged` when the file already holds
+/// exactly one section matching `body`.
 pub fn replace_or_append_marked_section(
     path: &Path,
     body: &str,
@@ -689,25 +871,12 @@ pub fn replace_or_append_marked_section(
         let _ = atomic_write_file(path, &format!("{body}\n"));
         return FileAction::Created;
     };
-
-    if let (Some(start_idx), Some(end_idx)) = (content.find(start_marker), content.find(end_marker))
-        && end_idx > start_idx
-    {
-        let block_end = end_idx + end_marker.len();
-        let existing_block = &content[start_idx..block_end];
-        if existing_block == body {
-            return FileAction::Unchanged;
-        }
-        let before = &content[..start_idx];
-        let after = &content[block_end..];
-        let _ = atomic_write_file(path, &format!("{before}{body}{after}"));
-        return FileAction::Updated;
+    let next = with_marked_section(&content, body, start_marker, end_marker);
+    if next == content {
+        return FileAction::Unchanged;
     }
-
-    let trimmed = content.trim_end();
-    let sep = if trimmed.is_empty() { "" } else { "\n\n" };
-    let _ = atomic_write_file(path, &format!("{trimmed}{sep}{body}\n"));
-    // The TS returns 'appended'; callers fold it into 'updated'.
+    let _ = atomic_write_file(path, &next);
+    // The TS returns 'appended' for a new section; callers fold it into 'updated'.
     FileAction::Updated
 }
 
@@ -716,21 +885,23 @@ pub fn instructions_entry_action(path: &Path) -> FileAction {
     let Ok(content) = fs::read_to_string(path) else {
         return FileAction::Created;
     };
-    if let (Some(start_idx), Some(end_idx)) = (
-        content.find(CODEGRAPH_SECTION_START),
-        content.find(CODEGRAPH_SECTION_END),
-    ) && end_idx > start_idx
-    {
-        let block_end = end_idx + CODEGRAPH_SECTION_END.len();
-        if &content[start_idx..block_end] == CODEGRAPH_INSTRUCTIONS_BLOCK {
-            return FileAction::Unchanged;
-        }
+    let next = with_marked_section(
+        &content,
+        CODEGRAPH_INSTRUCTIONS_BLOCK,
+        CODEGRAPH_SECTION_START,
+        CODEGRAPH_SECTION_END,
+    );
+    if next == content {
+        FileAction::Unchanged
+    } else {
+        FileAction::Updated
     }
-    FileAction::Updated
 }
 
 /// Upsert the CodeGraph instructions block. Ports `upsertInstructionsEntry`
 /// (shared.ts:185) — the `appended` action is folded into `Updated` there too.
+/// The one write behind install and the `skill update` refresh: it never
+/// changes a byte outside the section.
 pub fn upsert_instructions_entry(path: &Path) -> FileWrite {
     let action = replace_or_append_marked_section(
         path,
@@ -744,8 +915,22 @@ pub fn upsert_instructions_entry(path: &Path) -> FileWrite {
     }
 }
 
-/// Strip the marker block, deleting the file if it becomes empty. Ports
-/// `removeMarkedSection` (shared.ts:204).
+/// `content` with every well-formed marker section removed, or `None` when it
+/// has none. A stray start or end marker is left alone (see
+/// [`find_marked_sections`]), and only the whitespace touching a removed
+/// section changes. Shared by [`remove_marked_section`] and the Cursor
+/// rules-file cleanup. Ports `stripMarkedSections` (upstream #2765).
+pub fn strip_marked_sections(
+    content: &str,
+    start_marker: &str,
+    end_marker: &str,
+) -> Option<String> {
+    let sections = find_marked_sections(content, start_marker, end_marker);
+    (!sections.is_empty()).then(|| drop_marked_sections(content, &sections, line_break_of(content)))
+}
+
+/// Strip every well-formed marker section, deleting the file if nothing but
+/// whitespace is left. Ports `removeMarkedSection` (shared.ts:204).
 pub fn remove_marked_section(path: &Path, start_marker: &str, end_marker: &str) -> FileAction {
     if !path.exists() {
         return FileAction::Kept;
@@ -753,27 +938,13 @@ pub fn remove_marked_section(path: &Path, start_marker: &str, end_marker: &str) 
     let Ok(content) = fs::read_to_string(path) else {
         return FileAction::Kept;
     };
-    let (Some(start_idx), Some(end_idx)) = (content.find(start_marker), content.find(end_marker))
-    else {
+    let Some(rest) = strip_marked_sections(&content, start_marker, end_marker) else {
         return FileAction::NotFound;
     };
-    if end_idx <= start_idx {
-        return FileAction::NotFound;
-    }
-
-    let before = content[..start_idx].trim_end();
-    let after = content[end_idx + end_marker.len()..].trim_start();
-    let join_sep = if !before.is_empty() && !after.is_empty() {
-        "\n\n"
-    } else {
-        ""
-    };
-    let joined = format!("{before}{join_sep}{after}");
-
-    if joined.trim().is_empty() {
+    if is_blank(&rest) {
         let _ = fs::remove_file(path);
     } else {
-        let _ = atomic_write_file(path, &format!("{}\n", joined.trim()));
+        let _ = atomic_write_file(path, &rest);
     }
     FileAction::Removed
 }
