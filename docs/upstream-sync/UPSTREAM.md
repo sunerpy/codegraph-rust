@@ -331,24 +331,27 @@ there is no upstream fix to port.
 
 Both lookups now start from the declaration itself.
 `named_sibling_before_run` (`crates/codegraph-extract/src/walker.rs`) takes
-the declaration's previous named sibling, steps back over the zero-width named
-siblings that start at the declaration's byte, and returns the sibling before
-them; the decorators are read backwards from there with `prev_named_sibling`.
-A tree-sitter node keeps no link to its parent, so each `prev_named_sibling`
-call walks down from the root of the tree; a declaration makes one such call,
-plus one per zero-width sibling stepped over and one per decorator. The
-decorator kinds, the stop at the first sibling of another kind, the
-declaration's own children, the `modifiers` descent and the Dart wrappers are
-unchanged. It is on the branch and unreleased.
+the declaration's previous named sibling, and the decorators are read
+backwards from there with `prev_named_sibling`. A tree-sitter node keeps no
+link to its parent, so each `prev_named_sibling` call walks down from the root
+of the tree; a declaration makes one such call, plus one per decorator. Where
+error recovery left a zero-width node, as the declaration or as the named
+sibling right before it at the same byte, the helper scans the parent's named
+children as before: tree-sitter 0.27.1's `prev_named_sibling` can skip the
+named siblings before a zero-width node that ends a hidden node that is not
+empty (for the missing name in Dart's `void f(@A final) {}` it answers `None`,
+not the annotation). The decorator kinds, the stop at the first sibling of
+another kind, the declaration's own children, the `modifiers` descent and the
+Dart wrappers are unchanged. It is on the branch and unreleased.
 
 The graph is unchanged, so there is no extraction-version bump and no golden
 change. The 32 golden corpora check identical, and fixtures with decorators in
 13 languages, with syntax errors, and with thousands of declarations under
 one parent index to the same canonical nodes, edges, references, files and
 schema as before. A unit test checks the helper against the scan it replaces
-over every node of TypeScript, Python, Java, ArkTS and C# trees with
-decorators and syntax errors, two of which put a zero-width name right before
-the parameters or the body.
+over every node of TypeScript, Python, Java, ArkTS, C# and Dart trees with
+decorators and syntax errors: two put a zero-width name right before the
+parameters or the body, and the Dart one leaves the missing name above.
 
 ### 2026-12-04 — `v0.57.0` RELEASED: the 2026-12-03 and 2026-12-04 ports shipped
 
