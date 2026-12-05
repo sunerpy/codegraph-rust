@@ -116,7 +116,11 @@ the local form. `--print-config=codex --local` prints the project snippet
 without writing. Local uninstall removes only local CodeGraph markers/files and
 does not touch the global entry. Codex disables project-layer configuration for
 untrusted repositories, so mark the project trusted in Codex before expecting
-the local MCP server to appear.
+the local MCP server to appear. Install finds the `[mcp_servers.codegraph]`
+table however `config.toml` writes it, never adds a second one, and leaves an
+entry written with dotted keys or as an inline table as it is;
+[`codegraph install`](cli.md#codegraph-install--uninstall--wire-up-ai-agents)
+lists the shapes it leaves alone.
 
 ---
 

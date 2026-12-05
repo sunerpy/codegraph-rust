@@ -24,6 +24,7 @@ pub(crate) mod explore_rank;
 pub(crate) mod handover;
 pub(crate) mod host_output;
 pub mod instructions;
+pub mod opencode;
 pub mod outside_root;
 pub mod project_services;
 pub mod protocol;

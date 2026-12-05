@@ -132,6 +132,8 @@ fn run_install_with_ctx(ctx: InstallContext, args: InstallArgs) -> Result<()> {
         front_load_hook: args.front_load_hook,
     };
     let mut installed_ids: Vec<TargetId> = Vec::new();
+    // Agents whose MCP config the install left unchanged, with those files.
+    let mut not_added: Vec<(&'static str, Vec<PathBuf>)> = Vec::new();
     for target in &targets {
         if !target.supports_location(location) {
             println!(
@@ -147,21 +149,90 @@ fn run_install_with_ctx(ctx: InstallContext, args: InstallArgs) -> Result<()> {
         let result = target.install(&ctx, location, opts);
         installed_ids.push(target.id());
         report_write_result(target.display_name(), &ctx, &result);
+        let skipped = skipped_mcp_configs(*target, &ctx, location, &result);
+        if !skipped.is_empty() {
+            not_added.push((target.display_name(), skipped));
+        }
         if target.supports_skills(location) {
             let skill_result = target.install_skill(&ctx, location, false);
             report_write_result(target.display_name(), &ctx, &skill_result);
         }
     }
 
-    if !installed_ids.is_empty() {
-        let names: Vec<&str> = targets.iter().map(|t| t.display_name()).collect();
+    // The Done line lists only the agents CodeGraph's MCP server was added
+    // for. The others are named on a line of their own, with the file to look
+    // at; the exit status stays 0, as for any config install skips.
+    let added = installed_ids.len() - not_added.len();
+    if added > 0 {
+        let names: Vec<&str> = targets
+            .iter()
+            .map(|t| t.display_name())
+            .filter(|name| !not_added.iter().any(|(other, _)| other == name))
+            .collect();
         println!(
             "\nDone! Restart your agent{} to use CodeGraph: {}",
-            if installed_ids.len() > 1 { "s" } else { "" },
+            if added > 1 { "s" } else { "" },
             names.join(", ")
         );
     }
+    if !not_added.is_empty() {
+        println!("\n{}", not_added_line(&ctx, &not_added));
+    }
     Ok(())
+}
+
+/// The files holding `target`'s MCP entry that its install left unchanged:
+/// a JSON config that doesn't parse, a Codex or Hermes config whose shape
+/// can't take the entry, a config that can't be read as UTF-8 text. The
+/// target's instructions file and its other configs (Claude Code's
+/// `settings.json`) are the other files an install leaves unchanged that way,
+/// and the MCP server is added without them.
+fn skipped_mcp_configs(
+    target: &dyn AgentTarget,
+    ctx: &InstallContext,
+    location: Location,
+    result: &WriteResult,
+) -> Vec<PathBuf> {
+    let instructions = target.managed_instructions_path(ctx, location);
+    let others = target.other_config_paths(ctx, location);
+    result
+        .files
+        .iter()
+        .filter(|file| {
+            file.action == FileAction::Skipped
+                && instructions.as_ref() != Some(&file.path)
+                && !others.contains(&file.path)
+        })
+        .map(|file| file.path.clone())
+        .collect()
+}
+
+/// The line that names each agent CodeGraph's MCP server was not added for,
+/// and the file it left unchanged.
+fn not_added_line(ctx: &InstallContext, not_added: &[(&str, Vec<PathBuf>)]) -> String {
+    let (agents, files) = agents_with_files(ctx, not_added);
+    let (left, fix) = if files == 1 {
+        ("that file was", "it")
+    } else {
+        ("those files were", "them")
+    };
+    format!(
+        "CodeGraph's MCP server was not added for {agents}: {left} left unchanged. Fix {fix}, then run this again."
+    )
+}
+
+/// `<agent> (<file>, <file>), <agent> (<file>)` for the summary lines, and how
+/// many files that names.
+fn agents_with_files(ctx: &InstallContext, agents: &[(&str, Vec<PathBuf>)]) -> (String, usize) {
+    let files = agents.iter().map(|(_, paths)| paths.len()).sum();
+    let named: Vec<String> = agents
+        .iter()
+        .map(|(name, paths)| {
+            let paths: Vec<String> = paths.iter().map(|path| tildify(ctx, path)).collect();
+            format!("{name} ({})", paths.join(", "))
+        })
+        .collect();
+    (named.join(", "), files)
 }
 
 /// Install project-level (`Location::Local`) MCP config for the given target
@@ -212,6 +283,8 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
 
     let reports = uninstall_targets(&ctx, &targets, location);
     let mut removed_names: Vec<&str> = Vec::new();
+    // Agents with files uninstall left unchanged, and those files.
+    let mut left_unchanged: Vec<(&str, Vec<PathBuf>)> = Vec::new();
     for report in &reports {
         match report.status {
             UninstallStatus::Removed => {
@@ -220,11 +293,14 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
                 }
                 removed_names.push(report.display_name);
             }
-            UninstallStatus::NotConfigured => {
+            UninstallStatus::NotConfigured if report.notes.is_empty() => {
                 println!(
                     "{}: not configured — nothing to remove",
                     report.display_name
                 );
+            }
+            UninstallStatus::NotConfigured => {
+                println!("{}: nothing removed", report.display_name);
             }
             UninstallStatus::Unsupported => {
                 let note = report
@@ -233,16 +309,33 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
                     .map(String::as_str)
                     .unwrap_or("unsupported location");
                 println!("{}: skipped — {note}", report.display_name);
+                continue;
             }
+        }
+        // A file that can't be read as UTF-8 text is left as it is; its note
+        // follows.
+        for path in &report.skipped_paths {
+            println!(
+                "{}: {} {}",
+                report.display_name,
+                FileAction::Skipped.verb(),
+                tildify(&ctx, path)
+            );
+        }
+        if !report.skipped_paths.is_empty() {
+            left_unchanged.push((report.display_name, report.skipped_paths.clone()));
+        }
+        // What a target could not remove on its own, such as a Codex entry
+        // inside an inline table (upstream #2771).
+        for note in &report.notes {
+            println!("{}: {note}", report.display_name);
         }
     }
 
-    if removed_names.is_empty() {
-        println!(
-            "\nCodeGraph was not configured in any {} agent — nothing to remove.",
-            location.as_str()
-        );
-    } else {
+    // A file left unchanged may still hold CodeGraph's entry, so an uninstall
+    // that left one does not say CodeGraph was not configured; it names those
+    // files instead.
+    if !removed_names.is_empty() {
         println!(
             "\nRemoved CodeGraph from {} agent{}: {}. Restart {} to apply.",
             removed_names.len(),
@@ -254,8 +347,30 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
                 "it"
             }
         );
+    } else if left_unchanged.is_empty() {
+        println!(
+            "\nCodeGraph was not configured in any {} agent — nothing to remove.",
+            location.as_str()
+        );
+    }
+    if !left_unchanged.is_empty() {
+        println!("\n{}", left_unchanged_line(&ctx, &left_unchanged));
     }
     Ok(())
+}
+
+/// The line that names each agent with files uninstall left unchanged, and
+/// those files, which may still hold CodeGraph's entry.
+fn left_unchanged_line(ctx: &InstallContext, left_unchanged: &[(&str, Vec<PathBuf>)]) -> String {
+    let (agents, files) = agents_with_files(ctx, left_unchanged);
+    let (entry, left, fix) = if files == 1 {
+        ("entry", "that file was", "it")
+    } else {
+        ("entries", "those files were", "them")
+    };
+    format!(
+        "CodeGraph's {entry} may still be in {agents}: {left} left unchanged. Fix {fix}, then run this again."
+    )
 }
 
 enum UninstallStatus {
@@ -268,6 +383,7 @@ struct UninstallReport {
     display_name: &'static str,
     status: UninstallStatus,
     removed_paths: Vec<PathBuf>,
+    skipped_paths: Vec<PathBuf>,
     notes: Vec<String>,
 }
 
@@ -289,6 +405,7 @@ fn uninstall_targets(
                     display_name: target.display_name(),
                     status: UninstallStatus::Unsupported,
                     removed_paths: Vec::new(),
+                    skipped_paths: Vec::new(),
                     notes: vec![format!(
                         "no {} config — this agent is {only}-only",
                         location.as_str()
@@ -297,13 +414,17 @@ fn uninstall_targets(
             }
             let result = target.uninstall(ctx, location);
             let skill_result = target.uninstall_skill(ctx, location);
-            let removed_paths: Vec<PathBuf> = result
-                .files
-                .iter()
-                .chain(skill_result.files.iter())
-                .filter(|f| f.action == FileAction::Removed)
-                .map(|f| f.path.clone())
-                .collect();
+            let paths_with = |action: FileAction| -> Vec<PathBuf> {
+                result
+                    .files
+                    .iter()
+                    .chain(skill_result.files.iter())
+                    .filter(|f| f.action == action)
+                    .map(|f| f.path.clone())
+                    .collect()
+            };
+            let removed_paths = paths_with(FileAction::Removed);
+            let skipped_paths = paths_with(FileAction::Skipped);
             let status = if removed_paths.is_empty() {
                 UninstallStatus::NotConfigured
             } else {
@@ -313,6 +434,7 @@ fn uninstall_targets(
                 display_name: target.display_name(),
                 status,
                 removed_paths,
+                skipped_paths,
                 notes: result.notes,
             }
         })
@@ -423,18 +545,24 @@ pub fn run_skill_update(args: SkillArgs) -> Result<()> {
         }
 
         let instructions_preview = target.preview_managed_instructions(&ctx, location);
-        if let Some(file) = &instructions_preview {
+        if let Some((file, note)) = &instructions_preview {
             println!(
                 "{}",
                 managed_instructions_preview_line(target.display_name(), &ctx, file, args.dry_run)
             );
+            // Without --dry-run the refresh below reports the note.
+            if args.dry_run
+                && let Some(note) = note
+            {
+                println!("{}: {note}", target.display_name());
+            }
         }
 
         if args.dry_run {
             if preview.decision == skill::SkillUpdateDecision::Update {
                 skill_changed_names.push(target.display_name());
             }
-            if instructions_preview.as_ref().is_some_and(|file| {
+            if instructions_preview.as_ref().is_some_and(|(file, _)| {
                 matches!(file.action, FileAction::Created | FileAction::Updated)
             }) {
                 instructions_changed_names.push(target.display_name());
@@ -452,7 +580,7 @@ pub fn run_skill_update(args: SkillArgs) -> Result<()> {
         }
         report_write_result(target.display_name(), &ctx, &result);
 
-        if let Some(file) = target.refresh_managed_instructions(&ctx, location) {
+        if let Some((file, note)) = target.refresh_managed_instructions(&ctx, location) {
             if matches!(file.action, FileAction::Created | FileAction::Updated) {
                 instructions_changed_names.push(target.display_name());
             }
@@ -461,7 +589,7 @@ pub fn run_skill_update(args: SkillArgs) -> Result<()> {
                 &ctx,
                 &WriteResult {
                     files: vec![file],
-                    notes: Vec::new(),
+                    notes: note.into_iter().collect(),
                 },
             );
         }

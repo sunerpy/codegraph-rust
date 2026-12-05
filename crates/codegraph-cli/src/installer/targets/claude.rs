@@ -13,8 +13,9 @@ use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, codegraph_permissions,
-    mcp_server_config, read_config_file, read_json_file, remove_codegraph_from_mcp_servers,
-    to_upstream_json, upsert_instructions_entry, upsert_nested_key_jsonc, write_json_file,
+    mcp_server_config, read_config_file, read_json_file, remove_codegraph_from_config_file,
+    remove_codegraph_from_mcp_servers, to_upstream_json, unreadable_note,
+    upsert_instructions_entry, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -98,23 +99,40 @@ impl AgentTarget for ClaudeCodeTarget {
     // Ports claudeTarget.install (claude.ts:96).
     fn install(&self, ctx: &InstallContext, loc: Location, opts: InstallOptions) -> WriteResult {
         let mut files = Vec::new();
-        files.push(write_mcp_entry(ctx, loc));
+        let (mcp, mcp_note) = write_mcp_entry(ctx, loc);
+        files.push(mcp);
+        let mut notes: Vec<String> = mcp_note.into_iter().collect();
         if loc == Location::Local
             && let Some(migrated) = cleanup_legacy_local_mcp(ctx)
         {
             files.push(migrated);
         }
-        if opts.auto_allow {
-            files.push(write_permissions_entry(ctx, loc));
+        // The permissions and the hook both go into settings.json: one that
+        // can't be read as UTF-8 text is left as it is, and said so once.
+        if opts.auto_allow || opts.front_load_hook {
+            let settings = settings_json_path(ctx, loc);
+            if let Some(note) = unreadable_note(&settings) {
+                files.push(FileWrite {
+                    path: settings,
+                    action: FileAction::Skipped,
+                });
+                notes.push(note);
+            } else {
+                if opts.auto_allow {
+                    files.push(write_permissions_entry(ctx, loc));
+                }
+                if opts.front_load_hook {
+                    files.push(write_prompt_hook_entry(ctx, loc));
+                }
+            }
         }
-        if opts.front_load_hook {
-            files.push(write_prompt_hook_entry(ctx, loc));
-        }
-        files.push(upsert_instructions_entry(&instructions_path(ctx, loc)));
-        WriteResult {
-            files,
-            notes: Vec::new(),
-        }
+        let (instructions, note) = upsert_instructions_entry(
+            &instructions_path(ctx, loc),
+            self.managed_instructions_block(),
+        );
+        files.push(instructions);
+        notes.extend(note);
+        WriteResult { files, notes }
     }
 
     // Ports claudeTarget.uninstall (claude.ts:134).
@@ -122,19 +140,12 @@ impl AgentTarget for ClaudeCodeTarget {
         let mut files = Vec::new();
 
         let mcp_path = mcp_json_path(ctx, loc);
-        let mut config = read_json_file(&mcp_path);
-        if remove_codegraph_from_mcp_servers(&mut config) {
-            let _ = write_json_file(&mcp_path, &config);
-            files.push(FileWrite {
-                path: mcp_path,
-                action: FileAction::Removed,
-            });
-        } else {
-            files.push(FileWrite {
-                path: mcp_path,
-                action: FileAction::NotFound,
-            });
-        }
+        let (action, note) = remove_codegraph_from_config_file(&mcp_path);
+        files.push(FileWrite {
+            path: mcp_path,
+            action,
+        });
+        let mut notes: Vec<String> = note.into_iter().collect();
 
         if loc == Location::Local
             && let Some(migrated) = cleanup_legacy_local_mcp(ctx)
@@ -142,13 +153,21 @@ impl AgentTarget for ClaudeCodeTarget {
             files.push(migrated);
         }
 
-        files.push(remove_permissions_entry(ctx, loc));
-        files.push(remove_prompt_hook_entry(ctx, loc));
-        files.push(remove_instructions_entry(ctx, loc));
-        WriteResult {
-            files,
-            notes: Vec::new(),
+        let settings = settings_json_path(ctx, loc);
+        if let Some(note) = unreadable_note(&settings) {
+            files.push(FileWrite {
+                path: settings,
+                action: FileAction::Skipped,
+            });
+            notes.push(note);
+        } else {
+            files.push(remove_permissions_entry(ctx, loc));
+            files.push(remove_prompt_hook_entry(ctx, loc));
         }
+        let (instructions, note) = remove_instructions_entry(ctx, loc);
+        files.push(instructions);
+        notes.extend(note);
+        WriteResult { files, notes }
     }
 
     // Ports claudeTarget.printConfig (claude.ts:196).
@@ -163,6 +182,10 @@ impl AgentTarget for ClaudeCodeTarget {
         Some(instructions_path(ctx, loc))
     }
 
+    fn other_config_paths(&self, ctx: &InstallContext, loc: Location) -> Vec<PathBuf> {
+        vec![settings_json_path(ctx, loc)]
+    }
+
     fn supports_skills(&self, _loc: Location) -> bool {
         true
     }
@@ -172,11 +195,19 @@ impl AgentTarget for ClaudeCodeTarget {
     }
 }
 
-// Ports writeMcpEntry (claude.ts:214).
-fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+// Ports writeMcpEntry (claude.ts:214), with the note for a config that can't
+// be read as UTF-8 text.
+fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = mcp_json_path(ctx, loc);
     let after = claude_mcp_server_config();
-    match read_config_file(&file) {
+    let write = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
         ConfigRead::Unparseable => FileWrite {
             path: file,
             action: FileAction::Skipped,
@@ -195,7 +226,8 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
                 .unwrap_or(FileAction::Skipped);
             FileWrite { path: file, action }
         }
-    }
+    };
+    (write, None)
 }
 
 /// Insert/replace `mcpServers.<key>` in a JSON object, creating the wrapper.
@@ -316,11 +348,11 @@ fn remove_permissions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
 }
 
 // Ports removeInstructionsEntry (claude.ts:371).
-fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = instructions_path(ctx, loc);
-    let action =
+    let (action, note) =
         shared::remove_marked_section(&file, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-    FileWrite { path: file, action }
+    (FileWrite { path: file, action }, note)
 }
 
 fn prompt_hook_command() -> &'static str {
@@ -603,8 +635,9 @@ mod tests {
         let mcp = mcp_json_path(&fx.ctx, Location::Local);
         let corrupt = "{ not json";
         fs::write(&mcp, corrupt).unwrap();
-        let entry = write_mcp_entry(&fx.ctx, Location::Local);
+        let (entry, note) = write_mcp_entry(&fx.ctx, Location::Local);
         assert_eq!(entry.action, FileAction::Skipped);
+        assert_eq!(note, None, "an unparseable config has no note of its own");
         assert_eq!(fs::read_to_string(&mcp).unwrap(), corrupt);
     }
 

@@ -330,8 +330,68 @@ codegraph uninstall --target=claude --local      # remove one agent's local conf
 ```
 
 Behavior is idempotent (upsert by the `codegraph` key). `uninstall` removes only
-codegraph's own entry and leaves other MCP servers intact. Instruction files are
-delimited by `<!-- CODEGRAPH_START -->`/`<!-- CODEGRAPH_END -->` markers.
+codegraph's own entry and leaves other MCP servers intact.
+
+**Files install can't read, and the summary.** Install and the `skill update`
+refresh create an instructions file (below), Codex's `config.toml` or Hermes's
+`config.yaml` only when nothing is at its path, and install does the same with
+a JSON config: an agent's MCP config, or Claude Code's `settings.json`. Such a
+file that is there but can't be read as UTF-8 text, for example one saved as
+Latin-1 or UTF-16 or one the user has no permission to read, is neither
+written, deleted nor backed up by them or by uninstall: it is reported as
+`Skipped (left unchanged)` with a note that names the file and the reason. The
+sweeps of files an older release wrote elsewhere (a stale Cursor rules file,
+opencode's legacy Windows folder, Claude Code's project-root `.claude.json`,
+Antigravity's config at its other location) leave such a file alone without a
+note. Install's closing `Done! Restart your agent to use CodeGraph: …` line,
+printed when CodeGraph's MCP server was added for at least one agent, lists
+those agents. It also still lists an agent skipped because it doesn't support
+the selected `--location` (Hermes with `--local`, for example), as the line
+always has. An agent whose MCP
+config was left unchanged, because a JSON config doesn't parse, a Codex or
+Hermes config has a shape that can't take the entry, or the config can't be
+read, is named on a line of its own with that file, and the line says to fix
+the file and run the same command again, as each file's note does. Such an
+agent gets none of the notes that follow a change to its MCP config:
+`CodeGraph MCP configured for project …`, the reminder to restart or reload
+the agent, or Codex CLI's note that a project's config applies once the
+project is trusted. When Antigravity's `~/.gemini/config/mcp_config.json` is
+left unchanged, install also keeps the CodeGraph entry an older install wrote
+to `~/.gemini/antigravity/mcp_config.json`, which it otherwise removes, and a
+note says that neither file was changed. The command still exits 0. An
+instructions file or Claude Code's `settings.json` left unchanged does not
+take an agent off the `Done!` line. Uninstall names
+the files it left unchanged the same way, with their agents, on a line after
+its closing `Removed CodeGraph from …` line that says CodeGraph's entry may
+still be in them; when it removed nothing, that line takes the place of
+`CodeGraph was not configured in any … agent — nothing to remove.`
+
+**Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
+opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in
+a section between `<!-- CODEGRAPH_START -->` and `<!-- CODEGRAPH_END -->` lines.
+A marker counts only alone on its line (spaces, tabs, a byte-order mark at the
+start of the file and the `\r` of a CRLF aside), and each end marker closes the
+nearest start marker before it, so a stray marker, such as half of a section
+deleted by hand or a marker quoted in a sentence, stays plain text. In a file
+that reads as UTF-8, install and the `skill update` refresh rewrite only the
+bytes between the first section's markers, in that section's own line breaks;
+a file that doesn't is left unchanged, as described above. A further section
+is a duplicate and is removed, and the text on either side is rejoined with
+one blank line. With no section yet, the section is appended after the
+existing bytes, which are left exactly as they were; a CRLF file gets CRLF.
+Uninstall, and the sweep of a stale Cursor rules file, strip only well-formed
+sections and delete a file left blank.
+
+**opencode's section.** OpenCode lists a direct MCP tool as
+`<server key>_<tool name>`, so under the `codegraph` key the installer writes,
+`codegraph_explore` is `codegraph_codegraph_explore` there. opencode's section
+names each MCP tool that way and ends with a sentence that maps the names back
+for other agents and says that another server key replaces the first
+`codegraph_`. The `codegraph` CLI lines are the same as in every other agent's
+section. A target that writes the plain section keeps opencode's when it finds
+it as the file's first section, whatever its line breaks, so a project
+`AGENTS.md` that opencode shares with Codex or Zuno settles on opencode's
+section in either install order, and a re-install changes nothing.
 
 **One-shot bootstrap.** `install -i/--init` runs the normal `init` flow in the
 current directory only after the installer succeeds. It still runs when no
@@ -359,6 +419,46 @@ uninstall all honor the selected location. A local uninstall never edits the
 global files. Codex loads the project layer only after that repository is
 marked trusted; the installer prints this requirement instead of silently
 claiming the local entry is active.
+
+**Codex `config.toml`.** Install finds CodeGraph's `[mcp_servers.codegraph]`
+table however its header is written: indented, with spaces inside the brackets
+or around the dot, with quoted or escaped keys, or followed by a comment. A
+header-shaped line inside a multiline string or array is not a header. Install
+replaces the first table in place and removes further copies, so a file that a
+second table made invalid parses again; it keeps sub-tables such as
+`[mcp_servers.codegraph.env]`, and a comment above the next table stays with
+that table. An entry written with dotted keys (`codegraph.command = …` under
+`[mcp_servers]`), as an inline table or as `[[mcp_servers.codegraph]]` is left
+as written, and install says so. When `mcp_servers` itself is a value, an
+inline table or an array of tables, no table can be added without breaking the
+file: install reports `Skipped (left unchanged)` for `config.toml`, with a note
+that names the line and what to change, and, as for an unparseable JSON config,
+exits 0 and names Codex CLI apart from the `Done!` line. Uninstall removes the
+table, every copy, its sub-tables and any dotted or inline definition as whole
+statements; it reports, and does not edit, an entry inside an inline
+`mcp_servers` table. A UTF-8 byte-order mark at the start of the file is read
+past, so a header or key on the first line is found, and it stays in front when
+the file is written. The file keeps its line breaks.
+
+**Hermes Agent.** Hermes is global-only: `$HERMES_HOME/config.yaml` (default
+`~/.hermes/config.yaml`) gets one `mcp_servers.codegraph` entry and nothing
+else. Install never writes `platform_toolsets`: by the Hermes source that
+upstream's change cites, a platform whose list names no MCP server loads every
+enabled one, and naming one turns the list into an allowlist that hides the
+others. A `- mcp-codegraph` line an older install
+added to `platform_toolsets.cli` is removed, or becomes `- codegraph` when the
+list names other MCP servers; a list that names other MCP servers but not
+CodeGraph gets a note, not an edit. An existing `mcp_servers.codegraph` entry is
+the user's and is not changed, except that a block entry missing `command` or
+`args` gets just those, at its own indent. A new entry uses the indent of its
+siblings, the codegraph key is found quoted or written on one line, and
+`mcp_servers: {}` becomes a block. A one-line `mcp_servers: {…}` that holds
+other servers is reported `Skipped (left unchanged)` with a note; one that holds
+codegraph is left as written, and uninstall says it can't remove it. A UTF-8
+byte-order mark before the first line is read past, so an `mcp_servers:` there
+is found, and it is kept. The file keeps its line breaks and is written only
+when something changed. Uninstall also removes a `- codegraph` line from
+`platform_toolsets.cli`.
 
 **Zuno.** `--target=zuno` supports both locations. Global files are
 `$XDG_CONFIG_HOME/zuno/zuno.json[c]` and
@@ -501,9 +601,14 @@ opencode: locally modified (base 0.40.1; embedded 0.47.0)
 
 The same `skill update` command also refreshes CodeGraph's marker-fenced
 instructions for targets that install them: Claude Code, Codex CLI, opencode,
-Gemini CLI, and Zuno. Only the bytes between `<!-- CODEGRAPH_START -->` and
-`<!-- CODEGRAPH_END -->` are replaced; surrounding user instructions are
-preserved. For example:
+Gemini CLI, and Zuno. It follows the marker rules of
+[`codegraph install`](#codegraph-install--uninstall--wire-up-ai-agents): only
+the bytes between the first well-formed section's markers are replaced, in that
+section's line breaks, a duplicate section is removed, a stray marker stays
+text, and, in a file that reads as UTF-8, the user's instructions around the
+section are kept byte for byte. A file that can't be read as UTF-8 text is
+reported `Skipped (left unchanged)` with a note, with or without `--dry-run`.
+opencode's file gets opencode's section. For example:
 
 ```bash
 codegraph skill update --target=zuno --global

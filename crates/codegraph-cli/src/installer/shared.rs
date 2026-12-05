@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
@@ -51,6 +51,30 @@ For code research:
 
 If there is no `.codegraph/` directory, do not create one unless the user asks.
 <!-- CODEGRAPH_END -->";
+
+/// OpenCode's block: the same text with each MCP tool named the way OpenCode
+/// lists it, and one sentence more (upstream #3403). OpenCode registers a
+/// direct MCP tool as `<server key>_<tool name>`, so under the key the
+/// installer writes, `codegraph_explore` is `codegraph_codegraph_explore`
+/// there; the plain block sent its agents after tools that do not exist.
+///
+/// The sentence names the tools both ways because the file can be shared: the
+/// project's `AGENTS.md` is read by Codex and Zuno too, and dotfiles often link
+/// several agents' files to one. So this block serves every agent reading it,
+/// and a target writing the plain block keeps this one where it finds it
+/// ([`upsert_instructions_entry`]) rather than trade blocks with OpenCode on
+/// every install. The `codegraph` CLI lines are the same for all.
+pub static OPENCODE_INSTRUCTIONS_BLOCK: LazyLock<String> = LazyLock::new(|| {
+    use codegraph_mcp::opencode::{opencode_tool_name, with_opencode_tool_names};
+    let renamed = with_opencode_tool_names(CODEGRAPH_INSTRUCTIONS_BLOCK);
+    let body = renamed
+        .strip_suffix(CODEGRAPH_SECTION_END)
+        .expect("the instructions block ends with its end marker");
+    format!(
+        "{body}\nOpenCode puts the MCP server's key in front of each tool's name, so it lists every tool above with a second `codegraph_` in front: `{}` where other agents list `codegraph_explore`; if the server is registered under another key, that key replaces the first `codegraph_`.\n{CODEGRAPH_SECTION_END}",
+        opencode_tool_name("codegraph_explore")
+    )
+});
 
 /// The MCP-server config block codegraph injects. Ports `getMcpServerConfig`
 /// (shared.ts:24). The Rust port launches the `codegraph` binary directly with
@@ -239,11 +263,16 @@ pub fn codegraph_permissions() -> Vec<&'static str> {
 /// Data-safety invariant: a missing file is safe to treat as empty (fresh
 /// install), but an existing-yet-unparseable file must NEVER become `{}` — that
 /// empty map, written back, destroys the user's real config. Write paths abort
-/// on `Unparseable`.
+/// on `Unparseable` and `Unreadable`.
 pub enum ConfigRead {
+    /// Nothing is at the path.
     Missing,
     Parsed(Map<String, Value>),
     Unparseable,
+    /// A file is there but can't be read as UTF-8 text
+    /// ([`TextRead::Unreadable`]). Holds the note that names the file and the
+    /// reason. The installer never writes, removes or backs up such a file.
+    Unreadable(String),
 }
 
 /// Strip `//` line comments and `/* */` block comments from JSONC, preserving
@@ -357,12 +386,14 @@ pub fn parse_json_object(text: &str) -> Option<Map<String, Value>> {
 }
 
 /// Read an agent config file on a WRITE path, distinguishing missing / parsed /
-/// unparseable.
+/// unparseable / unreadable.
 ///
 /// Tolerates JSONC (comments + trailing commas). A present-but-unparseable file
 /// is backed up to `<path>.backup` and reported as [`ConfigRead::Unparseable`]
 /// WITHOUT being modified, so the caller can skip writing instead of clobbering
-/// the user's config.
+/// the user's config. Only a path with nothing at it is
+/// [`ConfigRead::Missing`]: a file that can't be read as UTF-8 text is
+/// [`ConfigRead::Unreadable`], and is not backed up.
 pub fn read_config_file(path: &Path) -> ConfigRead {
     let read = read_config(path);
     if matches!(read, ConfigRead::Unparseable) {
@@ -383,18 +414,37 @@ pub fn read_config_file(path: &Path) -> ConfigRead {
 pub fn read_json_file(path: &Path) -> Map<String, Value> {
     match read_config(path) {
         ConfigRead::Parsed(map) => map,
-        ConfigRead::Missing | ConfigRead::Unparseable => Map::new(),
+        ConfigRead::Missing | ConfigRead::Unparseable | ConfigRead::Unreadable(_) => Map::new(),
     }
 }
 
 fn read_config(path: &Path) -> ConfigRead {
-    let Ok(text) = fs::read_to_string(path) else {
-        return ConfigRead::Missing;
+    let text = match read_text_file(path) {
+        TextRead::Text(text) => text,
+        TextRead::Missing => return ConfigRead::Missing,
+        TextRead::Unreadable(note) => return ConfigRead::Unreadable(note),
     };
     match parse_json_object(&text) {
         Some(map) => ConfigRead::Parsed(map),
         None => ConfigRead::Unparseable,
     }
+}
+
+/// Remove `mcpServers.codegraph` from the JSON config at `path` and write the
+/// rest back, for an uninstall. `NotFound` when the file is missing, doesn't
+/// parse or holds no such entry; `Skipped`, with the note, when it can't be
+/// read as UTF-8 text, and the file is left as it is.
+pub fn remove_codegraph_from_config_file(path: &Path) -> (FileAction, Option<String>) {
+    let mut config = match read_config(path) {
+        ConfigRead::Parsed(config) => config,
+        ConfigRead::Unreadable(note) => return (FileAction::Skipped, Some(note)),
+        ConfigRead::Missing | ConfigRead::Unparseable => return (FileAction::NotFound, None),
+    };
+    if !remove_codegraph_from_mcp_servers(&mut config) {
+        return (FileAction::NotFound, None);
+    }
+    let _ = write_json_file(path, &config);
+    (FileAction::Removed, None)
 }
 
 /// Copy a config about to be replaced to `<path>.backup` when it does not
@@ -410,6 +460,50 @@ fn backup_unparseable_config(path: &Path) {
         .is_none()
     {
         let _ = fs::copy(path, path.with_extension("backup"));
+    }
+}
+
+/// A text file the installer edits in place, as read from disk: an
+/// instructions file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`), Codex's
+/// `config.toml` or Hermes's `config.yaml`.
+pub enum TextRead {
+    /// Nothing is at the path, so the installer may create the file.
+    Missing,
+    Text(String),
+    /// A file is there but can't be read as UTF-8 text: another encoding, or
+    /// no permission to read it. Holds the note that names the file and the
+    /// reason. The installer never writes or removes such a file.
+    Unreadable(String),
+}
+
+/// Read a text file the installer edits in place. Only a path with nothing at
+/// it is [`TextRead::Missing`]: a file that fails to read is never taken for a
+/// missing one and written over, and a file in another encoding is not decoded
+/// lossily and written back, as upstream's `readFileSync(…, 'utf-8')` does.
+pub fn read_text_file(path: &Path) -> TextRead {
+    match fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => TextRead::Text(text),
+            Err(_) => TextRead::Unreadable(format!(
+                "{} is not UTF-8 text, so CodeGraph left it unchanged. Save it as UTF-8, then run this again.",
+                path.display()
+            )),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TextRead::Missing,
+        Err(error) => TextRead::Unreadable(format!(
+            "{} can't be read ({error}), so CodeGraph left it unchanged. Fix that, then run this again.",
+            path.display()
+        )),
+    }
+}
+
+/// The note for a file the installer leaves as it is because it can't be
+/// read as UTF-8 text ([`TextRead::Unreadable`]); `None` when nothing is at
+/// the path or the file reads.
+pub fn unreadable_note(path: &Path) -> Option<String> {
+    match read_text_file(path) {
+        TextRead::Unreadable(note) => Some(note),
+        TextRead::Missing | TextRead::Text(_) => None,
     }
 }
 
@@ -435,8 +529,12 @@ pub fn atomic_write_file(path: &Path, content: &str) -> std::io::Result<()> {
 /// (shared.ts:99) — `JSON.stringify(data, null, 2) + '\n'`.
 ///
 /// The one place a target replaces a JSON config, so it is also where an
-/// unparseable one is preserved (upstream #1870).
+/// unparseable one is preserved (upstream #1870). A file that can't be read as
+/// UTF-8 text is neither replaced nor backed up: the write fails with its note.
 pub fn write_json_file(path: &Path, data: &Map<String, Value>) -> std::io::Result<()> {
+    if let Some(note) = unreadable_note(path) {
+        return Err(std::io::Error::other(note));
+    }
     backup_unparseable_config(path);
     let mut content = to_upstream_json(&Value::Object(data.clone()));
     content.push('\n');
@@ -677,105 +775,318 @@ pub fn remove_three_level_key_jsonc(
     Ok(FileAction::Removed)
 }
 
-/// Replace or append a marker-delimited section. Ports
-/// `replaceOrAppendMarkedSection` (shared.ts:141).
+/// One well-formed marker section: `start` is the start marker's byte offset,
+/// `end` is just past the end marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MarkedSection {
+    start: usize,
+    end: usize,
+}
+
+/// True when the marker at `at` is alone on its line: only spaces or tabs
+/// before it (and a byte-order mark at the start of the file), only spaces,
+/// tabs or the `\r` of a CRLF after it. Every section codegraph has written
+/// puts its markers on lines of their own, so a marker the user quotes inside
+/// a sentence is their text, not a section edge.
+fn marker_on_own_line(content: &str, at: usize, len: usize) -> bool {
+    let line_start = content[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let mut before = &content[line_start..at];
+    if line_start == 0 {
+        before = before.strip_prefix('\u{feff}').unwrap_or(before);
+    }
+    let after_start = at + len;
+    let line_end = content[after_start..]
+        .find('\n')
+        .map_or(content.len(), |newline| after_start + newline);
+    before.chars().all(|c| matches!(c, ' ' | '\t'))
+        && content[after_start..line_end]
+            .chars()
+            .all(|c| matches!(c, ' ' | '\t' | '\r'))
+}
+
+/// Every well-formed marker section in `content`, in file order. Each end
+/// marker closes the nearest start marker before it, so a section never holds
+/// another start marker. A start marker left without its end (half of a
+/// section deleted by hand) and an end marker without its start are plain
+/// text: neither can stretch a section over the user's own content. Ports
+/// `findMarkedSections` (upstream #2765).
+fn find_marked_sections(content: &str, start_marker: &str, end_marker: &str) -> Vec<MarkedSection> {
+    let mut marks: Vec<(usize, bool)> = Vec::new();
+    for (marker, is_start) in [(start_marker, true), (end_marker, false)] {
+        marks.extend(
+            content
+                .match_indices(marker)
+                .filter(|(at, _)| marker_on_own_line(content, *at, marker.len()))
+                .map(|(at, _)| (at, is_start)),
+        );
+    }
+    marks.sort_unstable();
+
+    let mut sections = Vec::new();
+    let mut open = None;
+    for (at, is_start) in marks {
+        if is_start {
+            open = Some(at);
+        } else if let Some(start) = open.take() {
+            sections.push(MarkedSection {
+                start,
+                end: at + end_marker.len(),
+            });
+        }
+    }
+    sections
+}
+
+/// The line break `text` uses (its first one); `\n` when it has none.
+fn line_break_of(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(newline) if newline > 0 && text.as_bytes()[newline - 1] == b'\r' => "\r\n",
+        _ => "\n",
+    }
+}
+
+fn with_line_breaks(text: &str, eol: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', eol)
+}
+
+/// True when `text` holds nothing but whitespace (and a byte-order mark).
+pub(super) fn is_blank(text: &str) -> bool {
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .trim()
+        .is_empty()
+}
+
+const SECTION_EDGE_WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+
+/// `content` without the given sections. Only the whitespace touching a
+/// removed section changes: the text on either side is rejoined with one
+/// blank line, or with nothing at the start or end of the file.
+fn drop_marked_sections(content: &str, sections: &[MarkedSection], eol: &str) -> String {
+    let mut out = content[..sections[0].start].to_string();
+    for (index, section) in sections.iter().enumerate() {
+        let next_start = sections
+            .get(index + 1)
+            .map_or(content.len(), |next| next.start);
+        let left = out.trim_end_matches(SECTION_EDGE_WHITESPACE);
+        let right = content[section.end..next_start].trim_start_matches(SECTION_EDGE_WHITESPACE);
+        out = if right.is_empty() {
+            if is_blank(left) {
+                left.to_string()
+            } else {
+                format!("{left}{eol}")
+            }
+        } else if is_blank(left) {
+            format!("{left}{right}")
+        } else {
+            format!("{left}{eol}{eol}{right}")
+        };
+    }
+    out
+}
+
+/// The line breaks that put one blank line between `content` and a section
+/// appended after it: none after a blank line, one after a final line break,
+/// two otherwise. Spaces, tabs and `\r` after the last line break do not
+/// count.
+fn append_separator(content: &str, eol: &str) -> String {
+    let Some(last_newline) = content.rfind('\n') else {
+        return eol.repeat(2);
+    };
+    if !content[last_newline + 1..]
+        .chars()
+        .all(|c| matches!(c, ' ' | '\t' | '\r'))
+    {
+        return eol.repeat(2);
+    }
+    let before = &content[..last_newline];
+    let before = before.strip_suffix('\r').unwrap_or(before);
+    if before.trim_end_matches([' ', '\t']).ends_with('\n') {
+        String::new()
+    } else {
+        eol.to_string()
+    }
+}
+
+/// What `content` becomes with `body` as its marker section. Only the bytes
+/// between the first section's markers change: everything outside them (the
+/// user's text, their line breaks, a missing final newline, a byte-order mark,
+/// a stray marker) is kept byte for byte, and the section is written with the
+/// line breaks it already had, so a CRLF file stays CRLF. Further sections are
+/// duplicates and are removed, keeping the text around them. With no section
+/// yet, `body` is appended after the existing bytes, which are left exactly
+/// as they were.
+fn with_marked_section(content: &str, body: &str, start_marker: &str, end_marker: &str) -> String {
+    let sections = find_marked_sections(content, start_marker, end_marker);
+    if let Some((first, duplicates)) = sections.split_first() {
+        let block = with_line_breaks(body, line_break_of(&content[first.start..first.end]));
+        let next = format!(
+            "{}{block}{}",
+            &content[..first.start],
+            &content[first.end..]
+        );
+        if duplicates.is_empty() {
+            return next;
+        }
+        // Offsets after the first section move by the rewritten block's size.
+        let moved = |offset: usize| offset - first.end + first.start + block.len();
+        let duplicates: Vec<MarkedSection> = duplicates
+            .iter()
+            .map(|section| MarkedSection {
+                start: moved(section.start),
+                end: moved(section.end),
+            })
+            .collect();
+        return drop_marked_sections(&next, &duplicates, line_break_of(content));
+    }
+
+    // No section yet: append one, separated by a blank line, in the file's own
+    // line breaks. Nothing already in the file is trimmed or rewritten.
+    let eol = line_break_of(content);
+    let block = with_line_breaks(body, eol);
+    if is_blank(content) {
+        let bom = if content.starts_with('\u{feff}') {
+            "\u{feff}"
+        } else {
+            ""
+        };
+        return format!("{bom}{block}{eol}");
+    }
+    format!("{content}{}{block}{eol}", append_separator(content, eol))
+}
+
+/// Replace or append a marker-delimited section, changing nothing outside it
+/// (see [`with_marked_section`]). Ports `replaceOrAppendMarkedSection`
+/// (shared.ts, upstream #2765). `Unchanged` when the file already holds
+/// exactly one section matching `body`; `Skipped`, with nothing written, when
+/// the file is there but can't be read as UTF-8 text (see [`read_text_file`]).
 pub fn replace_or_append_marked_section(
     path: &Path,
     body: &str,
     start_marker: &str,
     end_marker: &str,
 ) -> FileAction {
-    let Ok(content) = fs::read_to_string(path) else {
-        let _ = atomic_write_file(path, &format!("{body}\n"));
-        return FileAction::Created;
-    };
-
-    if let (Some(start_idx), Some(end_idx)) = (content.find(start_marker), content.find(end_marker))
-        && end_idx > start_idx
-    {
-        let block_end = end_idx + end_marker.len();
-        let existing_block = &content[start_idx..block_end];
-        if existing_block == body {
-            return FileAction::Unchanged;
+    let content = match read_text_file(path) {
+        TextRead::Text(content) => content,
+        TextRead::Missing => {
+            let _ = atomic_write_file(path, &format!("{body}\n"));
+            return FileAction::Created;
         }
-        let before = &content[..start_idx];
-        let after = &content[block_end..];
-        let _ = atomic_write_file(path, &format!("{before}{body}{after}"));
-        return FileAction::Updated;
+        TextRead::Unreadable(_) => return FileAction::Skipped,
+    };
+    let next = with_marked_section(&content, body, start_marker, end_marker);
+    if next == content {
+        return FileAction::Unchanged;
     }
-
-    let trimmed = content.trim_end();
-    let sep = if trimmed.is_empty() { "" } else { "\n\n" };
-    let _ = atomic_write_file(path, &format!("{trimmed}{sep}{body}\n"));
-    // The TS returns 'appended'; callers fold it into 'updated'.
+    let _ = atomic_write_file(path, &next);
+    // The TS returns 'appended' for a new section; callers fold it into 'updated'.
     FileAction::Updated
 }
 
-/// Preview what [`upsert_instructions_entry`] would do without writing.
-pub fn instructions_entry_action(path: &Path) -> FileAction {
-    let Ok(content) = fs::read_to_string(path) else {
-        return FileAction::Created;
-    };
-    if let (Some(start_idx), Some(end_idx)) = (
-        content.find(CODEGRAPH_SECTION_START),
-        content.find(CODEGRAPH_SECTION_END),
-    ) && end_idx > start_idx
-    {
-        let block_end = end_idx + CODEGRAPH_SECTION_END.len();
-        if &content[start_idx..block_end] == CODEGRAPH_INSTRUCTIONS_BLOCK {
-            return FileAction::Unchanged;
-        }
+/// `block`, unless it is the plain block and `content`'s first section is
+/// already OpenCode's, line breaks aside (upstream #3403). Agents share
+/// instructions files, and OpenCode's block names the tools both ways, so
+/// keeping it settles a shared file on one block whatever order the agents
+/// install in; otherwise each install would rewrite the other agent's block.
+fn block_for<'a>(content: &str, block: &'a str) -> &'a str {
+    if block != CODEGRAPH_INSTRUCTIONS_BLOCK {
+        return block;
     }
-    FileAction::Updated
+    let opencode = OPENCODE_INSTRUCTIONS_BLOCK.as_str();
+    match find_marked_sections(content, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END).first() {
+        Some(first) if with_line_breaks(&content[first.start..first.end], "\n") == opencode => {
+            opencode
+        }
+        _ => block,
+    }
 }
 
-/// Upsert the CodeGraph instructions block. Ports `upsertInstructionsEntry`
-/// (shared.ts:185) — the `appended` action is folded into `Updated` there too.
-pub fn upsert_instructions_entry(path: &Path) -> FileWrite {
-    let action = replace_or_append_marked_section(
-        path,
-        CODEGRAPH_INSTRUCTIONS_BLOCK,
+/// Preview what [`upsert_instructions_entry`] would do with `block` without
+/// writing, and the note it would give.
+pub fn instructions_entry_action(path: &Path, block: &str) -> (FileAction, Option<String>) {
+    let content = match read_text_file(path) {
+        TextRead::Text(content) => content,
+        TextRead::Missing => return (FileAction::Created, None),
+        TextRead::Unreadable(note) => return (FileAction::Skipped, Some(note)),
+    };
+    let next = with_marked_section(
+        &content,
+        block_for(&content, block),
         CODEGRAPH_SECTION_START,
         CODEGRAPH_SECTION_END,
     );
-    FileWrite {
-        path: path.to_path_buf(),
-        action,
-    }
+    let action = if next == content {
+        FileAction::Unchanged
+    } else {
+        FileAction::Updated
+    };
+    (action, None)
 }
 
-/// Strip the marker block, deleting the file if it becomes empty. Ports
-/// `removeMarkedSection` (shared.ts:204).
-pub fn remove_marked_section(path: &Path, start_marker: &str, end_marker: &str) -> FileAction {
-    if !path.exists() {
-        return FileAction::Kept;
-    }
-    let Ok(content) = fs::read_to_string(path) else {
-        return FileAction::Kept;
+/// Upsert a CodeGraph instructions block: [`CODEGRAPH_INSTRUCTIONS_BLOCK`],
+/// or OpenCode's [`OPENCODE_INSTRUCTIONS_BLOCK`]. Ports
+/// `upsertInstructionsEntry` (shared.ts:185) — the `appended` action is
+/// folded into `Updated` there too. The one write behind install and the
+/// `skill update` refresh: it never changes a byte outside the section, and
+/// the plain block keeps an OpenCode block it finds (see [`block_for`]). A file
+/// that can't be read as UTF-8 text is `Skipped`, left as it is, with the
+/// note that says why.
+pub fn upsert_instructions_entry(path: &Path, block: &str) -> (FileWrite, Option<String>) {
+    let file = |action| FileWrite {
+        path: path.to_path_buf(),
+        action,
     };
-    let (Some(start_idx), Some(end_idx)) = (content.find(start_marker), content.find(end_marker))
-    else {
-        return FileAction::NotFound;
+    let block = match read_text_file(path) {
+        TextRead::Text(content) => block_for(&content, block),
+        TextRead::Missing => block,
+        TextRead::Unreadable(note) => return (file(FileAction::Skipped), Some(note)),
     };
-    if end_idx <= start_idx {
-        return FileAction::NotFound;
-    }
+    let action = replace_or_append_marked_section(
+        path,
+        block,
+        CODEGRAPH_SECTION_START,
+        CODEGRAPH_SECTION_END,
+    );
+    (file(action), None)
+}
 
-    let before = content[..start_idx].trim_end();
-    let after = content[end_idx + end_marker.len()..].trim_start();
-    let join_sep = if !before.is_empty() && !after.is_empty() {
-        "\n\n"
-    } else {
-        ""
-    };
-    let joined = format!("{before}{join_sep}{after}");
+/// `content` with every well-formed marker section removed, or `None` when it
+/// has none. A stray start or end marker is left alone (see
+/// [`find_marked_sections`]), and only the whitespace touching a removed
+/// section changes. Shared by [`remove_marked_section`] and the Cursor
+/// rules-file cleanup. Ports `stripMarkedSections` (upstream #2765).
+pub fn strip_marked_sections(
+    content: &str,
+    start_marker: &str,
+    end_marker: &str,
+) -> Option<String> {
+    let sections = find_marked_sections(content, start_marker, end_marker);
+    (!sections.is_empty()).then(|| drop_marked_sections(content, &sections, line_break_of(content)))
+}
 
-    if joined.trim().is_empty() {
+/// Strip every well-formed marker section, deleting the file if nothing but
+/// whitespace is left. Ports `removeMarkedSection` (shared.ts:204). A file
+/// that can't be read as UTF-8 text is `Skipped`, neither written nor
+/// deleted, with the note that says why.
+pub fn remove_marked_section(
+    path: &Path,
+    start_marker: &str,
+    end_marker: &str,
+) -> (FileAction, Option<String>) {
+    let content = match read_text_file(path) {
+        TextRead::Text(content) => content,
+        TextRead::Missing => return (FileAction::Kept, None),
+        TextRead::Unreadable(note) => return (FileAction::Skipped, Some(note)),
+    };
+    let Some(rest) = strip_marked_sections(&content, start_marker, end_marker) else {
+        return (FileAction::NotFound, None);
+    };
+    if is_blank(&rest) {
         let _ = fs::remove_file(path);
     } else {
-        let _ = atomic_write_file(path, &format!("{}\n", joined.trim()));
+        let _ = atomic_write_file(path, &rest);
     }
-    FileAction::Removed
+    (FileAction::Removed, None)
 }
 
 /// Remove the `codegraph` MCP server from a `mcpServers` JSON config, pruning an
@@ -826,138 +1137,621 @@ pub enum TomlValue<'a> {
     Array(Vec<&'a str>),
 }
 
+/// Why a table can't be written the usual way (upstream #2771).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TomlConflictKind {
+    /// The file already defines the table in a form CodeGraph does not
+    /// rewrite: dotted keys, an inline table, an array of tables.
+    Defined,
+    /// A table header can't be added at all: the parent is set as a value,
+    /// an inline table or an array of tables.
+    Blocked,
+}
+
+/// The statement that keeps a `[header]` table from being written as usual.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TomlConflict {
+    pub kind: TomlConflictKind,
+    /// 1-based line of the statement that causes it.
+    pub line: usize,
+    /// How that statement is written, for the message: `dotted keys`,
+    /// `an inline table`, `a value` or `an array of tables`.
+    pub form: &'static str,
+    /// The dotted key that statement sets.
+    pub key: String,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum TomlUpsert {
     Inserted,
     Replaced,
     Unchanged,
+    /// The table is defined in another form, or can't be added; the content
+    /// is returned untouched.
+    Conflict(TomlConflict),
 }
 
-/// Insert or replace a top-level dotted-key TOML table block. Ports
-/// `upsertTomlTable` (toml.ts:64).
+/// Insert or replace a top-level dotted-key TOML table block, keeping every
+/// other byte. Ports `upsertTomlTable` (toml.ts, upstream #2771).
+///
+/// The existing table is found however its header line is written (indented,
+/// spaced inside the brackets or around the dots, keys quoted or escaped, a
+/// comment after it, CRLF), and a header-shaped line inside a multiline value
+/// is never taken for it. The first table is replaced in place and further
+/// copies are removed, so a file an older install broke with a second table
+/// parses again. Sub-tables such as `[header.env]` are kept, and a block ends
+/// at its last key, so a comment heading the next table stays with that
+/// table. The block is written with the file's own line breaks.
 pub fn upsert_toml_table(content: &str, header: &str, block: &str) -> (String, TomlUpsert) {
-    let header_line = format!("[{header}]");
-    let Some(header_match) = find_header_index(content, &header_line) else {
+    let layout = layout_of(content, &header_path(header));
+    if let Some(conflict) = layout.defined.or(layout.blocked) {
+        return (content.to_string(), TomlUpsert::Conflict(conflict));
+    }
+
+    let eol = line_break_of(content);
+    let ours = with_line_breaks(block, eol);
+    let Some((first, duplicates)) = layout.tables.split_first() else {
         let trimmed = content.trim_end();
-        let sep = if trimmed.is_empty() { "" } else { "\n\n" };
-        return (format!("{trimmed}{sep}{block}\n"), TomlUpsert::Inserted);
+        let sep = if is_file_start(trimmed) {
+            String::new()
+        } else {
+            eol.repeat(2)
+        };
+        return (format!("{trimmed}{sep}{ours}{eol}"), TomlUpsert::Inserted);
     };
 
-    let block_end = find_next_table_header(content, header_match.line_end);
-    let existing_block = content[header_match.start..block_end].trim_end_matches('\n');
-    if existing_block == block {
+    let existing = trim_line_breaks_end(&content[first.start..first.end]);
+    if duplicates.is_empty() && existing == ours {
         return (content.to_string(), TomlUpsert::Unchanged);
     }
 
-    let before_clean = content[..header_match.start].trim_end_matches('\n');
-    let after_clean = content[block_end..].trim_start_matches('\n');
-    let sep_before = if before_clean.is_empty() { "" } else { "\n\n" };
-    let sep_after = if after_clean.is_empty() { "\n" } else { "\n\n" };
+    // Later copies first, so the first table's offsets stay put.
+    let mut next = content.to_string();
+    for duplicate in duplicates.iter().rev() {
+        next = splice_block(&next, *duplicate, None, eol);
+    }
+    let next = keep_final_line_break(content, next, eol);
     (
-        format!("{before_clean}{sep_before}{block}{sep_after}{after_clean}"),
+        splice_block(&next, *first, Some(&ours), eol),
         TomlUpsert::Replaced,
     )
 }
 
-/// Remove a top-level dotted-key TOML table block. Ports `removeTomlTable`
-/// (toml.ts:108).
+/// Remove a top-level dotted-key TOML table, as whole statements: every
+/// `[header]` block however its line is written, its sub-tables (a
+/// `[header.env]` left alone is a server entry with no command), and keys
+/// that define it with dotted keys or as an inline table. `false` with the
+/// content untouched when there is none, or when it is set inside the
+/// parent's inline table, which can't be edited safely (see
+/// [`toml_table_in_parent_value`]). Ports `removeTomlTable` (toml.ts,
+/// upstream #2771).
 pub fn remove_toml_table(content: &str, header: &str) -> (String, bool) {
-    let header_line = format!("[{header}]");
-    let Some(header_match) = find_header_index(content, &header_line) else {
+    let layout = layout_of(content, &header_path(header));
+    if layout.in_parent_value.is_some() {
         return (content.to_string(), false);
-    };
-    let block_end = find_next_table_header(content, header_match.line_end);
-    let before = content[..header_match.start].trim_end_matches('\n');
-    let after = content[block_end..].trim_start_matches('\n');
-    let sep = if !before.is_empty() && !after.is_empty() {
-        "\n\n"
-    } else {
-        ""
-    };
-    (format!("{before}{sep}{after}"), true)
-}
-
-struct TomlHeaderMatch {
-    start: usize,
-    line_end: usize,
-}
-
-/// Return our table header's line bounds while ignoring header-shaped text inside
-/// multiline values. This deliberately reuses the same lexer as the end scan so
-/// block start and end cannot disagree about TOML state. The line end lets callers
-/// start the end scan after any leading indentation instead of assuming the bare
-/// header's byte length.
-fn find_header_index(content: &str, header_line: &str) -> Option<TomlHeaderMatch> {
-    let mut state = TomlLexState::default();
-    let mut line_start = 0;
-
-    while line_start < content.len() {
-        let newline_idx = content[line_start..]
-            .find('\n')
-            .map(|relative| line_start + relative);
-        let line_end = newline_idx.unwrap_or(content.len());
-        let line = &content[line_start..line_end];
-
-        if state.multiline_string.is_none()
-            && state.array_depth == 0
-            && state.inline_table_depth == 0
-            && line
-                .trim_start_matches(&[' ', '\t'][..])
-                .starts_with(header_line)
-            && is_toml_table_header(line)
-        {
-            return Some(TomlHeaderMatch {
-                start: line_start,
-                line_end,
-            });
-        }
-
-        scan_toml_line(line, &mut state);
-        let Some(newline_idx) = newline_idx else {
-            break;
-        };
-        line_start = newline_idx + 1;
     }
+    let mut removals: Vec<(TomlRange, bool)> = layout
+        .tables
+        .iter()
+        .chain(&layout.sub_tables)
+        .map(|range| (*range, true))
+        .chain(layout.keys.iter().map(|range| (*range, false)))
+        .collect();
+    if removals.is_empty() {
+        return (content.to_string(), false);
+    }
+    // From the end of the file back, so earlier offsets stay put.
+    removals.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
 
-    None
+    let eol = line_break_of(content);
+    let mut next = content.to_string();
+    for (range, is_block) in removals {
+        next = if is_block {
+            splice_block(&next, range, None, eol)
+        } else {
+            let (start, end) = range.clamped(next.len());
+            format!("{}{}", &next[..start], &next[end..])
+        };
+    }
+    (keep_final_line_break(content, next, eol), true)
 }
 
+/// Whether `content` defines the `header` table in any form: a `[header]`
+/// block however it is written, a sub-table of it, dotted keys or an inline
+/// table. What a Codex install counts as already configured. Ports
+/// `tomlDefinesTable` (upstream #2771).
 pub(super) fn contains_toml_table(content: &str, header: &str) -> bool {
-    find_header_index(content, &format!("[{header}]")).is_some()
+    let layout = layout_of(content, &header_path(header));
+    !layout.tables.is_empty() || !layout.sub_tables.is_empty() || layout.defined.is_some()
 }
 
-/// Find the next `[...]` or `[[...]]` TOML table header. Ports
-/// `findNextTableHeader` (toml.ts:140).
-fn find_next_table_header(content: &str, from: usize) -> usize {
-    let mut state = TomlLexState::default();
-    let mut line_start = from;
-    let mut is_header_remainder = true;
+/// The statement that sets `header` inside its parent's value
+/// (`mcp_servers = { codegraph = … }`), which neither install nor uninstall
+/// can edit safely; `None` otherwise.
+pub(super) fn toml_table_in_parent_value(content: &str, header: &str) -> Option<TomlConflict> {
+    layout_of(content, &header_path(header)).in_parent_value
+}
 
-    while line_start < content.len() {
-        let newline_idx = content[line_start..]
-            .find('\n')
-            .map(|relative| line_start + relative);
-        let line_end = newline_idx.unwrap_or(content.len());
-        let line = &content[line_start..line_end];
+/// The line break a TOML file uses (its first one); `\n` when it has none.
+pub(super) fn toml_line_break(content: &str) -> &'static str {
+    line_break_of(content)
+}
 
-        if !is_header_remainder
-            && state.multiline_string.is_none()
-            && state.array_depth == 0
-            && state.inline_table_depth == 0
-            && is_toml_table_header(line)
-        {
-            return line_start;
+fn header_path(header: &str) -> Vec<String> {
+    header.split('.').map(str::to_string).collect()
+}
+
+/// `text` without the `\n` and `\r\n` line breaks at its end.
+fn trim_line_breaks_end(text: &str) -> &str {
+    let mut rest = text;
+    while let Some(shorter) = rest.strip_suffix('\n') {
+        rest = shorter.strip_suffix('\r').unwrap_or(shorter);
+    }
+    rest
+}
+
+/// `text` without the `\n` and `\r\n` line breaks at its start.
+fn trim_line_breaks_start(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        if let Some(shorter) = rest.strip_prefix("\r\n") {
+            rest = shorter;
+        } else if let Some(shorter) = rest.strip_prefix('\n') {
+            rest = shorter;
+        } else {
+            return rest;
+        }
+    }
+}
+
+/// `content` ending with a line break when `original` did: removing the last
+/// block drops it.
+fn keep_final_line_break(original: &str, mut content: String, eol: &str) -> String {
+    if !content.is_empty() && original.ends_with('\n') && !content.ends_with('\n') {
+        content.push_str(eol);
+    }
+    content
+}
+
+/// Whether `before`, everything in front of a block, is still the start of
+/// the file: nothing, or only a byte-order mark.
+fn is_file_start(before: &str) -> bool {
+    before.is_empty() || before == "\u{feff}"
+}
+
+/// Replace (or, with `replacement` `None`, remove) the block at `range`,
+/// rejoining what is around it with one blank line in the file's line breaks,
+/// the shape the installer has always left.
+fn splice_block(content: &str, range: TomlRange, replacement: Option<&str>, eol: &str) -> String {
+    let (start, end) = range.clamped(content.len());
+    let before = trim_line_breaks_end(&content[..start]);
+    let after = trim_line_breaks_start(&content[end..]);
+    let blank_line = eol.repeat(2);
+    match replacement {
+        None => {
+            let sep = if is_file_start(before) || after.is_empty() {
+                ""
+            } else {
+                blank_line.as_str()
+            };
+            format!("{before}{sep}{after}")
+        }
+        Some(block) => {
+            let sep_before = if is_file_start(before) {
+                ""
+            } else {
+                blank_line.as_str()
+            };
+            let sep_after = if after.is_empty() {
+                eol
+            } else {
+                blank_line.as_str()
+            };
+            format!("{before}{sep_before}{block}{sep_after}{after}")
+        }
+    }
+}
+
+// --- Structure scan ---
+
+/// A byte range of the file: a block, or one statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TomlRange {
+    start: usize,
+    end: usize,
+}
+
+impl TomlRange {
+    /// The range cut to `len`. Removing a later block can take the line break
+    /// at the end of an earlier one, so its end may lie past the text.
+    fn clamped(self, len: usize) -> (usize, usize) {
+        let start = self.start.min(len);
+        (start, self.end.clamp(start, len))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TomlStatementKind {
+    Table,
+    ArrayTable,
+    Key,
+}
+
+struct TomlStatement {
+    kind: TomlStatementKind,
+    /// The decoded key path; for a key, including the table it sits in.
+    /// `None` when unreadable.
+    path: Option<Vec<String>>,
+    /// The table a key sits in (for a header, its own path).
+    table: Option<Vec<String>>,
+    /// The statement's lines, its last line break included.
+    range: TomlRange,
+    /// 1-based line of the statement's first line.
+    line: usize,
+    /// For a key: whether its value is an inline table (`{`).
+    inline_table: bool,
+}
+
+/// Where the `[path]` table is defined, and what keeps it from being written.
+#[derive(Default)]
+struct TomlLayout {
+    /// `[path]` blocks: from the header line to its last key.
+    tables: Vec<TomlRange>,
+    /// Blocks of headers below `path` (`[path.env]`, `[[path.x]]`), and
+    /// `[[path]]` itself.
+    sub_tables: Vec<TomlRange>,
+    /// Key statements that define `path` outside its own blocks.
+    keys: Vec<TomlRange>,
+    /// The first definition of `path` in a form other than a `[path]` block.
+    defined: Option<TomlConflict>,
+    /// The first statement that makes a `[path]` header invalid.
+    blocked: Option<TomlConflict>,
+    /// `path` set inside a parent's value (`mcp_servers = { codegraph = … }`).
+    in_parent_value: Option<TomlConflict>,
+}
+
+fn starts_with_path(path: &[String], prefix: &[String]) -> bool {
+    prefix.len() <= path.len() && path[..prefix.len()] == *prefix
+}
+
+fn layout_of(content: &str, path: &[String]) -> TomlLayout {
+    let statements = scan_toml_statements(content);
+    // A header's block runs to the end of its last key, so blank and comment
+    // lines before the next header (a comment heading the next table) stay
+    // with what follows.
+    let block_of = |index: usize| {
+        let end = statements[index + 1..]
+            .iter()
+            .take_while(|statement| statement.kind == TomlStatementKind::Key)
+            .last()
+            .map_or(statements[index].range.end, |key| key.range.end);
+        TomlRange {
+            start: statements[index].range.start,
+            end,
+        }
+    };
+    let key_text = path.join(".");
+    let mut layout = TomlLayout::default();
+
+    for (index, statement) in statements.iter().enumerate() {
+        let Some(statement_path) = &statement.path else {
+            continue;
+        };
+        if statement.kind != TomlStatementKind::Key {
+            if statement.kind == TomlStatementKind::Table && statement_path[..] == *path {
+                layout.tables.push(block_of(index));
+            } else if starts_with_path(statement_path, path) {
+                // `[path.env]`, `[[path.x]]`, and `[[path]]`, which also
+                // defines the table as an array of tables CodeGraph does not
+                // rewrite.
+                layout.sub_tables.push(block_of(index));
+                if statement_path[..] == *path {
+                    let conflict = TomlConflict {
+                        kind: TomlConflictKind::Defined,
+                        line: statement.line,
+                        form: "an array of tables",
+                        key: key_text.clone(),
+                    };
+                    layout.blocked.get_or_insert_with(|| TomlConflict {
+                        kind: TomlConflictKind::Blocked,
+                        ..conflict.clone()
+                    });
+                    layout.defined.get_or_insert(conflict);
+                }
+            } else if statement.kind == TomlStatementKind::ArrayTable
+                && starts_with_path(path, statement_path)
+            {
+                layout.blocked.get_or_insert_with(|| TomlConflict {
+                    kind: TomlConflictKind::Blocked,
+                    line: statement.line,
+                    form: "an array of tables",
+                    key: statement_path.join("."),
+                });
+            }
+            continue;
         }
 
-        scan_toml_line(line, &mut state);
-        let Some(newline_idx) = newline_idx else {
-            break;
-        };
-        line_start = newline_idx + 1;
-        is_header_remainder = false;
+        // A key inside the table's own blocks is its body, not a definition.
+        if statement
+            .table
+            .as_ref()
+            .is_some_and(|table| starts_with_path(table, path))
+        {
+            continue;
+        }
+        if starts_with_path(statement_path, path) {
+            layout.keys.push(statement.range);
+            let form = if statement_path.len() > path.len() {
+                "dotted keys"
+            } else if statement.inline_table {
+                "an inline table"
+            } else {
+                "a value"
+            };
+            layout.defined.get_or_insert_with(|| TomlConflict {
+                kind: TomlConflictKind::Defined,
+                line: statement.line,
+                form,
+                key: statement_path.join("."),
+            });
+        } else if starts_with_path(path, statement_path) {
+            // A parent set as a value: `mcp_servers = { … }`. No `[path]`
+            // header can follow it, and anything of ours inside it can't be
+            // edited.
+            let conflict = TomlConflict {
+                kind: TomlConflictKind::Blocked,
+                line: statement.line,
+                form: if statement.inline_table {
+                    "an inline table"
+                } else {
+                    "a value"
+                },
+                key: statement_path.join("."),
+            };
+            let text = &content[statement.range.start..statement.range.end];
+            let value = &text[text.find('=').map_or(0, |eq| eq + 1)..];
+            if mentions_key(value, &path[path.len() - 1]) {
+                let defined = TomlConflict {
+                    kind: TomlConflictKind::Defined,
+                    ..conflict.clone()
+                };
+                layout
+                    .in_parent_value
+                    .get_or_insert_with(|| defined.clone());
+                layout.defined.get_or_insert(defined);
+            }
+            layout.blocked.get_or_insert(conflict);
+        }
     }
+    layout
+}
 
-    content.len()
+/// Whether `value` (an inline table's text) sets `key`: the key, bare or
+/// quoted, after `{`, `,`, `.`, whitespace or the start, followed by `=` or
+/// `.`.
+fn mentions_key(value: &str, key: &str) -> bool {
+    value.match_indices(key).any(|(at, _)| {
+        let before = &value[..at];
+        let before = before.strip_suffix(['"', '\'']).unwrap_or(before);
+        let after = &value[at + key.len()..];
+        let after = after.strip_prefix(['"', '\'']).unwrap_or(after);
+        before
+            .chars()
+            .next_back()
+            .is_none_or(|c| matches!(c, '{' | ',' | '.') || c.is_whitespace())
+            && after.trim_start().starts_with(['=', '.'])
+    })
+}
+
+/// Split `content` into statements: table headers, array-of-tables headers and
+/// `key = value` lines, each with its key path decoded. A line counts only when
+/// it starts outside a multiline value; the lines of a value that spans
+/// several are folded into the key statement that opened it. A byte-order mark
+/// at the start of the file is not part of the first statement: it is skipped
+/// there, and every offset still counts from the start of the file, so the
+/// mark stays in front of whatever is written.
+fn scan_toml_statements(content: &str) -> Vec<TomlStatement> {
+    let mut statements: Vec<TomlStatement> = Vec::new();
+    let mut state = TomlLexState::default();
+    let mut table: Option<Vec<String>> = Some(Vec::new());
+    let mut open: Option<usize> = None;
+    let mut line_start = 0;
+    let mut line = 1;
+
+    while line_start < content.len() {
+        let newline = content[line_start..]
+            .find('\n')
+            .map(|relative| line_start + relative);
+        let line_end = newline.unwrap_or(content.len());
+        let next = newline.map_or(content.len(), |newline| newline + 1);
+        let text_start = if line_start == 0 && content.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            line_start
+        };
+        let text = &content[text_start..line_end];
+        let clean = state.multiline_string.is_none()
+            && state.array_depth == 0
+            && state.inline_table_depth == 0;
+
+        if !clean {
+            if let Some(index) = open {
+                statements[index].range.end = next;
+            }
+        } else {
+            open = None;
+            let range = TomlRange {
+                start: text_start,
+                end: next,
+            };
+            if is_toml_table_header(text) {
+                let (array, path) = parse_table_header(text);
+                table.clone_from(&path);
+                statements.push(TomlStatement {
+                    kind: if array {
+                        TomlStatementKind::ArrayTable
+                    } else {
+                        TomlStatementKind::Table
+                    },
+                    table: path.clone(),
+                    path,
+                    range,
+                    line,
+                    inline_table: false,
+                });
+            } else if let Some((key, inline_table)) = parse_key_value_start(text) {
+                statements.push(TomlStatement {
+                    kind: TomlStatementKind::Key,
+                    path: table
+                        .as_ref()
+                        .map(|table| [table.as_slice(), key.as_slice()].concat()),
+                    table: table.clone(),
+                    range,
+                    line,
+                    inline_table,
+                });
+                open = Some(statements.len() - 1);
+            }
+        }
+
+        scan_toml_line(text, &mut state);
+        line_start = next;
+        line += 1;
+    }
+    statements
+}
+
+/// `[a.b]` or `[[a.b]]` (already known to be a header line): whether it is an
+/// array of tables, and its decoded path.
+fn parse_table_header(text: &str) -> (bool, Option<Vec<String>>) {
+    let mut at = skip_toml_ws(text, 0) + 1;
+    let array = text.as_bytes().get(at) == Some(&b'[');
+    if array {
+        at += 1;
+    }
+    let path = parse_dotted_key(text, skip_toml_ws(text, at)).map(|(path, _)| path);
+    (array, path)
+}
+
+/// `key = …` at the start of a line: the key's decoded path, and whether the
+/// value is an inline table.
+fn parse_key_value_start(text: &str) -> Option<(Vec<String>, bool)> {
+    let bytes = text.as_bytes();
+    let start = skip_toml_ws(text, 0);
+    if start >= bytes.len() || matches!(bytes[start], b'#' | b'\r') {
+        return None;
+    }
+    let (path, end) = parse_dotted_key(text, start)?;
+    let eq = skip_toml_ws(text, end);
+    if bytes.get(eq) != Some(&b'=') {
+        return None;
+    }
+    let inline_table = bytes.get(skip_toml_ws(text, eq + 1)) == Some(&b'{');
+    Some((path, inline_table))
+}
+
+fn skip_toml_ws(text: &str, mut at: usize) -> usize {
+    let bytes = text.as_bytes();
+    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t') {
+        at += 1;
+    }
+    at
+}
+
+/// A dotted key at `at`: bare parts, `"basic"` parts (escapes decoded) and
+/// `'literal'` parts, joined by dots with optional spaces around them. The
+/// decoded parts and the offset just past the key.
+fn parse_dotted_key(text: &str, mut at: usize) -> Option<(Vec<String>, usize)> {
+    let mut path = Vec::new();
+    loop {
+        let (part, end) = parse_key_part(text, at)?;
+        path.push(part);
+        let dot = skip_toml_ws(text, end);
+        if text.as_bytes().get(dot) != Some(&b'.') {
+            return Some((path, end));
+        }
+        at = skip_toml_ws(text, dot + 1);
+    }
+}
+
+fn parse_key_part(text: &str, at: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    match *bytes.get(at)? {
+        b'"' => {
+            let mut end = at + 1;
+            while end < bytes.len() && bytes[end] != b'"' {
+                end += if bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            if end >= bytes.len() {
+                return None;
+            }
+            Some((decode_basic_string(&text[at + 1..end])?, end + 1))
+        }
+        b'\'' => {
+            let close = at + 1 + text[at + 1..].find('\'')?;
+            Some((text[at + 1..close].to_string(), close + 1))
+        }
+        _ => {
+            let end = at
+                + bytes[at..]
+                    .iter()
+                    .take_while(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(**byte, b'_' | b'-')
+                    })
+                    .count();
+            (end > at).then(|| (text[at..end].to_string(), end))
+        }
+    }
+}
+
+/// The value of a TOML basic string's body, or `None` for an invalid escape.
+fn decode_basic_string(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let escape = chars.next()?;
+        let simple = match escape {
+            'b' => Some('\u{8}'),
+            't' => Some('\t'),
+            'n' => Some('\n'),
+            'f' => Some('\u{c}'),
+            'r' => Some('\r'),
+            'e' => Some('\u{1b}'),
+            '"' => Some('"'),
+            '\\' => Some('\\'),
+            _ => None,
+        };
+        if let Some(decoded) = simple {
+            out.push(decoded);
+            continue;
+        }
+        let width = match escape {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            _ => return None,
+        };
+        let hex: String = chars.by_ref().take(width).collect();
+        if hex.len() != width || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+    }
+    Some(out)
+}
+
+/// The offset of the first table or array-of-tables header that starts at or
+/// after `from`, or the end of `content`. A test view of the statement scan.
+#[cfg(test)]
+fn find_next_table_header(content: &str, from: usize) -> usize {
+    scan_toml_statements(content)
+        .into_iter()
+        .find(|statement| statement.kind != TomlStatementKind::Key && statement.range.start >= from)
+        .map_or(content.len(), |statement| statement.range.start)
 }
 
 #[derive(Default)]
@@ -1202,7 +1996,7 @@ mod tests {
         assert!(fs::read_to_string(&p).unwrap().contains("v2"));
 
         let removed = remove_marked_section(&p, start, end);
-        assert_eq!(removed, FileAction::Removed);
+        assert_eq!(removed, (FileAction::Removed, None));
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
 
@@ -1221,9 +2015,75 @@ mod tests {
     }
 
     #[test]
+    fn opencode_block_names_each_tool_the_way_opencode_lists_it() {
+        let opencode = OPENCODE_INSTRUCTIONS_BLOCK.as_str();
+        assert!(opencode.starts_with(&format!("{CODEGRAPH_SECTION_START}\n")));
+        assert!(opencode.ends_with(&format!("\n{CODEGRAPH_SECTION_END}")));
+        for tool in [
+            "codegraph_status",
+            "codegraph_explore",
+            "codegraph_search",
+            "codegraph_node",
+        ] {
+            assert!(
+                opencode.contains(&format!("`codegraph_{tool}`")),
+                "{tool} as OpenCode lists it"
+            );
+        }
+        assert!(opencode.contains(
+            "`codegraph_codegraph_explore` where other agents list `codegraph_explore`; if the server is registered under another key, that key replaces the first `codegraph_`."
+        ));
+        // The CLI lines read the same for every agent.
+        for line in CODEGRAPH_INSTRUCTIONS_BLOCK
+            .lines()
+            .filter(|line| line.contains("`codegraph "))
+        {
+            assert!(opencode.lines().any(|own| own == line), "kept: {line}");
+        }
+        // The block every other agent writes is the one it always wrote.
+        assert!(!CODEGRAPH_INSTRUCTIONS_BLOCK.contains("codegraph_codegraph_"));
+    }
+
+    #[test]
+    fn the_plain_block_keeps_an_opencode_block_it_finds_and_replaces_any_other() {
+        let file = ScratchFile::new("AGENTS.md");
+        let opencode = OPENCODE_INSTRUCTIONS_BLOCK.as_str();
+        let shared = crlf(&format!("# Team rules\n\n{opencode}\n"));
+        fs::write(&file.path, &shared).unwrap();
+        assert_eq!(
+            upsert_instructions_entry(&file.path, CODEGRAPH_INSTRUCTIONS_BLOCK)
+                .0
+                .action,
+            FileAction::Unchanged
+        );
+        assert_eq!(fs::read_to_string(&file.path).unwrap(), shared);
+        assert_eq!(
+            instructions_entry_action(&file.path, CODEGRAPH_INSTRUCTIONS_BLOCK),
+            (FileAction::Unchanged, None)
+        );
+
+        fs::write(&file.path, format!("{LEGACY_BLOCK}\n")).unwrap();
+        upsert_instructions_entry(&file.path, CODEGRAPH_INSTRUCTIONS_BLOCK);
+        assert_eq!(
+            fs::read_to_string(&file.path).unwrap(),
+            format!("{CODEGRAPH_INSTRUCTIONS_BLOCK}\n")
+        );
+        upsert_instructions_entry(&file.path, opencode);
+        assert_eq!(
+            fs::read_to_string(&file.path).unwrap(),
+            format!("{opencode}\n"),
+            "OpenCode replaces the plain block with its own"
+        );
+    }
+
+    #[test]
     fn instructions_entry_action_previews_without_writing() {
         let p = tmp_path("AGENTS-preview.md");
-        assert_eq!(instructions_entry_action(&p), FileAction::Created);
+        let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
+        assert_eq!(
+            instructions_entry_action(&p, block),
+            (FileAction::Created, None)
+        );
         assert!(!p.exists());
 
         fs::write(
@@ -1231,11 +2091,17 @@ mod tests {
             format!("user content\n\n{CODEGRAPH_SECTION_START}\nold\n{CODEGRAPH_SECTION_END}\n"),
         )
         .unwrap();
-        assert_eq!(instructions_entry_action(&p), FileAction::Updated);
+        assert_eq!(
+            instructions_entry_action(&p, block),
+            (FileAction::Updated, None)
+        );
         assert!(fs::read_to_string(&p).unwrap().contains("\nold\n"));
 
-        upsert_instructions_entry(&p);
-        assert_eq!(instructions_entry_action(&p), FileAction::Unchanged);
+        upsert_instructions_entry(&p, block);
+        assert_eq!(
+            instructions_entry_action(&p, block),
+            (FileAction::Unchanged, None)
+        );
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
 
@@ -1262,7 +2128,7 @@ mod tests {
         let p = tmp_path("nope.md");
         assert_eq!(
             remove_marked_section(&p, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END),
-            FileAction::Kept
+            (FileAction::Kept, None)
         );
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
@@ -1273,7 +2139,7 @@ mod tests {
         fs::write(&p, "no markers here\n").unwrap();
         assert_eq!(
             remove_marked_section(&p, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END),
-            FileAction::NotFound
+            (FileAction::NotFound, None)
         );
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
@@ -1801,6 +2667,29 @@ name = "important-user-tool"
         let _ = fs::remove_dir_all(config.parent().unwrap());
     }
 
+    /// A config that is there but can't be read as UTF-8 text is not a
+    /// missing one: a write path neither replaces it nor backs it up, and a
+    /// read-only caller still sees `{}`.
+    #[test]
+    fn a_config_that_is_not_utf8_is_neither_replaced_nor_backed_up() {
+        let config = tmp_path("settings.json");
+        let backup = config.with_extension("backup");
+        let bytes: &[u8] = b"{\n  \"theme\": \"Caf\xe9\"\n}\n";
+        fs::write(&config, bytes).unwrap();
+
+        assert!(read_json_file(&config).is_empty());
+        assert!(
+            !matches!(read_config_file(&config), ConfigRead::Missing),
+            "a file that is there is not missing"
+        );
+        let mut data = Map::new();
+        data.insert("k".to_string(), Value::from(1));
+        assert!(write_json_file(&config, &data).is_err());
+        assert_eq!(fs::read(&config).unwrap(), bytes);
+        assert!(!backup.exists(), "no backup of a file left as it is");
+        let _ = fs::remove_dir_all(config.parent().unwrap());
+    }
+
     fn tmp_path(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "cg-jsonc-{}-{}-{}",
@@ -1869,5 +2758,871 @@ name = "important-user-tool"
         assert!(out.contains("\"other\""), "sibling preserved");
         assert!(!out.contains("\"codegraph\""), "codegraph removed");
         let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    // --- The instructions section keeps everything outside its markers ---
+    //
+    // The section was found by pairing the FIRST start marker with the FIRST
+    // end marker anywhere in the file, so a stray start marker above the real
+    // section (half of an older section deleted by hand, or the marker quoted
+    // in the user's notes) made install and refresh replace everything
+    // between the two, and a lone end marker made every run append another
+    // section.
+
+    /// A section an older release wrote.
+    const LEGACY_BLOCK: &str = concat!(
+        "<!-- CODEGRAPH_START -->\n",
+        "## CodeGraph\n",
+        "\n",
+        "Prefer `codegraph_search` / `codegraph_callers` over grep.\n",
+        "<!-- CODEGRAPH_END -->",
+    );
+    /// A maintained guidance file, with text below the section too.
+    const NOTES: &str = concat!(
+        "# Global agent guidance\n",
+        "\n",
+        "## Toolset inventory\n",
+        "- ripgrep, fd, jq\n",
+        "\n",
+        "## Commit policy\n",
+        "- conventional commits",
+    );
+    const MORE: &str = "## Runtime notes\n\n- prefer the sandbox";
+    const BOM: &str = "\u{feff}";
+
+    /// What is left of an older section whose end marker was deleted by hand.
+    fn stray_start() -> String {
+        format!("{CODEGRAPH_SECTION_START}\n## CodeGraph\n\n")
+    }
+
+    fn crlf(text: &str) -> String {
+        text.replace('\n', "\r\n")
+    }
+
+    /// A file path in a fresh temp directory that is removed on drop, a
+    /// failing assertion included.
+    struct ScratchFile {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+
+    impl ScratchFile {
+        fn new(name: &str) -> Self {
+            let path = tmp_path(name);
+            let dir = path.parent().unwrap().to_path_buf();
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for ScratchFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn upsert_marked(path: &Path, content: &str) -> (FileAction, String) {
+        fs::write(path, content).unwrap();
+        upsert_marked_again(path)
+    }
+
+    fn upsert_marked_again(path: &Path) -> (FileAction, String) {
+        let action = replace_or_append_marked_section(
+            path,
+            CODEGRAPH_INSTRUCTIONS_BLOCK,
+            CODEGRAPH_SECTION_START,
+            CODEGRAPH_SECTION_END,
+        );
+        (action, fs::read_to_string(path).unwrap())
+    }
+
+    fn remove_marked(path: &Path, content: &str) -> (FileAction, Option<String>) {
+        fs::write(path, content).unwrap();
+        let (action, note) =
+            remove_marked_section(path, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
+        assert_eq!(note, None);
+        (action, fs::read_to_string(path).ok())
+    }
+
+    #[test]
+    fn a_stray_start_marker_on_the_first_line_keeps_the_text_below_it() {
+        let file = ScratchFile::new("AGENTS.md");
+        let stray = stray_start();
+        let (action, after) =
+            upsert_marked(&file.path, &format!("{stray}{NOTES}\n\n{LEGACY_BLOCK}\n"));
+        assert_eq!(
+            after,
+            format!("{stray}{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n")
+        );
+        assert_eq!(action, FileAction::Updated);
+        assert_eq!(
+            upsert_marked_again(&file.path),
+            (FileAction::Unchanged, after)
+        );
+    }
+
+    #[test]
+    fn a_stray_start_marker_with_no_section_after_it_gets_one_appended_and_keeps_its_text() {
+        let file = ScratchFile::new("AGENTS.md");
+        let content = format!(
+            "{NOTES}\n\n{}old text, end marker deleted\n\n{MORE}\n",
+            stray_start()
+        );
+        let (action, after) = upsert_marked(&file.path, &content);
+        assert_eq!(
+            after,
+            format!("{content}\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n")
+        );
+        assert_eq!(action, FileAction::Updated);
+        assert_eq!(
+            upsert_marked_again(&file.path),
+            (FileAction::Unchanged, after),
+            "the next run keeps the text below the stray marker"
+        );
+    }
+
+    #[test]
+    fn a_marker_quoted_in_a_sentence_is_the_users_text_not_a_section_edge() {
+        let file = ScratchFile::new("AGENTS.md");
+        let prose = format!("Keep your own notes above the {CODEGRAPH_SECTION_START} line.\n\n");
+        let (_, after) = upsert_marked(&file.path, &format!("{prose}{NOTES}\n\n{LEGACY_BLOCK}\n"));
+        assert_eq!(
+            after,
+            format!("{prose}{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n")
+        );
+    }
+
+    #[test]
+    fn a_lone_end_marker_no_longer_makes_every_install_append_another_section() {
+        let file = ScratchFile::new("AGENTS.md");
+        let content = format!(
+            "{NOTES}\n\nold text, start marker deleted\n{CODEGRAPH_SECTION_END}\n\n{MORE}\n"
+        );
+        let (_, first) = upsert_marked(&file.path, &content);
+        assert_eq!(
+            first,
+            format!("{content}\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n")
+        );
+        let (action, second) = upsert_marked_again(&file.path);
+        assert_eq!(
+            second.matches(CODEGRAPH_SECTION_START).count(),
+            1,
+            "one section after two installs:\n{second}"
+        );
+        assert_eq!((action, second), (FileAction::Unchanged, first));
+    }
+
+    #[test]
+    fn two_sections_keep_the_first_drop_the_duplicate_and_keep_the_text_between() {
+        let file = ScratchFile::new("AGENTS.md");
+        let (action, after) = upsert_marked(
+            &file.path,
+            &format!("{NOTES}\n\n{LEGACY_BLOCK}\n\n{MORE}\n\n{LEGACY_BLOCK}\n"),
+        );
+        assert_eq!(
+            after,
+            format!("{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n\n{MORE}\n")
+        );
+        assert_eq!(action, FileAction::Updated);
+        assert_eq!(
+            upsert_marked_again(&file.path),
+            (FileAction::Unchanged, after)
+        );
+    }
+
+    #[test]
+    fn a_crlf_file_stays_crlf_and_a_current_crlf_section_is_unchanged() {
+        let file = ScratchFile::new("AGENTS.md");
+        let (action, after) = upsert_marked(
+            &file.path,
+            &crlf(&format!("{NOTES}\n\n{LEGACY_BLOCK}\n\n{MORE}\n")),
+        );
+        assert_eq!(
+            after,
+            crlf(&format!(
+                "{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n\n{MORE}\n"
+            ))
+        );
+        assert_eq!(action, FileAction::Updated);
+        assert_eq!(
+            upsert_marked_again(&file.path),
+            (FileAction::Unchanged, after)
+        );
+
+        let current = crlf(&format!("{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}\n"));
+        assert_eq!(
+            upsert_marked(&file.path, &current),
+            (FileAction::Unchanged, current.clone())
+        );
+    }
+
+    #[test]
+    fn a_file_without_a_final_newline_keeps_that_shape() {
+        let file = ScratchFile::new("AGENTS.md");
+        let (_, after) = upsert_marked(&file.path, &format!("{NOTES}\n\n{LEGACY_BLOCK}"));
+        assert_eq!(after, format!("{NOTES}\n\n{CODEGRAPH_INSTRUCTIONS_BLOCK}"));
+    }
+
+    #[test]
+    fn appending_keeps_every_existing_byte_and_only_adds_line_breaks() {
+        let file = ScratchFile::new("AGENTS.md");
+        let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
+        for (input, expected) in [
+            (NOTES.to_string(), format!("{NOTES}\n\n{block}\n")),
+            (format!("{NOTES}\n"), format!("{NOTES}\n\n{block}\n")),
+            (format!("{NOTES}\n\n\n"), format!("{NOTES}\n\n\n{block}\n")),
+            (
+                crlf(&format!("{NOTES}\n")),
+                crlf(&format!("{NOTES}\n\n{block}\n")),
+            ),
+        ] {
+            assert_eq!(
+                upsert_marked(&file.path, &input).1,
+                expected,
+                "appending to {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_survives() {
+        let file = ScratchFile::new("AGENTS.md");
+        let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
+        assert_eq!(
+            upsert_marked(&file.path, &format!("{BOM}{NOTES}\n\n{LEGACY_BLOCK}\n")).1,
+            format!("{BOM}{NOTES}\n\n{block}\n")
+        );
+        assert_eq!(
+            upsert_marked(&file.path, &format!("{BOM}{LEGACY_BLOCK}\n\n{NOTES}\n")).1,
+            format!("{BOM}{block}\n\n{NOTES}\n")
+        );
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_section_never_the_text_after_a_stray_start_marker() {
+        let file = ScratchFile::new("AGENTS.md");
+        let stray = stray_start();
+        let (action, after) = remove_marked(
+            &file.path,
+            &format!("{stray}{NOTES}\n\n{LEGACY_BLOCK}\n\n{MORE}\n"),
+        );
+        assert_eq!(after, Some(format!("{stray}{NOTES}\n\n{MORE}\n")));
+        assert_eq!(action, FileAction::Removed);
+    }
+
+    #[test]
+    fn uninstall_removes_every_section_keeps_crlf_and_leaves_stray_markers_alone() {
+        let file = ScratchFile::new("AGENTS.md");
+        let (_, after) = remove_marked(
+            &file.path,
+            &crlf(&format!(
+                "{NOTES}\n\n{LEGACY_BLOCK}\n\n{MORE}\n\n{LEGACY_BLOCK}\n"
+            )),
+        );
+        assert_eq!(after, Some(crlf(&format!("{NOTES}\n\n{MORE}\n"))));
+
+        let strays =
+            format!("{NOTES}\n{CODEGRAPH_SECTION_START}\n{MORE}\n{CODEGRAPH_SECTION_END}x\n");
+        assert_eq!(
+            remove_marked(&file.path, &strays),
+            (FileAction::NotFound, Some(strays.clone()))
+        );
+        // A file that held nothing but the section is deleted, as before.
+        assert_eq!(
+            remove_marked(&file.path, &format!("{LEGACY_BLOCK}\n")),
+            (FileAction::Removed, None)
+        );
+    }
+
+    #[test]
+    fn the_preview_reads_sections_the_way_the_install_writes_them() {
+        let file = ScratchFile::new("AGENTS.md");
+        let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
+        fs::write(&file.path, crlf(&format!("{NOTES}\n\n{block}\n"))).unwrap();
+        assert_eq!(
+            instructions_entry_action(&file.path, block),
+            (FileAction::Unchanged, None)
+        );
+        fs::write(&file.path, format!("{}{NOTES}\n\n{block}\n", stray_start())).unwrap();
+        assert_eq!(
+            instructions_entry_action(&file.path, block),
+            (FileAction::Unchanged, None)
+        );
+        fs::write(
+            &file.path,
+            format!("{NOTES}\n\n{block}\n\n{MORE}\n\n{LEGACY_BLOCK}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            instructions_entry_action(&file.path, block),
+            (FileAction::Updated, None),
+            "a duplicate section is still to be removed"
+        );
+    }
+
+    // --- A file that can't be read as UTF-8 text is never replaced ---
+    //
+    // A file that failed to read as UTF-8 was taken for a missing one, and the
+    // section was written in its place.
+
+    /// Notes in Latin-1 (`ü` is one byte) and in UTF-16LE with a byte-order mark.
+    fn not_utf8_files() -> [Vec<u8>; 2] {
+        let utf16 = [0xff, 0xfe]
+            .into_iter()
+            .chain(
+                "# Notes\r\n\r\nKeep this.\r\n"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes),
+            )
+            .collect();
+        [b"# Notizen f\xfcr mich\n".to_vec(), utf16]
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_skipped_and_left_byte_for_byte() {
+        let file = ScratchFile::new("CLAUDE.md");
+        for bytes in not_utf8_files() {
+            fs::write(&file.path, &bytes).unwrap();
+            let action = replace_or_append_marked_section(
+                &file.path,
+                CODEGRAPH_INSTRUCTIONS_BLOCK,
+                CODEGRAPH_SECTION_START,
+                CODEGRAPH_SECTION_END,
+            );
+            assert_eq!(action, FileAction::Skipped, "{bytes:?}");
+            assert_eq!(fs::read(&file.path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn install_preview_and_uninstall_leave_a_file_they_cannot_read_alone_and_say_why() {
+        let file = ScratchFile::new("AGENTS.md");
+        let block = CODEGRAPH_INSTRUCTIONS_BLOCK;
+        let not_utf8 = format!(
+            "{} is not UTF-8 text, so CodeGraph left it unchanged. Save it as UTF-8, then run this again.",
+            file.path.display()
+        );
+        let skipped = (FileAction::Skipped, Some(not_utf8));
+        for bytes in not_utf8_files() {
+            fs::write(&file.path, &bytes).unwrap();
+            let (write, note) = upsert_instructions_entry(&file.path, block);
+            assert_eq!((write.action, note), skipped);
+            assert_eq!(instructions_entry_action(&file.path, block), skipped);
+            assert_eq!(
+                remove_marked_section(&file.path, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END),
+                skipped
+            );
+            assert_eq!(fs::read(&file.path).unwrap(), bytes);
+        }
+
+        // Only a path with nothing at it is created: a directory there is not.
+        fs::remove_file(&file.path).unwrap();
+        fs::create_dir(&file.path).unwrap();
+        let cannot_read = format!("{} can't be read (", file.path.display());
+        let (write, note) = upsert_instructions_entry(&file.path, block);
+        assert_eq!(write.action, FileAction::Skipped);
+        let note = note.expect("a note");
+        assert!(note.starts_with(&cannot_read), "{note}");
+        assert!(
+            note.ends_with("), so CodeGraph left it unchanged. Fix that, then run this again."),
+            "{note}"
+        );
+        assert_eq!(
+            instructions_entry_action(&file.path, block).0,
+            FileAction::Skipped
+        );
+        assert_eq!(
+            remove_marked_section(&file.path, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END).0,
+            FileAction::Skipped
+        );
+        assert!(file.path.is_dir());
+    }
+
+    // --- The Codex table is found however config.toml writes it ---
+    //
+    // The header search matched `[mcp_servers.codegraph]` literally, so a
+    // header with spaces inside the brackets or around the dot, a quoted or
+    // escaped key, a sub-table, or a definition written with dotted keys or as
+    // an inline table went unseen: install appended a second table, a table
+    // defined twice is invalid TOML, and Codex then loaded none of its config.
+
+    const CODEX_HEADER: &str = "mcp_servers.codegraph";
+    const OLD_BODY: &str = "command = \"codegraph\"\nargs = [\"serve\"]";
+    const TOP: &str = "model = \"o3\"";
+    const OTHER_SERVER: &str = "[mcp_servers.other]\ncommand = \"other-server\"";
+
+    fn codex_block() -> String {
+        build_toml_table(
+            CODEX_HEADER,
+            &[
+                ("command", TomlValue::Str("codegraph")),
+                ("args", TomlValue::Array(vec!["serve", "--mcp"])),
+            ],
+        )
+    }
+
+    fn parse_toml(content: &str) -> Result<toml::Table, String> {
+        toml::from_str::<toml::Table>(content).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_table_header_written_any_valid_way_is_replaced_in_place_once_and_removed() {
+        let block = codex_block();
+        let forms: [(&str, &str, &str); 8] = [
+            (
+                "indented with spaces",
+                "  [mcp_servers.codegraph]",
+                "    command = \"codegraph\"\n    args = [\"serve\"]",
+            ),
+            ("indented with a tab", "\t[mcp_servers.codegraph]", OLD_BODY),
+            (
+                "spaces inside the brackets",
+                "[ mcp_servers.codegraph ]",
+                OLD_BODY,
+            ),
+            (
+                "spaces around the dot",
+                "[mcp_servers . codegraph]",
+                OLD_BODY,
+            ),
+            ("a quoted key", "[mcp_servers.\"codegraph\"]", OLD_BODY),
+            (
+                "a literal-quoted key",
+                "['mcp_servers'.codegraph]",
+                OLD_BODY,
+            ),
+            (
+                "an escape in a quoted key",
+                "[mcp_servers.\"code\\u0067raph\"]",
+                OLD_BODY,
+            ),
+            (
+                "a comment after it",
+                "[mcp_servers.codegraph] # added by hand",
+                OLD_BODY,
+            ),
+        ];
+        let installed_shape = format!("{TOP}\n\n[mcp_servers]\n\n{block}\n\n{OTHER_SERVER}\n");
+        let removed_shape = format!("{TOP}\n\n[mcp_servers]\n\n{OTHER_SERVER}\n");
+        let mut failures = Vec::new();
+        for (form, header, body) in forms {
+            let input = format!("{TOP}\n\n[mcp_servers]\n\n{header}\n{body}\n\n{OTHER_SERVER}\n");
+            parse_toml(&input).unwrap_or_else(|error| panic!("fixture `{form}`: {error}"));
+
+            let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
+            match parse_toml(&installed) {
+                Err(error) => {
+                    failures.push(format!(
+                        "{form}: install left invalid TOML ({error}):\n{installed}"
+                    ));
+                    continue;
+                }
+                Ok(table) => {
+                    let command = table
+                        .get("mcp_servers")
+                        .and_then(|servers| servers.get("codegraph"))
+                        .and_then(|server| server.get("command"))
+                        .and_then(|command| command.as_str());
+                    if command != Some("codegraph") {
+                        failures.push(format!("{form}: installed command is {command:?}"));
+                    }
+                }
+            }
+            if installed != installed_shape || action != TomlUpsert::Replaced {
+                failures.push(format!("{form}: install gave {action:?}:\n{installed}"));
+                continue;
+            }
+            let (_, again) = upsert_toml_table(&installed, CODEX_HEADER, &block);
+            if again != TomlUpsert::Unchanged {
+                failures.push(format!("{form}: a second install gave {again:?}"));
+            }
+            let (removed, did_remove) = remove_toml_table(&input, CODEX_HEADER);
+            if removed != removed_shape || !did_remove {
+                failures.push(format!("{form}: uninstall gave {did_remove}:\n{removed}"));
+            }
+            if !contains_toml_table(&input, CODEX_HEADER) {
+                failures.push(format!("{form}: not detected as configured"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} header forms failed:\n{}",
+            failures.len(),
+            failures.join("\n---\n")
+        );
+    }
+
+    #[test]
+    fn a_crlf_config_stays_crlf_and_an_up_to_date_crlf_table_is_unchanged() {
+        let block = codex_block();
+        let input = crlf(&format!(
+            "{TOP}\n\n[mcp_servers.codegraph]\n{OLD_BODY}\n\n{OTHER_SERVER}\n"
+        ));
+        let (installed, _) = upsert_toml_table(&input, CODEX_HEADER, &block);
+        assert_eq!(
+            installed,
+            crlf(&format!("{TOP}\n\n{block}\n\n{OTHER_SERVER}\n"))
+        );
+        assert_eq!(
+            upsert_toml_table(&installed, CODEX_HEADER, &block).1,
+            TomlUpsert::Unchanged
+        );
+        assert_eq!(
+            remove_toml_table(&installed, CODEX_HEADER).0,
+            crlf(&format!("{TOP}\n\n{OTHER_SERVER}\n"))
+        );
+        // Inserting into a CRLF file uses CRLF too.
+        assert_eq!(
+            upsert_toml_table(&crlf(&format!("{TOP}\n")), CODEX_HEADER, &block).0,
+            crlf(&format!("{TOP}\n\n{block}\n"))
+        );
+    }
+
+    #[test]
+    fn a_second_table_the_old_install_appended_is_removed_so_the_file_parses_again() {
+        let block = codex_block();
+        let input = format!(
+            "{TOP}\n\n  [mcp_servers.codegraph]\n    command = \"codegraph\"\n    args = [\"serve\"]\n\n{OTHER_SERVER}\n\n{block}\n"
+        );
+        assert!(
+            parse_toml(&input).is_err(),
+            "the fixture is the broken file"
+        );
+        let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
+        assert_eq!(installed, format!("{TOP}\n\n{block}\n\n{OTHER_SERVER}\n"));
+        assert_eq!(action, TomlUpsert::Replaced);
+        assert_eq!(
+            remove_toml_table(&input, CODEX_HEADER).0,
+            format!("{TOP}\n\n{OTHER_SERVER}\n")
+        );
+    }
+
+    #[test]
+    fn look_alikes_are_never_taken_for_the_table() {
+        let block = codex_block();
+        let lookalikes = [
+            TOP,
+            "",
+            "[mcp_servers.codegraph2]",
+            "command = \"x\"",
+            "",
+            "[mcp_servers.other]",
+            "note = \"\"\"",
+            "[mcp_servers.codegraph]",
+            "\"\"\"",
+            "literal = '''",
+            "[mcp_servers.codegraph]",
+            "'''",
+            "args = [",
+            "  \"[mcp_servers.codegraph]\",",
+            "]",
+            "",
+        ]
+        .join("\n");
+        parse_toml(&lookalikes).expect("fixture is valid TOML");
+        let (installed, action) = upsert_toml_table(&lookalikes, CODEX_HEADER, &block);
+        assert_eq!(action, TomlUpsert::Inserted);
+        assert_eq!(installed, format!("{}\n\n{block}\n", lookalikes.trim_end()));
+        assert_eq!(
+            remove_toml_table(&lookalikes, CODEX_HEADER),
+            (lookalikes.clone(), false)
+        );
+        assert!(!contains_toml_table(&lookalikes, CODEX_HEADER));
+    }
+
+    #[test]
+    fn a_sub_table_is_kept_by_install_and_removed_with_the_table() {
+        let block = codex_block();
+        let env = "[mcp_servers.codegraph.env]\nCODEGRAPH_MCP_TOOLS = \"all\"";
+        let input =
+            format!("{TOP}\n\n[mcp_servers.codegraph]\n{OLD_BODY}\n\n{env}\n\n{OTHER_SERVER}\n");
+        assert_eq!(
+            upsert_toml_table(&input, CODEX_HEADER, &block).0,
+            format!("{TOP}\n\n{block}\n\n{env}\n\n{OTHER_SERVER}\n")
+        );
+        assert_eq!(
+            remove_toml_table(&input, CODEX_HEADER).0,
+            format!("{TOP}\n\n{OTHER_SERVER}\n"),
+            "a [mcp_servers.codegraph.env] left alone is a server with no command"
+        );
+        // Only the sub-table left: it is configured, and install adds the table.
+        let only_env = format!("{TOP}\n\n{env}\n");
+        assert!(contains_toml_table(&only_env, CODEX_HEADER));
+        assert_eq!(
+            upsert_toml_table(&only_env, CODEX_HEADER, &block).0,
+            format!("{TOP}\n\n{env}\n\n{block}\n")
+        );
+    }
+
+    #[test]
+    fn a_comment_heading_the_next_table_stays_with_it() {
+        let block = codex_block();
+        let comment = "# the other server, set up by hand";
+        let input =
+            format!("{TOP}\n\n[mcp_servers.codegraph]\n{OLD_BODY}\n\n{comment}\n{OTHER_SERVER}\n");
+        assert_eq!(
+            upsert_toml_table(&input, CODEX_HEADER, &block).0,
+            format!("{TOP}\n\n{block}\n\n{comment}\n{OTHER_SERVER}\n")
+        );
+        assert_eq!(
+            remove_toml_table(&input, CODEX_HEADER).0,
+            format!("{TOP}\n\n{comment}\n{OTHER_SERVER}\n")
+        );
+    }
+
+    /// A definition written other than as a `[mcp_servers.codegraph]` block.
+    struct OtherDefinition {
+        form: &'static str,
+        input: String,
+        /// 1-based line of the statement that defines the entry.
+        line: usize,
+        /// How that statement is written.
+        written: &'static str,
+        /// What uninstall leaves.
+        removed: String,
+    }
+
+    fn other_definitions() -> [OtherDefinition; 4] {
+        [
+            OtherDefinition {
+                form: "dotted keys at the top level",
+                input: format!(
+                    "mcp_servers.codegraph.command = \"codegraph\"\nmcp_servers.codegraph.args = [\"serve\", \"--mcp\"]\n{TOP}\n\n{OTHER_SERVER}\n"
+                ),
+                line: 1,
+                written: "dotted keys",
+                removed: format!("{TOP}\n\n{OTHER_SERVER}\n"),
+            },
+            OtherDefinition {
+                form: "dotted keys under [mcp_servers]",
+                input: format!(
+                    "{TOP}\n\n[mcp_servers]\ncodegraph.command = \"codegraph\"\ncodegraph.args = [\n  \"serve\",\n  \"--mcp\",\n]\nother.command = \"x\"\n"
+                ),
+                line: 4,
+                written: "dotted keys",
+                removed: format!("{TOP}\n\n[mcp_servers]\nother.command = \"x\"\n"),
+            },
+            OtherDefinition {
+                form: "an inline table under [mcp_servers]",
+                input: format!(
+                    "{TOP}\n\n[mcp_servers]\ncodegraph = {{ command = \"codegraph\", args = [\"serve\", \"--mcp\"] }}\n"
+                ),
+                line: 4,
+                written: "an inline table",
+                removed: format!("{TOP}\n\n[mcp_servers]\n"),
+            },
+            OtherDefinition {
+                form: "[[mcp_servers.codegraph]]",
+                input: format!("{TOP}\n\n[[mcp_servers.codegraph]]\ncommand = \"codegraph\"\n"),
+                line: 3,
+                written: "an array of tables",
+                removed: format!("{TOP}\n"),
+            },
+        ]
+    }
+
+    #[test]
+    fn an_entry_written_with_dotted_keys_or_inline_gets_no_second_table_and_uninstall_removes_it() {
+        let block = codex_block();
+        let mut failures = Vec::new();
+        for definition in other_definitions() {
+            let OtherDefinition {
+                form,
+                input,
+                line,
+                written,
+                removed: removed_shape,
+            } = definition;
+            parse_toml(&input).unwrap_or_else(|error| panic!("fixture `{form}`: {error}"));
+            let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
+            if installed != input {
+                failures.push(format!(
+                    "{form}: install gave {action:?} and changed the file:\n{installed}"
+                ));
+            }
+            match &action {
+                TomlUpsert::Conflict(conflict)
+                    if conflict.kind == TomlConflictKind::Defined
+                        && conflict.line == line
+                        && conflict.form == written => {}
+                other => failures.push(format!(
+                    "{form}: install gave {other:?}, not a conflict on line {line} ({written})"
+                )),
+            }
+            let (removed, did_remove) = remove_toml_table(&input, CODEX_HEADER);
+            if removed != removed_shape || !did_remove {
+                failures.push(format!("{form}: uninstall gave {did_remove}:\n{removed}"));
+            }
+            if !contains_toml_table(&input, CODEX_HEADER) {
+                failures.push(format!("{form}: not detected as configured"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} definitions failed:\n{}",
+            failures.len(),
+            failures.join("\n---\n")
+        );
+    }
+
+    /// `mcp_servers` written so that no `[mcp_servers.codegraph]` header can
+    /// follow it: the input and how it is written.
+    fn blocked_parents() -> [(String, &'static str); 3] {
+        [
+            (
+                format!("{TOP}\nmcp_servers = {{ other = {{ command = \"x\" }} }}\n"),
+                "an inline table",
+            ),
+            (format!("{TOP}\nmcp_servers = 1\n"), "a value"),
+            (
+                format!("{TOP}\n\n[[mcp_servers]]\nname = \"other\"\n"),
+                "an array of tables",
+            ),
+        ]
+    }
+
+    #[test]
+    fn mcp_servers_set_as_a_value_or_an_array_of_tables_gets_no_table_added() {
+        let block = codex_block();
+        let mut failures = Vec::new();
+        for (input, form) in blocked_parents() {
+            parse_toml(&input).unwrap_or_else(|error| panic!("fixture `{form}`: {error}"));
+            let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
+            if installed != input {
+                failures.push(format!(
+                    "mcp_servers as {form}: install gave {action:?} and changed the file:\n{installed}"
+                ));
+            }
+            match &action {
+                TomlUpsert::Conflict(conflict)
+                    if conflict.kind == TomlConflictKind::Blocked
+                        && conflict.key == "mcp_servers"
+                        && conflict.form == form => {}
+                other => failures.push(format!(
+                    "mcp_servers as {form}: install gave {other:?}, not a blocked mcp_servers"
+                )),
+            }
+            if remove_toml_table(&input, CODEX_HEADER) != (input.clone(), false) {
+                failures.push(format!("mcp_servers as {form}: uninstall changed the file"));
+            }
+            if contains_toml_table(&input, CODEX_HEADER) {
+                failures.push(format!("mcp_servers as {form}: detected as configured"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} shapes failed:\n{}",
+            failures.len(),
+            failures.join("\n---\n")
+        );
+    }
+
+    #[test]
+    fn codegraph_inside_an_inline_mcp_servers_table_is_left_alone() {
+        let block = codex_block();
+        let input = format!(
+            "{TOP}\nmcp_servers = {{ codegraph = {{ command = \"codegraph\", args = [\"serve\", \"--mcp\"] }} }}\n"
+        );
+        parse_toml(&input).expect("fixture is valid TOML");
+        let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
+        assert_eq!(installed, input);
+        assert!(
+            matches!(action, TomlUpsert::Conflict(_)),
+            "install gave {action:?}"
+        );
+        assert_eq!(
+            remove_toml_table(&input, CODEX_HEADER),
+            (input.clone(), false)
+        );
+        assert_eq!(
+            toml_table_in_parent_value(&input, CODEX_HEADER),
+            Some(TomlConflict {
+                kind: TomlConflictKind::Defined,
+                line: 2,
+                form: "an inline table",
+                key: "mcp_servers".to_string(),
+            })
+        );
+        assert!(contains_toml_table(&input, CODEX_HEADER));
+    }
+
+    // --- A byte-order mark in front of the first line ---
+    //
+    // The scan read the first line with a UTF-8 byte-order mark in front of
+    // it, so a table header, key or `mcp_servers` on that line went unseen and
+    // install added a second definition.
+
+    #[test]
+    fn a_byte_order_mark_in_front_of_the_first_line_hides_nothing_and_stays() {
+        let block = codex_block();
+
+        // The table itself on the first line: replaced in place, the mark kept.
+        let header = format!("{BOM}[mcp_servers.codegraph]\n{OLD_BODY}\n\n{OTHER_SERVER}\n");
+        assert!(contains_toml_table(&header, CODEX_HEADER));
+        let (installed, action) = upsert_toml_table(&header, CODEX_HEADER, &block);
+        assert_eq!(installed, format!("{BOM}{block}\n\n{OTHER_SERVER}\n"));
+        assert_eq!(action, TomlUpsert::Replaced);
+        parse_toml(&installed).expect("valid TOML");
+        assert_eq!(
+            upsert_toml_table(&installed, CODEX_HEADER, &block),
+            (installed.clone(), TomlUpsert::Unchanged)
+        );
+        assert_eq!(
+            remove_toml_table(&installed, CODEX_HEADER),
+            (format!("{BOM}{OTHER_SERVER}\n"), true)
+        );
+
+        // A file holding only the mark gets the table right after it.
+        assert_eq!(
+            upsert_toml_table(BOM, CODEX_HEADER, &block),
+            (format!("{BOM}{block}\n"), TomlUpsert::Inserted)
+        );
+
+        // mcp_servers set inline on the first line: no table can be added.
+        let inline = format!("{BOM}mcp_servers = {{ other = {{ command = \"x\" }} }}\n");
+        let (out, action) = upsert_toml_table(&inline, CODEX_HEADER, &block);
+        assert_eq!(out, inline);
+        assert_eq!(
+            action,
+            TomlUpsert::Conflict(TomlConflict {
+                kind: TomlConflictKind::Blocked,
+                line: 1,
+                form: "an inline table",
+                key: "mcp_servers".to_string(),
+            })
+        );
+
+        // The entry as dotted keys on the first line: left as written, and
+        // uninstall removes it, keeping the mark.
+        let dotted = format!("{BOM}mcp_servers.codegraph.command = \"x\"\n{TOP}\n");
+        assert!(contains_toml_table(&dotted, CODEX_HEADER));
+        let (out, action) = upsert_toml_table(&dotted, CODEX_HEADER, &block);
+        assert_eq!(out, dotted);
+        assert_eq!(
+            action,
+            TomlUpsert::Conflict(TomlConflict {
+                kind: TomlConflictKind::Defined,
+                line: 1,
+                form: "dotted keys",
+                key: "mcp_servers.codegraph.command".to_string(),
+            })
+        );
+        assert_eq!(
+            remove_toml_table(&dotted, CODEX_HEADER),
+            (format!("{BOM}{TOP}\n"), true)
+        );
+
+        // Only the first line is read past the mark. At the start of a later
+        // line it is part of that line, so the header after it is no header:
+        // install adds the table, and uninstall finds nothing to remove.
+        let later = format!("{TOP}\n{BOM}[mcp_servers.codegraph]\n{OLD_BODY}\n");
+        assert!(!contains_toml_table(&later, CODEX_HEADER));
+        assert_eq!(
+            upsert_toml_table(&later, CODEX_HEADER, &block),
+            (format!("{later}\n{block}\n"), TomlUpsert::Inserted)
+        );
+        assert_eq!(
+            remove_toml_table(&later, CODEX_HEADER),
+            (later.clone(), false)
+        );
     }
 }
