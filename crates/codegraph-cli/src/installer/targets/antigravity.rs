@@ -417,6 +417,69 @@ mod tests {
         );
     }
 
+    // Install moves CodeGraph's entry out of the legacy config once the
+    // unified one is preferred. When it left the unified config unchanged, it
+    // removed the legacy entry all the same, so CodeGraph was then in neither
+    // file until the user fixed the unified one and installed again.
+    #[test]
+    fn a_unified_config_left_unchanged_keeps_the_legacy_entry_and_says_neither_file_changed() {
+        let legacy_with_entry = "{\n  \"mcpServers\": {\n    \"codegraph\": { \"command\": \"codegraph\" },\n    \"mine\": { \"command\": \"x\" }\n  }\n}\n";
+        let legacy_without = "{\n  \"mcpServers\": { \"mine\": { \"command\": \"x\" } }\n}\n";
+        let unusable: [(&str, &[u8]); 2] = [
+            ("not-utf8", b"{\"theme\": \"caf\xe9\"}\n"),
+            ("unparseable", b"{ broken"),
+        ];
+        for (label, unified_bytes) in unusable {
+            for legacy_text in [legacy_with_entry, legacy_without] {
+                let fx = TempAg::new(&format!("unified-left-{label}"));
+                let unified = unified_mcp_config_path(&fx.ctx);
+                let legacy = legacy_mcp_config_path(&fx.ctx);
+                fs::create_dir_all(unified.parent().unwrap()).unwrap();
+                fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+                fs::write(&unified, unified_bytes).unwrap();
+                fs::write(&legacy, legacy_text).unwrap();
+
+                let result = AntigravityTarget.install(&fx.ctx, Location::Global, opts());
+                let context = format!("{label}, legacy {legacy_text:?}: {result:?}");
+                assert_eq!(fs::read(&unified).unwrap(), unified_bytes, "{context}");
+                assert_eq!(
+                    fs::read_to_string(&legacy).unwrap(),
+                    legacy_text,
+                    "{context}"
+                );
+                let actions: Vec<(PathBuf, FileAction)> = result
+                    .files
+                    .iter()
+                    .map(|file| (file.path.clone(), file.action))
+                    .collect();
+                assert_eq!(
+                    actions,
+                    vec![(unified.clone(), FileAction::Skipped)],
+                    "{context}"
+                );
+                let neither = format!(
+                    "Neither {} nor {} was changed: the entry an earlier install wrote to {} is removed once CodeGraph's entry is added to {}.",
+                    unified.display(),
+                    legacy.display(),
+                    legacy.display(),
+                    unified.display()
+                );
+                assert_eq!(
+                    result.notes.contains(&neither),
+                    legacy_text == legacy_with_entry,
+                    "{context}"
+                );
+                assert!(
+                    !result
+                        .notes
+                        .iter()
+                        .any(|note| note.starts_with("Restart Antigravity")),
+                    "{context}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn install_skips_unparseable_config() {
         let fx = TempAg::new("unparseable");
