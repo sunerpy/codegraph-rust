@@ -220,11 +220,14 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
                 }
                 removed_names.push(report.display_name);
             }
-            UninstallStatus::NotConfigured => {
+            UninstallStatus::NotConfigured if report.notes.is_empty() => {
                 println!(
                     "{}: not configured — nothing to remove",
                     report.display_name
                 );
+            }
+            UninstallStatus::NotConfigured => {
+                println!("{}: nothing removed", report.display_name);
             }
             UninstallStatus::Unsupported => {
                 let note = report
@@ -233,7 +236,13 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<()> {
                     .map(String::as_str)
                     .unwrap_or("unsupported location");
                 println!("{}: skipped — {note}", report.display_name);
+                continue;
             }
+        }
+        // What a target could not remove on its own, such as a Codex entry
+        // inside an inline table (upstream #2771).
+        for note in &report.notes {
+            println!("{}: {note}", report.display_name);
         }
     }
 

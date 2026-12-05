@@ -997,138 +997,607 @@ pub enum TomlValue<'a> {
     Array(Vec<&'a str>),
 }
 
+/// Why a table can't be written the usual way (upstream #2771).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TomlConflictKind {
+    /// The file already defines the table in a form CodeGraph does not
+    /// rewrite: dotted keys, an inline table, an array of tables.
+    Defined,
+    /// A table header can't be added at all: the parent is set as a value,
+    /// an inline table or an array of tables.
+    Blocked,
+}
+
+/// The statement that keeps a `[header]` table from being written as usual.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TomlConflict {
+    pub kind: TomlConflictKind,
+    /// 1-based line of the statement that causes it.
+    pub line: usize,
+    /// How that statement is written, for the message: `dotted keys`,
+    /// `an inline table`, `a value` or `an array of tables`.
+    pub form: &'static str,
+    /// The dotted key that statement sets.
+    pub key: String,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum TomlUpsert {
     Inserted,
     Replaced,
     Unchanged,
+    /// The table is defined in another form, or can't be added; the content
+    /// is returned untouched.
+    Conflict(TomlConflict),
 }
 
-/// Insert or replace a top-level dotted-key TOML table block. Ports
-/// `upsertTomlTable` (toml.ts:64).
+/// Insert or replace a top-level dotted-key TOML table block, keeping every
+/// other byte. Ports `upsertTomlTable` (toml.ts, upstream #2771).
+///
+/// The existing table is found however its header line is written (indented,
+/// spaced inside the brackets or around the dots, keys quoted or escaped, a
+/// comment after it, CRLF), and a header-shaped line inside a multiline value
+/// is never taken for it. The first table is replaced in place and further
+/// copies are removed, so a file an older install broke with a second table
+/// parses again. Sub-tables such as `[header.env]` are kept, and a block ends
+/// at its last key, so a comment heading the next table stays with that
+/// table. The block is written with the file's own line breaks.
 pub fn upsert_toml_table(content: &str, header: &str, block: &str) -> (String, TomlUpsert) {
-    let header_line = format!("[{header}]");
-    let Some(header_match) = find_header_index(content, &header_line) else {
+    let layout = layout_of(content, &header_path(header));
+    if let Some(conflict) = layout.defined.or(layout.blocked) {
+        return (content.to_string(), TomlUpsert::Conflict(conflict));
+    }
+
+    let eol = line_break_of(content);
+    let ours = with_line_breaks(block, eol);
+    let Some((first, duplicates)) = layout.tables.split_first() else {
         let trimmed = content.trim_end();
-        let sep = if trimmed.is_empty() { "" } else { "\n\n" };
-        return (format!("{trimmed}{sep}{block}\n"), TomlUpsert::Inserted);
+        let sep = if trimmed.is_empty() {
+            String::new()
+        } else {
+            eol.repeat(2)
+        };
+        return (format!("{trimmed}{sep}{ours}{eol}"), TomlUpsert::Inserted);
     };
 
-    let block_end = find_next_table_header(content, header_match.line_end);
-    let existing_block = content[header_match.start..block_end].trim_end_matches('\n');
-    if existing_block == block {
+    let existing = trim_line_breaks_end(&content[first.start..first.end]);
+    if duplicates.is_empty() && existing == ours {
         return (content.to_string(), TomlUpsert::Unchanged);
     }
 
-    let before_clean = content[..header_match.start].trim_end_matches('\n');
-    let after_clean = content[block_end..].trim_start_matches('\n');
-    let sep_before = if before_clean.is_empty() { "" } else { "\n\n" };
-    let sep_after = if after_clean.is_empty() { "\n" } else { "\n\n" };
+    // Later copies first, so the first table's offsets stay put.
+    let mut next = content.to_string();
+    for duplicate in duplicates.iter().rev() {
+        next = splice_block(&next, *duplicate, None, eol);
+    }
+    let next = keep_final_line_break(content, next, eol);
     (
-        format!("{before_clean}{sep_before}{block}{sep_after}{after_clean}"),
+        splice_block(&next, *first, Some(&ours), eol),
         TomlUpsert::Replaced,
     )
 }
 
-/// Remove a top-level dotted-key TOML table block. Ports `removeTomlTable`
-/// (toml.ts:108).
+/// Remove a top-level dotted-key TOML table, as whole statements: every
+/// `[header]` block however its line is written, its sub-tables (a
+/// `[header.env]` left alone is a server entry with no command), and keys
+/// that define it with dotted keys or as an inline table. `false` with the
+/// content untouched when there is none, or when it is set inside the
+/// parent's inline table, which can't be edited safely (see
+/// [`toml_table_in_parent_value`]). Ports `removeTomlTable` (toml.ts,
+/// upstream #2771).
 pub fn remove_toml_table(content: &str, header: &str) -> (String, bool) {
-    let header_line = format!("[{header}]");
-    let Some(header_match) = find_header_index(content, &header_line) else {
+    let layout = layout_of(content, &header_path(header));
+    if layout.in_parent_value.is_some() {
         return (content.to_string(), false);
-    };
-    let block_end = find_next_table_header(content, header_match.line_end);
-    let before = content[..header_match.start].trim_end_matches('\n');
-    let after = content[block_end..].trim_start_matches('\n');
-    let sep = if !before.is_empty() && !after.is_empty() {
-        "\n\n"
-    } else {
-        ""
-    };
-    (format!("{before}{sep}{after}"), true)
-}
-
-struct TomlHeaderMatch {
-    start: usize,
-    line_end: usize,
-}
-
-/// Return our table header's line bounds while ignoring header-shaped text inside
-/// multiline values. This deliberately reuses the same lexer as the end scan so
-/// block start and end cannot disagree about TOML state. The line end lets callers
-/// start the end scan after any leading indentation instead of assuming the bare
-/// header's byte length.
-fn find_header_index(content: &str, header_line: &str) -> Option<TomlHeaderMatch> {
-    let mut state = TomlLexState::default();
-    let mut line_start = 0;
-
-    while line_start < content.len() {
-        let newline_idx = content[line_start..]
-            .find('\n')
-            .map(|relative| line_start + relative);
-        let line_end = newline_idx.unwrap_or(content.len());
-        let line = &content[line_start..line_end];
-
-        if state.multiline_string.is_none()
-            && state.array_depth == 0
-            && state.inline_table_depth == 0
-            && line
-                .trim_start_matches(&[' ', '\t'][..])
-                .starts_with(header_line)
-            && is_toml_table_header(line)
-        {
-            return Some(TomlHeaderMatch {
-                start: line_start,
-                line_end,
-            });
-        }
-
-        scan_toml_line(line, &mut state);
-        let Some(newline_idx) = newline_idx else {
-            break;
-        };
-        line_start = newline_idx + 1;
     }
+    let mut removals: Vec<(TomlRange, bool)> = layout
+        .tables
+        .iter()
+        .chain(&layout.sub_tables)
+        .map(|range| (*range, true))
+        .chain(layout.keys.iter().map(|range| (*range, false)))
+        .collect();
+    if removals.is_empty() {
+        return (content.to_string(), false);
+    }
+    // From the end of the file back, so earlier offsets stay put.
+    removals.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
 
-    None
+    let eol = line_break_of(content);
+    let mut next = content.to_string();
+    for (range, is_block) in removals {
+        next = if is_block {
+            splice_block(&next, range, None, eol)
+        } else {
+            let (start, end) = range.clamped(next.len());
+            format!("{}{}", &next[..start], &next[end..])
+        };
+    }
+    (keep_final_line_break(content, next, eol), true)
 }
 
+/// Whether `content` defines the `header` table in any form: a `[header]`
+/// block however it is written, a sub-table of it, dotted keys or an inline
+/// table. What a Codex install counts as already configured. Ports
+/// `tomlDefinesTable` (upstream #2771).
 pub(super) fn contains_toml_table(content: &str, header: &str) -> bool {
-    find_header_index(content, &format!("[{header}]")).is_some()
+    let layout = layout_of(content, &header_path(header));
+    !layout.tables.is_empty() || !layout.sub_tables.is_empty() || layout.defined.is_some()
 }
 
-/// Find the next `[...]` or `[[...]]` TOML table header. Ports
-/// `findNextTableHeader` (toml.ts:140).
-fn find_next_table_header(content: &str, from: usize) -> usize {
-    let mut state = TomlLexState::default();
-    let mut line_start = from;
-    let mut is_header_remainder = true;
+/// The statement that sets `header` inside its parent's value
+/// (`mcp_servers = { codegraph = … }`), which neither install nor uninstall
+/// can edit safely; `None` otherwise.
+pub(super) fn toml_table_in_parent_value(content: &str, header: &str) -> Option<TomlConflict> {
+    layout_of(content, &header_path(header)).in_parent_value
+}
 
-    while line_start < content.len() {
-        let newline_idx = content[line_start..]
-            .find('\n')
-            .map(|relative| line_start + relative);
-        let line_end = newline_idx.unwrap_or(content.len());
-        let line = &content[line_start..line_end];
+/// The line break a TOML file uses (its first one); `\n` when it has none.
+pub(super) fn toml_line_break(content: &str) -> &'static str {
+    line_break_of(content)
+}
 
-        if !is_header_remainder
-            && state.multiline_string.is_none()
-            && state.array_depth == 0
-            && state.inline_table_depth == 0
-            && is_toml_table_header(line)
-        {
-            return line_start;
+fn header_path(header: &str) -> Vec<String> {
+    header.split('.').map(str::to_string).collect()
+}
+
+/// `text` without the `\n` and `\r\n` line breaks at its end.
+fn trim_line_breaks_end(text: &str) -> &str {
+    let mut rest = text;
+    while let Some(shorter) = rest.strip_suffix('\n') {
+        rest = shorter.strip_suffix('\r').unwrap_or(shorter);
+    }
+    rest
+}
+
+/// `text` without the `\n` and `\r\n` line breaks at its start.
+fn trim_line_breaks_start(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        if let Some(shorter) = rest.strip_prefix("\r\n") {
+            rest = shorter;
+        } else if let Some(shorter) = rest.strip_prefix('\n') {
+            rest = shorter;
+        } else {
+            return rest;
+        }
+    }
+}
+
+/// `content` ending with a line break when `original` did: removing the last
+/// block drops it.
+fn keep_final_line_break(original: &str, mut content: String, eol: &str) -> String {
+    if !content.is_empty() && original.ends_with('\n') && !content.ends_with('\n') {
+        content.push_str(eol);
+    }
+    content
+}
+
+/// Replace (or, with `replacement` `None`, remove) the block at `range`,
+/// rejoining what is around it with one blank line in the file's line breaks,
+/// the shape the installer has always left.
+fn splice_block(content: &str, range: TomlRange, replacement: Option<&str>, eol: &str) -> String {
+    let (start, end) = range.clamped(content.len());
+    let before = trim_line_breaks_end(&content[..start]);
+    let after = trim_line_breaks_start(&content[end..]);
+    let blank_line = eol.repeat(2);
+    match replacement {
+        None => {
+            let sep = if before.is_empty() || after.is_empty() {
+                ""
+            } else {
+                blank_line.as_str()
+            };
+            format!("{before}{sep}{after}")
+        }
+        Some(block) => {
+            let sep_before = if before.is_empty() {
+                ""
+            } else {
+                blank_line.as_str()
+            };
+            let sep_after = if after.is_empty() {
+                eol
+            } else {
+                blank_line.as_str()
+            };
+            format!("{before}{sep_before}{block}{sep_after}{after}")
+        }
+    }
+}
+
+// --- Structure scan ---
+
+/// A byte range of the file: a block, or one statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TomlRange {
+    start: usize,
+    end: usize,
+}
+
+impl TomlRange {
+    /// The range cut to `len`. Removing a later block can take the line break
+    /// at the end of an earlier one, so its end may lie past the text.
+    fn clamped(self, len: usize) -> (usize, usize) {
+        let start = self.start.min(len);
+        (start, self.end.clamp(start, len))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TomlStatementKind {
+    Table,
+    ArrayTable,
+    Key,
+}
+
+struct TomlStatement {
+    kind: TomlStatementKind,
+    /// The decoded key path; for a key, including the table it sits in.
+    /// `None` when unreadable.
+    path: Option<Vec<String>>,
+    /// The table a key sits in (for a header, its own path).
+    table: Option<Vec<String>>,
+    /// The statement's lines, its last line break included.
+    range: TomlRange,
+    /// 1-based line of the statement's first line.
+    line: usize,
+    /// For a key: whether its value is an inline table (`{`).
+    inline_table: bool,
+}
+
+/// Where the `[path]` table is defined, and what keeps it from being written.
+#[derive(Default)]
+struct TomlLayout {
+    /// `[path]` blocks: from the header line to its last key.
+    tables: Vec<TomlRange>,
+    /// Blocks of headers below `path` (`[path.env]`, `[[path.x]]`), and
+    /// `[[path]]` itself.
+    sub_tables: Vec<TomlRange>,
+    /// Key statements that define `path` outside its own blocks.
+    keys: Vec<TomlRange>,
+    /// The first definition of `path` in a form other than a `[path]` block.
+    defined: Option<TomlConflict>,
+    /// The first statement that makes a `[path]` header invalid.
+    blocked: Option<TomlConflict>,
+    /// `path` set inside a parent's value (`mcp_servers = { codegraph = … }`).
+    in_parent_value: Option<TomlConflict>,
+}
+
+fn starts_with_path(path: &[String], prefix: &[String]) -> bool {
+    prefix.len() <= path.len() && path[..prefix.len()] == *prefix
+}
+
+fn layout_of(content: &str, path: &[String]) -> TomlLayout {
+    let statements = scan_toml_statements(content);
+    // A header's block runs to the end of its last key, so blank and comment
+    // lines before the next header (a comment heading the next table) stay
+    // with what follows.
+    let block_of = |index: usize| {
+        let end = statements[index + 1..]
+            .iter()
+            .take_while(|statement| statement.kind == TomlStatementKind::Key)
+            .last()
+            .map_or(statements[index].range.end, |key| key.range.end);
+        TomlRange {
+            start: statements[index].range.start,
+            end,
+        }
+    };
+    let key_text = path.join(".");
+    let mut layout = TomlLayout::default();
+
+    for (index, statement) in statements.iter().enumerate() {
+        let Some(statement_path) = &statement.path else {
+            continue;
+        };
+        if statement.kind != TomlStatementKind::Key {
+            if statement.kind == TomlStatementKind::Table && statement_path[..] == *path {
+                layout.tables.push(block_of(index));
+            } else if starts_with_path(statement_path, path) {
+                // `[path.env]`, `[[path.x]]`, and `[[path]]`, which also
+                // defines the table as an array of tables CodeGraph does not
+                // rewrite.
+                layout.sub_tables.push(block_of(index));
+                if statement_path[..] == *path {
+                    let conflict = TomlConflict {
+                        kind: TomlConflictKind::Defined,
+                        line: statement.line,
+                        form: "an array of tables",
+                        key: key_text.clone(),
+                    };
+                    layout.blocked.get_or_insert_with(|| TomlConflict {
+                        kind: TomlConflictKind::Blocked,
+                        ..conflict.clone()
+                    });
+                    layout.defined.get_or_insert(conflict);
+                }
+            } else if statement.kind == TomlStatementKind::ArrayTable
+                && starts_with_path(path, statement_path)
+            {
+                layout.blocked.get_or_insert_with(|| TomlConflict {
+                    kind: TomlConflictKind::Blocked,
+                    line: statement.line,
+                    form: "an array of tables",
+                    key: statement_path.join("."),
+                });
+            }
+            continue;
         }
 
-        scan_toml_line(line, &mut state);
-        let Some(newline_idx) = newline_idx else {
-            break;
-        };
-        line_start = newline_idx + 1;
-        is_header_remainder = false;
+        // A key inside the table's own blocks is its body, not a definition.
+        if statement
+            .table
+            .as_ref()
+            .is_some_and(|table| starts_with_path(table, path))
+        {
+            continue;
+        }
+        if starts_with_path(statement_path, path) {
+            layout.keys.push(statement.range);
+            let form = if statement_path.len() > path.len() {
+                "dotted keys"
+            } else if statement.inline_table {
+                "an inline table"
+            } else {
+                "a value"
+            };
+            layout.defined.get_or_insert_with(|| TomlConflict {
+                kind: TomlConflictKind::Defined,
+                line: statement.line,
+                form,
+                key: statement_path.join("."),
+            });
+        } else if starts_with_path(path, statement_path) {
+            // A parent set as a value: `mcp_servers = { … }`. No `[path]`
+            // header can follow it, and anything of ours inside it can't be
+            // edited.
+            let conflict = TomlConflict {
+                kind: TomlConflictKind::Blocked,
+                line: statement.line,
+                form: if statement.inline_table {
+                    "an inline table"
+                } else {
+                    "a value"
+                },
+                key: statement_path.join("."),
+            };
+            let text = &content[statement.range.start..statement.range.end];
+            let value = &text[text.find('=').map_or(0, |eq| eq + 1)..];
+            if mentions_key(value, &path[path.len() - 1]) {
+                let defined = TomlConflict {
+                    kind: TomlConflictKind::Defined,
+                    ..conflict.clone()
+                };
+                layout
+                    .in_parent_value
+                    .get_or_insert_with(|| defined.clone());
+                layout.defined.get_or_insert(defined);
+            }
+            layout.blocked.get_or_insert(conflict);
+        }
     }
+    layout
+}
 
-    content.len()
+/// Whether `value` (an inline table's text) sets `key`: the key, bare or
+/// quoted, after `{`, `,`, `.`, whitespace or the start, followed by `=` or
+/// `.`.
+fn mentions_key(value: &str, key: &str) -> bool {
+    value.match_indices(key).any(|(at, _)| {
+        let before = &value[..at];
+        let before = before.strip_suffix(['"', '\'']).unwrap_or(before);
+        let after = &value[at + key.len()..];
+        let after = after.strip_prefix(['"', '\'']).unwrap_or(after);
+        before
+            .chars()
+            .next_back()
+            .is_none_or(|c| matches!(c, '{' | ',' | '.') || c.is_whitespace())
+            && after.trim_start().starts_with(['=', '.'])
+    })
+}
+
+/// Split `content` into statements: table headers, array-of-tables headers and
+/// `key = value` lines, each with its key path decoded. A line counts only when
+/// it starts outside a multiline value; the lines of a value that spans
+/// several are folded into the key statement that opened it.
+fn scan_toml_statements(content: &str) -> Vec<TomlStatement> {
+    let mut statements: Vec<TomlStatement> = Vec::new();
+    let mut state = TomlLexState::default();
+    let mut table: Option<Vec<String>> = Some(Vec::new());
+    let mut open: Option<usize> = None;
+    let mut line_start = 0;
+    let mut line = 1;
+
+    while line_start < content.len() {
+        let newline = content[line_start..]
+            .find('\n')
+            .map(|relative| line_start + relative);
+        let line_end = newline.unwrap_or(content.len());
+        let next = newline.map_or(content.len(), |newline| newline + 1);
+        let text = &content[line_start..line_end];
+        let clean = state.multiline_string.is_none()
+            && state.array_depth == 0
+            && state.inline_table_depth == 0;
+
+        if !clean {
+            if let Some(index) = open {
+                statements[index].range.end = next;
+            }
+        } else {
+            open = None;
+            let range = TomlRange {
+                start: line_start,
+                end: next,
+            };
+            if is_toml_table_header(text) {
+                let (array, path) = parse_table_header(text);
+                table.clone_from(&path);
+                statements.push(TomlStatement {
+                    kind: if array {
+                        TomlStatementKind::ArrayTable
+                    } else {
+                        TomlStatementKind::Table
+                    },
+                    table: path.clone(),
+                    path,
+                    range,
+                    line,
+                    inline_table: false,
+                });
+            } else if let Some((key, inline_table)) = parse_key_value_start(text) {
+                statements.push(TomlStatement {
+                    kind: TomlStatementKind::Key,
+                    path: table
+                        .as_ref()
+                        .map(|table| [table.as_slice(), key.as_slice()].concat()),
+                    table: table.clone(),
+                    range,
+                    line,
+                    inline_table,
+                });
+                open = Some(statements.len() - 1);
+            }
+        }
+
+        scan_toml_line(text, &mut state);
+        line_start = next;
+        line += 1;
+    }
+    statements
+}
+
+/// `[a.b]` or `[[a.b]]` (already known to be a header line): whether it is an
+/// array of tables, and its decoded path.
+fn parse_table_header(text: &str) -> (bool, Option<Vec<String>>) {
+    let mut at = skip_toml_ws(text, 0) + 1;
+    let array = text.as_bytes().get(at) == Some(&b'[');
+    if array {
+        at += 1;
+    }
+    let path = parse_dotted_key(text, skip_toml_ws(text, at)).map(|(path, _)| path);
+    (array, path)
+}
+
+/// `key = …` at the start of a line: the key's decoded path, and whether the
+/// value is an inline table.
+fn parse_key_value_start(text: &str) -> Option<(Vec<String>, bool)> {
+    let bytes = text.as_bytes();
+    let start = skip_toml_ws(text, 0);
+    if start >= bytes.len() || matches!(bytes[start], b'#' | b'\r') {
+        return None;
+    }
+    let (path, end) = parse_dotted_key(text, start)?;
+    let eq = skip_toml_ws(text, end);
+    if bytes.get(eq) != Some(&b'=') {
+        return None;
+    }
+    let inline_table = bytes.get(skip_toml_ws(text, eq + 1)) == Some(&b'{');
+    Some((path, inline_table))
+}
+
+fn skip_toml_ws(text: &str, mut at: usize) -> usize {
+    let bytes = text.as_bytes();
+    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t') {
+        at += 1;
+    }
+    at
+}
+
+/// A dotted key at `at`: bare parts, `"basic"` parts (escapes decoded) and
+/// `'literal'` parts, joined by dots with optional spaces around them. The
+/// decoded parts and the offset just past the key.
+fn parse_dotted_key(text: &str, mut at: usize) -> Option<(Vec<String>, usize)> {
+    let mut path = Vec::new();
+    loop {
+        let (part, end) = parse_key_part(text, at)?;
+        path.push(part);
+        let dot = skip_toml_ws(text, end);
+        if text.as_bytes().get(dot) != Some(&b'.') {
+            return Some((path, end));
+        }
+        at = skip_toml_ws(text, dot + 1);
+    }
+}
+
+fn parse_key_part(text: &str, at: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    match *bytes.get(at)? {
+        b'"' => {
+            let mut end = at + 1;
+            while end < bytes.len() && bytes[end] != b'"' {
+                end += if bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            if end >= bytes.len() {
+                return None;
+            }
+            Some((decode_basic_string(&text[at + 1..end])?, end + 1))
+        }
+        b'\'' => {
+            let close = at + 1 + text[at + 1..].find('\'')?;
+            Some((text[at + 1..close].to_string(), close + 1))
+        }
+        _ => {
+            let end = at
+                + bytes[at..]
+                    .iter()
+                    .take_while(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(**byte, b'_' | b'-')
+                    })
+                    .count();
+            (end > at).then(|| (text[at..end].to_string(), end))
+        }
+    }
+}
+
+/// The value of a TOML basic string's body, or `None` for an invalid escape.
+fn decode_basic_string(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let escape = chars.next()?;
+        let simple = match escape {
+            'b' => Some('\u{8}'),
+            't' => Some('\t'),
+            'n' => Some('\n'),
+            'f' => Some('\u{c}'),
+            'r' => Some('\r'),
+            'e' => Some('\u{1b}'),
+            '"' => Some('"'),
+            '\\' => Some('\\'),
+            _ => None,
+        };
+        if let Some(decoded) = simple {
+            out.push(decoded);
+            continue;
+        }
+        let width = match escape {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            _ => return None,
+        };
+        let hex: String = chars.by_ref().take(width).collect();
+        if hex.len() != width || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+    }
+    Some(out)
+}
+
+/// The offset of the first table or array-of-tables header that starts at or
+/// after `from`, or the end of `content`. A test view of the statement scan.
+#[cfg(test)]
+fn find_next_table_header(content: &str, from: usize) -> usize {
+    scan_toml_statements(content)
+        .into_iter()
+        .find(|statement| statement.kind != TomlStatementKind::Key && statement.range.start >= from)
+        .map_or(content.len(), |statement| statement.range.start)
 }
 
 #[derive(Default)]
@@ -2570,10 +3039,8 @@ name = "important-user-tool"
         form: &'static str,
         input: String,
         /// 1-based line of the statement that defines the entry.
-        #[allow(dead_code)]
         line: usize,
         /// How that statement is written.
-        #[allow(dead_code)]
         written: &'static str,
         /// What uninstall leaves.
         removed: String,
@@ -2626,8 +3093,9 @@ name = "important-user-tool"
             let OtherDefinition {
                 form,
                 input,
+                line,
+                written,
                 removed: removed_shape,
-                ..
             } = definition;
             parse_toml(&input).unwrap_or_else(|error| panic!("fixture `{form}`: {error}"));
             let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
@@ -2635,6 +3103,15 @@ name = "important-user-tool"
                 failures.push(format!(
                     "{form}: install gave {action:?} and changed the file:\n{installed}"
                 ));
+            }
+            match &action {
+                TomlUpsert::Conflict(conflict)
+                    if conflict.kind == TomlConflictKind::Defined
+                        && conflict.line == line
+                        && conflict.form == written => {}
+                other => failures.push(format!(
+                    "{form}: install gave {other:?}, not a conflict on line {line} ({written})"
+                )),
             }
             let (removed, did_remove) = remove_toml_table(&input, CODEX_HEADER);
             if removed != removed_shape || !did_remove {
@@ -2680,6 +3157,15 @@ name = "important-user-tool"
                     "mcp_servers as {form}: install gave {action:?} and changed the file:\n{installed}"
                 ));
             }
+            match &action {
+                TomlUpsert::Conflict(conflict)
+                    if conflict.kind == TomlConflictKind::Blocked
+                        && conflict.key == "mcp_servers"
+                        && conflict.form == form => {}
+                other => failures.push(format!(
+                    "mcp_servers as {form}: install gave {other:?}, not a blocked mcp_servers"
+                )),
+            }
             if remove_toml_table(&input, CODEX_HEADER) != (input.clone(), false) {
                 failures.push(format!("mcp_servers as {form}: uninstall changed the file"));
             }
@@ -2702,10 +3188,24 @@ name = "important-user-tool"
             "{TOP}\nmcp_servers = {{ codegraph = {{ command = \"codegraph\", args = [\"serve\", \"--mcp\"] }} }}\n"
         );
         parse_toml(&input).expect("fixture is valid TOML");
-        assert_eq!(upsert_toml_table(&input, CODEX_HEADER, &block).0, input);
+        let (installed, action) = upsert_toml_table(&input, CODEX_HEADER, &block);
+        assert_eq!(installed, input);
+        assert!(
+            matches!(action, TomlUpsert::Conflict(_)),
+            "install gave {action:?}"
+        );
         assert_eq!(
             remove_toml_table(&input, CODEX_HEADER),
             (input.clone(), false)
+        );
+        assert_eq!(
+            toml_table_in_parent_value(&input, CODEX_HEADER),
+            Some(TomlConflict {
+                kind: TomlConflictKind::Defined,
+                line: 2,
+                form: "an inline table",
+                key: "mcp_servers".to_string(),
+            })
         );
         assert!(contains_toml_table(&input, CODEX_HEADER));
     }
