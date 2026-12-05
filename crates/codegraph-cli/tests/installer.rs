@@ -1830,3 +1830,163 @@ fn an_uninstall_that_only_left_files_unchanged_does_not_say_codegraph_was_not_co
         "{out}"
     );
 }
+
+// ===================== No note about MCP changes after a skipped config ======
+//
+// An install that left an agent's MCP config unchanged still printed what
+// follows a change to it: "CodeGraph MCP configured for project …", "Restart …
+// for MCP changes to take effect." and, for a Codex project, that its config
+// applies once the project is trusted. None of it holds when the config was
+// skipped, and the summary says the server was not added.
+
+/// Each target and location whose install follows a change to its MCP config
+/// with notes, and those notes.
+const MCP_CHANGE_NOTES: &[(&str, &str, &[&str])] = &[
+    (
+        "zed",
+        "local",
+        &[
+            "CodeGraph MCP configured for project",
+            "Restart Zed for MCP changes to take effect.",
+        ],
+    ),
+    (
+        "kiro",
+        "local",
+        &[
+            "CodeGraph MCP configured for project",
+            "Restart Kiro for MCP changes to take effect.",
+        ],
+    ),
+    (
+        "trae",
+        "local",
+        &[
+            "CodeGraph MCP configured for project",
+            "Restart Trae for MCP changes to take effect.",
+        ],
+    ),
+    (
+        "qoder",
+        "local",
+        &[
+            "CodeGraph MCP configured for project",
+            "Restart Qoder for MCP changes to take effect.",
+        ],
+    ),
+    (
+        "vscode",
+        "local",
+        &[
+            "CodeGraph MCP configured for project",
+            "Reload VS Code for MCP changes to take effect.",
+        ],
+    ),
+    (
+        "cursor",
+        "local",
+        &["Restart Cursor for MCP changes to take effect."],
+    ),
+    (
+        "cursor",
+        "global",
+        &["Restart Cursor for MCP changes to take effect."],
+    ),
+    (
+        "antigravity",
+        "global",
+        &["Restart Antigravity for MCP changes to take effect."],
+    ),
+    (
+        "trae",
+        "global",
+        &["Restart Trae for MCP changes to take effect."],
+    ),
+    (
+        "qoder",
+        "global",
+        &["Restart Qoder for MCP changes to take effect."],
+    ),
+    (
+        "vscode",
+        "global",
+        &["Reload VS Code for MCP changes to take effect."],
+    ),
+    (
+        "jetbrains",
+        "global",
+        &["Restart the IDE for MCP changes to take effect."],
+    ),
+    (
+        "codex",
+        "local",
+        &["only after this project is marked trusted"],
+    ),
+];
+
+/// The MCP config `id` installs into at `location`, put in place holding
+/// `bytes` when given. Qoder's global config is found only once Qoder has
+/// made its directory, so that config is always put in place.
+fn mcp_config_for(fx: &Fixture, id: &str, location: &str, bytes: Option<&[u8]>) -> PathBuf {
+    if (id, location) == ("qoder", "global") {
+        let file = fx
+            .home
+            .join(".qoder-server")
+            .join("data")
+            .join("Machine")
+            .join("mcp.json");
+        write_bytes(&file, bytes.unwrap_or(b"{}\n"));
+        return file;
+    }
+    let file = json_config(fx, id, location);
+    if let Some(bytes) = bytes {
+        write_bytes(&file, bytes);
+    }
+    file
+}
+
+#[test]
+fn an_install_that_left_the_mcp_config_unchanged_prints_no_note_about_mcp_changes() {
+    let mut failures = Vec::new();
+    for &(id, location, notes) in MCP_CHANGE_NOTES {
+        let target = format!("--target={id}");
+        let at = format!("--{location}");
+        let args = ["install", target.as_str(), at.as_str(), "--yes"];
+
+        let fx = Fixture::new(&format!("mcp-notes-normal-{id}-{location}"));
+        mcp_config_for(&fx, id, location, None);
+        let out = install_summary(&fx, &args);
+        for note in notes {
+            if !out.contains(note) {
+                failures.push(format!(
+                    "{id} {location} normal install: no {note:?}: {out}"
+                ));
+            }
+        }
+
+        let fx = Fixture::new(&format!("mcp-notes-skipped-{id}-{location}"));
+        let unusable: &[u8] = if id == "codex" {
+            b"mcp_servers = 1\n"
+        } else {
+            b"{ broken"
+        };
+        let file = mcp_config_for(&fx, id, location, Some(unusable));
+        let out = install_summary(&fx, &args);
+        if fs::read(&file).unwrap() != unusable {
+            failures.push(format!(
+                "{id} {location}: {} was changed: {out}",
+                file.display()
+            ));
+        }
+        let skipped = format!(": Skipped (left unchanged) {}\n", fx.shown(&file));
+        if !out.contains(&skipped) {
+            failures.push(format!("{id} {location}: no Skipped line: {out}"));
+        }
+        for note in notes {
+            if out.contains(note) {
+                failures.push(format!("{id} {location} skipped config: {note:?}: {out}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
