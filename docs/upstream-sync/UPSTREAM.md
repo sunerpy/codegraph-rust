@@ -330,9 +330,13 @@ methods and functions, were found the same way. Upstream's
 there is no upstream fix to port.
 
 Both lookups now start from the declaration itself.
-`first_named_sibling_at` (`crates/codegraph-extract/src/walker.rs`) steps
-back only over the zero-width named siblings that start at the declaration's
-byte, and the decorators are read from there with `prev_named_sibling`. The
+`named_sibling_before_run` (`crates/codegraph-extract/src/walker.rs`) takes
+the declaration's previous named sibling, steps back over the zero-width named
+siblings that start at the declaration's byte, and returns the sibling before
+them; the decorators are read backwards from there with `prev_named_sibling`.
+A tree-sitter node keeps no link to its parent, so each `prev_named_sibling`
+call walks down from the root of the tree; a declaration makes one such call,
+plus one per zero-width sibling stepped over and one per decorator. The
 decorator kinds, the stop at the first sibling of another kind, the
 declaration's own children, the `modifiers` descent and the Dart wrappers are
 unchanged. It is on the branch and unreleased.
