@@ -132,6 +132,8 @@ fn run_install_with_ctx(ctx: InstallContext, args: InstallArgs) -> Result<()> {
         front_load_hook: args.front_load_hook,
     };
     let mut installed_ids: Vec<TargetId> = Vec::new();
+    // Agents whose MCP config the install left unchanged, with those files.
+    let mut not_added: Vec<(&'static str, Vec<PathBuf>)> = Vec::new();
     for target in &targets {
         if !target.supports_location(location) {
             println!(
@@ -147,21 +149,80 @@ fn run_install_with_ctx(ctx: InstallContext, args: InstallArgs) -> Result<()> {
         let result = target.install(&ctx, location, opts);
         installed_ids.push(target.id());
         report_write_result(target.display_name(), &ctx, &result);
+        let skipped = skipped_mcp_configs(*target, &ctx, location, &result);
+        if !skipped.is_empty() {
+            not_added.push((target.display_name(), skipped));
+        }
         if target.supports_skills(location) {
             let skill_result = target.install_skill(&ctx, location, false);
             report_write_result(target.display_name(), &ctx, &skill_result);
         }
     }
 
-    if !installed_ids.is_empty() {
-        let names: Vec<&str> = targets.iter().map(|t| t.display_name()).collect();
+    // The Done line lists only the agents CodeGraph's MCP server was added
+    // for. The others are named on a line of their own, with the file to look
+    // at; the exit status stays 0, as for any config install skips.
+    let added = installed_ids.len() - not_added.len();
+    if added > 0 {
+        let names: Vec<&str> = targets
+            .iter()
+            .map(|t| t.display_name())
+            .filter(|name| !not_added.iter().any(|(other, _)| other == name))
+            .collect();
         println!(
             "\nDone! Restart your agent{} to use CodeGraph: {}",
-            if installed_ids.len() > 1 { "s" } else { "" },
+            if added > 1 { "s" } else { "" },
             names.join(", ")
         );
     }
+    if !not_added.is_empty() {
+        println!("\n{}", not_added_line(&ctx, &not_added));
+    }
     Ok(())
+}
+
+/// The files holding `target`'s MCP entry that its install left unchanged:
+/// a JSON config that doesn't parse, a Codex or Hermes config whose shape
+/// can't take the entry, a config that can't be read as UTF-8 text. The
+/// target's instructions file is the one other file an install leaves
+/// unchanged that way, and the MCP server is added without it.
+fn skipped_mcp_configs(
+    target: &dyn AgentTarget,
+    ctx: &InstallContext,
+    location: Location,
+    result: &WriteResult,
+) -> Vec<PathBuf> {
+    let instructions = target.managed_instructions_path(ctx, location);
+    result
+        .files
+        .iter()
+        .filter(|file| {
+            file.action == FileAction::Skipped && instructions.as_ref() != Some(&file.path)
+        })
+        .map(|file| file.path.clone())
+        .collect()
+}
+
+/// The line that names each agent CodeGraph's MCP server was not added for,
+/// and the file it left unchanged.
+fn not_added_line(ctx: &InstallContext, not_added: &[(&str, Vec<PathBuf>)]) -> String {
+    let files: usize = not_added.iter().map(|(_, paths)| paths.len()).sum();
+    let agents: Vec<String> = not_added
+        .iter()
+        .map(|(name, paths)| {
+            let paths: Vec<String> = paths.iter().map(|path| tildify(ctx, path)).collect();
+            format!("{name} ({})", paths.join(", "))
+        })
+        .collect();
+    let (left, fix) = if files == 1 {
+        ("that file was", "it")
+    } else {
+        ("those files were", "them")
+    };
+    format!(
+        "CodeGraph's MCP server was not added for {}: {left} left unchanged. Fix {fix}, then run `codegraph install` again.",
+        agents.join(", ")
+    )
 }
 
 /// Install project-level (`Location::Local`) MCP config for the given target
