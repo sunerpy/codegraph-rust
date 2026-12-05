@@ -1429,6 +1429,13 @@ mod tests {
 
         fx.uninstall();
         assert_eq!(fx.read(), text);
+
+        // Only the first line is read past the mark. At the start of a later
+        // line it is part of that line, so the key after it is not
+        // mcp_servers and the codegraph entry under it is not found.
+        let later = "model: big\n\u{feff}mcp_servers:\n  codegraph:\n    command: x\n";
+        assert!(find_top(&split_text(later).lines, "mcp_servers").is_none());
+        assert!(!has_codegraph_mcp_server(later));
     }
 
     #[test]

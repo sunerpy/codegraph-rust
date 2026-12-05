@@ -3610,5 +3610,19 @@ name = "important-user-tool"
             remove_toml_table(&dotted, CODEX_HEADER),
             (format!("{BOM}{TOP}\n"), true)
         );
+
+        // Only the first line is read past the mark. At the start of a later
+        // line it is part of that line, so the header after it is no header:
+        // install adds the table, and uninstall finds nothing to remove.
+        let later = format!("{TOP}\n{BOM}[mcp_servers.codegraph]\n{OLD_BODY}\n");
+        assert!(!contains_toml_table(&later, CODEX_HEADER));
+        assert_eq!(
+            upsert_toml_table(&later, CODEX_HEADER, &block),
+            (format!("{later}\n{block}\n"), TomlUpsert::Inserted)
+        );
+        assert_eq!(
+            remove_toml_table(&later, CODEX_HEADER),
+            (later.clone(), false)
+        );
     }
 }
