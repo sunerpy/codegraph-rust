@@ -11,9 +11,9 @@ use std::path::PathBuf;
 
 use super::super::shared::{
     self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, TextRead, TomlConflictKind, TomlUpsert,
-    TomlValue, atomic_write_file, build_toml_table, contains_toml_table, mcp_server_config,
-    read_text_file, remove_toml_table, toml_line_break, toml_table_in_parent_value,
-    upsert_instructions_entry, upsert_toml_table,
+    TomlValue, atomic_write_file, build_toml_table, contains_toml_table, is_blank,
+    mcp_server_config, read_text_file, remove_toml_table, toml_line_break,
+    toml_table_in_parent_value, upsert_instructions_entry, upsert_toml_table,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -124,7 +124,8 @@ impl AgentTarget for CodexTarget {
             TextRead::Text(content) => {
                 let (next_content, removed) = remove_toml_table(&content, TOML_HEADER);
                 if removed {
-                    if next_content.trim().is_empty() {
+                    // Nothing but whitespace and a byte-order mark is left.
+                    if is_blank(&next_content) {
                         let _ = fs::remove_file(&toml_path);
                     } else {
                         let _ = atomic_write_file(

@@ -810,7 +810,7 @@ fn with_line_breaks(text: &str, eol: &str) -> String {
 }
 
 /// True when `text` holds nothing but whitespace (and a byte-order mark).
-fn is_blank(text: &str) -> bool {
+pub(super) fn is_blank(text: &str) -> bool {
     text.strip_prefix('\u{feff}')
         .unwrap_or(text)
         .trim()
@@ -1152,7 +1152,7 @@ pub fn upsert_toml_table(content: &str, header: &str, block: &str) -> (String, T
     let ours = with_line_breaks(block, eol);
     let Some((first, duplicates)) = layout.tables.split_first() else {
         let trimmed = content.trim_end();
-        let sep = if trimmed.is_empty() {
+        let sep = if is_file_start(trimmed) {
             String::new()
         } else {
             eol.repeat(2)
@@ -1273,6 +1273,12 @@ fn keep_final_line_break(original: &str, mut content: String, eol: &str) -> Stri
     content
 }
 
+/// Whether `before`, everything in front of a block, is still the start of
+/// the file: nothing, or only a byte-order mark.
+fn is_file_start(before: &str) -> bool {
+    before.is_empty() || before == "\u{feff}"
+}
+
 /// Replace (or, with `replacement` `None`, remove) the block at `range`,
 /// rejoining what is around it with one blank line in the file's line breaks,
 /// the shape the installer has always left.
@@ -1283,7 +1289,7 @@ fn splice_block(content: &str, range: TomlRange, replacement: Option<&str>, eol:
     let blank_line = eol.repeat(2);
     match replacement {
         None => {
-            let sep = if before.is_empty() || after.is_empty() {
+            let sep = if is_file_start(before) || after.is_empty() {
                 ""
             } else {
                 blank_line.as_str()
@@ -1291,7 +1297,7 @@ fn splice_block(content: &str, range: TomlRange, replacement: Option<&str>, eol:
             format!("{before}{sep}{after}")
         }
         Some(block) => {
-            let sep_before = if before.is_empty() {
+            let sep_before = if is_file_start(before) {
                 ""
             } else {
                 blank_line.as_str()
@@ -1500,7 +1506,10 @@ fn mentions_key(value: &str, key: &str) -> bool {
 /// Split `content` into statements: table headers, array-of-tables headers and
 /// `key = value` lines, each with its key path decoded. A line counts only when
 /// it starts outside a multiline value; the lines of a value that spans
-/// several are folded into the key statement that opened it.
+/// several are folded into the key statement that opened it. A byte-order mark
+/// at the start of the file is not part of the first statement: it is skipped
+/// there, and every offset still counts from the start of the file, so the
+/// mark stays in front of whatever is written.
 fn scan_toml_statements(content: &str) -> Vec<TomlStatement> {
     let mut statements: Vec<TomlStatement> = Vec::new();
     let mut state = TomlLexState::default();
@@ -1515,7 +1524,12 @@ fn scan_toml_statements(content: &str) -> Vec<TomlStatement> {
             .map(|relative| line_start + relative);
         let line_end = newline.unwrap_or(content.len());
         let next = newline.map_or(content.len(), |newline| newline + 1);
-        let text = &content[line_start..line_end];
+        let text_start = if line_start == 0 && content.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            line_start
+        };
+        let text = &content[text_start..line_end];
         let clean = state.multiline_string.is_none()
             && state.array_depth == 0
             && state.inline_table_depth == 0;
@@ -1527,7 +1541,7 @@ fn scan_toml_statements(content: &str) -> Vec<TomlStatement> {
         } else {
             open = None;
             let range = TomlRange {
-                start: line_start,
+                start: text_start,
                 end: next,
             };
             if is_toml_table_header(text) {

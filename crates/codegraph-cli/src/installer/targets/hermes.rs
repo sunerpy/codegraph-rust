@@ -268,14 +268,22 @@ fn write_hermes_config(ctx: &InstallContext) -> (FileWrite, Vec<String>) {
 
 // --- Line-level YAML: just the shapes Hermes and its users write for these keys.
 
-/// A file's lines (without their line breaks) and the line break it uses.
+/// A file's lines (without their line breaks), the line break it uses, and
+/// the byte-order mark it starts with, if any.
 struct Text {
     lines: Vec<String>,
     eol: &'static str,
+    bom: &'static str,
 }
 
-/// Split on `\r\n`, `\r` or `\n`; the file's line break is its first one.
+/// Split on `\r\n`, `\r` or `\n`; the file's line break is its first one. A
+/// byte-order mark at the start is kept apart, so the first line reads like
+/// any other, and [`join_text`] writes it back in front.
 fn split_text(content: &str) -> Text {
+    let (bom, content) = match content.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", content),
+    };
     let eol = match content.find(['\r', '\n']) {
         Some(at) if content[at..].starts_with("\r\n") => "\r\n",
         _ => "\n",
@@ -293,11 +301,12 @@ fn split_text(content: &str) -> Text {
             lines.pop();
         }
     }
-    Text { lines, eol }
+    Text { lines, eol, bom }
 }
 
 /// The lines joined with the file's own line break, ending with one; no
-/// trailing blank lines.
+/// trailing blank lines. The byte-order mark the file started with comes
+/// first.
 fn join_text(text: &Text) -> String {
     let mut lines: &[String] = &text.lines;
     while let Some((last, rest)) = lines.split_last()
@@ -306,9 +315,9 @@ fn join_text(text: &Text) -> String {
         lines = rest;
     }
     if lines.is_empty() {
-        return String::new();
+        return text.bom.to_string();
     }
-    format!("{}{}", lines.join(text.eol), text.eol)
+    format!("{}{}{}", text.bom, lines.join(text.eol), text.eol)
 }
 
 fn indent_of(line: &str) -> usize {
