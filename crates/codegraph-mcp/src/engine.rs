@@ -36,7 +36,9 @@ use crate::dynamic_boundaries::scan_dynamic_dispatch;
 use crate::explore_budget::{ExploreOutputBudget, get_explore_output_budget};
 use crate::explore_gather::{self, HIGH_VALUE_KINDS};
 use crate::explore_rank;
-use crate::outside_root::{CONTEXT_NOTICE_PREFIX, Containment, OutsideReason, containment};
+use crate::outside_root::{
+    CONTEXT_NOTICE_PREFIX, Containment, OutsideReason, OutsideReasonText, containment,
+};
 use crate::protocol::ToolResult;
 use crate::query_paths::{
     QueryLineAnchor, extract_query_paths_with_probes, query_might_contain_paths,
