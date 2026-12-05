@@ -1528,3 +1528,223 @@ fn agents_whose_json_or_unreadable_config_was_left_unchanged_are_named_with_thei
     );
     assert_eq!(fs::read(&claude_json).unwrap(), b"{ broken");
 }
+
+// ===================== JSON configs the installer can't read =================
+//
+// A JSON config that is there but can't be read as UTF-8 text was taken for a
+// missing one: install wrote a fresh config in its place, after copying one in
+// another encoding to `<name>.backup` and without a copy of one it could not
+// open, and reported it as created. Only a path with nothing at it may be
+// created; any other file is left byte for byte, without a backup, with a
+// note, and an agent whose MCP config is left that way is named apart from the
+// `Done!` line.
+
+/// Every target that keeps its MCP entry in a JSON config, with its display
+/// name and a location it supports. Qoder's global config sits under a
+/// directory Qoder creates when it first runs, so Qoder is tested locally.
+const JSON_TARGETS: &[(&str, &str, &str)] = &[
+    ("claude", "Claude Code", "global"),
+    ("cursor", "Cursor", "global"),
+    ("gemini", "Gemini CLI", "global"),
+    ("opencode", "opencode", "global"),
+    ("zuno", "Zuno", "global"),
+    ("antigravity", "Antigravity IDE", "global"),
+    ("kiro", "Kiro", "global"),
+    ("trae", "Trae", "global"),
+    ("qoder", "Qoder", "local"),
+    ("zed", "Zed", "global"),
+    ("vscode", "VS Code (GitHub Copilot)", "global"),
+    ("copilot-cli", "GitHub Copilot CLI", "global"),
+    ("jetbrains", "JetBrains IDEs (GitHub Copilot)", "global"),
+];
+
+/// A JSON config in Latin-1: `é` is a single byte, not UTF-8.
+const LATIN1_JSON: &[u8] = b"{\n  \"theme\": \"Caf\xe9\"\n}\n";
+
+/// The JSON config `id` keeps its MCP entry in at `location`, as `install
+/// --print-config` names it.
+fn json_config(fx: &Fixture, id: &str, location: &str) -> PathBuf {
+    let out = fx.run(&["install", "--print-config", id, &format!("--{location}")]);
+    let path = out
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("# Add to "))
+        .unwrap_or_else(|| panic!("{id}: no config path in {out}"));
+    PathBuf::from(path)
+}
+
+/// The closing line of an install that left `name`'s MCP config, shown as
+/// `shown`, unchanged.
+fn not_added_line(name: &str, shown: &str) -> String {
+    format!(
+        "\n\nCodeGraph's MCP server was not added for {name} ({shown}): that file was left \
+         unchanged. Fix it, then run `codegraph install` again.\n"
+    )
+}
+
+/// Record in `failures` what a command did to `file`, which it must leave
+/// holding `bytes`, with no backup beside it.
+fn left_alone(file: &Path, bytes: &[u8], context: &str, out: &str, failures: &mut Vec<String>) {
+    if fs::read(file).ok().as_deref() != Some(bytes) {
+        failures.push(format!("{context}: {} was changed: {out}", file.display()));
+    }
+    let backup = file.with_extension("backup");
+    if backup.exists() {
+        failures.push(format!("{context}: {} was made: {out}", backup.display()));
+    }
+}
+
+#[test]
+fn a_json_config_that_is_not_utf8_is_left_byte_for_byte_with_a_note() {
+    let mut failures = Vec::new();
+    for &(id, name, location) in JSON_TARGETS {
+        let fx = Fixture::new(&format!("json-not-utf8-{id}"));
+        let file = json_config(&fx, id, location);
+        write_bytes(&file, LATIN1_JSON);
+        let shown = fx.shown(&file);
+        let skipped = format!("{name}: Skipped (left unchanged) {shown}\n");
+        let noted = format!("{name}: {}\n", not_utf8_note(&file));
+        let target = format!("--target={id}");
+        let location = format!("--{location}");
+
+        let out = install_summary(&fx, &["install", &target, &location, "--yes"]);
+        left_alone(
+            &file,
+            LATIN1_JSON,
+            &format!("{id} install"),
+            &out,
+            &mut failures,
+        );
+        if !out.contains(&skipped) || !out.contains(&noted) {
+            failures.push(format!("{id} install: no Skipped line and note: {out}"));
+        }
+        if out.contains("Done!") || !out.ends_with(&not_added_line(name, &shown)) {
+            failures.push(format!("{id} install: summary: {out}"));
+        }
+
+        for args in [&["--dry-run"][..], &[][..]] {
+            let mut command = vec!["skill", "update", target.as_str(), location.as_str()];
+            command.extend_from_slice(args);
+            let out = fx.run(&command);
+            let context = format!("{id} skill update {args:?}");
+            left_alone(&file, LATIN1_JSON, &context, &out, &mut failures);
+        }
+
+        let out = fx.run(&["uninstall", &target, &location]);
+        left_alone(
+            &file,
+            LATIN1_JSON,
+            &format!("{id} uninstall"),
+            &out,
+            &mut failures,
+        );
+        if !out.contains(&skipped) || !out.contains(&noted) {
+            failures.push(format!("{id} uninstall: no Skipped line and note: {out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_json_config_this_user_cannot_read_is_left_alone_with_a_note() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!(
+            "[a_json_config_this_user_cannot_read_is_left_alone_with_a_note] skipped: \
+             running as root, whom no file mode keeps out"
+        );
+        return;
+    }
+    let text = b"{\n  \"theme\": \"dark\"\n}\n";
+    for (id, name) in [("claude", "Claude Code"), ("gemini", "Gemini CLI")] {
+        let fx = Fixture::new(&format!("json-mode-000-{id}"));
+        let file = json_config(&fx, id, "global");
+        write_bytes(&file, text);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        let shown = fx.shown(&file);
+        let cannot_read = format!("{name}: {} can't be read (", file.display());
+        let target = format!("--target={id}");
+        let target = target.as_str();
+
+        for args in [
+            &["install", target, "--global", "--yes"][..],
+            &["skill", "update", target, "--global", "--dry-run"][..],
+            &["skill", "update", target, "--global"][..],
+            &["uninstall", target, "--global"][..],
+        ] {
+            let out = fx.run(args);
+            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0, "{id} {args:?}: the file was replaced: {out}");
+            let backup = file.with_extension("backup");
+            assert!(!backup.exists(), "{id} {args:?}: backed up: {out}");
+            if args[0] == "skill" {
+                continue;
+            }
+            assert!(
+                out.contains(&format!("{name}: Skipped (left unchanged) {shown}\n")),
+                "{id} {args:?}: {out}"
+            );
+            let note = out
+                .lines()
+                .find(|line| line.starts_with(&cannot_read))
+                .unwrap_or_else(|| panic!("{id} {args:?}: no note: {out}"));
+            assert!(
+                note.ends_with("), so CodeGraph left it unchanged. Fix that, then run this again."),
+                "{id} {args:?}: {note}"
+            );
+            if args[0] == "install" {
+                assert!(
+                    out.ends_with(&not_added_line(name, &shown)),
+                    "{id} {args:?}: {out}"
+                );
+            }
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), text, "{id}");
+    }
+}
+
+#[test]
+fn claude_settings_that_are_not_utf8_are_left_alone_and_claude_stays_on_the_done_line() {
+    let fx = Fixture::new("claude-settings-not-utf8");
+    let settings = fx.home.join(".claude").join("settings.json");
+    write_bytes(&settings, LATIN1_JSON);
+    let backup = settings.with_extension("backup");
+    let shown = fx.shown(&settings);
+    let skipped = format!("Claude Code: Skipped (left unchanged) {shown}\n");
+    let noted = format!("Claude Code: {}\n", not_utf8_note(&settings));
+
+    // `--yes` adds CodeGraph's permissions and `--prompt-hook` its hook, both
+    // in settings.json: the file is skipped, and said so, once.
+    let out = install_summary(
+        &fx,
+        &[
+            "install",
+            "--target=claude",
+            "--global",
+            "--yes",
+            "--prompt-hook",
+        ],
+    );
+    assert_eq!(fs::read(&settings).unwrap(), LATIN1_JSON, "install: {out}");
+    assert!(!backup.exists(), "install: {out}");
+    assert_eq!(out.matches(&skipped).count(), 1, "install: {out}");
+    assert_eq!(out.matches(&noted).count(), 1, "install: {out}");
+    assert!(
+        out.ends_with("\n\nDone! Restart your agent to use CodeGraph: Claude Code\n"),
+        "install: {out}"
+    );
+
+    let out = fx.run(&["uninstall", "--target=claude", "--global"]);
+    assert_eq!(
+        fs::read(&settings).unwrap(),
+        LATIN1_JSON,
+        "uninstall: {out}"
+    );
+    assert!(!backup.exists(), "uninstall: {out}");
+    assert_eq!(out.matches(&skipped).count(), 1, "uninstall: {out}");
+    assert_eq!(out.matches(&noted).count(), 1, "uninstall: {out}");
+}

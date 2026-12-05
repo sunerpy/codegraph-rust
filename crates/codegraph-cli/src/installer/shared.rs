@@ -2627,6 +2627,29 @@ name = "important-user-tool"
         let _ = fs::remove_dir_all(config.parent().unwrap());
     }
 
+    /// A config that is there but can't be read as UTF-8 text is not a
+    /// missing one: a write path neither replaces it nor backs it up, and a
+    /// read-only caller still sees `{}`.
+    #[test]
+    fn a_config_that_is_not_utf8_is_neither_replaced_nor_backed_up() {
+        let config = tmp_path("settings.json");
+        let backup = config.with_extension("backup");
+        let bytes: &[u8] = b"{\n  \"theme\": \"Caf\xe9\"\n}\n";
+        fs::write(&config, bytes).unwrap();
+
+        assert!(read_json_file(&config).is_empty());
+        assert!(
+            !matches!(read_config_file(&config), ConfigRead::Missing),
+            "a file that is there is not missing"
+        );
+        let mut data = Map::new();
+        data.insert("k".to_string(), Value::from(1));
+        assert!(write_json_file(&config, &data).is_err());
+        assert_eq!(fs::read(&config).unwrap(), bytes);
+        assert!(!backup.exists(), "no backup of a file left as it is");
+        let _ = fs::remove_dir_all(config.parent().unwrap());
+    }
+
     fn tmp_path(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "cg-jsonc-{}-{}-{}",
