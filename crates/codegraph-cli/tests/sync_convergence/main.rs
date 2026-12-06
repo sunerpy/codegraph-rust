@@ -2841,6 +2841,12 @@ matrix! {
     row27_a_file_starts_to_emit,
     row27_a_dispatcher_body_changes_its_field,
     row27_a_framework_change_runs_the_stage_whole,
+    swift_operator_member_call_body_edit,
+    dart_constructor_invocation_body_edit,
+    csharp_preprocessor_branch_body_edit,
+    cfml_function_with_a_numeric_attribute_body_edit,
+    erlang_local_call_body_edit,
+    php_cast_and_clone_body_edit,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

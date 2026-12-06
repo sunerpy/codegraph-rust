@@ -277,3 +277,43 @@ fn a_member_keeps_the_dartdoc_above_its_annotations() {
         assert_eq!(decorators("Counter::afterField"), ["override"]);
     }
 }
+
+/// A `///` dartdoc with no annotation documents the declaration below it:
+/// a top-level function, a class, an enum and a class's method and getter;
+/// a field's dartdoc stays its own. tree-sitter-dart 0.2.0 writes such a comment as a `comment`, 0.3.0
+/// as a `documentation_comment`; a `//` comment between the dartdoc and the
+/// declaration joins it.
+#[test]
+fn a_dartdoc_comment_documents_the_declaration_below_it() {
+    let source = r#"/// Starts the app.
+void start() {}
+
+/// A plain widget.
+class Plain {
+  /// The widget's size.
+  final int size = 0;
+
+  /// Paints the widget.
+  // Called once a frame.
+  void paint() {}
+
+  /// The widget's area.
+  int get area => size * size;
+}
+
+/// The paint modes.
+enum Brush { round, square }
+"#;
+    for crlf in [false, true] {
+        let result = extract("lib/plain.dart", source, crlf);
+        let doc = |name| doc(&result, name);
+        assert_eq!(doc("start").as_deref(), Some("Starts the app."));
+        assert_eq!(doc("Plain").as_deref(), Some("A plain widget."));
+        assert_eq!(
+            doc("Plain::paint").as_deref(),
+            Some("Paints the widget.\nCalled once a frame.")
+        );
+        assert_eq!(doc("Plain::area").as_deref(), Some("The widget's area."));
+        assert_eq!(doc("Brush").as_deref(), Some("The paint modes."));
+    }
+}

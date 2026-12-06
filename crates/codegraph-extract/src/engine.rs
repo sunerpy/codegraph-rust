@@ -2580,6 +2580,53 @@ mod tests {
         fs::remove_dir_all(&project).ok();
     }
 
+    /// The root `.gitignore` lines the ignore crate's line reader decides.
+    /// ignore 0.4.33 trims a line's trailing whitespace, tabs included,
+    /// unless the line ends in an escaped space (`\ `), so `kept\  ` leaves
+    /// the pattern `kept\`; a bare `!` re-includes every path.
+    #[test]
+    fn a_root_gitignore_rule_and_its_trailing_whitespace() {
+        let project = unique_project("gitignore_trailing_space");
+        touch(
+            &project,
+            ".gitignore",
+            "notes.txt \nnotes.md\t\nspaced\\ \nkept\\  \n",
+        );
+        let gitignore = RootGitignore::load(&project);
+        let verdicts: Vec<(&str, Option<bool>)> = [
+            "notes.txt",
+            "notes.txt ",
+            "notes.md",
+            "notes.md\t",
+            "spaced ",
+            "spaced",
+            "kept ",
+            "kept",
+            "kept\\",
+        ]
+        .into_iter()
+        .map(|path| (path, gitignore.verdict(path, false)))
+        .collect();
+        assert_eq!(
+            verdicts,
+            [
+                ("notes.txt", Some(true)),
+                ("notes.txt ", None),
+                ("notes.md", Some(true)),
+                ("notes.md\t", None),
+                ("spaced ", Some(true)),
+                ("spaced", None),
+                ("kept ", None),
+                ("kept", None),
+                ("kept\\", None),
+            ]
+        );
+        touch(&project, ".gitignore", "*.log\n!\n");
+        let gitignore = RootGitignore::load(&project);
+        assert_eq!(gitignore.verdict("debug.log", false), Some(false));
+        fs::remove_dir_all(&project).ok();
+    }
+
     /// An explicit root `.gitignore` still decides a JVM package named `build`
     /// (upstream #1642): a bare `build/` hides it as git does, while Android's
     /// anchored `/build` and Spring Initializr's `build/` plus

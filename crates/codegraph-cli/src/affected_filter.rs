@@ -640,6 +640,25 @@ mod tests {
         assert!(wrong.is_empty(), "(filter, file, expected): {wrong:?}");
     }
 
+    /// A class that is not negated is handed to globset as written. globset
+    /// 0.4.20 lets a range that spans `/` (`[+-0]`) match one, and reads
+    /// `[[:digit:]]` as the members `[`, `:`, `d`, `i`, `g`, `t` and a `]`
+    /// after them.
+    #[test]
+    fn a_class_that_is_not_negated_is_globsets_reading() {
+        let cases = [
+            ("src/a[+-0]b.ts", "src/a.b.ts", true),
+            ("src/a[+-0]b.ts", "src/a/b.ts", true),
+            ("src/v[[:digit:]].ts", "src/v1.ts", false),
+            ("src/v[[:digit:]].ts", "src/vd].ts", true),
+        ];
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter(|(filter, file, expected)| matches(filter, file) != *expected)
+            .collect();
+        assert!(wrong.is_empty(), "(filter, file, expected): {wrong:?}");
+    }
+
     /// A negated class keeps the members globset reads in it, a `]` first or
     /// a `-` at either end included, and leaves out a `/` as well.
     #[test]

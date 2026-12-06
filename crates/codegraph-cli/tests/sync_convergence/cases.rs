@@ -29905,3 +29905,101 @@ pub fn row27_a_framework_change_runs_the_stage_whole() -> Case {
     )
     .whole_stage()
 }
+
+/// A body that calls a method after an infix or prefix operator is edited:
+/// tree-sitter-swift 0.7.3 and 0.7.4 write those calls as different trees,
+/// and the edited file is extracted again as a fresh index extracts it.
+pub fn swift_operator_member_call_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Swift])
+        .file(
+            "Sources/App/Run.swift",
+            "final class Box {\n    func c() -> Int { 1 }\n}\n\nfinal class Flag {\n    func b() -> Bool { true }\n}\n\nfunc run(a: Int, box: Box, flag: Flag) -> Int {\n    let sum = a + box.c()\n    return !flag.b() ? sum : 0\n}\n",
+        )
+        .write(
+            "Sources/App/Run.swift",
+            "final class Box {\n    func c() -> Int { 1 }\n}\n\nfinal class Flag {\n    func b() -> Bool { true }\n}\n\nfunc run(a: Int, box: Box, flag: Flag) -> Int {\n    let product = a * box.c()\n    let inverted = !flag.b()\n    return inverted ? product : -box.c()\n}\n",
+        )
+        .edge_throughout("function run", "calls", "method Box::c")
+        .edge_throughout("function run", "calls", "method Flag::b")
+}
+
+/// A Dart body that constructs through a type with type arguments
+/// (`Box<int>.named()`, a `constructor_invocation` in tree-sitter-dart 0.3.0)
+/// and keeps a function in a map literal is edited.
+pub fn dart_constructor_invocation_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Dart])
+        .file(
+            "lib/box.dart",
+            "class Box<T> {\n  Box.named();\n}\n\nvoid onOpen() {}\n\nvoid setup() {\n  Box<int>.named();\n  var handlers = {'open': onOpen};\n}\n",
+        )
+        .write(
+            "lib/box.dart",
+            "class Box<T> {\n  Box.named();\n}\n\nvoid onOpen() {}\n\nvoid setup() {\n  final box = Box<String>.named();\n  var handlers = {'opened': onOpen, 'box': box};\n}\n",
+        )
+        .edge_throughout("function setup", "calls", "method Box::named")
+        .edge_throughout("function setup", "references", "function onOpen")
+}
+
+/// A C# method body whose calls sit in `#if` / `#else` branches is edited
+/// (tree-sitter-c-sharp 0.24.0 reads preprocessor branches in more places).
+pub fn csharp_preprocessor_branch_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(
+            "src/Svc.cs",
+            "class Log\n{\n    public static void Write() {}\n    public static void Quiet() {}\n}\n\nclass Svc\n{\n    void Run()\n    {\n#if DEBUG\n        Log.Write();\n#else\n        Log.Quiet();\n#endif\n    }\n}\n",
+        )
+        .write(
+            "src/Svc.cs",
+            "class Log\n{\n    public static void Write() {}\n    public static void Quiet() {}\n}\n\nclass Svc\n{\n    void Run()\n    {\n        var verbose = true;\n#if DEBUG\n        if (verbose) Log.Write();\n#else\n        Log.Quiet();\n#endif\n    }\n}\n",
+        )
+        .edge_throughout("method Svc::Run", "calls", "method Log::Write")
+        .edge_throughout("method Svc::Run", "calls", "method Log::Quiet")
+}
+
+/// A CFML component's function body is edited; its parameter carries a
+/// numeric attribute, which tree-sitter-cfml 0.26.47 reads and 0.26.43 did
+/// not.
+pub fn cfml_function_with_a_numeric_attribute_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cfml])
+        .file(
+            "Page.cfc",
+            "component accessors=true {\n    function helper() {\n        return 1;\n    }\n    function run(required string x hint=1) {\n        return helper();\n    }\n}\n",
+        )
+        .write(
+            "Page.cfc",
+            "component accessors=true {\n    function helper() {\n        return 1;\n    }\n    function run(required string x hint=1) {\n        var y = helper();\n        return y;\n    }\n}\n",
+        )
+        .edge_throughout("method Page::run", "calls", "method Page::helper")
+}
+
+/// An Erlang function body is edited under tree-sitter-erlang 0.22.0's
+/// regenerated parser.
+pub fn erlang_local_call_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Erlang])
+        .file(
+            "src/calc.erl",
+            "-module(calc).\n-export([run/1]).\n\nrun(X) ->\n    double(X).\n\ndouble(X) ->\n    X * 2.\n",
+        )
+        .write(
+            "src/calc.erl",
+            "-module(calc).\n-export([run/1]).\n\nrun(X) ->\n    Y = double(X),\n    Y + 1.\n\ndouble(X) ->\n    X * 2.\n",
+        )
+        .edge_throughout("function calc::run/1", "calls", "function calc::double/1")
+}
+
+/// A PHP method body casting and cloning call results is edited
+/// (tree-sitter-php 0.25.2 moved `cast_expression` and widened
+/// `clone_expression`).
+pub fn php_cast_and_clone_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Php])
+        .file(
+            "src/Store.php",
+            "<?php\nclass Store\n{\n    public function count() { return 1; }\n    public function make() { return new Store(); }\n    public function run()\n    {\n        $n = (int) $this->count();\n        $c = clone $this->make();\n        return $n;\n    }\n}\n",
+        )
+        .write(
+            "src/Store.php",
+            "<?php\nclass Store\n{\n    public function count() { return 1; }\n    public function make() { return new Store(); }\n    public function run()\n    {\n        $copy = clone $this->make();\n        return (string) $this->count();\n    }\n}\n",
+        )
+        .edge_throughout("method Store::run", "calls", "method Store::count")
+        .edge_throughout("method Store::run", "calls", "method Store::make")
+}

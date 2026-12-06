@@ -227,6 +227,25 @@ mod tests {
         assert!(matcher.is_empty());
     }
 
+    /// A rule's `*` and `?` stop at `/`. globset 0.4.20 still lets a
+    /// negated class (`[!x]`) or a range spanning `/` (`[+-0]`) match one,
+    /// and reads `[[:digit:]]` as the members `[`, `:`, `d`, `i`, `g`, `t`
+    /// and a `]` after them.
+    #[test]
+    fn a_class_in_a_rule_and_the_path_separator() {
+        let classes = matcher(&["gen[!x]out/**", "src/a[+-0]b.rs", "v[[:digit:]].rs"]);
+        assert!(classes.is_match("gen-out/api.rs"));
+        assert!(classes.is_match("gen/out/api.rs"));
+        assert!(classes.is_match("src/a.b.rs"));
+        assert!(classes.is_match("src/a/b.rs"));
+        assert!(!classes.is_match("v1.rs"));
+        assert!(classes.is_match("vd].rs"));
+        let stars = matcher(&["gen?out/**", "src/a*b.rs"]);
+        assert!(stars.is_match("gen-out/api.rs"));
+        assert!(!stars.is_match("gen/out/api.rs"));
+        assert!(!stars.is_match("src/a/b.rs"));
+    }
+
     #[test]
     fn json_rules_run_before_authoritative_toml_rules() {
         let root = std::env::temp_dir().join(format!(

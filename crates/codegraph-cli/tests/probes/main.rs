@@ -8,6 +8,7 @@
 //! `cargo test --test probes -- pr2392` finds every probe of one family. The
 //! harness and its selector notation are documented in [`support`].
 
+mod grammar_upgrades;
 mod support;
 
 use support::{Project, assert_edge, assert_no_edge, assert_unresolved};
