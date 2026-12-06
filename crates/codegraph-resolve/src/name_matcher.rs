@@ -256,6 +256,12 @@ pub fn crosses_code_boundary(a: Language, b: Language) -> bool {
     matches!((code_family(a), code_family(b)), (Some(fa), Some(fb)) if fa != fb)
 }
 
+/// Whether `a` and `b` are in one code family; a language without one shares
+/// none, not even with itself.
+fn shares_code_family(a: Language, b: Language) -> bool {
+    matches!((code_family(a), code_family(b)), (Some(fa), Some(fb)) if fa == fb)
+}
+
 /// Cross-family name matches need an actual ABI boundary (`hasBridgeEvidence`):
 /// a native caller reaching a cgo `//export` or a Rust `pub extern "C" fn`, or
 /// a Go `C.name` / Rust `extern "C" { fn name(…) }` caller reaching a C or C++
@@ -3279,19 +3285,25 @@ pub fn match_by_exact_name(
         return None;
     }
 
-    // Branch on the PRE-FILTER count. The single-candidate shortcut skips
-    // `find_best_match`, and with it the cross-language penalty that makes a
-    // genuinely ambiguous reference decline — so letting the kind filter collapse
-    // a multi-candidate set into that shortcut would CREATE an edge the scored
-    // path refused (a GDScript `extends Node` binding a Rust `struct Node` once
-    // its same-named enum-member rival was filtered out). These gates only ever
-    // remove an edge, so the ranking branch is chosen by how ambiguous the
-    // reference actually was, and only the CANDIDATES are narrowed.
-    if reachable.len() == 1 {
-        let is_cross_language = candidates[0].language != reference.language;
+    // The one candidate the scope filters leave is the match (upstream #211
+    // counts after them): 0.9, or 0.5 in another language. A lone survivor
+    // they cut out of several candidates stays declined, though, when its
+    // language shares no code family with the reference's (KEEP-RUST, where
+    // upstream gives 0.5): the language gate after the pipeline lets such a
+    // match through when either language has no code family, so a GDScript
+    // `extends Node` would bind a Rust `struct Node` once its same-named enum
+    // member was filtered out.
+    if let [candidate] = candidates.as_slice() {
+        let is_cross_language = candidate.language != reference.language;
+        if is_cross_language
+            && reachable.len() > 1
+            && !shares_code_family(candidate.language, reference.language)
+        {
+            return None;
+        }
         return Some(ResolvedRef::new(
             reference.clone(),
-            candidates[0].id.clone(),
+            candidate.id.clone(),
             if is_cross_language { 0.5 } else { 0.9 },
             ResolvedBy::ExactMatch,
         ));
@@ -16713,11 +16725,11 @@ mod tests {
     fn kind_filter_does_not_reach_the_single_candidate_shortcut() {
         // Measured on this repo: a GDScript `extends Node` had two same-named
         // rivals — an `enum_member Node` and a cross-language Rust `struct Node` —
-        // and `find_best_match` correctly declined both (the −80 cross-language
-        // penalty sinks every score below the −1.0 floor). Filtering the enum
-        // member out must NOT hand the survivor to the single-candidate shortcut,
-        // which skips that penalty and would fabricate the edge the scored path
-        // refused. These gates only ever remove an edge.
+        // and `find_best_match` declined both (the −80 cross-language penalty
+        // sinks every score below the −1.0 floor). The single-candidate branch
+        // counts after the filters, so the struct the kind filter leaves reaches
+        // it, and must be declined there: GDScript has no code family, so the
+        // language gate after the pipeline would let the edge through.
         let member = mk(
             "enum_member:Node",
             NodeKind::EnumMember,
