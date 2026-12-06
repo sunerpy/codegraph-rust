@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use codegraph_core::types::{
@@ -239,6 +240,49 @@ pub struct NodeSpan {
     pub file_path: String,
     pub start_line: i64,
     pub end_line: i64,
+}
+
+/// The answers of the whole-table node scans a read-only open has run:
+/// [`Store::seedable_nodes_by_name_infix`] by lowercase needle and limit, and
+/// [`Store::distinct_non_file_node_names`]. One explore asks the same scan
+/// from its entry-point search, its exact targets and its Flow, and on a large
+/// index each scan reads every node. A read-only open serves the database it
+/// opened, under a shared lease it holds until it drops, so a second scan
+/// would read the same rows. A writer's or a legacy open's database can change
+/// between two scans, so those Stores never keep an answer.
+#[derive(Debug, Default)]
+pub(crate) struct NodeScans {
+    infix: RefCell<HashMap<(String, i64), Vec<Node>>>,
+    distinct_names: RefCell<Option<Vec<(String, NodeKind)>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    counts: RefCell<NodeScanCounts>,
+}
+
+/// How often a Store ran each scan `NodeScans` keeps (test builds only).
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeScanCounts {
+    /// [`Store::seedable_nodes_by_name_infix`] scans, by lowercase needle and
+    /// limit.
+    pub infix: BTreeMap<(String, i64), usize>,
+    /// [`Store::distinct_non_file_node_names`] reads.
+    pub distinct_names: usize,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl NodeScans {
+    fn count_infix(&self, key: &(String, i64)) {
+        *self
+            .counts
+            .borrow_mut()
+            .infix
+            .entry(key.clone())
+            .or_default() += 1;
+    }
+
+    fn count_distinct_names(&self) {
+        self.counts.borrow_mut().distinct_names += 1;
+    }
 }
 
 /// [`Store::methods_named`]'s query: each name's rows of `idx_nodes_name`,
@@ -1121,15 +1165,27 @@ impl Store {
     /// `userProfileId`-humped name and a `userProfileId` query reaches a
     /// `user_profile_id`-separated one. Substring containment is only the
     /// CANDIDATE gate; the caller still applies the segment-boundary filter, so
-    /// an incidental namesake never becomes a match. `ORDER BY` is fully
-    /// specified — shortest name first, then name/path/line — so the candidate
-    /// order never depends on SQLite's incidental row order.
+    /// an incidental namesake never becomes a match. `ORDER BY` puts the
+    /// shortest name first, then orders by name, path and line, so the
+    /// candidate order does not depend on SQLite's row order, except between
+    /// rows that tie on all four.
+    ///
+    /// A read-only open scans once for each needle and limit (`NodeScans`).
+    /// Each limit is a scan of its own: SQLite promises no order between rows
+    /// that tie, so a shorter answer is not cut from a longer one.
     pub fn seedable_nodes_by_name_infix(
         &self,
         needle: &str,
         limit: i64,
     ) -> rusqlite::Result<Vec<Node>> {
-        let pattern = format!("%{}%", needle.to_lowercase());
+        let key = (needle.to_lowercase(), limit);
+        let keep = self.reads_a_snapshot();
+        if keep && let Some(nodes) = self.node_scans.infix.borrow().get(&key) {
+            return Ok(nodes.clone());
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.node_scans.count_infix(&key);
+        let pattern = format!("%{}%", key.0);
         let mut stmt = self.conn.prepare(
             r#"
             SELECT * FROM nodes
@@ -1142,8 +1198,16 @@ impl Store {
             LIMIT ?
             "#,
         )?;
-        let rows = stmt.query_map(params![pattern, pattern, limit], row_to_node)?;
-        rows.collect()
+        let nodes = stmt
+            .query_map(params![pattern, pattern, key.1], row_to_node)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if keep {
+            self.node_scans
+                .infix
+                .borrow_mut()
+                .insert(key, nodes.clone());
+        }
+        Ok(nodes)
     }
 
     /// Whether any node's name, qualified name, signature or docstring holds an
@@ -1203,19 +1267,38 @@ impl Store {
     /// #1144 `isSegmentableKind`). `file`/`import` are excluded (no prose signal;
     /// can't be surfaced as a real symbol). `ORDER BY name` keeps it
     /// deterministic; the `MIN(kind)` representative is advisory (the caller
-    /// re-verifies via [`Store::nodes_by_name`]).
+    /// re-verifies via [`Store::nodes_by_name`]). A read-only open reads them
+    /// once (`NodeScans`).
     pub fn distinct_non_file_node_names(&self) -> rusqlite::Result<Vec<(String, NodeKind)>> {
+        let keep = self.reads_a_snapshot();
+        if keep && let Some(names) = self.node_scans.distinct_names.borrow().as_ref() {
+            return Ok(names.clone());
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.node_scans.count_distinct_names();
         let mut stmt = self.conn.prepare(
             "SELECT name, MIN(kind) AS kind FROM nodes \
              WHERE kind != 'file' AND kind != 'import' \
              GROUP BY name ORDER BY name",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let name = row.get::<_, String>("name")?;
-            let kind = parse_node_kind(row.get::<_, String>("kind")?)?;
-            Ok((name, kind))
-        })?;
-        rows.collect()
+        let names = stmt
+            .query_map([], |row| {
+                let name = row.get::<_, String>("name")?;
+                let kind = parse_node_kind(row.get::<_, String>("kind")?)?;
+                Ok((name, kind))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if keep {
+            *self.node_scans.distinct_names.borrow_mut() = Some(names.clone());
+        }
+        Ok(names)
+    }
+
+    /// How often this Store ran each scan `NodeScans` keeps (test builds
+    /// only).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn node_scan_counts(&self) -> NodeScanCounts {
+        self.node_scans.counts.borrow().clone()
     }
 
     /// Ports `insertEdge` / `insertEdges` from `upstream db/queries.ts:1255-1298`.
@@ -4833,8 +4916,11 @@ fn now_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ActiveFullRebuild, RebuildKind, begin_full_rebuild};
+    use codegraph_core::IndexPaths;
     use std::ops::{Deref, DerefMut};
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     /// A fresh database path in the temporary folder. Dropping it removes the
     /// database and the sidecars SQLite may leave beside it, so a test that
@@ -6480,6 +6566,283 @@ mod tests {
         let just_names: Vec<String> = names.iter().map(|(n, _)| n.clone()).collect();
         assert_eq!(just_names, vec!["CheckoutService".to_string()]);
         assert_eq!(names[0].1, NodeKind::Function);
+    }
+
+    // === The node scans a read-only open keeps ==============================
+
+    /// A project folder in the temporary folder, removed with the index built
+    /// in it when it drops. Declare it before the Stores that open its index,
+    /// so they close first: Windows refuses to delete an open file.
+    struct TempProject(PathBuf);
+
+    impl TempProject {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "codegraph-store-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).expect("create the project folder");
+            Self(
+                path.canonicalize()
+                    .expect("canonicalize the project folder"),
+            )
+        }
+
+        fn paths(&self) -> IndexPaths {
+            IndexPaths::resolve(&self.0, None).expect("resolve the index paths")
+        }
+    }
+
+    impl Drop for TempProject {
+        fn drop(&mut self) {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // The test is already failing; a second panic would abort.
+                Err(_) if std::thread::panicking() => {}
+                Err(error) => panic!("remove {}: {error}", self.0.display()),
+            }
+        }
+    }
+
+    fn lease_deadline() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
+    /// The rebuild writer of a new index in `project`.
+    fn rebuild_writer(project: &TempProject) -> ActiveFullRebuild {
+        begin_full_rebuild(
+            &project.paths(),
+            RebuildKind::ExplicitInit,
+            lease_deadline(),
+            || false,
+        )
+        .expect("begin the rebuild")
+        .open_store()
+        .expect("open the rebuild target")
+    }
+
+    /// A project with a `Current` index of `nodes`, built through the real
+    /// rebuild finalizer.
+    fn indexed_project(label: &str, nodes: &[Node]) -> TempProject {
+        let project = TempProject::new(label);
+        let mut rebuild = rebuild_writer(&project);
+        rebuild.upsert_nodes(nodes).expect("write the nodes");
+        rebuild.finish().expect("finish the rebuild");
+        project
+    }
+
+    fn open_read_only(project: &TempProject) -> Store {
+        Store::open_for_read(&project.paths(), lease_deadline(), || false)
+            .expect("open the index read-only")
+    }
+
+    /// The nodes of `seedable_infix_includes_variables_constants_and_folds_separators`.
+    fn profile_id_nodes() -> Vec<Node> {
+        let mut cls = node("class:holder", "UserProfileIdHolder", "src/holder.rs");
+        cls.kind = NodeKind::Class;
+        let mut var = node("variable:v", "userProfileId", "src/var.rs");
+        var.kind = NodeKind::Variable;
+        let mut constant = node("constant:c", "USER_PROFILE_ID", "src/constant.rs");
+        constant.kind = NodeKind::Constant;
+        vec![
+            node("function:long", "updateUserProfileIdMapping", "src/b.rs"),
+            node("function:short", "userProfileId2", "src/a.rs"),
+            node("function:snake", "read_user_profile_id", "src/c.rs"),
+            node("function:other", "unrelated", "src/d.rs"),
+            cls,
+            var,
+            constant,
+        ]
+    }
+
+    /// A seedable node `profile_id_nodes`'s needle reaches, named apart.
+    fn profile_id_loader() -> Node {
+        node("function:loader", "userProfileIdLoader", "src/loader.rs")
+    }
+
+    fn names_of(nodes: &[Node]) -> Vec<&str> {
+        nodes.iter().map(|n| n.name.as_str()).collect()
+    }
+
+    /// The infix scans `store` ran, as (needle, limit, scans).
+    fn infix_scans(store: &Store) -> Vec<(String, i64, usize)> {
+        store
+            .node_scan_counts()
+            .infix
+            .into_iter()
+            .map(|((needle, limit), scans)| (needle, limit, scans))
+            .collect()
+    }
+
+    /// A read-only open scans the nodes for one needle and limit once and
+    /// answers the same needle and limit again from that scan.
+    #[test]
+    fn a_read_only_open_scans_one_infix_once() {
+        let project = indexed_project("infix-once", &profile_id_nodes());
+        let store = open_read_only(&project);
+        let first = store
+            .seedable_nodes_by_name_infix("userprofileid", 50)
+            .unwrap();
+        let second = store
+            .seedable_nodes_by_name_infix("userprofileid", 50)
+            .unwrap();
+        assert_eq!(
+            names_of(&first),
+            [
+                "userProfileId",
+                "userProfileId2",
+                "USER_PROFILE_ID",
+                "read_user_profile_id",
+                "updateUserProfileIdMapping"
+            ]
+        );
+        assert_eq!(second, first);
+        assert_eq!(infix_scans(&store), [("userprofileid".to_string(), 50, 1)]);
+    }
+
+    /// Two limits are two scans, each answered as a query of its own would
+    /// be. A shorter answer is not cut from a longer one: the order ends at
+    /// the start line, and rows that tie up to there have no order between
+    /// them that two queries must agree on.
+    #[test]
+    fn two_limits_are_two_scans() {
+        let nodes: Vec<Node> = (0..55)
+            .map(|i| {
+                node(
+                    &format!("function:p{i:02}"),
+                    &format!("userProfileId{i:02}"),
+                    &format!("src/p{i:02}.rs"),
+                )
+            })
+            .collect();
+        let project = indexed_project("two-limits", &nodes);
+        let alone_50 = open_read_only(&project)
+            .seedable_nodes_by_name_infix("userprofileid", 50)
+            .unwrap();
+        let alone_60 = open_read_only(&project)
+            .seedable_nodes_by_name_infix("userprofileid", 60)
+            .unwrap();
+        assert_eq!((alone_50.len(), alone_60.len()), (50, 55));
+
+        let store = open_read_only(&project);
+        for _ in 0..2 {
+            assert_eq!(
+                store
+                    .seedable_nodes_by_name_infix("userprofileid", 50)
+                    .unwrap(),
+                alone_50
+            );
+            assert_eq!(
+                store
+                    .seedable_nodes_by_name_infix("userprofileid", 60)
+                    .unwrap(),
+                alone_60
+            );
+        }
+        assert_eq!(
+            infix_scans(&store),
+            [
+                ("userprofileid".to_string(), 50, 1),
+                ("userprofileid".to_string(), 60, 1)
+            ]
+        );
+    }
+
+    /// Scans `store`, writes `profile_id_loader`, and scans again: the second
+    /// scan reads the node the write added.
+    fn assert_rescans_after_a_write(store: &mut Store) {
+        let loader = profile_id_loader();
+        let before = store
+            .seedable_nodes_by_name_infix("userprofileid", 50)
+            .unwrap();
+        assert!(!names_of(&before).contains(&"userProfileIdLoader"));
+        store.upsert_nodes(std::slice::from_ref(&loader)).unwrap();
+        let after = store
+            .seedable_nodes_by_name_infix("userprofileid", 50)
+            .unwrap();
+        assert!(
+            names_of(&after).contains(&"userProfileIdLoader"),
+            "the second scan reads the new node: {:?}",
+            names_of(&after)
+        );
+        assert_eq!(infix_scans(store), [("userprofileid".to_string(), 50, 2)]);
+    }
+
+    /// A legacy open and a writer never answer an infix scan from an earlier
+    /// one: their database changes between two scans.
+    #[test]
+    fn a_write_store_never_remembers_an_infix_scan() {
+        let mut legacy = store("infix-legacy");
+        legacy.upsert_nodes(&profile_id_nodes()).unwrap();
+        assert_rescans_after_a_write(&mut legacy);
+
+        let project = TempProject::new("infix-writer");
+        let mut rebuild = rebuild_writer(&project);
+        rebuild.upsert_nodes(&profile_id_nodes()).unwrap();
+        assert_rescans_after_a_write(&mut rebuild);
+        rebuild.finish().expect("finish the rebuild");
+    }
+
+    /// A read-only open reads the distinct node names once.
+    #[test]
+    fn a_read_only_open_reads_the_distinct_names_once() {
+        let project = indexed_project("names-once", &profile_id_nodes());
+        let store = open_read_only(&project);
+        let first = store.distinct_non_file_node_names().unwrap();
+        assert_eq!(
+            first
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "USER_PROFILE_ID",
+                "UserProfileIdHolder",
+                "read_user_profile_id",
+                "unrelated",
+                "updateUserProfileIdMapping",
+                "userProfileId",
+                "userProfileId2"
+            ]
+        );
+        assert_eq!(store.distinct_non_file_node_names().unwrap(), first);
+        assert_eq!(store.node_scan_counts().distinct_names, 1);
+    }
+
+    /// Reads `store`'s distinct names, writes `profile_id_loader`, and reads
+    /// them again: the second read has the new name.
+    fn assert_rereads_names_after_a_write(store: &mut Store) {
+        fn has_loader(store: &Store) -> bool {
+            store
+                .distinct_non_file_node_names()
+                .unwrap()
+                .iter()
+                .any(|(name, _)| name == "userProfileIdLoader")
+        }
+        assert!(!has_loader(store));
+        store
+            .upsert_nodes(std::slice::from_ref(&profile_id_loader()))
+            .unwrap();
+        assert!(has_loader(store), "the second read has the new name");
+        assert_eq!(store.node_scan_counts().distinct_names, 2);
+    }
+
+    /// A legacy open and a writer read the distinct names anew each time.
+    #[test]
+    fn a_write_store_never_remembers_the_distinct_names() {
+        let mut legacy = store("names-legacy");
+        legacy.upsert_nodes(&profile_id_nodes()).unwrap();
+        assert_rereads_names_after_a_write(&mut legacy);
+
+        let project = TempProject::new("names-writer");
+        let mut rebuild = rebuild_writer(&project);
+        rebuild.upsert_nodes(&profile_id_nodes()).unwrap();
+        assert_rereads_names_after_a_write(&mut rebuild);
+        rebuild.finish().expect("finish the rebuild");
     }
 
     #[test]
