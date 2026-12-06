@@ -10784,7 +10784,7 @@ mod swift {
     /// its scanner's 64-bit mask as `1UL << 32`, which MSVC folds to 0, so a
     /// Windows build parsed `try! Message2(…)` as a call of `! Message2` and
     /// `try! Settings.Defaults.load()` lost its receiver; 0.7.4 writes
-    /// `1ULL << 32`.
+    /// `1ULL << FAKE_TRY_BANG` (bit 33 there).
     #[test]
     fn pr2683_a_call_after_try_bang_links_what_it_calls() {
         let project = Project::new()

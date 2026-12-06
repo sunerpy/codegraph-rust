@@ -152,13 +152,13 @@ packaging; the Rust crate ABI and actual fixtures decide compatibility.
 (`.github/dependabot.yml`): each moves by hand, together with the extraction
 change its new trees need.
 
-`tree-sitter-swift` is pinned to 0.7.4. Its scanner writes the `try!` entry of
-a 64-bit mask as `1ULL << 32`, so an MSVC build reads `try! Foo()` as the other
-platforms do (upstream #2683; 0.7.3 wrote `1UL << 32`, which a compiler with a
-32-bit `long` folds to 0). The grammar is regenerated: `if try await f() {`
-parses, `nil` is a `nil_literal`, and a member call after an infix or prefix
-operator (`a + b.c()`, `!a.b()`) is a call of the operator expression, which
-the walker names as 0.7.3's tree named it. The probe
+`tree-sitter-swift` is pinned to 0.7.4. Its scanner writes the `try!` entry of a
+64-bit mask as `1ULL << FAKE_TRY_BANG` (bit 33 in 0.7.4), so an MSVC build reads
+`try! Foo()` as the other platforms do (upstream #2683; 0.7.3 wrote `1UL << 32`,
+which a compiler with a 32-bit `long` folds to 0). The grammar is regenerated:
+`if try await f() {` parses, `nil` is a `nil_literal`, and a member call after
+an infix or prefix operator (`a + b.c()`, `!a.b()`) is a call of the operator
+expression, which the walker names as 0.7.3's tree named it. The probe
 `pr2683_a_call_after_try_bang_links_what_it_calls` runs on every platform.
 
 `tree-sitter-scala` is held at 0.26.3. The later releases change two node
