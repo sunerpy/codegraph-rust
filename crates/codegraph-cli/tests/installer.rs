@@ -3792,6 +3792,109 @@ fn a_project_link_into_a_folder_not_made_yet_in_git_metadata_is_left_alone() {
     );
 }
 
+#[test]
+fn a_folder_link_on_the_way_into_a_folder_not_made_yet_is_followed_to_where_it_leads() {
+    if !file_links_work(
+        "a_folder_link_on_the_way_into_a_folder_not_made_yet_is_followed_to_where_it_leads",
+    ) {
+        return;
+    }
+    // `sub` is a folder link to a folder not made yet, out of the project or
+    // into its git metadata, and `AGENTS.md` and `.gemini` lead through it.
+    // Taken by its name, `sub` looked like a folder of the project, so the
+    // install tried to write there and failed.
+    let mut failures = Vec::new();
+    for (layout, why) in [("outside", "outside the project"), ("git", "git metadata")] {
+        let fx = Fixture::new(&format!("link-on-the-way-{layout}"));
+        // The folder `sub` leads into, which holds nothing named `not-yet`,
+        // and that folder by the end of its path.
+        let (holder, leads_to) = if layout == "git" {
+            let made = git(&fx.project, &["init", "-q"]);
+            assert!(
+                made.status.success(),
+                "{}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            (fx.project.join(".git"), native(".git/not-yet"))
+        } else {
+            (fx.root.join("outside"), native("outside/not-yet"))
+        };
+        fs::create_dir_all(&holder).unwrap();
+        let before = names_in(&holder);
+        let sub = fx.project.join("sub");
+        make_folder_link(&holder.join("not-yet"), &sub);
+        let sub_text = fs::read_link(&sub).unwrap();
+        let agents_md = fx.project.join("AGENTS.md");
+        let agents_text = fx.link(&agents_md, &native("sub/AGENTS.md"));
+        let gemini_dir = fx.project.join(".gemini");
+        make_folder_link(&sub.join("gemini"), &gemini_dir);
+        let gemini_text = fs::read_link(&gemini_dir).unwrap();
+
+        let output = fx.output(&["install", "--target=codex,gemini", "--local", "--yes"]);
+        let out = all_output(&output);
+        let mut found = Vec::new();
+        if !output.status.success() {
+            found.push(format!("exit {:?}", output.status.code()));
+        }
+        if out.contains("fix the link") {
+            found.push("a note asks to fix the link".to_string());
+        }
+        let cwd = fx.cwd();
+        for (name, file, end) in [
+            (
+                "Codex CLI",
+                cwd.join("AGENTS.md"),
+                leads_to.join("AGENTS.md"),
+            ),
+            (
+                "Gemini CLI",
+                cwd.join(".gemini").join("settings.json"),
+                leads_to.join("gemini").join("settings.json"),
+            ),
+            (
+                "Gemini CLI",
+                cwd.join(native(".gemini/skills/codegraph/SKILL.md")),
+                leads_to.join(native("gemini/skills/codegraph/SKILL.md")),
+            ),
+        ] {
+            if !out.contains(&format!(
+                "{name}: Skipped (left unchanged) {}\n",
+                file.display()
+            )) {
+                found.push(format!("no Skipped line for {}", file.display()));
+            }
+            let note = out.lines().find(|line| {
+                line.contains(&format!("{} leads through a link to ", file.display()))
+            });
+            if !note
+                .is_some_and(|note| note.contains(&end.display().to_string()) && note.contains(why))
+            {
+                found.push(format!("{}: note {note:?}", file.display()));
+            }
+        }
+        if names_in(&holder) != before {
+            found.push(format!(
+                "{} holds {:?}, not {before:?}",
+                holder.display(),
+                names_in(&holder)
+            ));
+        }
+        for (link, text) in [
+            (&sub, sub_text),
+            (&agents_md, agents_text),
+            (&gemini_dir, gemini_text),
+        ] {
+            if link_text(link).as_ref() != Some(&text) {
+                found.push(format!("{} is no longer the link", link.display()));
+            }
+        }
+        if !found.is_empty() {
+            failures.push(format!("{layout}: {found:#?}\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 // ===================== A rewritten file keeps its permissions ================
 //
 // A write renames a new temporary file onto the file it replaces, and a new

@@ -4776,6 +4776,130 @@ name = "important-user-tool"
         assert!(!project.join(".git/not-yet").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_chain_of_links_to_a_folder_not_made_yet_on_the_way_is_followed_link_by_link() {
+        let (_scratch, dir) = link_dir();
+        let project = dir.join("project");
+        let outside = dir.join("outside");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        // `sub` -> `hop` -> `../outside/not-yet`, and `meta` -> `hop2` ->
+        // `.git/not-yet`: two links each on the way to a folder not made
+        // yet, every one followed from the folder that holds it. By name,
+        // `sub/AGENTS.md` and `meta/GEMINI.md` are in the project.
+        symlink("hop", &project.join("sub"));
+        symlink("../outside/not-yet", &project.join("hop"));
+        symlink("sub/AGENTS.md", &project.join("AGENTS.md"));
+        symlink("sub/gemini", &project.join(".gemini"));
+        symlink("hop2", &project.join("meta"));
+        symlink(".git/not-yet", &project.join("hop2"));
+        symlink("meta/GEMINI.md", &project.join("GEMINI.md"));
+
+        let (error, target) = link_target(&project.join("AGENTS.md")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(target, Some(outside.join("not-yet/AGENTS.md")));
+        let (_, target) = link_target(&project.join(".gemini")).unwrap_err();
+        assert_eq!(target, Some(outside.join("not-yet/gemini")));
+        let (_, target) = link_target(&project.join("GEMINI.md")).unwrap_err();
+        assert_eq!(target, Some(project.join(".git/not-yet/GEMINI.md")));
+
+        let _fence = ProjectWrites::fence(&project);
+        let refused = |result: io::Result<()>, what: &str, says: String| {
+            let error = result.expect_err(what);
+            assert!(is_fenced(&error), "{what}: {error}");
+            let note = error.to_string();
+            assert!(note.contains(&says), "{what}: {note}");
+        };
+        refused(
+            atomic_write_file(&project.join("AGENTS.md"), "x\n"),
+            "AGENTS.md",
+            format!(
+                "leads through a link to {}, outside the project",
+                outside.join("not-yet/AGENTS.md").display()
+            ),
+        );
+        refused(
+            atomic_write_file(&project.join(".gemini/settings.json"), "{}\n"),
+            ".gemini/settings.json",
+            format!(
+                "leads through a link to {}, outside the project",
+                outside.join("not-yet/gemini/settings.json").display()
+            ),
+        );
+        refused(
+            create_dirs(&project.join(".gemini/skills/codegraph")),
+            ".gemini/skills/codegraph",
+            format!(
+                "leads through a link to {}, outside the project",
+                outside.join("not-yet/gemini/skills/codegraph").display()
+            ),
+        );
+        refused(
+            atomic_write_file(&project.join("GEMINI.md"), "x\n"),
+            "GEMINI.md",
+            format!(
+                "leads through a link to {}, which is git metadata",
+                project.join(".git/not-yet/GEMINI.md").display()
+            ),
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        assert!(!project.join(".git/not-yet").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_loop_on_the_way_or_more_links_in_all_than_the_limit_writes_nothing() {
+        let (_scratch, dir) = link_dir();
+        // `sub` and `loop` lead to each other, and `AGENTS.md` through them.
+        symlink("loop", &dir.join("sub"));
+        symlink("sub", &dir.join("loop"));
+        symlink("sub/AGENTS.md", &dir.join("AGENTS.md"));
+        let (error, target) = link_target(&dir.join("AGENTS.md")).unwrap_err();
+        assert_eq!(error.to_string(), "too many levels of links");
+        assert_eq!(target, None);
+        let error = atomic_write_file(&dir.join("AGENTS.md"), "x\n").unwrap_err();
+        let note = error.to_string();
+        assert!(
+            note.starts_with(&format!(
+                "{} is a link that can't be followed (too many levels of links).",
+                dir.join("AGENTS.md").display()
+            )),
+            "{note}"
+        );
+        assert_eq!(
+            reported(&dir.join("AGENTS.md"), Err(error)),
+            (FileAction::Failed, Some(note))
+        );
+
+        // The links on the way count with the chain's own, as Linux counts
+        // every link it follows to open a file: `via` -> `via2` ->
+        // `not-yet` adds two to a chain of 38 or 39 links that ends in
+        // `via`, and 40 in all are followed, 41 are not.
+        symlink("via2", &dir.join("via"));
+        symlink("not-yet", &dir.join("via2"));
+        let chain = |name: &str, links: usize| {
+            for hop in 1..links {
+                symlink(
+                    format!("{name}{}", hop + 1),
+                    &dir.join(format!("{name}{hop}")),
+                );
+            }
+            symlink(
+                format!("via/{name}.md"),
+                &dir.join(format!("{name}{links}")),
+            );
+            dir.join(format!("{name}1"))
+        };
+        let (error, target) = link_target(&chain("a", 38)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert_eq!(target, Some(dir.join("not-yet/a.md")));
+        let (error, target) = link_target(&chain("b", 39)).unwrap_err();
+        assert_eq!(error.to_string(), "too many levels of links");
+        assert_eq!(target, None);
+        assert!(!dir.join("not-yet").exists());
+    }
+
     #[test]
     fn a_fenced_project_leaves_its_git_metadata_alone_whatever_the_case_of_the_name() {
         let (_scratch, dir) = link_dir();
