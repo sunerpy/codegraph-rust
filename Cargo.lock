@@ -3484,9 +3484,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-cfml"
-version = "0.26.43"
+version = "0.26.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68ebd7091acf7ec18caf8e99c6b95116bc03b04173244d8ef26c0c185631bb9a"
+checksum = "d58db037a35115dea0533291f45ed30006f63c65b2fae2097420590ea533d7ea"
 dependencies = [
  "cc",
  "tree-sitter-language",
