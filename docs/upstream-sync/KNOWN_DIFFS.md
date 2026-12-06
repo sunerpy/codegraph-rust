@@ -1696,14 +1696,17 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   skips the mark when it reads the first line and keeps it in front when it
   writes the file (`scan_toml_statements`, `shared.rs`; `split_text`,
   `targets/hermes.rs`).
-- **Links in a project.** colby writes through a linked instructions or
-  config file, or a file in a linked folder, wherever the link leads, at both
-  locations (`atomicWriteFileSync` and `removeFileUnlessLinked`,
-  `src/installer/targets/shared.ts`). The port writes through links the same
-  way at the global location, but a project install, uninstall or refresh
-  changes nothing whose real location, through the links on disk, is outside
-  the project: such a file is reported `Skipped (left unchanged)` with a note
-  that names it and where it leads, and the command exits 0 (`ProjectWrites`
-  and `check_within_project`, `shared.rs`, with `containment` from
-  `codegraph-core`; the
+- **Links in a project.** colby reads and writes through a linked
+  instructions or config file, or a file in a linked folder, wherever the link
+  leads, at both locations (`atomicWriteFileSync` and `removeFileUnlessLinked`,
+  `src/installer/targets/shared.ts`). The port reads and writes through links
+  the same way at the global location, but a project install, uninstall or
+  refresh neither reads nor changes a file whose real location, through the
+  links on disk, is outside the project or in git metadata in it (a part of
+  the path named `.git`, in any case, as git takes the name), and reads a file
+  in the project only when it is a regular file, not a FIFO, a socket or a
+  device: such a file is reported `Skipped (left unchanged)` with a note that
+  names it and where it leads, and the command exits 0 (`ProjectWrites`,
+  `check_within_project`, `is_git_metadata` and `check_readable`, `shared.rs`,
+  with `containment` from `codegraph-core`; the
   [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).

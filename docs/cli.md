@@ -367,6 +367,10 @@ the files it left unchanged the same way, with their agents, on a line after
 its closing `Removed CodeGraph from …` line that says CodeGraph's entry may
 still be in them; when it removed nothing, that line takes the place of
 `CodeGraph was not configured in any … agent — nothing to remove.`
+`skill uninstall` names a skill file it left in place the same way, on a line
+that says the CodeGraph skill may still be in it, in place of
+`The CodeGraph skill was not installed in any … agent — nothing to remove.`
+when it removed nothing.
 
 **Linked files.** An agent's instructions or config file that is a symbolic
 link, for example into a dotfiles repository, is written through: install, the
@@ -382,14 +386,22 @@ steering file is CodeGraph's own and is deleted even when it is a link. A file
 that a change can't be written to, such as a link to a file in a read-only
 folder, a link into a folder that does not exist, or a chain of more than 40
 links, is reported `Failed (left unchanged)` with a note that names the link and
-the file it leads to. The other agents are still handled, and the command then
-ends with an error that names the files it could not change and exits 1. A
-local install, uninstall, skill install or refresh (`--local`, or `codegraph
-init --target`) changes nothing whose real location is outside the project: a
-file that is a link, or sits in a folder that is a link, leading out of the
-project is reported `Skipped (left unchanged)` with a note that names it and
-where it leads, and the command exits 0, as for a file install can't read. A
-global install writes through links wherever they lead.
+the file it leads to; so is the skill's `SKILL.md` or its `.codegraph-skill.json`
+marker that can't be written or deleted. The other agents are still handled,
+and install, uninstall, `skill install`, `skill update` and `skill uninstall`
+then end with an error that names the files they could not change and exit 1.
+A local install, uninstall, skill install, skill uninstall or refresh
+(`--local`, or `codegraph init --target`) neither reads nor changes a file
+whose real location is outside the project or in git metadata in it: a path
+with a part named `.git` in any case, which covers the `.git` folder, the
+`.git` file of a linked worktree or a submodule, and a nested repository's
+`.git`. In the project it reads only a regular file. A file that is a link, or
+sits in a folder that is a link, leading out of the project or into git
+metadata, and one that is or leads to a FIFO, a socket or a device, is left
+unread and unchanged, reported `Skipped (left unchanged)` with a note that
+names it and where it leads, and the command exits 0, as for a file install
+can't read. A global install reads and writes through links wherever they
+lead.
 
 **Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
 opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in
