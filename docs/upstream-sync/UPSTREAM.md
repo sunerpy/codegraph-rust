@@ -333,8 +333,9 @@ viewer request and CLI command opens one of its own, so nothing it keeps
 outlives the request. A writer's Store and a legacy open keep nothing. Each
 limit is a scan of its own: the order ends at the start line, and SQLite
 promises no order between rows that tie on all four keys, so a shorter answer
-is not cut from a longer one. The two-name queries now scan twice. It is on
-the branch and unreleased.
+is not cut from a longer one. The two-name queries now scan twice. This takes
+the scans each explore ran (OD-B75) off the list left for the next round. It
+is on the branch and unreleased.
 
 The graph and every answer are unchanged, so there is no extraction-version
 bump and no golden change. The 32 golden corpora check identical, the MCP
