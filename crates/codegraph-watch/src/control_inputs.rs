@@ -37,9 +37,12 @@
 //! came or went, or a manifest edit that moves which files a framework that
 //! runs only in its own apps extracts, re-extracts every file, since
 //! framework nodes are made at extraction. Before it does so, or extracts
-//! every Lua file again for new Lua loader names, a sync removes the files
-//! among them that are gone from disk and compares again from the files
-//! left, so the rows describe the files it leaves. The rows are written last;
+//! every Lua file again because the Lua loader names changed or their row is
+//! missing, a sync removes the files among them that a stat finds gone from
+//! disk and compares again from the files left, so the rows describe the
+//! files it leaves (a file the stat passes but the extraction drops when it
+//! reads it keeps its inputs in the rows until a later sync reads them
+//! again). The rows are written last;
 //! `control_inputs_version` is withdrawn and restored with the other
 //! markers, and `frameworks_version` only by a sync that re-extracts for a
 //! framework change.
