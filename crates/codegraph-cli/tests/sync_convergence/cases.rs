@@ -1,17 +1,21 @@
 //! The convergence cases, one function per case; `main.rs` registers each in
-//! its `matrix!` list. Fixtures stay minimal: two or three files that hold one
-//! cross-file edge the edit has to keep, move or drop.
+//! its `matrix!` list, but for the last section's, which run their own flow
+//! and are tests themselves. Fixtures stay minimal: two or three files that
+//! hold one cross-file edge the edit has to keep, move or drop.
 //!
 //! Selectors use the probe notation (`tests/probes/support.rs`). An
 //! `edge_before`/`edge_after` expectation proves that the `before` index or a
 //! fresh index of the final tree holds the relationship the case is about.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::sync::LazyLock;
 
+use codegraph_bench::oracle::{canonicalize_db, diff_canonical};
 use codegraph_core::source_file::CONFIG_READ_LIMIT;
 use codegraph_core::types::Language;
 
-use crate::{Case, Change};
+use crate::{Case, Change, support};
 
 // ----- a file appears that satisfies an existing import --------------------
 
@@ -29904,4 +29908,420 @@ pub fn row27_a_framework_change_runs_the_stage_whole() -> Case {
         "function About",
     )
     .whole_stage()
+}
+
+// ----- a framework or Lua loader change finds a stored file gone (W5-06) ----
+//
+// These cases run their own flow, as `unreadable.rs`'s do: a stored file
+// leaves the disk, and the `watch` tree's sync is handed another path, never
+// the gone one, which `run_case` would hand it. That sync comes to the gone
+// file only as a framework change has it extract every stored file again, or
+// the Lua loader settings, read again, every Lua file; `codegraph sync`, on
+// the `cli` tree, scans and finds it gone at once. Each must then equal a
+// fresh index of the final tree: every canonical row and every metadata row
+// `run_case` compares ([`crate::METADATA_PREFIXES`]), among them the control
+// inputs, the detected frameworks and the pubspec rows, which describe the
+// files a sync leaves.
+
+/// The edge of [`EXPRESS_SERVER`]'s route, which an index holds once it
+/// detects Express.
+const HEALTH_ROUTE: (&str, &str, &str) = (
+    "route server/app.js::GET:/health",
+    "references",
+    "function health",
+);
+/// A module that stays.
+const GONE_A_TS: &str = "export function foo(): number {\n  return 1;\n}\n";
+/// The only source file of `src/only/`, which leaves the disk.
+const GONE_X_TS: &str = "export function x(): number {\n  return 3;\n}\n";
+/// A manifest of `src/only/` that declares React.
+const ONLY_REACT_PACKAGE: &str =
+    "{\"name\":\"only\",\"private\":true,\"dependencies\":{\"react\":\"^18.0.0\"}}\n";
+/// Requires [`LUA_BUTTON`].
+const GONE_LUA_MAIN: &str = "local B = require(\"ui.button\")\n\nlocal function run()\n  return B.press()\nend\n\nreturn run\n";
+/// [`GONE_LUA_MAIN`] once its body is edited.
+const GONE_LUA_MAIN_EDITED: &str = "local B = require(\"ui.button\")\n\nlocal function run()\n  return B.press() + 1\nend\n\nreturn run\n";
+/// The only file of `lib/only/`, which leaves the disk.
+const GONE_LUA_TOOL: &str = "local T = {}\n\nfunction T.use()\n  return 2\nend\n\nreturn T\n";
+/// The manifest of the Dart package `pkgs/only/`.
+const GONE_DART_PUBSPEC: &str = "name: only\n";
+/// The only Dart file of `pkgs/only/`, which leaves the disk.
+const GONE_DART_ONLY: &str = "class Only {\n  int size() => 1;\n}\n";
+
+/// Stored files that leave the disk without a sync being handed their
+/// paths, then an edit synced by a sync handed only `handed`.
+struct GoneFile {
+    before: &'static [(&'static str, &'static str)],
+    /// The files that leave the disk.
+    gone: &'static [&'static str],
+    /// The directories they leave empty, removed after them, deepest first.
+    emptied: &'static [&'static str],
+    /// The files the edit writes.
+    edit: &'static [(&'static str, &'static str)],
+    /// The one path the `watch` tree's sync is handed.
+    handed: &'static str,
+    /// Whether each index first loses its record of the Lua loader
+    /// settings, as a sync that stopped partway leaves it: the next sync
+    /// extracts every Lua file again.
+    forget_lua_loaders: bool,
+}
+
+/// Runs `case` (see the section comment) and compares each synced tree with
+/// a fresh index of the final tree. `before` checks the `watch` tree's index
+/// as `init` wrote it, and `fresh` the fresh index: what the case exists to
+/// exercise.
+#[track_caller]
+fn gone_file_converges(
+    name: &str,
+    case: &GoneFile,
+    before: impl Fn(&support::Indexed),
+    fresh: impl Fn(&support::Indexed),
+) {
+    let index = |label: &str, files: &[(&str, &str)]| {
+        files
+            .iter()
+            .fold(
+                support::Project::named(label),
+                |project, (path, contents)| project.file(path, contents),
+            )
+            .index()
+    };
+    let mut cli = index("cli", case.before);
+    let mut watch = index("watch", case.before);
+    before(&watch);
+    for tree in [&mut cli, &mut watch] {
+        if case.forget_lua_loaders {
+            forget_lua_loaders(name, tree);
+        }
+        for path in case.gone {
+            tree.remove(path);
+        }
+        for dir in case.emptied {
+            let path = tree.root().join(support::checked_relative(dir));
+            fs::remove_dir(&path)
+                .unwrap_or_else(|err| panic!("[{name}] remove {}: {err}", path.display()));
+        }
+        for (path, contents) in case.edit {
+            tree.write(path, contents);
+        }
+    }
+    cli.sync();
+    let outcome = codegraph_watch::sync_changed_paths(
+        watch.root(),
+        watch.db(),
+        [watch.root().join(support::checked_relative(case.handed))],
+    )
+    .unwrap_or_else(|err| panic!("[{name}] watcher-path sync of {}: {err:#}", case.handed));
+    watch.reload();
+
+    let mut final_tree: BTreeMap<&str, &str> = case.before.iter().copied().collect();
+    for path in case.gone {
+        assert!(
+            final_tree.remove(path).is_some(),
+            "[{name}] {path} is no file of the before tree"
+        );
+    }
+    final_tree.extend(case.edit.iter().copied());
+    let final_tree: Vec<(&str, &str)> = final_tree.into_iter().collect();
+    let fresh_index = index("fresh", &final_tree);
+    fresh(&fresh_index);
+
+    let expected = canonicalize_db(&fresh_index.db()).expect("canonicalize the fresh index");
+    let mut divergent = Vec::new();
+    for (driver, tree) in [("cli", &cli), ("watch", &watch)] {
+        let actual = canonicalize_db(&tree.db()).expect("canonicalize the synced index");
+        if let Err(diff) = diff_canonical(&expected, &actual, None) {
+            divergent.push(format!(
+                "=== {driver} driver: {} canonical difference(s) from a fresh index\n{}{diff}",
+                diff.entries().len(),
+                crate::readable_difference(fresh_index.graph(), tree.graph()),
+            ));
+        }
+        for prefix in crate::METADATA_PREFIXES {
+            let fresh_rows = crate::comparable_rows(&fresh_index.db(), prefix);
+            let rows = crate::comparable_rows(&tree.db(), prefix);
+            if rows != fresh_rows {
+                divergent.push(format!(
+                    "=== {driver} driver: the {prefix} rows differ from a fresh index\n\
+                     synced: {rows:#?}\nfresh: {fresh_rows:#?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        divergent.is_empty(),
+        "[{name}] a sync diverges from a fresh index\n{}\n=== fresh index\n{}",
+        divergent.join("\n"),
+        fresh_index.graph().report(),
+    );
+    assert_eq!(
+        outcome.files_removed,
+        case.gone.len(),
+        "[{name}] the watcher-path sync, handed {} alone, must find {:?} gone: {outcome:?}",
+        case.handed,
+        case.gone
+    );
+}
+
+/// Deletes `tree`'s record of the Lua loader settings
+/// ([`codegraph_watch::lua_modules::LOADERS_KEY`]).
+#[track_caller]
+fn forget_lua_loaders(name: &str, tree: &support::Indexed) {
+    let db = tree.db();
+    let conn = rusqlite::Connection::open(&db)
+        .unwrap_or_else(|err| panic!("[{name}] open {}: {err}", db.display()));
+    let deleted = conn
+        .execute(
+            "DELETE FROM project_metadata WHERE key = ?1",
+            [codegraph_watch::lua_modules::LOADERS_KEY],
+        )
+        .unwrap_or_else(|err| panic!("[{name}] delete the Lua loader record: {err}"));
+    assert_eq!(
+        deleted, 1,
+        "[{name}] the index records its Lua loader settings"
+    );
+    conn.close()
+        .unwrap_or_else(|(_, err)| panic!("[{name}] close {}: {err}", db.display()));
+}
+
+/// Whether the `js` control-input row of `tree`'s index names `input`.
+#[track_caller]
+fn js_control_input(tree: &support::Indexed, input: &str) -> bool {
+    let key = codegraph_watch::control_inputs::ControlKind::Js.row_key();
+    support::project_metadata_with_prefix(&tree.db(), &key)
+        .into_iter()
+        .filter(|(row, _)| *row == key)
+        .filter_map(|(_, value)| serde_json::from_str::<serde_json::Value>(&value).ok())
+        .any(|row| row.get(input).is_some())
+}
+
+/// The only file of `src/only/` leaves the disk unannounced, then the
+/// manifest comes to declare Express: the sync handed `package.json` alone
+/// extracts every stored file again and finds `src/only/x.ts` gone. The `js`
+/// row of the control inputs must then name none of the inputs read for
+/// `src/only/` (its `package.json`, `tsconfig.json` and the others), as a
+/// fresh index's row does.
+#[test]
+fn a_file_gone_before_a_framework_change_leaves_no_control_input() {
+    const NAME: &str = "a_file_gone_before_a_framework_change_leaves_no_control_input";
+    gone_file_converges(
+        NAME,
+        &GoneFile {
+            before: &[
+                ("package.json", PLAIN_PACKAGE),
+                ("server/app.js", EXPRESS_SERVER),
+                ("src/a.ts", GONE_A_TS),
+                ("src/only/x.ts", GONE_X_TS),
+            ],
+            gone: &["src/only/x.ts"],
+            emptied: &["src/only"],
+            edit: &[("package.json", EXPRESS_PACKAGE)],
+            handed: "package.json",
+            forget_lua_loaders: false,
+        },
+        |before| {
+            assert!(
+                js_control_input(before, "src/only/package.json"),
+                "[{NAME}] the before index reads src/only/package.json"
+            );
+        },
+        |fresh| {
+            crate::expect_edges(NAME, "fresh", fresh.graph(), &[HEALTH_ROUTE]);
+            assert!(
+                !js_control_input(fresh, "src/only/package.json"),
+                "[{NAME}] the fresh index reads src/only/package.json"
+            );
+        },
+    );
+}
+
+/// Beside the only source file of `src/only/` is a manifest that declares
+/// React, which framework detection reads only while a file of the
+/// directory is indexed. The file leaves the disk unannounced, then the root
+/// manifest comes to declare Express: the frameworks the sync handed
+/// `package.json` alone records must be a fresh index's, Express without
+/// React, though the manifest is still there.
+#[test]
+fn a_manifest_left_beside_a_gone_file_no_longer_names_a_framework() {
+    const NAME: &str = "a_manifest_left_beside_a_gone_file_no_longer_names_a_framework";
+    gone_file_converges(
+        NAME,
+        &GoneFile {
+            before: &[
+                ("package.json", PLAIN_PACKAGE),
+                ("server/app.js", EXPRESS_SERVER),
+                ("src/a.ts", GONE_A_TS),
+                ("src/only/package.json", ONLY_REACT_PACKAGE),
+                ("src/only/x.ts", GONE_X_TS),
+            ],
+            gone: &["src/only/x.ts"],
+            emptied: &[],
+            edit: &[("package.json", EXPRESS_PACKAGE)],
+            handed: "package.json",
+            forget_lua_loaders: false,
+        },
+        |before| {
+            crate::expect_detected(
+                NAME,
+                "before",
+                &before.db(),
+                &[("react", true), ("express", false)],
+            );
+        },
+        |fresh| {
+            crate::expect_detected(
+                NAME,
+                "fresh",
+                &fresh.db(),
+                &[("react", false), ("express", true)],
+            );
+            crate::expect_edges(NAME, "fresh", fresh.graph(), &[HEALTH_ROUTE]);
+        },
+    );
+}
+
+/// The index has lost its record of the Lua loader settings, as a sync that
+/// stopped partway leaves it, so its next sync extracts every Lua file
+/// again. The only file of `lib/only/` leaves the disk unannounced, then
+/// `main.lua` is edited: the sync handed `main.lua` alone finds
+/// `lib/only/tool.lua` gone as it extracts the Lua files, and the `js` row
+/// of the control inputs must then name none of the inputs read for
+/// `lib/only/`, as a fresh index's row does.
+#[test]
+fn a_lua_file_gone_before_every_lua_file_is_extracted_again_leaves_no_control_input() {
+    const NAME: &str =
+        "a_lua_file_gone_before_every_lua_file_is_extracted_again_leaves_no_control_input";
+    gone_file_converges(
+        NAME,
+        &GoneFile {
+            before: &[
+                ("main.lua", GONE_LUA_MAIN),
+                ("ui/button.lua", LUA_BUTTON),
+                ("lib/only/tool.lua", GONE_LUA_TOOL),
+            ],
+            gone: &["lib/only/tool.lua"],
+            emptied: &["lib/only", "lib"],
+            edit: &[("main.lua", GONE_LUA_MAIN_EDITED)],
+            handed: "main.lua",
+            forget_lua_loaders: true,
+        },
+        |before| {
+            assert!(
+                js_control_input(before, "lib/only/package.json"),
+                "[{NAME}] the before index reads lib/only/package.json"
+            );
+        },
+        |fresh| {
+            crate::expect_edges(
+                NAME,
+                "fresh",
+                fresh.graph(),
+                &[("file:main.lua", "imports", "file:ui/button.lua")],
+            );
+            assert!(
+                !js_control_input(fresh, "lib/only/package.json"),
+                "[{NAME}] the fresh index reads lib/only/package.json"
+            );
+        },
+    );
+}
+
+/// A Lua file that leaves takes a framework with it, and the framework
+/// change has every stored file extracted again: the only file of
+/// `app/only/`, whose manifest declares React, and the only file of
+/// `src/only/` leave the disk unannounced, and the index has lost its record
+/// of the Lua loader settings. The sync handed the edited `main.lua` alone
+/// finds the Lua file gone as it extracts the Lua files, React no longer
+/// detected, and then `src/only/x.ts` gone too; the frameworks and the `js`
+/// row of the control inputs it records must be a fresh index's, React and
+/// the inputs read for `app/only/` and `src/only/` gone.
+#[test]
+fn a_framework_that_leaves_with_a_gone_lua_file_has_every_file_judged_first() {
+    const NAME: &str = "a_framework_that_leaves_with_a_gone_lua_file_has_every_file_judged_first";
+    gone_file_converges(
+        NAME,
+        &GoneFile {
+            before: &[
+                ("main.lua", GONE_LUA_MAIN),
+                ("ui/button.lua", LUA_BUTTON),
+                ("app/only/package.json", ONLY_REACT_PACKAGE),
+                ("app/only/tool.lua", GONE_LUA_TOOL),
+                ("src/a.ts", GONE_A_TS),
+                ("src/only/x.ts", GONE_X_TS),
+            ],
+            gone: &["app/only/tool.lua", "src/only/x.ts"],
+            emptied: &["src/only"],
+            edit: &[("main.lua", GONE_LUA_MAIN_EDITED)],
+            handed: "main.lua",
+            forget_lua_loaders: true,
+        },
+        |before| {
+            crate::expect_detected(NAME, "before", &before.db(), &[("react", true)]);
+            assert!(
+                js_control_input(before, "src/only/package.json"),
+                "[{NAME}] the before index reads src/only/package.json"
+            );
+        },
+        |fresh| {
+            crate::expect_detected(NAME, "fresh", &fresh.db(), &[("react", false)]);
+            crate::expect_edges(
+                NAME,
+                "fresh",
+                fresh.graph(),
+                &[("file:main.lua", "imports", "file:ui/button.lua")],
+            );
+            for input in ["app/only/package.json", "src/only/package.json"] {
+                assert!(
+                    !js_control_input(fresh, input),
+                    "[{NAME}] the fresh index reads {input}"
+                );
+            }
+        },
+    );
+}
+
+/// The only Dart file of the package `pkgs/only/` leaves the disk
+/// unannounced, then the root manifest comes to declare Express: the sync
+/// handed `package.json` alone extracts every stored file again and finds
+/// `pkgs/only/lib/only.dart` gone. The pubspec rows the Dart library model
+/// reads must then hold none of the package's, as a fresh index's do, though
+/// its `pubspec.yaml` is still there.
+#[test]
+fn a_dart_file_gone_before_a_framework_change_leaves_no_pubspec_row() {
+    const NAME: &str = "a_dart_file_gone_before_a_framework_change_leaves_no_pubspec_row";
+    let pubspec_row = |tree: &support::Indexed| {
+        let key = codegraph_resolve::dart_libraries::pubspec_row_key("pkgs/only");
+        support::project_metadata_with_prefix(&tree.db(), &key)
+            .into_iter()
+            .any(|(row, _)| row == key)
+    };
+    gone_file_converges(
+        NAME,
+        &GoneFile {
+            before: &[
+                ("package.json", PLAIN_PACKAGE),
+                ("server/app.js", EXPRESS_SERVER),
+                ("pkgs/only/pubspec.yaml", GONE_DART_PUBSPEC),
+                ("pkgs/only/lib/only.dart", GONE_DART_ONLY),
+            ],
+            gone: &["pkgs/only/lib/only.dart"],
+            emptied: &["pkgs/only/lib"],
+            edit: &[("package.json", EXPRESS_PACKAGE)],
+            handed: "package.json",
+            forget_lua_loaders: false,
+        },
+        |before| {
+            assert!(
+                pubspec_row(before),
+                "[{NAME}] the before index holds the pubspec row of pkgs/only"
+            );
+        },
+        |fresh| {
+            crate::expect_edges(NAME, "fresh", fresh.graph(), &[HEALTH_ROUTE]);
+            assert!(
+                !pubspec_row(fresh),
+                "[{NAME}] the fresh index holds the pubspec row of pkgs/only"
+            );
+        },
+    );
 }

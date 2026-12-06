@@ -1330,6 +1330,17 @@ moved re-resolves every file of its languages whole (the `python`, `jvm`, `php`,
 the frameworks again), and a framework that came
 or went, or an app that moved onto or off a framework that runs only in its
 apps, re-extracts every file, since framework nodes are made at extraction.
+A sync about to re-extract every file for a framework change, or every Lua
+and Luau file because the custom Lua loader names changed or the `lua_loaders`
+row is missing, first removes the rows of those files that are gone from disk
+or at a path where the scan admits no file, judged by a stat; when one went, it
+reads the control inputs, the Dart pubspec manifests and the frameworks again
+from the files left, and when that shows a framework change it judges every
+other file the same way. The rows it records then describe the files it
+leaves, as a fresh index's do, except for a file the stat still passes that the
+re-extraction drops when it reads it (a `.ts` file that became an MPEG-TS
+stream, say): what the sync read there stays in the rows until a later sync
+reads those inputs again, as the CLI's full sync always does.
 The `control_inputs_version` marker is withdrawn and restored with the others,
 and `frameworks_version` only by a sync re-extracting for a framework change.
 The watcher hands a control file's event to the sync, ignored or not, and an
