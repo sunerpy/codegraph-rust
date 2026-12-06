@@ -2580,10 +2580,10 @@ mod tests {
         fs::remove_dir_all(&project).ok();
     }
 
-    /// The root `.gitignore` lines the ignore crate's line reader decides.
-    /// ignore 0.4.33 trims a line's trailing whitespace, tabs included,
-    /// unless the line ends in an escaped space (`\ `), so `kept\  ` leaves
-    /// the pattern `kept\`; a bare `!` re-includes every path.
+    /// The root `.gitignore` lines the ignore crate's line reader decides,
+    /// as git reads them: a line's trailing spaces are dropped unless escaped
+    /// (`kept\  ` keeps `kept `), a tab is part of the pattern, and a bare `!`
+    /// is a line that says nothing.
     #[test]
     fn a_root_gitignore_rule_and_its_trailing_whitespace() {
         let project = unique_project("gitignore_trailing_space");
@@ -2612,18 +2612,18 @@ mod tests {
             [
                 ("notes.txt", Some(true)),
                 ("notes.txt ", None),
-                ("notes.md", Some(true)),
-                ("notes.md\t", None),
+                ("notes.md", None),
+                ("notes.md\t", Some(true)),
                 ("spaced ", Some(true)),
                 ("spaced", None),
-                ("kept ", None),
+                ("kept ", Some(true)),
                 ("kept", None),
                 ("kept\\", None),
             ]
         );
         touch(&project, ".gitignore", "*.log\n!\n");
         let gitignore = RootGitignore::load(&project);
-        assert_eq!(gitignore.verdict("debug.log", false), Some(false));
+        assert_eq!(gitignore.verdict("debug.log", false), Some(true));
         fs::remove_dir_all(&project).ok();
     }
 

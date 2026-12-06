@@ -58,19 +58,18 @@ const ESCAPE_LEN: usize = 8;
 const LINE_BREAKS: [char; 2] = ['\r', '\n'];
 
 /// How deep braces may nest for a reading to be compiled as glob syntax as
-/// well as literally. Deeper braces are not handed to globset at all: it
-/// builds the regex the glob compiles to by recursion, which overflows the
-/// stack of the CLI thread some 47,000 levels down, before the regex parser
-/// can refuse the pattern. That parser refuses a pattern nested more than 250
-/// deep, counting each group, alternation, concatenation, repetition and
-/// class on the way in. A level of braces that holds one element is one
-/// group, so such braces compile up to this depth, with room left for what
-/// the innermost level holds. A level that also holds a comma or a second
-/// element counts twice, and three times with both, so such braces compile
-/// only up to about 124 levels, or 83 with both; deeper, the reading keeps
-/// its literal glob only, as any reading whose syntax does not compile does.
-/// A glob nests braces two or three deep.
-const MAX_BRACE_DEPTH: usize = 200;
+/// well as literally: globset refuses alternatives nested deeper, which keeps
+/// its recursive compiling of them off the stack's limit, so deeper braces
+/// are not handed to it. Within that depth the regex parser can still refuse
+/// the regex they compile to: it refuses one nested more than 250 deep,
+/// counting each group, alternation, concatenation, repetition and class on
+/// the way in. A level of braces that holds one element, or a comma, is at
+/// most two of those, so such braces compile up to this depth; a level that
+/// holds a comma and a second element counts three times, so such braces
+/// compile only up to 83 levels. Deeper, the reading keeps its literal glob
+/// only, as any reading whose syntax does not compile does. A glob nests
+/// braces two or three deep.
+const MAX_BRACE_DEPTH: usize = 100;
 
 /// A compiled `--filter`.
 pub(crate) struct AffectedFilter {
@@ -312,11 +311,11 @@ fn push_literal(glob: &mut String, c: char) {
 }
 
 /// `class`, from its `[` to its `]`, as globset reads it, with an escape's
-/// braces in it members as any character is. globset writes a negated class
-/// as a regex class that also takes a `/`, so a negated one is written anew
+/// braces in it members as any character is. A negated one is written anew
 /// with a `/` among its members: like `?`, it then stays inside one folder,
-/// as picomatch's `[^...]` does. One whose range is inverted is left as it
-/// is, for globset to report.
+/// as picomatch's `[^...]` does, whichever class globset makes of it (with
+/// the separator literal, globset leaves `/` out of every class itself). One
+/// whose range is inverted is left as it is, for globset to report.
 fn push_class(glob: &mut String, class: &[GlobChar]) {
     let negated = matches!(class.get(1), Some(GlobChar::Char('!' | '^')));
     let members = &class[1 + usize::from(negated)..class.len() - 1];
@@ -640,17 +639,17 @@ mod tests {
         assert!(wrong.is_empty(), "(filter, file, expected): {wrong:?}");
     }
 
-    /// A class that is not negated is handed to globset as written. globset
-    /// 0.4.20 lets a range that spans `/` (`[+-0]`) match one, and reads
-    /// `[[:digit:]]` as the members `[`, `:`, `d`, `i`, `g`, `t` and a `]`
-    /// after them.
+    /// A class that is not negated is handed to globset as written, which
+    /// leaves `/` out of it, a range across one (`[+-0]`) included, and reads
+    /// a POSIX class in it (`[[:digit:]]`) as the characters it names.
     #[test]
     fn a_class_that_is_not_negated_is_globsets_reading() {
         let cases = [
             ("src/a[+-0]b.ts", "src/a.b.ts", true),
-            ("src/a[+-0]b.ts", "src/a/b.ts", true),
-            ("src/v[[:digit:]].ts", "src/v1.ts", false),
-            ("src/v[[:digit:]].ts", "src/vd].ts", true),
+            ("src/a[+-0]b.ts", "src/a/b.ts", false),
+            ("src/a[/]b.ts", "src/a/b.ts", false),
+            ("src/v[[:digit:]].ts", "src/v1.ts", true),
+            ("src/v[[:digit:]].ts", "src/vd].ts", false),
         ];
         let wrong: Vec<_> = cases
             .iter()
@@ -774,18 +773,24 @@ mod tests {
         assert!(matches(&deep, &deep));
     }
 
-    /// Braces of one element per level nested 200 deep are still
+    /// Braces of one element per level nested 100 deep are still
     /// alternatives; one level more and the glob is not compiled as glob
     /// syntax at all, only read literally. Braces whose levels each hold a
-    /// comma or a second element stop compiling sooner, at about 124 levels,
-    /// as `MAX_BRACE_DEPTH` says.
+    /// comma and a second element stop compiling sooner, at 83 levels, as
+    /// `MAX_BRACE_DEPTH` says.
     #[test]
-    fn braces_nested_more_than_200_deep_read_literally_only() {
+    fn braces_nested_more_than_100_deep_read_literally_only() {
         let nested = |depth: usize| format!("{}a{}", "{".repeat(depth), "}".repeat(depth));
-        assert!(matches(&nested(200), "a"));
-        assert!(matches(&nested(200), &nested(200)));
-        assert!(!matches(&nested(201), "a"));
-        assert!(matches(&nested(201), &nested(201)));
+        assert!(matches(&nested(100), "a"));
+        assert!(matches(&nested(100), &nested(100)));
+        assert!(!matches(&nested(101), "a"));
+        assert!(matches(&nested(101), &nested(101)));
+        let with_commas = |depth: usize| format!("{}a{}", "{a,".repeat(depth), "}".repeat(depth));
+        assert!(matches(&with_commas(100), "a"));
+        assert!(!matches(&with_commas(101), "a"));
+        let crowded = |depth: usize| format!("{}a{}", "{a,b".repeat(depth), "}".repeat(depth));
+        assert!(matches(&crowded(83), "a"));
+        assert!(!matches(&crowded(84), "a"));
         // The depth is how deep braces nest, not how many there are.
         assert!(matches(&"{a}".repeat(201), &"a".repeat(201)));
         // Braces in a class are members, and nest nothing.
