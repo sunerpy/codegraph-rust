@@ -3314,18 +3314,22 @@ pub fn match_by_exact_name(
     if candidates.len() > ambiguous_name_ceiling() {
         return None;
     }
-    if let Some(best) = find_best_match(reference, &candidates) {
-        let proximity = compute_path_proximity(&reference.file_path, &best.file_path);
-        let confidence = if proximity >= 30.0 { 0.7 } else { 0.4 };
-        return Some(ResolvedRef::new(
-            reference.clone(),
-            best.id.clone(),
-            confidence,
-            ResolvedBy::ExactMatch,
-        ));
-    }
-
-    None
+    let best = find_best_match(reference, &candidates)?;
+    // The pick the call site's own file settles scores as a lone candidate
+    // does (upstream `cde4cd74`); any other, by how near it is.
+    let confidence = if is_decisive_same_file_match(best, reference, &candidates, context) {
+        0.9
+    } else if compute_path_proximity(&reference.file_path, &best.file_path) >= 30.0 {
+        0.7
+    } else {
+        0.4
+    };
+    Some(ResolvedRef::new(
+        reference.clone(),
+        best.id.clone(),
+        confidence,
+        ResolvedBy::ExactMatch,
+    ))
 }
 
 /// Try to resolve by qualified name (`matchByQualifiedName`,
@@ -7452,6 +7456,65 @@ fn drop_last(path: &str) -> Vec<&str> {
     } else {
         segs[..segs.len() - 1].to_vec()
     }
+}
+
+/// Whether [`find_best_match`] picked `best` because it is THE definition in
+/// the call site's own file (`isDecisiveSameFileMatch`, upstream `cde4cd74`),
+/// so the match scores as a lone candidate does (0.9) rather than by how many
+/// folders the paths share: a shallow file's own function read as a guess
+/// across unrelated modules (0.4), and lost to a framework's naming guess
+/// that sent the name to another file (ASP.NET's took a Blazor component's
+/// `ToastService` property for the `ToastService` class). Decisive only when:
+///
+/// - `best` is the only candidate in that file: line distance is what
+///   separates several, and it is no evidence;
+/// - `best` is not the caller itself: `super.onCreate()`,
+///   `parent::__construct()` and `json.dumps` inside `dumps` arrive here
+///   without their receiver, and recursion cannot be told apart from them;
+/// - a member of a type, module or namespace belongs to one the caller is
+///   inside: a bare call does not reach a sibling class's method because the
+///   file declares it, nor is okhttp's `Dns()` in one class the `Dns` entry
+///   of the enum beside it. A method's owner is always such a scope; another
+///   member's owner is one only when the file declares it as something other
+///   than a function or method, whose nested definitions lexical
+///   reachability already scoped.
+fn is_decisive_same_file_match(
+    best: &Node,
+    reference: &RefView,
+    candidates: &[Arc<Node>],
+    context: &dyn ResolutionContext,
+) -> bool {
+    if best.file_path != reference.file_path || best.id == reference.from_node_id {
+        return false;
+    }
+    if candidates
+        .iter()
+        .any(|c| c.id != best.id && c.file_path == reference.file_path)
+    {
+        return false;
+    }
+    let Some(sep) = best.qualified_name.rfind("::").filter(|&sep| sep > 0) else {
+        return best.kind != NodeKind::Method;
+    };
+    let owner = &best.qualified_name[..sep];
+    if best.kind != NodeKind::Method {
+        let owner_name = owner.rfind("::").map_or(owner, |cut| &owner[cut + 2..]);
+        let only_callables = context
+            .get_nodes_by_qualified_name_shared(owner)
+            .iter()
+            .filter(|n| n.file_path == best.file_path && n.name == owner_name)
+            .all(|n| matches!(n.kind, NodeKind::Function | NodeKind::Method));
+        if only_callables {
+            return true;
+        }
+    }
+    context
+        .get_node_by_id_shared(&reference.from_node_id)
+        .is_some_and(|from| {
+            from.qualified_name
+                .strip_prefix(owner)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        })
 }
 
 /// Find the best matching node among multiple candidates (`findBestMatch`,
