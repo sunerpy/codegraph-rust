@@ -16174,7 +16174,8 @@ pub fn typescript_workspace_walk_gains_a_manifest_that_names_no_member() -> Case
 }
 
 /// The marker of the case before is deleted: the members stay as they
-/// were, and no synthesis step runs again.
+/// were, and no synthesis step runs again. The built module beside it,
+/// which the scan does not index, keeps the folder in every tree.
 pub fn typescript_workspace_walk_loses_a_manifest_that_named_no_member() -> Case {
     Case::new(Change::ControlFile, &[Language::TypeScript])
         .file("package.json", "{\"name\":\"root\"}\n")
@@ -16186,6 +16187,10 @@ pub fn typescript_workspace_walk_loses_a_manifest_that_named_no_member() -> Case
         .file("packages/utils/index.ts", WS_NESTED_FMT)
         .file("packages/utils/src/a/d/zero.ts", "export const zero = 0;\n")
         .file("packages/utils/dist/esm/package.json", WS_DIST_MARKER)
+        .file(
+            "packages/utils/dist/esm/index.js",
+            "export const built = 1;\n",
+        )
         .file("apps/web/src/main.ts", WS_NESTED_MAIN)
         .remove("packages/utils/dist/esm/package.json")
         .edge_throughout("function main", "calls", "function fmt")
