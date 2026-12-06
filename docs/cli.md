@@ -2227,7 +2227,11 @@ covers everything under it; globset compiles each of these forms as a glob of
 its own. A glob that globset cannot compile, such as one whose braces nest too
 deeply for its regex, is skipped with a warning of its own, and the rule's other
 globs and the other rules still apply. A rule whose braces nest more than 200
-deep is not handed to globset at all: it is skipped whole, with one warning.
+deep is not handed to globset at all: it is skipped whole, with one warning. A
+rule longer than 4,096 bytes, not counting a leading `!`, is skipped whole the
+same way, before its braces are counted. The rules kept may take 65,536 bytes in
+total: the rule that would take them past that and every rule after it are
+skipped, with one warning for them all.
 
 This policy affects only `search`/`explore` ranking: path relevance loses 15
 points and the exact-name bonus is multiplied by `0.75`. A file that is both
