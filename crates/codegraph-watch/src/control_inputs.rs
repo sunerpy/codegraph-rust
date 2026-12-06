@@ -431,8 +431,8 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // root's, the ones one or two directories down from any indexed
             // file, and the ones deeper above JavaScript-family code. Their
             // reader, too, reads one only where `lexical_relative` keeps it;
-            // a key it refuses keeps the digest the workspace inputs gave a
-            // member's manifest.
+            // a key it refuses gets no digest; the workspace inputs give it
+            // none either.
             let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
             for relative in codegraph_resolve::frameworks::package_deps::manifest_candidates(&paths)
             {
