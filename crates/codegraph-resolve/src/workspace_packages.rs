@@ -2520,4 +2520,89 @@ mod tests {
         );
         assert!(!walk.truncated);
     }
+
+    /// Distinct entries that match the same folders probe each folder's
+    /// manifest once a load: 200 globs `**/{*,zN}`, each matching every
+    /// folder of the tree, beside the `packages/**` of
+    /// `pnpm-workspace.yaml`, probe no more manifests than the tree has
+    /// folders, and find the members one `**` finds.
+    #[test]
+    fn distinct_entries_over_the_same_folders_probe_each_manifest_once() {
+        let root = big_workspace("distinct-globs");
+        let once = counted_members(&root, &["**"]);
+        let globs: Vec<String> = (0..200).map(|index| format!("**/{{*,z{index}}}")).collect();
+        let entries: Vec<&str> = globs.iter().map(String::as_str).collect();
+        let many = counted_members(&root, &entries);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(many.0, once.0);
+        assert!(
+            many.2 <= 782,
+            "{} manifests probed for 200 distinct entries over 782 folders",
+            many.2
+        );
+    }
+
+    /// [`big_workspace`]'s folders in memory, beside `.extra/x`, which no
+    /// wildcard enters: only an entry that names `.extra` finds it.
+    fn big_tree() -> BTreeMap<String, Vec<String>> {
+        let mut tree: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        tree.insert(
+            String::new(),
+            vec!["packages".to_string(), ".extra".to_string()],
+        );
+        tree.insert(".extra".to_string(), vec!["x".to_string()]);
+        tree.insert(
+            "packages".to_string(),
+            (0..30).map(|package| format!("p{package}")).collect(),
+        );
+        for package in 0..30 {
+            tree.insert(format!("packages/p{package}"), vec!["src".to_string()]);
+            let outer = ["a", "b", "c", "d"].map(str::to_string).to_vec();
+            tree.insert(format!("packages/p{package}/src"), outer.clone());
+            for name in outer {
+                tree.insert(
+                    format!("packages/p{package}/src/{name}"),
+                    ["d", "e", "f", "g", "h"].map(str::to_string).to_vec(),
+                );
+            }
+        }
+        tree
+    }
+
+    /// The globs of one load match folder names a bounded number of times
+    /// together, as they list a bounded number of folders: 2,000 distinct
+    /// globs that each match all 782 folders of the tree stop at that
+    /// bound. The members the first globs find are kept, the entry after
+    /// them (`.extra/*`) is never walked, the load says it stopped, and it
+    /// finds the same whatever order the listings give.
+    #[test]
+    fn distinct_entries_past_the_matching_budget_stop_the_load_the_same_way_every_time() {
+        let tree = big_tree();
+        let mut patterns: Vec<String> = (0..2_000)
+            .map(|index| format!("**/{{*,z{index}}}"))
+            .collect();
+        patterns.push(".extra/*".to_string());
+        let mut loads = Vec::new();
+        for reversed in [false, true] {
+            let mut walk = GlobWalk::new(tree_lister(&tree, reversed));
+            let members = members_of_globs(&mut walk, &patterns, |dir| {
+                if dir == ".extra/x" {
+                    return Some("@acme/extra".to_string());
+                }
+                dir.strip_prefix("packages/")
+                    .filter(|package| !package.contains('/'))
+                    .map(|package| format!("@acme/{package}"))
+            });
+            loads.push((members, walk.truncated));
+        }
+        let (members, truncated) = &loads[0];
+        assert!(
+            *truncated,
+            "2,000 entries over 782 folders: {} members",
+            members.len()
+        );
+        assert_eq!(members.len(), 30, "{members:?}");
+        assert!(!members.contains_key("@acme/extra"), "{members:?}");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
 }
