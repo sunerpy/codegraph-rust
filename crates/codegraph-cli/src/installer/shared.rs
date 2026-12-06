@@ -4375,6 +4375,60 @@ name = "important-user-tool"
 
     #[cfg(unix)]
     #[test]
+    fn a_write_whose_file_is_a_folder_fails_before_anything_is_made() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: `geteuid` takes nothing and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: running as root, who can write into a read-only folder");
+            return;
+        }
+        let (_scratch, dir) = link_dir();
+        // `held` holds a folder and a link to it, and is read-only, so a
+        // temporary file made beside the folder fails the write instead.
+        let held = dir.join("held");
+        fs::create_dir_all(held.join("AGENTS.md")).unwrap();
+        symlink("AGENTS.md", &held.join("CLAUDE.md"));
+        fs::set_permissions(&held, fs::Permissions::from_mode(0o555)).unwrap();
+        let folder = atomic_write_file(&held.join("AGENTS.md"), "x\n");
+        let link = atomic_write_file(&held.join("CLAUDE.md"), "x\n");
+        fs::set_permissions(&held, fs::Permissions::from_mode(0o755)).unwrap();
+
+        for (result, file, says) in [
+            (
+                folder,
+                "AGENTS.md",
+                format!("{} is a folder", held.join("AGENTS.md").display()),
+            ),
+            (
+                link,
+                "CLAUDE.md",
+                format!(
+                    "{} is a link to {}, which is a folder",
+                    held.join("CLAUDE.md").display(),
+                    held.join("AGENTS.md").display()
+                ),
+            ),
+        ] {
+            let error = result.expect_err(file);
+            assert_eq!(error.kind(), io::ErrorKind::IsADirectory, "{file}: {error}");
+            let (action, note) = reported(&held.join(file), Err(error));
+            let note = note.unwrap_or_default();
+            assert_eq!(action, FileAction::Failed, "{file}: {note}");
+            assert!(note.starts_with(&says), "{file}: {note}");
+        }
+        let mut names: Vec<_> = fs::read_dir(&held)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["AGENTS.md", "CLAUDE.md"]);
+        assert!(is_link(&held.join("CLAUDE.md")));
+        assert_eq!(fs::read_dir(held.join("AGENTS.md")).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn without_a_fence_a_link_is_written_through_wherever_it_leads() {
         let (_scratch, dir) = link_dir();
         fs::create_dir_all(dir.join("dotfiles")).unwrap();

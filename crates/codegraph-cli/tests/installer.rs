@@ -3435,3 +3435,127 @@ fn a_global_file_that_leads_to_a_socket_is_still_read_as_it_was() {
     assert!(!note.contains("not a regular file"), "{note}");
     assert_eq!(link_text(&agents_md), Some(text), "{out}");
 }
+
+// ===================== A write whose file is a folder makes nothing ==========
+//
+// A write makes a temporary file beside the file it replaces and renames it
+// onto that file. When the file a link leads to is a folder, as for a skill
+// file linked to its own project, the temporary file was made beside that
+// folder, outside it, before the rename failed. A write whose file is a
+// folder is reported `Failed (left unchanged)` before anything is made.
+
+/// The names in `folder`, sorted.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// While this lives its folder is read-only, so nothing can be made in it.
+/// Dropping it, also when the test fails, makes the folder writable again so
+/// that the fixture can be removed.
+#[cfg(unix)]
+struct ReadOnlyFolder(PathBuf);
+
+#[cfg(unix)]
+impl ReadOnlyFolder {
+    fn new(folder: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        Self(folder.to_path_buf())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyFolder {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_skill_file_that_leads_to_a_folder_fails_before_anything_is_made_beside_the_folder() {
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!(
+            "[a_skill_file_that_leads_to_a_folder_fails_before_anything_is_made_beside_the_folder] \
+             skipped: running as root, who can write into a read-only folder"
+        );
+        return;
+    }
+    // The project's skill file is a link to the project itself, and Claude
+    // Code's global one a link to the home folder. The folder that holds both
+    // is read-only, so a temporary file made beside either of them fails the
+    // write with a note that it is read-only.
+    let fx = Fixture::new("skill-link-to-folder");
+    let local = fx.project.join(native(".agents/skills/codegraph/SKILL.md"));
+    let local_text = fx.link(&local, &native("../../.."));
+    let global = fx.home.join(native(".claude/skills/codegraph/SKILL.md"));
+    let global_text = fx.link(&global, &fx.home);
+    let before = names_in(&fx.root);
+    let shown_local = fx.cwd().join(native(".agents/skills/codegraph/SKILL.md"));
+    let runs = [
+        (
+            &["skill", "install", "--target=codex", "--location=local"][..],
+            "Codex CLI",
+            shown_local.display().to_string(),
+            shown_local.clone(),
+            fx.cwd(),
+        ),
+        (
+            &["skill", "install", "--target=claude", "--location=global"],
+            "Claude Code",
+            fx.shown(&global),
+            global.clone(),
+            fs::canonicalize(&fx.home).unwrap(),
+        ),
+    ];
+
+    let read_only = ReadOnlyFolder::new(&fx.root);
+    let outputs: Vec<std::process::Output> =
+        runs.iter().map(|(args, ..)| fx.output(args)).collect();
+    drop(read_only);
+    let mut failures = Vec::new();
+    for ((args, name, shown, link, leads_to), output) in runs.iter().zip(&outputs) {
+        let out = all_output(output);
+        if output.status.success() {
+            failures.push(format!("{args:?}: exit 0: {out}"));
+        }
+        if !out.contains(&format!("{name}: Failed (left unchanged) {shown}\n")) {
+            failures.push(format!("{args:?}: no Failed line: {out}"));
+        }
+        let Some(note) = out
+            .lines()
+            .find(|line| line.contains(&format!("{} is a link to ", link.display())))
+        else {
+            failures.push(format!("{args:?}: no note naming the link: {out}"));
+            continue;
+        };
+        if note.contains("read-only") {
+            failures.push(format!(
+                "{args:?}: the write made a temporary file beside the folder the link leads to: {note}"
+            ));
+        }
+        if !(note.starts_with(&format!("{name}: "))
+            && note.contains(&format!(
+                "{} is a link to {}, which is a folder",
+                link.display(),
+                leads_to.display()
+            )))
+        {
+            failures.push(format!("{args:?}: note: {note}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    assert_eq!(names_in(&fx.root), before);
+    assert_eq!(link_text(&local), Some(local_text));
+    assert_eq!(link_text(&global), Some(global_text));
+    for skill in [&local, &global] {
+        assert!(!skill.with_file_name(".codegraph-skill.json").exists());
+    }
+}
