@@ -628,6 +628,12 @@ fn refuse_a_link_on_the_way(path: &Path) -> io::Result<()> {
     let Some(link) = link_on_the_way(path) else {
         return Ok(());
     };
+    // A link the system gives up on has no end to name, even where following
+    // it link by link would reach one: macOS gives up at 32 links, before the
+    // 40 followed here ([`SYSTEM_FOLLOWS_MAX_LINK_HOPS`]).
+    if fs::metadata(link).is_err_and(|error| is_too_many_links(&error)) {
+        return Err(link_write_error(link, None, too_many_links()));
+    }
     Err(match resolved_as_far_as_it_goes(path, 0) {
         Ok(target) => link_write_error(
             link,
