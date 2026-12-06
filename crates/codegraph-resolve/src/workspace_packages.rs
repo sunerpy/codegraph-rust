@@ -14,8 +14,10 @@
 //! wildcard never matches a dot folder, `node_modules` or `bower_components`,
 //! a `**` no `test` or `tests` either, and a folder the glob names literally
 //! is always entered. What a negated glob (`!**/example`) matches is no
-//! member. One glob lists at most 10,000 folders, none more than eight levels
-//! below its literal prefix.
+//! member. One load reads each entry once and lists each folder once, its
+//! globs together at most 10,000 folders (KEEP-RUST: upstream gives each
+//! glob 10,000), none more than eight levels below its glob's literal
+//! prefix.
 //!
 //! A member is a folder of the project (upstream `d2facd72`, #3351): an entry
 //! is read with `\` as `/` and normalized lexically (`./packages/*` is
@@ -39,7 +41,7 @@
 
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// What [`load_workspace_packages`] read: a file, or a directory it listed
@@ -51,17 +53,37 @@ pub enum WorkspaceInput {
 }
 
 thread_local! {
-    /// While [`workspace_inputs`] runs, every file the loader reads and every
-    /// directory it lists, in order.
-    static READS: RefCell<Option<Vec<WorkspaceInput>>> = const { RefCell::new(None) };
+    /// While [`read_workspace`] runs, what the loader reads and lists.
+    static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
 }
 
+/// What one load read and listed, each once, in the order it first did, and
+/// whether its globs' walks stopped at the folder budget.
+#[derive(Default)]
+struct Reads {
+    inputs: Vec<WorkspaceInput>,
+    seen: HashSet<WorkspaceInput>,
+    truncated: bool,
+}
+
+/// Record `input` once: a repeat is dropped as it is read.
 fn note_read(input: WorkspaceInput) {
     READS.with(|reads| {
-        if let Some(list) = reads.borrow_mut().as_mut() {
-            list.push(input);
+        if let Some(reads) = reads.borrow_mut().as_mut()
+            && reads.seen.insert(input.clone())
+        {
+            reads.inputs.push(input);
             #[cfg(test)]
             tests::note_recorded();
+        }
+    });
+}
+
+/// Record that the globs' walks left a folder unlisted for the budget.
+fn note_truncated() {
+    READS.with(|reads| {
+        if let Some(reads) = reads.borrow_mut().as_mut() {
+            reads.truncated = true;
         }
     });
 }
@@ -85,24 +107,25 @@ pub struct WorkspaceRead {
     pub inputs: Vec<WorkspaceInput>,
     /// The members it found.
     pub packages: Option<WorkspacePackages>,
+    /// Whether its globs' walks reached the folder budget
+    /// ([`GLOB_DIR_BUDGET`]) and left a folder unlisted: a member below it
+    /// is not found.
+    pub truncated: bool,
 }
 
 /// [`load_workspace_packages`] for `project_root`, with what it read: a
 /// sync compares the members one load found, and reads again what that
 /// load read to know when to compare them.
 pub fn read_workspace(project_root: &str) -> WorkspaceRead {
-    READS.with(|reads| *reads.borrow_mut() = Some(Vec::new()));
+    READS.with(|reads| *reads.borrow_mut() = Some(Reads::default()));
     let packages = load_workspace_packages(project_root);
-    let read = READS
+    let reads = READS
         .with(|reads| reads.borrow_mut().take())
         .unwrap_or_default();
-    let mut seen = HashSet::new();
     WorkspaceRead {
-        inputs: read
-            .into_iter()
-            .filter(|input| seen.insert(input.clone()))
-            .collect(),
+        inputs: reads.inputs,
         packages,
+        truncated: reads.truncated,
     }
 }
 
@@ -113,10 +136,12 @@ pub fn read_workspace(project_root: &str) -> WorkspaceRead {
 /// the walk then reads it as a member or lists it too, so it is an input of
 /// its own.
 pub fn member_listing(dir: &Path) -> Vec<String> {
-    folder_names(dir)
+    let mut names: Vec<String> = folder_entries(dir)
         .into_iter()
         .filter(|name| !hidden_from_wildcards(name))
-        .collect()
+        .collect();
+    names.sort();
+    names
 }
 
 /// Member package `name` → directory relative to project root (posix)
@@ -153,29 +178,12 @@ impl WorkspacePackages {
 /// `file:` dependencies (single-package case).
 pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> {
     let patterns = read_workspace_globs(project_root);
-    // What a negated glob matches (`!examples/with-nx`, pnpm's
-    // `!**/example`) is no member, wherever the glob is listed (upstream
-    // `8ed02020`, #2638). A negation reads nothing.
-    let excluded: Vec<Vec<GlobSegment>> = patterns
-        .iter()
-        .filter_map(|pattern| pattern.strip_prefix('!'))
-        .map(|pattern| compile_glob(&pattern.replace('\\', "/")))
-        .collect();
-
-    let mut by_name: BTreeMap<String, String> = BTreeMap::new();
-    for pattern in patterns.iter().filter(|pattern| !pattern.starts_with('!')) {
-        for dir in expand_workspace_glob(project_root, pattern) {
-            if excluded.iter().any(|glob| glob_matches(glob, &dir)) {
-                continue;
-            }
-            let Some(dir_abs) = within_root(project_root, &dir) else {
-                continue;
-            };
-            if let Some(pkg_name) = read_package_name(&dir_abs) {
-                // First declaration wins (workspace-packages.ts:54).
-                by_name.entry(pkg_name).or_insert(dir);
-            }
-        }
+    let mut walk = GlobWalk::new(|relative: &str| list_folder(project_root, relative));
+    let mut by_name = members_of_globs(&mut walk, &patterns, |dir| {
+        within_root(project_root, dir).and_then(|dir_abs| read_package_name(&dir_abs))
+    });
+    if walk.truncated {
+        note_truncated();
     }
 
     // HarmonyOS/OpenHarmony (ArkTS) modular projects: every module's
@@ -201,6 +209,67 @@ pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> 
         by_name,
         entry_by_name,
     })
+}
+
+/// One distinct entry of a load's workspace globs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Entry {
+    /// A glob, normalized ([`contained_entry`]), whose folders are members.
+    Glob(String),
+    /// A negated glob, `\` read as `/`, whose matches are no member.
+    Negated(String),
+}
+
+/// `patterns` as one load reads them: each entry once, by the text it is
+/// read as, in the order it is first written. One that could leave the
+/// project names no member and is dropped.
+fn distinct_entries(patterns: &[String]) -> Vec<Entry> {
+    let mut seen = HashSet::new();
+    patterns
+        .iter()
+        .filter_map(|pattern| match pattern.strip_prefix('!') {
+            Some(negated) => Some(Entry::Negated(negated.replace('\\', "/"))),
+            None => contained_entry(pattern).map(Entry::Glob),
+        })
+        .filter(|entry| seen.insert(entry.clone()))
+        .collect()
+}
+
+/// The members `patterns` name, by package name (`loadWorkspacePackages`,
+/// upstream `8ed02020`): each glob's member folders in walk order, `name_of`
+/// giving a folder's package name, and the first folder to declare a name
+/// keeping it. What a negated glob (`!examples/with-nx`, pnpm's
+/// `!**/example`) matches is no member, wherever the glob is listed; a
+/// negation reads nothing.
+fn members_of_globs<L: FnMut(&str) -> Vec<String>>(
+    walk: &mut GlobWalk<L>,
+    patterns: &[String],
+    mut name_of: impl FnMut(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let entries = distinct_entries(patterns);
+    let excluded: Vec<Vec<GlobSegment>> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Negated(glob) => Some(compile_glob(glob)),
+            Entry::Glob(_) => None,
+        })
+        .collect();
+    let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+    for entry in &entries {
+        let Entry::Glob(normalized) = entry else {
+            continue;
+        };
+        for dir in expand_in(walk, normalized) {
+            if excluded.iter().any(|glob| glob_matches(glob, &dir)) {
+                continue;
+            }
+            if let Some(pkg_name) = name_of(&dir) {
+                // First declaration wins (workspace-packages.ts:54).
+                by_name.entry(pkg_name).or_insert(dir);
+            }
+        }
+    }
+    by_name
 }
 
 /// The ohpm manifest's file name.
@@ -528,9 +597,9 @@ const GLOBSTAR_SKIP_DIRS: [&str; 2] = ["test", "tests"];
 /// How many levels below its literal prefix a glob's walk lists (upstream
 /// `GLOBSTAR_MAX_DEPTH`): the prefix itself is level 0.
 const GLOBSTAR_MAX_DEPTH: usize = 8;
-/// How many folders one glob's walk lists at most (upstream
-/// `GLOB_DIR_BUDGET`).
-const GLOB_DIR_BUDGET: usize = 10_000;
+/// How many distinct folders one load's glob walks list at most, together
+/// (upstream `GLOB_DIR_BUDGET`, which is each glob's).
+pub const GLOB_DIR_BUDGET: usize = 10_000;
 
 /// Whether a wildcard skips the folder `name` while a glob walks: a dot
 /// folder or one of [`GLOB_SKIP_DIRS`].
@@ -704,16 +773,16 @@ fn glob_matches(glob: &[GlobSegment], dir: &str) -> bool {
     states.contains(&glob.len())
 }
 
-/// The names of the folders in `dir` a glob's walk steps through: each
-/// entry that is a directory itself, no link, with a name the index can
-/// store (S1b-6), sorted.
-fn folder_names(dir: &Path) -> Vec<String> {
+/// The names of the folders in `dir` a glob's walk steps through, as the
+/// file system lists them: each entry that is a directory itself, no link,
+/// with a name the index can store (S1b-6).
+fn folder_entries(dir: &Path) -> Vec<String> {
     #[cfg(test)]
     tests::note_listing();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut names: Vec<String> = entries
+    entries
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| {
@@ -721,31 +790,92 @@ fn folder_names(dir: &Path) -> Vec<String> {
                 .ok()
                 .map(str::to_string)
         })
-        .collect();
-    names.sort();
-    names
+        .collect()
 }
 
-/// Expand a workspace glob to the member folders it matches, nearest first
+/// [`folder_entries`] of `relative`, a project path (`""` the root), whose
+/// listing is a workspace input; none for one that could leave the root.
+fn list_folder(project_root: &str, relative: &str) -> Vec<String> {
+    let Some(dir) = within_root(project_root, relative) else {
+        return Vec::new();
+    };
+    note_read(WorkspaceInput::MemberListing(dir.clone()));
+    folder_entries(&dir)
+}
+
+/// The folders one load's globs walk (KEEP-RUST: upstream gives each glob
+/// a budget of its own and lists a folder for each glob that reaches it):
+/// each folder is listed once, its names put in name order, and at most
+/// [`GLOB_DIR_BUDGET`] distinct folders are queued for listing across the
+/// load's globs, the first in the order the globs walk them.
+struct GlobWalk<L> {
+    /// The names of the folders in a folder, by project path (`""` the
+    /// root), in any order.
+    lister: L,
+    /// Each folder listed so far, with those names in name order.
+    listed: HashMap<String, Vec<String>>,
+    /// Each folder queued for listing so far.
+    admitted: HashSet<String>,
+    /// Whether the budget left a folder unqueued.
+    truncated: bool,
+}
+
+impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
+    fn new(lister: L) -> Self {
+        Self {
+            lister,
+            listed: HashMap::new(),
+            admitted: HashSet::new(),
+            truncated: false,
+        }
+    }
+
+    /// Whether `relative` may be listed: it is queued already, or the
+    /// budget has room for it, which it then takes.
+    fn admit(&mut self, relative: &str) -> bool {
+        if self.admitted.contains(relative) {
+            return true;
+        }
+        if self.admitted.len() < GLOB_DIR_BUDGET {
+            self.admitted.insert(relative.to_string());
+            return true;
+        }
+        self.truncated = true;
+        false
+    }
+
+    /// The names of the folders in `relative`, in name order, listed the
+    /// first time a glob asks.
+    fn names(&mut self, relative: &str) -> &[String] {
+        if !self.listed.contains_key(relative) {
+            let mut names = (self.lister)(relative);
+            names.sort();
+            self.listed.insert(relative.to_string(), names);
+        }
+        &self.listed[relative]
+    }
+}
+
+/// Expand the workspace glob `normalized`, an entry [`contained_entry`]
+/// keeps, to the member folders it matches, nearest first
 /// (`expandWorkspaceGlob`, upstream `8ed02020`, #2638, with `d2facd72`'s
 /// guard): `packages/*`, `packages/plugin-*`, `apps/*/web`, `{apps,libs}/*`,
 /// and the nested members of pnpm's `packages/**/*` or npm's `libs/**/*`.
-/// An entry that could leave the project names none ([`contained_entry`]);
-/// the rest expand in their normalized form, an exact one as it reads.
+/// An exact entry is the folder it names.
 ///
 /// The walk lists the glob's literal prefix and goes breadth-first, each
 /// folder's names in name order, so a member nearer the root comes before
 /// a deeper one and a sync and a fresh index see the same order whatever
-/// the file system lists. It lists at most [`GLOB_DIR_BUDGET`] folders, the
-/// first in that order, and none more than [`GLOBSTAR_MAX_DEPTH`] levels
-/// below the prefix; each folder it lists is a workspace input.
-fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
-    let Some(normalized) = contained_entry(pattern) else {
-        return Vec::new();
-    };
-    let glob = compile_glob(&normalized);
+/// the file system lists. It lists no folder more than
+/// [`GLOBSTAR_MAX_DEPTH`] levels below the prefix, and none past `walk`'s
+/// budget; each folder it lists is a workspace input.
+fn expand_in<L: FnMut(&str) -> Vec<String>>(
+    walk: &mut GlobWalk<L>,
+    normalized: &str,
+) -> Vec<String> {
+    let glob = compile_glob(normalized);
     let Some(first) = glob.iter().position(GlobSegment::is_wildcard) else {
-        return vec![normalized]; // exact directory
+        return vec![normalized.to_string()]; // exact directory
     };
 
     let base = glob[..first]
@@ -763,21 +893,17 @@ fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
             base.clone()
         });
     }
+    if !walk.admit(&base) {
+        return out;
+    }
     let mut level = vec![(base, start)];
-    // The folders queued for listing so far, the prefix included: one past
-    // the budget would never be listed, so it is never queued.
-    let mut queued = 1usize;
     for _depth in 0..=GLOBSTAR_MAX_DEPTH {
         if level.is_empty() {
             break;
         }
         let mut next = Vec::new();
         for (relative, states) in level {
-            let Some(dir) = within_root(project_root, &relative) else {
-                continue;
-            };
-            note_read(WorkspaceInput::MemberListing(dir.clone()));
-            for name in folder_names(&dir) {
+            for name in walk.names(&relative).to_vec() {
                 let advanced = glob_step(&glob, &states, &name, true);
                 if advanced.is_empty() {
                     continue;
@@ -790,8 +916,7 @@ fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
                 if advanced.contains(&glob.len()) {
                     out.push(child.clone());
                 }
-                if advanced.iter().any(|&state| state < glob.len()) && queued < GLOB_DIR_BUDGET {
-                    queued += 1;
+                if advanced.iter().any(|&state| state < glob.len()) && walk.admit(&child) {
                     next.push((child, advanced));
                 }
             }
@@ -799,6 +924,19 @@ fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
         level = next;
     }
     out
+}
+
+/// `pattern` expanded by a load of its own ([`expand_in`]); an entry that
+/// could leave the project names none ([`contained_entry`]).
+#[cfg(test)]
+fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
+    let Some(normalized) = contained_entry(pattern) else {
+        return Vec::new();
+    };
+    expand_in(
+        &mut GlobWalk::new(|relative: &str| list_folder(project_root, relative)),
+        &normalized,
+    )
 }
 
 /// Read the `name` field from a member directory's package.json

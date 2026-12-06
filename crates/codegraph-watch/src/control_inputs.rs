@@ -340,6 +340,14 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // finds no file at, only has the kind read again: a folder that
             // comes or goes moves the kind when it moves the members.
             let workspace = codegraph_resolve::workspace_packages::read_workspace(&root);
+            // Once a load: the resolver's own loads have no logger.
+            if workspace.truncated {
+                tracing::warn!(
+                    budget = codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET,
+                    "the workspace globs stopped at their folder budget: a member below a \
+                     folder they left unlisted is not found"
+                );
+            }
             let trigger = || Some(TRIGGER.to_string());
             for input in workspace.inputs {
                 match input {

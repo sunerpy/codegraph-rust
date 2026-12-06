@@ -1009,6 +1009,15 @@ to match.
   for a folder `C:` of the project. A glob's `?` matches one character, where
   colby's expression matches one UTF-16 code unit, and the walk skips a folder
   whose name the index cannot store, as the scan does (`workspace_packages.rs`).
+- **One folder budget per workspace load (#2638).** One load reads each
+  workspace entry once, by its normalized text, lists each folder once however
+  many globs reach it, and its globs share one budget of 10,000 distinct
+  folders, queued in the order the globs walk them; past it a glob's walk stops
+  as a single glob's does, and the sync's read of the workspace logs one
+  warning. colby gives each glob its own budget of 10,000 folders and lists a
+  folder for each glob that reaches it, so a root manifest that repeats `**`
+  multiplies the folders one load lists, and globs whose walks together pass
+  10,000 folders find members a Rust load does not (`workspace_packages.rs`).
 - **ohpm workspace members (W7-24a1).** The walk for `oh-package.json5` lists
   each directory in name order, where colby reads `readdir` order, which
   decides what its directory budget cuts; it follows no link to a directory

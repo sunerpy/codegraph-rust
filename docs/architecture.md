@@ -380,9 +380,12 @@ package resolves into the member's folder. The members are the folders the root
 folder's names in name order, so a member nearer the root keeps a name a deeper
 one also declares. A wildcard never matches a dot folder, `node_modules` or
 `bower_components`, and a `**` also skips `test` and `tests`; a folder the glob
-writes out is entered whatever its name. One glob lists at most 10,000 folders,
-none more than eight levels below its literal prefix, and what a negated glob
-(`!**/example`) matches is no member. An entry is read with `\` as `/` and
+writes out is entered whatever its name. One load reads each entry once, by its
+normalized text, and lists each folder once, however many globs reach it; its
+globs together list at most 10,000 folders, none more than eight levels below
+its glob's literal prefix, and an index or a sync whose control-input read of
+the workspace stops at that budget logs one warning.
+What a negated glob (`!**/example`) matches is no member. An entry is read with `\` as `/` and
 normalized lexically (`lexical_relative`): one that could leave the root
 (`../x`, `../*`, `packages/../../x`, an absolute, drive or UNC path) names no
 member, and nothing outside the project is read or listed for it. Every folder
