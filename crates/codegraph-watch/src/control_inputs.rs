@@ -1669,6 +1669,53 @@ mod tests {
         );
     }
 
+    /// #2638's walk: a manifest the walk of `packages/**` probes for a
+    /// member, in a folder that names none, moves no JS input when it comes
+    /// or goes: a build's dual-package marker in `dist/esm`, which declares
+    /// no name, and a copy of the member's manifest in `dist`, whose name
+    /// the member nearer the root keeps. A CLI sync and a watcher's sync
+    /// handed the two files read the members as they were, so no
+    /// JavaScript-family file re-resolves.
+    #[test]
+    fn a_manifest_the_walk_probes_that_names_no_member_moves_no_js_input() {
+        let tree = WalkTree::new("walk-manifests");
+        let root = tree.root();
+        let store = Store::open(&tree.base.join("index.db")).unwrap();
+        let marker = "packages/p0/dist/esm/package.json";
+        let copy = "packages/p0/dist/package.json";
+        let handed = [marker.to_string(), copy.to_string()];
+        let syncs = |store: &Store| {
+            [
+                (
+                    "a CLI sync",
+                    check(store, &root, true, false, &[], &[]).unwrap(),
+                ),
+                (
+                    "a watcher's sync",
+                    check(store, &root, false, false, &handed, &[]).unwrap(),
+                ),
+            ]
+        };
+        write_index_rows(&store, &root, &[]).unwrap();
+        tree.write(marker, "{\"type\":\"module\"}\n");
+        tree.write(copy, "{\"name\":\"@acme/p0\",\"version\":\"1.0.0\"}\n");
+        let came = syncs(&store);
+        write_index_rows(&store, &root, &[]).unwrap();
+        std::fs::remove_file(root.join(marker)).unwrap();
+        std::fs::remove_file(root.join(copy)).unwrap();
+        let went = syncs(&store);
+        drop(store);
+        for (edit, syncs) in [("come", came), ("go", went)] {
+            for (sync, checked) in syncs {
+                assert!(
+                    !checked.changed.contains(&ControlKind::Js),
+                    "{sync} re-resolves every JavaScript-family file when manifests that name \
+                     no member {edit}"
+                );
+            }
+        }
+    }
+
     /// The JS row holds the member map's digest and each file the workspace
     /// loader reads by its digest, and a trigger for each folder a glob's
     /// walk lists and each manifest the loader finds no file at. The member

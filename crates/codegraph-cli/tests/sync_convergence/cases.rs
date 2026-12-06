@@ -16146,6 +16146,123 @@ pub fn typescript_workspace_walk_gains_a_member_folder() -> Case {
         .whole_stage()
 }
 
+/// The dual-package marker a build writes into a package's `dist/esm`: a
+/// manifest that declares no name.
+const WS_DIST_MARKER: &str = "{\"type\":\"module\"}\n";
+
+/// A build writes a dual-package marker into a member's `dist/esm`: a
+/// manifest that declares no name, in a folder the walk of `packages/**`
+/// probes for a member and the scan does not index. It names no member,
+/// so the members stay as they were and no synthesis step runs again; the
+/// rows equal a fresh index's.
+pub fn typescript_workspace_walk_gains_a_manifest_that_names_no_member() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file("packages/utils/src/a/d/zero.ts", "export const zero = 0;\n")
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .mkdir("packages/utils/dist")
+        .mkdir("packages/utils/dist/esm")
+        .write("packages/utils/dist/esm/package.json", WS_DIST_MARKER)
+        .edge_throughout("function main", "calls", "function fmt")
+        .reruns_nothing()
+}
+
+/// The marker of the case before is deleted: the members stay as they
+/// were, and no synthesis step runs again.
+pub fn typescript_workspace_walk_loses_a_manifest_that_named_no_member() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file("packages/utils/src/a/d/zero.ts", "export const zero = 0;\n")
+        .file("packages/utils/dist/esm/package.json", WS_DIST_MARKER)
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .remove("packages/utils/dist/esm/package.json")
+        .edge_throughout("function main", "calls", "function fmt")
+        .reruns_nothing()
+}
+
+/// A build copies a member's manifest into its `dist`: the copy declares
+/// the member's name a level further from the root, so the member keeps
+/// it and the copy names no member. No synthesis step runs again.
+pub fn typescript_workspace_walk_gains_a_copy_of_a_members_manifest() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .mkdir("packages/utils/dist")
+        .write(
+            "packages/utils/dist/package.json",
+            "{\"name\":\"@acme/utils\",\"version\":\"1.0.0\"}\n",
+        )
+        .edge_throughout("function main", "calls", "function fmt")
+        .reruns_nothing()
+}
+
+/// A guard beside them: a member two folders below `packages/` renames
+/// its package in the same walk. The members move, so every
+/// JavaScript-family file re-resolves and the synthesis stage runs whole;
+/// the import of the old name no longer reaches the member.
+pub fn typescript_workspace_walk_member_renames_its_package() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/internal/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/internal/utils/index.ts", WS_NESTED_FMT)
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .write(
+            "packages/internal/utils/package.json",
+            "{\"name\":\"@acme/kit\"}\n",
+        )
+        .edge_before("function main", "calls", "function fmt")
+        .no_edge_after("function main", "calls", "function fmt")
+        .whole_stage()
+}
+
+/// A guard beside them: a member two folders below `packages/` that holds
+/// no source file gains `exports` in the same walk. Its name and folder
+/// stay, but its own manifest moved, which no reader but the workspace
+/// loader reads here: the kind moves and the synthesis stage runs whole.
+pub fn typescript_workspace_walk_member_manifest_gains_exports() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file(
+            "packages/internal/kit/package.json",
+            "{\"name\":\"@acme/kit\"}\n",
+        )
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .write(
+            "packages/internal/kit/package.json",
+            "{\"name\":\"@acme/kit\",\"exports\":{\".\":\"./src/index.ts\"}}\n",
+        )
+        .edge_throughout("function main", "calls", "function fmt")
+        .whole_stage()
+}
+
 /// W5-06: a Tauri config appearing makes the project a Tauri one: the
 /// command reference an `invoke` call site gains at extraction, parked here
 /// with no command to bind, and the detected frameworks match a fresh index.
