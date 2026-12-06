@@ -1014,14 +1014,18 @@ to match.
   once however many globs reach it, and reads each folder's manifest once. Its
   globs share one budget of 10,000 distinct folders, queued in the order the
   globs walk them, only the folders a walk lists counted, and one budget of
-  200,000 matching steps, a step being one glob matching one folder's name;
-  past either, the walks stop where they are, as a single glob's does at its
-  folder budget, and the process warns once for each project. colby
-  gives each glob its own budget of 10,000 folders, lists a folder for each
-  glob that reaches it and bounds no glob's matching, so a root manifest that
-  repeats `**`, or lists many globs over the same folders, multiplies what one
-  load lists and matches, and globs whose walks together pass either budget
-  find members a Rust load does not (`workspace_packages.rs`).
+  200,000 matching steps, a step being one glob matching one folder's name.
+  Compiling a wildcard segment's expression, a positive or a negated glob's,
+  takes 500 of those steps, so one load compiles at most 400 expressions
+  however few names each glob matches. Past either budget, the walks stop
+  where they are, as a single glob's does at its folder budget, a folder the
+  budget leaves a negated glob unmatched against is no member, and the
+  process warns once for each project. colby gives each glob its own budget
+  of 10,000 folders, lists a folder for each glob that reaches it and bounds
+  neither a glob's matching nor its compiles, so a root manifest that repeats
+  `**`, or lists many globs over the same folders, multiplies what one load
+  lists and matches, and globs whose walks together pass either budget find
+  members a Rust load does not (`workspace_packages.rs`).
 - **ohpm workspace members (W7-24a1).** The walk for `oh-package.json5` lists
   each directory in name order, where colby reads `readdir` order, which
   decides what its directory budget cuts; it follows no link to a directory

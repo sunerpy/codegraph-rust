@@ -18,7 +18,8 @@
 //! each folder's manifest once, its globs together at most 10,000 folders
 //! (KEEP-RUST: upstream gives each glob 10,000), none more than eight levels
 //! below its glob's literal prefix, and matching folder names at most
-//! 200,000 times (KEEP-RUST: upstream has no such bound).
+//! 200,000 times, each expression a wildcard compiles counting as 500, so
+//! at most 400 compiles (KEEP-RUST: upstream has no such bound).
 //!
 //! A member is a folder of the project (upstream `d2facd72`, #3351): an entry
 //! is read with `\` as `/` and normalized lexically (`./packages/*` is
@@ -244,7 +245,9 @@ fn distinct_entries(patterns: &[String]) -> Vec<Entry> {
 /// giving a folder's package name, once a load for each folder, and the
 /// first folder to declare a name keeping it. What a negated glob (`!examples/with-nx`, pnpm's
 /// `!**/example`) matches is no member, wherever the glob is listed; a
-/// negation reads nothing.
+/// negation reads nothing, and its expressions take their steps of `walk`'s
+/// budget, so a folder the budget leaves a negated glob unmatched against is
+/// no member either.
 fn members_of_globs<L: FnMut(&str) -> Vec<String>>(
     walk: &mut GlobWalk<L>,
     patterns: &[String],
@@ -260,7 +263,8 @@ fn members_of_globs<L: FnMut(&str) -> Vec<String>>(
         .collect();
     let mut by_name: BTreeMap<String, String> = BTreeMap::new();
     // Each folder's package name, once a load: a negated glob leaves it
-    // out, or its manifest names it.
+    // out (and one the budget leaves unmatched against it), or its
+    // manifest names it.
     let mut decided: HashMap<String, Option<String>> = HashMap::new();
     for entry in &entries {
         let Entry::Glob(normalized) = entry else {
@@ -270,7 +274,10 @@ fn members_of_globs<L: FnMut(&str) -> Vec<String>>(
             let name = match decided.get(&dir) {
                 Some(name) => name.clone(),
                 None => {
-                    let name = if excluded.iter().any(|glob| glob_matches(glob, &dir)) {
+                    let name = if excluded
+                        .iter()
+                        .any(|glob| glob_matches(glob, &dir, &mut || walk.compile()) != Some(false))
+                    {
                         None
                     } else {
                         name_of(&dir)
@@ -618,11 +625,18 @@ const GLOBSTAR_MAX_DEPTH: usize = 8;
 pub const GLOB_DIR_BUDGET: usize = 10_000;
 /// How many matching steps one load's glob walks take at most, together
 /// (KEEP-RUST: upstream has no such bound): a step is one glob matching one
-/// folder's name. Each glob walks the folders it reaches whatever another
-/// glob walked, so distinct entries over the same folders cost entries
-/// times folders; the bound leaves room for twenty globs that each match
-/// every one of the [`GLOB_DIR_BUDGET`] folders a load may list.
+/// folder's name, and compiling a wildcard segment's expression, a negated
+/// glob's too, takes 500 (`GLOB_COMPILE_STEPS`). Each glob walks the folders
+/// it reaches whatever another glob walked, so distinct entries over the
+/// same folders cost entries times folders; the bound leaves room for twenty
+/// globs that each match every one of the [`GLOB_DIR_BUDGET`] folders a load
+/// may list.
 pub const GLOB_STEP_BUDGET: usize = 200_000;
+/// How many of [`GLOB_STEP_BUDGET`]'s steps compiling one wildcard segment's
+/// expression takes (KEEP-RUST): a compile costs about as much as this many
+/// steps, so one load compiles at most 400 expressions, however few names
+/// each glob matches.
+const GLOB_COMPILE_STEPS: usize = 500;
 
 /// Whether a wildcard skips the folder `name` while a glob walks: a dot
 /// folder or one of [`GLOB_SKIP_DIRS`].
@@ -640,7 +654,8 @@ enum SegmentKind {
     /// `*`, `?` or `{a,b}` within one name: a name the expression matches,
     /// none when it does not compile. The expression is compiled the first
     /// time a name is matched against the segment, so a glob that matches
-    /// no name compiles none.
+    /// no name compiles none, and the compile takes its steps of the load's
+    /// budget ([`GLOB_COMPILE_STEPS`]).
     Wildcard(OnceCell<Option<regex::Regex>>),
 }
 
@@ -734,13 +749,16 @@ fn segment_regex(text: &str) -> Option<regex::Regex> {
 /// The states a folder named `name` leads to from `states` (upstream
 /// `globStep`). While a glob `walking` lists folders, a wildcard skips what
 /// [`hidden_from_wildcards`] names and a `**` also [`GLOBSTAR_SKIP_DIRS`]; a
-/// segment written out matches its folder whatever the name.
+/// segment written out matches its folder whatever the name. A wildcard
+/// segment matched for the first time compiles its expression only when
+/// `compile` allows it: `None` when it does not.
 fn glob_step(
     glob: &[GlobSegment],
     states: &BTreeSet<usize>,
     name: &str,
     walking: bool,
-) -> BTreeSet<usize> {
+    compile: &mut impl FnMut() -> bool,
+) -> Option<BTreeSet<usize>> {
     let hidden = walking && hidden_from_wildcards(name);
     let mut next = BTreeSet::new();
     for &state in states {
@@ -754,11 +772,16 @@ fn glob_step(
                 }
             }
             SegmentKind::Wildcard(regex) => {
-                if !hidden
-                    && regex
-                        .get_or_init(|| segment_regex(&segment.text))
-                        .as_ref()
-                        .is_some_and(|regex| regex.is_match(name))
+                if hidden {
+                    continue;
+                }
+                if regex.get().is_none() && !compile() {
+                    return None;
+                }
+                if regex
+                    .get_or_init(|| segment_regex(&segment.text))
+                    .as_ref()
+                    .is_some_and(|regex| regex.is_match(name))
                 {
                     next.insert(state + 1);
                 }
@@ -770,7 +793,7 @@ fn glob_step(
             }
         }
     }
-    glob_closure(glob, next)
+    Some(glob_closure(glob, next))
 }
 
 /// `states` with each `**` that can match no folder at all stepped over
@@ -790,19 +813,24 @@ fn glob_closure(glob: &[GlobSegment], mut states: BTreeSet<usize>) -> BTreeSet<u
 }
 
 /// Whether a negated workspace glob (`**/example`, `examples/with-*`)
-/// matches the member folder `dir` (upstream `workspaceGlobMatches`).
-fn glob_matches(glob: &[GlobSegment], dir: &str) -> bool {
+/// matches the member folder `dir` (upstream `workspaceGlobMatches`);
+/// `None` when `compile` does not allow an expression it needs.
+fn glob_matches(
+    glob: &[GlobSegment],
+    dir: &str,
+    compile: &mut impl FnMut() -> bool,
+) -> Option<bool> {
     let mut states = glob_closure(glob, BTreeSet::from([0]));
     for name in dir
         .split('/')
         .filter(|name| !name.is_empty() && *name != ".")
     {
-        states = glob_step(glob, &states, name, false);
+        states = glob_step(glob, &states, name, false, compile)?;
         if states.is_empty() {
-            return false;
+            return Some(false);
         }
     }
-    states.contains(&glob.len())
+    Some(states.contains(&glob.len()))
 }
 
 /// The names of the folders in `dir` a glob's walk steps through, as the
@@ -841,8 +869,9 @@ fn list_folder(project_root: &str, relative: &str) -> Vec<String> {
 /// [`GLOB_DIR_BUDGET`] distinct folders are queued for listing across the
 /// load's globs, the first in the order the globs walk them. Only a folder
 /// a walk goes on to list is queued, as upstream counts only the folders
-/// it reads. The load's walks together take at most [`GLOB_STEP_BUDGET`]
-/// matching steps.
+/// it reads. The load's walks and negated globs together take at most
+/// [`GLOB_STEP_BUDGET`] matching steps, an expression they compile counting
+/// as [`GLOB_COMPILE_STEPS`].
 struct GlobWalk<L> {
     /// The names of the folders in a folder, by project path (`""` the
     /// root), in any order.
@@ -851,7 +880,8 @@ struct GlobWalk<L> {
     listed: HashMap<String, Vec<String>>,
     /// Each folder queued for listing so far.
     admitted: HashSet<String>,
-    /// The matching steps the load's walks took ([`GLOB_STEP_BUDGET`]).
+    /// The matching steps the load took ([`GLOB_STEP_BUDGET`]), its compiles
+    /// included.
     steps: usize,
     /// Whether a budget left a folder unqueued or a name unmatched.
     truncated: bool,
@@ -872,8 +902,20 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
     /// then takes: once [`GLOB_STEP_BUDGET`] are taken, every walk stops
     /// where it is.
     fn step(&mut self) -> bool {
+        self.take(1)
+    }
+
+    /// Whether the load may compile one more wildcard segment's expression,
+    /// which then takes [`GLOB_COMPILE_STEPS`] steps: once the budget is
+    /// spent, a walk or a negated glob that needs one stops where it is.
+    fn compile(&mut self) -> bool {
+        self.take(GLOB_COMPILE_STEPS)
+    }
+
+    /// Whether the budget has a step left, `steps` of which are then taken.
+    fn take(&mut self, steps: usize) -> bool {
         if self.steps < GLOB_STEP_BUDGET {
-            self.steps += 1;
+            self.steps += steps;
             return true;
         }
         self.truncated = true;
@@ -920,8 +962,9 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
 /// [`GLOBSTAR_MAX_DEPTH`] levels below the prefix, and none past `walk`'s
 /// budget; each folder it lists is a workspace input. A folder the last
 /// level matches is a member or nothing, and takes no place in the budget.
-/// It stops where it is once the load's walks have taken
-/// [`GLOB_STEP_BUDGET`] steps, keeping the members it found.
+/// It stops where it is once the load has taken [`GLOB_STEP_BUDGET`]
+/// steps, an expression it compiles counting as [`GLOB_COMPILE_STEPS`],
+/// keeping the members it found.
 fn expand_in<L: FnMut(&str) -> Vec<String>>(
     walk: &mut GlobWalk<L>,
     normalized: &str,
@@ -963,7 +1006,10 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
                 if !walk.step() {
                     return out;
                 }
-                let advanced = glob_step(&glob, &states, &name, true);
+                let Some(advanced) = glob_step(&glob, &states, &name, true, &mut || walk.compile())
+                else {
+                    return out;
+                };
                 if advanced.is_empty() {
                     continue;
                 }
