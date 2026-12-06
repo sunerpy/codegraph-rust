@@ -29948,13 +29948,13 @@ const GONE_DART_PUBSPEC: &str = "name: only\n";
 /// The only Dart file of `pkgs/only/`, which leaves the disk.
 const GONE_DART_ONLY: &str = "class Only {\n  int size() => 1;\n}\n";
 
-/// A stored file that leaves the disk without a sync being handed its path,
-/// then an edit synced by a sync handed only `handed`.
+/// Stored files that leave the disk without a sync being handed their
+/// paths, then an edit synced by a sync handed only `handed`.
 struct GoneFile {
     before: &'static [(&'static str, &'static str)],
-    /// The file that leaves the disk.
-    gone: &'static str,
-    /// The directories it leaves empty, removed after it, deepest first.
+    /// The files that leave the disk.
+    gone: &'static [&'static str],
+    /// The directories they leave empty, removed after them, deepest first.
     emptied: &'static [&'static str],
     /// The files the edit writes.
     edit: &'static [(&'static str, &'static str)],
@@ -29993,7 +29993,9 @@ fn gone_file_converges(
         if case.forget_lua_loaders {
             forget_lua_loaders(name, tree);
         }
-        tree.remove(case.gone);
+        for path in case.gone {
+            tree.remove(path);
+        }
         for dir in case.emptied {
             let path = tree.root().join(support::checked_relative(dir));
             fs::remove_dir(&path)
@@ -30011,18 +30013,14 @@ fn gone_file_converges(
     )
     .unwrap_or_else(|err| panic!("[{name}] watcher-path sync of {}: {err:#}", case.handed));
     watch.reload();
-    assert_eq!(
-        outcome.files_removed, 1,
-        "[{name}] the watcher-path sync, handed {} alone, must find {} gone: {outcome:?}",
-        case.handed, case.gone
-    );
 
     let mut final_tree: BTreeMap<&str, &str> = case.before.iter().copied().collect();
-    assert!(
-        final_tree.remove(case.gone).is_some(),
-        "[{name}] {} is no file of the before tree",
-        case.gone
-    );
+    for path in case.gone {
+        assert!(
+            final_tree.remove(path).is_some(),
+            "[{name}] {path} is no file of the before tree"
+        );
+    }
     final_tree.extend(case.edit.iter().copied());
     let final_tree: Vec<(&str, &str)> = final_tree.into_iter().collect();
     let fresh_index = index("fresh", &final_tree);
@@ -30055,6 +30053,13 @@ fn gone_file_converges(
         "[{name}] a sync diverges from a fresh index\n{}\n=== fresh index\n{}",
         divergent.join("\n"),
         fresh_index.graph().report(),
+    );
+    assert_eq!(
+        outcome.files_removed,
+        case.gone.len(),
+        "[{name}] the watcher-path sync, handed {} alone, must find {:?} gone: {outcome:?}",
+        case.handed,
+        case.gone
     );
 }
 
@@ -30108,7 +30113,7 @@ fn a_file_gone_before_a_framework_change_leaves_no_control_input() {
                 ("src/a.ts", GONE_A_TS),
                 ("src/only/x.ts", GONE_X_TS),
             ],
-            gone: "src/only/x.ts",
+            gone: &["src/only/x.ts"],
             emptied: &["src/only"],
             edit: &[("package.json", EXPRESS_PACKAGE)],
             handed: "package.json",
@@ -30149,7 +30154,7 @@ fn a_manifest_left_beside_a_gone_file_no_longer_names_a_framework() {
                 ("src/only/package.json", ONLY_REACT_PACKAGE),
                 ("src/only/x.ts", GONE_X_TS),
             ],
-            gone: "src/only/x.ts",
+            gone: &["src/only/x.ts"],
             emptied: &[],
             edit: &[("package.json", EXPRESS_PACKAGE)],
             handed: "package.json",
@@ -30194,7 +30199,7 @@ fn a_lua_file_gone_before_every_lua_file_is_extracted_again_leaves_no_control_in
                 ("ui/button.lua", LUA_BUTTON),
                 ("lib/only/tool.lua", GONE_LUA_TOOL),
             ],
-            gone: "lib/only/tool.lua",
+            gone: &["lib/only/tool.lua"],
             emptied: &["lib/only", "lib"],
             edit: &[("main.lua", GONE_LUA_MAIN_EDITED)],
             handed: "main.lua",
@@ -30217,6 +30222,60 @@ fn a_lua_file_gone_before_every_lua_file_is_extracted_again_leaves_no_control_in
                 !js_control_input(fresh, "lib/only/package.json"),
                 "[{NAME}] the fresh index reads lib/only/package.json"
             );
+        },
+    );
+}
+
+/// A Lua file that leaves takes a framework with it, and the framework
+/// change has every stored file extracted again: the only file of
+/// `app/only/`, whose manifest declares React, and the only file of
+/// `src/only/` leave the disk unannounced, and the index has lost its record
+/// of the Lua loader settings. The sync handed the edited `main.lua` alone
+/// finds the Lua file gone as it extracts the Lua files, React no longer
+/// detected, and then `src/only/x.ts` gone too; the frameworks and the `js`
+/// row of the control inputs it records must be a fresh index's, React and
+/// the inputs read for `app/only/` and `src/only/` gone.
+#[test]
+fn a_framework_that_leaves_with_a_gone_lua_file_has_every_file_judged_first() {
+    const NAME: &str = "a_framework_that_leaves_with_a_gone_lua_file_has_every_file_judged_first";
+    gone_file_converges(
+        NAME,
+        &GoneFile {
+            before: &[
+                ("main.lua", GONE_LUA_MAIN),
+                ("ui/button.lua", LUA_BUTTON),
+                ("app/only/package.json", ONLY_REACT_PACKAGE),
+                ("app/only/tool.lua", GONE_LUA_TOOL),
+                ("src/a.ts", GONE_A_TS),
+                ("src/only/x.ts", GONE_X_TS),
+            ],
+            gone: &["app/only/tool.lua", "src/only/x.ts"],
+            emptied: &["src/only"],
+            edit: &[("main.lua", GONE_LUA_MAIN_EDITED)],
+            handed: "main.lua",
+            forget_lua_loaders: true,
+        },
+        |before| {
+            crate::expect_detected(NAME, "before", &before.db(), &[("react", true)]);
+            assert!(
+                js_control_input(before, "src/only/package.json"),
+                "[{NAME}] the before index reads src/only/package.json"
+            );
+        },
+        |fresh| {
+            crate::expect_detected(NAME, "fresh", &fresh.db(), &[("react", false)]);
+            crate::expect_edges(
+                NAME,
+                "fresh",
+                fresh.graph(),
+                &[("file:main.lua", "imports", "file:ui/button.lua")],
+            );
+            for input in ["app/only/package.json", "src/only/package.json"] {
+                assert!(
+                    !js_control_input(fresh, input),
+                    "[{NAME}] the fresh index reads {input}"
+                );
+            }
         },
     );
 }
@@ -30245,7 +30304,7 @@ fn a_dart_file_gone_before_a_framework_change_leaves_no_pubspec_row() {
                 ("pkgs/only/pubspec.yaml", GONE_DART_PUBSPEC),
                 ("pkgs/only/lib/only.dart", GONE_DART_ONLY),
             ],
-            gone: "pkgs/only/lib/only.dart",
+            gone: &["pkgs/only/lib/only.dart"],
             emptied: &["pkgs/only/lib"],
             edit: &[("package.json", EXPRESS_PACKAGE)],
             handed: "package.json",
