@@ -234,25 +234,35 @@ fn is_member_shaped_callee(node: SyntaxNode<'_>) -> bool {
 /// `/` or `%`, or after a prefix operator (`a + b.c()`, `!flag.b()`), named
 /// as tree-sitter-swift 0.7.3 named it. 0.7.4 parses such a call as a call
 /// of the operator expression whose right operand is the member access
-/// (`(a + b.c)()`, `(!flag.b)()`); 0.7.3 parsed it as a member access on the
-/// operator expression (`(a + b).c()`, `(!flag).b()`), so the call kept the
-/// method's name, with the last segment of a receiver chain before it
-/// (`a + b.c.d()` calls `c.d`) and never the name written right after the
-/// operator, which was part of that expression. `None` for any other callee:
-/// one whose right operand is no member access (`!isReady()`), and an
-/// implicit member's `.success(x)`, a prefix expression with no operator.
+/// (`(a + b.c)()`, `(!flag.b)()`), and, after `try`, `try?` or `try!`, as a
+/// call of the `try` expression around it (`(try a + b.c)()`); 0.7.3 parsed
+/// it as a member access on that expression (`(a + b).c()`, `(!flag).b()`,
+/// `(try a + b).c()`), so the call kept the method's name, with the last
+/// segment of a receiver chain before it (`a + b.c.d()` calls `c.d`) and
+/// never the name written right after the operator, which was part of that
+/// expression. `None` for any other callee: one with no such operator (a
+/// `try` alone), one whose right operand is no member access
+/// (`!isReady()`), and an implicit member's `.success(x)`, a prefix
+/// expression with no operator.
 fn swift_call_after_operator(func: SyntaxNode<'_>, source: &str) -> Option<String> {
     let mut operand = func;
+    let mut after_operator = false;
     loop {
         operand = match operand.kind() {
-            "additive_expression" | "multiplicative_expression" => child_by_field(operand, "rhs")?,
+            // The `try` comes before the operators it covers.
+            "try_expression" if !after_operator => child_by_field(operand, "expr")?,
+            "additive_expression" | "multiplicative_expression" => {
+                after_operator = true;
+                child_by_field(operand, "rhs")?
+            }
             "prefix_expression" if child_by_field(operand, "operation").is_some() => {
+                after_operator = true;
                 child_by_field(operand, "target")?
             }
             _ => break,
         };
     }
-    if operand.id() == func.id() || operand.kind() != "navigation_expression" {
+    if !after_operator || operand.kind() != "navigation_expression" {
         return None;
     }
     let method = node_text(member_name_of(operand)?, source);
@@ -6833,7 +6843,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             node
         };
         // A Swift member call after an infix or prefix operator, which
-        // tree-sitter-swift 0.7.4 parses as a call of the operator expression.
+        // tree-sitter-swift 0.7.4 parses as a call of the operator expression
+        // or of the `try` before it.
         if self.spec.language() == Language::Swift
             && let Some(name) = func.and_then(|func| swift_call_after_operator(func, self.source))
         {
