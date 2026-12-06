@@ -5149,6 +5149,39 @@ name = "important-user-tool"
         assert!(!system_gives_up_on(&dir.join("dangling")));
     }
 
+    // macOS gives up after 32 links when it opens a file, before the 40 a
+    // chain is followed to here. A folder link on the way that the system
+    // gives up on is one that can't be followed, even where following it link
+    // by link reaches a folder that exists: the note must not send the user to
+    // make a folder that is already there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_link_on_the_way_the_system_gives_up_on_can_not_be_followed() {
+        let (_scratch, dir) = link_dir();
+        std::fs::create_dir(dir.join("real")).unwrap();
+        // `.gemini` -> `f1` -> `f2` -> ... -> `f35` -> `real`: 36 links.
+        for hop in 1..35 {
+            symlink(format!("f{}", hop + 1), &dir.join(format!("f{hop}")));
+        }
+        symlink("real", &dir.join("f35"));
+        symlink("f1", &dir.join(".gemini"));
+        let settings = dir.join(".gemini/settings.json");
+        let error = atomic_write_file(&settings, "{}\n").unwrap_err();
+        let note = error.to_string();
+        assert!(
+            note.starts_with(&format!(
+                "{} is a link that can't be followed (too many levels of links).",
+                dir.join(".gemini").display()
+            )),
+            "{note}"
+        );
+        assert_eq!(
+            reported(&settings, Err(error)),
+            (FileAction::Failed, Some(note))
+        );
+        assert!(!dir.join("real/settings.json").exists());
+    }
+
     // A file in a folder that is a link into a folder not made yet can't be
     // written, as no folder is made where a link points. The write still tried
     // to make the folder, which failed with the system's "File exists", a note
