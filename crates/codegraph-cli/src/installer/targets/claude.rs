@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, codegraph_permissions,
-    created_json, mcp_server_config, read_config_file, read_json_file,
+    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, check_readable,
+    codegraph_permissions, created_json, mcp_server_config, read_config_file, read_json_file,
     remove_codegraph_from_config_file, remove_codegraph_from_mcp_servers,
     remove_file_unless_linked, reported, reported_jsonc, to_upstream_json, unreadable_note,
     upsert_instructions_entry, upsert_nested_key_jsonc, write_json_file,
@@ -260,6 +260,11 @@ fn cleanup_legacy_local_mcp(ctx: &InstallContext) -> Option<(FileWrite, Option<S
     let file = legacy_local_mcp_path(ctx);
     if !file.exists() {
         return None;
+    }
+    // A file a local install would not read may still hold CodeGraph's entry.
+    if let Err(error) = check_readable(&file) {
+        let (action, note) = reported(&file, Err(error));
+        return Some((FileWrite { path: file, action }, note));
     }
     let mut config = read_json_file(&file);
     config.get("mcpServers").and_then(|s| s.get("codegraph"))?;

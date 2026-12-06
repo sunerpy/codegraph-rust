@@ -533,15 +533,21 @@ pub struct SkillArgs {
     pub dry_run: bool,
 }
 
+/// The location `args` name, `Global` when they name none.
+fn skill_location(args: &SkillArgs) -> Result<Location> {
+    Ok(parse_location(args.location.as_deref())?.unwrap_or(Location::Global))
+}
+
+/// The targets `args` name at `location`. Detecting them (`auto`) reads the
+/// agents' files, so a command that keeps a local install in its project
+/// sets the fence first ([`project_fence`]).
 fn resolve_skill_targets(
     ctx: &InstallContext,
     args: &SkillArgs,
-) -> Result<(Location, Vec<&'static dyn AgentTarget>)> {
-    let explicit_location = parse_location(args.location.as_deref())?;
-    let location = explicit_location.unwrap_or(Location::Global);
+    location: Location,
+) -> Result<Vec<&'static dyn AgentTarget>> {
     let target_flag = args.target.clone().unwrap_or_else(|| "auto".to_string());
-    let targets = resolve_target_flag(ctx, &target_flag, location)?;
-    Ok((location, targets))
+    resolve_target_flag(ctx, &target_flag, location)
 }
 
 /// `codegraph skill install`. Writes the embedded skill into each resolved
@@ -551,12 +557,13 @@ fn resolve_skill_targets(
 pub fn run_skill_install(args: SkillArgs) -> Result<()> {
     let _ = args.yes;
     let ctx = context_from_env()?;
-    let (location, targets) = resolve_skill_targets(&ctx, &args)?;
+    let location = skill_location(&args)?;
+    let _fence = project_fence(&ctx, location);
+    let targets = resolve_skill_targets(&ctx, &args, location)?;
     if targets.is_empty() {
         println!("No agent targets selected — nothing to do.");
         return Ok(());
     }
-    let _fence = project_fence(&ctx, location);
 
     let mut names: Vec<&str> = Vec::new();
     // Files a write to went wrong, with their agents: the others are still
@@ -601,13 +608,14 @@ pub fn run_skill_install(args: SkillArgs) -> Result<()> {
 /// content. User text outside the managed instructions markers is untouched.
 pub fn run_skill_update(args: SkillArgs) -> Result<()> {
     let ctx = context_from_env()?;
-    let (location, targets) = resolve_skill_targets(&ctx, &args)?;
+    let location = skill_location(&args)?;
+    let _fence = project_fence(&ctx, location);
+    let targets = resolve_skill_targets(&ctx, &args, location)?;
     if targets.is_empty() {
         println!("No agent targets selected — nothing to do.");
         return Ok(());
     }
 
-    let _fence = project_fence(&ctx, location);
     let mut skill_changed_names: Vec<&str> = Vec::new();
     let mut instructions_changed_names: Vec<&str> = Vec::new();
     // Files a refresh could not write, with their agents: the others are still
@@ -784,12 +792,13 @@ fn managed_instructions_preview_line(
 pub fn run_skill_uninstall(args: SkillArgs) -> Result<()> {
     let _ = args.yes;
     let ctx = context_from_env()?;
-    let (location, targets) = resolve_skill_targets(&ctx, &args)?;
+    let location = skill_location(&args)?;
+    let _fence = project_fence(&ctx, location);
+    let targets = resolve_skill_targets(&ctx, &args, location)?;
     if targets.is_empty() {
         println!("No agent targets selected — nothing to do.");
         return Ok(());
     }
-    let _fence = project_fence(&ctx, location);
 
     let mut removed_names: Vec<&str> = Vec::new();
     // Agents with skill files the uninstall left in place, and those files.
@@ -892,7 +901,8 @@ fn skill_left_unchanged_line(
 pub fn run_skill_status(args: SkillArgs) -> Result<()> {
     let _ = (args.yes, args.force, args.show_diff, args.dry_run);
     let ctx = context_from_env()?;
-    let (location, targets) = resolve_skill_targets(&ctx, &args)?;
+    let location = skill_location(&args)?;
+    let targets = resolve_skill_targets(&ctx, &args, location)?;
     if targets.is_empty() {
         println!("No agent targets selected — nothing to do.");
         return Ok(());

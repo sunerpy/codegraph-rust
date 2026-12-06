@@ -11,16 +11,15 @@
 //! order, and formatting; only the `codegraph` entry changes. Fresh files are
 //! seeded with the canonical shape.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, OPENCODE_INSTRUCTIONS_BLOCK,
-    both_removals, created_json, parse_json_object, read_config_file, remove_nested_key_jsonc,
-    remove_three_level_key_jsonc, removed_jsonc, reported_jsonc, to_upstream_json, unreadable_note,
-    upsert_instructions_entry, upsert_three_level_key_jsonc,
+    both_removals, created_json, parse_json_object, read_config_file, read_file_to_string,
+    remove_nested_key_jsonc, remove_three_level_key_jsonc, removed_jsonc, reported_jsonc,
+    to_upstream_json, unreadable_note, upsert_instructions_entry, upsert_three_level_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -108,7 +107,7 @@ impl AgentTarget for OpencodeTarget {
 
     fn detect(&self, ctx: &InstallContext, loc: Location) -> DetectionResult {
         let file = config_path(ctx, loc);
-        let config = parse_config(&fs::read_to_string(&file).unwrap_or_default());
+        let config = parse_config(&read_file_to_string(&file).unwrap_or_default());
         let already_configured = config.get("mcp").is_some_and(|mcp| {
             mcp.get("codegraph").is_some() || mcp["servers"].get("codegraph").is_some()
         });
@@ -316,6 +315,8 @@ pub static OPENCODE_TARGET: OpencodeTarget = OpencodeTarget;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn ctx() -> InstallContext {

@@ -6,14 +6,14 @@
 //!   to `~/.codex` when the override is absent
 //! - local: `<project>/.codex/config.toml` + `<project>/AGENTS.md`
 
-use std::fs;
 use std::path::PathBuf;
 
 use super::super::shared::{
     self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, TextRead, TomlConflictKind, TomlUpsert,
     TomlValue, atomic_write_file, build_toml_table, contains_toml_table, create_dirs, is_blank,
-    mcp_server_config, read_text_file, remove_file_unless_linked, remove_toml_table, reported,
-    toml_line_break, toml_table_in_parent_value, upsert_instructions_entry, upsert_toml_table,
+    mcp_server_config, read_file_to_string, read_text_file, remove_file_unless_linked,
+    remove_toml_table, reported, toml_line_break, toml_table_in_parent_value,
+    upsert_instructions_entry, upsert_toml_table,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -91,7 +91,7 @@ impl AgentTarget for CodexTarget {
         let toml_path = toml_config_path(ctx, loc);
         // However the table is written: an indented or quoted header, dotted
         // keys, an inline table (upstream #2771).
-        let already_configured = fs::read_to_string(&toml_path)
+        let already_configured = read_file_to_string(&toml_path)
             .map(|content| contains_toml_table(&content, TOML_HEADER))
             .unwrap_or(false);
         DetectionResult {
@@ -275,6 +275,8 @@ pub static CODEX_TARGET: CodexTarget = CodexTarget;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn ctx() -> InstallContext {

@@ -7,15 +7,15 @@
 //! target deliberately reuses them instead of creating a duplicate
 //! `zuno/skills/codegraph` discovery path.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, both_removals, created_json,
-    parse_json_object, read_config_file, remove_nested_key_jsonc, removed_jsonc, reported_jsonc,
-    to_upstream_json, unreadable_note, upsert_instructions_entry, upsert_nested_key_jsonc,
+    parse_json_object, read_config_file, read_file_to_string, remove_nested_key_jsonc,
+    removed_jsonc, reported_jsonc, to_upstream_json, unreadable_note, upsert_instructions_entry,
+    upsert_nested_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -93,7 +93,7 @@ impl AgentTarget for ZunoTarget {
     fn detect(&self, ctx: &InstallContext, loc: Location) -> DetectionResult {
         let file = config_path(ctx, loc);
         let config =
-            parse_json_object(&fs::read_to_string(&file).unwrap_or_default()).unwrap_or_default();
+            parse_json_object(&read_file_to_string(&file).unwrap_or_default()).unwrap_or_default();
         DetectionResult {
             installed: config_dir(ctx, loc).exists() || file.exists(),
             already_configured: has_codegraph_entry(&config),
@@ -221,6 +221,8 @@ pub static ZUNO_TARGET: ZunoTarget = ZunoTarget;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     struct Fixture {

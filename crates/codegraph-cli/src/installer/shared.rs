@@ -168,7 +168,7 @@ pub fn inject_commented_alternative(
     sentinel: &str,
     comment_block: &str,
 ) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = read_file_to_string(path) else {
         return false;
     };
     if text.contains(sentinel) {
@@ -456,7 +456,7 @@ pub fn remove_codegraph_from_config_file(path: &Path) -> (FileAction, Option<Str
 /// parse: a read handed the caller `{}` for it, so the write is a replacement,
 /// not an edit. No-op when the file is absent or parses.
 fn backup_unparseable_config(path: &Path) {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = read_file(path) else {
         return;
     };
     if std::str::from_utf8(&bytes)
@@ -476,7 +476,8 @@ pub enum TextRead {
     Missing,
     Text(String),
     /// A file is there but can't be read as UTF-8 text: another encoding, or
-    /// no permission to read it. Holds the note that names the file and the
+    /// no permission to read it, or a local install would not read it
+    /// ([`check_readable`]). Holds the note that names the file and the
     /// reason. The installer never writes or removes such a file.
     Unreadable(String),
 }
@@ -486,7 +487,7 @@ pub enum TextRead {
 /// missing one and written over, and a file in another encoding is not decoded
 /// lossily and written back, as upstream's `readFileSync(…, 'utf-8')` does.
 pub fn read_text_file(path: &Path) -> TextRead {
-    match fs::read(path) {
+    match read_file(path) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) => TextRead::Text(text),
             Err(_) => TextRead::Unreadable(format!(
@@ -495,6 +496,7 @@ pub fn read_text_file(path: &Path) -> TextRead {
             )),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => TextRead::Missing,
+        Err(error) if is_fenced(&error) => TextRead::Unreadable(error.to_string()),
         Err(error) => TextRead::Unreadable(format!(
             "{} can't be read ({error}), so CodeGraph left it unchanged. Fix that, then run this again.",
             path.display()
@@ -510,6 +512,24 @@ pub fn unreadable_note(path: &Path) -> Option<String> {
         TextRead::Unreadable(note) => Some(note),
         TextRead::Missing | TextRead::Text(_) => None,
     }
+}
+
+/// `fs::read`, except that during a local install a file is read only where
+/// [`check_readable`] allows: its content is never read otherwise, and the
+/// error is the refusal, with its note.
+pub fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    check_readable(path)?;
+    fs::read(path)
+}
+
+/// `fs::read_to_string` with the local install's limits of [`read_file`].
+pub fn read_file_to_string(path: &Path) -> io::Result<String> {
+    String::from_utf8(read_file(path)?).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 /// Write a file atomically: write a temporary file beside it, then rename it
@@ -813,10 +833,11 @@ pub fn create_dirs(dir: &Path) -> io::Result<()> {
 }
 
 /// Copy `path` to `path.backup`, best effort. During a local install no copy
-/// is made of a file outside the project, nor put outside it.
+/// is made of a file the install would not read ([`check_readable`]), nor put
+/// outside the project or in git metadata.
 fn backup_copy(path: &Path) {
     let backup = path.with_extension("backup");
-    if write_target(path).is_ok() && write_target(&backup).is_ok() {
+    if check_readable(path).is_ok() && write_target(&backup).is_ok() {
         let _ = fs::copy(path, backup);
     }
 }
@@ -867,19 +888,20 @@ impl Drop for ProjectWrites {
     }
 }
 
-/// A change a local install leaves undone because it would land outside the
-/// project or in git metadata in it, carried in the `io::Error` the write
-/// returns so that the file is reported `Skipped`, not failed.
+/// A change or a read a local install leaves undone: the file would be
+/// outside the project or in git metadata in it, or it is not a regular file
+/// to read. Carried in the `io::Error` the write or read returns so that the
+/// file is reported `Skipped`, not failed.
 #[derive(Debug)]
-struct OutsideProject(String);
+struct Fenced(String);
 
-impl std::fmt::Display for OutsideProject {
+impl std::fmt::Display for Fenced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for OutsideProject {}
+impl std::error::Error for Fenced {}
 
 fn outside_project(path: &Path, root: &Path, target: &Path) -> io::Error {
     let message = if target == path {
@@ -896,7 +918,7 @@ fn outside_project(path: &Path, root: &Path, target: &Path) -> io::Error {
             root.display()
         )
     };
-    io::Error::new(io::ErrorKind::PermissionDenied, OutsideProject(message))
+    io::Error::new(io::ErrorKind::PermissionDenied, Fenced(message))
 }
 
 fn in_git_metadata(path: &Path, root: &Path, target: &Path) -> io::Error {
@@ -914,7 +936,46 @@ fn in_git_metadata(path: &Path, root: &Path, target: &Path) -> io::Error {
             root.display()
         )
     };
-    io::Error::new(io::ErrorKind::PermissionDenied, OutsideProject(message))
+    io::Error::new(io::ErrorKind::PermissionDenied, Fenced(message))
+}
+
+/// The refusal to read `path`, which is not a regular file; `target` is what
+/// it leads to when `path` is a link.
+fn not_a_regular_file(path: &Path, target: Option<&Path>) -> io::Error {
+    let message = match target {
+        Some(target) => format!(
+            "{} leads through a link to {}, which is not a regular file, so CodeGraph left both unchanged: a project's agent files are read and written only as regular files. Make the link lead to a regular file, then run this again.",
+            path.display(),
+            shown(target)
+        ),
+        None => format!(
+            "{} is not a regular file, so CodeGraph left it unchanged: a project's agent files are read and written only as regular files.",
+            path.display()
+        ),
+    };
+    io::Error::new(io::ErrorKind::PermissionDenied, Fenced(message))
+}
+
+/// Refuse, during a local install, to read `path` unless the file it really
+/// is, through the links on disk, is inside the project, outside git metadata
+/// ([`check_within_project`]) and a regular file: a FIFO or a device can
+/// block a read or never end it. Only the links and the file's type are
+/// looked at, never its content. A folder is left to the read, which fails
+/// at once; so is a path where nothing resolves. `Ok` outside a local
+/// install: a global file is read wherever its links lead.
+pub(super) fn check_readable(path: &Path) -> io::Result<()> {
+    if PROJECT_FENCE.with(|cell| cell.borrow().is_none()) {
+        return Ok(());
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(());
+    };
+    check_within_project(path, None)?;
+    if meta.is_file() || meta.is_dir() {
+        return Ok(());
+    }
+    let target = is_link(path).then(|| fs::canonicalize(path).unwrap_or_else(|_| path.into()));
+    Err(not_a_regular_file(path, target.as_deref()))
 }
 
 /// Whether `relative`, a path below a project root, is in git metadata: one
@@ -1011,21 +1072,20 @@ fn check_within_project(path: &Path, link_target: Option<&Path>) -> io::Result<(
     Ok(())
 }
 
-/// Whether `error` is a change [`check_within_project`] refused.
-fn is_outside_project(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<OutsideProject>())
+/// Whether `error` is a change [`check_within_project`] or a read
+/// [`check_readable`] refused, which is reported `Skipped` with its note.
+pub(super) fn is_fenced(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Fenced>())
 }
 
 /// How a change to `path` that returned `result` is reported: its action;
 /// `Skipped`, with the note naming the link, for a file a local install
-/// leaves alone because it is outside the project; `Failed`, with the note
-/// that says why, for a write or deletion that went wrong.
+/// leaves alone ([`is_fenced`]); `Failed`, with the note that says why, for a
+/// write or deletion that went wrong.
 pub fn reported(path: &Path, result: io::Result<FileAction>) -> (FileAction, Option<String>) {
     match result {
         Ok(action) => (action, None),
-        Err(error) if is_outside_project(&error) => (FileAction::Skipped, Some(error.to_string())),
+        Err(error) if is_fenced(&error) => (FileAction::Skipped, Some(error.to_string())),
         Err(error) if is_noted(&error) => (FileAction::Failed, Some(error.to_string())),
         Err(error) => (
             FileAction::Failed,
@@ -1098,11 +1158,13 @@ pub fn created_json(path: &Path, data: &Map<String, Value>) -> (FileAction, Opti
 /// unparseable one is preserved (upstream #1870). A file that can't be read as
 /// UTF-8 text is neither replaced nor backed up: the write fails with its note.
 pub fn write_json_file(path: &Path, data: &Map<String, Value>) -> std::io::Result<()> {
+    // Nothing, not even the backup, is written where the config can't be, and
+    // a config a local install would not read is not replaced unread.
+    write_target(path)?;
+    check_readable(path)?;
     if let Some(note) = unreadable_note(path) {
         return Err(std::io::Error::other(note));
     }
-    // Nothing, not even the backup, is written where the config can't be.
-    write_target(path)?;
     backup_unparseable_config(path);
     let mut content = to_upstream_json(&Value::Object(data.clone()));
     content.push('\n');
@@ -1146,7 +1208,7 @@ pub fn upsert_nested_key_jsonc(
     value: &Value,
     schema_url: Option<&str>,
 ) -> std::io::Result<FileAction> {
-    let text = fs::read_to_string(path)?;
+    let text = read_file_to_string(path)?;
     let existed = !text.trim().is_empty();
 
     let parsed = parse_json_object(&text);
@@ -1198,8 +1260,10 @@ pub fn remove_nested_key_jsonc(
     parent_key: &str,
     leaf_key: &str,
 ) -> std::io::Result<FileAction> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Ok(FileAction::NotFound);
+    let text = match read_file_to_string(path) {
+        Ok(text) => text,
+        Err(error) if is_fenced(&error) => return Err(error),
+        Err(_) => return Ok(FileAction::NotFound),
     };
     let present = parse_json_object(&text)
         .and_then(|m| m.get(parent_key).and_then(|p| p.get(leaf_key)).cloned())
@@ -1239,7 +1303,7 @@ pub fn upsert_three_level_key_jsonc(
     value: &Value,
     schema_url: Option<&str>,
 ) -> std::io::Result<FileAction> {
-    let text = fs::read_to_string(path)?;
+    let text = read_file_to_string(path)?;
     let existed = !text.trim().is_empty();
     let parsed = parse_json_object(&text);
     if let Some(map) = &parsed {
@@ -1300,8 +1364,10 @@ pub fn remove_three_level_key_jsonc(
     middle_key: &str,
     leaf_key: &str,
 ) -> std::io::Result<FileAction> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Ok(FileAction::NotFound);
+    let text = match read_file_to_string(path) {
+        Ok(text) => text,
+        Err(error) if is_fenced(&error) => return Err(error),
+        Err(_) => return Ok(FileAction::NotFound),
     };
     let present = parse_json_object(&text)
         .and_then(|map| {
@@ -4362,7 +4428,7 @@ name = "important-user-tool"
         let _fence = ProjectWrites::fence(&project);
         let refused = |result: io::Result<()>| {
             let error = result.unwrap_err();
-            assert!(is_outside_project(&error), "{error}");
+            assert!(is_fenced(&error), "{error}");
             error.to_string()
         };
         // A link out of the project, and a folder that is one.
@@ -4459,7 +4525,7 @@ name = "important-user-tool"
         let _fence = ProjectWrites::fence(&project);
         let refused = |result: io::Result<()>, what: &str| {
             let error = result.expect_err(what);
-            assert!(is_outside_project(&error), "{what}: {error}");
+            assert!(is_fenced(&error), "{what}: {error}");
             assert!(
                 error.to_string().contains("git metadata"),
                 "{what}: {error}"

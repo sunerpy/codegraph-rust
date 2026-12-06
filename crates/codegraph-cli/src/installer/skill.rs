@@ -13,11 +13,14 @@
 //! directory that will contain the `codegraph/` skill folder) and own all the
 //! filesystem + decision logic.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::shared::{atomic_write_file, delete_empty_dir, delete_file, reported};
+use super::shared::{
+    atomic_write_file, delete_empty_dir, delete_file, is_fenced, read_file_to_string, reported,
+};
 use super::types::{FileAction, FileWrite, WriteResult};
 
 /// The canonical CodeGraph skill, embedded at compile time.
@@ -208,18 +211,40 @@ fn sidecar_file(skill_parent_dir: &Path) -> PathBuf {
 /// Read the installed SKILL.md content and parsed sidecar marker, if present.
 ///
 /// A present-but-unparseable sidecar reads as `None` (treated as missing
-/// provenance — `decide` is then conservative).
+/// provenance — `decide` is then conservative), and so does a file a local
+/// install would not read ([`read_skill_file`]).
 pub fn read_installed(skill_parent_dir: &Path) -> (Option<String>, Option<SkillMarker>) {
-    let content = std::fs::read_to_string(skill_file(skill_parent_dir)).ok();
-    let sidecar = std::fs::read_to_string(sidecar_file(skill_parent_dir))
+    let content = read_skill_file(&skill_file(skill_parent_dir))
         .ok()
-        .and_then(|text| serde_json::from_str::<SkillMarker>(&text).ok());
+        .flatten();
+    let sidecar = read_skill_file(&sidecar_file(skill_parent_dir))
+        .ok()
+        .flatten()
+        .and_then(|text| parse_marker(&text));
     (content, sidecar)
+}
+
+/// One of the skill's files as text: `None` when it is missing or can't be
+/// read, and the error when a local install would not read it at all
+/// ([`read_file_to_string`]): it may be outside the project, in git
+/// metadata, or not a regular file.
+fn read_skill_file(path: &Path) -> io::Result<Option<String>> {
+    match read_file_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if is_fenced(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+fn parse_marker(text: &str) -> Option<SkillMarker> {
+    serde_json::from_str::<SkillMarker>(text).ok()
 }
 
 /// Write the embedded skill into `<skill_parent_dir>/codegraph/`.
 ///
 /// Reads any existing installed content + sidecar, runs [`decide`], and:
+/// - a file a local install would not read → no write; `FileAction::Skipped`
+///   for it + its note ([`read_skill_file`]).
 /// - `Unchanged` → no write; one `FileAction::Unchanged` entry.
 /// - `LocallyModified` (and `!force`) → no write; `FileAction::Skipped` + note.
 /// - `Update`/fresh/force → atomically writes SKILL.md + a refreshed sidecar;
@@ -232,7 +257,23 @@ pub fn read_installed(skill_parent_dir: &Path) -> (Option<String>, Option<SkillM
 pub fn write_skill_to_dir(skill_parent_dir: &Path, force: bool) -> WriteResult {
     let skill_path = skill_file(skill_parent_dir);
     let sidecar_path = sidecar_file(skill_parent_dir);
-    let (installed, sidecar) = read_installed(skill_parent_dir);
+    // A file a local install would not read leaves the skill as it is: what
+    // is there is unknown, so nothing is written over it.
+    let left_unread = |path: PathBuf, error: io::Error| {
+        let (action, note) = reported(&path, Err(error));
+        WriteResult {
+            files: vec![FileWrite { path, action }],
+            notes: note.into_iter().collect(),
+        }
+    };
+    let installed = match read_skill_file(&skill_path) {
+        Ok(installed) => installed,
+        Err(error) => return left_unread(skill_path, error),
+    };
+    let sidecar = match read_skill_file(&sidecar_path) {
+        Ok(text) => text.and_then(|text| parse_marker(&text)),
+        Err(error) => return left_unread(sidecar_path, error),
+    };
     let existed = installed.is_some();
 
     match decide(installed.as_deref(), sidecar.as_ref(), force) {

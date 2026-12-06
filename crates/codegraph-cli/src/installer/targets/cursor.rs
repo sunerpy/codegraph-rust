@@ -7,16 +7,15 @@
 //! No permissions concept; instructions are no longer written (a stale rules
 //! file is swept on install for self-heal).
 
-use std::fs;
 use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, atomic_write_file, created_json,
-    delete_file, mcp_server_config, read_config_file, read_json_file,
-    remove_codegraph_from_config_file, reported, reported_jsonc, strip_marked_sections,
-    to_upstream_json, upsert_nested_key_jsonc,
+    delete_file, is_fenced, mcp_server_config, read_config_file, read_file_to_string,
+    read_json_file, remove_codegraph_from_config_file, reported, reported_jsonc,
+    strip_marked_sections, to_upstream_json, upsert_nested_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -181,12 +180,20 @@ fn remove_rules_entry(ctx: &InstallContext) -> (FileWrite, Option<String>) {
         };
         return (file, None);
     }
-    let Ok(content) = fs::read_to_string(&file) else {
-        let file = FileWrite {
-            path: file,
-            action: FileAction::NotFound,
-        };
-        return (file, None);
+    let content = match read_file_to_string(&file) {
+        Ok(content) => content,
+        // A file a local uninstall would not read may still hold CodeGraph's section.
+        Err(error) if is_fenced(&error) => {
+            let (action, note) = reported(&file, Err(error));
+            return (FileWrite { path: file, action }, note);
+        }
+        Err(_) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::NotFound,
+            };
+            return (file, None);
+        }
     };
     let our_frontmatter = MDC_FRONTMATTER.trim();
 
@@ -225,6 +232,8 @@ pub static CURSOR_TARGET: CursorTarget = CursorTarget;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn ctx() -> InstallContext {
