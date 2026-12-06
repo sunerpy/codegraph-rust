@@ -299,10 +299,11 @@ fn a_call_reaches_the_callers_own_copy_of_a_duplicated_module() {
 /// type's method, a bare JavaScript call no class's method, and an
 /// Objective-C message to `self` only the sender's hierarchy, so each
 /// namesake beside the one they leave no longer turns that one into a
-/// proximity guess. But a survivor in another language stays unresolved
-/// when either language has no code family (KEEP-RUST): a GDScript
+/// proximity guess. But exact-name matching declines a survivor in another
+/// language when either language has no code family (KEEP-RUST): a GDScript
 /// `extends Node` is no Rust `struct Node`, once its same-named enum entry is
-/// filtered out.
+/// filtered out. Fuzzy matching after it links only a function, method or
+/// class, so the `extends` stays unresolved.
 #[test]
 fn a_lone_survivor_of_the_scope_filters_scores_as_a_lone_candidate() {
     let project = Project::new()
