@@ -4403,6 +4403,65 @@ name = "important-user-tool"
     }
 
     #[test]
+    fn a_fenced_project_leaves_its_git_metadata_alone_whatever_the_case_of_the_name() {
+        let (_scratch, dir) = link_dir();
+        let project = dir.join("project");
+        fs::create_dir_all(project.join(".GIT")).unwrap();
+        fs::write(project.join(".GIT").join("config"), "[core]\n").unwrap();
+        #[cfg(unix)]
+        symlink(".GIT/config", &project.join("AGENTS.md"));
+
+        let _fence = ProjectWrites::fence(&project);
+        let refused = |result: io::Result<()>, what: &str| {
+            let error = result.expect_err(what);
+            assert!(is_outside_project(&error), "{what}: {error}");
+            assert!(
+                error.to_string().contains("git metadata"),
+                "{what}: {error}"
+            );
+        };
+        // Git takes `.git` in any case for its own, as a case-insensitive
+        // file system does.
+        refused(
+            atomic_write_file(&project.join(".GIT").join("config"), "x\n"),
+            ".GIT/config",
+        );
+        refused(
+            atomic_write_file(
+                &project.join(".Git").join("hooks").join("pre-commit"),
+                "x\n",
+            ),
+            ".Git/hooks/pre-commit",
+        );
+        refused(
+            create_dirs(&project.join("vendor").join("x").join(".gIt")),
+            "vendor/x/.gIt",
+        );
+        refused(
+            delete_file(&project.join(".GIT").join("config")),
+            "delete .GIT/config",
+        );
+        #[cfg(unix)]
+        refused(
+            atomic_write_file(&project.join("AGENTS.md"), "x\n"),
+            "AGENTS.md -> .GIT/config",
+        );
+        assert_eq!(
+            fs::read_to_string(project.join(".GIT").join("config")).unwrap(),
+            "[core]\n"
+        );
+        assert!(!project.join(".Git").join("hooks").exists());
+        assert!(!project.join("vendor").exists());
+        // A name that only starts with `.git` is the project's own.
+        atomic_write_file(
+            &project.join(".github").join("copilot-instructions.md"),
+            "x\n",
+        )
+        .unwrap();
+        create_dirs(&project.join(".gitlab")).unwrap();
+    }
+
+    #[test]
     fn the_fence_is_lifted_when_dropped_and_only_on_its_own_thread() {
         let (_scratch, dir) = link_dir();
         let project = dir.join("project");

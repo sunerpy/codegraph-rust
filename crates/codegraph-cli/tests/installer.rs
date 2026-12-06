@@ -2956,3 +2956,101 @@ fn a_project_skill_folder_that_links_out_of_the_project_is_named_by_uninstall_an
         }
     }
 }
+
+// ===================== A project's git metadata is never an agent file ======
+//
+// A clone can carry a link such as `AGENTS.md -> .git/config`: git checks the
+// names of the files it checks out, not where a link leads. A local install
+// took the file it leads to for one inside the project and wrote CodeGraph's
+// section into the repository's own configuration, after which git refused
+// to run there. Git metadata in the project is left alone like a file outside
+// it: the `.git` folder, the `.git` file of a linked worktree or a submodule,
+// and a nested repository's `.git`.
+
+/// Run git with `args` in `dir`.
+fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git")
+}
+
+/// `text`, written with `/`, as a path of this platform.
+fn native(text: &str) -> PathBuf {
+    text.split('/').filter(|part| !part.is_empty()).collect()
+}
+
+#[test]
+fn a_project_link_into_git_metadata_is_left_alone_by_install_and_init() {
+    if !file_links_work("a_project_link_into_git_metadata_is_left_alone_by_install_and_init") {
+        return;
+    }
+    let mut failures = Vec::new();
+    for args in [
+        &["install", "--target=codex", "--local", "--yes"][..],
+        &["init", "--target=codex"],
+    ] {
+        // How the metadata is laid out, the repository it belongs to, and the
+        // file `AGENTS.md` leads to in it.
+        for (layout, repository, metadata) in [
+            ("a .git folder", "", ".git/config"),
+            ("a .git file, as in a linked worktree", "", ".git"),
+            ("a nested repository", "vendor/x", ".git/config"),
+        ] {
+            let context = format!("{args:?} with {layout}");
+            let fx = Fixture::new("git-metadata");
+            let repo = fx.project.join(native(repository));
+            fs::create_dir_all(&repo).unwrap();
+            let gitdir = fx.root.join("gitdir");
+            let mut init = vec!["init", "-q"];
+            if metadata == ".git" {
+                // The `.git` file names the folder that holds the metadata.
+                init.extend(["--separate-git-dir", gitdir.to_str().unwrap()]);
+            }
+            let made = git(&repo, &init);
+            assert!(
+                made.status.success(),
+                "{context}: git {init:?}: {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            let file = repo.join(native(metadata));
+            let before = fs::read(&file).unwrap();
+            let agents_md = fx.project.join("AGENTS.md");
+            let text = fx.link(&agents_md, &native(repository).join(native(metadata)));
+
+            let output = fx.output(args);
+            let out = all_output(&output);
+            if fs::read(&file).unwrap() != before {
+                failures.push(format!("{context}: {} changed: {out}", file.display()));
+            }
+            if link_text(&agents_md).as_ref() != Some(&text) {
+                failures.push(format!("{context}: AGENTS.md is no longer the link: {out}"));
+            }
+            let status = git(&repo, &["status", "--porcelain"]);
+            if !status.status.success() {
+                failures.push(format!(
+                    "{context}: git status fails: {}: {out}",
+                    String::from_utf8_lossy(&status.stderr).trim()
+                ));
+            }
+            if !output.status.success() {
+                failures.push(format!("{context}: exit {:?}: {out}", output.status.code()));
+            }
+            let shown = fx.cwd().join("AGENTS.md");
+            if !out.contains(&format!(
+                "Codex CLI: Skipped (left unchanged) {}\n",
+                shown.display()
+            )) {
+                failures.push(format!("{context}: no Skipped line for AGENTS.md: {out}"));
+            }
+            let note = out.lines().find(|line| {
+                line.contains(&format!("{} leads through a link to ", shown.display()))
+            });
+            if !note.is_some_and(|note| note.contains("git metadata")) {
+                failures.push(format!("{context}: note {note:?}: {out}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
