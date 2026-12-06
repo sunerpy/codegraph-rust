@@ -10684,14 +10684,76 @@ mod tests {
         assert_match(match_by_exact_name(&r, &ctx), "function:shared", 0.5);
     }
 
-    /// KEEP-RUST (#211): a survivor the filters cut out of several candidates
-    /// is declined, where upstream gives it 0.5, when its language shares no
-    /// code family with the reference's, both having one: a Python class
-    /// extending `Node` is no C++ struct once the enum entry of the name is
-    /// filtered out. (With a language that has none, such as GDScript, see
+    /// KEEP-RUST (#211): a survivor the filters cut out of several candidates,
+    /// in another language, is declined, where upstream gives it 0.5, when
+    /// its language or the reference's has no code family: the language gate
+    /// after the pipeline judges a pair only when both languages have one. A
+    /// GDScript `extends Node` is no C++ struct, and a Python class extending
+    /// `Node` no GDScript class, once the enum entry of the name is filtered
+    /// out. (A GDScript `extends` and a Rust struct: see
     /// `kind_filter_does_not_reach_the_single_candidate_shortcut`.)
     #[test]
-    fn x12_a_survivor_from_another_code_family_is_declined() {
+    fn x12_a_survivor_where_a_language_has_no_code_family_is_declined() {
+        let cases = [
+            (
+                "scripts/effect_manager.gd",
+                Language::Gdscript,
+                mk(
+                    "enum_member:Kind::Node",
+                    NodeKind::EnumMember,
+                    "Node",
+                    "Kind::Node",
+                    "native/kind.h",
+                    Language::Cpp,
+                ),
+                mk(
+                    "struct:Node",
+                    NodeKind::Struct,
+                    "Node",
+                    "Node",
+                    "native/node.h",
+                    Language::Cpp,
+                ),
+            ),
+            (
+                "app/tree.py",
+                Language::Python,
+                mk(
+                    "enum_member:Kind::Node",
+                    NodeKind::EnumMember,
+                    "Node",
+                    "Kind::Node",
+                    "app/kinds.py",
+                    Language::Python,
+                ),
+                mk(
+                    "class:Node",
+                    NodeKind::Class,
+                    "Node",
+                    "Node",
+                    "scripts/node.gd",
+                    Language::Gdscript,
+                ),
+            ),
+        ];
+        for (path, language, member, survivor) in cases {
+            let ctx = Ctx::default().name("Node", vec![member, survivor]);
+            let r = refv("Node", EdgeKind::Extends, path, language, 1);
+            assert_eq!(
+                match_by_exact_name(&r, &ctx).map(|res| res.target_node_id),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    /// #211: a survivor the filters cut out of several candidates, in another
+    /// code family than the reference's, scores 0.5 as upstream's does, and
+    /// the language gate after the pipeline keeps it only across a bridge: a
+    /// Python class extending `Node` is no C++ struct once the enum entry of
+    /// the name is filtered out.
+    #[test]
+    fn x12_a_survivor_from_another_code_family_is_left_to_the_language_gate() {
         let member = mk(
             "enum_member:Kind::Node",
             NodeKind::EnumMember,
@@ -10708,7 +10770,10 @@ mod tests {
             "native/node.h",
             Language::Cpp,
         );
-        let ctx = Ctx::default().name("Node", vec![member, strukt]);
+        let ctx = Ctx::default()
+            .name("Node", vec![member.clone(), strukt.clone()])
+            .node_by_id(member)
+            .node_by_id(strukt);
         let r = refv(
             "Node",
             EdgeKind::Extends,
@@ -10716,10 +10781,11 @@ mod tests {
             Language::Python,
             3,
         );
-        assert_eq!(
-            match_by_exact_name(&r, &ctx).map(|res| res.target_node_id),
-            None
-        );
+        assert_match(match_by_exact_name(&r, &ctx), "struct:Node", 0.5);
+        let picked = match_reference(&r, &ctx);
+        assert_match(picked.clone(), "struct:Node", 0.5);
+        // No bridge joins Python and C++, so the gate drops the pick.
+        assert_eq!(gate_language_match(picked, &r, &ctx), None);
     }
 
     /// `cde4cd74`: of several candidates, the one definition in the call

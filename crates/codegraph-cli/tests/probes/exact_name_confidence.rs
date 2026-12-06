@@ -299,8 +299,8 @@ fn a_call_reaches_the_callers_own_copy_of_a_duplicated_module() {
 /// type's method, a bare JavaScript call no class's method, and an
 /// Objective-C message to `self` only the sender's hierarchy, so each
 /// namesake beside the one they leave no longer turns that one into a
-/// proximity guess. But a survivor in a language with no code family in
-/// common with the reference's stays unresolved (KEEP-RUST): a GDScript
+/// proximity guess. But a survivor in another language stays unresolved
+/// when either language has no code family (KEEP-RUST): a GDScript
 /// `extends Node` is no Rust `struct Node`, once its same-named enum entry is
 /// filtered out.
 #[test]
@@ -380,6 +380,97 @@ fn a_lone_survivor_of_the_scope_filters_scores_as_a_lone_candidate() {
             .len(),
         1,
         "{report}"
+    );
+}
+
+/// An Objective-C C call `GoFunc(1)` beside a Go function and a Go method of
+/// the name: C call syntax is no message, so the scope filters leave the
+/// function. `export` is the function's file.
+fn objc_call_into_go(export: &str) -> Project {
+    const DIR: &str = "bridge/lib/a/b";
+    Project::new()
+        .file("go.mod", "module example.com/bridge\n\ngo 1.22\n")
+        .file(&format!("{DIR}/export.go"), export)
+        .file(
+            &format!("{DIR}/t.go"),
+            "package main\n\ntype T struct{}\n\nfunc (t *T) GoFunc() {}\n",
+        )
+        .file(
+            &format!("{DIR}/caller.m"),
+            "#import <Foundation/Foundation.h>\n\nvoid call(void) {\n  GoFunc(1);\n}\n",
+        )
+}
+
+/// #211: a survivor the scope filters cut out of several candidates, in
+/// another code family than the reference's, scores 0.5 as upstream's does,
+/// and the language gate keeps it across a bridge: the Go function cgo
+/// exports to C is the Objective-C call's target.
+#[test]
+fn a_survivor_from_another_code_family_crosses_a_bridge_at_0_5() {
+    let project = objc_call_into_go(
+        "package main\n\nimport \"C\"\n\n//export GoFunc\nfunc GoFunc(x C.int) C.int { return x }\n\nfunc main() {}\n",
+    )
+    .index();
+    let graph = project.graph();
+    assert_eq!(
+        edges_to(graph, "function call", "calls", "GoFunc"),
+        ["function GoFunc @bridge/lib/a/b/export.go:6 exact-match 0.5"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// Without a bridge the language gate drops that survivor: an Objective-C
+/// call does not reach a Go function cgo does not export.
+#[test]
+fn a_survivor_from_another_code_family_without_a_bridge_stays_unresolved() {
+    let project = objc_call_into_go(
+        "package main\n\nfunc GoFunc(x int) int { return x }\n\nfunc main() {}\n",
+    )
+    .index();
+    let graph = project.graph();
+    let report = graph.report();
+    assert_eq!(
+        edges_to(graph, "function call", "calls", "GoFunc"),
+        Vec::<String>::new(),
+        "{report}"
+    );
+    assert_eq!(
+        graph
+            .unresolved_matching("function call", "calls", "GoFunc")
+            .len(),
+        1,
+        "{report}"
+    );
+}
+
+/// A survivor in the reference's own language scores as a lone candidate,
+/// though the language has no code family: a GDScript `extends BaseThing`
+/// reaches the one class of the name once the enum entry beside it is
+/// filtered out.
+#[test]
+fn a_survivor_in_the_references_own_language_scores_as_a_lone_candidate() {
+    let project = Project::new()
+        .file("project.godot", "[application]\nconfig/name=\"x\"\n")
+        .file(
+            "scripts/base_thing.gd",
+            "class_name BaseThing\nextends Node\n\nfunc hello():\n\tpass\n",
+        )
+        .file(
+            "scripts/kinds.gd",
+            "extends Node\n\nenum Kind { BaseThing, Other }\n",
+        )
+        .file(
+            "scripts/child.gd",
+            "extends BaseThing\n\nfunc start():\n\tpass\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        edges_to(graph, "file:scripts/child.gd", "extends", "BaseThing"),
+        ["class BaseThing @scripts/base_thing.gd:1 exact-match 0.9"],
+        "{}",
+        graph.report()
     );
 }
 
