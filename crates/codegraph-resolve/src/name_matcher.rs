@@ -229,6 +229,20 @@ pub fn same_language_family(a: Language, b: Language) -> bool {
     }
 }
 
+/// Whether name matching ranks `a` and `b` as one language
+/// (`sameRankingLanguage`, upstream #3052). C, C++ and Objective-C files share
+/// one table of names: a C function is called by its bare name from C++ and
+/// Objective-C alike, and a `.h` file is C, C++ or Objective-C only as far
+/// as reading its text can tell. Every other language ranks as itself: its
+/// files reach each other's names through imports, and a name-only pick
+/// across TypeScript and TSX, or Java and Kotlin, went to a namesake in the
+/// next file more often than to the one meant (upstream #1662). Swift stays
+/// out, though its family is theirs.
+fn same_ranking_language(a: Language, b: Language) -> bool {
+    const C_LINKED: [Language; 3] = [Language::C, Language::Cpp, Language::ObjC];
+    a == b || (C_LINKED.contains(&a) && C_LINKED.contains(&b))
+}
+
 /// The code family of `lang` (`CODE_FAMILY`): a multi-language family, or a
 /// singleton for every other programming language. Config and markup formats
 /// have none, so their transitions stay open.
@@ -3286,15 +3300,16 @@ pub fn match_by_exact_name(
     }
 
     // The one candidate the scope filters leave is the match (upstream #211
-    // counts after them): 0.9, or 0.5 in another language. A lone survivor
-    // they cut out of several candidates stays declined, though, when its
-    // language shares no code family with the reference's (KEEP-RUST, where
-    // upstream gives 0.5): the language gate after the pipeline lets such a
-    // match through when either language has no code family, so a GDScript
-    // `extends Node` would bind a Rust `struct Node` once its same-named enum
-    // member was filtered out.
+    // counts after them): 0.9, or 0.5 in another language family (a `.tsx`
+    // component calling the one `.ts` helper is not one, upstream #3052). A
+    // lone survivor they cut out of several candidates stays declined,
+    // though, when its language shares no code family with the reference's
+    // (KEEP-RUST, where upstream gives 0.5): the language gate after the
+    // pipeline lets such a match through when either language has no code
+    // family, so a GDScript `extends Node` would bind a Rust `struct Node`
+    // once its same-named enum member was filtered out.
     if let [candidate] = candidates.as_slice() {
-        let is_cross_language = candidate.language != reference.language;
+        let is_cross_language = !same_language_family(candidate.language, reference.language);
         if is_cross_language
             && reachable.len() > 1
             && !shares_code_family(candidate.language, reference.language)
@@ -7544,8 +7559,15 @@ pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
             score += 100.0;
         }
         score += compute_path_proximity(&reference.file_path, &candidate.file_path);
-        if candidate.language == reference.language {
-            score += 50.0;
+        // C, C++ and Objective-C rank as one language; between them the very
+        // language adds a point, which only breaks a tie: a directory nearer
+        // counts 15 (upstream #3052).
+        if same_ranking_language(candidate.language, reference.language) {
+            score += if candidate.language == reference.language {
+                51.0
+            } else {
+                50.0
+            };
         } else {
             score -= 80.0;
         }
@@ -7616,13 +7638,15 @@ pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
 }
 
 /// Whether `best` is the [`closest_copy`] among the `candidates`
-/// [`find_best_match`] weighs: those in the reference's own language when
-/// one is.
+/// [`find_best_match`] weighs: those it ranks as the reference's own
+/// language ([`same_ranking_language`]) when one is.
 fn is_closest_copy(best: &Node, reference: &RefView, candidates: &[Arc<Node>]) -> bool {
-    let own_language = candidates.iter().any(|c| c.language == reference.language);
+    let own_language = candidates
+        .iter()
+        .any(|c| same_ranking_language(c.language, reference.language));
     let weighed: Vec<&Node> = candidates
         .iter()
-        .filter(|c| !own_language || c.language == reference.language)
+        .filter(|c| !own_language || same_ranking_language(c.language, reference.language))
         .map(AsRef::as_ref)
         .collect();
     closest_copy(reference, &weighed).is_some_and(|copy| copy.id == best.id)
@@ -7912,7 +7936,9 @@ pub fn match_fuzzy(reference: &RefView, context: &dyn ResolutionContext) -> Opti
     {
         return None;
     }
-    let is_cross_language = candidate.language != reference.language;
+    // Another language family's candidate is the weaker guess (upstream
+    // #3052): a `.tsx` file's call into `.ts` is not one.
+    let is_cross_language = !same_language_family(candidate.language, reference.language);
     Some(ResolvedRef::new(
         reference.clone(),
         candidate.id.clone(),
