@@ -2863,7 +2863,10 @@ fn a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_ar
     fs::remove_file(&codex_skill).unwrap();
     let codex_md = global_instructions(&fx, "codex");
     fs::write(&codex_md, format!("{LEGACY_BLOCK}\n")).unwrap();
-    let failed = format!("Claude Code: Failed (left unchanged) {}\n", fx.shown(&skill));
+    let failed = format!(
+        "Claude Code: Failed (left unchanged) {}\n",
+        fx.shown(&skill)
+    );
     let names_the_link = |args: &[&str], out: &str| {
         let note = out
             .lines()
