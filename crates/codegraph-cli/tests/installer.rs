@@ -2868,7 +2868,14 @@ fn a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_ar
     fx.run(&["install", "--target=claude,codex", "--global", "--yes"]);
     // Claude Code's skill file is now a link into a folder that is gone, while
     // its instructions file is fine.
-    let skill = fx.home.join(".claude/skills/codegraph/SKILL.md");
+    // Joined part by part: the note shows the path with the platform's own
+    // separators, and it is looked for as text.
+    let skill = fx
+        .home
+        .join(".claude")
+        .join("skills")
+        .join("codegraph")
+        .join("SKILL.md");
     fs::remove_file(&skill).unwrap();
     fs::remove_file(skill.with_file_name(".codegraph-skill.json")).unwrap();
     let gone = fx.root.join("gone").join("SKILL.md");
@@ -2877,7 +2884,12 @@ fn a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_ar
     // from `gone` where the temporary folder is reached through a link.
     let leads_to = real_path_as_noted(&fx.root).join("gone").join("SKILL.md");
     // Codex CLI's skill is missing and its section is out of date.
-    let codex_skill = fx.home.join(".agents/skills/codegraph/SKILL.md");
+    let codex_skill = fx
+        .home
+        .join(".agents")
+        .join("skills")
+        .join("codegraph")
+        .join("SKILL.md");
     fs::remove_file(&codex_skill).unwrap();
     let codex_md = global_instructions(&fx, "codex");
     fs::write(&codex_md, format!("{LEGACY_BLOCK}\n")).unwrap();
