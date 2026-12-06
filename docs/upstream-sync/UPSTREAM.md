@@ -340,7 +340,10 @@ the depth `affected --filter` already stops at. Braces with one element on
 every level, nested 201 to 249 deep, compiled before and are skipped now. For
 the options these rules use and the stored paths they are asked about, a
 one-glob set matches what the glob's matcher matched, so a rule that compiled
-before ranks the same. It is on the branch and unreleased.
+before ranks the same, unless a limit skips it now: a rule longer than 4,096
+bytes once normalized is skipped whole, and the rule that would take the rules
+kept past 1,024 rules or 65,536 bytes in total is skipped with every rule after
+it. It is on the branch and unreleased.
 
 Upstream cannot fail this way (`461a5d87`; read, not run), so this adds no
 difference. `extractPatternList` (`src/project-config.ts:284-300`) keeps the
@@ -356,8 +359,9 @@ this fix and stays open between recording it as KEEP-RUST and porting the
 gitignore syntax; KNOWN_DIFFS is unchanged.
 
 The graph is unchanged, so there is no extraction-version bump and no golden
-change; rules that compiled before match the same paths. Unit tests pin a rule
-that does not compile, the 200-level limit and how the count reads classes;
+change; rules that compiled before match the same paths, but for those the
+length, count or total limit skips now. Unit tests pin a rule that does not
+compile, the 200-level limit and how the count reads classes;
 `codegraph search` and `codegraph_status`, over rmcp and over the hand-written
 server, answer for a project whose `config.toml` holds such a rule, and
 `search` for one whose braces nest 30,000 deep.
