@@ -31,25 +31,37 @@ const MAX_BRACE_DEPTH: usize = 200;
 
 /// How long a rule may be, in bytes once normalized, for it to be handed to
 /// globset. A longer rule is skipped whole, with the warning a rule that does
-/// not parse gets, before its braces are counted. Each glob of a rule is
-/// compiled into a set of its own, and a set matches a literal path followed
-/// by `/**`, or `**/` followed by a literal path with a `/` in it, with an
-/// Aho-Corasick automaton of the literal. For a set of one glob that automaton
-/// is a DFA with a state per byte of the literal and, in every state, a
-/// transition of four bytes for each class of bytes the literal tells apart,
-/// rounded up to a power of two: up to 1 KiB per byte of a literal of varied
-/// characters, with no limit of its own. A rule a few MiB long took GBs to
-/// load; one of this length takes at most about 4 MiB.
+/// not parse gets, before its braces are counted. This and [`MAX_RULES_LEN`]
+/// bound the memory that grows with the length of the rules. Each glob of a
+/// rule is compiled into a set of its own, and a set matches a literal path
+/// followed by `/**`, or `**/` followed by a literal path with a `/` in it,
+/// with an Aho-Corasick automaton of the literal. For a set of one glob that
+/// automaton is a DFA with a state per byte of the literal and, in every
+/// state, a transition of four bytes for each class of bytes the literal tells
+/// apart, rounded up to a power of two: up to 1 KiB per byte of a literal of
+/// varied characters, with no limit of its own. A rule a few MiB long took GBs
+/// to load; one of this length takes at most about 4 MiB. The regex of a glob
+/// grows with its length as well, by less.
 const MAX_RULE_LEN: usize = 4096;
 
 /// How long, in bytes once normalized, the rules one load keeps may be in
 /// total, the `codegraph.json` rules first and then the `config.toml` ones.
 /// The rule that would take them past it is skipped, and so is every rule
 /// after it, with one warning for them all, so what a load keeps depends only
-/// on the order of its rules. A rule builds at most one such automaton, and
-/// the rules are loaded again for every `codegraph search` and every MCP tool
-/// call: one load holds at most about 64 MiB of them.
+/// on the order of its rules. The rules are loaded again for every `codegraph
+/// search` and every MCP tool call. A rule builds at most one Aho-Corasick
+/// automaton, so one load holds at most about 64 MiB of them; rules of `?`
+/// and `*` that fill this took up to about 40 MiB of regexes.
 const MAX_RULES_LEN: usize = 65_536;
+
+/// How many rules one load keeps. Once that many are kept, the next rule
+/// within the length limit is skipped, and so is every rule after it, with
+/// one warning for them all, as for [`MAX_RULES_LEN`]. This bounds the memory
+/// that grows with the number of rules rather than their length: each glob
+/// compiled into a regex takes about 10 KB however short it is, and a rule
+/// stands for up to three globs. 65,536 rules of `*`, within both length
+/// limits, took nearly 2 GB to load; 1,024 take about 30 MiB of regexes.
+const MAX_RULES: usize = 1024;
 
 /// How many characters of a rule too long to keep its warning quotes.
 const QUOTED_CHARS: usize = 80;
@@ -81,30 +93,35 @@ impl DeprioritizeMatcher {
 
     /// Compile an ordered rule stream. Blank or invalid rules are ignored, and
     /// so is every rule from the first that would take the rules kept past
-    /// [`MAX_RULES_LEN`] bytes in total.
+    /// [`MAX_RULES`] rules or [`MAX_RULES_LEN`] bytes in total.
     #[must_use]
     pub fn from_patterns(patterns: impl IntoIterator<Item = String>) -> Self {
         let mut rules = Vec::new();
-        let mut kept_len = 0;
-        // The rules left out for the total: the first that would pass it and
-        // every rule after it.
-        let mut over_total = 0usize;
+        let mut kept = Kept::default();
+        // The limit the load stopped at, and how many rules it left out: the
+        // first that would pass the limit and every rule after it.
+        let mut cut_off: Option<(Limit, usize)> = None;
         for pattern in patterns {
-            if over_total > 0 {
-                over_total += 1;
+            if let Some((_, skipped)) = &mut cut_off {
+                *skipped += 1;
                 continue;
             }
-            match compile_rule(&pattern, &mut kept_len) {
+            match compile_rule(&pattern, &mut kept) {
                 Ok(Some(rule)) => rules.push(rule),
                 Ok(None) => {}
-                Err(OverTotal) => over_total = 1,
+                Err(limit) => cut_off = Some((limit, 1)),
             }
         }
-        if over_total > 0 {
-            let error = format!(
-                "deprioritize rules longer than {MAX_RULES_LEN} bytes in total; \
-                 {over_total} more rules skipped"
-            );
+        if let Some((limit, skipped)) = cut_off {
+            let error = match limit {
+                Limit::Count => format!(
+                    "more than {MAX_RULES} deprioritize rules; {skipped} more rules skipped"
+                ),
+                Limit::Total => format!(
+                    "deprioritize rules longer than {MAX_RULES_LEN} bytes in total; \
+                     {skipped} more rules skipped"
+                ),
+            };
             tracing::warn!(
                 target: "codegraph_core::deprioritize",
                 %error,
@@ -183,13 +200,25 @@ fn load_json_patterns(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A rule that would take the rules one load keeps past [`MAX_RULES_LEN`]
-/// bytes in total.
-struct OverTotal;
+/// The rules one load has kept so far: how many they are and how many bytes
+/// they take once normalized.
+#[derive(Default)]
+struct Kept {
+    rules: usize,
+    len: usize,
+}
 
-/// Compile one rule. `kept_len` is how many bytes the rules kept before it
-/// take, and grows by this rule's when it is kept.
-fn compile_rule(raw: &str, kept_len: &mut usize) -> Result<Option<Rule>, OverTotal> {
+/// The limit a rule would take the rules one load keeps past.
+enum Limit {
+    /// [`MAX_RULES`] rules are kept already.
+    Count,
+    /// The rule would take them past [`MAX_RULES_LEN`] bytes in total.
+    Total,
+}
+
+/// Compile one rule. `kept` holds the rules kept before it, and grows by
+/// this rule when it is kept.
+fn compile_rule(raw: &str, kept: &mut Kept) -> Result<Option<Rule>, Limit> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -219,8 +248,11 @@ fn compile_rule(raw: &str, kept_len: &mut usize) -> Result<Option<Rule>, OverTot
         );
         return Ok(None);
     }
-    if *kept_len + normalized.len() > MAX_RULES_LEN {
-        return Err(OverTotal);
+    if kept.rules >= MAX_RULES {
+        return Err(Limit::Count);
+    }
+    if kept.len + normalized.len() > MAX_RULES_LEN {
+        return Err(Limit::Total);
     }
     // The globs derived below add no braces, so one count covers them all.
     if brace_depth(&normalized) > MAX_BRACE_DEPTH {
@@ -271,7 +303,8 @@ fn compile_rule(raw: &str, kept_len: &mut usize) -> Result<Option<Rule>, OverTot
     if matchers.is_empty() {
         return Ok(None);
     }
-    *kept_len += normalized.len();
+    kept.rules += 1;
+    kept.len += normalized.len();
     Ok(Some(Rule {
         matchers,
         deprioritize,
