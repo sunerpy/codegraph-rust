@@ -5,8 +5,17 @@
 //! resolver can rewrite `@scope/ui/widgets` → `packages/ui/widgets` instead of
 //! flagging it as an external npm specifier (`workspace-packages.ts:1-25`).
 //! Scope mirrors the upstream v1: reads `workspaces` (array OR `{ packages: [...] }`)
-//! from package.json plus a minimal `pnpm-workspace.yaml`, expands one level of
-//! `*`/`**` globs, directory-based subpath resolution (`workspace-packages.ts:17-24`).
+//! from package.json plus a minimal `pnpm-workspace.yaml`, directory-based
+//! subpath resolution (`workspace-packages.ts:17-24`).
+//!
+//! Globs match folder by folder (upstream `8ed02020`, #2638): `*`, `?` and
+//! `{a,b}` within a name, `**` across folders, breadth-first in name order so
+//! a member nearer the root keeps a name a deeper copy also declares; a
+//! wildcard never matches a dot folder, `node_modules` or `bower_components`,
+//! a `**` no `test` or `tests` either, and a folder the glob names literally
+//! is always entered. What a negated glob (`!**/example`) matches is no
+//! member. One glob lists at most 10,000 folders, none more than eight levels
+//! below its literal prefix.
 //!
 //! A member is a folder of the project (upstream `d2facd72`, #3351): an entry
 //! is read with `\` as `/` and normalized lexically (`./packages/*` is
@@ -75,25 +84,17 @@ pub fn workspace_inputs(project_root: &str) -> Vec<WorkspaceInput> {
         .collect()
 }
 
-/// The member directory names a glob's base `dir` lists: its directories,
-/// but no dot directory, no `node_modules` and no name the index cannot
-/// store (S1b-6), sorted.
+/// The names a glob's wildcards can match among the folders a glob's walk
+/// lists in `dir`: its directories, but no dot directory, no `node_modules`
+/// or `bower_components` and no name the index cannot store (S1b-6),
+/// sorted. A folder the glob names literally may be one of those left out;
+/// the walk then reads it as a member or lists it too, so it is an input of
+/// its own.
 pub fn member_listing(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| {
-            codegraph_core::project_path::stored_name(&entry.file_name())
-                .ok()
-                .map(str::to_string)
-        })
-        .filter(|name| !name.starts_with('.') && name != "node_modules")
-        .collect();
-    names.sort();
-    names
+    folder_names(dir)
+        .into_iter()
+        .filter(|name| !hidden_from_wildcards(name))
+        .collect()
 }
 
 /// Member package `name` → directory relative to project root (posix)
@@ -118,10 +119,21 @@ pub struct WorkspacePackages {
 /// `file:` dependencies (single-package case).
 pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> {
     let patterns = read_workspace_globs(project_root);
+    // What a negated glob matches (`!examples/with-nx`, pnpm's
+    // `!**/example`) is no member, wherever the glob is listed (upstream
+    // `8ed02020`, #2638). A negation reads nothing.
+    let excluded: Vec<Vec<GlobSegment>> = patterns
+        .iter()
+        .filter_map(|pattern| pattern.strip_prefix('!'))
+        .map(|pattern| compile_glob(&pattern.replace('\\', "/")))
+        .collect();
 
     let mut by_name: BTreeMap<String, String> = BTreeMap::new();
-    for pattern in &patterns {
+    for pattern in patterns.iter().filter(|pattern| !pattern.starts_with('!')) {
         for dir in expand_workspace_glob(project_root, pattern) {
+            if excluded.iter().any(|glob| glob_matches(glob, &dir)) {
+                continue;
+            }
             let Some(dir_abs) = within_root(project_root, &dir) else {
                 continue;
             };
@@ -471,35 +483,286 @@ fn within_root(project_root: &str, relative: &str) -> Option<PathBuf> {
     crate::pathutil::lexical_path_within_root(project_root, relative)
 }
 
-/// Expand one level of a `packages/*` glob to member dirs
-/// (`expandWorkspaceGlob`, `workspace-packages.ts:151-170`). An entry that
-/// could leave the project names none ([`contained_entry`]); the rest
-/// expand in their normalized form.
-fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
-    let Some(norm) = contained_entry(pattern) else {
-        return Vec::new();
-    };
-    let Some(star) = norm.find('*') else {
-        return vec![norm]; // exact directory
-    };
+/// Folders no wildcard matches while a glob walks: installed packages
+/// (upstream `GLOB_SKIP_DIRS`), besides every dot folder.
+const GLOB_SKIP_DIRS: [&str; 2] = ["node_modules", "bower_components"];
+/// Folders a `**` does not descend into either, as pnpm's default ignores do
+/// not: their fixture packages are no members, and their names (`react`,
+/// `lodash`) would make imports of the real package the project's (upstream
+/// `GLOBSTAR_SKIP_DIRS`).
+const GLOBSTAR_SKIP_DIRS: [&str; 2] = ["test", "tests"];
+/// How many levels below its literal prefix a glob's walk lists (upstream
+/// `GLOBSTAR_MAX_DEPTH`): the prefix itself is level 0.
+const GLOBSTAR_MAX_DEPTH: usize = 8;
+/// How many folders one glob's walk lists at most (upstream
+/// `GLOB_DIR_BUDGET`).
+const GLOB_DIR_BUDGET: usize = 10_000;
 
-    let base = norm[..star].trim_end_matches('/').to_string();
-    let Some(dir) = within_root(project_root, &base) else {
-        return Vec::new();
-    };
-    note_read(WorkspaceInput::MemberListing(dir.clone()));
-    // Deterministic order: read_dir is FS-ordered; `member_listing` sorts so
-    // `or_insert` first-wins is stable.
-    member_listing(&dir)
-        .into_iter()
-        .map(|name| {
-            if base.is_empty() {
-                name
+/// Whether a wildcard skips the folder `name` while a glob walks: a dot
+/// folder or one of [`GLOB_SKIP_DIRS`].
+fn hidden_from_wildcards(name: &str) -> bool {
+    name.starts_with('.') || GLOB_SKIP_DIRS.contains(&name)
+}
+
+/// What one folder segment of a workspace glob matches.
+#[derive(Debug)]
+enum SegmentKind {
+    /// A folder of exactly the segment's text.
+    Literal,
+    /// `**`: any number of folders, none included.
+    Globstar,
+    /// `*`, `?` or `{a,b}` within one name: a name the expression matches,
+    /// none when it does not compile.
+    Wildcard(Option<regex::Regex>),
+}
+
+/// One folder segment of a workspace glob (upstream `GlobSegment`).
+#[derive(Debug)]
+struct GlobSegment {
+    text: String,
+    kind: SegmentKind,
+}
+
+impl GlobSegment {
+    /// Whether the segment can match more than one name.
+    fn is_wildcard(&self) -> bool {
+        !matches!(self.kind, SegmentKind::Literal)
+    }
+}
+
+/// A glob's folder segments, `.` and empty ones dropped (upstream
+/// `compileGlob`): `**` alone across folders, and a segment holding `*`,
+/// `?` or `{` a wildcard within one name.
+fn compile_glob(pattern: &str) -> Vec<GlobSegment> {
+    pattern
+        .split('/')
+        .filter(|text| !text.is_empty() && *text != ".")
+        .map(|text| {
+            let kind = if text == "**" {
+                SegmentKind::Globstar
+            } else if text.contains(['*', '?', '{']) {
+                SegmentKind::Wildcard(segment_regex(text))
             } else {
-                format!("{base}/{name}")
+                SegmentKind::Literal
+            };
+            GlobSegment {
+                text: text.to_string(),
+                kind,
             }
         })
         .collect()
+}
+
+/// The expression a wildcard segment matches a whole folder name with, as
+/// upstream's `compileGlob` builds it: `*` any run of characters, `?` one,
+/// a `{a,b}` holding no other brace one of its comma-separated choices,
+/// which may hold `*` and `?` too, and any other character, a brace
+/// included, itself. `None` when the expression would exceed the regex
+/// engine's size limit.
+fn segment_regex(text: &str) -> Option<regex::Regex> {
+    /// `text`'s characters, with `*` and `?` as wildcards.
+    fn push_wildcards(source: &mut String, text: &str) {
+        for character in text.chars() {
+            match character {
+                '*' => source.push_str("[^/]*"),
+                '?' => source.push_str("[^/]"),
+                other => source.push_str(&regex::escape(other.encode_utf8(&mut [0; 4]))),
+            }
+        }
+    }
+    let characters: Vec<char> = text.chars().collect();
+    let mut source = String::from("^");
+    let mut at = 0;
+    while at < characters.len() {
+        if characters[at] == '{' {
+            let close = characters[at + 1..]
+                .iter()
+                .position(|&character| character == '{' || character == '}')
+                .map(|offset| at + 1 + offset)
+                .filter(|&close| characters[close] == '}');
+            if let Some(close) = close {
+                let choices: String = characters[at + 1..close].iter().collect();
+                source.push_str("(?:");
+                for (index, choice) in choices.split(',').enumerate() {
+                    if index > 0 {
+                        source.push('|');
+                    }
+                    push_wildcards(&mut source, choice);
+                }
+                source.push(')');
+                at = close + 1;
+                continue;
+            }
+        }
+        push_wildcards(&mut source, &characters[at].to_string());
+        at += 1;
+    }
+    source.push('$');
+    regex::Regex::new(&source).ok()
+}
+
+/// The states a folder named `name` leads to from `states` (upstream
+/// `globStep`). While a glob `walking` lists folders, a wildcard skips what
+/// [`hidden_from_wildcards`] names and a `**` also [`GLOBSTAR_SKIP_DIRS`]; a
+/// segment written out matches its folder whatever the name.
+fn glob_step(
+    glob: &[GlobSegment],
+    states: &BTreeSet<usize>,
+    name: &str,
+    walking: bool,
+) -> BTreeSet<usize> {
+    let hidden = walking && hidden_from_wildcards(name);
+    let mut next = BTreeSet::new();
+    for &state in states {
+        let Some(segment) = glob.get(state) else {
+            continue;
+        };
+        match &segment.kind {
+            SegmentKind::Globstar => {
+                if !hidden && !(walking && GLOBSTAR_SKIP_DIRS.contains(&name)) {
+                    next.insert(state);
+                }
+            }
+            SegmentKind::Wildcard(regex) => {
+                if !hidden && regex.as_ref().is_some_and(|regex| regex.is_match(name)) {
+                    next.insert(state + 1);
+                }
+            }
+            SegmentKind::Literal => {
+                if segment.text == name {
+                    next.insert(state + 1);
+                }
+            }
+        }
+    }
+    glob_closure(glob, next)
+}
+
+/// `states` with each `**` that can match no folder at all stepped over
+/// (upstream `globClosure`).
+fn glob_closure(glob: &[GlobSegment], mut states: BTreeSet<usize>) -> BTreeSet<usize> {
+    for state in states.clone() {
+        let mut at = state;
+        while glob
+            .get(at)
+            .is_some_and(|segment| matches!(segment.kind, SegmentKind::Globstar))
+        {
+            at += 1;
+            states.insert(at);
+        }
+    }
+    states
+}
+
+/// Whether a negated workspace glob (`**/example`, `examples/with-*`)
+/// matches the member folder `dir` (upstream `workspaceGlobMatches`).
+fn glob_matches(glob: &[GlobSegment], dir: &str) -> bool {
+    let mut states = glob_closure(glob, BTreeSet::from([0]));
+    for name in dir
+        .split('/')
+        .filter(|name| !name.is_empty() && *name != ".")
+    {
+        states = glob_step(glob, &states, name, false);
+        if states.is_empty() {
+            return false;
+        }
+    }
+    states.contains(&glob.len())
+}
+
+/// The names of the folders in `dir` a glob's walk steps through: each
+/// entry that is a directory itself, no link, with a name the index can
+/// store (S1b-6), sorted.
+fn folder_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            codegraph_core::project_path::stored_name(&entry.file_name())
+                .ok()
+                .map(str::to_string)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Expand a workspace glob to the member folders it matches, nearest first
+/// (`expandWorkspaceGlob`, upstream `8ed02020`, #2638, with `d2facd72`'s
+/// guard): `packages/*`, `packages/plugin-*`, `apps/*/web`, `{apps,libs}/*`,
+/// and the nested members of pnpm's `packages/**/*` or npm's `libs/**/*`.
+/// An entry that could leave the project names none ([`contained_entry`]);
+/// the rest expand in their normalized form, an exact one as it reads.
+///
+/// The walk lists the glob's literal prefix and goes breadth-first, each
+/// folder's names in name order, so a member nearer the root comes before
+/// a deeper one and a sync and a fresh index see the same order whatever
+/// the file system lists. It lists at most [`GLOB_DIR_BUDGET`] folders, the
+/// first in that order, and none more than [`GLOBSTAR_MAX_DEPTH`] levels
+/// below the prefix; each folder it lists is a workspace input.
+fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
+    let Some(normalized) = contained_entry(pattern) else {
+        return Vec::new();
+    };
+    let glob = compile_glob(&normalized);
+    let Some(first) = glob.iter().position(GlobSegment::is_wildcard) else {
+        return vec![normalized]; // exact directory
+    };
+
+    let base = glob[..first]
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect::<Vec<_>>()
+        .join("/");
+    let start = glob_closure(&glob, BTreeSet::from([first]));
+    let mut out = Vec::new();
+    // `tools/**` is `tools` too, as npm and pnpm match `tools/**/package.json`.
+    if start.contains(&glob.len()) {
+        out.push(if base.is_empty() {
+            ".".to_string()
+        } else {
+            base.clone()
+        });
+    }
+    let mut level = vec![(base, start)];
+    // The folders queued for listing so far, the prefix included: one past
+    // the budget would never be listed, so it is never queued.
+    let mut queued = 1usize;
+    for _depth in 0..=GLOBSTAR_MAX_DEPTH {
+        if level.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for (relative, states) in level {
+            let Some(dir) = within_root(project_root, &relative) else {
+                continue;
+            };
+            note_read(WorkspaceInput::MemberListing(dir.clone()));
+            for name in folder_names(&dir) {
+                let advanced = glob_step(&glob, &states, &name, true);
+                if advanced.is_empty() {
+                    continue;
+                }
+                let child = if relative.is_empty() {
+                    name
+                } else {
+                    format!("{relative}/{name}")
+                };
+                if advanced.contains(&glob.len()) {
+                    out.push(child.clone());
+                }
+                if advanced.iter().any(|&state| state < glob.len()) && queued < GLOB_DIR_BUDGET {
+                    queued += 1;
+                    next.push((child, advanced));
+                }
+            }
+        }
+        level = next;
+    }
+    out
 }
 
 /// Read the `name` field from a member directory's package.json

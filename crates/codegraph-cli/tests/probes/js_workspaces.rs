@@ -205,4 +205,27 @@ fn pr2638_a_call_through_an_import_of_a_nested_member_links_to_it() {
         .index();
     assert_edge!(project, "function main" => calls => "function fmt @packages/internal/utils/index.ts");
     assert_edge!(project, "file:apps/web/src/main.ts" => imports => "function fmt @packages/internal/utils/index.ts");
+    // Nothing else reaches it: the call, and the file's import of the name.
+    let graph = project.graph();
+    let fmt: Vec<&str> = graph
+        .nodes_matching("function fmt")
+        .into_iter()
+        .map(|node| node.id.as_str())
+        .collect();
+    let mut callers: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind != "contains" && fmt.contains(&edge.target.as_str()))
+        .map(|edge| format!("{} {}", edge.kind, graph.describe(&edge.source)))
+        .collect();
+    callers.sort();
+    assert_eq!(
+        callers,
+        [
+            "calls function main @apps/web/src/main.ts:2",
+            "imports file:apps/web/src/main.ts",
+        ],
+        "{}",
+        graph.report()
+    );
 }
