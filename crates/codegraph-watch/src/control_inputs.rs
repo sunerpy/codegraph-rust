@@ -1660,4 +1660,55 @@ mod tests {
             "a member's folder that comes into the walk moves the JS kind"
         );
     }
+
+    /// The JS row holds the member map's digest and each file the workspace
+    /// loader reads by its digest, and a trigger for each folder a glob's
+    /// walk lists and each manifest the loader finds no file at. The member
+    /// map names no file an event can name; each trigger stays a recorded
+    /// input. A project with no member holds no member map.
+    #[test]
+    fn the_js_row_holds_the_member_map_and_a_trigger_for_what_the_walk_lists() {
+        let tree = WalkTree::new("walk-row");
+        let root = tree.root();
+        std::fs::create_dir_all(root.join("packages/p0/src/empty")).unwrap();
+        let digests = digests_of(ControlKind::Js, &root, &[]);
+        let packages =
+            codegraph_resolve::workspace_packages::load_workspace_packages(&root.to_string_lossy())
+                .expect("the member");
+        let trigger = Some(TRIGGER.to_string());
+        let got: Vec<(&str, Option<&Option<String>>)> = [
+            WORKSPACE_MEMBERS_KEY,
+            "packages/p0/package.json",
+            "dir:packages/p0/src",
+            "packages/p0/src/empty/package.json",
+        ]
+        .into_iter()
+        .map(|key| (key, digests.get(key)))
+        .collect();
+        assert_eq!(
+            got,
+            [
+                (WORKSPACE_MEMBERS_KEY, Some(&Some(packages.fingerprint()))),
+                (
+                    "packages/p0/package.json",
+                    Some(&Some(hash_content("{\"name\":\"@acme/p0\"}\n")))
+                ),
+                ("dir:packages/p0/src", Some(&trigger)),
+                ("packages/p0/src/empty/package.json", Some(&trigger)),
+            ]
+        );
+        let store = Store::open(&tree.base.join("index.db")).unwrap();
+        write_index_rows(&store, &root, &[]).unwrap();
+        let recorded = recorded_paths(&store).unwrap();
+        drop(store);
+        assert!(
+            !recorded.paths.contains(WORKSPACE_MEMBERS_KEY),
+            "the member map is no recorded input"
+        );
+        assert!(recorded.may_move("packages/p0/src/empty/package.json", false));
+        assert!(recorded.may_move("packages/p0/src/new", true));
+        tree.write("packages/p0/package.json", "{}\n");
+        let unnamed = digests_of(ControlKind::Js, &root, &[]);
+        assert_eq!(unnamed.get(WORKSPACE_MEMBERS_KEY), None, "no member");
+    }
 }

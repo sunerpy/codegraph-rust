@@ -1151,6 +1151,27 @@ mod tests {
         assert!(format!("{ws:?}").contains("WorkspacePackages"));
     }
 
+    /// The member map's digest (upstream `workspaceFingerprint`) is that of
+    /// each member's name and folder, then each entry an ohpm manifest
+    /// names, in name order, as JSON; a member that moves changes it.
+    #[test]
+    fn the_member_map_digest_is_each_name_and_folder_then_each_entry_in_name_order() {
+        let mut ws = sample_ws();
+        ws.entry_by_name
+            .insert("@app/ui".to_string(), "packages/ui/Index.ets".to_string());
+        assert_eq!(
+            ws.fingerprint(),
+            codegraph_core::node_id::hash_content(
+                r#"[{"@app/ui":"packages/ui","@app/ui-core":"packages/ui-core"},{"@app/ui":"packages/ui/Index.ets"}]"#
+            )
+        );
+        let mut moved = ws.clone();
+        moved
+            .by_name
+            .insert("@app/ui".to_string(), "libs/ui".to_string());
+        assert_ne!(moved.fingerprint(), ws.fingerprint());
+    }
+
     fn write(root: &Path, relative: &str, contents: &str) {
         let path = root.join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
