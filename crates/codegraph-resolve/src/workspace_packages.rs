@@ -2430,4 +2430,88 @@ mod tests {
         let members = |read: &WorkspaceRead| read.packages.clone().map(|ws| ws.by_name);
         assert_eq!(members(&cut), members(&whole));
     }
+
+    /// A lister over an in-memory tree: each folder's names by project path
+    /// (`""` the root), as given or reversed, as a file system may list
+    /// them; none for a folder the tree does not hold.
+    fn tree_lister(
+        tree: &BTreeMap<String, Vec<String>>,
+        reversed: bool,
+    ) -> impl FnMut(&str) -> Vec<String> + '_ {
+        move |relative: &str| {
+            let mut names = tree.get(relative).cloned().unwrap_or_default();
+            if reversed {
+                names.reverse();
+            }
+            names
+        }
+    }
+
+    /// A tree whose `a` holds 9,986 folders and the chain `c1/…/c8`, its
+    /// last folder eight levels below `a`, holding `level_nine` folders
+    /// nine levels below `a`; `b` holds `x`. `a/**` lists `a`, the 9,987
+    /// folders in it and the seven below `c1`: 9,995 folders.
+    fn level_nine_tree(level_nine: usize) -> BTreeMap<String, Vec<String>> {
+        let mut tree = BTreeMap::new();
+        tree.insert(String::new(), vec!["a".to_string(), "b".to_string()]);
+        let mut in_a: Vec<String> = (0..9_986).map(|index| format!("f{index:05}")).collect();
+        in_a.push("c1".to_string());
+        tree.insert("a".to_string(), in_a);
+        let mut chain = "a/c1".to_string();
+        for level in 2..=8 {
+            tree.insert(chain.clone(), vec![format!("c{level}")]);
+            chain = format!("{chain}/c{level}");
+        }
+        tree.insert(
+            chain,
+            (0..level_nine).map(|index| format!("n{index}")).collect(),
+        );
+        tree.insert("b".to_string(), vec!["x".to_string()]);
+        tree
+    }
+
+    /// Upstream `GLOBSTAR_MAX_DEPTH` and `GLOB_DIR_BUDGET`: a walk lists
+    /// folders at most eight levels below its literal prefix, and only a
+    /// folder it lists takes the load's budget. The ten folders nine levels
+    /// below `a`, which `a/**` matches but never lists, leave room for `b`,
+    /// so `b/*` still finds `b/x`, whatever order the listings give.
+    #[test]
+    fn folders_a_walk_never_lists_leave_the_budget_to_a_later_glob() {
+        let tree = level_nine_tree(10);
+        let patterns = ["a/**".to_string(), "b/*".to_string()];
+        for reversed in [false, true] {
+            let mut walk = GlobWalk::new(tree_lister(&tree, reversed));
+            let members = members_of_globs(&mut walk, &patterns, |dir| {
+                (dir == "b/x").then(|| "@acme/bx".to_string())
+            });
+            assert_eq!(
+                members.get("@acme/bx").map(String::as_str),
+                Some("b/x"),
+                "listings reversed: {reversed}"
+            );
+            assert!(!walk.truncated, "listings reversed: {reversed}");
+        }
+    }
+
+    /// A walk whose last level holds members finds them all, and has
+    /// stopped at no budget: it took a share of the budget only for the
+    /// 9,995 folders it listed.
+    #[test]
+    fn a_walk_that_finds_its_last_levels_members_stops_at_no_budget() {
+        let tree = level_nine_tree(10);
+        let mut walk = GlobWalk::new(tree_lister(&tree, false));
+        let members = members_of_globs(&mut walk, &["a/**".to_string()], |dir| {
+            dir.rsplit('/')
+                .next()
+                .filter(|name| name.starts_with('n'))
+                .map(str::to_string)
+        });
+        assert_eq!(members.len(), 10, "{members:?}");
+        assert_eq!(
+            (walk.listed.len(), walk.admitted.len()),
+            (9_995, 9_995),
+            "folders listed, and folders taken from the budget"
+        );
+        assert!(!walk.truncated);
+    }
 }
