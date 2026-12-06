@@ -29,6 +29,31 @@ use crate::{IndexPaths, config::Config};
 /// changes, the other changes with it.
 const MAX_BRACE_DEPTH: usize = 200;
 
+/// How long a rule may be, in bytes once normalized, for it to be handed to
+/// globset. A longer rule is skipped whole, with the warning a rule that does
+/// not parse gets, before its braces are counted. Each glob of a rule is
+/// compiled into a set of its own, and a set matches a literal path followed
+/// by `/**`, or `**/` followed by a literal path with a `/` in it, with an
+/// Aho-Corasick automaton of the literal. For a set of one glob that automaton
+/// is a DFA with a state per byte of the literal and, in every state, a
+/// transition of four bytes for each class of bytes the literal tells apart,
+/// rounded up to a power of two: up to 1 KiB per byte of a literal of varied
+/// characters, with no limit of its own. A rule a few MiB long took GBs to
+/// load; one of this length takes at most about 4 MiB.
+const MAX_RULE_LEN: usize = 4096;
+
+/// How long, in bytes once normalized, the rules one load keeps may be in
+/// total, the `codegraph.json` rules first and then the `config.toml` ones.
+/// The rule that would take them past it is skipped, and so is every rule
+/// after it, with one warning for them all, so what a load keeps depends only
+/// on the order of its rules. A rule builds at most one such automaton, and
+/// the rules are loaded again for every `codegraph search` and every MCP tool
+/// call: one load holds at most about 64 MiB of them.
+const MAX_RULES_LEN: usize = 65_536;
+
+/// How many characters of a rule too long to keep its warning quotes.
+const QUOTED_CHARS: usize = 80;
+
 /// Ordered, immutable last-match-wins matcher for project-relative paths.
 #[derive(Debug, Clone, Default)]
 pub struct DeprioritizeMatcher {
@@ -54,13 +79,38 @@ impl DeprioritizeMatcher {
         Self::from_patterns(patterns)
     }
 
-    /// Compile an ordered rule stream. Blank or invalid rules are ignored.
+    /// Compile an ordered rule stream. Blank or invalid rules are ignored, and
+    /// so is every rule from the first that would take the rules kept past
+    /// [`MAX_RULES_LEN`] bytes in total.
     #[must_use]
     pub fn from_patterns(patterns: impl IntoIterator<Item = String>) -> Self {
-        let rules = patterns
-            .into_iter()
-            .filter_map(|pattern| compile_rule(&pattern))
-            .collect();
+        let mut rules = Vec::new();
+        let mut kept_len = 0;
+        // The rules left out for the total: the first that would pass it and
+        // every rule after it.
+        let mut over_total = 0usize;
+        for pattern in patterns {
+            if over_total > 0 {
+                over_total += 1;
+                continue;
+            }
+            match compile_rule(&pattern, &mut kept_len) {
+                Ok(Some(rule)) => rules.push(rule),
+                Ok(None) => {}
+                Err(OverTotal) => over_total = 1,
+            }
+        }
+        if over_total > 0 {
+            let error = format!(
+                "deprioritize rules longer than {MAX_RULES_LEN} bytes in total; \
+                 {over_total} more rules skipped"
+            );
+            tracing::warn!(
+                target: "codegraph_core::deprioritize",
+                %error,
+                "ignoring invalid deprioritize glob"
+            );
+        }
         Self { rules }
     }
 
@@ -133,22 +183,44 @@ fn load_json_patterns(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn compile_rule(raw: &str) -> Option<Rule> {
+/// A rule that would take the rules one load keeps past [`MAX_RULES_LEN`]
+/// bytes in total.
+struct OverTotal;
+
+/// Compile one rule. `kept_len` is how many bytes the rules kept before it
+/// take, and grows by this rule's when it is kept.
+fn compile_rule(raw: &str, kept_len: &mut usize) -> Result<Option<Rule>, OverTotal> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
     let (deprioritize, body) = match trimmed.strip_prefix('!') {
         Some(body) => (false, body.trim()),
         None => (true, trimmed),
     };
     if body.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let normalized = normalize_pattern(body);
     if normalized.is_empty() {
-        return None;
+        return Ok(None);
+    }
+    if normalized.len() > MAX_RULE_LEN {
+        let error = format!(
+            "rule longer than {MAX_RULE_LEN} bytes ({} bytes)",
+            normalized.len()
+        );
+        tracing::warn!(
+            target: "codegraph_core::deprioritize",
+            pattern = %quote_start(raw),
+            %error,
+            "ignoring invalid deprioritize glob"
+        );
+        return Ok(None);
+    }
+    if *kept_len + normalized.len() > MAX_RULES_LEN {
+        return Err(OverTotal);
     }
     // The globs derived below add no braces, so one count covers them all.
     if brace_depth(&normalized) > MAX_BRACE_DEPTH {
@@ -159,7 +231,7 @@ fn compile_rule(raw: &str) -> Option<Rule> {
             %error,
             "ignoring invalid deprioritize glob"
         );
-        return None;
+        return Ok(None);
     }
     let mut globs = vec![normalized.clone()];
 
@@ -196,10 +268,23 @@ fn compile_rule(raw: &str) -> Option<Rule> {
             }
         }
     }
-    (!matchers.is_empty()).then_some(Rule {
+    if matchers.is_empty() {
+        return Ok(None);
+    }
+    *kept_len += normalized.len();
+    Ok(Some(Rule {
         matchers,
         deprioritize,
-    })
+    }))
+}
+
+/// The first [`QUOTED_CHARS`] characters of `rule`, with `…` after them when
+/// it has more.
+fn quote_start(rule: &str) -> String {
+    match rule.char_indices().nth(QUOTED_CHARS) {
+        Some((end, _)) => format!("{}…", &rule[..end]),
+        None => rule.to_owned(),
+    }
 }
 
 fn normalize_pattern(pattern: &str) -> String {
