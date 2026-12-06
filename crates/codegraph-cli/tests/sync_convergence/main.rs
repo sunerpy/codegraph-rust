@@ -982,6 +982,44 @@ fn run_case(name: &str, case: &Case) {
     );
 }
 
+/// The metadata rows [`run_case`] compares beside the canonical rows, by key
+/// prefix: what a case that runs its own flow compares too.
+const METADATA_PREFIXES: &[&str] = &[
+    "js_module_surface",
+    "cpp_type_surface",
+    "cpp_namespace_surface",
+    "java_type_heads",
+    "kotlin_surface",
+    "scala_surface",
+    "csharp_surface",
+    "member_surface",
+    "ruby_heads",
+    "cfml_heads",
+    "solidity_heads",
+    "swift_heads",
+    "objc_heads",
+    "go_heads",
+    "php_heads",
+    "lua_module",
+    "dart_heads",
+    "dart_library",
+    "shopify_themes",
+    "class_heads",
+    "control_inputs",
+    "frameworks_",
+    "dart_pubspec",
+    "synthesis_unindexed_inputs",
+    "synthesis_pass",
+    "play_routes",
+    "laravel_routes",
+    "drupal_refs",
+    "vapor_routes",
+    "rust_crate_roots",
+    "rn_bridge",
+    "binding_facts",
+    "lua_loaders",
+];
+
 /// The `prefix` rows of `db`, a control-input row's keys outside the project
 /// (absolute paths) dropped.
 fn comparable_rows(db: &Path, prefix: &str) -> Vec<(String, String)> {
