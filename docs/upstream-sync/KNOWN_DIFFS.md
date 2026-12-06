@@ -1016,7 +1016,7 @@ to match.
   globs walk them, only the folders a walk lists counted, and one budget of
   200,000 matching steps, a step being one glob matching one folder's name;
   past either, the walks stop where they are, as a single glob's does at its
-  folder budget, and the sync's read of the workspace logs one warning. colby
+  folder budget, and the process warns once for each project. colby
   gives each glob its own budget of 10,000 folders, lists a folder for each
   glob that reaches it and bounds no glob's matching, so a root manifest that
   repeats `**`, or lists many globs over the same folders, multiplies what one

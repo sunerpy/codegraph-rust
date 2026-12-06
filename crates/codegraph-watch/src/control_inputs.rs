@@ -319,6 +319,19 @@ fn record_contained(out: &mut Digests, project_root: &Path, relative: String) {
     }
 }
 
+/// The projects this process warned that their workspace globs stopped at
+/// their budget.
+static BUDGET_WARNED: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Whether this process has yet to warn that the workspace globs of the
+/// project at `project_root` stopped at their budget; true once a project.
+fn first_budget_warning(project_root: &Path) -> bool {
+    BUDGET_WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(project_root.to_path_buf())
+}
+
 /// A listing's digest: the names, one per line; `None` for no directory.
 fn listing_digest(dir: &Path, names: &[String]) -> Option<String> {
     dir.is_dir().then(|| hash_content(&names.join("\n")))
@@ -350,14 +363,21 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // each manifest they find no file at only has the kind read
             // again: it moves the kind when it moves the members.
             let workspace = codegraph_resolve::workspace_packages::read_workspace(&root);
-            // Once a load: the resolver's own loads have no logger.
+            // The resolver's own loads have no logger. A process warns once a
+            // project; a daemon reads the kind again on every sync.
             if workspace.truncated {
-                tracing::warn!(
-                    folders = codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET,
-                    steps = codegraph_resolve::workspace_packages::GLOB_STEP_BUDGET,
-                    "the workspace globs stopped at their budget of folders listed or names \
-                     matched: a member past it is not found"
-                );
+                if first_budget_warning(project_root) {
+                    tracing::warn!(
+                        folders = codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET,
+                        steps = codegraph_resolve::workspace_packages::GLOB_STEP_BUDGET,
+                        "the workspace globs stopped at their budget of folders listed or \
+                         names matched: a member past it is not found"
+                    );
+                } else {
+                    tracing::debug!(
+                        "the workspace globs stopped at their budget again; warned once already"
+                    );
+                }
             }
             let trigger = || Some(TRIGGER.to_string());
             let member_manifests: BTreeSet<String> = workspace

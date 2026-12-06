@@ -384,8 +384,10 @@ writes out is entered whatever its name. One load reads each entry once, by its
 normalized text, lists each folder once, however many globs reach it, and reads
 each folder's manifest once; its globs together list at most 10,000 folders,
 none more than eight levels below its glob's literal prefix, and match folder
-names at most 200,000 times, and an index or a sync whose control-input read of
-the workspace stops at either budget logs one warning.
+names at most 200,000 times. When an index's or a sync's control-input read of
+the workspace stops at either budget, the process logs a warning, once for each
+project, and each later read that stops logs it at debug level (a daemon reads
+the workspace again on every sync).
 What a negated glob (`!**/example`) matches is no member. An entry is read with `\` as `/` and
 normalized lexically (`lexical_relative`): one that could leave the root
 (`../x`, `../*`, `packages/../../x`, an absolute, drive or UNC path) names no
