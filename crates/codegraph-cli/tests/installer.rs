@@ -3449,6 +3449,128 @@ fn a_global_file_that_leads_to_a_socket_is_still_read_as_it_was() {
     assert_eq!(link_text(&agents_md), Some(text), "{out}");
 }
 
+// `skill status --local` read a project's skill files wherever their links
+// led: it blocked on a FIFO, and it read a file outside the project and
+// called it a locally modified skill. It reads them only where a local
+// install would, and a skill file it leaves unread gets a line that says why,
+// with install's note.
+
+/// Whether `out` has `skill status`'s line for `name` that leaves `file`
+/// unread, with a note that it leads through a link to something that says
+/// `why`.
+#[cfg(unix)]
+fn status_left_unread(out: &str, name: &str, file: &Path, why: &str) -> bool {
+    out.lines().any(|line| {
+        line.starts_with(&format!(
+            "{name}: left unread — {} leads through a link to ",
+            file.display()
+        )) && line.contains(why)
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_status_reads_a_project_skill_file_only_where_a_local_install_would() {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let skill_dir = native(".agents/skills/codegraph");
+    let mut failures = Vec::new();
+    // The skill's file that is a link, whether it leads to a file outside the
+    // project rather than to a FIFO in it, and what its note says.
+    for (file, out_of_project, why) in [
+        ("SKILL.md", false, "not a regular file"),
+        ("SKILL.md", true, "outside the project"),
+        (".codegraph-skill.json", false, "not a regular file"),
+    ] {
+        let fx = Fixture::new("skill-status-left-unread");
+        let fifo = fx.project.join("pipe");
+        make_fifo(&fifo);
+        // Detecting the agents, with no `--target`, reads opencode's config.
+        let opencode_json = fx.project.join("opencode.json");
+        fx.link(&opencode_json, Path::new("pipe"));
+        let notes = fx.root.join("outside").join("notes.md");
+        fs::create_dir_all(notes.parent().unwrap()).unwrap();
+        fs::write(&notes, "# notes, not the skill\n").unwrap();
+        let link = fx.project.join(&skill_dir).join(file);
+        let leads_to = if out_of_project {
+            notes.clone()
+        } else {
+            native("../../../pipe")
+        };
+        let text = fx.link(&link, &leads_to);
+        let shown = fx.cwd().join(&skill_dir).join(file);
+
+        for args in [
+            &["skill", "status", "--target=codex", "--local"][..],
+            &["skill", "status", "--local"],
+        ] {
+            let context = format!("{file} -> {}, {args:?}", leads_to.display());
+            let (output, killed) = fx.output_within(args);
+            let out = all_output(&output);
+            if killed {
+                failures.push(format!(
+                    "{context}: still running after {READ_LIMIT:?}: {out}"
+                ));
+                continue;
+            }
+            if !output.status.success() {
+                failures.push(format!("{context}: exit {:?}: {out}", output.status.code()));
+            }
+            if args.contains(&"--target=codex") {
+                if !status_left_unread(&out, "Codex CLI", &shown, why) {
+                    failures.push(format!("{context}: no line that leaves it unread: {out}"));
+                }
+                if out.contains("locally modified") || out.contains("not installed") {
+                    failures.push(format!("{context}: a status from its content: {out}"));
+                }
+            }
+        }
+        assert_eq!(link_text(&link), Some(text), "{file}");
+        assert!(
+            fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
+            "{file}"
+        );
+        assert_eq!(read(&notes), "# notes, not the skill\n", "{file}");
+    }
+
+    // A global skill file is still read wherever its link leads.
+    let fx = Fixture::new("skill-status-global-link");
+    let notes = fx.dotfile("notes.md", Some("# notes, not the skill\n"));
+    fx.link(&fx.home.join(&skill_dir).join("SKILL.md"), &notes);
+    let (output, killed) = fx.output_within(&["skill", "status", "--target=codex"]);
+    let out = all_output(&output);
+    if killed || !output.status.success() || !out.contains("Codex CLI: locally modified (") {
+        failures.push(format!(
+            "global, killed {killed}, {:?}: {out}",
+            output.status
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn skill_status_leaves_a_project_skill_file_that_links_to_dev_zero_unread() {
+    let fx = Fixture::new("skill-status-dev-zero");
+    let skill = fx.project.join(native(".agents/skills/codegraph/SKILL.md"));
+    let text = fx.link(&skill, Path::new("/dev/zero"));
+    let shown = fx.cwd().join(native(".agents/skills/codegraph/SKILL.md"));
+
+    let (output, killed) = fx.output_within(&["skill", "status", "--target=codex", "--local"]);
+    let out = all_output(&output);
+    assert!(
+        !killed,
+        "still running after {READ_LIMIT:?}, reading /dev/zero: {out}"
+    );
+    assert!(output.status.success(), "{out}");
+    assert!(
+        status_left_unread(&out, "Codex CLI", &shown, "/dev/zero, outside the project"),
+        "{out}"
+    );
+    assert!(!out.contains("not installed"), "{out}");
+    assert_eq!(link_text(&skill), Some(text), "{out}");
+}
+
 // ===================== A write whose file is a folder makes nothing ==========
 //
 // A write makes a temporary file beside the file it replaces and renames it
