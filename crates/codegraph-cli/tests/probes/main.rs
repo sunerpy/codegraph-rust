@@ -17109,10 +17109,10 @@ mod dart_chains {
     /// class is a member of it first; a closure's untyped parameter hides a
     /// field of its name. And the reading of a reference placed where its
     /// chain starts: a receiver-less call of the name inside the chain's
-    /// arguments is that call's own; an arrow this grammar ended in front of
-    /// a call (`() => a ?? b.load()`, recorded by the bare name where the
-    /// arrow's tail starts) is a chain link written after `b.`, which links
-    /// nothing rather than a namesake.
+    /// arguments is that call's own. An arrow tree-sitter-dart 0.2.0 ended in
+    /// front of a call (`() => a ?? b.load()`) linked nothing; 0.3.0 ends it
+    /// after the call, a call on the parameter `b`, which links its type's
+    /// method.
     #[test]
     fn keep_rust_dart_chain_typing_reads_the_evidence_upstream_reads() {
         let project = Project::new()
@@ -17270,7 +17270,13 @@ mod dart_chains {
             ],
             "{report}"
         );
-        assert_eq!(use_from("misparsedArrow"), Vec::<String>::new(), "{report}");
+        // tree-sitter-dart 0.3.0 ends the arrow after the call, so `b.load()`
+        // is a call on the parameter `b`.
+        assert_eq!(
+            use_from("misparsedArrow"),
+            ["misparsedArrow -> Repo::load"],
+            "{report}"
+        );
         assert_eq!(
             from("lib/types.dart", "viaClosure"),
             ["viaClosure -> A::next"],

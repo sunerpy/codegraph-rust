@@ -1,8 +1,8 @@
 //! A Dart member keeps its dartdoc and annotations (upstream #2382 and
 //! #2387). tree-sitter-dart wraps every class, mixin and extension member in a
-//! `class_member`, a member with no body also in the `declaration` it opens,
-//! and an `external` function in an `external_function_declaration`. The
-//! member's annotations sit inside that wrapper or open the member's own
+//! `member_declaration`, a member with no body also in the `declaration` it
+//! opens, and an `external` function in an `external_function_declaration`.
+//! The member's annotations sit inside that wrapper or open the member's own
 //! node, so the dartdoc written above them is the outermost wrapper's previous
 //! sibling. A comment between the annotations and the member joins it.
 //!

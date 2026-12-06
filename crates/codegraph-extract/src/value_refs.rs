@@ -201,7 +201,7 @@ impl<'tree> ValueRefs<'tree> {
                 // a local.
                 "static_final_declaration"
                 | "initialized_identifier"
-                | "initialized_variable_definition" => bump(
+                | "initialized_variable_declaration" => bump(
                     node.named_children(&mut node.walk())
                         .find(|child| child.kind() == "identifier"),
                 ),

@@ -312,7 +312,7 @@ const DART_SPEC: FnRefSpec = FnRefSpec {
     dispatch: &[
         ("arguments", CaptureMode::Args, None),
         ("assignment_expression", CaptureMode::Rhs, Some("right")),
-        ("pair", CaptureMode::Value, Some("value")),
+        ("map_element", CaptureMode::Value, Some("value")),
         ("list_literal", CaptureMode::List, None),
         ("static_final_declaration", CaptureMode::VarInit, None),
     ],

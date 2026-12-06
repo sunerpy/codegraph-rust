@@ -5699,14 +5699,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// at (upstream `isDartTypeName`): Dart writes types UpperCamel (`_Private`
     /// and `$Generated` too), so a lowercase one is a built-in (`num`,
     /// `dynamic`). Two more are no type of their own: the import prefix of
-    /// `p.Foo`, and the class a `new` / `const` constructor call names, which
-    /// the call links (in this grammar, the first `type` of the call).
+    /// `p.Foo`, and the class a constructor call names, which the call links
+    /// (in this grammar, the first `type` of a `new` / `const` call, and the
+    /// `type`s of a named constructor's `constructor_invocation`).
     fn is_dart_type_name(&self, node: SyntaxNode<'tree>) -> bool {
         let text = node_text(node, self.source);
         if !crate::lang::dart_writes_a_type(&text) || is_builtin_type(&text) {
             return false;
         }
         if node.next_sibling().is_some_and(|next| next.kind() == ".") {
+            return false;
+        }
+        if crate::lang::is_dart_invoked_named_constructor_type(node) {
             return false;
         }
         let Some(ty) = node.parent().filter(|parent| parent.kind() == "type") else {
@@ -5742,7 +5746,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// #2338 `dartMemberRead`). Reading a getter runs it, so the resolver links
     /// the read to a getter, as a call, and to nothing else. The receiver must
     /// be a plain name, the one shape whose type the resolver can look up
-    /// (past an arrow this grammar ended in front of it, [`crate::lang::dart_arrow_tail`]);
+    /// (past an arrow the grammar ended in front of it, [`crate::lang::dart_arrow_tail`]);
     /// a member that is called (`x.grow()`) is the call's, and an assignment's
     /// target is no `member_expression` here.
     fn extract_dart_member_read(&mut self, node: SyntaxNode<'tree>, owner_id: &str) {
@@ -6764,9 +6768,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         // #2375 — a Dart generic call `ref.read<Repo>(p)` wraps its callee in
         // an `instantiation_expression`; the type arguments are no part of
         // the name it calls.
-        // KEEP-RUST: an arrow this grammar ended in front of the call
-        // (`(ref) => createDio()`, read as a call of `(ref) => createDio`)
-        // calls what its body ends with ([`crate::lang::dart_arrow_tail`]).
+        // KEEP-RUST: an arrow the grammar ended in front of the call
+        // (tree-sitter-dart 0.2.0 read `(ref) => createDio()` as a call of
+        // `(ref) => createDio`) calls what its body ends with
+        // ([`crate::lang::dart_arrow_tail`]).
         let func = func.map(|func| {
             let mut func = func;
             while self.spec.language() == Language::Dart {
@@ -7841,7 +7846,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         if self.is_callee_of_call(callee) {
             return;
         }
-        // Past an arrow this grammar ended in front of the access (upstream
+        // Past an arrow the grammar ended in front of the access (upstream
         // #2375 `dartReceiverOf`).
         let Some(receiver) = child_by_field(node, "object").map(crate::lang::dart_arrow_tail)
         else {
@@ -8577,8 +8582,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
         }
         // #2382 — a Dart member's annotations are written inside the wrappers
-        // around it (its `class_member`, a bodiless member's `declaration`),
-        // before it.
+        // around it (its `member_declaration`, a bodiless member's
+        // `declaration`), before it.
         if self.spec.language() == Language::Dart {
             let wrappers = crate::lang::dart_member_wrappers(decl_node);
             if !wrappers.is_empty() {
@@ -8631,10 +8636,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 break;
             }
             // KEEP-RUST: this grammar writes a dotted Dart annotation's name
-            // as a `qualified` node (`@meta.immutable`, `@Riverpod.scoped`,
+            // as a `qualified_name` node (`@meta.immutable`, `@Riverpod.scoped`,
             // `@p.Foo.named(…)`), which is recorded by its last name, as
             // upstream records it (#2390).
-            if child.kind() == "qualified" && self.spec.language() == Language::Dart {
+            if child.kind() == "qualified_name" && self.spec.language() == Language::Dart {
                 target = Some(child);
                 break;
             }
