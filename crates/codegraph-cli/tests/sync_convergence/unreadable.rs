@@ -27,9 +27,7 @@
 //! change makes extract every stored file again, and, on Linux, a live
 //! watcher's. Only where a directory cannot be listed, so that no scan can
 //! complete, does a sync tell a link by the record of the links the last full
-//! build followed. One known gap is an ignored case: when that
-//! framework-change pass removes the only file of a directory, the
-//! `control_inputs` rows still list the directory's control files.
+//! build followed.
 //!
 //! Each case changes the permissions of an indexed tree, brings a `cli` tree
 //! (`codegraph sync`) and a `watch` tree (`codegraph_watch::sync_changed_paths`
@@ -57,7 +55,7 @@ use codegraph_watch::{PendingChanges, PendingSource};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use super::{comparable_rows, readable_difference};
+use super::{METADATA_PREFIXES, comparable_rows, readable_difference};
 use crate::support::{self, Graph};
 
 /// A module whose function the other file calls.
@@ -76,44 +74,6 @@ const SMALL_TS: &str = "export function small(): number {\n  return 1;\n}\n";
 
 /// The `errors` of the row a denied read leaves.
 const DENIED: &str = "read failed: PermissionDenied";
-
-/// The metadata rows [`run_case`](super::run_case) compares beside the
-/// canonical rows, by key prefix.
-const METADATA_PREFIXES: &[&str] = &[
-    "js_module_surface",
-    "cpp_type_surface",
-    "cpp_namespace_surface",
-    "java_type_heads",
-    "kotlin_surface",
-    "scala_surface",
-    "csharp_surface",
-    "member_surface",
-    "ruby_heads",
-    "cfml_heads",
-    "solidity_heads",
-    "swift_heads",
-    "objc_heads",
-    "go_heads",
-    "php_heads",
-    "lua_module",
-    "dart_heads",
-    "dart_library",
-    "shopify_themes",
-    "class_heads",
-    "control_inputs",
-    "frameworks_",
-    "dart_pubspec",
-    "synthesis_unindexed_inputs",
-    "synthesis_pass",
-    "play_routes",
-    "laravel_routes",
-    "drupal_refs",
-    "vapor_routes",
-    "rust_crate_roots",
-    "rn_bridge",
-    "binding_facts",
-    "lua_loaders",
-];
 
 /// Repository-locating variables git exports to its hooks: a test repository
 /// must not inherit the one a pre-push hook runs in.
@@ -1182,9 +1142,6 @@ fn a_file_behind_a_directory_link_whose_target_cannot_be_looked_up_leaves() {
 }
 
 #[test]
-#[ignore = "unscheduled: when the framework-change loop removes the only file of src/lib, the \
-            sync writes the control_inputs rows it computed before the loop, which still list \
-            the control files of src/lib"]
 fn a_file_behind_a_directory_link_whose_target_cannot_be_looked_up_leaves_on_a_framework_change() {
     link_cannot_be_followed(
         "a_file_behind_a_directory_link_whose_target_cannot_be_looked_up_leaves_on_a_framework_change",
@@ -1759,9 +1716,6 @@ fn a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_when_handed
 }
 
 #[test]
-#[ignore = "unscheduled: when the framework-change loop removes the only file of src/lib, the \
-            sync writes the control_inputs rows it computed before the loop, which still list \
-            the control files of src/lib"]
 fn a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_on_a_framework_change() {
     recorded_directory_link_replaced_by_a_file(
         "a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_on_a_framework_change",
