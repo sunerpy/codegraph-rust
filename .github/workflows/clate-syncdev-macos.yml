@@ -1,0 +1,867 @@
+name: PR-SYNCDEV macOS check
+
+# A throwaway verification, never merged. The pushed head is PR #411's head
+# (PR-SYNCDEV, fix/sync-framework-change-deleted-file) plus one commit that
+# adds only this workflow. CI's macOS job does not run sync_convergence, so
+# three jobs run it once on macOS-15 with the default TMPDIR (under /var, its
+# real path under /private/var): on the base, on the commit that only adds
+# and un-ignores the tests (before the fix), and on the head. The jobs have
+# the same steps; the job's ROLE and TARGET pick the commit. The verdict
+# fails when the head fails any test, when one of the seven tests the red
+# commit adds or un-ignores does not fail there, when the red commit fails
+# another test the base does not, or when a run's counts do not add up.
+on:
+  push:
+    branches: ["perf/clate-syncdev-mac-1"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clate-syncdev-macos
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: "1"
+  # PR #411's head, its base, and the commit that only adds and un-ignores
+  # the tests (the fix is the next commit, c1d3f634).
+  PR_HEAD: 2bde57076a71dcc814f0359c14baaf9c772786a3
+  PR_BASE: ea8e4944f7062668fa53f52518a073ba83ddcf73
+  PR_RED: 3519d4d64bf0500ef225d9c7d0d67ab7b07b9178
+  # The five tests the red commit adds and the two it un-ignores, from
+  # git diff PR_BASE PR_RED -- crates/codegraph-cli/tests/sync_convergence/.
+  SEVEN: >-
+    cases::a_file_gone_before_a_framework_change_leaves_no_control_input
+    cases::a_manifest_left_beside_a_gone_file_no_longer_names_a_framework
+    cases::a_lua_file_gone_before_every_lua_file_is_extracted_again_leaves_no_control_input
+    cases::a_framework_that_leaves_with_a_gone_lua_file_has_every_file_judged_first
+    cases::a_dart_file_gone_before_a_framework_change_leaves_no_pubspec_row
+    unreadable::a_file_behind_a_directory_link_whose_target_cannot_be_looked_up_leaves_on_a_framework_change
+    unreadable::a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_on_a_framework_change
+
+jobs:
+  base:
+    name: Base ea8e4944 sync_convergence on macOS-15
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      ROLE: base
+      TARGET: ea8e4944f7062668fa53f52518a073ba83ddcf73
+    outputs:
+      list: ${{ steps.record.outputs.list }}
+      run: ${{ steps.record.outputs.run }}
+      failing: ${{ steps.record.outputs.failing }}
+      seven: ${{ steps.record.outputs.seven }}
+      facts: ${{ steps.record.outputs.facts }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: The head is PR-SYNCDEV's head plus this workflow only
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          {
+            echo "role=$ROLE target=$TARGET"
+            echo "HEAD=$(git rev-parse HEAD) parent=$(git rev-parse HEAD~1)"
+            git log --oneline -2
+          } | tee "$out/head.txt"
+          test "$(git rev-parse HEAD~1)" = "$PR_HEAD"
+          # One parent, and the only change is this file, added.
+          test "$(git rev-list --parents -n 1 HEAD | wc -w | tr -d ' ')" = 2
+          git diff --name-status HEAD~1 HEAD | tee "$out/head-files.txt"
+          test "$(git diff --name-status HEAD~1 HEAD)" = "$(printf 'A\t.github/workflows/clate-syncdev-macos.yml')"
+          echo "head check passed" | tee -a "$out/head.txt"
+
+      - name: Check out the commit under test
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          git cat-file -e "${TARGET}^{commit}"
+          # The base and the red commit are on the way to the head.
+          git merge-base --is-ancestor "$PR_BASE" "$PR_RED"
+          git merge-base --is-ancestor "$PR_RED" "$PR_HEAD"
+          git merge-base --is-ancestor "$TARGET" "$PR_HEAD"
+          git checkout --quiet --detach "$TARGET"
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test -z "$(git status --porcelain)"
+          git log -1 --format='checked out %H %s' | tee -a "$out/head.txt"
+          # The red commit changes only the sync_convergence test files, and
+          # the head has the same tests as the red commit.
+          {
+            echo "base..red:"
+            git diff --name-status "$PR_BASE" "$PR_RED"
+            echo "red..head:"
+            git diff --name-status "$PR_RED" "$PR_HEAD"
+          } | tee "$out/red-commit.txt"
+          others=$(git diff --name-only "$PR_BASE" "$PR_RED" -- . ':(exclude)crates/codegraph-cli/tests/sync_convergence/')
+          test -z "$others"
+          git diff --quiet "$PR_RED" "$PR_HEAD" -- crates/codegraph-cli/tests/
+          echo "tests tree at the target: $(git rev-parse "$TARGET:crates/codegraph-cli/tests")" | tee -a "$out/red-commit.txt"
+          echo "commit check passed" | tee -a "$out/red-commit.txt"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: 1.98.0
+
+      - name: Cache Rust inputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: cargo-home-${{ runner.os }}-${{ runner.arch }}
+          cache-targets: false
+          save-if: false
+
+      - name: Record the runner and the temporary folder
+        run: |
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          probe="$(mktemp -d)"
+          {
+            sw_vers
+            echo "image=${ImageOS:-unset} ${ImageVersion:-unset}"
+            echo "arch=$(uname -m) cpus=$(sysctl -n hw.ncpu) memsize=$(sysctl -n hw.memsize)"
+            echo "user=$(id -un) uid=$(id -u)"
+            echo "TMPDIR=${TMPDIR:-unset} real=$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+            echo "mktemp -d=$probe real=$(cd "$probe" && pwd -P)"
+            echo "RUNNER_TEMP=$RUNNER_TEMP"
+            echo "bash=$BASH_VERSION"
+            echo "open files limit=$(ulimit -n)"
+            rustc -V
+            cargo -V
+            df -h "$GITHUB_WORKSPACE" | tail -n 1
+          } | tee "$out/runner.txt"
+          rmdir "$probe"
+          exit 0
+
+      - name: Build and list sync_convergence
+        timeout-minutes: 50
+        run: |
+          # GitHub runs bash with -e; a failing command must not end the step.
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          reg="$RUNNER_TEMP/mcp-registry"
+          mkdir -p "$reg"
+          export CODEGRAPH_MCP_REGISTRY_DIR="$reg"
+          printf '%s\n' "$SEVEN" | tr ' ' '\n' | sed '/^$/d' > "$out/seven-names.txt"
+          start=$SECONDS
+          # The list builds the test target; the run then only runs it.
+          cargo test --locked -p codegraph-rs --test sync_convergence --no-fail-fast -- --list > "$out/list.txt" 2> "$out/list.err"
+          lrc=$?
+          lsec=$((SECONDS - start))
+          listed=$(grep -cE ': test$' "$out/list.txt")
+          sum=$(awk '/^[0-9]+ tests?, [0-9]+ benchmarks?$/ {s += $1} END {print s + 0}' "$out/list.txt")
+          # The ignored tests alone.
+          cargo test --locked -p codegraph-rs --test sync_convergence --no-fail-fast -- --list --ignored > "$out/list-ignored.txt" 2> "$out/list-ignored.err"
+          irc=$?
+          ignored_listed=$(grep -cE ': test$' "$out/list-ignored.txt")
+          compiling=$(grep -cE '^ *Compiling ' "$out/list.err")
+          warnings=$(grep -cE '^warning' "$out/list.err")
+          echo "list exit=$lrc listed=$listed summary_sum=$sum ignored_listed=$ignored_listed ignored_list_exit=$irc compiling=$compiling warnings=$warnings seconds=$lsec" | tee "$out/list-record.txt"
+          exit 0
+
+      - name: Run sync_convergence
+        timeout-minutes: 60
+        run: |
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          reg="$RUNNER_TEMP/mcp-registry"
+          mkdir -p "$reg"
+          export CODEGRAPH_MCP_REGISTRY_DIR="$reg"
+          before=$(find "$reg" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
+          printf '%s\n' "$SEVEN" | tr ' ' '\n' | sed '/^$/d' > "$out/seven-names.txt"
+          start=$SECONDS
+          # The default TMPDIR (/var/folders/..., real path under /private/var).
+          cargo test --locked -p codegraph-rs --test sync_convergence --no-fail-fast > "$out/run.log" 2>&1
+          rc=$?
+          sec=$((SECONDS - start))
+          after=$(find "$reg" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
+          counts=$(awk '/^test result:/ {p += $4; f += $6; i += $8; n++} END {printf "passed=%d failed=%d ignored=%d results=%d", p, f, i, n}' "$out/run.log")
+          finished=$(sed -n -E 's/^test result: .* finished in ([0-9.]+)s$/\1/p' "$out/run.log" | head -n 1)
+          grep -E '^test .* \.\.\. FAILED$' "$out/run.log" \
+            | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' | LC_ALL=C sort -u > "$out/failing.txt"
+          failed_lines=$(grep -cE '^test .* \.\.\. FAILED$' "$out/run.log")
+          failing=$(wc -l < "$out/failing.txt" | tr -d ' ')
+          compiling=$(grep -cE '^ *Compiling ' "$out/run.log")
+          slow=$(grep -c 'has been running for over 60 seconds' "$out/run.log")
+          grep -E '^test result:' "$out/run.log" > "$out/results.txt"
+          echo "run exit=$rc $counts finished_in=${finished:-none} failing=$failing failed_lines=$failed_lines compiling=$compiling slow_warnings=$slow registry_before=$before registry_after=$after seconds=$sec" | tee "$out/run-record.txt"
+          cat "$out/failing.txt"
+          # The seven tests: whether each is listed and ignored, its result
+          # and, for a failure, where it panicked and the headers of the
+          # differences it printed (its stdout's "=== " lines but the last).
+          : > "$out/seven.tsv"
+          while read -r t; do
+            r=missing
+            if grep -qxF "test $t ... ok" "$out/run.log"; then r=ok; fi
+            if grep -qxF "test $t ... FAILED" "$out/run.log"; then r=FAILED; fi
+            if grep -qE "^test $t \.\.\. ignored(, .*)?$" "$out/run.log"; then r=ignored; fi
+            l=no
+            if grep -qxF "$t: test" "$out/list.txt"; then l=yes; fi
+            ig=no
+            if grep -qxF "$t: test" "$out/list-ignored.txt"; then ig=yes; fi
+            panic=$(awk -v t="$t" '
+              $0 == "---- " t " stdout ----" { on = 1; next }
+              on && /^(---- .* stdout ----|failures:)$/ { exit }
+              on && index($0, "panicked at ") > 0 { s = substr($0, index($0, "panicked at ") + 12); sub(/:$/, "", s); print s; exit }
+            ' "$out/run.log")
+            reasons=$(awk -v t="$t" '
+              $0 == "---- " t " stdout ----" { on = 1; next }
+              on && /^(---- .* stdout ----|failures:)$/ { on = 0 }
+              on && /^=== / && $0 != "=== fresh index" { s = $0; sub(/^=== /, "", s); acc = acc (acc == "" ? "" : "; ") s }
+              END { print acc }
+            ' "$out/run.log")
+            printf '%s\t%s\tlisted=%s\tignored_listed=%s\tpanic=%s\treasons=%s\n' "$t" "$r" "$l" "$ig" "${panic:-none}" "${reasons:-none}" >> "$out/seven.tsv"
+          done < "$out/seven-names.txt"
+          cat "$out/seven.tsv"
+          # Each failing test's own output, which the harness prints only on
+          # a failure.
+          sed -n '/^failures:$/,/^test result:/p' "$out/run.log" > "$out/failures.txt"
+          exit 0
+
+      - name: Record the results for the verdict
+        id: record
+        if: always()
+        run: |
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          cat "$out/head.txt" "$out/red-commit.txt" "$out/runner.txt" > "$out/facts.txt" 2> /dev/null
+          value() {
+            echo "$1<<CG_END_OF_VALUE"
+            if [ -s "$2" ]; then
+              awk '{print}' "$2"
+            fi
+            echo "CG_END_OF_VALUE"
+          }
+          {
+            value list "$out/list-record.txt"
+            value run "$out/run-record.txt"
+            value failing "$out/failing.txt"
+            value seven "$out/seven.tsv"
+            value facts "$out/facts.txt"
+          } >> "$GITHUB_OUTPUT"
+          cat "$out/list-record.txt" "$out/run-record.txt" 2> /dev/null
+          exit 0
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clate-syncdev-macos-${{ env.ROLE }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+          if-no-files-found: warn
+
+  red:
+    name: Red 3519d4d6 (the tests before the fix) sync_convergence on macOS-15
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      ROLE: red
+      TARGET: 3519d4d64bf0500ef225d9c7d0d67ab7b07b9178
+    outputs:
+      list: ${{ steps.record.outputs.list }}
+      run: ${{ steps.record.outputs.run }}
+      failing: ${{ steps.record.outputs.failing }}
+      seven: ${{ steps.record.outputs.seven }}
+      facts: ${{ steps.record.outputs.facts }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: The head is PR-SYNCDEV's head plus this workflow only
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          {
+            echo "role=$ROLE target=$TARGET"
+            echo "HEAD=$(git rev-parse HEAD) parent=$(git rev-parse HEAD~1)"
+            git log --oneline -2
+          } | tee "$out/head.txt"
+          test "$(git rev-parse HEAD~1)" = "$PR_HEAD"
+          # One parent, and the only change is this file, added.
+          test "$(git rev-list --parents -n 1 HEAD | wc -w | tr -d ' ')" = 2
+          git diff --name-status HEAD~1 HEAD | tee "$out/head-files.txt"
+          test "$(git diff --name-status HEAD~1 HEAD)" = "$(printf 'A\t.github/workflows/clate-syncdev-macos.yml')"
+          echo "head check passed" | tee -a "$out/head.txt"
+
+      - name: Check out the commit under test
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          git cat-file -e "${TARGET}^{commit}"
+          # The base and the red commit are on the way to the head.
+          git merge-base --is-ancestor "$PR_BASE" "$PR_RED"
+          git merge-base --is-ancestor "$PR_RED" "$PR_HEAD"
+          git merge-base --is-ancestor "$TARGET" "$PR_HEAD"
+          git checkout --quiet --detach "$TARGET"
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test -z "$(git status --porcelain)"
+          git log -1 --format='checked out %H %s' | tee -a "$out/head.txt"
+          # The red commit changes only the sync_convergence test files, and
+          # the head has the same tests as the red commit.
+          {
+            echo "base..red:"
+            git diff --name-status "$PR_BASE" "$PR_RED"
+            echo "red..head:"
+            git diff --name-status "$PR_RED" "$PR_HEAD"
+          } | tee "$out/red-commit.txt"
+          others=$(git diff --name-only "$PR_BASE" "$PR_RED" -- . ':(exclude)crates/codegraph-cli/tests/sync_convergence/')
+          test -z "$others"
+          git diff --quiet "$PR_RED" "$PR_HEAD" -- crates/codegraph-cli/tests/
+          echo "tests tree at the target: $(git rev-parse "$TARGET:crates/codegraph-cli/tests")" | tee -a "$out/red-commit.txt"
+          echo "commit check passed" | tee -a "$out/red-commit.txt"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: 1.98.0
+
+      - name: Cache Rust inputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: cargo-home-${{ runner.os }}-${{ runner.arch }}
+          cache-targets: false
+          save-if: false
+
+      - name: Record the runner and the temporary folder
+        run: |
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          probe="$(mktemp -d)"
+          {
+            sw_vers
+            echo "image=${ImageOS:-unset} ${ImageVersion:-unset}"
+            echo "arch=$(uname -m) cpus=$(sysctl -n hw.ncpu) memsize=$(sysctl -n hw.memsize)"
+            echo "user=$(id -un) uid=$(id -u)"
+            echo "TMPDIR=${TMPDIR:-unset} real=$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+            echo "mktemp -d=$probe real=$(cd "$probe" && pwd -P)"
+            echo "RUNNER_TEMP=$RUNNER_TEMP"
+            echo "bash=$BASH_VERSION"
+            echo "open files limit=$(ulimit -n)"
+            rustc -V
+            cargo -V
+            df -h "$GITHUB_WORKSPACE" | tail -n 1
+          } | tee "$out/runner.txt"
+          rmdir "$probe"
+          exit 0
+
+      - name: Build and list sync_convergence
+        timeout-minutes: 50
+        run: |
+          # GitHub runs bash with -e; a failing command must not end the step.
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          reg="$RUNNER_TEMP/mcp-registry"
+          mkdir -p "$reg"
+          export CODEGRAPH_MCP_REGISTRY_DIR="$reg"
+          printf '%s\n' "$SEVEN" | tr ' ' '\n' | sed '/^$/d' > "$out/seven-names.txt"
+          start=$SECONDS
+          # The list builds the test target; the run then only runs it.
+          cargo test --locked -p codegraph-rs --test sync_convergence --no-fail-fast -- --list > "$out/list.txt" 2> "$out/list.err"
+          lrc=$?
+          lsec=$((SECONDS - start))
+          listed=$(grep -cE ': test$' "$out/list.txt")
+          sum=$(awk '/^[0-9]+ tests?, [0-9]+ benchmarks?$/ {s += $1} END {print s + 0}' "$out/list.txt")
+          # The ignored tests alone.
+          cargo test --locked -p codegraph-rs --test sync_convergence --no-fail-fast -- --list --ignored > "$out/list-ignored.txt" 2> "$out/list-ignored.err"
+          irc=$?
+          ignored_listed=$(grep -cE ': test$' "$out/list-ignored.txt")
+          compiling=$(grep -cE '^ *Compiling ' "$out/list.err")
+          warnings=$(grep -cE '^warning' "$out/list.err")
+          echo "list exit=$lrc listed=$listed summary_sum=$sum ignored_listed=$ignored_listed ignored_list_exit=$irc compiling=$compiling warnings=$warnings seconds=$lsec" | tee "$out/list-record.txt"
+          exit 0
+
+      - name: Run sync_convergence
+        timeout-minutes: 60
+        run: |
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          reg="$RUNNER_TEMP/mcp-registry"
+          mkdir -p "$reg"
+          export CODEGRAPH_MCP_REGISTRY_DIR="$reg"
+          before=$(find "$reg" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
+          printf '%s\n' "$SEVEN" | tr ' ' '\n' | sed '/^$/d' > "$out/seven-names.txt"
+          start=$SECONDS
+          # The default TMPDIR (/var/folders/..., real path under /private/var).
+          cargo test --locked -p codegraph-rs --test sync_convergence --no-fail-fast > "$out/run.log" 2>&1
+          rc=$?
+          sec=$((SECONDS - start))
+          after=$(find "$reg" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
+          counts=$(awk '/^test result:/ {p += $4; f += $6; i += $8; n++} END {printf "passed=%d failed=%d ignored=%d results=%d", p, f, i, n}' "$out/run.log")
+          finished=$(sed -n -E 's/^test result: .* finished in ([0-9.]+)s$/\1/p' "$out/run.log" | head -n 1)
+          grep -E '^test .* \.\.\. FAILED$' "$out/run.log" \
+            | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' | LC_ALL=C sort -u > "$out/failing.txt"
+          failed_lines=$(grep -cE '^test .* \.\.\. FAILED$' "$out/run.log")
+          failing=$(wc -l < "$out/failing.txt" | tr -d ' ')
+          compiling=$(grep -cE '^ *Compiling ' "$out/run.log")
+          slow=$(grep -c 'has been running for over 60 seconds' "$out/run.log")
+          grep -E '^test result:' "$out/run.log" > "$out/results.txt"
+          echo "run exit=$rc $counts finished_in=${finished:-none} failing=$failing failed_lines=$failed_lines compiling=$compiling slow_warnings=$slow registry_before=$before registry_after=$after seconds=$sec" | tee "$out/run-record.txt"
+          cat "$out/failing.txt"
+          # The seven tests: whether each is listed and ignored, its result
+          # and, for a failure, where it panicked and the headers of the
+          # differences it printed (its stdout's "=== " lines but the last).
+          : > "$out/seven.tsv"
+          while read -r t; do
+            r=missing
+            if grep -qxF "test $t ... ok" "$out/run.log"; then r=ok; fi
+            if grep -qxF "test $t ... FAILED" "$out/run.log"; then r=FAILED; fi
+            if grep -qE "^test $t \.\.\. ignored(, .*)?$" "$out/run.log"; then r=ignored; fi
+            l=no
+            if grep -qxF "$t: test" "$out/list.txt"; then l=yes; fi
+            ig=no
+            if grep -qxF "$t: test" "$out/list-ignored.txt"; then ig=yes; fi
+            panic=$(awk -v t="$t" '
+              $0 == "---- " t " stdout ----" { on = 1; next }
+              on && /^(---- .* stdout ----|failures:)$/ { exit }
+              on && index($0, "panicked at ") > 0 { s = substr($0, index($0, "panicked at ") + 12); sub(/:$/, "", s); print s; exit }
+            ' "$out/run.log")
+            reasons=$(awk -v t="$t" '
+              $0 == "---- " t " stdout ----" { on = 1; next }
+              on && /^(---- .* stdout ----|failures:)$/ { on = 0 }
+              on && /^=== / && $0 != "=== fresh index" { s = $0; sub(/^=== /, "", s); acc = acc (acc == "" ? "" : "; ") s }
+              END { print acc }
+            ' "$out/run.log")
+            printf '%s\t%s\tlisted=%s\tignored_listed=%s\tpanic=%s\treasons=%s\n' "$t" "$r" "$l" "$ig" "${panic:-none}" "${reasons:-none}" >> "$out/seven.tsv"
+          done < "$out/seven-names.txt"
+          cat "$out/seven.tsv"
+          # Each failing test's own output, which the harness prints only on
+          # a failure.
+          sed -n '/^failures:$/,/^test result:/p' "$out/run.log" > "$out/failures.txt"
+          exit 0
+
+      - name: Record the results for the verdict
+        id: record
+        if: always()
+        run: |
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          cat "$out/head.txt" "$out/red-commit.txt" "$out/runner.txt" > "$out/facts.txt" 2> /dev/null
+          value() {
+            echo "$1<<CG_END_OF_VALUE"
+            if [ -s "$2" ]; then
+              awk '{print}' "$2"
+            fi
+            echo "CG_END_OF_VALUE"
+          }
+          {
+            value list "$out/list-record.txt"
+            value run "$out/run-record.txt"
+            value failing "$out/failing.txt"
+            value seven "$out/seven.tsv"
+            value facts "$out/facts.txt"
+          } >> "$GITHUB_OUTPUT"
+          cat "$out/list-record.txt" "$out/run-record.txt" 2> /dev/null
+          exit 0
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clate-syncdev-macos-${{ env.ROLE }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+          if-no-files-found: warn
+
+  head:
+    name: Head 2bde5707 sync_convergence on macOS-15
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      ROLE: head
+      TARGET: 2bde57076a71dcc814f0359c14baaf9c772786a3
+    outputs:
+      list: ${{ steps.record.outputs.list }}
+      run: ${{ steps.record.outputs.run }}
+      failing: ${{ steps.record.outputs.failing }}
+      seven: ${{ steps.record.outputs.seven }}
+      facts: ${{ steps.record.outputs.facts }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: The head is PR-SYNCDEV's head plus this workflow only
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          {
+            echo "role=$ROLE target=$TARGET"
+            echo "HEAD=$(git rev-parse HEAD) parent=$(git rev-parse HEAD~1)"
+            git log --oneline -2
+          } | tee "$out/head.txt"
+          test "$(git rev-parse HEAD~1)" = "$PR_HEAD"
+          # One parent, and the only change is this file, added.
+          test "$(git rev-list --parents -n 1 HEAD | wc -w | tr -d ' ')" = 2
+          git diff --name-status HEAD~1 HEAD | tee "$out/head-files.txt"
+          test "$(git diff --name-status HEAD~1 HEAD)" = "$(printf 'A\t.github/workflows/clate-syncdev-macos.yml')"
+          echo "head check passed" | tee -a "$out/head.txt"
+
+      - name: Check out the commit under test
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          git cat-file -e "${TARGET}^{commit}"
+          # The base and the red commit are on the way to the head.
+          git merge-base --is-ancestor "$PR_BASE" "$PR_RED"
+          git merge-base --is-ancestor "$PR_RED" "$PR_HEAD"
+          git merge-base --is-ancestor "$TARGET" "$PR_HEAD"
+          git checkout --quiet --detach "$TARGET"
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test -z "$(git status --porcelain)"
+          git log -1 --format='checked out %H %s' | tee -a "$out/head.txt"
+          # The red commit changes only the sync_convergence test files, and
+          # the head has the same tests as the red commit.
+          {
+            echo "base..red:"
+            git diff --name-status "$PR_BASE" "$PR_RED"
+            echo "red..head:"
+            git diff --name-status "$PR_RED" "$PR_HEAD"
+          } | tee "$out/red-commit.txt"
+          others=$(git diff --name-only "$PR_BASE" "$PR_RED" -- . ':(exclude)crates/codegraph-cli/tests/sync_convergence/')
+          test -z "$others"
+          git diff --quiet "$PR_RED" "$PR_HEAD" -- crates/codegraph-cli/tests/
+          echo "tests tree at the target: $(git rev-parse "$TARGET:crates/codegraph-cli/tests")" | tee -a "$out/red-commit.txt"
+          echo "commit check passed" | tee -a "$out/red-commit.txt"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: 1.98.0
+
+      - name: Cache Rust inputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: cargo-home-${{ runner.os }}-${{ runner.arch }}
+          cache-targets: false
+          save-if: false
+
+      - name: Record the runner and the temporary folder
+        run: |
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          probe="$(mktemp -d)"
+          {
+            sw_vers
+            echo "image=${ImageOS:-unset} ${ImageVersion:-unset}"
+            echo "arch=$(uname -m) cpus=$(sysctl -n hw.ncpu) memsize=$(sysctl -n hw.memsize)"
+            echo "user=$(id -un) uid=$(id -u)"
+            echo "TMPDIR=${TMPDIR:-unset} real=$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+            echo "mktemp -d=$probe real=$(cd "$probe" && pwd -P)"
+            echo "RUNNER_TEMP=$RUNNER_TEMP"
+            echo "bash=$BASH_VERSION"
+            echo "open files limit=$(ulimit -n)"
+            rustc -V
+            cargo -V
+            df -h "$GITHUB_WORKSPACE" | tail -n 1
+          } | tee "$out/runner.txt"
+          rmdir "$probe"
+          exit 0
+
+      - name: Build and list sync_convergence
+        timeout-minutes: 50
+        run: |
+          # GitHub runs bash with -e; a failing command must not end the step.
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          reg="$RUNNER_TEMP/mcp-registry"
+          mkdir -p "$reg"
+          export CODEGRAPH_MCP_REGISTRY_DIR="$reg"
+          printf '%s\n' "$SEVEN" | tr ' ' '\n' | sed '/^$/d' > "$out/seven-names.txt"
+          start=$SECONDS
+          # The list builds the test target; the run then only runs it.
+          cargo test --locked -p codegraph-rs --test sync_convergence --no-fail-fast -- --list > "$out/list.txt" 2> "$out/list.err"
+          lrc=$?
+          lsec=$((SECONDS - start))
+          listed=$(grep -cE ': test$' "$out/list.txt")
+          sum=$(awk '/^[0-9]+ tests?, [0-9]+ benchmarks?$/ {s += $1} END {print s + 0}' "$out/list.txt")
+          # The ignored tests alone.
+          cargo test --locked -p codegraph-rs --test sync_convergence --no-fail-fast -- --list --ignored > "$out/list-ignored.txt" 2> "$out/list-ignored.err"
+          irc=$?
+          ignored_listed=$(grep -cE ': test$' "$out/list-ignored.txt")
+          compiling=$(grep -cE '^ *Compiling ' "$out/list.err")
+          warnings=$(grep -cE '^warning' "$out/list.err")
+          echo "list exit=$lrc listed=$listed summary_sum=$sum ignored_listed=$ignored_listed ignored_list_exit=$irc compiling=$compiling warnings=$warnings seconds=$lsec" | tee "$out/list-record.txt"
+          exit 0
+
+      - name: Run sync_convergence
+        timeout-minutes: 60
+        run: |
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          reg="$RUNNER_TEMP/mcp-registry"
+          mkdir -p "$reg"
+          export CODEGRAPH_MCP_REGISTRY_DIR="$reg"
+          before=$(find "$reg" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
+          printf '%s\n' "$SEVEN" | tr ' ' '\n' | sed '/^$/d' > "$out/seven-names.txt"
+          start=$SECONDS
+          # The default TMPDIR (/var/folders/..., real path under /private/var).
+          cargo test --locked -p codegraph-rs --test sync_convergence --no-fail-fast > "$out/run.log" 2>&1
+          rc=$?
+          sec=$((SECONDS - start))
+          after=$(find "$reg" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
+          counts=$(awk '/^test result:/ {p += $4; f += $6; i += $8; n++} END {printf "passed=%d failed=%d ignored=%d results=%d", p, f, i, n}' "$out/run.log")
+          finished=$(sed -n -E 's/^test result: .* finished in ([0-9.]+)s$/\1/p' "$out/run.log" | head -n 1)
+          grep -E '^test .* \.\.\. FAILED$' "$out/run.log" \
+            | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' | LC_ALL=C sort -u > "$out/failing.txt"
+          failed_lines=$(grep -cE '^test .* \.\.\. FAILED$' "$out/run.log")
+          failing=$(wc -l < "$out/failing.txt" | tr -d ' ')
+          compiling=$(grep -cE '^ *Compiling ' "$out/run.log")
+          slow=$(grep -c 'has been running for over 60 seconds' "$out/run.log")
+          grep -E '^test result:' "$out/run.log" > "$out/results.txt"
+          echo "run exit=$rc $counts finished_in=${finished:-none} failing=$failing failed_lines=$failed_lines compiling=$compiling slow_warnings=$slow registry_before=$before registry_after=$after seconds=$sec" | tee "$out/run-record.txt"
+          cat "$out/failing.txt"
+          # The seven tests: whether each is listed and ignored, its result
+          # and, for a failure, where it panicked and the headers of the
+          # differences it printed (its stdout's "=== " lines but the last).
+          : > "$out/seven.tsv"
+          while read -r t; do
+            r=missing
+            if grep -qxF "test $t ... ok" "$out/run.log"; then r=ok; fi
+            if grep -qxF "test $t ... FAILED" "$out/run.log"; then r=FAILED; fi
+            if grep -qE "^test $t \.\.\. ignored(, .*)?$" "$out/run.log"; then r=ignored; fi
+            l=no
+            if grep -qxF "$t: test" "$out/list.txt"; then l=yes; fi
+            ig=no
+            if grep -qxF "$t: test" "$out/list-ignored.txt"; then ig=yes; fi
+            panic=$(awk -v t="$t" '
+              $0 == "---- " t " stdout ----" { on = 1; next }
+              on && /^(---- .* stdout ----|failures:)$/ { exit }
+              on && index($0, "panicked at ") > 0 { s = substr($0, index($0, "panicked at ") + 12); sub(/:$/, "", s); print s; exit }
+            ' "$out/run.log")
+            reasons=$(awk -v t="$t" '
+              $0 == "---- " t " stdout ----" { on = 1; next }
+              on && /^(---- .* stdout ----|failures:)$/ { on = 0 }
+              on && /^=== / && $0 != "=== fresh index" { s = $0; sub(/^=== /, "", s); acc = acc (acc == "" ? "" : "; ") s }
+              END { print acc }
+            ' "$out/run.log")
+            printf '%s\t%s\tlisted=%s\tignored_listed=%s\tpanic=%s\treasons=%s\n' "$t" "$r" "$l" "$ig" "${panic:-none}" "${reasons:-none}" >> "$out/seven.tsv"
+          done < "$out/seven-names.txt"
+          cat "$out/seven.tsv"
+          # Each failing test's own output, which the harness prints only on
+          # a failure.
+          sed -n '/^failures:$/,/^test result:/p' "$out/run.log" > "$out/failures.txt"
+          exit 0
+
+      - name: Record the results for the verdict
+        id: record
+        if: always()
+        run: |
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          cat "$out/head.txt" "$out/red-commit.txt" "$out/runner.txt" > "$out/facts.txt" 2> /dev/null
+          value() {
+            echo "$1<<CG_END_OF_VALUE"
+            if [ -s "$2" ]; then
+              awk '{print}' "$2"
+            fi
+            echo "CG_END_OF_VALUE"
+          }
+          {
+            value list "$out/list-record.txt"
+            value run "$out/run-record.txt"
+            value failing "$out/failing.txt"
+            value seven "$out/seven.tsv"
+            value facts "$out/facts.txt"
+          } >> "$GITHUB_OUTPUT"
+          cat "$out/list-record.txt" "$out/run-record.txt" 2> /dev/null
+          exit 0
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clate-syncdev-macos-${{ env.ROLE }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+          if-no-files-found: warn
+
+  verdict:
+    name: Verdict
+    needs: [base, red, head]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Compare the failing sets and check the red and green runs
+        env:
+          BASE_RESULT: ${{ needs.base.result }}
+          RED_RESULT: ${{ needs.red.result }}
+          HEAD_RESULT: ${{ needs.head.result }}
+          BASE_LIST: ${{ needs.base.outputs.list }}
+          RED_LIST: ${{ needs.red.outputs.list }}
+          HEAD_LIST: ${{ needs.head.outputs.list }}
+          BASE_RUN: ${{ needs.base.outputs.run }}
+          RED_RUN: ${{ needs.red.outputs.run }}
+          HEAD_RUN: ${{ needs.head.outputs.run }}
+          BASE_FAILING: ${{ needs.base.outputs.failing }}
+          RED_FAILING: ${{ needs.red.outputs.failing }}
+          HEAD_FAILING: ${{ needs.head.outputs.failing }}
+          BASE_SEVEN: ${{ needs.base.outputs.seven }}
+          RED_SEVEN: ${{ needs.red.outputs.seven }}
+          HEAD_SEVEN: ${{ needs.head.outputs.seven }}
+          BASE_FACTS: ${{ needs.base.outputs.facts }}
+          RED_FACTS: ${{ needs.red.outputs.facts }}
+          HEAD_FACTS: ${{ needs.head.outputs.facts }}
+        run: |
+          set +e
+          set -uo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          bad=0
+          say() { echo "$*" | tee -a "$out/verdict.txt"; }
+          fail() {
+            say "FAIL: $*"
+            bad=1
+          }
+          field() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n 1; }
+          num() {
+            case $1 in
+              '' | *[!0-9]*) echo -1 ;;
+              *) echo "$1" ;;
+            esac
+          }
+          keep() { printf '%s\n' "$1" | sed '/^$/d' > "$2"; }
+          keep "$BASE_LIST" "$out/base-list.txt"
+          keep "$RED_LIST" "$out/red-list.txt"
+          keep "$HEAD_LIST" "$out/head-list.txt"
+          keep "$BASE_RUN" "$out/base-run.txt"
+          keep "$RED_RUN" "$out/red-run.txt"
+          keep "$HEAD_RUN" "$out/head-run.txt"
+          keep "$BASE_SEVEN" "$out/base-seven.tsv"
+          keep "$RED_SEVEN" "$out/red-seven.tsv"
+          keep "$HEAD_SEVEN" "$out/head-seven.tsv"
+          printf '%s\n' "$BASE_FAILING" | sed '/^$/d' | LC_ALL=C sort -u > "$out/base-failing.txt"
+          printf '%s\n' "$RED_FAILING" | sed '/^$/d' | LC_ALL=C sort -u > "$out/red-failing.txt"
+          printf '%s\n' "$HEAD_FAILING" | sed '/^$/d' | LC_ALL=C sort -u > "$out/head-failing.txt"
+          printf '%s\n' "$SEVEN" | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u > "$out/seven.txt"
+          printf '%s\n' "== base" "$BASE_FACTS" "== red" "$RED_FACTS" "== head" "$HEAD_FACTS" > "$out/facts.txt"
+
+          say "job results: base $BASE_RESULT, red $RED_RESULT, head $HEAD_RESULT"
+          [ "$BASE_RESULT" = success ] || fail "the base job ended $BASE_RESULT"
+          [ "$RED_RESULT" = success ] || fail "the red job ended $RED_RESULT"
+          [ "$HEAD_RESULT" = success ] || fail "the head job ended $HEAD_RESULT"
+          [ "$(wc -l < "$out/seven.txt")" -eq 7 ] || fail "SEVEN does not name seven tests"
+
+          for side in base red head; do
+            list=$(cat "$out/$side-list.txt")
+            run=$(cat "$out/$side-run.txt")
+            if [ -z "$list" ] || [ -z "$run" ]; then
+              fail "$side has no list or run record"
+              continue
+            fi
+            lrc=$(field "$list" exit)
+            listed=$(num "$(field "$list" listed)")
+            sum=$(num "$(field "$list" summary_sum)")
+            ilisted=$(num "$(field "$list" ignored_listed)")
+            rc=$(field "$run" exit)
+            p=$(num "$(field "$run" passed)")
+            f=$(num "$(field "$run" failed)")
+            i=$(num "$(field "$run" ignored)")
+            n=$(num "$(field "$run" results)")
+            lines=$(num "$(field "$run" failed_lines)")
+            fin=$(field "$run" finished_in)
+            [ "$lrc" = 0 ] || fail "$side: the list exited $lrc"
+            [ "$listed" -gt 0 ] || fail "$side listed no tests"
+            [ "$listed" = "$sum" ] || fail "$side: $listed listed tests, but the list summary says $sum"
+            [ "$n" = 1 ] || fail "$side: $n test result lines, expected 1"
+            [ "$((p + f + i))" = "$listed" ] || fail "$side: passed $p + failed $f + ignored $i = $((p + f + i)), listed $listed"
+            [ "$i" = "$ilisted" ] || fail "$side: $i ignored in the run, $ilisted listed as ignored"
+            [ "$lines" = "$f" ] || fail "$side: $lines FAILED lines, $f failed in the test result"
+            if [ "$f" = 0 ]; then
+              [ "$rc" = 0 ] || fail "$side exited $rc with no failed test"
+            else
+              [ "$rc" != 0 ] || fail "$side exited 0 with $f failed tests"
+            fi
+            [ "$(wc -l < "$out/$side-seven.tsv")" -eq 7 ] || fail "$side has no record of the seven tests"
+            say "$side: exit $rc, passed $p, failed $f, ignored $i, listed $listed, finished in ${fin}s"
+          done
+
+          if [ -s "$out/head-failing.txt" ]; then
+            fail "the head fails $(wc -l < "$out/head-failing.txt") test(s):"
+            tee -a "$out/verdict.txt" < "$out/head-failing.txt"
+          else
+            say "the head fails no test"
+          fi
+          awk -F '\t' '$2 != "ok" {print $1 " " $2}' "$out/head-seven.tsv" > "$out/head-seven-not-ok.txt"
+          if [ -s "$out/head-seven-not-ok.txt" ]; then
+            fail "of the seven, these do not pass on the head:"
+            tee -a "$out/verdict.txt" < "$out/head-seven-not-ok.txt"
+          fi
+
+          LC_ALL=C comm -23 "$out/seven.txt" "$out/red-failing.txt" > "$out/seven-not-failing-on-red.txt"
+          if [ -s "$out/seven-not-failing-on-red.txt" ]; then
+            fail "of the seven, these do not fail on the red commit:"
+            tee -a "$out/verdict.txt" < "$out/seven-not-failing-on-red.txt"
+          else
+            say "all seven fail on the red commit"
+          fi
+          LC_ALL=C comm -23 "$out/red-failing.txt" "$out/seven.txt" > "$out/red-other-failing.txt"
+          LC_ALL=C comm -23 "$out/red-other-failing.txt" "$out/base-failing.txt" > "$out/red-other-not-on-base.txt"
+          if [ -s "$out/red-other-not-on-base.txt" ]; then
+            fail "the red commit fails these besides the seven, and the base does not:"
+            tee -a "$out/verdict.txt" < "$out/red-other-not-on-base.txt"
+          fi
+          say "the red commit fails besides the seven: $(wc -l < "$out/red-other-failing.txt") (of them failing on the base too: $(LC_ALL=C comm -12 "$out/red-other-failing.txt" "$out/base-failing.txt" | wc -l))"
+
+          LC_ALL=C comm -12 "$out/base-failing.txt" "$out/head-failing.txt" > "$out/both-failing.txt"
+          LC_ALL=C comm -23 "$out/base-failing.txt" "$out/head-failing.txt" > "$out/base-only-failing.txt"
+          LC_ALL=C comm -13 "$out/base-failing.txt" "$out/head-failing.txt" > "$out/head-only-failing.txt"
+          say "failing on the base: $(wc -l < "$out/base-failing.txt")"
+          tee -a "$out/verdict.txt" < "$out/base-failing.txt"
+          say "failing on both the base and the head: $(wc -l < "$out/both-failing.txt")"
+          say "failing on the base only: $(wc -l < "$out/base-only-failing.txt")"
+          say "failing on the head only: $(wc -l < "$out/head-only-failing.txt")"
+
+          for side in base red head; do
+            say "== the seven on $side (name, result, listed, ignored listed, panic, reasons)"
+            tee -a "$out/verdict.txt" < "$out/$side-seven.tsv"
+          done
+
+          if [ "$bad" -ne 0 ]; then
+            say "verdict: FAIL"
+            exit 1
+          fi
+          say "verdict: PASS"
+
+      - name: Upload the verdict
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clate-syncdev-macos-verdict-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+          if-no-files-found: warn
