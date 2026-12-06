@@ -234,8 +234,9 @@ fn is_member_shaped_callee(node: SyntaxNode<'_>) -> bool {
 /// `/` or `%`, or after a prefix operator (`a + b.c()`, `!flag.b()`), named
 /// as tree-sitter-swift 0.7.3 named it. 0.7.4 parses such a call as a call
 /// of the operator expression whose right operand is the member access
-/// (`(a + b.c)()`, `(!flag.b)()`), and, after `try`, `try?` or `try!`, as a
-/// call of the `try` expression around it (`(try a + b.c)()`); 0.7.3 parsed
+/// (`(a + b.c)()`, `(!flag.b)()`), and, after `try`, `try?` or `try!` and an
+/// infix operator, as a call of the `try` expression around it
+/// (`(try a + b.c)()`); 0.7.3 parsed
 /// it as a member access on that expression (`(a + b).c()`, `(!flag).b()`,
 /// `(try a + b).c()`), so the call kept the method's name, with the last
 /// segment of a receiver chain before it (`a + b.c.d()` calls `c.d`) and
@@ -6844,7 +6845,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         };
         // A Swift member call after an infix or prefix operator, which
         // tree-sitter-swift 0.7.4 parses as a call of the operator expression
-        // or of the `try` before it.
+        // or, after an infix operator, of the `try` before it.
         if self.spec.language() == Language::Swift
             && let Some(name) = func.and_then(|func| swift_call_after_operator(func, self.source))
         {
