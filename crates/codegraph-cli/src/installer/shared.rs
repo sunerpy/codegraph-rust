@@ -688,6 +688,11 @@ fn create_temp_beside(path: &Path) -> io::Result<(PathBuf, fs::File)> {
 /// How many links a write follows before it gives up, as Linux does.
 const MAX_LINK_HOPS: usize = 40;
 
+/// Whether the system follows as many links as [`MAX_LINK_HOPS`] when it
+/// opens a file, so that its own verdict on a chain is the one taken
+/// ([`system_gives_up_on`]): the Linux kernel follows 40, macOS 32.
+const SYSTEM_FOLLOWS_MAX_LINK_HOPS: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
 /// True when `path` itself is a symbolic link (on Windows, also a junction).
 fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
@@ -696,13 +701,18 @@ fn is_link(path: &Path) -> bool {
 /// The file the link `link` ends at, through any chain of links. It may not
 /// exist yet: each hop of a dangling chain is resolved from the real folder
 /// that holds the link, as the operating system resolves it, not by joining
-/// names, and the end of the chain must be in a folder that exists. On
-/// failure, the error and the file the chain was found to lead to, if any:
-/// for a chain that ends in a folder not made yet, where that file would be,
-/// through the links on the way to it ([`resolved_as_far_as_it_goes`]).
+/// names, and the end of the chain must be in a folder that exists. A chain
+/// the system itself gives up on is one of too many links
+/// ([`system_gives_up_on`]). On failure, the error and the file the chain was
+/// found to lead to, if any: for a chain that ends in a folder not made yet,
+/// where that file would be, through the links on the way to it
+/// ([`resolved_as_far_as_it_goes`]).
 fn link_target(link: &Path) -> Result<PathBuf, (io::Error, Option<PathBuf>)> {
     if let Ok(real) = fs::canonicalize(link) {
         return Ok(real);
+    }
+    if system_gives_up_on(link) {
+        return Err((too_many_links(), None));
     }
     let mut current = link.to_path_buf();
     let mut hops = 0;
@@ -744,6 +754,30 @@ fn too_many_links() -> io::Error {
     io::Error::other("too many levels of links")
 }
 
+/// Whether `error` is the system's own "too many levels of symbolic links"
+/// (`ELOOP`), for a loop or for more links than it follows. Std has no
+/// stable `ErrorKind` for it, so its code is compared.
+#[cfg(unix)]
+fn is_too_many_links(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ELOOP)
+}
+
+/// Elsewhere it is not told apart from other errors.
+#[cfg(not(unix))]
+fn is_too_many_links(_error: &io::Error) -> bool {
+    false
+}
+
+/// Whether the system gives up on the links to `path` when it looks the path
+/// up, where it follows as many as [`MAX_LINK_HOPS`]. It counts every link it
+/// follows, the ones in each link's own path too, which a chain followed link
+/// by link does not see. The lookup itself is asked, not `canonicalize`: the
+/// `realpath` of musl, the C library of the Linux release builds, gives up at
+/// the 40th link, which the kernel still follows.
+fn system_gives_up_on(path: &Path) -> bool {
+    SYSTEM_FOLLOWS_MAX_LINK_HOPS && fs::metadata(path).is_err_and(|error| is_too_many_links(&error))
+}
+
 /// The real path of the folder that holds `path`.
 fn real_folder_of(path: &Path) -> io::Result<PathBuf> {
     match path.parent() {
@@ -760,8 +794,12 @@ fn real_folder_of(path: &Path) -> io::Result<PathBuf> {
 /// there at all the rest is joined on by name, with its `.` and `..` folded
 /// away. `hops` links were followed to reach `path`, and with the ones on the
 /// way no more than [`MAX_LINK_HOPS`] are, as the system counts every link it
-/// follows to open a file: a loop, or a longer chain, is an error.
+/// follows to open a file, and a path the system itself gives up on is one of
+/// too many ([`system_gives_up_on`]): a loop, or a longer chain, is an error.
 fn resolved_as_far_as_it_goes(path: &Path, hops: usize) -> io::Result<PathBuf> {
+    if system_gives_up_on(path) {
+        return Err(too_many_links());
+    }
     let mut current = path.to_path_buf();
     for _ in hops..MAX_LINK_HOPS {
         match on_the_way(&current) {
