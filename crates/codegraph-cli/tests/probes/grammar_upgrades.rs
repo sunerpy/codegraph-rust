@@ -110,3 +110,72 @@ fn cfml_an_include_statement_imports_the_file_it_names() {
         "{report}"
     );
 }
+
+/// A C# 14 extension block, `extension(string text) { … }` in a static
+/// class, as tree-sitter-c-sharp 0.24.0 reads it: an `extension_declaration`
+/// whose `extension_body` holds the members. No rule names the block, so
+/// its members are methods of the class around it, and their calls link as
+/// any method's do; the receiver parameter is no node. 0.23.5 read the
+/// block as a constructor named `extension` whose members were local
+/// functions.
+#[test]
+fn csharp_an_extension_blocks_members_are_methods_of_its_class() {
+    let project = Project::new()
+        .file(
+            "src/TextExtensions.cs",
+            "namespace App;\n\npublic static class TextExtensions\n{\n    extension(string text)\n    {\n        public bool IsBlank() => string.IsNullOrWhiteSpace(text);\n        public string Shout() { return Helper.Upper(text); }\n    }\n\n    public static int Twice(this int n) => n * 2;\n}\n",
+        )
+        .file(
+            "src/Helper.cs",
+            "namespace App;\n\npublic static class Helper\n{\n    public static string Upper(string s) => s.ToUpperInvariant();\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let report = graph.report();
+    let mut members: Vec<(String, String, i64)> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.file_path == "src/TextExtensions.cs")
+        .filter(|node| !matches!(node.kind.as_str(), "file" | "namespace"))
+        .map(|node| {
+            (
+                node.kind.clone(),
+                node.qualified_name.clone(),
+                node.start_line,
+            )
+        })
+        .collect();
+    members.sort();
+    assert_eq!(
+        members,
+        [
+            ("class".to_string(), "App::TextExtensions".to_string(), 3),
+            (
+                "method".to_string(),
+                "App::TextExtensions::IsBlank".to_string(),
+                7
+            ),
+            (
+                "method".to_string(),
+                "App::TextExtensions::Shout".to_string(),
+                8
+            ),
+            (
+                "method".to_string(),
+                "App::TextExtensions::Twice".to_string(),
+                11
+            ),
+        ],
+        "{report}"
+    );
+    assert_eq!(
+        edge_lines(
+            graph,
+            "method App::TextExtensions::Shout",
+            "calls",
+            "method App::Helper::Upper"
+        ),
+        [8],
+        "{report}"
+    );
+}
