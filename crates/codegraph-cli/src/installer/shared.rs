@@ -698,33 +698,50 @@ fn is_link(path: &Path) -> bool {
 /// that holds the link, as the operating system resolves it, not by joining
 /// names, and the end of the chain must be in a folder that exists. On
 /// failure, the error and the file the chain was found to lead to, if any:
-/// for a chain that ends in a folder not made yet, where that file would be
-/// ([`resolved_as_far_as_it_goes`]).
+/// for a chain that ends in a folder not made yet, where that file would be,
+/// through the links on the way to it ([`resolved_as_far_as_it_goes`]).
 fn link_target(link: &Path) -> Result<PathBuf, (io::Error, Option<PathBuf>)> {
     if let Ok(real) = fs::canonicalize(link) {
         return Ok(real);
     }
     let mut current = link.to_path_buf();
+    let mut hops = 0;
     for _ in 0..MAX_LINK_HOPS {
         if !is_link(&current) {
             break;
         }
-        let text = fs::read_link(&current).map_err(|error| (error, None))?;
-        let folder = real_folder_of(&current).map_err(|error| (error, None))?;
-        current = win32_form(folder).join(text);
+        current = followed(&current).map_err(|error| (error, None))?;
+        hops += 1;
     }
     // The last hop may end the chain: one of exactly as many links as the
     // limit is followed to its end, as the system follows it.
     if is_link(&current) {
-        return Err((io::Error::other("too many levels of links"), None));
+        return Err((too_many_links(), None));
     }
     let Some(name) = current.file_name() else {
         return Err((io::Error::from(io::ErrorKind::InvalidInput), Some(current)));
     };
     match real_folder_of(&current) {
         Ok(folder) => Ok(folder.join(name)),
-        Err(error) => Err((error, Some(resolved_as_far_as_it_goes(&current)))),
+        Err(error) => match resolved_as_far_as_it_goes(&current, hops) {
+            Ok(target) => Err((error, Some(target))),
+            Err(error) => Err((error, None)),
+        },
     }
+}
+
+/// Where the link `link` leads: its text, resolved from the real folder that
+/// holds it, as the operating system resolves it.
+fn followed(link: &Path) -> io::Result<PathBuf> {
+    let text = fs::read_link(link)?;
+    let folder = real_folder_of(link)?;
+    Ok(win32_form(folder).join(text))
+}
+
+/// The error for a chain of more links than [`MAX_LINK_HOPS`], a loop
+/// included.
+fn too_many_links() -> io::Error {
+    io::Error::other("too many levels of links")
 }
 
 /// The real path of the folder that holds `path`.
@@ -735,21 +752,65 @@ fn real_folder_of(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// `path`, which does not resolve, as far as it does: the real path of its
-/// longest leading part that resolves, with the rest joined on by name and
-/// its `.` and `..` folded away. The links on the way are followed as the
-/// system follows them, and the part not made yet has none to follow, so
-/// this is where the file would be once its folders were made.
-fn resolved_as_far_as_it_goes(path: &Path) -> PathBuf {
+/// `path`, which does not resolve, as far as it does: where the file would be
+/// once its folders were made. From the real path of its longest leading part
+/// that resolves, a link there that leads nowhere yet, such as a folder link
+/// to a folder not made yet, is followed as [`link_target`] follows a chain,
+/// from the real folder that holds it, and from the first part that is not
+/// there at all the rest is joined on by name, with its `.` and `..` folded
+/// away. `hops` links were followed to reach `path`, and with the ones on the
+/// way no more than [`MAX_LINK_HOPS`] are, as the system counts every link it
+/// follows to open a file: a loop, or a longer chain, is an error.
+fn resolved_as_far_as_it_goes(path: &Path, hops: usize) -> io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in hops..MAX_LINK_HOPS {
+        match on_the_way(&current) {
+            OnTheWay::Link(link, rest) => current = followed(&link)?.join(rest),
+            OnTheWay::End(file) => return Ok(file),
+        }
+    }
+    // As for a chain, the last hop may be the last link on the way.
+    match on_the_way(&current) {
+        OnTheWay::Link(..) => Err(too_many_links()),
+        OnTheWay::End(file) => Ok(file),
+    }
+}
+
+/// What a path that does not resolve meets first past the longest leading
+/// part of it that does.
+enum OnTheWay {
+    /// A link that leads nowhere yet, and the rest of the path after it.
+    Link(PathBuf, PathBuf),
+    /// Anything else, or nothing: the real path of that leading part with
+    /// the rest joined on by name and its `.` and `..` folded away.
+    End(PathBuf),
+}
+
+fn on_the_way(path: &Path) -> OnTheWay {
+    let (real, rest) = real_prefix(path);
+    let mut after = rest.components();
+    if let Some(std::path::Component::Normal(name)) = after.next() {
+        let next = real.join(name);
+        if is_link(&next) {
+            return OnTheWay::Link(next, after.as_path().to_path_buf());
+        }
+    }
+    OnTheWay::End(lexically_normal(&real.join(rest)))
+}
+
+/// The real path of the longest leading part of `path` that resolves, and
+/// the rest of `path` after that part; `path` itself, with no rest, when no
+/// part resolves.
+fn real_prefix(path: &Path) -> (PathBuf, PathBuf) {
     for part in path.ancestors() {
         if part.as_os_str().is_empty() {
             break;
         }
         if let (Ok(real), Ok(rest)) = (fs::canonicalize(part), path.strip_prefix(part)) {
-            return lexically_normal(&real.join(rest));
+            return (real, rest.to_path_buf());
         }
     }
-    lexically_normal(path)
+    (path.to_path_buf(), PathBuf::new())
 }
 
 /// `path` with `.` and `..` folded away by name, for a path whose folder
