@@ -60,6 +60,8 @@ fn note_read(input: WorkspaceInput) {
     READS.with(|reads| {
         if let Some(list) = reads.borrow_mut().as_mut() {
             list.push(input);
+            #[cfg(test)]
+            tests::note_recorded();
         }
     });
 }
@@ -706,6 +708,8 @@ fn glob_matches(glob: &[GlobSegment], dir: &str) -> bool {
 /// entry that is a directory itself, no link, with a name the index can
 /// store (S1b-6), sorted.
 fn folder_names(dir: &Path) -> Vec<String> {
+    #[cfg(test)]
+    tests::note_listing();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -800,6 +804,8 @@ fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
 /// Read the `name` field from a member directory's package.json
 /// (`readPackageName`, `workspace-packages.ts:173-180`).
 fn read_package_name(dir_abs: &Path) -> Option<String> {
+    #[cfg(test)]
+    tests::note_manifest_read();
     note_read(WorkspaceInput::File(dir_abs.join("package.json")));
     let text = codegraph_core::source_file::read_regular_to_string(
         &dir_abs.join("package.json"),
@@ -816,7 +822,39 @@ fn read_package_name(dir_abs: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::path::PathBuf;
+
+    thread_local! {
+        /// Folder listings, manifest reads and recorded inputs on this thread.
+        static LISTINGS: Cell<usize> = const { Cell::new(0) };
+        static MANIFESTS: Cell<usize> = const { Cell::new(0) };
+        static RECORDED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The loader lists a folder.
+    pub(super) fn note_listing() {
+        LISTINGS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The loader reads a member folder's `package.json`.
+    pub(super) fn note_manifest_read() {
+        MANIFESTS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The recorder of [`workspace_inputs`] keeps an input.
+    pub(super) fn note_recorded() {
+        RECORDED.with(|count| count.set(count.get() + 1));
+    }
+
+    /// What `run` returns, with how many folders it listed and how many
+    /// member manifests it read.
+    fn counted<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
+        LISTINGS.with(|count| count.set(0));
+        MANIFESTS.with(|count| count.set(0));
+        let out = run();
+        (out, LISTINGS.with(Cell::get), MANIFESTS.with(Cell::get))
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -2025,6 +2063,123 @@ mod tests {
                 root.join("packages/internal"),
                 root.join("packages/internal/utils"),
             ]
+        );
+    }
+
+    /// The folders of a pnpm monorepo of 30 packages, without the sources,
+    /// which no walk reads: `pnpm-workspace.yaml` names `packages/**`, and
+    /// each package holds `src/` with four folders of five folders each
+    /// (782 folders with the root).
+    fn big_workspace(tag: &str) -> PathBuf {
+        let root = temp_dir(tag);
+        write(&root, "pnpm-workspace.yaml", &pnpm(&["packages/**"]));
+        for package in 0..30 {
+            write(
+                &root,
+                &format!("packages/p{package}/package.json"),
+                &format!("{{\"name\":\"@acme/p{package}\",\"main\":\"src/index.ts\"}}\n"),
+            );
+            for outer in ["a", "b", "c", "d"] {
+                for inner in ["d", "e", "f", "g", "h"] {
+                    std::fs::create_dir_all(
+                        root.join(format!("packages/p{package}/src/{outer}/{inner}")),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        root
+    }
+
+    /// The members of `root` with the root manifest's `workspaces` set to
+    /// `globs` (the manifest names no package, so the root is no member),
+    /// with the folders listed and manifests read for them.
+    fn counted_members(root: &Path, globs: &[&str]) -> (Vec<String>, usize, usize) {
+        write(
+            root,
+            "package.json",
+            &serde_json::json!({ "workspaces": globs }).to_string(),
+        );
+        counted(|| members_of(root))
+    }
+
+    /// An entry written 2,000 times is walked as it is written once: one
+    /// load lists the same folders and reads the same member manifests,
+    /// however often the root manifest repeats `**` beside the
+    /// `packages/**` of `pnpm-workspace.yaml`.
+    #[test]
+    fn an_entry_written_two_thousand_times_lists_and_reads_as_it_does_once() {
+        let root = big_workspace("dup-globs");
+        let once = counted_members(&root, &["**"]);
+        let many = counted_members(&root, &["**"; 2_000]);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(once.0.len(), 30, "{:?}", once.0);
+        assert_eq!(many.0, once.0);
+        assert_eq!(
+            (many.1, many.2),
+            (once.1, once.2),
+            "folders listed and manifests read, 2,000 entries against one"
+        );
+    }
+
+    /// One load lists each folder once, however many globs reach it: `**`
+    /// and `**/*` walk every folder, `packages/**` every one below
+    /// `packages`, and each of the 782 is listed once.
+    #[test]
+    fn one_load_lists_each_folder_once_however_many_globs_reach_it() {
+        let root = big_workspace("globs-share-listings");
+        let (members, listed, _) = counted_members(&root, &["**", "**/*"]);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(members.len(), 30, "{members:?}");
+        assert_eq!(listed, 782, "folder listings of one load");
+    }
+
+    /// The globs of one load share one budget of 10,000 folders, which
+    /// stops the walk where it stops a single glob: `a/**` takes the first
+    /// 5,001, `b/**` the next 4,999, so `b`'s last folder, `zz`, is never
+    /// listed and the member below it is not found, while the one below its
+    /// first is. Each load finds the same members.
+    #[test]
+    fn the_globs_of_one_load_share_one_folder_budget() {
+        let root = temp_dir("shared-budget");
+        write(&root, "pnpm-workspace.yaml", &pnpm(&["a/**", "b/**"]));
+        for index in 0..5_000 {
+            std::fs::create_dir_all(root.join(format!("a/f{index:05}"))).unwrap();
+        }
+        write_pkg(&root.join("b/f00000/deep"), "first-deep");
+        for index in 1..4_998 {
+            std::fs::create_dir_all(root.join(format!("b/f{index:05}"))).unwrap();
+        }
+        write_pkg(&root.join("b/zz/deep"), "last-deep");
+        let first = members_of(&root);
+        let again = members_of(&root);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(first, ["first-deep -> b/f00000/deep"]);
+        assert_eq!(again, first);
+    }
+
+    /// The recorder keeps each input once, as it is read: two globs that
+    /// both name `packages/ui` read its manifest twice and list `packages`
+    /// twice, and the inputs hold each once.
+    #[test]
+    fn each_input_is_recorded_once_as_it_is_read() {
+        let root = temp_dir("recorded-once");
+        write(
+            &root,
+            "package.json",
+            r#"{ "workspaces": ["packages/*", "packages/**"] }"#,
+        );
+        write_pkg(&root.join("packages/ui"), "@acme/ui");
+        RECORDED.with(|count| count.set(0));
+        let inputs = workspace_inputs(&root.to_string_lossy());
+        let recorded = RECORDED.with(Cell::get);
+        std::fs::remove_dir_all(&root).ok();
+        let distinct: HashSet<&WorkspaceInput> = inputs.iter().collect();
+        assert_eq!(distinct.len(), inputs.len(), "{inputs:?}");
+        assert_eq!(
+            recorded,
+            inputs.len(),
+            "inputs kept, repeats included: {inputs:?}"
         );
     }
 }
