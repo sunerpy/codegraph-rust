@@ -1703,10 +1703,21 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   the same way at the global location, but a project install, uninstall or
   refresh neither reads nor changes a file whose real location, through the
   links on disk, is outside the project or in git metadata in it (a part of
-  the path named `.git`, in any case, as git takes the name), and reads a file
-  in the project only when it is a regular file, not a FIFO, a socket or a
-  device: such a file is reported `Skipped (left unchanged)` with a note that
-  names it and where it leads, and the command exits 0 (`ProjectWrites`,
-  `check_within_project`, `is_git_metadata` and `check_readable`, `shared.rs`,
-  with `containment` from `codegraph-core`; the
+  the path named `.git`, in any case, as git takes the name), a link into a
+  folder not made yet counting as leading where it would lead, and reads a
+  file in the project only when it is a regular file, not a FIFO, a socket or
+  a device: such a file is reported `Skipped (left unchanged)` with a note
+  that names it and where it leads, and the command exits 0 (`ProjectWrites`,
+  `check_within_project`, `resolved_as_far_as_it_goes`, `is_git_metadata` and
+  `check_readable`, `shared.rs`, with `containment` from `codegraph-core`; the
+  [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
+- **The permissions of a file it rewrites.** colby writes a file by creating
+  `<path>.tmp.<pid>` with `writeFileSync` and renaming it onto the file
+  (`writeThenRename`, `src/installer/targets/shared.ts`), so the file it
+  replaces takes the permissions a new file gets: a `0600`
+  `~/.codex/config.toml`, or the `0600` file a link leads to, becomes `0644`
+  under a `022` umask. On Linux and macOS the port gives the temporary file
+  the permission bits of the file it replaces before it writes to it, so the
+  file keeps them; a file it makes for the first time gets the default
+  permissions, as colby's does (`keep_permissions`, `shared.rs`; the
   [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
