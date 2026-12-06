@@ -838,11 +838,12 @@ struct ProjectFence {
 
 /// While this lives, the installer on this thread writes, creates, backs up
 /// and deletes files only where they really are inside `root`, through the
-/// links on disk: a project's agent files stay in the project. A file that is
-/// a link, or sits under a folder that is one, whose real location is outside
-/// is left alone with a note that names it and where it leads. The commands
-/// set it for a local install, uninstall and refresh; a global one writes
-/// through links as they lead.
+/// links on disk, and never in git metadata there: a project's agent files
+/// stay in the project and out of its repositories' `.git`. A file that is a
+/// link, or sits under a folder that is one, whose real location is outside
+/// or in git metadata is left alone with a note that names it and where it
+/// leads. The commands set it for a local install, uninstall and refresh; a
+/// global one writes through links as they lead.
 #[must_use = "the fence is lifted when this is dropped"]
 pub struct ProjectWrites {
     previous: Option<ProjectFence>,
@@ -867,8 +868,8 @@ impl Drop for ProjectWrites {
 }
 
 /// A change a local install leaves undone because it would land outside the
-/// project, carried in the `io::Error` the write returns so that the file is
-/// reported `Skipped`, not failed.
+/// project or in git metadata in it, carried in the `io::Error` the write
+/// returns so that the file is reported `Skipped`, not failed.
 #[derive(Debug)]
 struct OutsideProject(String);
 
@@ -898,15 +899,47 @@ fn outside_project(path: &Path, root: &Path, target: &Path) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, OutsideProject(message))
 }
 
+fn in_git_metadata(path: &Path, root: &Path, target: &Path) -> io::Error {
+    let message = if target == path {
+        format!(
+            "{} is git metadata in the project {}, so CodeGraph left it unchanged: a project's agent files are never written into a .git folder or file.",
+            path.display(),
+            root.display()
+        )
+    } else {
+        format!(
+            "{} leads through a link to {}, which is git metadata in the project {}, so CodeGraph left both unchanged: a project's agent files are never written into a .git folder or file. Make the link lead to another file in the project, then run this again.",
+            path.display(),
+            shown(target),
+            root.display()
+        )
+    };
+    io::Error::new(io::ErrorKind::PermissionDenied, OutsideProject(message))
+}
+
+/// Whether `relative`, a path below a project root, is in git metadata: one
+/// of its parts is named `.git`, in any case, as git takes the name when it
+/// refuses to check one out. That covers the `.git` folder, the `.git` file
+/// of a linked worktree or a submodule, and what is under either, a nested
+/// repository's included.
+fn is_git_metadata(relative: &Path) -> bool {
+    relative.components().any(|part| {
+        matches!(part, std::path::Component::Normal(name)
+            if name.as_encoded_bytes().eq_ignore_ascii_case(b".git"))
+    })
+}
+
 /// Refuse a change at `path` that would land outside the project of the
-/// local install running on this thread; `Ok` outside a local install.
-/// `link_target` is the file at the end of `path` when `path` is a link.
+/// local install running on this thread, or in git metadata in it
+/// ([`is_git_metadata`]); `Ok` outside a local install. `link_target` is the
+/// file at the end of `path` when `path` is a link.
 ///
 /// The change lands where `path` really is when it resolves. Otherwise it
 /// lands under the nearest part of the path that resolves, where missing
 /// folders would be made, or where a link on the way that leads nowhere yet
 /// would lead. [`containment`] decides each part, lexically and through the
-/// links on disk.
+/// links on disk; git metadata is looked for in the path as written and in
+/// the real path it leads to.
 fn check_within_project(path: &Path, link_target: Option<&Path>) -> io::Result<()> {
     let Some(fence) = PROJECT_FENCE.with(|cell| cell.borrow().clone()) else {
         return Ok(());
@@ -918,6 +951,9 @@ fn check_within_project(path: &Path, link_target: Option<&Path>) -> io::Result<(
     let Some(relative) = path.strip_prefix(&fence.root).ok() else {
         return refuse(path);
     };
+    if is_git_metadata(relative) {
+        return Err(in_git_metadata(path, &fence.root, path));
+    }
     // `real` with the rest of `path` below `part` after it.
     let with_rest = |part: &Path, mut real: PathBuf| {
         if let Ok(below) = relative.strip_prefix(part)
@@ -927,6 +963,12 @@ fn check_within_project(path: &Path, link_target: Option<&Path>) -> io::Result<(
         }
         real
     };
+    // Where the change really lands, inside the root: refused in git metadata.
+    let inside = |real: PathBuf| match real.strip_prefix(canonical_root) {
+        Ok(below) if is_git_metadata(below) => Err(in_git_metadata(path, &fence.root, &real)),
+        Ok(_) => Ok(()),
+        Err(_) => refuse(&real),
+    };
     let mut current = Some(relative);
     while let Some(part) = current {
         if part.as_os_str().is_empty() {
@@ -935,18 +977,20 @@ fn check_within_project(path: &Path, link_target: Option<&Path>) -> io::Result<(
         let Some(stored) = part.to_str() else {
             return refuse(path);
         };
+        let at = fence.root.join(part);
         match containment(&fence.root, canonical_root, stored) {
-            Containment::Inside => return Ok(()),
+            Containment::Inside => {
+                let real = fs::canonicalize(&at).unwrap_or_else(|_| canonical_root.join(part));
+                return inside(with_rest(part, real));
+            }
             Containment::Outside(OutsideReason::Lexical) => return refuse(path),
             Containment::Outside(OutsideReason::Link) => {
-                let at = fence.root.join(part);
                 let real = fs::canonicalize(&at).unwrap_or(at);
                 return refuse(&with_rest(part, real));
             }
             Containment::Unresolved => {
                 // A link that leads nowhere yet: where it would lead decides.
                 // One whose folder is missing takes no write at all.
-                let at = fence.root.join(part);
                 if is_link(&at) {
                     let target = match link_target {
                         Some(target) if part == relative => Some(target.to_path_buf()),
@@ -956,7 +1000,8 @@ fn check_within_project(path: &Path, link_target: Option<&Path>) -> io::Result<(
                         Some(target) if !target.starts_with(canonical_root) => {
                             refuse(&with_rest(part, target))
                         }
-                        _ => Ok(()),
+                        Some(target) => inside(with_rest(part, target)),
+                        None => Ok(()),
                     };
                 }
             }
