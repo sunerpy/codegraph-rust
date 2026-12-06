@@ -2413,8 +2413,8 @@ mod tests {
     }
 
     /// The recorder keeps each input once, as it is read: two globs that
-    /// both name `packages/ui` read its manifest twice and list `packages`
-    /// twice, and the inputs hold each once.
+    /// both name `packages/ui` and list `packages` give the inputs each
+    /// once.
     #[test]
     fn each_input_is_recorded_once_as_it_is_read() {
         let root = temp_dir("recorded-once");
@@ -2434,6 +2434,22 @@ mod tests {
             recorded,
             inputs.len(),
             "inputs kept, repeats included: {inputs:?}"
+        );
+    }
+
+    /// The recorder keeps an input once however often the loader reads it:
+    /// the ohpm walk reads a module's manifest, and the member a dependency
+    /// names has its manifest read again for its `main`.
+    #[test]
+    fn an_input_the_loader_reads_twice_is_recorded_once() {
+        let root = ohpm_project("ohpm-read-twice");
+        let inputs = workspace_inputs(&root.to_string_lossy());
+        std::fs::remove_dir_all(&root).ok();
+        let manifest = WorkspaceInput::File(root.join("core/data/oh-package.json5"));
+        assert_eq!(
+            inputs.iter().filter(|input| **input == manifest).count(),
+            1,
+            "{inputs:?}"
         );
     }
 
