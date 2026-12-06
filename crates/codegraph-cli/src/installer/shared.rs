@@ -5068,6 +5068,38 @@ name = "important-user-tool"
         assert!(!dir.join("not-yet").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_systems_too_many_levels_of_links_is_told_apart_from_other_errors() {
+        assert!(is_too_many_links(&io::Error::from_raw_os_error(
+            libc::ELOOP
+        )));
+        assert!(!is_too_many_links(&io::Error::from_raw_os_error(
+            libc::ENOENT
+        )));
+        // The error for a chain counted link by link carries no code.
+        assert!(!is_too_many_links(&too_many_links()));
+
+        let (_scratch, dir) = link_dir();
+        symlink("y", &dir.join("x"));
+        symlink("x", &dir.join("y"));
+        symlink("missing", &dir.join("dangling"));
+        assert!(is_too_many_links(&fs::metadata(dir.join("x")).unwrap_err()));
+        assert!(is_too_many_links(
+            &fs::canonicalize(dir.join("x")).unwrap_err()
+        ));
+        assert!(!is_too_many_links(
+            &fs::metadata(dir.join("dangling")).unwrap_err()
+        ));
+        // The system's word is taken where it follows as many links as a
+        // write does.
+        assert_eq!(
+            system_gives_up_on(&dir.join("x")),
+            cfg!(any(target_os = "linux", target_os = "android"))
+        );
+        assert!(!system_gives_up_on(&dir.join("dangling")));
+    }
+
     #[test]
     fn a_fenced_project_leaves_its_git_metadata_alone_whatever_the_case_of_the_name() {
         let (_scratch, dir) = link_dir();
