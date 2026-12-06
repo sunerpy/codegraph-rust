@@ -698,6 +698,8 @@ fn segment_regex(text: &str) -> Option<regex::Regex> {
             }
         }
     }
+    #[cfg(test)]
+    tests::note_compile();
     let characters: Vec<char> = text.chars().collect();
     let mut source = String::from("^");
     let mut at = 0;
@@ -1021,10 +1023,12 @@ mod tests {
     use std::path::PathBuf;
 
     thread_local! {
-        /// Folder listings, manifest reads and recorded inputs on this thread.
+        /// Folder listings, manifest reads, recorded inputs and compiled
+        /// expressions on this thread.
         static LISTINGS: Cell<usize> = const { Cell::new(0) };
         static MANIFESTS: Cell<usize> = const { Cell::new(0) };
         static RECORDED: Cell<usize> = const { Cell::new(0) };
+        static COMPILES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The loader lists a folder.
@@ -1040,6 +1044,11 @@ mod tests {
     /// The recorder of [`workspace_inputs`] keeps an input.
     pub(super) fn note_recorded() {
         RECORDED.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The loader compiles a wildcard segment's expression.
+    pub(super) fn note_compile() {
+        COMPILES.with(|count| count.set(count.get() + 1));
     }
 
     /// What `run` returns, with how many folders it listed and how many
@@ -2667,6 +2676,90 @@ mod tests {
         );
         assert_eq!(members.len(), 30, "{members:?}");
         assert!(!members.contains_key("@acme/extra"), "{members:?}");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// One load's members, whether it said it stopped, and how many
+    /// expressions it compiled.
+    type CompilingLoad = (BTreeMap<String, String>, bool, usize);
+
+    /// The [`CompilingLoad`] of `patterns` over `tree`, with each folder's
+    /// names as given, then reversed.
+    fn compiling_loads(
+        tree: &BTreeMap<String, Vec<String>>,
+        patterns: &[String],
+        name_of: impl Fn(&str) -> Option<String>,
+    ) -> Vec<CompilingLoad> {
+        [false, true]
+            .into_iter()
+            .map(|reversed| {
+                COMPILES.with(|count| count.set(0));
+                let mut walk = GlobWalk::new(tree_lister(tree, reversed));
+                let members = members_of_globs(&mut walk, patterns, &name_of);
+                (members, walk.truncated, COMPILES.with(Cell::get))
+            })
+            .collect()
+    }
+
+    /// A root holding the member `a` beside `src` and `.codegraph`, which
+    /// declare none.
+    fn one_member_root() -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([(
+            String::new(),
+            [".codegraph", "a", "src"].map(str::to_string).to_vec(),
+        )])
+    }
+
+    /// The package name of [`one_member_root`]'s member.
+    fn acme_a(dir: &str) -> Option<String> {
+        (dir == "a").then(|| "@acme/a".to_string())
+    }
+
+    /// Compiling a wildcard's expression takes its share of the load's
+    /// matching budget, however few names a glob matches: 20,000 distinct
+    /// globs `{*,zN}`, each taking three steps over the root's three
+    /// folders, compile at most 400 expressions in one load. The load keeps
+    /// the member the first glob finds, says it stopped, and finds the same
+    /// whatever order the listings give.
+    #[test]
+    fn distinct_one_step_globs_compile_at_most_400_expressions_a_load() {
+        let patterns: Vec<String> = (0..20_000).map(|index| format!("{{*,z{index}}}")).collect();
+        let loads = compiling_loads(&one_member_root(), &patterns, acme_a);
+        for (_, _, compiles) in &loads {
+            assert!(
+                *compiles <= 400,
+                "{compiles} expressions compiled for 20,000 one-step globs"
+            );
+        }
+        let (members, truncated, _) = &loads[0];
+        assert_eq!(
+            members,
+            &BTreeMap::from([("@acme/a".to_string(), "a".to_string())])
+        );
+        assert!(*truncated, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// A negated glob's expression takes its share of the same budget: `*`
+    /// beside 20,000 distinct `!{*,zN}/x`, each compiling its expression to
+    /// tell whether it leaves `a` out, compile at most 400 expressions in
+    /// one load. A folder the budget leaves a negated glob unmatched against
+    /// is no member, so the load finds none; it says it stopped, and finds
+    /// the same whatever order the listings give.
+    #[test]
+    fn distinct_negated_globs_compile_at_most_400_expressions_a_load() {
+        let mut patterns = vec!["*".to_string()];
+        patterns.extend((0..20_000).map(|index| format!("!{{*,z{index}}}/x")));
+        let loads = compiling_loads(&one_member_root(), &patterns, acme_a);
+        for (_, _, compiles) in &loads {
+            assert!(
+                *compiles <= 400,
+                "{compiles} expressions compiled for 20,000 negated globs"
+            );
+        }
+        let (members, truncated, _) = &loads[0];
+        assert!(members.is_empty(), "{members:?}");
+        assert!(*truncated, "the load says it stopped");
         assert_eq!(loads[0], loads[1], "listings in name order and reversed");
     }
 }
