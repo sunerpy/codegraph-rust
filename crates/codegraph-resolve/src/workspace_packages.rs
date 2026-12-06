@@ -810,7 +810,9 @@ fn list_folder(project_root: &str, relative: &str) -> Vec<String> {
 /// a budget of its own and lists a folder for each glob that reaches it):
 /// each folder is listed once, its names put in name order, and at most
 /// [`GLOB_DIR_BUDGET`] distinct folders are queued for listing across the
-/// load's globs, the first in the order the globs walk them.
+/// load's globs, the first in the order the globs walk them. Only a folder
+/// a walk goes on to list is queued, as upstream counts only the folders
+/// it reads.
 struct GlobWalk<L> {
     /// The names of the folders in a folder, by project path (`""` the
     /// root), in any order.
@@ -871,7 +873,8 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
 /// a deeper one and a sync and a fresh index see the same order whatever
 /// the file system lists. It lists no folder more than
 /// [`GLOBSTAR_MAX_DEPTH`] levels below the prefix, and none past `walk`'s
-/// budget; each folder it lists is a workspace input.
+/// budget; each folder it lists is a workspace input. A folder the last
+/// level matches is a member or nothing, and takes no place in the budget.
 fn expand_in<L: FnMut(&str) -> Vec<String>>(
     walk: &mut GlobWalk<L>,
     normalized: &str,
@@ -900,10 +903,13 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
         return out;
     }
     let mut level = vec![(base, start)];
-    for _depth in 0..=GLOBSTAR_MAX_DEPTH {
+    for depth in 0..=GLOBSTAR_MAX_DEPTH {
         if level.is_empty() {
             break;
         }
+        // The folders the last level matches are members or nothing: no
+        // level lists them, so none takes a place in the budget.
+        let last = depth == GLOBSTAR_MAX_DEPTH;
         let mut next = Vec::new();
         for (relative, states) in level {
             for name in walk.names(&relative).to_vec() {
@@ -919,7 +925,7 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
                 if advanced.contains(&glob.len()) {
                     out.push(child.clone());
                 }
-                if advanced.iter().any(|&state| state < glob.len()) && walk.admit(&child) {
+                if !last && advanced.iter().any(|&state| state < glob.len()) && walk.admit(&child) {
                     next.push((child, advanced));
                 }
             }
