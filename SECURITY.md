@@ -70,8 +70,8 @@ writes and deletes an agent's files only where they really are inside the
 project and outside git metadata there (`.git`), and reads only regular files:
 a file or folder in the project that is a link leading outside it or into
 `.git`, whether or not the folder it leads into is there yet, and a file that is
-or leads to a FIFO, a socket or a device, is left unread and unchanged, and the
-command says so
+or leads to a FIFO, a socket or a device, is left unread and unchanged, and a
+command that would read or change a file there says so
 ([`docs/cli.md`](docs/cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
 The check is made before each read and write. It does not cover another
 process that replaces a folder or a link in the project while the install

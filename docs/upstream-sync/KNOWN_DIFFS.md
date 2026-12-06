@@ -1712,6 +1712,9 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   `resolved_as_far_as_it_goes`, `is_git_metadata` and `check_readable`,
   `shared.rs`, with `containment` from `codegraph-core`; the
   [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
+  On Linux a chain the system can't follow, counting the links in each link's
+  own path, is not judged by where it would lead: it has too many links
+  (`system_gives_up_on`, `shared.rs`).
 - **The permissions of a file it rewrites.** colby writes a file by creating
   `<path>.tmp.<pid>` with `writeFileSync` and renaming it onto the file
   (`writeThenRename`, `src/installer/targets/shared.ts`), so the file it
