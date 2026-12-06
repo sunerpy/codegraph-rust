@@ -2842,6 +2842,7 @@ matrix! {
     row27_a_dispatcher_body_changes_its_field,
     row27_a_framework_change_runs_the_stage_whole,
     swift_operator_member_call_body_edit,
+    swift_try_operator_member_call_body_edit,
     dart_constructor_invocation_body_edit,
     csharp_preprocessor_branch_body_edit,
     cfml_function_with_a_numeric_attribute_body_edit,

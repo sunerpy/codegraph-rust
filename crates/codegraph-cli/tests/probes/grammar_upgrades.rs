@@ -50,6 +50,80 @@ fn swift_a_member_call_after_an_operator_links_what_it_calls() {
     );
 }
 
+/// tree-sitter-swift 0.7.4 parses a member call written after `try`, `try?`
+/// or `try!` and an infix operator as a call of the `try` expression
+/// (`try a + b.c()` is `(try a + b.c)()`); 0.7.3 parsed it as a member access
+/// on it (`(try a + b).c()`). Either way the call links the method it names.
+/// So does the inner call of `try a / b.c() % b.c()` and of
+/// `try a + b.c() + b.c()`: it starts where the outer call does, so only an
+/// unresolved reference would show it.
+#[test]
+fn swift_a_member_call_after_try_and_an_operator_links_what_it_calls() {
+    let project = Project::new()
+        .file(
+            "Sources/App/Run.swift",
+            "final class Box {\n    func c() throws -> Int { 1 }\n    func d() throws -> Int { 2 }\n    var e: Box { self }\n}\n\nfunc run(a: Int, box: Box) throws -> Int {\n    let sum = try a + box.c()\n    let maybe = try? a + box.c()\n    let forced = try! a + box.c()\n    let product = try a * box.c()\n    let negated = try a + -box.c()\n    let remainder = try a / box.c() % box.c()\n    let chained = try a + box.e.d()\n    let twice = try a + box.c() + box.c()\n    return try a + box.c()\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let report = graph.report();
+    assert_eq!(
+        edge_lines(graph, "function run", "calls", "method Box::c"),
+        [8, 9, 10, 11, 12, 13, 15, 16],
+        "{report}"
+    );
+    assert_eq!(
+        edge_lines(graph, "function run", "calls", "method Box::d"),
+        [14],
+        "{report}"
+    );
+    assert!(
+        graph
+            .unresolved
+            .iter()
+            .all(|reference| reference.reference_kind != "calls"),
+        "{report}"
+    );
+}
+
+/// A member call after `await`, `try await` or `unsafe` and an infix
+/// operator: tree-sitter-swift 0.7.4 keeps the call inside the `await` or
+/// `unsafe` expression, so it is a call after an operator and links the
+/// method it names.
+#[test]
+fn swift_a_member_call_after_await_or_unsafe_and_an_operator_links_what_it_calls() {
+    let project = Project::new()
+        .file(
+            "Sources/App/Run.swift",
+            "final class Box {\n    func c() async -> Int { 1 }\n    func d() async throws -> Int { 2 }\n    func e() -> Int { 3 }\n}\n\nfunc run(a: Int, box: Box) async throws -> Int {\n    let waited = await a + box.c()\n    let tried = try await a + box.d()\n    let raw = unsafe a + box.e()\n    return waited + tried + raw\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let report = graph.report();
+    assert_eq!(
+        edge_lines(graph, "function run", "calls", "method Box::c"),
+        [8],
+        "{report}"
+    );
+    assert_eq!(
+        edge_lines(graph, "function run", "calls", "method Box::d"),
+        [9],
+        "{report}"
+    );
+    assert_eq!(
+        edge_lines(graph, "function run", "calls", "method Box::e"),
+        [10],
+        "{report}"
+    );
+    assert!(
+        graph
+            .unresolved
+            .iter()
+            .all(|reference| reference.reference_kind != "calls"),
+        "{report}"
+    );
+}
+
 /// A cfscript `include "x.cfm";` at a component's top level or in a
 /// `<cfscript>` block is an import of that file, in tree-sitter-cfml 0.26.43
 /// and 0.26.47 alike: both give the statement its `string` as a direct

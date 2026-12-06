@@ -29923,6 +29923,24 @@ pub fn swift_operator_member_call_body_edit() -> Case {
         .edge_throughout("function run", "calls", "method Flag::b")
 }
 
+/// A body that calls a method after `try`, `try?` or `try!` and an infix
+/// operator is edited: tree-sitter-swift 0.7.4 writes such a call as a call
+/// of the `try` expression, 0.7.3 as a member access on it, and the edited
+/// file is extracted again as a fresh index extracts it.
+pub fn swift_try_operator_member_call_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Swift])
+        .file(
+            "Sources/App/Run.swift",
+            "final class Box {\n    func c() throws -> Int { 1 }\n    func d() throws -> Int { 2 }\n    var e: Box { self }\n}\n\nfunc run(a: Int, box: Box) throws -> Int {\n    let sum = try a + box.c()\n    return try a * box.e.d()\n}\n",
+        )
+        .write(
+            "Sources/App/Run.swift",
+            "final class Box {\n    func c() throws -> Int { 1 }\n    func d() throws -> Int { 2 }\n    var e: Box { self }\n}\n\nfunc run(a: Int, box: Box) throws -> Int {\n    let maybe = try? a + -box.c()\n    let forced = try! a / box.c()\n    return try a + box.e.d()\n}\n",
+        )
+        .edge_throughout("function run", "calls", "method Box::c")
+        .edge_throughout("function run", "calls", "method Box::d")
+}
+
 /// A Dart body that constructs through a type with type arguments
 /// (`Box<int>.named()`, a `constructor_invocation` in tree-sitter-dart 0.3.0)
 /// and keeps a function in a map literal is edited.
