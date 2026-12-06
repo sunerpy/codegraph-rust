@@ -926,18 +926,18 @@ to match.
   `0.95` answer for `NativeModules.Mod.m()`, which colby returns before the
   gate, is (`frameworks/react_native.rs`). The other frameworks' low
   answers in the two branches stay a difference.
-- **The single-candidate shortcut counts before the scope filters (#211).**
-  An exact-name match whose candidates the scope filters narrow to one (an
-  Objective-C message to `self` kept to its sender's hierarchy, a Swift
-  call's shape, a bare JavaScript call kept to what its file binds) scores
-  `0.4` or `0.7` when the name had several candidates before them, where
-  colby's `name-matcher.ts` at `e8ddc4e2` counts after them (11874-11884)
-  and gives the one left `0.9`, or `0.5` across languages. The count before
-  the filters keeps a filtered-out rival from turning a match the ranking
-  would decline into a `0.9` one (a GDScript `extends Node` reaching a Rust
-  `struct Node`). Counting after them moves confidences in every language
-  and the goldens, so it is left to the next round with the other audit rows
-  of OD-A1 (OD-B29, `name_matcher.rs`).
+- **A lone survivor of the scope filters from another code family (#211).**
+  An exact-name match whose scope filters narrow several candidates to one,
+  in a language that shares no code family with the reference's, is
+  declined, where colby's `name-matcher.ts` at `461a5d87` scores the one left
+  `0.5` (16107-16116). colby's language gate after the pipeline drops such a
+  match when both languages have a code family and no bridge (cgo,
+  `extern "C"`) vouches for it, but not when either has none, as GDScript and
+  the config and markup formats have none: a GDScript `extends Node` would
+  reach a Rust `struct Node` once its same-named enum entry was filtered out.
+  Rust declines both shapes before the gate, a bridged one too. A lone
+  candidate the filters did not narrow to, and a survivor in a code family
+  the reference shares, score as colby's do (`name_matcher.rs`).
 - **No Expo export is bridge evidence (#2032).** colby's language gate takes
   an exported Swift or Kotlin `expo-module:` node as bridge evidence for a
   web `calls` reference (`hasBridgeEvidence`, `name-matcher.ts` at

@@ -326,6 +326,22 @@ Store()` there) reaches the method of the class that file imports or
 3. detected `FrameworkResolver` implementations; and
 4. bounded follow-up passes for relationships that require graph conformance.
 
+Exact-name matching scores its pick by the evidence that decided it. The one
+candidate its scope filters leave scores 0.9, or 0.5 in another language; a
+survivor the filters cut out of several is declined instead when its language
+shares no code family with the reference's. Of several candidates, the pick
+(ranked by file, directory proximity, language, kind and export) scores 0.9
+when it is the one candidate in the reference's own file, is not the caller
+itself, and, as a member of a type, module or namespace, belongs to one the
+caller is inside; 0.8 when the candidates in the reference's language are all
+copies of one symbol (the same qualified name, kind and file name) and it is
+the copy whose path shares the most leading directories with the reference's,
+unless it is the caller itself; else 0.7 when the two paths share two leading
+directories and 0.4 when they do not. Directory proximity is capped, so on a
+deep tree the copies of a symbol tie; wherever the ranking is used, a tie
+goes to the copy that shares more leading directories with the reference than
+any other.
+
 The selected target then passes fail-closed correctness gates: language/module
 visibility, C-family macro and translation-unit scope, Go local bindings,
 external-import locality, and target-kind eligibility. A JS-family import is
