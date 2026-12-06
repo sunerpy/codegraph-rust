@@ -2082,10 +2082,14 @@ mod tests {
     }
 
     /// Plan 3.42: of two members that declare one name, the one nearer the
-    /// root wins, and of two at one depth, the first in name order, in
-    /// whichever order the folders were made.
+    /// root wins, and of two at one depth, the first in name order, whichever
+    /// of the folders is made first. Making them in the other order need not
+    /// change the order a file system lists them in (ext4 orders a listing by
+    /// a hash of each name), so
+    /// `same_name_members_go_the_same_way_whatever_order_a_listing_gives`
+    /// feeds the listings in both orders, with no file system.
     #[test]
-    fn a_name_two_members_declare_goes_to_the_nearer_then_the_first_by_name_in_either_order() {
+    fn same_name_members_go_to_the_nearer_then_the_first_by_name_whichever_folder_is_made_first() {
         let members = [
             ("packages/a-build/group/core", "@acme/core"),
             ("packages/group/core", "@acme/core"),
@@ -2112,6 +2116,61 @@ mod tests {
                 ],
                 "folders made in {} order",
                 if reversed { "reverse" } else { "forward" }
+            );
+        }
+    }
+
+    /// Plan 3.42: the choice between members that declare one name, with no
+    /// file system: each folder's names fed in name order and reversed, as a
+    /// file system may list them, give the same members, the one nearer the
+    /// root, then the first by name.
+    #[test]
+    fn same_name_members_go_the_same_way_whatever_order_a_listing_gives() {
+        let listings: BTreeMap<&str, Vec<&str>> = BTreeMap::from([
+            ("packages", vec!["a-build", "group", "x"]),
+            ("packages/a-build", vec!["group"]),
+            ("packages/a-build/group", vec!["core"]),
+            ("packages/group", vec!["core"]),
+            ("packages/x", vec!["alpha", "zeta"]),
+        ]);
+        let declared: BTreeMap<&str, &str> = BTreeMap::from([
+            ("packages/a-build/group/core", "@acme/core"),
+            ("packages/group/core", "@acme/core"),
+            ("packages/x/alpha", "dup"),
+            ("packages/x/zeta", "dup"),
+        ]);
+        let patterns = ["packages/**".to_string()];
+        for reversed in [false, true] {
+            let mut walk = GlobWalk::new(|relative: &str| {
+                let mut names: Vec<String> = listings
+                    .get(relative)
+                    .into_iter()
+                    .flatten()
+                    .map(|name| name.to_string())
+                    .collect();
+                if reversed {
+                    names.reverse();
+                }
+                names
+            });
+            let members = members_of_globs(&mut walk, &patterns, |dir| {
+                declared.get(dir).map(|name| name.to_string())
+            });
+            assert_eq!(
+                members
+                    .into_iter()
+                    .map(|(name, dir)| format!("{name} -> {dir}"))
+                    .collect::<Vec<_>>(),
+                [
+                    "@acme/core -> packages/group/core",
+                    "dup -> packages/x/alpha"
+                ],
+                "listings {}",
+                if reversed {
+                    "reversed"
+                } else {
+                    "in name order"
+                }
             );
         }
     }
