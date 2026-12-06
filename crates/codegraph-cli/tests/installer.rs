@@ -3768,3 +3768,95 @@ fn a_project_link_into_a_folder_not_made_yet_in_git_metadata_is_left_alone() {
         "{note}"
     );
 }
+
+// ===================== A rewritten file keeps its permissions ================
+//
+// A write renames a new temporary file onto the file it replaces, and a new
+// file gets the default permissions, so a `0600` config, or the `0600` file a
+// link leads to, was left readable by others (`0644` under a `022` umask).
+// On Unix the file keeps the permission bits it had; a file not made yet
+// still gets the default ones.
+
+/// `path`'s permission bits.
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[cfg(unix)]
+impl Fixture {
+    /// [`Fixture::output`] with the umask `022`.
+    fn output_with_umask_022(&self, args: &[&str]) -> std::process::Output {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = self.command(args);
+        // SAFETY: the closure runs in the forked child before exec and calls
+        // only umask, which is async-signal-safe and cannot fail.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o022);
+                Ok(())
+            });
+        }
+        command.output().expect("run codegraph")
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_install_and_uninstall_rewrite_keeps_its_permissions_and_a_new_one_gets_the_defaults() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fx = Fixture::new("permissions");
+    fx.write_codex_config("model = \"o3\"\n");
+    let config_toml = fx.codex_config();
+    fs::set_permissions(&config_toml, fs::Permissions::from_mode(0o600)).unwrap();
+    // `~/.codex/AGENTS.md` is a link to a `0600` file in a dotfiles folder.
+    let shared = fx.dotfile("AGENTS.md", Some("# shared rules\n"));
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    let text = fx.link(&agents_md, &shared);
+
+    for (args, codegraph_in_them) in [
+        (&["install", "--target=codex", "--global"][..], true),
+        (&["uninstall", "--target=codex", "--global"], false),
+    ] {
+        let output = fx.output_with_umask_022(args);
+        let out = all_output(&output);
+        assert!(output.status.success(), "{args:?}: {out}");
+        assert_eq!(
+            read(&config_toml).contains("[mcp_servers.codegraph]"),
+            codegraph_in_them,
+            "{args:?}: {out}"
+        );
+        assert_eq!(
+            read(&shared).contains(SECTION_START),
+            codegraph_in_them,
+            "{args:?}: {out}"
+        );
+        assert_eq!(
+            (mode(&config_toml), mode(&shared)),
+            (0o600, 0o600),
+            "{args:?}: {out}"
+        );
+        assert_eq!(
+            link_text(&agents_md).as_ref(),
+            Some(&text),
+            "{args:?}: {out}"
+        );
+    }
+
+    // The files a first install makes get the default permissions.
+    let fx = Fixture::new("permissions-new");
+    let output = fx.output_with_umask_022(&["install", "--target=codex", "--global"]);
+    let out = all_output(&output);
+    assert!(output.status.success(), "{out}");
+    assert_eq!(
+        (
+            mode(&fx.codex_config()),
+            mode(&fx.home.join(".codex").join("AGENTS.md"))
+        ),
+        (0o644, 0o644),
+        "{out}"
+    );
+}
