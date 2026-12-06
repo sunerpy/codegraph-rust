@@ -13,11 +13,15 @@
 //! directory that will contain the `codegraph/` skill folder) and own all the
 //! filesystem + decision logic.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::shared::atomic_write_file;
+use super::shared::{
+    atomic_write_file, check_readable, delete_empty_dir, delete_file, is_fenced,
+    read_file_to_string, reported,
+};
 use super::types::{FileAction, FileWrite, WriteResult};
 
 /// The canonical CodeGraph skill, embedded at compile time.
@@ -208,30 +212,69 @@ fn sidecar_file(skill_parent_dir: &Path) -> PathBuf {
 /// Read the installed SKILL.md content and parsed sidecar marker, if present.
 ///
 /// A present-but-unparseable sidecar reads as `None` (treated as missing
-/// provenance — `decide` is then conservative).
+/// provenance — `decide` is then conservative), and so does a file a local
+/// install would not read ([`read_skill_file`]).
 pub fn read_installed(skill_parent_dir: &Path) -> (Option<String>, Option<SkillMarker>) {
-    let content = std::fs::read_to_string(skill_file(skill_parent_dir)).ok();
-    let sidecar = std::fs::read_to_string(sidecar_file(skill_parent_dir))
+    let content = read_skill_file(&skill_file(skill_parent_dir))
         .ok()
-        .and_then(|text| serde_json::from_str::<SkillMarker>(&text).ok());
+        .flatten();
+    let sidecar = read_skill_file(&sidecar_file(skill_parent_dir))
+        .ok()
+        .flatten()
+        .and_then(|text| parse_marker(&text));
     (content, sidecar)
+}
+
+/// One of the skill's files as text: `None` when it is missing or can't be
+/// read, and the error when a local install would not read it at all
+/// ([`read_file_to_string`]): it may be outside the project, in git
+/// metadata, or not a regular file.
+fn read_skill_file(path: &Path) -> io::Result<Option<String>> {
+    match read_file_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if is_fenced(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+fn parse_marker(text: &str) -> Option<SkillMarker> {
+    serde_json::from_str::<SkillMarker>(text).ok()
 }
 
 /// Write the embedded skill into `<skill_parent_dir>/codegraph/`.
 ///
 /// Reads any existing installed content + sidecar, runs [`decide`], and:
+/// - a file a local install would not read → no write; `FileAction::Skipped`
+///   for it + its note ([`read_skill_file`]).
 /// - `Unchanged` → no write; one `FileAction::Unchanged` entry.
 /// - `LocallyModified` (and `!force`) → no write; `FileAction::Skipped` + note.
 /// - `Update`/fresh/force → atomically writes SKILL.md + a refreshed sidecar;
 ///   `FileAction::Created` (was absent) or `FileAction::Updated` (existed).
 ///
-/// On an I/O failure the returned [`WriteResult`] carries a `Skipped` action +
-/// an explanatory note (the caller's report loop surfaces it) rather than
-/// panicking.
+/// A write that goes wrong is reported like any other file's
+/// ([`reported`]): `Failed`, with the note that says why, or `Skipped`, with
+/// its note, for a file a local install leaves alone because it is outside
+/// the project. The caller's report loop prints the note.
 pub fn write_skill_to_dir(skill_parent_dir: &Path, force: bool) -> WriteResult {
     let skill_path = skill_file(skill_parent_dir);
     let sidecar_path = sidecar_file(skill_parent_dir);
-    let (installed, sidecar) = read_installed(skill_parent_dir);
+    // A file a local install would not read leaves the skill as it is: what
+    // is there is unknown, so nothing is written over it.
+    let left_unread = |path: PathBuf, error: io::Error| {
+        let (action, note) = reported(&path, Err(error));
+        WriteResult {
+            files: vec![FileWrite { path, action }],
+            notes: note.into_iter().collect(),
+        }
+    };
+    let installed = match read_skill_file(&skill_path) {
+        Ok(installed) => installed,
+        Err(error) => return left_unread(skill_path, error),
+    };
+    let sidecar = match read_skill_file(&sidecar_path) {
+        Ok(text) => text.and_then(|text| parse_marker(&text)),
+        Err(error) => return left_unread(sidecar_path, error),
+    };
     let existed = installed.is_some();
 
     match decide(installed.as_deref(), sidecar.as_ref(), force) {
@@ -253,33 +296,37 @@ pub fn write_skill_to_dir(skill_parent_dir: &Path, force: bool) -> WriteResult {
         },
         SkillUpdateDecision::Update => {
             let marker = SkillMarker::for_embedded();
-            if let Err(err) = atomic_write_file(&skill_path, SKILL_MD) {
-                return WriteResult {
-                    files: vec![FileWrite {
-                        path: skill_path,
-                        action: FileAction::Skipped,
-                    }],
-                    notes: vec![format!("failed to write skill: {err}")],
-                };
-            }
-            if let Err(err) = atomic_write_file(&sidecar_path, &marker.to_pretty_json()) {
-                return WriteResult {
-                    files: vec![FileWrite {
-                        path: skill_path,
-                        action: if existed {
-                            FileAction::Updated
-                        } else {
-                            FileAction::Created
-                        },
-                    }],
-                    notes: vec![format!("wrote skill but failed to write marker: {err}")],
-                };
-            }
             let action = if existed {
                 FileAction::Updated
             } else {
                 FileAction::Created
             };
+            if let Err(error) = atomic_write_file(&skill_path, SKILL_MD) {
+                let (action, note) = reported(&skill_path, Err(error));
+                return WriteResult {
+                    files: vec![FileWrite {
+                        path: skill_path,
+                        action,
+                    }],
+                    notes: note.into_iter().collect(),
+                };
+            }
+            if let Err(error) = atomic_write_file(&sidecar_path, &marker.to_pretty_json()) {
+                let (marker_action, note) = reported(&sidecar_path, Err(error));
+                return WriteResult {
+                    files: vec![
+                        FileWrite {
+                            path: skill_path,
+                            action,
+                        },
+                        FileWrite {
+                            path: sidecar_path,
+                            action: marker_action,
+                        },
+                    ],
+                    notes: note.into_iter().collect(),
+                };
+            }
             WriteResult {
                 files: vec![
                     FileWrite {
@@ -301,24 +348,28 @@ pub fn write_skill_to_dir(skill_parent_dir: &Path, force: bool) -> WriteResult {
 ///
 /// Removes SKILL.md + the sidecar, then removes the now-empty `codegraph/`
 /// directory. Reports `FileAction::Removed` for each file actually removed, or
-/// a single `FileAction::NotFound` entry when nothing was installed.
+/// a single `FileAction::NotFound` entry when nothing was installed. A file
+/// left in place is reported like any other ([`reported`]): `Skipped`, with
+/// its note, when a local uninstall leaves it because it is outside the
+/// project, and `Failed`, with the note that says why, when it can't be
+/// deleted.
 pub fn uninstall_from_dir(skill_parent_dir: &Path) -> WriteResult {
     let dir = skill_dir(skill_parent_dir);
     let skill_path = skill_file(skill_parent_dir);
     let sidecar_path = sidecar_file(skill_parent_dir);
 
     let mut files = Vec::new();
-    if skill_path.exists() && std::fs::remove_file(&skill_path).is_ok() {
+    let mut notes = Vec::new();
+    for path in [&skill_path, &sidecar_path] {
+        if !path.exists() {
+            continue;
+        }
+        let (action, note) = reported(path, delete_file(path).map(|()| FileAction::Removed));
         files.push(FileWrite {
-            path: skill_path.clone(),
-            action: FileAction::Removed,
+            path: path.clone(),
+            action,
         });
-    }
-    if sidecar_path.exists() && std::fs::remove_file(&sidecar_path).is_ok() {
-        files.push(FileWrite {
-            path: sidecar_path,
-            action: FileAction::Removed,
-        });
+        notes.extend(note);
     }
 
     if files.is_empty() {
@@ -333,11 +384,27 @@ pub fn uninstall_from_dir(skill_parent_dir: &Path) -> WriteResult {
 
     // Best-effort removal of the now-empty skill dir; ignore failures (e.g. the
     // user dropped extra files in there).
-    let _ = std::fs::remove_dir(&dir);
-    WriteResult {
-        files,
-        notes: Vec::new(),
+    if files.iter().any(|file| file.action == FileAction::Removed) {
+        let _ = delete_empty_dir(&dir);
     }
+    WriteResult { files, notes }
+}
+
+/// The note for a file of the skill in `<skill_parent_dir>/codegraph/`,
+/// `SKILL.md` first, then its marker, that a local install would not read
+/// ([`read_skill_file`]): it leads out of the project or into git metadata,
+/// or it is not a regular file. The note is the one install gives for it;
+/// `None` when both may be read. Only their links and file types are looked
+/// at, never their content.
+pub fn left_unread(skill_parent_dir: &Path) -> Option<String> {
+    [skill_file(skill_parent_dir), sidecar_file(skill_parent_dir)]
+        .iter()
+        .find_map(|path| {
+            check_readable(path)
+                .err()
+                .filter(is_fenced)
+                .map(|error| error.to_string())
+        })
 }
 
 /// Report installed-skill status with marker version provenance.

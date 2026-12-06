@@ -315,6 +315,49 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-06 — `0abae119` (#2768) PORTED: installer writes go through a linked file, and a project install writes only inside the project
+
+The 2026-10-22 audit recorded `0abae119` (row 92) as `PORT`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md). This change
+ports it; the audit row stays as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `0abae119` linked files | **PORT** (a project location in a KEEP-RUST shape) | `atomicWriteFileSync`, `linkTarget`, `linkWriteError`, `removeFileUnlessLinked` and `removeMarkedSection` (`src/installer/targets/shared.ts`); the uninstall paths of `targets/claude.ts`, `targets/codex.ts` and `targets/copilot-cli.ts`; `refreshTargets` (`src/installer/index.ts`) and the refresh sweep (`src/bin/codegraph.ts`) | `atomic_write_file`, `refuse_a_folder`, `refuse_a_link_on_the_way`, `keep_permissions`, `link_target`, `resolved_as_far_as_it_goes`, `system_gives_up_on`, `link_write_error`, `remove_file_unless_linked`, `delete_file`, `ProjectWrites`, `check_within_project`, `is_git_metadata`, `check_readable` and `read_file` (`crates/codegraph-cli/src/installer/shared.rs`); `FileAction::Failed` (`types.rs`); every target's write and removal paths, and the skill's (`write_skill_to_dir`, `uninstall_from_dir`, `skill.rs`), report a write or deletion that fails (`targets/*.rs`); `run_install`, `run_uninstall`, `run_skill_install`, `run_skill_update` and `run_skill_uninstall` exit 1 once every agent was handled, and `run_skill_status` sets the same project fence and leaves unread a skill file a local install would not read (`installer/mod.rs`; `left_unread`, `skill.rs`); `Containment`, `OutsideReason` and `containment` moved unchanged to `crates/codegraph-core/src/containment.rs`, with the MCP wording kept in `crates/codegraph-mcp/src/outside_root.rs` | what install, `skill update` and uninstall do with a file that is a link: it stays a link and the file it leads to is written; a write that fails is reported and the command exits 1; on Unix a rewritten file keeps its permission bits; no graph or schema change ([`cli.md`](../cli.md#codegraph-install--uninstall--wire-up-ai-agents), [`mcp.md`](../mcp.md#codex-cli--global-and-project-local-config)) | `crates/codegraph-cli/tests/installer.rs` (`every_target_keeps_each_of_its_files_that_is_a_link_through_install_and_uninstall`, `linked_files_get_codegraphs_entries_next_to_the_users_and_uninstall_takes_only_those_out`, `a_relative_link_keeps_its_text_and_is_followed_from_the_folder_that_really_holds_it`, `a_link_to_a_missing_file_creates_it_and_a_link_into_a_missing_folder_is_an_error`, `a_link_to_a_file_in_a_read_only_folder_is_an_error_and_nothing_changes`, `uninstall_empties_a_linked_file_that_held_only_codegraphs_part_instead_of_deleting_the_link`, `a_refresh_that_cannot_write_through_one_agents_link_still_refreshes_the_others`, `a_config_folder_that_is_a_link_gets_its_files_inside_the_real_folder_and_keeps_the_link`, `a_link_to_a_file_on_another_volume_is_written_in_that_files_folder`, and for a project `a_project_file_that_links_out_of_the_project_is_left_alone_and_one_that_links_inside_is_written`, `a_project_link_to_a_file_or_folder_not_made_yet_outside_the_project_makes_nothing_there`, `a_project_legacy_file_that_links_out_of_the_project_is_left_alone_and_claude_stays_on_the_done_line`, `a_project_folder_that_links_out_of_the_project_gets_nothing_written_into_it`, `a_project_skill_folder_that_links_out_of_the_project_is_named_by_uninstall_and_skill_uninstall`, `a_project_link_into_git_metadata_is_left_alone_by_install_and_init`, `a_project_link_to_a_file_not_made_yet_in_git_metadata_makes_nothing_there`, `a_project_link_into_a_folder_not_made_yet_outside_the_project_is_left_alone`, `a_project_link_into_a_folder_not_made_yet_in_git_metadata_is_left_alone`, `a_folder_link_on_the_way_into_a_folder_not_made_yet_is_followed_to_where_it_leads`, `a_config_folder_that_links_into_a_folder_not_made_yet_fails_with_a_note_naming_the_link`, `a_config_folder_that_is_a_file_or_a_link_to_one_keeps_the_notes_it_had`, `a_project_file_that_leads_to_a_fifo_is_left_unread_and_unchanged`, `a_project_file_that_links_to_dev_zero_is_left_unread_and_unchanged`, `every_local_target_leaves_each_of_its_files_that_leads_to_a_fifo_unread`, `skill_status_reads_a_project_skill_file_only_where_a_local_install_would`, `skill_status_leaves_a_project_skill_file_that_links_to_dev_zero_unread`, and `a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_are_refreshed`, `a_skill_file_that_leads_to_a_folder_fails_before_anything_is_made_beside_the_folder`, `a_chain_of_forty_links_to_a_file_not_made_yet_is_written_through`, `a_chain_of_more_links_than_the_system_follows_or_a_loop_is_left_unread`, `a_skill_chain_through_a_folder_link_on_every_hop_counts_it_as_the_system_does`, `a_project_chain_through_a_folder_link_on_every_hop_counts_it_as_the_system_does`, `a_file_install_and_uninstall_rewrite_keeps_its_permissions_and_a_new_one_gets_the_defaults`, `a_global_file_that_leads_to_a_socket_is_still_read_as_it_was`); `shared.rs` unit tests (`a_dangling_chain_is_followed_hop_by_hop_from_each_links_real_folder`, `a_link_loop_is_an_error_that_names_the_link_and_writes_nothing`, `a_chain_of_forty_links_is_followed_to_its_end_and_one_of_forty_one_is_not`, `a_temporary_name_that_is_taken_is_never_written_through`, `a_write_whose_file_is_a_folder_fails_before_anything_is_made`, `without_a_fence_a_link_is_written_through_wherever_it_leads`, `a_fenced_project_keeps_every_change_inside_it`, `a_fenced_link_into_a_folder_not_made_yet_is_judged_by_where_it_would_lead`, `a_chain_of_links_to_a_folder_not_made_yet_on_the_way_is_followed_link_by_link`, `a_loop_on_the_way_or_more_links_in_all_than_the_limit_writes_nothing`, `a_chain_whose_links_lead_through_a_folder_link_counts_it_on_every_hop`, `where_a_folder_chain_through_a_folder_link_leads_counts_it_on_every_hop`, `the_systems_too_many_levels_of_links_is_told_apart_from_other_errors`, `a_folder_link_on_the_way_that_leads_nowhere_fails_the_write_and_names_it`, `a_fenced_project_leaves_its_git_metadata_alone_whatever_the_case_of_the_name`, `a_fenced_project_reads_only_regular_files_and_says_why`, `the_fence_is_lifted_when_dropped_and_only_on_its_own_thread`) |
+
+Differences remain. A project install, uninstall or refresh neither reads
+nor changes a file whose real location is outside the project or in git
+metadata in it, and reads only regular files there, where upstream reads and
+writes through every link; this is kept on purpose and listed under
+[Installer in `KNOWN_DIFFS.md`](KNOWN_DIFFS.md#installer), as is the next one.
+On Unix a file a write replaces keeps its permission bits, where upstream's
+new temporary file takes the default ones. A write or deletion
+that fails, the skill's files included, is reported `Failed (left unchanged)`
+for its file with a note, the other agents are still handled, and install,
+uninstall and the `skill` commands exit 1 at the end; upstream's install and uninstall stop at the first write that throws
+and exit 1, and only its refresh sweep carries on. A write that fails without
+a link, such as one into a folder that can't be made, is reported the same way
+with the error, where it was dropped before. Rust has no `codegraph upgrade`
+refresh (`codegraph self-update` does not touch agent files), so upstream's
+`upgrade.test.ts` case is covered by the `skill update` case. Upstream's two
+tests that simulate a link by spying on `lstat`, `realpath` and `readlink`,
+for machines that can't make file links, have no Rust counterpart: on such a
+Windows machine the real-link tests print why they are skipped. The temporary
+file is always created new beside the file it replaces, with a counter after
+the process id when that name is taken, and none is made when the file to
+replace is a folder, or a link leads to one: the write fails first, where
+upstream makes the temporary file beside the folder and removes it when the
+rename fails. The chain of links is followed as upstream's `linkTarget`
+follows it, up to 40 links. For the project check, which upstream does not
+have, where a chain that ends in a folder not made yet would lead is worked
+out through any folder link on the way, and those links count toward the
+same 40. On Linux the system's own lookup, which upstream's `linkTarget` does
+not consult, decides first: a chain it gives up on, the links in each link's
+own path counted too, has too many links. A file in a folder that is a link
+leading nowhere yet is refused before any folder is made, with the note of a
+link into a folder that does not exist, where upstream's write fails making
+the folder with the system's error.
+
 ### 2026-12-05 — A declaration's decorators are found without numbering its siblings
 
 Not an upstream port: a Rust-side performance change. To find the decorators

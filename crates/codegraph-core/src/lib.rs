@@ -2,6 +2,7 @@
 
 pub mod collation;
 pub mod config;
+pub mod containment;
 pub mod deprioritize;
 pub mod display;
 pub mod errors;

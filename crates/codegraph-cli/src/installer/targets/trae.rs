@@ -19,14 +19,13 @@
 //! The upsert touches ONLY the `codegraph` key, preserving any sibling servers
 //! byte-faithfully — a real Trae `Machine/mcp.json` may already hold others.
 
-use std::fs;
 use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    ConfigRead, mcp_server_config, read_config_file, read_json_file,
-    remove_codegraph_from_config_file, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    ConfigRead, create_dirs, created_json, mcp_server_config, read_config_file, read_json_file,
+    remove_codegraph_from_config_file, reported_jsonc, to_upstream_json, upsert_nested_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -119,7 +118,7 @@ impl AgentTarget for TraeTarget {
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let mcp = write_mcp_entry(ctx, loc);
         // Nothing was configured when the file was left unchanged.
-        let configured = mcp.0.action != FileAction::Skipped;
+        let configured = !mcp.0.action.left_alone();
         let mut notes = Vec::new();
         match loc {
             Location::Global => notes.push(
@@ -193,41 +192,27 @@ impl AgentTarget for TraeTarget {
 // parent first (mirroring kiro.rs:171-173) — neither `.trae-server/data/Machine/`
 // nor `Trae/User/` is guaranteed to pre-exist on a fresh machine.
 //
-// The note is for a config that can't be read as UTF-8 text.
+// The note is for a config that can't be read as UTF-8 text or written.
 fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = mcp_json_path(ctx, loc);
     if let Some(dir) = file.parent() {
-        let _ = fs::create_dir_all(dir);
+        let _ = create_dirs(dir);
     }
     let after = build_trae_mcp_config(ctx, loc);
-    let write = match read_config_file(&file) {
-        ConfigRead::Unreadable(note) => {
-            let file = FileWrite {
-                path: file,
-                action: FileAction::Skipped,
-            };
-            return (file, Some(note));
-        }
-        ConfigRead::Unparseable => FileWrite {
-            path: file,
-            action: FileAction::Skipped,
-        },
+    let (action, note) = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
+        ConfigRead::Unparseable => (FileAction::Skipped, None),
         ConfigRead::Missing => {
             let mut config = Map::new();
             upsert_mcp_server(&mut config, "codegraph", after);
-            let _ = write_json_file(&file, &config);
-            FileWrite {
-                path: file,
-                action: FileAction::Created,
-            }
+            created_json(&file, &config)
         }
-        ConfigRead::Parsed(_) => {
-            let action = upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None)
-                .unwrap_or(FileAction::Skipped);
-            FileWrite { path: file, action }
-        }
+        ConfigRead::Parsed(_) => reported_jsonc(
+            &file,
+            upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None),
+        ),
     };
-    (write, None)
+    (FileWrite { path: file, action }, note)
 }
 
 pub static TRAE_TARGET: TraeTarget = TraeTarget;
@@ -235,6 +220,7 @@ pub static TRAE_TARGET: TraeTarget = TraeTarget;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     /// A temp-rooted context so the probe never hits the real `~/.trae-server`.
     fn temp_ctx(label: &str) -> (InstallContext, PathBuf) {

@@ -6,14 +6,14 @@
 //!   to `~/.codex` when the override is absent
 //! - local: `<project>/.codex/config.toml` + `<project>/AGENTS.md`
 
-use std::fs;
 use std::path::PathBuf;
 
 use super::super::shared::{
     self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, TextRead, TomlConflictKind, TomlUpsert,
-    TomlValue, atomic_write_file, build_toml_table, contains_toml_table, is_blank,
-    mcp_server_config, read_text_file, remove_toml_table, toml_line_break,
-    toml_table_in_parent_value, upsert_instructions_entry, upsert_toml_table,
+    TomlValue, atomic_write_file, build_toml_table, contains_toml_table, create_dirs, is_blank,
+    mcp_server_config, read_file_to_string, read_text_file, remove_file_unless_linked,
+    remove_toml_table, reported, toml_line_break, toml_table_in_parent_value,
+    upsert_instructions_entry, upsert_toml_table,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -91,7 +91,7 @@ impl AgentTarget for CodexTarget {
         let toml_path = toml_config_path(ctx, loc);
         // However the table is written: an indented or quoted header, dotted
         // keys, an inline table (upstream #2771).
-        let already_configured = fs::read_to_string(&toml_path)
+        let already_configured = read_file_to_string(&toml_path)
             .map(|content| contains_toml_table(&content, TOML_HEADER))
             .unwrap_or(false);
         DetectionResult {
@@ -105,7 +105,7 @@ impl AgentTarget for CodexTarget {
         let (mcp, mcp_note) = write_mcp_entry(ctx, loc);
         // Nothing was configured when the file was left unchanged, so there
         // is nothing for trusting the project to activate.
-        let trust = loc == Location::Local && mcp.action != FileAction::Skipped;
+        let trust = loc == Location::Local && !mcp.action.left_alone();
         let (instructions, instructions_note) = upsert_instructions_entry(
             &instructions_path(ctx, loc),
             self.managed_instructions_block(),
@@ -127,16 +127,20 @@ impl AgentTarget for CodexTarget {
             TextRead::Text(content) => {
                 let (next_content, removed) = remove_toml_table(&content, TOML_HEADER);
                 if removed {
-                    // Nothing but whitespace and a byte-order mark is left.
-                    if is_blank(&next_content) {
-                        let _ = fs::remove_file(&toml_path);
+                    // Nothing but whitespace and a byte-order mark is left: the
+                    // file goes, or a link to it is kept and emptied.
+                    let changed = if is_blank(&next_content) {
+                        remove_file_unless_linked(&toml_path, "")
                     } else {
-                        let _ = atomic_write_file(
+                        atomic_write_file(
                             &toml_path,
                             &format!("{}{}", next_content.trim_end(), toml_line_break(&content)),
-                        );
-                    }
-                    FileAction::Removed
+                        )
+                    };
+                    let (action, note) =
+                        reported(&toml_path, changed.map(|()| FileAction::Removed));
+                    notes.extend(note);
+                    action
                 } else {
                     if let Some(conflict) = toml_table_in_parent_value(&content, TOML_HEADER) {
                         notes.push(format!(
@@ -195,11 +199,11 @@ impl AgentTarget for CodexTarget {
 
 // Ports writeMcpEntry (codex.ts:144): the config file's action, and a note
 // when the entry is left as the user wrote it or can't be added, or the file
-// can't be read as UTF-8 text.
+// can't be read as UTF-8 text or written.
 fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = toml_config_path(ctx, loc);
     if let Some(dir) = file.parent() {
-        let _ = fs::create_dir_all(dir);
+        let _ = create_dirs(dir);
     }
     let block = build_codegraph_block();
     let existing = match read_text_file(&file) {
@@ -245,13 +249,15 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<St
         },
         TomlUpsert::Unchanged => (FileAction::Unchanged, None),
         TomlUpsert::Inserted | TomlUpsert::Replaced => {
-            let _ = atomic_write_file(&file, &next_content);
             let action = if created {
                 FileAction::Created
             } else {
                 FileAction::Updated
             };
-            (action, None)
+            reported(
+                &file,
+                atomic_write_file(&file, &next_content).map(|()| action),
+            )
         }
     };
     (FileWrite { path: file, action }, note)
@@ -269,6 +275,8 @@ pub static CODEX_TARGET: CodexTarget = CodexTarget;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn ctx() -> InstallContext {

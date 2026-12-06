@@ -334,8 +334,10 @@ codegraph's own entry and leaves other MCP servers intact.
 
 **Files install can't read, and the summary.** Install and the `skill update`
 refresh create an instructions file (below), Codex's `config.toml` or Hermes's
-`config.yaml` only when nothing is at its path, and install does the same with
-a JSON config: an agent's MCP config, or Claude Code's `settings.json`. Such a
+`config.yaml` only when nothing is at its path, or when the path is a link to a
+file that does not exist yet (see **Linked files** below), and install does the
+same with a JSON config: an agent's MCP config, or Claude Code's
+`settings.json`. Such a
 file that is there but can't be read as UTF-8 text, for example one saved as
 Latin-1 or UTF-16 or one the user has no permission to read, is neither
 written, deleted nor backed up by them or by uninstall: it is reported as
@@ -365,6 +367,69 @@ the files it left unchanged the same way, with their agents, on a line after
 its closing `Removed CodeGraph from …` line that says CodeGraph's entry may
 still be in them; when it removed nothing, that line takes the place of
 `CodeGraph was not configured in any … agent — nothing to remove.`
+`skill uninstall` names a skill file it left in place the same way, on a line
+that says the CodeGraph skill may still be in it, in place of
+`The CodeGraph skill was not installed in any … agent — nothing to remove.`
+when it removed nothing.
+
+**Linked files.** An agent's instructions or config file that is a symbolic
+link, for example into a dotfiles repository, is written through: install, the
+`skill update` refresh and uninstall change the file at the end of the link, in
+that file's folder, and leave the link as it was, relative or absolute. On
+Windows a junction counts as a link. A link to a file that does not exist yet
+gets that file when the folder it would be in exists; no folder is made where a
+link points. A chain of links to a file not made yet is followed from the real
+folder that holds each link, as the system follows it, for up to 40 links. On
+Linux a chain is counted as the system counts it when it opens the file, with
+the links in each link's own path, and one the system can't follow has too many
+links. When uninstall empties a file that is a link, it keeps the link and
+writes the emptied content through it; a regular file it empties is deleted. A
+stale Cursor rules file or Kiro steering file is CodeGraph's own and is deleted
+even when it is a link. On Linux and macOS a file these commands rewrite,
+through a link or not, keeps its permission bits, so a `0600` config stays
+`0600`; a file they make for the first time gets the default permissions. A
+file that a change can't be written to, such as a link to a file in a read-only
+folder or a link into a folder that does not exist, is reported
+`Failed (left unchanged)` with a note that names the link and the file it leads
+to, and so is the skill's `SKILL.md` or its `.codegraph-skill.json` marker that
+can't be written or deleted. A file in a folder that is a link leading nowhere
+yet, such as `~/.gemini` linked into a dotfiles repository not cloned yet, is
+reported the same way before anything is made: the note names that link and
+where the file would be. The other agents are still handled, and install,
+uninstall, `skill install`, `skill update` and `skill uninstall` then end with
+an error that names the files they could not change and exit 1. For a file that
+is a folder or a link to one, a link loop, a chain of more links than the
+system follows when it opens a file (40 on Linux, 32 on macOS), or a file in a
+folder that is a link the system gives up on in one of these ways, the result
+depends on the kind of file. An instructions or config file is read before it
+is changed, and that read fails: the file is reported `Skipped (left unchanged)`
+with a note that it can't be read, and the command exits 0. The skill's
+`SKILL.md` or `.codegraph-skill.json` marker that install, `skill install` or
+`skill update` writes is reported `Failed (left unchanged)` before anything is
+made beside it, with a note that says it is a folder or that its link, or the
+folder link on the way, can't be followed, and the command exits 1.
+
+A local install, uninstall, skill install, skill uninstall, refresh or
+`skill status` (`--local`, or `codegraph init --target`) neither reads nor
+changes a file whose real location is outside the project or in git metadata
+in it: a path with a part named `.git` in any case, which covers the `.git`
+folder, the `.git` file of a linked worktree or a submodule, and a nested
+repository's `.git`. For a link into a folder that is not made yet, where the
+link would lead decides: its links, a folder link on the way included, are
+followed as far as they are there, within the same 40 links counted the same
+way, and the rest of the path is taken as written. In the project it reads only
+a regular file. A file that is a link, or sits in a folder that is a link,
+leading out of the project or into git metadata, and one that is or leads to a
+FIFO, a socket or a device, is left unread and unchanged: a command that would
+read or change such a file reports it `Skipped (left unchanged)` with a note
+that names it and where it leads, and exits 0, as for a file install can't
+read; `skill status` prints the agent's line as `left unread —` followed by
+that note. These checks are made before each read and write. They do not cover
+another process that replaces a folder or a link in the project while the
+command runs, nor hard links: a file in the project that is a hard link to a
+file elsewhere is read as the project's own, and a write gives the project a
+new file and leaves the other name as it was. A global install reads and writes
+through links wherever they lead.
 
 **Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
 opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in
@@ -599,6 +664,12 @@ Codex CLI: outdated (0.40.1 -> 0.47.0)
 opencode: locally modified (base 0.40.1; embedded 0.47.0)
 ```
 
+With `--local`, `skill status` reads a skill file only where a local install
+would (see **Linked files** under
+[`codegraph install`](#codegraph-install--uninstall--wire-up-ai-agents)): for
+a `SKILL.md` or `.codegraph-skill.json` it leaves unread, the agent's line is
+`left unread —` followed by the note install gives for that file.
+
 The same `skill update` command also refreshes CodeGraph's marker-fenced
 instructions for targets that install them: Claude Code, Codex CLI, opencode,
 Gemini CLI, and Zuno. It follows the marker rules of
@@ -608,6 +679,10 @@ section's line breaks, a duplicate section is removed, a stray marker stays
 text, and, in a file that reads as UTF-8, the user's instructions around the
 section are kept byte for byte. A file that can't be read as UTF-8 text is
 reported `Skipped (left unchanged)` with a note, with or without `--dry-run`.
+An instructions file that is a link is written through it, as for
+[`codegraph install`](#codegraph-install--uninstall--wire-up-ai-agents); one
+the refresh can't write is reported `Failed (left unchanged)` with a note, the
+other agents are still refreshed, and the command exits 1.
 opencode's file gets opencode's section. For example:
 
 ```bash

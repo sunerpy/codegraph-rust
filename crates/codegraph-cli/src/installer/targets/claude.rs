@@ -6,15 +6,15 @@
 //! `$CLAUDE_CONFIG_DIR` moves all three profile files (and the skill directory)
 //! into that directory; local installs remain project-scoped (#1627).
 
-use std::fs;
 use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, codegraph_permissions,
-    mcp_server_config, read_config_file, read_json_file, remove_codegraph_from_config_file,
-    remove_codegraph_from_mcp_servers, to_upstream_json, unreadable_note,
+    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, check_readable,
+    codegraph_permissions, created_json, mcp_server_config, read_config_file, read_json_file,
+    remove_codegraph_from_config_file, remove_codegraph_from_mcp_servers,
+    remove_file_unless_linked, reported, reported_jsonc, to_upstream_json, unreadable_note,
     upsert_instructions_entry, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
@@ -103,9 +103,10 @@ impl AgentTarget for ClaudeCodeTarget {
         files.push(mcp);
         let mut notes: Vec<String> = mcp_note.into_iter().collect();
         if loc == Location::Local
-            && let Some(migrated) = cleanup_legacy_local_mcp(ctx)
+            && let Some((migrated, note)) = cleanup_legacy_local_mcp(ctx)
         {
             files.push(migrated);
+            notes.extend(note);
         }
         // The permissions and the hook both go into settings.json: one that
         // can't be read as UTF-8 text is left as it is, and said so once.
@@ -118,11 +119,19 @@ impl AgentTarget for ClaudeCodeTarget {
                 });
                 notes.push(note);
             } else {
+                let mut written = Vec::new();
                 if opts.auto_allow {
-                    files.push(write_permissions_entry(ctx, loc));
+                    written.push(write_permissions_entry(ctx, loc));
                 }
-                if opts.front_load_hook {
-                    files.push(write_prompt_hook_entry(ctx, loc));
+                // The hook goes into the same file: not once the permissions
+                // could not be written.
+                if opts.front_load_hook && !written.iter().any(|(file, _)| file.action.left_alone())
+                {
+                    written.push(write_prompt_hook_entry(ctx, loc));
+                }
+                for (file, note) in written {
+                    files.push(file);
+                    notes.extend(note);
                 }
             }
         }
@@ -148,9 +157,10 @@ impl AgentTarget for ClaudeCodeTarget {
         let mut notes: Vec<String> = note.into_iter().collect();
 
         if loc == Location::Local
-            && let Some(migrated) = cleanup_legacy_local_mcp(ctx)
+            && let Some((migrated, note)) = cleanup_legacy_local_mcp(ctx)
         {
             files.push(migrated);
+            notes.extend(note);
         }
 
         let settings = settings_json_path(ctx, loc);
@@ -161,8 +171,16 @@ impl AgentTarget for ClaudeCodeTarget {
             });
             notes.push(note);
         } else {
-            files.push(remove_permissions_entry(ctx, loc));
-            files.push(remove_prompt_hook_entry(ctx, loc));
+            let permissions = remove_permissions_entry(ctx, loc);
+            let failed = permissions.0.action.left_alone();
+            let mut removed = vec![permissions];
+            if !failed {
+                removed.push(remove_prompt_hook_entry(ctx, loc));
+            }
+            for (file, note) in removed {
+                files.push(file);
+                notes.extend(note);
+            }
         }
         let (instructions, note) = remove_instructions_entry(ctx, loc);
         files.push(instructions);
@@ -182,8 +200,13 @@ impl AgentTarget for ClaudeCodeTarget {
         Some(instructions_path(ctx, loc))
     }
 
+    // settings.json, and for a project the `.claude.json` an older release
+    // wrote at its root, which install sweeps.
     fn other_config_paths(&self, ctx: &InstallContext, loc: Location) -> Vec<PathBuf> {
-        vec![settings_json_path(ctx, loc)]
+        match loc {
+            Location::Local => vec![settings_json_path(ctx, loc), legacy_local_mcp_path(ctx)],
+            Location::Global => vec![settings_json_path(ctx, loc)],
+        }
     }
 
     fn supports_skills(&self, _loc: Location) -> bool {
@@ -196,38 +219,24 @@ impl AgentTarget for ClaudeCodeTarget {
 }
 
 // Ports writeMcpEntry (claude.ts:214), with the note for a config that can't
-// be read as UTF-8 text.
+// be read as UTF-8 text or written.
 fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = mcp_json_path(ctx, loc);
     let after = claude_mcp_server_config();
-    let write = match read_config_file(&file) {
-        ConfigRead::Unreadable(note) => {
-            let file = FileWrite {
-                path: file,
-                action: FileAction::Skipped,
-            };
-            return (file, Some(note));
-        }
-        ConfigRead::Unparseable => FileWrite {
-            path: file,
-            action: FileAction::Skipped,
-        },
+    let (action, note) = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
+        ConfigRead::Unparseable => (FileAction::Skipped, None),
         ConfigRead::Missing => {
             let mut config = Map::new();
             upsert_mcp_server(&mut config, "codegraph", after);
-            let _ = write_json_file(&file, &config);
-            FileWrite {
-                path: file,
-                action: FileAction::Created,
-            }
+            created_json(&file, &config)
         }
-        ConfigRead::Parsed(_) => {
-            let action = upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None)
-                .unwrap_or(FileAction::Skipped);
-            FileWrite { path: file, action }
-        }
+        ConfigRead::Parsed(_) => reported_jsonc(
+            &file,
+            upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None),
+        ),
     };
-    (write, None)
+    (FileWrite { path: file, action }, note)
 }
 
 /// Insert/replace `mcpServers.<key>` in a JSON object, creating the wrapper.
@@ -244,28 +253,34 @@ pub fn upsert_mcp_server(config: &mut serde_json::Map<String, Value>, key: &str,
     }
 }
 
-// Ports cleanupLegacyLocalMcp (claude.ts:246).
-fn cleanup_legacy_local_mcp(ctx: &InstallContext) -> Option<FileWrite> {
+// Ports cleanupLegacyLocalMcp (claude.ts:246). An emptied file goes, unless it
+// is a link, which is kept with `{}` written through it (upstream #2768); the
+// note is for a change that went wrong.
+fn cleanup_legacy_local_mcp(ctx: &InstallContext) -> Option<(FileWrite, Option<String>)> {
     let file = legacy_local_mcp_path(ctx);
     if !file.exists() {
         return None;
     }
+    // A file a local install would not read may still hold CodeGraph's entry.
+    if let Err(error) = check_readable(&file) {
+        let (action, note) = reported(&file, Err(error));
+        return Some((FileWrite { path: file, action }, note));
+    }
     let mut config = read_json_file(&file);
     config.get("mcpServers").and_then(|s| s.get("codegraph"))?;
     remove_codegraph_from_mcp_servers(&mut config);
-    if config.is_empty() {
-        let _ = fs::remove_file(&file);
+    let changed = if config.is_empty() {
+        remove_file_unless_linked(&file, "{}\n")
     } else {
-        let _ = write_json_file(&file, &config);
-    }
-    Some(FileWrite {
-        path: file,
-        action: FileAction::Removed,
-    })
+        write_json_file(&file, &config)
+    };
+    let (action, note) = reported(&file, changed.map(|()| FileAction::Removed));
+    Some((FileWrite { path: file, action }, note))
 }
 
-// Ports writePermissionsEntry (claude.ts:340).
-fn write_permissions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+// Ports writePermissionsEntry (claude.ts:340), with the note for a file that
+// can't be written.
+fn write_permissions_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = settings_json_path(ctx, loc);
     let created = !file.exists();
     let mut settings = read_json_file(&file);
@@ -292,24 +307,24 @@ fn write_permissions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
         }
     }
     if *allow_arr == before && !created {
-        return FileWrite {
+        let file = FileWrite {
             path: file,
             action: FileAction::Unchanged,
         };
+        return (file, None);
     }
-    let _ = write_json_file(&file, &settings);
-    FileWrite {
-        path: file,
-        action: if created {
-            FileAction::Created
-        } else {
-            FileAction::Updated
-        },
-    }
+    let action = if created {
+        FileAction::Created
+    } else {
+        FileAction::Updated
+    };
+    let (action, note) = reported(&file, write_json_file(&file, &settings).map(|()| action));
+    (FileWrite { path: file, action }, note)
 }
 
-// Ports the permissions-stripping branch of claudeTarget.uninstall (claude.ts:158-180).
-fn remove_permissions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+// Ports the permissions-stripping branch of claudeTarget.uninstall
+// (claude.ts:158-180), with the note for a file that can't be written.
+fn remove_permissions_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = settings_json_path(ctx, loc);
     let mut settings = read_json_file(&file);
     let removed = (|| {
@@ -334,16 +349,17 @@ fn remove_permissions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
     .unwrap_or(false);
 
     if removed {
-        let _ = write_json_file(&file, &settings);
-        FileWrite {
-            path: file,
-            action: FileAction::Removed,
-        }
+        let (action, note) = reported(
+            &file,
+            write_json_file(&file, &settings).map(|()| FileAction::Removed),
+        );
+        (FileWrite { path: file, action }, note)
     } else {
-        FileWrite {
+        let file = FileWrite {
             path: file,
             action: FileAction::NotFound,
-        }
+        };
+        (file, None)
     }
 }
 
@@ -375,8 +391,9 @@ fn group_has_codegraph_hook(group: &Value) -> bool {
 }
 
 /// Write the opt-in `UserPromptSubmit` front-load hook into `settings.json`
-/// (additive + idempotent; sibling groups survive; OPT-IN, never default-on).
-fn write_prompt_hook_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+/// (additive + idempotent; sibling groups survive; OPT-IN, never default-on),
+/// with the note for a file that can't be written.
+fn write_prompt_hook_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = settings_json_path(ctx, loc);
     let created = !file.exists();
     let mut settings = read_json_file(&file);
@@ -397,7 +414,7 @@ fn write_prompt_hook_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
     let groups_arr = groups.as_array_mut().expect("UserPromptSubmit is array");
 
     if groups_arr.iter().any(group_has_codegraph_hook) {
-        return FileWrite {
+        let file = FileWrite {
             path: file,
             action: if created {
                 FileAction::Created
@@ -405,25 +422,25 @@ fn write_prompt_hook_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
                 FileAction::Unchanged
             },
         };
+        return (file, None);
     }
     groups_arr.push(json!({
         "hooks": [{ "type": "command", "command": prompt_hook_command() }],
     }));
 
-    let _ = write_json_file(&file, &settings);
-    FileWrite {
-        path: file,
-        action: if created {
-            FileAction::Created
-        } else {
-            FileAction::Updated
-        },
-    }
+    let action = if created {
+        FileAction::Created
+    } else {
+        FileAction::Updated
+    };
+    let (action, note) = reported(&file, write_json_file(&file, &settings).map(|()| action));
+    (FileWrite { path: file, action }, note)
 }
 
 /// Strip codegraph's `UserPromptSubmit` front-load hook on uninstall, dropping
-/// empty `UserPromptSubmit`/`hooks` wrappers. A user's own hooks survive.
-fn remove_prompt_hook_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+/// empty `UserPromptSubmit`/`hooks` wrappers. A user's own hooks survive. The
+/// note is for a file that can't be written.
+fn remove_prompt_hook_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = settings_json_path(ctx, loc);
     let mut settings = read_json_file(&file);
     let removed = (|| {
@@ -445,16 +462,17 @@ fn remove_prompt_hook_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
     .unwrap_or(false);
 
     if removed {
-        let _ = write_json_file(&file, &settings);
-        FileWrite {
-            path: file,
-            action: FileAction::Removed,
-        }
+        let (action, note) = reported(
+            &file,
+            write_json_file(&file, &settings).map(|()| FileAction::Removed),
+        );
+        (FileWrite { path: file, action }, note)
     } else {
-        FileWrite {
+        let file = FileWrite {
             path: file,
             action: FileAction::NotFound,
-        }
+        };
+        (file, None)
     }
 }
 
@@ -465,6 +483,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+    use std::fs;
 
     /// Monotonic per-process serial that makes every [`temp_ctx`] base unique.
     ///
@@ -588,8 +607,9 @@ mod tests {
         let arr = allow.as_array().unwrap();
         assert!(arr.contains(&Value::String("mcp__codegraph__codegraph_explore".into())));
 
-        let again = write_permissions_entry(&fx.ctx, Location::Local);
+        let (again, note) = write_permissions_entry(&fx.ctx, Location::Local);
         assert_eq!(again.action, FileAction::Unchanged);
+        assert_eq!(note, None);
     }
 
     #[test]
@@ -602,8 +622,9 @@ mod tests {
         )
         .unwrap();
 
-        let migrated = cleanup_legacy_local_mcp(&fx.ctx).expect("legacy entry migrated");
+        let (migrated, note) = cleanup_legacy_local_mcp(&fx.ctx).expect("legacy entry migrated");
         assert_eq!(migrated.action, FileAction::Removed);
+        assert_eq!(note, None);
         let json = fx.read(&legacy);
         assert!(json["mcpServers"].get("codegraph").is_none());
         assert!(json["mcpServers"]["other"].is_object());
@@ -618,8 +639,9 @@ mod tests {
             "{\n  \"mcpServers\": { \"codegraph\": { \"command\": \"old\" } }\n}\n",
         )
         .unwrap();
-        let migrated = cleanup_legacy_local_mcp(&fx.ctx).expect("migrated");
+        let (migrated, note) = cleanup_legacy_local_mcp(&fx.ctx).expect("migrated");
         assert_eq!(migrated.action, FileAction::Removed);
+        assert_eq!(note, None);
         assert!(!legacy.exists(), "emptied legacy file removed");
     }
 
@@ -644,8 +666,9 @@ mod tests {
     #[test]
     fn remove_permissions_entry_not_found_when_absent() {
         let fx = TempClaude::new("perms-absent");
-        let result = remove_permissions_entry(&fx.ctx, Location::Local);
+        let (result, note) = remove_permissions_entry(&fx.ctx, Location::Local);
         assert_eq!(result.action, FileAction::NotFound);
+        assert_eq!(note, None);
     }
 
     #[test]

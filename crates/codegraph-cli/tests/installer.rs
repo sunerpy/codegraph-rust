@@ -40,9 +40,10 @@ impl Fixture {
         }
     }
 
-    /// Run the binary with `args`, whatever its exit status.
-    fn output(&self, args: &[&str]) -> std::process::Output {
-        Command::new(bin())
+    /// The binary with `args`, run in the project with this fixture's home.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(bin());
+        command
             .args(args)
             .current_dir(&self.project)
             .env("HOME", &self.home)
@@ -52,9 +53,13 @@ impl Fixture {
             .env("HERMES_HOME", self.root.join("hermes"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
-            .env_remove("APPDATA")
-            .output()
-            .expect("run codegraph")
+            .env_remove("APPDATA");
+        command
+    }
+
+    /// Run the binary with `args`, whatever its exit status.
+    fn output(&self, args: &[&str]) -> std::process::Output {
+        self.command(args).output().expect("run codegraph")
     }
 
     fn run(&self, args: &[&str]) -> String {
@@ -1989,4 +1994,2487 @@ fn an_install_that_left_the_mcp_config_unchanged_prints_no_note_about_mcp_change
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+// ===================== A link is written through, never replaced =============
+//
+// Instructions and config files are often links into a dotfiles or team
+// repository (`~/.codex/AGENTS.md -> ~/dotfiles/AGENTS.md`). Every write went
+// to `<name>.tmp.<pid>` and was renamed onto the path, and a rename replaces
+// the link itself: install left a detached copy, so the shared file never got
+// CodeGraph's entry and later edits to it no longer reached the agent, and
+// uninstall deleted a link whose file it had emptied. A link is written
+// through instead, and in a project only to a file inside the project.
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Make `link` a file link whose text is `text`, creating the folder that
+/// holds it.
+fn make_file_link(text: &Path, link: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(link.parent().unwrap())?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(text, link)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(text, link)
+    }
+}
+
+/// Make `link` a link to the folder `target`: a symlink, or on Windows a
+/// junction, which needs no special rights.
+fn make_folder_link(target: &Path, link: &Path) {
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(
+            status.success(),
+            "mklink /J {} {}",
+            link.display(),
+            target.display()
+        );
+    }
+}
+
+/// Whether this machine can create a file link. Windows allows one only with
+/// Developer Mode or administrator rights; where it can't, `test` says why it
+/// is skipped rather than passing without running.
+fn file_links_work(test: &str) -> bool {
+    let dir = std::env::temp_dir().join(format!(
+        "cg-link-probe-{}-{}",
+        std::process::id(),
+        now_nanos()
+    ));
+    let made = make_file_link(&dir.join("target"), &dir.join("link"));
+    let _ = fs::remove_dir_all(&dir);
+    match made {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("[{test}] skipped: this machine can't create a file link ({error})");
+            false
+        }
+    }
+}
+
+/// `link`'s text, which install and uninstall must leave as it was.
+fn link_text(link: &Path) -> Option<PathBuf> {
+    is_link(link).then(|| fs::read_link(link).ok()).flatten()
+}
+
+impl Fixture {
+    /// `<root>/dotfiles/<name>`, holding `content` when given; its folder
+    /// always exists.
+    fn dotfile(&self, name: &str, content: Option<&str>) -> PathBuf {
+        let file = self.root.join("dotfiles").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        if let Some(content) = content {
+            fs::write(&file, content).unwrap();
+        }
+        file
+    }
+
+    /// The project as the installer sees its working directory, which on Unix
+    /// is a real path: `/var/...` reads as `/private/var/...` on macOS.
+    fn cwd(&self) -> PathBuf {
+        if cfg!(unix) {
+            fs::canonicalize(&self.project).unwrap()
+        } else {
+            self.project.clone()
+        }
+    }
+
+    /// Make `link` a link to `target`, creating the folder that holds it,
+    /// and return its text as the system reports it, which install and
+    /// uninstall must leave as it is.
+    fn link(&self, link: &Path, target: &Path) -> PathBuf {
+        make_file_link(target, link).unwrap_or_else(|error| {
+            panic!("link {} -> {}: {error}", link.display(), target.display())
+        });
+        fs::read_link(link).unwrap()
+    }
+}
+
+/// A folder outside the fixture, removed when this is dropped, also when the
+/// test fails.
+struct RemovedOnDrop(PathBuf);
+
+impl Drop for RemovedOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The real path of `path`, which exists, as a note names it: on Windows
+/// without the `\\?\` prefix `canonicalize` puts in front.
+fn real_path_as_noted(path: &Path) -> PathBuf {
+    let real = fs::canonicalize(path).unwrap();
+    match real.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => real,
+    }
+}
+
+/// The combined output of a finished command.
+fn all_output(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Every target, and the locations it supports.
+const LINKED_TARGETS: &[(&str, &[&str])] = &[
+    ("claude", &["global", "local"]),
+    ("cursor", &["global", "local"]),
+    ("codex", &["global", "local"]),
+    ("opencode", &["global", "local"]),
+    ("hermes", &["global"]),
+    ("gemini", &["global", "local"]),
+    ("antigravity", &["global"]),
+    ("kiro", &["global", "local"]),
+    ("trae", &["global", "local"]),
+    ("qoder", &["global", "local"]),
+    ("zed", &["global", "local"]),
+    ("zuno", &["global", "local"]),
+    ("vscode", &["global", "local"]),
+    ("copilot-cli", &["global"]),
+    ("jetbrains", &["global"]),
+];
+
+/// The files an install of `id` at `location` creates or updates, relative to
+/// the fixture root, and whether each was there before. The skill is left
+/// out: it is CodeGraph's own file, not the agent's.
+fn installed_files(id: &str, location: &str) -> Vec<(PathBuf, bool)> {
+    let fx = Fixture::new(&format!("link-paths-{id}-{location}"));
+    if (id, location) == ("qoder", "global") {
+        mcp_config_for(&fx, id, location, None);
+    }
+    let target = format!("--target={id}");
+    let at = format!("--{location}");
+    let out = install_summary(&fx, &["install", &target, &at, "--yes"]);
+    out.lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(": ")?;
+            let (existed, shown) = match rest.split_once(' ') {
+                Some(("Created", shown)) => (false, shown),
+                Some(("Updated", shown)) => (true, shown),
+                _ => return None,
+            };
+            let path = match shown.strip_prefix("~/") {
+                Some(tail) => fx.home.join(tail),
+                None => PathBuf::from(shown),
+            };
+            let real_root = fs::canonicalize(&fx.root).unwrap();
+            let relative = path
+                .strip_prefix(&fx.root)
+                .or_else(|_| path.strip_prefix(&real_root))
+                .ok()?
+                .to_path_buf();
+            let skill = relative
+                .components()
+                .any(|part| matches!(part.as_os_str().to_str(), Some("skills" | "skill")));
+            (!skill).then_some((relative, existed))
+        })
+        .collect()
+}
+
+#[test]
+fn every_target_keeps_each_of_its_files_that_is_a_link_through_install_and_uninstall() {
+    if !file_links_work(
+        "every_target_keeps_each_of_its_files_that_is_a_link_through_install_and_uninstall",
+    ) {
+        return;
+    }
+    let mut failures = Vec::new();
+    for &(id, locations) in LINKED_TARGETS {
+        for &location in locations {
+            let context = format!("{id} --{location}");
+            let files = installed_files(id, location);
+            if files.is_empty() {
+                failures.push(format!("{context}: install wrote no file"));
+                continue;
+            }
+            let fx = Fixture::new(&format!("link-every-{id}-{location}"));
+            // A project's links lead to files in the project: one that leads
+            // out of it is not written through.
+            let shared = match location {
+                "local" => fx.project.join("linked"),
+                _ => fx.root.join("dotfiles"),
+            };
+            fs::create_dir_all(&shared).unwrap();
+            let links: Vec<(PathBuf, PathBuf, PathBuf)> = files
+                .iter()
+                .enumerate()
+                .map(|(index, (relative, existed))| {
+                    let link = fx.root.join(relative);
+                    let name = link.file_name().unwrap().to_string_lossy();
+                    let file = shared.join(format!("{index}-{name}"));
+                    if *existed {
+                        fs::write(&file, "{}\n").unwrap();
+                    }
+                    let text = fx.link(&link, &file);
+                    (link, file, text)
+                })
+                .collect();
+            let target = format!("--target={id}");
+            let at = format!("--{location}");
+
+            let out = fx.output(&["install", &target, &at, "--yes"]);
+            let shown = all_output(&out);
+            if !out.status.success() {
+                failures.push(format!("{context} install failed: {shown}"));
+            }
+            for (link, file, text) in &links {
+                if link_text(link).as_ref() != Some(text) {
+                    failures.push(format!(
+                        "{context} install: {} is no longer a link to {}: {shown}",
+                        link.display(),
+                        file.display()
+                    ));
+                } else if !file.is_file() {
+                    failures.push(format!(
+                        "{context} install: nothing was written through {} to {}: {shown}",
+                        link.display(),
+                        file.display()
+                    ));
+                }
+            }
+
+            let out = fx.output(&["uninstall", &target, &at]);
+            let shown = all_output(&out);
+            if !out.status.success() {
+                failures.push(format!("{context} uninstall failed: {shown}"));
+            }
+            for (link, file, text) in &links {
+                if link_text(link).as_ref() != Some(text) {
+                    failures.push(format!(
+                        "{context} uninstall: {} is no longer a link to {}: {shown}",
+                        link.display(),
+                        file.display()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn linked_files_get_codegraphs_entries_next_to_the_users_and_uninstall_takes_only_those_out() {
+    if !file_links_work(
+        "linked_files_get_codegraphs_entries_next_to_the_users_and_uninstall_takes_only_those_out",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("link-shared-files");
+    let claude_json = fx.dotfile("claude.json", Some("{\n  \"numStartups\": 3\n}\n"));
+    let claude_md = fx.dotfile("CLAUDE.md", Some("# my claude notes\n"));
+    let agents_md = fx.dotfile("AGENTS.md", Some("# shared rules\n\nBe terse.\n"));
+    let codex_toml = fx.dotfile("codex.toml", Some("model = \"o3\"\n"));
+    let opencode = fx.dotfile(
+        "opencode.jsonc",
+        Some("{\n  // my theme\n  \"theme\": \"tokyonight\"\n}\n"),
+    );
+    let cursor = fx.dotfile(
+        "cursor-mcp.json",
+        Some("{\n  \"mcpServers\": {\n    \"other\": {\n      \"command\": \"x\"\n    }\n  }\n}\n"),
+    );
+    let shared = [
+        &claude_json,
+        &claude_md,
+        &agents_md,
+        &codex_toml,
+        &opencode,
+        &cursor,
+    ];
+    let original: Vec<String> = shared.iter().map(|file| read(file)).collect();
+    let xdg = fx.root.join("xdg");
+    let links = [
+        (fx.home.join(".claude.json"), &claude_json),
+        (fx.home.join(".claude").join("CLAUDE.md"), &claude_md),
+        // Two agents sharing one instructions file.
+        (fx.home.join(".codex").join("AGENTS.md"), &agents_md),
+        (xdg.join("opencode").join("AGENTS.md"), &agents_md),
+        (fx.home.join(".codex").join("config.toml"), &codex_toml),
+        (xdg.join("opencode").join("opencode.jsonc"), &opencode),
+        (fx.home.join(".cursor").join("mcp.json"), &cursor),
+    ];
+    let texts: Vec<PathBuf> = links
+        .iter()
+        .map(|(link, file)| fx.link(link, file))
+        .collect();
+    let targets = "--target=claude,codex,opencode,cursor";
+
+    let out = fx.run(&["install", targets, "--global"]);
+    let claude = read_json(&claude_json);
+    assert_eq!(claude["numStartups"], 3, "{out}");
+    assert!(claude["mcpServers"]["codegraph"].is_object(), "{out}");
+    assert_eq!(
+        read(&claude_md),
+        format!(
+            "# my claude notes\n\n{}\n",
+            fresh_section("claude", "global")
+        ),
+        "{out}"
+    );
+    // opencode's section names the tools both ways, so the shared file keeps it.
+    assert_eq!(
+        read(&agents_md),
+        format!(
+            "# shared rules\n\nBe terse.\n\n{}\n",
+            fresh_section("opencode", "global")
+        ),
+        "{out}"
+    );
+    let toml = read(&codex_toml);
+    assert!(
+        toml.contains("model = \"o3\"") && toml.contains("[mcp_servers.codegraph]"),
+        "{toml}\n{out}"
+    );
+    let jsonc = read(&opencode);
+    assert!(jsonc.contains("// my theme"), "{jsonc}\n{out}");
+    assert!(
+        crate_jsonc(&jsonc)["mcp"]["servers"]["codegraph"].is_object(),
+        "{jsonc}\n{out}"
+    );
+    let servers = read_json(&cursor)["mcpServers"].clone();
+    assert_eq!(servers["other"]["command"], "x", "{out}");
+    assert!(servers["codegraph"].is_object(), "{out}");
+    for ((link, _), text) in links.iter().zip(&texts) {
+        assert_eq!(link_text(link).as_ref(), Some(text), "{out}");
+    }
+
+    // Re-running is a no-op through the links too.
+    let again = fx.run(&["install", targets, "--global"]);
+    for (link, _) in &links {
+        let shown = fx.shown(link);
+        assert!(
+            !again.contains(&format!("Created {shown}\n"))
+                && !again.contains(&format!("Updated {shown}\n")),
+            "{shown}: {again}"
+        );
+    }
+
+    let out = fx.run(&["uninstall", targets, "--global"]);
+    assert_eq!(
+        read_json(&claude_json),
+        serde_json::json!({ "numStartups": 3 }),
+        "{out}"
+    );
+    assert_eq!(read(&claude_md), original[1], "{out}");
+    assert_eq!(read(&agents_md), original[2], "{out}");
+    assert_eq!(read(&codex_toml), original[3], "{out}");
+    let jsonc = read(&opencode);
+    assert!(jsonc.contains("// my theme"), "{jsonc}\n{out}");
+    let parsed = crate_jsonc(&jsonc);
+    assert_eq!(parsed["theme"], "tokyonight", "{jsonc}\n{out}");
+    assert!(parsed.get("mcp").is_none(), "{jsonc}\n{out}");
+    assert_eq!(
+        read_json(&cursor),
+        serde_json::json!({ "mcpServers": { "other": { "command": "x" } } }),
+        "{out}"
+    );
+    for ((link, _), text) in links.iter().zip(&texts) {
+        assert_eq!(link_text(link).as_ref(), Some(text), "{out}");
+    }
+}
+
+#[test]
+fn a_relative_link_keeps_its_text_and_is_followed_from_the_folder_that_really_holds_it() {
+    if !file_links_work(
+        "a_relative_link_keeps_its_text_and_is_followed_from_the_folder_that_really_holds_it",
+    ) {
+        return;
+    }
+    // `~/.codex` is itself a folder link into the dotfiles repository, and the
+    // files in it point one level up, relative to the real folder.
+    let fx = Fixture::new("link-relative");
+    let real_codex = fx.root.join("dotfiles").join("codex");
+    fs::create_dir_all(&real_codex).unwrap();
+    let codex_dir = fx.home.join(".codex");
+    make_folder_link(&real_codex, &codex_dir);
+    let agents_text = fx.link(
+        &real_codex.join("AGENTS.md"),
+        &Path::new("..").join("AGENTS.md"),
+    );
+    let toml_text = fx.link(
+        &real_codex.join("config.toml"),
+        &Path::new("..").join("codex.toml"),
+    );
+    let codex_toml = fx.dotfile("codex.toml", Some("model = \"o3\"\n"));
+    // Only the file AGENTS.md leads to is missing: it is created where the
+    // link really points, dotfiles/AGENTS.md, not at a lexical ~/AGENTS.md.
+
+    let out = fx.run(&["install", "--target=codex", "--global"]);
+    assert_eq!(
+        link_text(&real_codex.join("AGENTS.md")),
+        Some(agents_text),
+        "{out}"
+    );
+    assert_eq!(
+        link_text(&real_codex.join("config.toml")),
+        Some(toml_text),
+        "{out}"
+    );
+    assert!(is_link(&codex_dir), "{out}");
+    assert_eq!(
+        read(&fx.root.join("dotfiles").join("AGENTS.md")),
+        format!("{}\n", fresh_section("codex", "global")),
+        "{out}"
+    );
+    assert!(!fx.home.join("AGENTS.md").exists(), "{out}");
+    assert!(
+        read(&codex_toml).contains("[mcp_servers.codegraph]"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_link_to_a_missing_file_creates_it_and_a_link_into_a_missing_folder_is_an_error() {
+    if !file_links_work(
+        "a_link_to_a_missing_file_creates_it_and_a_link_into_a_missing_folder_is_an_error",
+    ) {
+        return;
+    }
+    // The file the link names is missing, its folder is there: it is created.
+    let fx = Fixture::new("link-missing-file");
+    let claude_md = fx.home.join(".claude").join("CLAUDE.md");
+    let shared = fx.dotfile("CLAUDE.md", None);
+    let text = fx.link(&claude_md, &shared);
+    let out = fx.run(&["install", "--target=claude", "--global"]);
+    assert_eq!(link_text(&claude_md), Some(text), "{out}");
+    assert_eq!(
+        read(&shared),
+        format!("{}\n", fresh_section("claude", "global")),
+        "{out}"
+    );
+
+    // The folder is missing too: nothing is created, and the error names the
+    // link and where it leads.
+    let fx = Fixture::new("link-missing-folder");
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    let missing = fx.root.join("dotfiles-not-cloned-yet").join("AGENTS.md");
+    let text = fx.link(&agents_md, &missing);
+    let output = fx.output(&["install", "--target=codex", "--global"]);
+    let out = all_output(&output);
+    assert!(!output.status.success(), "{out}");
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} is a link to ", agents_md.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(
+        note.contains("dotfiles-not-cloned-yet") && note.contains("its folder does not exist"),
+        "{note}"
+    );
+    assert_eq!(link_text(&agents_md), Some(text), "{out}");
+    assert!(!missing.parent().unwrap().exists(), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_file_in_a_read_only_folder_is_an_error_and_nothing_changes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!(
+            "[a_link_to_a_file_in_a_read_only_folder_is_an_error_and_nothing_changes] \
+             skipped: running as root, who can write into a read-only folder"
+        );
+        return;
+    }
+    let fx = Fixture::new("link-read-only");
+    let shared = fx.dotfile("managed/AGENTS.md", Some("# managed by home-manager\n"));
+    let folder = shared.parent().unwrap().to_path_buf();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    let text = fx.link(&agents_md, &shared);
+
+    let output = fx.output(&["install", "--target=codex", "--global"]);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = all_output(&output);
+    assert!(!output.status.success(), "{out}");
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} is a link to ", agents_md.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(note.contains("it is read-only"), "{note}");
+    assert_eq!(link_text(&agents_md), Some(text), "{out}");
+    assert_eq!(read(&shared), "# managed by home-manager\n", "{out}");
+    let names: Vec<String> = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["AGENTS.md"], "{out}");
+}
+
+#[test]
+fn uninstall_empties_a_linked_file_that_held_only_codegraphs_part_instead_of_deleting_the_link() {
+    if !file_links_work(
+        "uninstall_empties_a_linked_file_that_held_only_codegraphs_part_instead_of_deleting_the_link",
+    ) {
+        return;
+    }
+    // The shared files hold just what an install writes.
+    let fx = Fixture::new("link-uninstall-empties");
+    let agents_md = fx.dotfile(
+        "AGENTS.md",
+        Some(&format!("{}\n", fresh_section("codex", "global"))),
+    );
+    let codex_toml = fx.dotfile("codex.toml", Some(&format!("{CODEX_BLOCK}\n")));
+    let copilot = fx.dotfile(
+        "copilot.json",
+        Some("{\n  \"mcpServers\": {\n    \"codegraph\": {\n      \"command\": \"codegraph\"\n    }\n  }\n}\n"),
+    );
+    let links = [
+        (fx.home.join(".codex").join("AGENTS.md"), &agents_md),
+        (fx.home.join(".codex").join("config.toml"), &codex_toml),
+        (fx.home.join(".copilot").join("mcp-config.json"), &copilot),
+    ];
+    let texts: Vec<PathBuf> = links
+        .iter()
+        .map(|(link, file)| fx.link(link, file))
+        .collect();
+
+    let out = fx.run(&["uninstall", "--target=codex,copilot-cli", "--global"]);
+    for ((link, _), text) in links.iter().zip(&texts) {
+        assert_eq!(link_text(link).as_ref(), Some(text), "{out}");
+    }
+    assert_eq!(read(&agents_md), "", "{out}");
+    assert_eq!(read(&codex_toml), "", "{out}");
+    assert_eq!(read_json(&copilot), serde_json::json!({}), "{out}");
+
+    // Claude Code's project-root `.claude.json` from an older release, a
+    // link to a file in the project that holds only CodeGraph's entry.
+    let fx = Fixture::new("link-legacy-claude-json");
+    let shared = fx.project.join("config").join("claude.json");
+    fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    fs::write(
+        &shared,
+        "{\n  \"mcpServers\": {\n    \"codegraph\": {\n      \"command\": \"codegraph\"\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    let legacy = fx.project.join(".claude.json");
+    let text = fx.link(&legacy, &shared);
+    let out = fx.run(&["install", "--target=claude", "--local"]);
+    assert_eq!(link_text(&legacy), Some(text), "{out}");
+    assert_eq!(read_json(&shared), serde_json::json!({}), "{out}");
+}
+
+#[test]
+fn a_project_file_that_links_out_of_the_project_is_left_alone_and_one_that_links_inside_is_written()
+{
+    if !file_links_work(
+        "a_project_file_that_links_out_of_the_project_is_left_alone_and_one_that_links_inside_is_written",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("link-local");
+    let outside = fx.root.join("outside").join("notes.md");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    fs::write(&outside, "# notes outside the project\n").unwrap();
+    let agents_md = fx.project.join("AGENTS.md");
+    let agents_text = fx.link(&agents_md, &outside);
+    // A link from the project to a file in it is written through.
+    let inside = fx.project.join("config").join("codex.toml");
+    fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    let config_toml = fx.project.join(".codex").join("config.toml");
+    let config_text = fx.link(&config_toml, &inside);
+
+    let output = fx.output(&["install", "--target=codex", "--local", "--yes"]);
+    let out = all_output(&output);
+    let shown = fx.cwd().join("AGENTS.md");
+    assert_eq!(link_text(&agents_md), Some(agents_text.clone()), "{out}");
+    assert_eq!(read(&outside), "# notes outside the project\n", "{out}");
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} leads through a link to ", shown.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(
+        note.contains(&Path::new("outside").join("notes.md").display().to_string())
+            && note.contains("outside the project"),
+        "{note}"
+    );
+    assert!(
+        out.contains(&format!(
+            "Codex CLI: Skipped (left unchanged) {}\n",
+            shown.display()
+        )),
+        "{out}"
+    );
+    assert_eq!(link_text(&config_toml), Some(config_text), "{out}");
+    assert!(read(&inside).contains("[mcp_servers.codegraph]"), "{out}");
+
+    // Uninstall leaves the link and the file it leads to alone too.
+    fs::write(
+        &outside,
+        format!(
+            "# notes outside the project\n\n{}\n",
+            fresh_section("codex", "local")
+        ),
+    )
+    .unwrap();
+    let before = read(&outside);
+    let out = fx.run(&["uninstall", "--target=codex", "--local"]);
+    assert_eq!(link_text(&agents_md), Some(agents_text), "{out}");
+    assert_eq!(read(&outside), before, "{out}");
+    assert!(
+        out.contains(&format!("{} leads through a link to ", shown.display())),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_project_link_to_a_file_or_folder_not_made_yet_outside_the_project_makes_nothing_there() {
+    if !file_links_work(
+        "a_project_link_to_a_file_or_folder_not_made_yet_outside_the_project_makes_nothing_there",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("link-local-dangling");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    // The file and the folder these links lead to are not there yet; the
+    // folder that would hold them is.
+    let agents_md = fx.project.join("AGENTS.md");
+    let agents_text = fx.link(&agents_md, &outside.join("new.md"));
+    let gemini_dir = fx.project.join(".gemini");
+    make_folder_link(&outside.join("gemini"), &gemini_dir);
+    let gemini_text = fs::read_link(&gemini_dir).unwrap();
+
+    let output = fx.output(&["install", "--target=codex,gemini", "--local", "--yes"]);
+    let out = all_output(&output);
+    let entries: Vec<String> = fs::read_dir(&outside)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(entries.is_empty(), "{entries:?}: {out}");
+    assert_eq!(link_text(&agents_md), Some(agents_text), "{out}");
+    assert_eq!(link_text(&gemini_dir), Some(gemini_text), "{out}");
+    for (file, leads_to) in [
+        (fx.cwd().join("AGENTS.md"), "new.md"),
+        (fx.cwd().join(".gemini").join("settings.json"), "gemini"),
+    ] {
+        let note = out
+            .lines()
+            .find(|line| line.contains(&format!("{} leads through a link to ", file.display())))
+            .unwrap_or_else(|| panic!("no note for {}: {out}", file.display()));
+        assert!(
+            note.contains(&outside.file_name().unwrap().to_string_lossy().into_owned())
+                && note.contains(leads_to),
+            "{note}"
+        );
+    }
+}
+
+#[test]
+fn a_project_legacy_file_that_links_out_of_the_project_is_left_alone_and_claude_stays_on_the_done_line()
+ {
+    if !file_links_work(
+        "a_project_legacy_file_that_links_out_of_the_project_is_left_alone_and_claude_stays_on_the_done_line",
+    ) {
+        return;
+    }
+    // Claude Code's project-root `.claude.json` from an older release, a link
+    // to a file outside the project that holds only CodeGraph's entry.
+    let fx = Fixture::new("link-local-legacy");
+    let outside = fx.root.join("outside").join("claude.json");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    let legacy = "{\n  \"mcpServers\": {\n    \"codegraph\": {\n      \"command\": \"codegraph\"\n    }\n  }\n}\n";
+    fs::write(&outside, legacy).unwrap();
+    let link = fx.project.join(".claude.json");
+    let text = fx.link(&link, &outside);
+
+    let out = install_summary(&fx, &["install", "--target=claude", "--local", "--yes"]);
+    assert_eq!(read(&outside), legacy, "{out}");
+    assert_eq!(link_text(&link), Some(text), "{out}");
+    assert!(
+        out.contains(&format!(
+            "{} leads through a link to ",
+            fx.cwd().join(".claude.json").display()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("\n\nDone! Restart your agent to use CodeGraph: Claude Code\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_project_folder_that_links_out_of_the_project_gets_nothing_written_into_it() {
+    let fx = Fixture::new("link-local-folder");
+    let outside = fx.root.join("outside-gemini");
+    fs::create_dir_all(&outside).unwrap();
+    let gemini_dir = fx.project.join(".gemini");
+    make_folder_link(&outside, &gemini_dir);
+
+    let output = fx.output(&["install", "--target=gemini", "--local", "--yes"]);
+    let out = all_output(&output);
+    let entries: Vec<String> = fs::read_dir(&outside)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(entries.is_empty(), "{entries:?}: {out}");
+    assert!(is_link(&gemini_dir), "{out}");
+    let settings = fx.cwd().join(".gemini").join("settings.json");
+    assert!(
+        out.contains(&format!("{} leads through a link to ", settings.display())),
+        "{out}"
+    );
+    // The project-root GEMINI.md is still written.
+    assert!(
+        read(&fx.project.join("GEMINI.md")).contains(SECTION_START),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_refresh_that_cannot_write_through_one_agents_link_still_refreshes_the_others() {
+    if !file_links_work(
+        "a_refresh_that_cannot_write_through_one_agents_link_still_refreshes_the_others",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("link-refresh-failure");
+    fx.run(&["install", "--target=codex,gemini", "--global"]);
+    // Codex's instructions file is now a link into a folder that is gone, and
+    // Gemini's section is out of date.
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    fs::remove_file(&agents_md).unwrap();
+    let gone = fx.root.join("gone").join("AGENTS.md");
+    let text = fx.link(&agents_md, &gone);
+    let gemini_md = global_instructions(&fx, "gemini");
+    fs::write(&gemini_md, format!("{LEGACY_BLOCK}\n")).unwrap();
+
+    let output = fx.output(&["skill", "update", "--target=codex,gemini", "--global"]);
+    let out = all_output(&output);
+    assert!(!output.status.success(), "{out}");
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} is a link to ", agents_md.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(
+        note.starts_with("Codex CLI: ") && note.contains("its folder does not exist"),
+        "{note}"
+    );
+    assert_eq!(
+        read(&gemini_md),
+        format!("{}\n", fresh_section("gemini", "global")),
+        "{out}"
+    );
+    assert_eq!(link_text(&agents_md), Some(text), "{out}");
+    assert!(!gone.parent().unwrap().exists(), "{out}");
+}
+
+#[test]
+fn a_config_folder_that_is_a_link_gets_its_files_inside_the_real_folder_and_keeps_the_link() {
+    let fx = Fixture::new("link-config-folder");
+    let real = fx.root.join("dotfiles").join("codex");
+    fs::create_dir_all(&real).unwrap();
+    let codex_dir = fx.home.join(".codex");
+    make_folder_link(&real, &codex_dir);
+
+    let out = fx.run(&["install", "--target=codex", "--global"]);
+    assert!(is_link(&codex_dir), "{out}");
+    assert!(
+        read(&real.join("config.toml")).contains("[mcp_servers.codegraph]"),
+        "{out}"
+    );
+    assert_eq!(
+        read(&real.join("AGENTS.md")),
+        format!("{}\n", fresh_section("codex", "global")),
+        "{out}"
+    );
+
+    let out = fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert!(is_link(&codex_dir), "{out}");
+    assert!(!real.join("AGENTS.md").exists(), "{out}");
+    assert!(!real.join("config.toml").exists(), "{out}");
+}
+
+#[test]
+fn a_link_to_a_file_on_another_volume_is_written_in_that_files_folder() {
+    if !file_links_work("a_link_to_a_file_on_another_volume_is_written_in_that_files_folder") {
+        return;
+    }
+    // The fixture is under the system temporary folder; the file the link
+    // leads to is under the build's target folder, on another volume where
+    // they differ (on Windows CI, C: and D:). A temporary file renamed onto
+    // the target must be made beside the target, not beside the link.
+    let fx = Fixture::new("link-other-volume");
+    let elsewhere = RemovedOnDrop(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "installer-link-volume-{}-{}",
+        std::process::id(),
+        now_nanos()
+    )));
+    let elsewhere = &elsewhere.0;
+    fs::create_dir_all(elsewhere).unwrap();
+    let shared = elsewhere.join("AGENTS.md");
+    fs::write(&shared, "# notes\n").unwrap();
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    let text = fx.link(&agents_md, &shared);
+
+    let out = fx.run(&["install", "--target=codex", "--global"]);
+    let written = read(&shared);
+    let left: Vec<String> = [elsewhere, &fx.home.join(".codex")]
+        .iter()
+        .flat_map(|dir| fs::read_dir(dir).unwrap())
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    let link = link_text(&agents_md);
+    assert_eq!(link, Some(text), "{out}");
+    assert_eq!(
+        written,
+        format!("# notes\n\n{}\n", fresh_section("codex", "global")),
+        "{out}"
+    );
+    assert!(left.is_empty(), "{left:?}: {out}");
+}
+
+// ===================== The skill's files are reported like the others ========
+//
+// A write to the skill's `SKILL.md` or its marker that went wrong was reported
+// `Skipped` and the command still exited 0, and a local uninstall that left a
+// skill file alone because it is outside the project said CodeGraph was not
+// configured. They are reported like any other file now: `Failed`, which makes
+// the command exit non-zero once every agent was handled, or `Skipped` with
+// the note that says why.
+
+#[test]
+fn a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_are_refreshed() {
+    if !file_links_work(
+        "a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_are_refreshed",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("skill-write-failure");
+    fx.run(&["install", "--target=claude,codex", "--global", "--yes"]);
+    // Claude Code's skill file is now a link into a folder that is gone, while
+    // its instructions file is fine.
+    // Joined part by part: the note shows the path with the platform's own
+    // separators, and it is looked for as text.
+    let skill = fx
+        .home
+        .join(".claude")
+        .join("skills")
+        .join("codegraph")
+        .join("SKILL.md");
+    fs::remove_file(&skill).unwrap();
+    fs::remove_file(skill.with_file_name(".codegraph-skill.json")).unwrap();
+    let gone = fx.root.join("gone").join("SKILL.md");
+    let text = fx.link(&skill, &gone);
+    // The note names where the link leads by its real path, which differs
+    // from `gone` where the temporary folder is reached through a link.
+    let leads_to = real_path_as_noted(&fx.root).join("gone").join("SKILL.md");
+    // Codex CLI's skill is missing and its section is out of date.
+    let codex_skill = fx
+        .home
+        .join(".agents")
+        .join("skills")
+        .join("codegraph")
+        .join("SKILL.md");
+    fs::remove_file(&codex_skill).unwrap();
+    let codex_md = global_instructions(&fx, "codex");
+    fs::write(&codex_md, format!("{LEGACY_BLOCK}\n")).unwrap();
+    let failed = format!(
+        "Claude Code: Failed (left unchanged) {}\n",
+        fx.shown(&skill)
+    );
+    let names_the_link = |args: &[&str], out: &str| {
+        let note = out
+            .lines()
+            .find(|line| line.contains(&format!("{} is a link to ", skill.display())))
+            .unwrap_or_else(|| panic!("{args:?}: no note naming the link: {out}"));
+        assert!(
+            note.starts_with("Claude Code: ")
+                && note.contains(&leads_to.display().to_string())
+                && note.contains("its folder does not exist"),
+            "{args:?}: {note}"
+        );
+    };
+
+    let args = ["skill", "update", "--target=claude,codex", "--global"];
+    let output = fx.output(&args);
+    let out = all_output(&output);
+    assert!(!output.status.success(), "{args:?}: {out}");
+    assert!(out.contains(&failed), "{args:?}: {out}");
+    names_the_link(&args, &out);
+    assert!(codex_skill.is_file(), "{args:?}: {out}");
+    assert_eq!(
+        read(&codex_md),
+        format!("{}\n", fresh_section("codex", "global")),
+        "{args:?}: {out}"
+    );
+
+    for args in [
+        &["install", "--target=claude", "--yes"][..],
+        &["skill", "install", "--target=claude"],
+    ] {
+        let output = fx.output(args);
+        let out = all_output(&output);
+        assert!(!output.status.success(), "{args:?}: {out}");
+        assert!(out.contains(&failed), "{args:?}: {out}");
+        names_the_link(args, &out);
+    }
+    assert_eq!(link_text(&skill), Some(text));
+    assert!(!gone.parent().unwrap().exists());
+}
+
+#[test]
+fn a_project_skill_folder_that_links_out_of_the_project_is_named_by_uninstall_and_skill_uninstall()
+{
+    // The project's `.agents/skills` is a link to the folder that holds the
+    // global CodeGraph skill, outside the project.
+    let fx = Fixture::new("skill-folder-out");
+    fx.run(&["skill", "install", "--target=codex", "--global"]);
+    let outside = fx.home.join(".agents").join("skills");
+    let files = [
+        outside.join("codegraph").join("SKILL.md"),
+        outside.join("codegraph").join(".codegraph-skill.json"),
+    ];
+    let before: Vec<Vec<u8>> = files.iter().map(|file| fs::read(file).unwrap()).collect();
+    make_folder_link(&outside, &fx.project.join(".agents").join("skills"));
+    let skill = fx
+        .cwd()
+        .join(".agents")
+        .join("skills")
+        .join("codegraph")
+        .join("SKILL.md");
+
+    for args in [
+        &["uninstall", "--target=codex", "--local"][..],
+        &["skill", "uninstall", "--target=codex", "--location=local"],
+    ] {
+        let output = fx.output(args);
+        let out = all_output(&output);
+        assert!(output.status.success(), "{args:?}: {out}");
+        assert!(
+            out.contains(&format!(
+                "Codex CLI: Skipped (left unchanged) {}\n",
+                skill.display()
+            )),
+            "{args:?}: {out}"
+        );
+        let note = out
+            .lines()
+            .find(|line| line.contains(&format!("{} leads through a link to ", skill.display())))
+            .unwrap_or_else(|| panic!("{args:?}: no note naming the link: {out}"));
+        assert!(
+            note.starts_with("Codex CLI: ") && note.contains("outside the project"),
+            "{args:?}: {note}"
+        );
+        assert!(!out.contains("nothing to remove"), "{args:?}: {out}");
+        for (file, bytes) in files.iter().zip(&before) {
+            assert_eq!(&fs::read(file).unwrap(), bytes, "{args:?}: {out}");
+        }
+    }
+}
+
+// ===================== A project's git metadata is never an agent file ======
+//
+// A clone can carry a link such as `AGENTS.md -> .git/config`: git checks the
+// names of the files it checks out, not where a link leads. A local install
+// took the file it leads to for one inside the project and wrote CodeGraph's
+// section into the repository's own configuration, after which git refused
+// to run there. Git metadata in the project is left alone like a file outside
+// it: the `.git` folder, the `.git` file of a linked worktree or a submodule,
+// and a nested repository's `.git`.
+
+/// Run git with `args` in `dir`.
+fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git")
+}
+
+/// `text`, written with `/`, as a path of this platform.
+fn native(text: &str) -> PathBuf {
+    text.split('/').filter(|part| !part.is_empty()).collect()
+}
+
+#[test]
+fn a_project_link_into_git_metadata_is_left_alone_by_install_and_init() {
+    if !file_links_work("a_project_link_into_git_metadata_is_left_alone_by_install_and_init") {
+        return;
+    }
+    let mut failures = Vec::new();
+    for args in [
+        &["install", "--target=codex", "--local", "--yes"][..],
+        &["init", "--target=codex"],
+    ] {
+        // How the metadata is laid out, the repository it belongs to, and the
+        // file `AGENTS.md` leads to in it.
+        for (layout, repository, metadata) in [
+            ("a .git folder", "", ".git/config"),
+            ("a .git file, as in a linked worktree", "", ".git"),
+            ("a nested repository", "vendor/x", ".git/config"),
+        ] {
+            let context = format!("{args:?} with {layout}");
+            let fx = Fixture::new("git-metadata");
+            let repo = fx.project.join(native(repository));
+            fs::create_dir_all(&repo).unwrap();
+            let gitdir = fx.root.join("gitdir");
+            let mut init = vec!["init", "-q"];
+            if metadata == ".git" {
+                // The `.git` file names the folder that holds the metadata.
+                init.extend(["--separate-git-dir", gitdir.to_str().unwrap()]);
+            }
+            let made = git(&repo, &init);
+            assert!(
+                made.status.success(),
+                "{context}: git {init:?}: {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            let file = repo.join(native(metadata));
+            let before = fs::read(&file).unwrap();
+            let agents_md = fx.project.join("AGENTS.md");
+            let text = fx.link(&agents_md, &native(repository).join(native(metadata)));
+
+            let output = fx.output(args);
+            let out = all_output(&output);
+            if fs::read(&file).unwrap() != before {
+                failures.push(format!("{context}: {} changed: {out}", file.display()));
+            }
+            if link_text(&agents_md).as_ref() != Some(&text) {
+                failures.push(format!("{context}: AGENTS.md is no longer the link: {out}"));
+            }
+            let status = git(&repo, &["status", "--porcelain"]);
+            if !status.status.success() {
+                failures.push(format!(
+                    "{context}: git status fails: {}: {out}",
+                    String::from_utf8_lossy(&status.stderr).trim()
+                ));
+            }
+            if !output.status.success() {
+                failures.push(format!("{context}: exit {:?}: {out}", output.status.code()));
+            }
+            let shown = fx.cwd().join("AGENTS.md");
+            if !out.contains(&format!(
+                "Codex CLI: Skipped (left unchanged) {}\n",
+                shown.display()
+            )) {
+                failures.push(format!("{context}: no Skipped line for AGENTS.md: {out}"));
+            }
+            let note = out.lines().find(|line| {
+                line.contains(&format!("{} leads through a link to ", shown.display()))
+            });
+            if !note.is_some_and(|note| note.contains("git metadata")) {
+                failures.push(format!("{context}: note {note:?}: {out}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn a_project_link_to_a_file_not_made_yet_in_git_metadata_makes_nothing_there() {
+    if !file_links_work("a_project_link_to_a_file_not_made_yet_in_git_metadata_makes_nothing_there")
+    {
+        return;
+    }
+    // `.git/info` is there after `git init`; the file the link names is not.
+    let fx = Fixture::new("git-metadata-not-made-yet");
+    let made = git(&fx.project, &["init", "-q"]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let info = fx.project.join(".git").join("info");
+    let entries = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entries(&info);
+    let agents_md = fx.project.join("AGENTS.md");
+    let text = fx.link(&agents_md, &native(".git/info/agents.md"));
+
+    let output = fx.output(&["install", "--target=codex", "--local", "--yes"]);
+    let out = all_output(&output);
+    assert!(output.status.success(), "{out}");
+    assert_eq!(entries(&info), before, "{out}");
+    assert_eq!(link_text(&agents_md), Some(text), "{out}");
+    let shown = fx.cwd().join("AGENTS.md");
+    assert!(
+        out.contains(&format!(
+            "Codex CLI: Skipped (left unchanged) {}\n",
+            shown.display()
+        )),
+        "{out}"
+    );
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} leads through a link to ", shown.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(
+        note.contains("agents.md") && note.contains("git metadata"),
+        "{note}"
+    );
+}
+
+// ===================== A project's agent file is read only if it is regular ===
+//
+// Before it edits a file, the installer reads it, and that read went through
+// a project's links wherever they led: to a FIFO, which blocks a read until
+// something writes to it, or to `/dev/zero`, which never ends and fills
+// memory. A local install reads a project's agent file only where its real
+// location is a regular file inside the project, outside git metadata; any
+// other is left unchanged with a note. Each command here runs with a
+// deadline, and on Linux with its address space capped, so a read that never
+// ends fails the test instead of hanging it or exhausting the host.
+
+/// How long one command here may run.
+#[cfg(unix)]
+const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Address-space cap of a command here on Linux, where it holds.
+#[cfg(target_os = "linux")]
+const ADDRESS_SPACE_CAP: libc::rlim_t = 2 << 30;
+
+#[cfg(unix)]
+fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path that outlives the call.
+    let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+    assert_eq!(
+        made,
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Lower `command`'s address-space soft limit to [`ADDRESS_SPACE_CAP`], with
+/// glibc's allocator held to two arenas so that the cap bounds reads rather
+/// than per-thread reservations.
+#[cfg(target_os = "linux")]
+fn cap_address_space(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    command.env("MALLOC_ARENA_MAX", "2");
+    // SAFETY: the closure runs in the forked child before exec and calls only
+    // getrlimit and setrlimit, which are async-signal-safe, on its own stack.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_AS, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = limit.rlim_max.min(ADDRESS_SPACE_CAP);
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(unix)]
+impl Fixture {
+    /// [`Fixture::output`], killed at [`READ_LIMIT`] and on Linux run with its
+    /// address space capped, and whether it had to be killed. Its output goes
+    /// to files, so a full pipe never stalls it.
+    fn output_within(&self, args: &[&str]) -> (std::process::Output, bool) {
+        let serial = now_nanos();
+        let stdout = self.root.join(format!("stdout-{serial}"));
+        let stderr = self.root.join(format!("stderr-{serial}"));
+        let mut command = self.command(args);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap());
+        #[cfg(target_os = "linux")]
+        cap_address_space(&mut command);
+        let mut child = command.spawn().expect("run codegraph");
+        let deadline = std::time::Instant::now() + READ_LIMIT;
+        let (status, killed) = loop {
+            if let Some(status) = child.try_wait().expect("wait for codegraph") {
+                break (status, false);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                break (child.wait().expect("reap codegraph"), true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let output = std::process::Output {
+            status,
+            stdout: fs::read(&stdout).unwrap(),
+            stderr: fs::read(&stderr).unwrap(),
+        };
+        (output, killed)
+    }
+}
+
+/// `out` reports `file` as `Skipped (left unchanged)` by `name`, or by any
+/// agent when `name` is empty, with a note that it leads through a link to
+/// something that says `why`.
+#[cfg(unix)]
+fn left_unread(out: &str, name: &str, file: &Path, why: &str, failures: &mut Vec<String>) {
+    if !out.contains(&format!(
+        "{name}: Skipped (left unchanged) {}\n",
+        file.display()
+    )) {
+        failures.push(format!("no Skipped line for {}", file.display()));
+    }
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} leads through a link to ", file.display())));
+    if !note.is_some_and(|note| note.contains(why)) {
+        failures.push(format!("{}: note {note:?}", file.display()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_file_that_leads_to_a_fifo_is_left_unread_and_unchanged() {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let fx = Fixture::new("fifo");
+    let fifo = fx.project.join("pipe");
+    make_fifo(&fifo);
+    let agents_md = fx.project.join("AGENTS.md");
+    let config_toml = fx.project.join(".codex").join("config.toml");
+    let skill = fx
+        .project
+        .join(".agents")
+        .join("skills")
+        .join("codegraph")
+        .join("SKILL.md");
+    let agents_text = fx.link(&agents_md, Path::new("pipe"));
+    let config_text = fx.link(&config_toml, &native("../pipe"));
+    let skill_text = fx.link(&skill, &native("../../../pipe"));
+    let cwd = fx.cwd();
+    let shown = |file: &Path| cwd.join(file.strip_prefix(&fx.project).unwrap());
+
+    for args in [
+        &["install", "--target=codex", "--local", "--yes"][..],
+        &["uninstall", "--target=codex", "--local"],
+    ] {
+        let (output, killed) = fx.output_within(args);
+        let out = all_output(&output);
+        assert!(
+            !killed,
+            "{args:?}: still running after {READ_LIMIT:?}, reading a FIFO: {out}"
+        );
+        assert!(output.status.success(), "{args:?}: {out}");
+        let mut failures = Vec::new();
+        let mut files = vec![&agents_md, &config_toml];
+        // Uninstall deletes the skill's link itself, which is CodeGraph's.
+        if args[0] == "install" {
+            files.push(&skill);
+        }
+        for file in files {
+            left_unread(
+                &out,
+                "Codex CLI",
+                &shown(file),
+                "not a regular file",
+                &mut failures,
+            );
+        }
+        assert!(failures.is_empty(), "{args:?}: {failures:#?}\n{out}");
+        assert_eq!(link_text(&agents_md), Some(agents_text.clone()), "{out}");
+        assert_eq!(link_text(&config_toml), Some(config_text.clone()), "{out}");
+        if args[0] == "install" {
+            assert_eq!(link_text(&skill), Some(skill_text.clone()), "{out}");
+        }
+        assert!(
+            fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
+            "{args:?}: {out}"
+        );
+    }
+
+    // A global agent file is still read through a link wherever it leads.
+    let dotfile = fx.dotfile("AGENTS.md", Some("# shared rules\n"));
+    let global = fx.home.join(".codex").join("AGENTS.md");
+    let global_text = fx.link(&global, &dotfile);
+    let (output, killed) = fx.output_within(&["install", "--target=codex", "--global"]);
+    let out = all_output(&output);
+    assert!(!killed && output.status.success(), "{out}");
+    assert_eq!(
+        read(&dotfile),
+        format!("# shared rules\n\n{}\n", fresh_section("codex", "global")),
+        "{out}"
+    );
+    assert_eq!(link_text(&global), Some(global_text), "{out}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_project_file_that_links_to_dev_zero_is_left_unread_and_unchanged() {
+    let fx = Fixture::new("dev-zero");
+    let agents_md = fx.project.join("AGENTS.md");
+    let text = fx.link(&agents_md, Path::new("/dev/zero"));
+    let shown = fx.cwd().join("AGENTS.md");
+
+    for args in [
+        &["install", "--target=codex", "--local", "--yes"][..],
+        &["uninstall", "--target=codex", "--local"],
+    ] {
+        let (output, killed) = fx.output_within(args);
+        let out = all_output(&output);
+        assert!(
+            !killed,
+            "{args:?}: still running after {READ_LIMIT:?}, reading /dev/zero: {out}"
+        );
+        assert!(output.status.success(), "{args:?}: {out}");
+        let mut failures = Vec::new();
+        left_unread(
+            &out,
+            "Codex CLI",
+            &shown,
+            "/dev/zero, outside the project",
+            &mut failures,
+        );
+        assert!(failures.is_empty(), "{args:?}: {failures:#?}\n{out}");
+        assert!(!out.contains("can't be read"), "{args:?}: {out}");
+        assert_eq!(link_text(&agents_md), Some(text.clone()), "{out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn every_local_target_leaves_each_of_its_files_that_leads_to_a_fifo_unread() {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let fx = Fixture::new("fifo-every-target");
+    let fifo = fx.project.join("pipe");
+    make_fifo(&fifo);
+    // The files each target's local install writes, and the rules file an
+    // older release gave Cursor, which install and uninstall clean up.
+    let mut files = vec![
+        fx.project
+            .join(".cursor")
+            .join("rules")
+            .join("codegraph.mdc"),
+    ];
+    let mut ids = Vec::new();
+    for &(id, locations) in LINKED_TARGETS {
+        if !locations.contains(&"local") {
+            continue;
+        }
+        ids.push(id);
+        for (relative, _) in installed_files(id, "local") {
+            let file = fx.root.join(relative);
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    for file in &files {
+        fx.link(file, &fifo);
+    }
+    let cwd = fx.cwd();
+    let shown = |file: &Path| cwd.join(file.strip_prefix(&fx.project).unwrap());
+    let targets = format!("--target={}", ids.join(","));
+
+    // Detecting the agents (`skill install` and `skill update` without a
+    // target) reads their files too.
+    for args in [
+        &["install", &targets, "--local", "--yes"][..],
+        &["skill", "install", "--local"],
+        &["skill", "update", "--local"],
+        &["uninstall", "--local"],
+    ] {
+        let (output, killed) = fx.output_within(args);
+        let out = all_output(&output);
+        assert!(
+            !killed,
+            "{args:?}: still running after {READ_LIMIT:?}, reading a FIFO: {out}"
+        );
+        assert!(output.status.success(), "{args:?}: {out}");
+        assert!(
+            fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
+            "{args:?}: {out}"
+        );
+        if args[0] == "install" {
+            let mut failures = Vec::new();
+            for file in &files {
+                left_unread(&out, "", &shown(file), "not a regular file", &mut failures);
+            }
+            assert!(failures.is_empty(), "{failures:#?}\n{out}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_global_file_that_leads_to_a_socket_is_still_read_as_it_was() {
+    // A global location is not the project's: the file there is read wherever
+    // its links lead, and a socket fails that read at once, as it always has.
+    // The socket's path is kept short for the platform's limit on it.
+    let fx = Fixture::new("global-socket");
+    let folder = RemovedOnDrop(std::env::temp_dir().join(format!(
+        "cg-s-{}-{}",
+        std::process::id(),
+        now_nanos()
+    )));
+    fs::create_dir_all(&folder.0).unwrap();
+    let socket = folder.0.join("s");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    let text = fx.link(&agents_md, &socket);
+
+    let (output, killed) = fx.output_within(&["install", "--target=codex", "--global"]);
+    let out = all_output(&output);
+    assert!(!killed && output.status.success(), "{out}");
+    assert!(
+        out.contains(&format!(
+            "Codex CLI: Skipped (left unchanged) {}\n",
+            fx.shown(&agents_md)
+        )),
+        "{out}"
+    );
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} can't be read (", agents_md.display())))
+        .unwrap_or_else(|| panic!("no note that the file can't be read: {out}"));
+    assert!(!note.contains("not a regular file"), "{note}");
+    assert_eq!(link_text(&agents_md), Some(text), "{out}");
+}
+
+// `skill status --local` read a project's skill files wherever their links
+// led: it blocked on a FIFO, and it read a file outside the project and
+// called it a locally modified skill. It reads them only where a local
+// install would, and a skill file it leaves unread gets a line that says why,
+// with install's note.
+
+/// Whether `out` has `skill status`'s line for `name` that leaves `file`
+/// unread, with a note that it leads through a link to something that says
+/// `why`.
+#[cfg(unix)]
+fn status_left_unread(out: &str, name: &str, file: &Path, why: &str) -> bool {
+    out.lines().any(|line| {
+        line.starts_with(&format!(
+            "{name}: left unread — {} leads through a link to ",
+            file.display()
+        )) && line.contains(why)
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_status_reads_a_project_skill_file_only_where_a_local_install_would() {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let skill_dir = native(".agents/skills/codegraph");
+    let mut failures = Vec::new();
+    // The skill's file that is a link, whether it leads to a file outside the
+    // project rather than to a FIFO in it, and what its note says.
+    for (file, out_of_project, why) in [
+        ("SKILL.md", false, "not a regular file"),
+        ("SKILL.md", true, "outside the project"),
+        (".codegraph-skill.json", false, "not a regular file"),
+    ] {
+        let fx = Fixture::new("skill-status-left-unread");
+        let fifo = fx.project.join("pipe");
+        make_fifo(&fifo);
+        // Detecting the agents, with no `--target`, reads opencode's config.
+        let opencode_json = fx.project.join("opencode.json");
+        fx.link(&opencode_json, Path::new("pipe"));
+        let notes = fx.root.join("outside").join("notes.md");
+        fs::create_dir_all(notes.parent().unwrap()).unwrap();
+        fs::write(&notes, "# notes, not the skill\n").unwrap();
+        let link = fx.project.join(&skill_dir).join(file);
+        let leads_to = if out_of_project {
+            notes.clone()
+        } else {
+            native("../../../pipe")
+        };
+        let text = fx.link(&link, &leads_to);
+        let shown = fx.cwd().join(&skill_dir).join(file);
+
+        for args in [
+            &["skill", "status", "--target=codex", "--local"][..],
+            &["skill", "status", "--local"],
+        ] {
+            let context = format!("{file} -> {}, {args:?}", leads_to.display());
+            let (output, killed) = fx.output_within(args);
+            let out = all_output(&output);
+            if killed {
+                failures.push(format!(
+                    "{context}: still running after {READ_LIMIT:?}: {out}"
+                ));
+                continue;
+            }
+            if !output.status.success() {
+                failures.push(format!("{context}: exit {:?}: {out}", output.status.code()));
+            }
+            if args.contains(&"--target=codex") {
+                if !status_left_unread(&out, "Codex CLI", &shown, why) {
+                    failures.push(format!("{context}: no line that leaves it unread: {out}"));
+                }
+                if out.contains("locally modified") || out.contains("not installed") {
+                    failures.push(format!("{context}: a status from its content: {out}"));
+                }
+            }
+        }
+        assert_eq!(link_text(&link), Some(text), "{file}");
+        assert!(
+            fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
+            "{file}"
+        );
+        assert_eq!(read(&notes), "# notes, not the skill\n", "{file}");
+    }
+
+    // A global skill file is still read wherever its link leads.
+    let fx = Fixture::new("skill-status-global-link");
+    let notes = fx.dotfile("notes.md", Some("# notes, not the skill\n"));
+    fx.link(&fx.home.join(&skill_dir).join("SKILL.md"), &notes);
+    let (output, killed) = fx.output_within(&["skill", "status", "--target=codex"]);
+    let out = all_output(&output);
+    if killed || !output.status.success() || !out.contains("Codex CLI: locally modified (") {
+        failures.push(format!(
+            "global, killed {killed}, {:?}: {out}",
+            output.status
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn skill_status_leaves_a_project_skill_file_that_links_to_dev_zero_unread() {
+    let fx = Fixture::new("skill-status-dev-zero");
+    let skill = fx.project.join(native(".agents/skills/codegraph/SKILL.md"));
+    let text = fx.link(&skill, Path::new("/dev/zero"));
+    let shown = fx.cwd().join(native(".agents/skills/codegraph/SKILL.md"));
+
+    let (output, killed) = fx.output_within(&["skill", "status", "--target=codex", "--local"]);
+    let out = all_output(&output);
+    assert!(
+        !killed,
+        "still running after {READ_LIMIT:?}, reading /dev/zero: {out}"
+    );
+    assert!(output.status.success(), "{out}");
+    assert!(
+        status_left_unread(&out, "Codex CLI", &shown, "/dev/zero, outside the project"),
+        "{out}"
+    );
+    assert!(!out.contains("not installed"), "{out}");
+    assert_eq!(link_text(&skill), Some(text), "{out}");
+}
+
+// ===================== A write whose file is a folder makes nothing ==========
+//
+// A write makes a temporary file beside the file it replaces and renames it
+// onto that file. When the file a link leads to is a folder, as for a skill
+// file linked to its own project, the temporary file was made beside that
+// folder, outside it, before the rename failed. A write whose file is a
+// folder is reported `Failed (left unchanged)` before anything is made.
+
+/// The names in `folder`, sorted.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// While this lives its folder is read-only, so nothing can be made in it.
+/// Dropping it, also when the test fails, makes the folder writable again so
+/// that the fixture can be removed.
+#[cfg(unix)]
+struct ReadOnlyFolder(PathBuf);
+
+#[cfg(unix)]
+impl ReadOnlyFolder {
+    fn new(folder: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        Self(folder.to_path_buf())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyFolder {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_skill_file_that_leads_to_a_folder_fails_before_anything_is_made_beside_the_folder() {
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!(
+            "[a_skill_file_that_leads_to_a_folder_fails_before_anything_is_made_beside_the_folder] \
+             skipped: running as root, who can write into a read-only folder"
+        );
+        return;
+    }
+    // The project's skill file is a link to the project itself, and Claude
+    // Code's global one a link to the home folder. The folder that holds both
+    // is read-only, so a temporary file made beside either of them fails the
+    // write with a note that it is read-only.
+    let fx = Fixture::new("skill-link-to-folder");
+    let local = fx.project.join(native(".agents/skills/codegraph/SKILL.md"));
+    let local_text = fx.link(&local, &native("../../.."));
+    let global = fx.home.join(native(".claude/skills/codegraph/SKILL.md"));
+    let global_text = fx.link(&global, &fx.home);
+    let before = names_in(&fx.root);
+    let shown_local = fx.cwd().join(native(".agents/skills/codegraph/SKILL.md"));
+    let runs = [
+        (
+            &["skill", "install", "--target=codex", "--location=local"][..],
+            "Codex CLI",
+            shown_local.display().to_string(),
+            shown_local.clone(),
+            fx.cwd(),
+        ),
+        (
+            &["skill", "install", "--target=claude", "--location=global"],
+            "Claude Code",
+            fx.shown(&global),
+            global.clone(),
+            fs::canonicalize(&fx.home).unwrap(),
+        ),
+    ];
+
+    let read_only = ReadOnlyFolder::new(&fx.root);
+    let outputs: Vec<std::process::Output> =
+        runs.iter().map(|(args, ..)| fx.output(args)).collect();
+    drop(read_only);
+    let mut failures = Vec::new();
+    for ((args, name, shown, link, leads_to), output) in runs.iter().zip(&outputs) {
+        let out = all_output(output);
+        if output.status.success() {
+            failures.push(format!("{args:?}: exit 0: {out}"));
+        }
+        if !out.contains(&format!("{name}: Failed (left unchanged) {shown}\n")) {
+            failures.push(format!("{args:?}: no Failed line: {out}"));
+        }
+        let Some(note) = out
+            .lines()
+            .find(|line| line.contains(&format!("{} is a link to ", link.display())))
+        else {
+            failures.push(format!("{args:?}: no note naming the link: {out}"));
+            continue;
+        };
+        if note.contains("read-only") {
+            failures.push(format!(
+                "{args:?}: the write made a temporary file beside the folder the link leads to: {note}"
+            ));
+        }
+        if !(note.starts_with(&format!("{name}: "))
+            && note.contains(&format!(
+                "{} is a link to {}, which is a folder",
+                link.display(),
+                leads_to.display()
+            )))
+        {
+            failures.push(format!("{args:?}: note: {note}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    assert_eq!(names_in(&fx.root), before);
+    assert_eq!(link_text(&local), Some(local_text));
+    assert_eq!(link_text(&global), Some(global_text));
+    for skill in [&local, &global] {
+        assert!(!skill.with_file_name(".codegraph-skill.json").exists());
+    }
+}
+
+// ===================== A chain of links as long as the system follows =======
+//
+// Linux follows 40 links when it opens a file, and CodeGraph follows a chain
+// that ends at a file not made yet itself, from link to link, as far. It took
+// the 40th link for one too many, so a chain of exactly 40 links, which a
+// shell writes through, was refused. A longer chain, or a loop, fails the
+// read before any write: the file is reported `Skipped (left unchanged)` with
+// a note that it can't be read, and the command exits 0.
+
+/// Make `first` a chain of `links` links that ends at `end`: `first` leads to
+/// `<folder>/link2`, that one to `<folder>/link3`, and the last one to `end`.
+/// Each link, with its text.
+#[cfg(unix)]
+fn link_chain(
+    fx: &Fixture,
+    first: &Path,
+    folder: &Path,
+    links: usize,
+    end: &Path,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut made = Vec::new();
+    let mut link = first.to_path_buf();
+    for hop in 2..=links {
+        let next = folder.join(format!("link{hop}"));
+        let text = fx.link(&link, &next);
+        made.push((link, text));
+        link = next;
+    }
+    let text = fx.link(&link, end);
+    made.push((link, text));
+    made
+}
+
+// As many links as Linux follows when it opens a file; a system that follows
+// fewer fails the read of this chain as it does the longer one below.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chain_of_forty_links_to_a_file_not_made_yet_is_written_through() {
+    // The chain, and the home folder the install is given, are named by real
+    // paths: a path through a link of its own, as through a temporary folder
+    // that is one, would add a link to every hop.
+    let fx = Fixture::new("link-chain-40");
+    let root = fs::canonicalize(&fx.root).unwrap();
+    let home = root.join("home");
+    let folder = root.join("chain");
+    let end = folder.join("AGENTS.md");
+    let links = link_chain(
+        &fx,
+        &home.join(".codex").join("AGENTS.md"),
+        &folder,
+        40,
+        &end,
+    );
+
+    let output = fx
+        .command(&["install", "--target=codex", "--yes"])
+        .env("HOME", &home)
+        .output()
+        .expect("run codegraph");
+    let out = all_output(&output);
+    assert!(output.status.success(), "{out}");
+    assert_eq!(
+        read(&end),
+        format!("{}\n", fresh_section("codex", "global")),
+        "{out}"
+    );
+    for (link, text) in &links {
+        assert_eq!(link_text(link).as_ref(), Some(text), "{out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_chain_of_more_links_than_the_system_follows_or_a_loop_is_left_unread() {
+    // One link more than Linux follows, and two links that lead to each other.
+    for (label, links) in [("link-chain-41", 41), ("link-loop", 2)] {
+        let fx = Fixture::new(label);
+        let folder = fx.root.join("chain");
+        let agents_md = fx.home.join(".codex").join("AGENTS.md");
+        let end = if links == 2 {
+            agents_md.clone()
+        } else {
+            folder.join("AGENTS.md")
+        };
+        let made = link_chain(&fx, &agents_md, &folder, links, &end);
+
+        let output = fx.output(&["install", "--target=codex", "--yes"]);
+        let out = all_output(&output);
+        assert!(output.status.success(), "{label}: {out}");
+        assert!(
+            out.contains(&format!(
+                "Codex CLI: Skipped (left unchanged) {}\n",
+                fx.shown(&agents_md)
+            )),
+            "{label}: {out}"
+        );
+        assert!(
+            out.contains(&format!("{} can't be read (", agents_md.display())),
+            "{label}: {out}"
+        );
+        assert!(!folder.join("AGENTS.md").exists(), "{label}: {out}");
+        for (link, text) in &made {
+            assert_eq!(link_text(link).as_ref(), Some(text), "{label}: {out}");
+        }
+    }
+}
+
+// Linux counts every link it follows to open a file, those in each link's own
+// path too. A chain whose links all lead through a folder link was counted by
+// its own links only, half as many: the skill was written to the file at the
+// end of the chain, which the agent can't open through it, and in a project
+// such a chain was left alone as leading out of the project, where the system
+// never gets.
+
+/// Make `first` a chain of `links` links whose every text is a path through
+/// the folder link `<folder>/c`, to `<folder>/c-real`: `first` leads to
+/// `c/link2`, `c-real/link2` to `c/link3`, and the last one to `end`. Opening
+/// `first`, the system follows `2 × links - 1` links. Each link, `c`
+/// included, with its text.
+#[cfg(target_os = "linux")]
+fn chain_through_a_folder_link(
+    fx: &Fixture,
+    first: &Path,
+    folder: &Path,
+    links: usize,
+    end: &Path,
+) -> Vec<(PathBuf, PathBuf)> {
+    let real = folder.join("c-real");
+    fs::create_dir_all(&real).unwrap();
+    let c = folder.join("c");
+    make_folder_link(&real, &c);
+    let mut made = vec![(c.clone(), fs::read_link(&c).unwrap())];
+    let mut link = first.to_path_buf();
+    for hop in 2..=links {
+        let text = fx.link(&link, &c.join(format!("link{hop}")));
+        made.push((link, text));
+        link = real.join(format!("link{hop}"));
+    }
+    let text = fx.link(&link, end);
+    made.push((link, text));
+    made
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_skill_chain_through_a_folder_link_on_every_hop_counts_it_as_the_system_does() {
+    let mut failures = Vec::new();
+    // 41 links in all, one more than Linux follows, and then 39.
+    for links in [21, 20] {
+        let fx = Fixture::new(&format!("skill-chain-through-a-folder-link-{links}"));
+        // Real paths, so that no link of the temporary folder adds to the count.
+        let root = fs::canonicalize(&fx.root).unwrap();
+        let home = root.join("home");
+        let skill = home.join(native(".claude/skills/codegraph/SKILL.md"));
+        let end = root.join(native("dot/files/SKILL.md"));
+        fs::create_dir_all(end.parent().unwrap()).unwrap();
+        let made = chain_through_a_folder_link(&fx, &skill, &root.join("dot"), links, &end);
+
+        let output = fx
+            .command(&["skill", "install", "--target=claude"])
+            .env("HOME", &home)
+            .output()
+            .expect("run codegraph");
+        let out = all_output(&output);
+        let mut found = Vec::new();
+        if links == 21 {
+            if output.status.code() != Some(1) {
+                found.push(format!("exit {:?}", output.status.code()));
+            }
+            if !out.contains(
+                "Claude Code: Failed (left unchanged) ~/.claude/skills/codegraph/SKILL.md\n",
+            ) {
+                found.push("no Failed line for SKILL.md".to_string());
+            }
+            if !out.contains(&format!(
+                "{} is a link that can't be followed (too many levels of links).",
+                skill.display()
+            )) {
+                found.push("no note that the link can't be followed".to_string());
+            }
+            if end.exists() {
+                found.push(format!("{} was written", end.display()));
+            }
+        } else {
+            if !output.status.success() {
+                found.push(format!("exit {:?}", output.status.code()));
+            }
+            if !out.contains("Claude Code: Created ~/.claude/skills/codegraph/SKILL.md\n") {
+                found.push("no Created line for SKILL.md".to_string());
+            }
+            // The system opens the skill through the chain.
+            let written = fs::read(&end).ok();
+            if written.as_ref().is_none_or(Vec::is_empty) || fs::read(&skill).ok() != written {
+                found.push(format!(
+                    "{} does not read as what was written",
+                    skill.display()
+                ));
+            }
+        }
+        for (link, text) in &made {
+            if link_text(link).as_ref() != Some(text) {
+                found.push(format!("{} is no longer the link", link.display()));
+            }
+        }
+        if !found.is_empty() {
+            failures.push(format!("{links} links: {found:#?}\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_project_chain_through_a_folder_link_on_every_hop_counts_it_as_the_system_does() {
+    let mut failures = Vec::new();
+    // The chain ends through `sub`, a folder link to a folder not made yet
+    // out of the project: 42 links in all, and then exactly as many as Linux
+    // follows, 40.
+    for links in [21, 20] {
+        let fx = Fixture::new(&format!("project-chain-through-a-folder-link-{links}"));
+        // Real paths, as the project's are where the install runs.
+        let root = fs::canonicalize(&fx.root).unwrap();
+        let project = root.join("project");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let sub = project.join("sub");
+        make_folder_link(&outside.join("not-yet"), &sub);
+        let skill = project.join(native(".agents/skills/codegraph/SKILL.md"));
+        let mut made = chain_through_a_folder_link(
+            &fx,
+            &skill,
+            &project.join("chain"),
+            links,
+            &sub.join("SKILL.md"),
+        );
+        made.push((sub.clone(), fs::read_link(&sub).unwrap()));
+
+        let output = fx.output(&["install", "--target=codex", "--local", "--yes"]);
+        let out = all_output(&output);
+        let mut found = Vec::new();
+        let leads_out = format!("{} leads through a link to ", skill.display());
+        if links == 21 {
+            if output.status.code() != Some(1) {
+                found.push(format!("exit {:?}", output.status.code()));
+            }
+            if !out.contains(&format!(
+                "Codex CLI: Failed (left unchanged) {}\n",
+                skill.display()
+            )) {
+                found.push("no Failed line for SKILL.md".to_string());
+            }
+            if !out.contains(&format!(
+                "{} is a link that can't be followed (too many levels of links).",
+                skill.display()
+            )) {
+                found.push("no note that the link can't be followed".to_string());
+            }
+            if out.contains(&leads_out) {
+                found.push("a note says where the chain leads".to_string());
+            }
+        } else {
+            if !output.status.success() {
+                found.push(format!("exit {:?}", output.status.code()));
+            }
+            if !out.contains(&format!(
+                "Codex CLI: Skipped (left unchanged) {}\n",
+                skill.display()
+            )) {
+                found.push("no Skipped line for SKILL.md".to_string());
+            }
+            let note = out.lines().find(|line| line.contains(&leads_out));
+            let end = outside.join(native("not-yet/SKILL.md"));
+            if !note.is_some_and(|note| {
+                note.contains(&end.display().to_string()) && note.contains("outside the project")
+            }) {
+                found.push(format!("note {note:?}"));
+            }
+        }
+        if names_in(&outside) != Vec::<String>::new() {
+            found.push(format!(
+                "{} holds {:?}",
+                outside.display(),
+                names_in(&outside)
+            ));
+        }
+        for (link, text) in &made {
+            if link_text(link).as_ref() != Some(text) {
+                found.push(format!("{} is no longer the link", link.display()));
+            }
+        }
+        if !found.is_empty() {
+            failures.push(format!("{links} links: {found:#?}\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+// ===================== A project link into a folder not made yet =============
+//
+// A link in the project to a file or folder in a folder not made yet leads
+// nowhere a write can reach. It was reported `Failed (left unchanged)` with a
+// note to fix the link, and the install exited 1, also when the link leads
+// out of the project or into its git metadata, where a project's agent files
+// are never written. Where it would lead now decides first: followed from
+// link to link, with what is not there yet joined on by name, it is outside
+// the project or in git metadata, so the file is left alone like any other
+// there, `Skipped (left unchanged)` with a note, and the install exits 0.
+
+#[test]
+fn a_project_link_into_a_folder_not_made_yet_outside_the_project_is_left_alone() {
+    if !file_links_work(
+        "a_project_link_into_a_folder_not_made_yet_outside_the_project_is_left_alone",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("link-local-folder-not-made-yet");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    // Nothing is at `outside/not-yet`.
+    let agents_md = fx.project.join("AGENTS.md");
+    let agents_text = fx.link(&agents_md, &outside.join("not-yet").join("AGENTS.md"));
+    let gemini_dir = fx.project.join(".gemini");
+    make_folder_link(&outside.join("not-yet").join("gemini"), &gemini_dir);
+    let gemini_text = fs::read_link(&gemini_dir).unwrap();
+
+    let output = fx.output(&["install", "--target=codex,gemini", "--local", "--yes"]);
+    let out = all_output(&output);
+    let mut failures = Vec::new();
+    if !output.status.success() {
+        failures.push(format!("exit {:?}", output.status.code()));
+    }
+    if out.contains("fix the link") {
+        failures.push("a note asks to fix the link".to_string());
+    }
+    for (name, file, leads_to) in [
+        (
+            "Codex CLI",
+            fx.cwd().join("AGENTS.md"),
+            native("outside/not-yet/AGENTS.md"),
+        ),
+        (
+            "Gemini CLI",
+            fx.cwd().join(".gemini").join("settings.json"),
+            native("outside/not-yet/gemini/settings.json"),
+        ),
+    ] {
+        if !out.contains(&format!(
+            "{name}: Skipped (left unchanged) {}\n",
+            file.display()
+        )) {
+            failures.push(format!("no Skipped line for {}", file.display()));
+        }
+        let note = out
+            .lines()
+            .find(|line| line.contains(&format!("{} leads through a link to ", file.display())));
+        if !note.is_some_and(|note| {
+            note.contains(&leads_to.display().to_string()) && note.contains("outside the project")
+        }) {
+            failures.push(format!("{}: note {note:?}", file.display()));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}\n{out}");
+    assert_eq!(names_in(&outside), Vec::<String>::new(), "{out}");
+    assert_eq!(link_text(&agents_md), Some(agents_text), "{out}");
+    assert_eq!(link_text(&gemini_dir), Some(gemini_text), "{out}");
+}
+
+#[test]
+fn a_project_link_into_a_folder_not_made_yet_in_git_metadata_is_left_alone() {
+    if !file_links_work("a_project_link_into_a_folder_not_made_yet_in_git_metadata_is_left_alone") {
+        return;
+    }
+    // `.git` is there after `git init`; nothing is at `.git/not-yet`.
+    let fx = Fixture::new("git-metadata-folder-not-made-yet");
+    let made = git(&fx.project, &["init", "-q"]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let git_dir = fx.project.join(".git");
+    let before = names_in(&git_dir);
+    let agents_md = fx.project.join("AGENTS.md");
+    let text = fx.link(&agents_md, &native(".git/not-yet/AGENTS.md"));
+
+    let output = fx.output(&["install", "--target=codex", "--local", "--yes"]);
+    let out = all_output(&output);
+    assert!(output.status.success(), "{out}");
+    assert_eq!(names_in(&git_dir), before, "{out}");
+    assert_eq!(link_text(&agents_md), Some(text), "{out}");
+    let shown = fx.cwd().join("AGENTS.md");
+    assert!(
+        out.contains(&format!(
+            "Codex CLI: Skipped (left unchanged) {}\n",
+            shown.display()
+        )),
+        "{out}"
+    );
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} leads through a link to ", shown.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(
+        note.contains(&native(".git/not-yet/AGENTS.md").display().to_string())
+            && note.contains("git metadata"),
+        "{note}"
+    );
+}
+
+#[test]
+fn a_folder_link_on_the_way_into_a_folder_not_made_yet_is_followed_to_where_it_leads() {
+    if !file_links_work(
+        "a_folder_link_on_the_way_into_a_folder_not_made_yet_is_followed_to_where_it_leads",
+    ) {
+        return;
+    }
+    // `sub` is a folder link to a folder not made yet, out of the project or
+    // into its git metadata, and `AGENTS.md` and `.gemini` lead through it.
+    // Taken by its name, `sub` looked like a folder of the project, so the
+    // install tried to write there and failed.
+    let mut failures = Vec::new();
+    for (layout, why) in [("outside", "outside the project"), ("git", "git metadata")] {
+        let fx = Fixture::new(&format!("link-on-the-way-{layout}"));
+        // The folder `sub` leads into, which holds nothing named `not-yet`,
+        // and that folder by the end of its path.
+        let (holder, leads_to) = if layout == "git" {
+            let made = git(&fx.project, &["init", "-q"]);
+            assert!(
+                made.status.success(),
+                "{}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            (fx.project.join(".git"), native(".git/not-yet"))
+        } else {
+            (fx.root.join("outside"), native("outside/not-yet"))
+        };
+        fs::create_dir_all(&holder).unwrap();
+        let before = names_in(&holder);
+        let sub = fx.project.join("sub");
+        make_folder_link(&holder.join("not-yet"), &sub);
+        let sub_text = fs::read_link(&sub).unwrap();
+        let agents_md = fx.project.join("AGENTS.md");
+        let agents_text = fx.link(&agents_md, &native("sub/AGENTS.md"));
+        let gemini_dir = fx.project.join(".gemini");
+        make_folder_link(&sub.join("gemini"), &gemini_dir);
+        let gemini_text = fs::read_link(&gemini_dir).unwrap();
+
+        let output = fx.output(&["install", "--target=codex,gemini", "--local", "--yes"]);
+        let out = all_output(&output);
+        let mut found = Vec::new();
+        if !output.status.success() {
+            found.push(format!("exit {:?}", output.status.code()));
+        }
+        if out.contains("fix the link") {
+            found.push("a note asks to fix the link".to_string());
+        }
+        let cwd = fx.cwd();
+        for (name, file, end) in [
+            (
+                "Codex CLI",
+                cwd.join("AGENTS.md"),
+                leads_to.join("AGENTS.md"),
+            ),
+            (
+                "Gemini CLI",
+                cwd.join(".gemini").join("settings.json"),
+                leads_to.join("gemini").join("settings.json"),
+            ),
+            (
+                "Gemini CLI",
+                cwd.join(native(".gemini/skills/codegraph/SKILL.md")),
+                leads_to.join(native("gemini/skills/codegraph/SKILL.md")),
+            ),
+        ] {
+            if !out.contains(&format!(
+                "{name}: Skipped (left unchanged) {}\n",
+                file.display()
+            )) {
+                found.push(format!("no Skipped line for {}", file.display()));
+            }
+            let note = out.lines().find(|line| {
+                line.contains(&format!("{} leads through a link to ", file.display()))
+            });
+            if !note
+                .is_some_and(|note| note.contains(&end.display().to_string()) && note.contains(why))
+            {
+                found.push(format!("{}: note {note:?}", file.display()));
+            }
+        }
+        if names_in(&holder) != before {
+            found.push(format!(
+                "{} holds {:?}, not {before:?}",
+                holder.display(),
+                names_in(&holder)
+            ));
+        }
+        for (link, text) in [
+            (&sub, sub_text),
+            (&agents_md, agents_text),
+            (&gemini_dir, gemini_text),
+        ] {
+            if link_text(link).as_ref() != Some(&text) {
+                found.push(format!("{} is no longer the link", link.display()));
+            }
+        }
+        if !found.is_empty() {
+            failures.push(format!("{layout}: {found:#?}\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+// ===================== A config folder that links into a folder not made yet
+//
+// A file in a folder that is a link into a folder not made yet, as `~/.gemini`
+// is when it links into a dotfiles repository not cloned yet, can't be
+// written: no folder is made where a link points. The write still tried to
+// make the folder, which failed with the system's "File exists", a note that
+// named neither the link nor where it leads. It fails before anything is made
+// now, with the note of a link into a folder that does not exist: it names the
+// link and where the file would be.
+
+#[test]
+fn a_config_folder_that_links_into_a_folder_not_made_yet_fails_with_a_note_naming_the_link() {
+    let mut failures = Vec::new();
+    for location in ["global", "local"] {
+        let fx = Fixture::new(&format!("config-folder-link-not-made-yet-{location}"));
+        // The folder that holds the link as the install names it, and the
+        // folder the link leads into, which holds nothing named `not-yet`.
+        let (at, holder) = if location == "global" {
+            (fx.home.clone(), fx.home.join("dot"))
+        } else {
+            (fx.cwd(), fx.cwd())
+        };
+        fs::create_dir_all(&holder).unwrap();
+        let gemini_dir = at.join(".gemini");
+        make_folder_link(&holder.join("not-yet"), &gemini_dir);
+        let text = fs::read_link(&gemini_dir).unwrap();
+        let leads_to = real_path_as_noted(&holder).join("not-yet");
+        let mut files = vec![native("settings.json"), native("skills/codegraph/SKILL.md")];
+        // In a project, GEMINI.md is beside the folder, not in it.
+        if location == "global" {
+            files.push(native("GEMINI.md"));
+        }
+
+        let output = fx.output(&[
+            "install",
+            "--target=gemini",
+            &format!("--{location}"),
+            "--yes",
+        ]);
+        let out = all_output(&output);
+        let mut found = Vec::new();
+        if output.status.code() != Some(1) {
+            found.push(format!("exit {:?}", output.status.code()));
+        }
+        for file in &files {
+            let path = gemini_dir.join(file);
+            let shown = if location == "global" {
+                fx.shown(&path)
+            } else {
+                path.display().to_string()
+            };
+            if !out.contains(&format!("Gemini CLI: Failed (left unchanged) {shown}\n")) {
+                found.push(format!("no Failed line for {shown}"));
+            }
+            let note = format!(
+                "Gemini CLI: {} is a link to {}, which can't be written (its folder does not exist). CodeGraph writes through a link and never replaces it with a copy: fix the link or make its file writable, then run this again.",
+                gemini_dir.display(),
+                leads_to.join(file).display()
+            );
+            if !out.lines().any(|line| line == note) {
+                found.push(format!("no line {note:?}"));
+            }
+        }
+        let mut made = vec![".gemini".to_string(), "dot".to_string()];
+        if location == "local" {
+            let gemini_md = at.join("GEMINI.md");
+            if !out.contains(&format!("Gemini CLI: Created {}\n", gemini_md.display())) {
+                found.push(format!("no Created line for {}", gemini_md.display()));
+            }
+            made = vec![".gemini".to_string(), "GEMINI.md".to_string()];
+        } else if names_in(&holder) != Vec::<String>::new() {
+            found.push(format!(
+                "{} holds {:?}",
+                holder.display(),
+                names_in(&holder)
+            ));
+        }
+        if names_in(&at) != made {
+            found.push(format!("{} holds {:?}", at.display(), names_in(&at)));
+        }
+        if link_text(&gemini_dir) != Some(text) {
+            found.push(format!("{} is no longer the link", gemini_dir.display()));
+        }
+        if !found.is_empty() {
+            failures.push(format!("{location}: {found:#?}\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+// With no link on the way that leads nowhere, a config folder that is a file,
+// or a link to one, gets the notes it had: its config and instructions files
+// can't be read, and the skill file can't be written.
+#[cfg(unix)]
+#[test]
+fn a_config_folder_that_is_a_file_or_a_link_to_one_keeps_the_notes_it_had() {
+    let mut failures = Vec::new();
+    for location in ["global", "local"] {
+        for shape in ["file", "link to a file"] {
+            let fx = Fixture::new(&format!(
+                "config-folder-not-a-folder-{location}-{}",
+                shape.replace(' ', "-")
+            ));
+            let at = if location == "global" {
+                fx.home.clone()
+            } else {
+                fx.cwd()
+            };
+            let gemini_dir = at.join(".gemini");
+            if shape == "file" {
+                fs::write(&gemini_dir, "not a folder\n").unwrap();
+            } else {
+                let file = at.join("a-file");
+                fs::write(&file, "not a folder\n").unwrap();
+                fx.link(&gemini_dir, &file);
+            }
+            let mut made = names_in(&at);
+
+            let output = fx.output(&[
+                "install",
+                "--target=gemini",
+                &format!("--{location}"),
+                "--yes",
+            ]);
+            let out = all_output(&output);
+            let mut found = Vec::new();
+            if output.status.code() != Some(1) {
+                found.push(format!("exit {:?}", output.status.code()));
+            }
+            let unread = |file: &str| {
+                let path = gemini_dir.join(file);
+                format!(
+                    "Gemini CLI: {} can't be read ({}), so CodeGraph left it unchanged. Fix that, then run this again.",
+                    path.display(),
+                    fs::read(&path).unwrap_err()
+                )
+            };
+            let skill_dir = gemini_dir.join(native("skills/codegraph"));
+            let mut notes = vec![
+                unread("settings.json"),
+                format!(
+                    "Gemini CLI: {} can't be written ({}), so CodeGraph left it unchanged. Fix that, then run this again.",
+                    skill_dir.join("SKILL.md").display(),
+                    fs::create_dir_all(&skill_dir).unwrap_err()
+                ),
+            ];
+            if location == "global" {
+                notes.push(unread("GEMINI.md"));
+            } else {
+                made.push("GEMINI.md".to_string());
+                made.sort();
+            }
+            for note in &notes {
+                if !out.lines().any(|line| line == note) {
+                    found.push(format!("no line {note:?}"));
+                }
+            }
+            if names_in(&at) != made {
+                found.push(format!("{} holds {:?}", at.display(), names_in(&at)));
+            }
+            if !found.is_empty() {
+                failures.push(format!("{location}, {shape}: {found:#?}\n{out}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+// ===================== A rewritten file keeps its permissions ================
+//
+// A write renames a new temporary file onto the file it replaces, and a new
+// file gets the default permissions, so a `0600` config, or the `0600` file a
+// link leads to, was left readable by others (`0644` under a `022` umask).
+// On Unix the file keeps the permission bits it had; a file not made yet
+// still gets the default ones.
+
+/// `path`'s permission bits.
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[cfg(unix)]
+impl Fixture {
+    /// [`Fixture::output`] with the umask `022`.
+    fn output_with_umask_022(&self, args: &[&str]) -> std::process::Output {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = self.command(args);
+        // SAFETY: the closure runs in the forked child before exec and calls
+        // only umask, which is async-signal-safe and cannot fail.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o022);
+                Ok(())
+            });
+        }
+        command.output().expect("run codegraph")
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_install_and_uninstall_rewrite_keeps_its_permissions_and_a_new_one_gets_the_defaults() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fx = Fixture::new("permissions");
+    fx.write_codex_config("model = \"o3\"\n");
+    let config_toml = fx.codex_config();
+    fs::set_permissions(&config_toml, fs::Permissions::from_mode(0o600)).unwrap();
+    // `~/.codex/AGENTS.md` is a link to a `0600` file in a dotfiles folder.
+    let shared = fx.dotfile("AGENTS.md", Some("# shared rules\n"));
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    let text = fx.link(&agents_md, &shared);
+
+    for (args, codegraph_in_them) in [
+        (&["install", "--target=codex", "--global"][..], true),
+        (&["uninstall", "--target=codex", "--global"], false),
+    ] {
+        let output = fx.output_with_umask_022(args);
+        let out = all_output(&output);
+        assert!(output.status.success(), "{args:?}: {out}");
+        assert_eq!(
+            read(&config_toml).contains("[mcp_servers.codegraph]"),
+            codegraph_in_them,
+            "{args:?}: {out}"
+        );
+        assert_eq!(
+            read(&shared).contains(SECTION_START),
+            codegraph_in_them,
+            "{args:?}: {out}"
+        );
+        assert_eq!(
+            (mode(&config_toml), mode(&shared)),
+            (0o600, 0o600),
+            "{args:?}: {out}"
+        );
+        assert_eq!(
+            link_text(&agents_md).as_ref(),
+            Some(&text),
+            "{args:?}: {out}"
+        );
+    }
+
+    // The files a first install makes get the default permissions.
+    let fx = Fixture::new("permissions-new");
+    let output = fx.output_with_umask_022(&["install", "--target=codex", "--global"]);
+    let out = all_output(&output);
+    assert!(output.status.success(), "{out}");
+    assert_eq!(
+        (
+            mode(&fx.codex_config()),
+            mode(&fx.home.join(".codex").join("AGENTS.md"))
+        ),
+        (0o644, 0o644),
+        "{out}"
+    );
 }

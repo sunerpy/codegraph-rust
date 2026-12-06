@@ -36,8 +36,8 @@ use std::path::PathBuf;
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    ConfigRead, mcp_server_config, read_config_file, read_json_file,
-    remove_codegraph_from_config_file, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    ConfigRead, create_dirs, created_json, mcp_server_config, read_config_file, read_json_file,
+    remove_codegraph_from_config_file, reported_jsonc, to_upstream_json, upsert_nested_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -197,7 +197,7 @@ impl AgentTarget for QoderTarget {
                         "For live auto-update run `codegraph init --target=qoder` inside each project.".to_string(),
                     ];
                     // Nothing changed when the file was left unchanged.
-                    if mcp.0.action != FileAction::Skipped {
+                    if !mcp.0.action.left_alone() {
                         notes.push("Restart Qoder for MCP changes to take effect.".to_string());
                     }
                     WriteResult::for_file(mcp, notes)
@@ -216,7 +216,7 @@ impl AgentTarget for QoderTarget {
                 let file = qoder_local_mcp_json(ctx);
                 let mcp = write_mcp_entry(ctx, loc, &file);
                 // Nothing was configured when the file was left unchanged.
-                let notes = if mcp.0.action == FileAction::Skipped {
+                let notes = if mcp.0.action.left_alone() {
                     Vec::new()
                 } else {
                     vec![
@@ -294,47 +294,34 @@ impl AgentTarget for QoderTarget {
 // Upsert the codegraph entry into the resolved file. ALWAYS `create_dir_all`s the
 // parent first (mirror kiro.rs / trae.rs) — the SharedClientCache / `.qoder` dir
 // is not guaranteed to pre-exist on the LOCAL path.
-// The note is for a config that can't be read as UTF-8 text.
+// The note is for a config that can't be read as UTF-8 text or written.
 fn write_mcp_entry(
     ctx: &InstallContext,
     loc: Location,
     file: &std::path::Path,
 ) -> (FileWrite, Option<String>) {
     if let Some(dir) = file.parent() {
-        let _ = fs::create_dir_all(dir);
+        let _ = create_dirs(dir);
     }
     let after = build_qoder_mcp_config(ctx, loc);
-    let write = match read_config_file(file) {
-        ConfigRead::Unreadable(note) => {
-            let file = FileWrite {
-                path: file.to_path_buf(),
-                action: FileAction::Skipped,
-            };
-            return (file, Some(note));
-        }
-        ConfigRead::Unparseable => FileWrite {
-            path: file.to_path_buf(),
-            action: FileAction::Skipped,
-        },
+    let (action, note) = match read_config_file(file) {
+        ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
+        ConfigRead::Unparseable => (FileAction::Skipped, None),
         ConfigRead::Missing => {
             let mut config = Map::new();
             upsert_mcp_server(&mut config, "codegraph", after);
-            let _ = write_json_file(file, &config);
-            FileWrite {
-                path: file.to_path_buf(),
-                action: FileAction::Created,
-            }
+            created_json(file, &config)
         }
-        ConfigRead::Parsed(_) => {
-            let action = upsert_nested_key_jsonc(file, "mcpServers", "codegraph", &after, None)
-                .unwrap_or(FileAction::Skipped);
-            FileWrite {
-                path: file.to_path_buf(),
-                action,
-            }
-        }
+        ConfigRead::Parsed(_) => reported_jsonc(
+            file,
+            upsert_nested_key_jsonc(file, "mcpServers", "codegraph", &after, None),
+        ),
     };
-    (write, None)
+    let file = FileWrite {
+        path: file.to_path_buf(),
+        action,
+    };
+    (file, note)
 }
 
 pub static QODER_TARGET: QoderTarget = QoderTarget;

@@ -7,15 +7,15 @@
 //! No permissions concept; instructions are no longer written (a stale rules
 //! file is swept on install for self-heal).
 
-use std::fs;
 use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, mcp_server_config,
-    read_config_file, read_json_file, remove_codegraph_from_config_file, strip_marked_sections,
-    to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, atomic_write_file, created_json,
+    delete_file, is_fenced, mcp_server_config, read_config_file, read_file_to_string,
+    read_json_file, remove_codegraph_from_config_file, reported, reported_jsonc,
+    strip_marked_sections, to_upstream_json, upsert_nested_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -84,15 +84,16 @@ impl AgentTarget for CursorTarget {
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let (mcp, note) = write_mcp_entry(ctx, loc);
         // Nothing changed when the MCP config was left unchanged.
-        let changed = mcp.action != FileAction::Skipped;
+        let changed = !mcp.action.left_alone();
         let mut files = vec![mcp];
+        let mut notes: Vec<String> = note.into_iter().collect();
         if loc == Location::Local {
-            let cleanup = remove_rules_entry(ctx);
-            if cleanup.action == FileAction::Removed {
+            let (cleanup, note) = remove_rules_entry(ctx);
+            if cleanup.action != FileAction::NotFound {
                 files.push(cleanup);
+                notes.extend(note);
             }
         }
-        let mut notes: Vec<String> = note.into_iter().collect();
         if changed {
             notes.push("Restart Cursor for MCP changes to take effect.".to_string());
         }
@@ -107,13 +108,13 @@ impl AgentTarget for CursorTarget {
             path: mcp_path,
             action,
         }];
+        let mut notes: Vec<String> = note.into_iter().collect();
         if loc == Location::Local {
-            files.push(remove_rules_entry(ctx));
+            let (cleanup, note) = remove_rules_entry(ctx);
+            files.push(cleanup);
+            notes.extend(note);
         }
-        WriteResult {
-            files,
-            notes: note.into_iter().collect(),
-        }
+        WriteResult { files, notes }
     }
 
     // Ports cursorTarget.printConfig (cursor.ts:151).
@@ -123,6 +124,15 @@ impl AgentTarget for CursorTarget {
             &json!({ "mcpServers": { "codegraph": build_cursor_mcp_config(ctx, loc) } }),
         );
         format!("# Add to {}\n\n{snippet}\n", target.display())
+    }
+
+    // The stale rules file install sweeps: leaving it does not keep the MCP
+    // server from being added.
+    fn other_config_paths(&self, ctx: &InstallContext, loc: Location) -> Vec<PathBuf> {
+        match loc {
+            Location::Local => vec![rules_path(ctx)],
+            Location::Global => Vec::new(),
+        }
     }
 
     fn supports_skills(&self, _loc: Location) -> bool {
@@ -142,50 +152,48 @@ impl AgentTarget for CursorTarget {
 fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = mcp_json_path(ctx, loc);
     let after = build_cursor_mcp_config(ctx, loc);
-    let write = match read_config_file(&file) {
-        ConfigRead::Unreadable(note) => {
-            let file = FileWrite {
-                path: file,
-                action: FileAction::Skipped,
-            };
-            return (file, Some(note));
-        }
-        ConfigRead::Unparseable => FileWrite {
-            path: file,
-            action: FileAction::Skipped,
-        },
+    let (action, note) = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
+        ConfigRead::Unparseable => (FileAction::Skipped, None),
         ConfigRead::Missing => {
             let mut config = Map::new();
             upsert_mcp_server(&mut config, "codegraph", after);
-            let _ = write_json_file(&file, &config);
-            FileWrite {
-                path: file,
-                action: FileAction::Created,
-            }
+            created_json(&file, &config)
         }
-        ConfigRead::Parsed(_) => {
-            let action = upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None)
-                .unwrap_or(FileAction::Skipped);
-            FileWrite { path: file, action }
-        }
+        ConfigRead::Parsed(_) => reported_jsonc(
+            &file,
+            upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None),
+        ),
     };
-    (write, None)
+    (FileWrite { path: file, action }, note)
 }
 
-// Ports removeRulesEntry (cursor.ts:208).
-fn remove_rules_entry(ctx: &InstallContext) -> FileWrite {
+// Ports removeRulesEntry (cursor.ts:208). The rules file is CodeGraph's own,
+// so a link there is deleted like the file, as upstream does (#2768); the
+// note is for a change that went wrong.
+fn remove_rules_entry(ctx: &InstallContext) -> (FileWrite, Option<String>) {
     let file = rules_path(ctx);
     if !file.exists() {
-        return FileWrite {
+        let file = FileWrite {
             path: file,
             action: FileAction::NotFound,
         };
+        return (file, None);
     }
-    let Ok(content) = fs::read_to_string(&file) else {
-        return FileWrite {
-            path: file,
-            action: FileAction::NotFound,
-        };
+    let content = match read_file_to_string(&file) {
+        Ok(content) => content,
+        // A file a local uninstall would not read may still hold CodeGraph's section.
+        Err(error) if is_fenced(&error) => {
+            let (action, note) = reported(&file, Err(error));
+            return (FileWrite { path: file, action }, note);
+        }
+        Err(_) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::NotFound,
+            };
+            return (file, None);
+        }
     };
     let our_frontmatter = MDC_FRONTMATTER.trim();
 
@@ -199,35 +207,33 @@ fn remove_rules_entry(ctx: &InstallContext) -> FileWrite {
             .strip_prefix('\u{feff}')
             .unwrap_or(&remainder)
             .trim();
-        if rest.is_empty() || rest == our_frontmatter {
-            let _ = fs::remove_file(&file);
+        let changed = if rest.is_empty() || rest == our_frontmatter {
+            delete_file(&file)
         } else {
-            let _ = super::super::shared::atomic_write_file(&file, &remainder);
-        }
-        return FileWrite {
-            path: file,
-            action: FileAction::Removed,
+            atomic_write_file(&file, &remainder)
         };
+        let (action, note) = reported(&file, changed.map(|()| FileAction::Removed));
+        return (FileWrite { path: file, action }, note);
     }
 
     if content.trim() == our_frontmatter {
-        let _ = fs::remove_file(&file);
-        return FileWrite {
-            path: file,
-            action: FileAction::Removed,
-        };
+        let (action, note) = reported(&file, delete_file(&file).map(|()| FileAction::Removed));
+        return (FileWrite { path: file, action }, note);
     }
 
-    FileWrite {
+    let file = FileWrite {
         path: file,
         action: FileAction::NotFound,
-    }
+    };
+    (file, None)
 }
 
 pub static CURSOR_TARGET: CursorTarget = CursorTarget;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn ctx() -> InstallContext {
@@ -413,7 +419,8 @@ mod tests {
             format!("user rule text\n\n{CODEGRAPH_SECTION_START}\nours\n{CODEGRAPH_SECTION_END}\n"),
         )
         .unwrap();
-        let result = remove_rules_entry(&fx.ctx);
+        let (result, note) = remove_rules_entry(&fx.ctx);
+        assert_eq!(note, None);
         assert_eq!(result.action, FileAction::Removed);
         let remaining = fs::read_to_string(&rules).unwrap();
         assert!(remaining.contains("user rule text"));
@@ -435,7 +442,8 @@ mod tests {
         )
         .unwrap();
 
-        let result = remove_rules_entry(&fx.ctx);
+        let (result, note) = remove_rules_entry(&fx.ctx);
+        assert_eq!(note, None);
 
         assert!(rules.exists(), "the user's rules file is kept");
         assert_eq!(
@@ -451,7 +459,8 @@ mod tests {
         let rules = rules_path(&fx.ctx);
         fs::create_dir_all(rules.parent().unwrap()).unwrap();
         fs::write(&rules, format!("{MDC_FRONTMATTER}\n")).unwrap();
-        let result = remove_rules_entry(&fx.ctx);
+        let (result, note) = remove_rules_entry(&fx.ctx);
+        assert_eq!(note, None);
         assert_eq!(result.action, FileAction::Removed);
         assert!(!rules.exists());
     }
@@ -459,7 +468,8 @@ mod tests {
     #[test]
     fn remove_rules_entry_missing_is_not_found() {
         let fx = TempCursor::new("rules-missing");
-        let result = remove_rules_entry(&fx.ctx);
+        let (result, note) = remove_rules_entry(&fx.ctx);
+        assert_eq!(note, None);
         assert_eq!(result.action, FileAction::NotFound);
     }
 
@@ -469,7 +479,8 @@ mod tests {
         let rules = rules_path(&fx.ctx);
         fs::create_dir_all(rules.parent().unwrap()).unwrap();
         fs::write(&rules, "totally unrelated rule\n").unwrap();
-        let result = remove_rules_entry(&fx.ctx);
+        let (result, note) = remove_rules_entry(&fx.ctx);
+        assert_eq!(note, None);
         assert_eq!(result.action, FileAction::NotFound);
         assert!(rules.exists());
     }

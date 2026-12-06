@@ -120,7 +120,9 @@ the local MCP server to appear. Install finds the `[mcp_servers.codegraph]`
 table however `config.toml` writes it, never adds a second one, and leaves an
 entry written with dotted keys or as an inline table as it is;
 [`codegraph install`](cli.md#codegraph-install--uninstall--wire-up-ai-agents)
-lists the shapes it leaves alone.
+lists the shapes it leaves alone. A `config.toml` or `AGENTS.md` that is a link,
+for example into a dotfiles repository, is written through and stays a link; in
+a project, one that leads out of the project is left unchanged with a note.
 
 ---
 
