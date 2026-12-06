@@ -2118,6 +2118,16 @@ impl Drop for RemovedOnDrop {
     }
 }
 
+/// The real path of `path`, which exists, as a note names it: on Windows
+/// without the `\\?\` prefix `canonicalize` puts in front.
+fn real_path_as_noted(path: &Path) -> PathBuf {
+    let real = fs::canonicalize(path).unwrap();
+    match real.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => real,
+    }
+}
+
 /// The combined output of a finished command.
 fn all_output(output: &std::process::Output) -> String {
     format!(
@@ -2863,6 +2873,9 @@ fn a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_ar
     fs::remove_file(skill.with_file_name(".codegraph-skill.json")).unwrap();
     let gone = fx.root.join("gone").join("SKILL.md");
     let text = fx.link(&skill, &gone);
+    // The note names where the link leads by its real path, which differs
+    // from `gone` where the temporary folder is reached through a link.
+    let leads_to = real_path_as_noted(&fx.root).join("gone").join("SKILL.md");
     // Codex CLI's skill is missing and its section is out of date.
     let codex_skill = fx.home.join(".agents/skills/codegraph/SKILL.md");
     fs::remove_file(&codex_skill).unwrap();
@@ -2879,7 +2892,7 @@ fn a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_ar
             .unwrap_or_else(|| panic!("{args:?}: no note naming the link: {out}"));
         assert!(
             note.starts_with("Claude Code: ")
-                && note.contains(&gone.display().to_string())
+                && note.contains(&leads_to.display().to_string())
                 && note.contains("its folder does not exist"),
             "{args:?}: {note}"
         );
