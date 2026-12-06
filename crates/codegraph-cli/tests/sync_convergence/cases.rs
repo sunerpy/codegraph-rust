@@ -16096,6 +16096,56 @@ pub fn typescript_negated_workspace_glob_comes_to_leave_a_member_out() -> Case {
         .no_edge_after("function main", "calls", "function fmt")
 }
 
+/// A pnpm workspace whose one glob walks every folder below `packages/`.
+const WS_WALK_PNPM: &str = "packages:\n  - 'packages/**'\n";
+
+/// #2638's walk in a sync: folders come into the walk of `packages/**`
+/// and name no member, an empty folder below a member's sources and a
+/// build's `dist/esm/a/d`, which the scan does not index. The members stay
+/// as they were, so no synthesis step runs again, and the folders the walk
+/// lists are recorded as a fresh index records them.
+pub fn typescript_workspace_walk_gains_folders_that_name_no_member() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file("packages/utils/src/a/d/zero.ts", "export const zero = 0;\n")
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .mkdir("packages/utils/src/a/d/empty")
+        .mkdir("packages/utils/dist")
+        .mkdir("packages/utils/dist/esm")
+        .mkdir("packages/utils/dist/esm/a")
+        .mkdir("packages/utils/dist/esm/a/d")
+        .edge_throughout("function main", "calls", "function fmt")
+        .reruns_nothing()
+}
+
+/// The guard beside it: a member's folder comes into the same walk, its
+/// manifest and its module together, two folders below `packages/`. The
+/// members move, so every JavaScript-family file re-resolves and the
+/// synthesis stage runs whole; the import resolves into the new member.
+pub fn typescript_workspace_walk_gains_a_member_folder() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file("packages/kit/package.json", "{\"name\":\"@acme/kit\"}\n")
+        .file("packages/kit/src/a/d/zero.ts", "export const zero = 0;\n")
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .mkdir("packages/internal")
+        .mkdir("packages/internal/utils")
+        .write(
+            "packages/internal/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .write("packages/internal/utils/index.ts", WS_NESTED_FMT)
+        .edge_after("function main", "calls", "function fmt")
+        .whole_stage()
+}
+
 /// W5-06: a Tauri config appearing makes the project a Tauri one: the
 /// command reference an `invoke` call site gains at extraction, parked here
 /// with no command to bind, and the detected frameworks match a fresh index.

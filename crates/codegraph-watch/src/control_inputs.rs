@@ -1502,4 +1502,100 @@ mod tests {
             assert!(below.is_empty(), "{workspaces}: listed {below:?}");
         }
     }
+
+    /// A temp directory holding `repo/`, the project root, beside
+    /// `index.db`: a pnpm workspace whose glob walks every folder below
+    /// `packages/`, with one member, `@acme/p0`, and folders of sources
+    /// below it.
+    struct WalkTree {
+        base: PathBuf,
+    }
+
+    impl Drop for WalkTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    impl WalkTree {
+        fn new(tag: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "cg-control-inputs-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let tree = Self { base };
+            for (relative, text) in [
+                ("package.json", "{\"name\":\"root\"}\n"),
+                ("pnpm-workspace.yaml", "packages:\n  - 'packages/**'\n"),
+                ("packages/p0/package.json", "{\"name\":\"@acme/p0\"}\n"),
+                ("packages/p0/src/a/d/f0.ts", "export const f0 = 0;\n"),
+            ] {
+                tree.write(relative, text);
+            }
+            tree
+        }
+
+        fn root(&self) -> PathBuf {
+            self.base.join("repo")
+        }
+
+        fn write(&self, relative: &str, text: &str) {
+            let path = self.root().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    /// #2638's walk: a folder coming into a workspace glob's walk that
+    /// names no member, an empty one below a member's sources or a build's
+    /// `dist/esm/a/d`, moves no JS input, whether a CLI sync reads the kind
+    /// again or a watcher's sync is handed the new folders: the members are
+    /// what they were, so no JavaScript-family file re-resolves. The row
+    /// still records the new folders, so the watcher hears what comes into
+    /// them. A member's folder that comes in moves the kind.
+    #[test]
+    fn a_folder_a_workspace_walk_lists_moves_the_js_kind_only_with_the_members() {
+        let tree = WalkTree::new("walk-folders");
+        let root = tree.root();
+        let store = Store::open(&tree.base.join("index.db")).unwrap();
+        write_index_rows(&store, &root, &[]).unwrap();
+        std::fs::create_dir(root.join("packages/p0/src/a/d/new")).unwrap();
+        std::fs::create_dir_all(root.join("packages/p0/dist/esm/a/d")).unwrap();
+        let full = check(&store, &root, true, false, &[], &[]).unwrap();
+        let handed = [
+            "packages/p0/src/a/d/new".to_string(),
+            "packages/p0/dist".to_string(),
+        ];
+        let watched = check(&store, &root, false, false, &handed, &[]).unwrap();
+        tree.write("packages/p1/package.json", "{\"name\":\"@acme/p1\"}\n");
+        let member = check(&store, &root, true, false, &[], &[]).unwrap();
+        drop(store);
+        assert!(
+            !full.changed.contains(&ControlKind::Js),
+            "a CLI sync re-resolves every JavaScript-family file for folders that name no member"
+        );
+        assert!(
+            !watched.changed.contains(&ControlKind::Js),
+            "a watcher's sync re-resolves every JavaScript-family file for folders that name no \
+             member"
+        );
+        let row = watched
+            .rows
+            .get(&ControlKind::Js)
+            .expect("the watcher's sync reads the JS kind again for a folder the walk lists");
+        for dir in ["packages/p0/src/a/d/new", "packages/p0/dist/esm/a/d"] {
+            assert!(
+                row.contains_key(&format!("dir:{dir}")),
+                "the row records no listing of {dir}: {row:?}"
+            );
+        }
+        assert!(
+            member.changed.contains(&ControlKind::Js),
+            "a member's folder that comes into the walk moves the JS kind"
+        );
+    }
 }

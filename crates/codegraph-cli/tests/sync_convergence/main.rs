@@ -105,7 +105,8 @@ pub enum Change {
     /// A project control file changes: one resolution reads (`package.json`,
     /// `tsconfig.json`, `jsconfig.json` or a config it extends, a workspace
     /// member's manifest, a `.csproj` or `.props`, a `Cargo.toml`, a `go.mod`,
-    /// a Tauri config, an Angular workspace's `angular.json` or `nx.json`),
+    /// a Tauri config, an Angular workspace's `angular.json` or `nx.json`,
+    /// a folder a workspace glob's walk lists),
     /// the root `.gitignore`, `.git/info/exclude`, the index root's
     /// `config.toml` or `codegraph.json`, or a Shopify theme marker
     /// (`layout/theme.liquid`, `config/settings_schema.json`).
@@ -144,6 +145,8 @@ pub enum Op {
     Replace(&'static str, &'static str),
     Remove(&'static str),
     Rename(&'static str, &'static str),
+    /// Create one directory, whose parent exists: a watcher event names it.
+    Mkdir(&'static str),
     /// Write a file under a literal name, whose components may hold a `\`
     /// ([`literal::relative`]).
     #[cfg(unix)]
@@ -160,11 +163,18 @@ pub enum Op {
 /// No fixture file starts with a NUL.
 const LINK_MARKER: &str = "\0symlink -> ";
 
+/// How the final tree records a directory an edit made and left with no
+/// entry: an empty directory is in no other entry's path.
+const DIR_MARKER: &str = "\0directory";
+
 impl Op {
     /// The paths a watcher event batch for this operation names.
     fn paths(&self) -> Vec<&'static str> {
         match *self {
-            Self::Write(path, _) | Self::Replace(path, _) | Self::Remove(path) => vec![path],
+            Self::Write(path, _)
+            | Self::Replace(path, _)
+            | Self::Remove(path)
+            | Self::Mkdir(path) => vec![path],
             Self::Rename(from, to) => vec![from, to],
             #[cfg(unix)]
             Self::Literal(path, _) | Self::RemoveLiteral(path) | Self::Link(path, _) => {
@@ -205,6 +215,8 @@ pub struct Case {
     keeps: Vec<&'static str>,
     /// Whether the last sync must run the synthesis stage whole.
     whole: bool,
+    /// Whether the last sync must run no synthesis step again.
+    reruns_nothing: bool,
     /// The paths written under a literal name, `before` or by an edit.
     literal: Vec<&'static str>,
     /// Files written beside the project root, in its parent directory, for
@@ -237,6 +249,7 @@ impl Case {
             reruns: Vec::new(),
             keeps: Vec::new(),
             whole: false,
+            reruns_nothing: false,
             literal: Vec::new(),
             beside: Vec::new(),
         }
@@ -277,6 +290,13 @@ impl Case {
         self
     }
 
+    /// The last sync runs no synthesis step again: the stage does not run,
+    /// or keeps every step's output.
+    pub fn reruns_nothing(mut self) -> Self {
+        self.reruns_nothing = true;
+        self
+    }
+
     /// This case's `before` tree with a bystander beside it, and one edit
     /// that appends a comment line to the bystander alone: the sync runs the
     /// synthesis stage, and `step`, which reads no YAML file, keeps its
@@ -313,6 +333,7 @@ impl Case {
         self.reruns.clear();
         self.keeps = vec![step];
         self.whole = false;
+        self.reruns_nothing = false;
         self
     }
 
@@ -343,6 +364,13 @@ impl Case {
     /// Edit: move a file.
     pub fn rename(mut self, from: &'static str, to: &'static str) -> Self {
         self.current().push(Op::Rename(from, to));
+        self
+    }
+
+    /// Edit: create the directory `path`, whose parent exists (see
+    /// [`Op::Mkdir`]).
+    pub fn mkdir(mut self, path: &'static str) -> Self {
+        self.current().push(Op::Mkdir(path));
         self
     }
 
@@ -419,7 +447,11 @@ impl Case {
     /// link.
     fn storable(&self, tree: &BTreeMap<String, String>) -> BTreeSet<String> {
         tree.iter()
-            .filter(|(path, contents)| !self.is_literal(path) && !contents.starts_with(LINK_MARKER))
+            .filter(|(path, contents)| {
+                !self.is_literal(path)
+                    && !contents.starts_with(LINK_MARKER)
+                    && *contents != DIR_MARKER
+            })
             .map(|(path, _)| path.clone())
             .collect()
     }
@@ -604,6 +636,26 @@ impl Case {
                 Op::Link(path, target) => {
                     tree.insert(path.to_string(), format!("{LINK_MARKER}{target}"));
                 }
+                Op::Mkdir(path) => {
+                    assert!(
+                        tree.insert(path.to_string(), DIR_MARKER.to_string())
+                            .is_none(),
+                        "makes the directory {path} over an existing entry"
+                    );
+                }
+            }
+        }
+        // A directory an edit made is recorded only while it holds nothing:
+        // an entry below it records it too.
+        let made: Vec<String> = tree
+            .iter()
+            .filter(|(_, contents)| *contents == DIR_MARKER)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for dir in made {
+            let prefix = format!("{dir}/");
+            if tree.keys().any(|path| path.starts_with(&prefix)) {
+                tree.remove(&dir);
             }
         }
         tree
@@ -632,6 +684,12 @@ impl Case {
             support::write_file(&parent, path, contents, support::base_mtime());
         }
         for (path, contents) in entries {
+            if contents == DIR_MARKER {
+                let dir = project.root().join(support::checked_relative(path));
+                fs::create_dir_all(&dir)
+                    .unwrap_or_else(|err| panic!("create {}: {err}", dir.display()));
+                continue;
+            }
             #[cfg(unix)]
             {
                 if let Some(target) = contents.strip_prefix(LINK_MARKER) {
@@ -685,6 +743,11 @@ impl Case {
                 #[cfg(unix)]
                 Op::Link(path, target) => {
                     literal::link(project.root(), path, target);
+                }
+                Op::Mkdir(path) => {
+                    let dir = project.root().join(support::checked_relative(path));
+                    fs::create_dir(&dir)
+                        .unwrap_or_else(|err| panic!("create {}: {err}", dir.display()));
                 }
             }
             for path in op.paths() {
@@ -1217,6 +1280,15 @@ fn cli_sync(project: &mut Indexed) -> StageRun {
 
 /// The case's expectations of the last sync's synthesis stage.
 fn expect_stage(name: &str, driver: &str, case: &Case, stage: &StageRun) {
+    if case.reruns_nothing {
+        if let Some((rerun, kept)) = &stage.ran {
+            assert!(
+                rerun.is_empty(),
+                "[{name}] the {driver} driver's last sync ran {rerun:?} again (kept {kept:?}); it \
+                 must run no step again"
+            );
+        }
+    }
     if case.reruns.is_empty() && case.keeps.is_empty() && !case.whole {
         return;
     }
@@ -1401,13 +1473,29 @@ fn assert_tree(name: &str, root: &Path, expected: &BTreeMap<String, String>) {
             }
         }
     }
+    // A directory an edit made is on disk; it holds no file to compare.
+    let mut files = expected.clone();
+    files.retain(|path, contents| {
+        if contents != DIR_MARKER {
+            return true;
+        }
+        assert!(
+            paths
+                .project()
+                .join(support::checked_relative(path))
+                .is_dir(),
+            "[{name}] the directory {path} an edit made is not under {}",
+            root.display()
+        );
+        false
+    });
     assert!(
-        actual == *expected,
+        actual == files,
         "[{name}] the tree under {} is not the tree the fresh index was built from\n\
          on disk: {:?}\nexpected: {:?}",
         root.display(),
         actual.keys().collect::<Vec<_>>(),
-        expected.keys().collect::<Vec<_>>()
+        files.keys().collect::<Vec<_>>()
     );
 }
 
@@ -1487,6 +1575,7 @@ fn describe_edit(edit: &[Op]) -> String {
             Op::Replace(path, _) => format!("replace {path}, its mtime kept"),
             Op::Remove(path) => format!("remove {path}"),
             Op::Rename(from, to) => format!("rename {from} -> {to}"),
+            Op::Mkdir(path) => format!("make the directory {path}"),
             #[cfg(unix)]
             Op::Literal(path, _) => format!("write the literal name {path:?}"),
             #[cfg(unix)]
@@ -2449,6 +2538,8 @@ matrix! {
     typescript_workspaces_entry_leaves_the_project_and_comes_back,
     typescript_nested_workspace_member_gains_its_manifest,
     typescript_negated_workspace_glob_comes_to_leave_a_member_out,
+    typescript_workspace_walk_gains_folders_that_name_no_member,
+    typescript_workspace_walk_gains_a_member_folder,
     tauri_config_marker_appears,
     tauri_command_attribute_makes_an_invoke_call_its_edge,
     tauri_command_body_edit_keeps_the_invoke_edges_resolver_name,
