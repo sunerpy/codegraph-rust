@@ -372,6 +372,28 @@ mod tests {
         let func = first_of_kind(tree.root_node(), "function_declaration").unwrap();
         assert!(SWIFT_SPEC.get_return_type(func, src).is_none());
     }
+
+    /// The names of the calls `source` records, in source order.
+    fn calls(source: &str) -> Vec<String> {
+        crate::extract_source("Kit.swift", source, Some(Language::Swift))
+            .unresolved_references
+            .into_iter()
+            .filter(|reference| reference.reference_kind == codegraph_core::types::EdgeKind::Calls)
+            .map(|reference| reference.reference_name)
+            .collect()
+    }
+
+    /// A literal's methods are the language's builtins, so a call on the
+    /// `nil` literal records no call, as one on any other literal records
+    /// none. tree-sitter-swift 0.7.3 writes `nil` as an anonymous token,
+    /// which leaves such a member access no name to record; 0.7.4 names it a
+    /// `nil_literal`.
+    #[test]
+    fn a_call_on_the_nil_literal_records_no_call() {
+        let source =
+            "func paint() {\n    _ = nil.foo()\n    _ = \"x\".count()\n    _ = value.bar()\n}\n";
+        assert_eq!(calls(source), ["value.bar"]);
+    }
 }
 
 /// Move a protocol composition's line-leading `&` onto the line before it
