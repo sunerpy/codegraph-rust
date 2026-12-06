@@ -1280,14 +1280,14 @@ fn cli_sync(project: &mut Indexed) -> StageRun {
 
 /// The case's expectations of the last sync's synthesis stage.
 fn expect_stage(name: &str, driver: &str, case: &Case, stage: &StageRun) {
-    if case.reruns_nothing {
-        if let Some((rerun, kept)) = &stage.ran {
-            assert!(
-                rerun.is_empty(),
-                "[{name}] the {driver} driver's last sync ran {rerun:?} again (kept {kept:?}); it \
-                 must run no step again"
-            );
-        }
+    if case.reruns_nothing
+        && let Some((rerun, kept)) = &stage.ran
+    {
+        assert!(
+            rerun.is_empty(),
+            "[{name}] the {driver} driver's last sync ran {rerun:?} again (kept {kept:?}); it \
+             must run no step again"
+        );
     }
     if case.reruns.is_empty() && case.keeps.is_empty() && !case.whole {
         return;
