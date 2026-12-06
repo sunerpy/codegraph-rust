@@ -897,11 +897,15 @@ fn skill_left_unchanged_line(
 }
 
 /// `codegraph skill status`. Prints one line per target: "up to date" /
-/// "locally modified" / "outdated" / "not installed" / "not supported".
+/// "locally modified" / "outdated" / "not installed" / "not supported", or,
+/// with `--local`, "left unread" and the note for a skill file a local
+/// install would not read ([`skill::left_unread`]): its status is not read
+/// from it either.
 pub fn run_skill_status(args: SkillArgs) -> Result<()> {
     let _ = (args.yes, args.force, args.show_diff, args.dry_run);
     let ctx = context_from_env()?;
     let location = skill_location(&args)?;
+    let _fence = project_fence(&ctx, location);
     let targets = resolve_skill_targets(&ctx, &args, location)?;
     if targets.is_empty() {
         println!("No agent targets selected — nothing to do.");
@@ -909,8 +913,16 @@ pub fn run_skill_status(args: SkillArgs) -> Result<()> {
     }
 
     for target in &targets {
-        let report = target.skill_status(&ctx, location);
-        println!("{}", skill_status_line(&report));
+        let left_unread = target
+            .resolved_skill_dir(&ctx, location)
+            .and_then(|dir| skill::left_unread(&dir));
+        match left_unread {
+            Some(note) => println!("{}: left unread — {note}", target.display_name()),
+            None => println!(
+                "{}",
+                skill_status_line(&target.skill_status(&ctx, location))
+            ),
+        }
     }
     Ok(())
 }

@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::shared::{
-    atomic_write_file, delete_empty_dir, delete_file, is_fenced, read_file_to_string, reported,
+    atomic_write_file, check_readable, delete_empty_dir, delete_file, is_fenced,
+    read_file_to_string, reported,
 };
 use super::types::{FileAction, FileWrite, WriteResult};
 
@@ -387,6 +388,23 @@ pub fn uninstall_from_dir(skill_parent_dir: &Path) -> WriteResult {
         let _ = delete_empty_dir(&dir);
     }
     WriteResult { files, notes }
+}
+
+/// The note for a file of the skill in `<skill_parent_dir>/codegraph/`,
+/// `SKILL.md` first, then its marker, that a local install would not read
+/// ([`read_skill_file`]): it leads out of the project or into git metadata,
+/// or it is not a regular file. The note is the one install gives for it;
+/// `None` when both may be read. Only their links and file types are looked
+/// at, never their content.
+pub fn left_unread(skill_parent_dir: &Path) -> Option<String> {
+    [skill_file(skill_parent_dir), sidecar_file(skill_parent_dir)]
+        .iter()
+        .find_map(|path| {
+            check_readable(path)
+                .err()
+                .filter(is_fenced)
+                .map(|error| error.to_string())
+        })
 }
 
 /// Report installed-skill status with marker version provenance.
