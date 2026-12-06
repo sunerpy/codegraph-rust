@@ -54,10 +54,9 @@ tree-sitter-ruby = "0.23.1"
 tree-sitter-rust = "0.24.2"
 tree-sitter-scala = "=0.26.3"
 tree-sitter-solidity = "1.2.13"
-# Held at 0.7.3: 0.7.4 regenerates the grammar, and its tree for a call after
-# an infix or prefix operator (`a + b.c()`, `!a.b()`) needs a walker change
-# first (docs/grammar-manifest.md).
-tree-sitter-swift = "=0.7.3"
+# Pinned exactly, and left alone by Dependabot: a new grammar moves together
+# with the walker change its trees need (docs/grammar-manifest.md).
+tree-sitter-swift = "=0.7.4"
 tree-sitter-typescript = "0.23.2"
 tree-sitter-xml = "0.7.0"
 tree-sitter-yaml = "0.7.2"

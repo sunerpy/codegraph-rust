@@ -10780,17 +10780,12 @@ mod swift {
     /// after `try?` and `try` are the control. Upstream's TortureTry.swift,
     /// reduced to calls whose callees the project declares.
     ///
-    /// Not yet on Windows: the held tree-sitter-swift 0.7.3 builds the `try!`
-    /// entry of its scanner's 64-bit mask as `1UL << 32`, which MSVC folds to
-    /// 0, so there `try! Message2(…)` parses as a call of `! Message2` and
-    /// `try! Settings.Defaults.load()` loses its receiver. 0.7.4 fixes it but
-    /// regenerates the grammar, which needs a walker change first
-    /// (docs/grammar-manifest.md); drop the `ignore` with that upgrade.
+    /// On every platform: tree-sitter-swift 0.7.3 built the `try!` entry of
+    /// its scanner's 64-bit mask as `1UL << 32`, which MSVC folds to 0, so a
+    /// Windows build parsed `try! Message2(…)` as a call of `! Message2` and
+    /// `try! Settings.Defaults.load()` lost its receiver; 0.7.4 writes
+    /// `1ULL << 32`.
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "tree-sitter-swift 0.7.3 misparses `try!` on MSVC (upstream #2683)"
-    )]
     fn pr2683_a_call_after_try_bang_links_what_it_calls() {
         let project = Project::new()
             .file(

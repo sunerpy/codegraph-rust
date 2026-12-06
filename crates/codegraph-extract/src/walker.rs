@@ -121,6 +121,7 @@ const LITERAL_RECEIVER_KINDS: &[&str] = &[
     "none",
     "null",
     "nil",
+    "nil_literal",
     "null_literal",
     "undefined",
     // collection literals
@@ -227,6 +228,44 @@ fn swift_type_path_receiver(text: &str) -> Option<String> {
 
 fn is_member_shaped_callee(node: SyntaxNode<'_>) -> bool {
     MEMBER_SHAPED_CALLEE_KINDS.contains(&node.kind())
+}
+
+/// The name of a Swift member call written after an infix `+`, `-`, `*`,
+/// `/` or `%`, or after a prefix operator (`a + b.c()`, `!flag.b()`), named
+/// as tree-sitter-swift 0.7.3 named it. 0.7.4 parses such a call as a call
+/// of the operator expression whose right operand is the member access
+/// (`(a + b.c)()`, `(!flag.b)()`); 0.7.3 parsed it as a member access on the
+/// operator expression (`(a + b).c()`, `(!flag).b()`), so the call kept the
+/// method's name, with the last segment of a receiver chain before it
+/// (`a + b.c.d()` calls `c.d`) and never the name written right after the
+/// operator, which was part of that expression. `None` for any other callee:
+/// one whose right operand is no member access (`!isReady()`), and an
+/// implicit member's `.success(x)`, a prefix expression with no operator.
+fn swift_call_after_operator(func: SyntaxNode<'_>, source: &str) -> Option<String> {
+    let mut operand = func;
+    loop {
+        operand = match operand.kind() {
+            "additive_expression" | "multiplicative_expression" => child_by_field(operand, "rhs")?,
+            "prefix_expression" if child_by_field(operand, "operation").is_some() => {
+                child_by_field(operand, "target")?
+            }
+            _ => break,
+        };
+    }
+    if operand.id() == func.id() || operand.kind() != "navigation_expression" {
+        return None;
+    }
+    let method = node_text(member_name_of(operand)?, source);
+    let receiver = child_by_field(operand, "target").or_else(|| operand.named_child(0))?;
+    let segment = (receiver.kind() == "navigation_expression")
+        .then(|| member_name_of(receiver))
+        .flatten()
+        .map(|segment| node_text(segment, source))
+        .filter(|segment| is_plain_receiver_segment(segment));
+    Some(match segment {
+        Some(segment) => format!("{segment}.{method}"),
+        None => method,
+    })
 }
 
 /// A Dart member access through `?.` (`x?.m`), whose `object` and
@@ -6793,6 +6832,14 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         } else {
             node
         };
+        // A Swift member call after an infix or prefix operator, which
+        // tree-sitter-swift 0.7.4 parses as a call of the operator expression.
+        if self.spec.language() == Language::Swift
+            && let Some(name) = func.and_then(|func| swift_call_after_operator(func, self.source))
+        {
+            self.push_ref(&caller_id, &name, EdgeKind::Calls, position);
+            return;
+        }
         if let Some(func) = func {
             // G13 — a C++ call keeps the scope it is written with: `ns::f()`
             // calls `ns::f`, `Base::m()` calls `Base::m`, and `::f()`, from

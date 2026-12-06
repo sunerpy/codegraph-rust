@@ -1,7 +1,7 @@
 //! Swift `LanguageSpec`.
 //!
 //! Ports `upstream extraction/languages/swift.ts:43-138` onto
-//! `tree-sitter-swift = 0.7.3` (the same alex-pinkus grammar family as
+//! `tree-sitter-swift = 0.7.4` (the same alex-pinkus grammar family as
 //! the upstream WASM build; docs/grammar-manifest.md tier-a PASS against core 0.26,
 //! so no vendored `cc` build is required).
 
