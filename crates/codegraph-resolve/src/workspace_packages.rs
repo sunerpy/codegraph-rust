@@ -8,6 +8,17 @@
 //! from package.json plus a minimal `pnpm-workspace.yaml`, expands one level of
 //! `*`/`**` globs, directory-based subpath resolution (`workspace-packages.ts:17-24`).
 //!
+//! A member is a folder of the project (upstream `d2facd72`, #3351): an entry
+//! is read with `\` as `/` and normalized lexically (`./packages/*` is
+//! `packages/*`), and one that could leave the root (`../x`, `../*`,
+//! `packages/../../x`, an absolute, drive or UNC path) names none, so nothing
+//! outside the project is read for it. Every folder the loader reads is
+//! joined to the root under the same rule
+//! ([`crate::pathutil::lexical_path_within_root`]), which also refuses a
+//! drive-shaped first segment (`C:web`) on every host. A member folder that
+//! is a link inside the project to a folder outside it still counts: the rule
+//! is lexical, as indexing follows such a link.
+//!
 //! HarmonyOS / OpenHarmony (ArkTS) modules are members too (W7-24a1, upstream
 //! #1186, `b635dd46` `workspace-packages.ts:67-198`): a bounded walk finds
 //! every `oh-package.json5`, and each `file:` dependency it declares names a
@@ -49,8 +60,9 @@ fn note_read(input: WorkspaceInput) {
 /// does: the root `package.json` and `pnpm-workspace.yaml`, each member's
 /// `package.json`, a missing one included, and every `oh-package.json5` the
 /// ohpm walk reads (W7-24a1), so the set of manifests is part of what a sync
-/// compares. What a sync compares to know when the workspace may have moved
-/// (W5-06).
+/// compares. Each is inside the project lexically: an entry that leaves it
+/// is read for nothing. What a sync compares to know when the workspace may
+/// have moved (W5-06).
 pub fn workspace_inputs(project_root: &str) -> Vec<WorkspaceInput> {
     READS.with(|reads| *reads.borrow_mut() = Some(Vec::new()));
     let _ = load_workspace_packages(project_root);
@@ -110,7 +122,10 @@ pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> 
     let mut by_name: BTreeMap<String, String> = BTreeMap::new();
     for pattern in &patterns {
         for dir in expand_workspace_glob(project_root, pattern) {
-            if let Some(pkg_name) = read_package_name(&Path::new(project_root).join(&dir)) {
+            let Some(dir_abs) = within_root(project_root, &dir) else {
+                continue;
+            };
+            if let Some(pkg_name) = read_package_name(&dir_abs) {
                 // First declaration wins (workspace-packages.ts:54).
                 by_name.entry(pkg_name).or_insert(dir);
             }
@@ -434,20 +449,43 @@ fn parse_pnpm_packages(yaml: &str) -> Vec<String> {
     out
 }
 
+/// A workspace entry as the project-relative pattern it names: `\` read as
+/// `/`, `.` segments, repeated and trailing `/` dropped, `..` folded
+/// (`./packages/*/` is `packages/*`, the root itself `.`); `None` for one
+/// that could leave the project lexically, which names no member
+/// (`expandWorkspaceGlob`'s guard, upstream `d2facd72`, #3351). A trailing
+/// `/` is dropped as normalization does, after the root check, so `/` alone
+/// stays an absolute path.
+fn contained_entry(pattern: &str) -> Option<String> {
+    crate::pathutil::lexical_relative(pattern)
+}
+
+/// `relative`, a project path the loader reads (a member folder or a folder
+/// a glob lists), joined to `project_root`, or `None` when it could leave
+/// the root lexically (`lexical_path_within_root`). The root is `""` or
+/// `.`.
+fn within_root(project_root: &str, relative: &str) -> Option<PathBuf> {
+    if relative.is_empty() || relative == "." {
+        return Some(PathBuf::from(project_root));
+    }
+    crate::pathutil::lexical_path_within_root(project_root, relative)
+}
+
 /// Expand one level of a `packages/*` glob to member dirs
-/// (`expandWorkspaceGlob`, `workspace-packages.ts:151-170`).
+/// (`expandWorkspaceGlob`, `workspace-packages.ts:151-170`). An entry that
+/// could leave the project names none ([`contained_entry`]); the rest
+/// expand in their normalized form.
 fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
-    let norm = pattern.replace('\\', "/");
-    let norm = norm.trim_end_matches('/');
+    let Some(norm) = contained_entry(pattern) else {
+        return Vec::new();
+    };
     let Some(star) = norm.find('*') else {
-        return vec![norm.to_string()]; // exact directory
+        return vec![norm]; // exact directory
     };
 
     let base = norm[..star].trim_end_matches('/').to_string();
-    let dir = if base.is_empty() {
-        Path::new(project_root).to_path_buf()
-    } else {
-        Path::new(project_root).join(&base)
+    let Some(dir) = within_root(project_root, &base) else {
+        return Vec::new();
     };
     note_read(WorkspaceInput::MemberListing(dir.clone()));
     // Deterministic order: read_dir is FS-ordered; `member_listing` sorts so

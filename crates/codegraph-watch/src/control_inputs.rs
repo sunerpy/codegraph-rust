@@ -275,10 +275,10 @@ fn digest_within(project_root: &Path, relative: &str) -> Option<String> {
 /// once [`codegraph_resolve::pathutil::lexical_relative`] keeps it, with its
 /// digest: a kept one joined to `project_root` as they join it. One that
 /// rule refuses is read by none of those readers and nothing is read or
-/// probed for it: it gets no digest unless another list has recorded it,
-/// as the workspace inputs record a member's `package.json`, which the
-/// workspace loader reads whatever that rule says. Either order of the two
-/// lists gives the same row.
+/// probed for it: it keeps the digest another list gave the same key, or
+/// none. The workspace inputs give such a key none either, since the
+/// workspace loader reads a member's `package.json` only in a folder that
+/// rule keeps. Either order of the lists gives the same row.
 fn record_contained(out: &mut Digests, project_root: &Path, relative: String) {
     match codegraph_resolve::pathutil::lexical_relative(&relative) {
         Some(normalized) => {
