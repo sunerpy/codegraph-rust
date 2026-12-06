@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.57.1](https://github.com/sunerpy/codegraph-rust/compare/v0.57.0...v0.57.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **installer:** keep the user's text and entries in instructions files and the Codex and Hermes configs ([#407](https://github.com/sunerpy/codegraph-rust/issues/407)) ([1c9a18e](https://github.com/sunerpy/codegraph-rust/commit/1c9a18edb21b40e5017fae0dae00ee3f1e168b56))
+* **installer:** write through a linked instructions or config file instead of replacing the link ([#409](https://github.com/sunerpy/codegraph-rust/issues/409)) ([ea8e494](https://github.com/sunerpy/codegraph-rust/commit/ea8e4944f7062668fa53f52518a073ba83ddcf73))
+* **mcp:** cut a long tool answer on a character boundary ([#405](https://github.com/sunerpy/codegraph-rust/issues/405)) ([11517ca](https://github.com/sunerpy/codegraph-rust/commit/11517cacf76f9625234e1e804b041660b55fee7b))
+
+
+### Performance Improvements
+
+* **extract:** find a declaration's decorators without re-walking its siblings ([#408](https://github.com/sunerpy/codegraph-rust/issues/408)) ([60af4c6](https://github.com/sunerpy/codegraph-rust/commit/60af4c66382d3e27507ee19da44d194665259862))
+* **store:** scan node names for an infix once per read-only open ([#410](https://github.com/sunerpy/codegraph-rust/issues/410)) ([1f10c68](https://github.com/sunerpy/codegraph-rust/commit/1f10c68fc3d580a5eb45e52ae54a8f0e2e5cc726))
+
 ## [0.57.0](https://github.com/sunerpy/codegraph-rust/compare/v0.56.3...v0.57.0) (2026-12-04)
 
 
