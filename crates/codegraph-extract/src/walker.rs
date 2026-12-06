@@ -8254,8 +8254,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         for child in node.named_children(&mut node.walk()) {
             match child.kind() {
                 "superclass" | "mixin_application" => {
-                    // The base is the first `type`; the `type`s after it carry
-                    // its type arguments.
+                    // The base is the first `type`; its type arguments are a
+                    // `type_arguments` inside it.
                     let base = child
                         .named_children(&mut child.walk())
                         .find(|c| c.kind() == "type")
@@ -8501,10 +8501,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             node
         };
         if signature.kind() == "redirecting_factory_constructor_signature" {
-            // KEEP-RUST: this grammar writes the target as `type`s of the
-            // signature (`= p.Impl.named` one holding `p`, `Impl` and
-            // `named`; the `<T>` of `= Impl<T>` a second), upstream's as
-            // `type_identifier`s of the signature itself (#2380).
+            // KEEP-RUST: this grammar writes the target as a `type` of the
+            // signature (`= p.Impl.named` one holding `p` and `Impl`, with
+            // `named` an identifier beside it; the `<T>` of `= Impl<T>` a
+            // `type_arguments` inside it), upstream's as `type_identifier`s
+            // of the signature itself (#2380).
             for child in signature.named_children(&mut signature.walk()) {
                 let parts: Vec<SyntaxNode<'tree>> = if child.kind() == "type" {
                     child.named_children(&mut child.walk()).collect()

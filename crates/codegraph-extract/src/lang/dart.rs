@@ -504,8 +504,9 @@ fn dart_is_member_prefix(kind: &str) -> bool {
 
 /// The name of a supertype written in a Dart heritage list (G12): a `type`
 /// holding the `type_identifier` it names, the last one past an import
-/// prefix (`p.Base`). Its type arguments are `type` siblings that open with
-/// `<` and hold no `type_identifier` of their own, so they name nothing.
+/// prefix (`p.Base`). Its type arguments (`p.Base<T>`) are a `type_arguments`
+/// child of that same `type`, not one of its `type_identifier`s, so they name
+/// nothing.
 pub(crate) fn dart_supertype_name(node: Node<'_>) -> Option<Node<'_>> {
     match node.kind() {
         "type_identifier" => Some(node),

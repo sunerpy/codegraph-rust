@@ -18323,8 +18323,8 @@ mod dart_prefixes {
     /// it. Never a method, getter or function: `@riverpod` is
     /// riverpod_annotation's constant, not the analyzer's extension getter,
     /// and `@meta.protected` / `@meta.immutable` are package:meta's. KEEP-RUST:
-    /// this grammar writes a dotted annotation's name as a `qualified` node,
-    /// recorded by its last name as upstream records it.
+    /// this grammar writes a dotted annotation's name as a `qualified_name`
+    /// node, recorded by its last name as upstream records it.
     #[test]
     fn pr2390_a_dart_annotation_links_what_it_is_written_as() {
         let project = Project::new()
