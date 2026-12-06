@@ -1949,4 +1949,66 @@ mod tests {
             "warnings: every folder listed, then 10,001"
         );
     }
+
+    /// Records the level of each event of this module on the threads it is
+    /// the default subscriber of.
+    struct LevelRecorder(std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+
+    impl tracing::Subscriber for LevelRecorder {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let metadata = event.metadata();
+            if metadata.target() == "codegraph_watch::control_inputs" {
+                self.0.lock().unwrap().push(*metadata.level());
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// One process warns once a project that its workspace globs stopped at
+    /// their budget, however many syncs read the JS kind's inputs again, as
+    /// a daemon's do on every edit: each later read logs it at debug.
+    /// Another project still gets its own warning.
+    #[test]
+    fn a_process_warns_once_a_project_that_its_workspace_read_stops_at_the_budget() {
+        let trees = [
+            WalkTree::new("walk-warn-once"),
+            WalkTree::new("walk-warn-once-other"),
+        ];
+        for tree in &trees {
+            for index in 0..codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET {
+                std::fs::create_dir_all(tree.root().join(format!("packages/f{index:05}"))).unwrap();
+            }
+        }
+        let levels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(LevelRecorder(levels.clone()), || {
+            for tree in [&trees[0], &trees[0], &trees[1]] {
+                digests_of(ControlKind::Js, &tree.root(), &[]);
+            }
+        });
+        let levels = levels.lock().unwrap().clone();
+        assert_eq!(
+            levels,
+            [
+                tracing::Level::WARN,
+                tracing::Level::DEBUG,
+                tracing::Level::WARN
+            ],
+            "events of three reads: a project, the same project again, another project"
+        );
+    }
 }
