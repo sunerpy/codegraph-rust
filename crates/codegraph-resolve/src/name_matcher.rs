@@ -270,12 +270,6 @@ pub fn crosses_code_boundary(a: Language, b: Language) -> bool {
     matches!((code_family(a), code_family(b)), (Some(fa), Some(fb)) if fa != fb)
 }
 
-/// Whether `a` and `b` are in one code family; a language without one shares
-/// none, not even with itself.
-fn shares_code_family(a: Language, b: Language) -> bool {
-    matches!((code_family(a), code_family(b)), (Some(fa), Some(fb)) if fa == fb)
-}
-
 /// Cross-family name matches need an actual ABI boundary (`hasBridgeEvidence`):
 /// a native caller reaching a cgo `//export` or a Rust `pub extern "C" fn`, or
 /// a Go `C.name` / Rust `extern "C" { fn name(…) }` caller reaching a C or C++
@@ -3302,17 +3296,20 @@ pub fn match_by_exact_name(
     // The one candidate the scope filters leave is the match (upstream #211
     // counts after them): 0.9, or 0.5 in another language family (a `.tsx`
     // component calling the one `.ts` helper is not one, upstream #3052). A
-    // lone survivor they cut out of several candidates stays declined,
-    // though, when its language shares no code family with the reference's
-    // (KEEP-RUST, where upstream gives 0.5): the language gate after the
-    // pipeline lets such a match through when either language has no code
-    // family, so a GDScript `extends Node` would bind a Rust `struct Node`
-    // once its same-named enum member was filtered out.
+    // lone survivor they cut out of several candidates, in another language
+    // family, stays declined, though, when its language or the reference's
+    // has no code family (KEEP-RUST, where upstream gives 0.5): the language
+    // gate after the pipeline judges a pair only when both have one, so a
+    // GDScript `extends Node` would bind a Rust `struct Node` once its
+    // same-named enum member was filtered out. Between two code families the
+    // 0.5 match is left to the gate, as upstream's is, which keeps it across
+    // a bridge (an Objective-C call to the Go function cgo exports to C).
     if let [candidate] = candidates.as_slice() {
         let is_cross_language = !same_language_family(candidate.language, reference.language);
         if is_cross_language
             && reachable.len() > 1
-            && !shares_code_family(candidate.language, reference.language)
+            && (code_family(candidate.language).is_none()
+                || code_family(reference.language).is_none())
         {
             return None;
         }
