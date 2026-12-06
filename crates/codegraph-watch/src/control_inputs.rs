@@ -1719,4 +1719,61 @@ mod tests {
         let unnamed = digests_of(ControlKind::Js, &root, &[]);
         assert_eq!(unnamed.get(WORKSPACE_MEMBERS_KEY), None, "no member");
     }
+
+    /// Counts the WARN events of this module on the threads it is the
+    /// default subscriber of.
+    struct WarnCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for WarnCounter {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let metadata = event.metadata();
+            if *metadata.level() == tracing::Level::WARN
+                && metadata.target() == "codegraph_watch::control_inputs"
+            {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A JS control-input read whose workspace globs stop at the folder
+    /// budget logs one warning, since a member below a folder they left
+    /// unlisted is not found; one that lists every folder logs none.
+    #[test]
+    fn a_workspace_read_that_stops_at_the_folder_budget_warns_once() {
+        let tree = WalkTree::new("walk-budget-warning");
+        let root = tree.root();
+        let warnings = |root: &Path| {
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            tracing::subscriber::with_default(WarnCounter(count.clone()), || {
+                digests_of(ControlKind::Js, root, &[]);
+            });
+            count.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let whole = warnings(&root);
+        for index in 0..codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET {
+            std::fs::create_dir_all(root.join(format!("packages/f{index:05}"))).unwrap();
+        }
+        let cut = warnings(&root);
+        assert_eq!(
+            (whole, cut),
+            (0, 1),
+            "warnings: every folder listed, then 10,001"
+        );
+    }
 }

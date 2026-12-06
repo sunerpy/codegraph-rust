@@ -2320,4 +2320,52 @@ mod tests {
             "inputs kept, repeats included: {inputs:?}"
         );
     }
+
+    /// A load reads each entry once, by the text it is read as: a glob's
+    /// normalized text, a negated glob's with `\` as `/`, in the order each
+    /// is first written; one that could leave the project is dropped.
+    #[test]
+    fn a_load_reads_each_entry_once_by_the_text_it_is_read_as() {
+        let patterns: Vec<String> = [
+            "**",
+            "./**",
+            "**/",
+            "!x\\y",
+            "!x/y",
+            "../out",
+            "packages/*",
+            "**",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(
+            distinct_entries(&patterns),
+            [
+                Entry::Glob("**".to_string()),
+                Entry::Negated("x/y".to_string()),
+                Entry::Glob("packages/*".to_string()),
+            ]
+        );
+    }
+
+    /// A load says when its globs' walks stop at the folder budget, which
+    /// may leave a member unfound; one that lists every folder does not.
+    /// `packages/ui` is in the first listing either way.
+    #[test]
+    fn a_load_says_when_its_walks_stop_at_the_folder_budget() {
+        let root = temp_dir("budget-flag");
+        write(&root, "pnpm-workspace.yaml", &pnpm(&["packages/**"]));
+        write_pkg(&root.join("packages/ui"), "@acme/ui");
+        let whole = read_workspace(&root.to_string_lossy());
+        for index in 0..GLOB_DIR_BUDGET {
+            std::fs::create_dir_all(root.join(format!("packages/f{index:05}"))).unwrap();
+        }
+        let cut = read_workspace(&root.to_string_lossy());
+        std::fs::remove_dir_all(&root).ok();
+        assert!(!whole.truncated, "every folder was listed");
+        assert!(cut.truncated, "10,001 folders below `packages`");
+        let members = |read: &WorkspaceRead| read.packages.clone().map(|ws| ws.by_name);
+        assert_eq!(members(&cut), members(&whole));
+    }
 }
