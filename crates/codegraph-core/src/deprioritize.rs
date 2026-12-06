@@ -705,7 +705,7 @@ mod tests {
 
     /// A load keeps at most 1,024 rules. The rule that would be the 1,025th
     /// kept is skipped, and so is every rule after it, with one warning for
-    /// them all that says how many they are.
+    /// them all that says how many they are. Only the rules kept count.
     #[test]
     fn rules_past_the_count_limit_are_skipped() {
         let rules: Vec<String> = (0..1025).map(|n| format!("d{n}/**")).collect();
@@ -752,6 +752,32 @@ mod tests {
             warnings[0].contains("more than 1024 deprioritize rules; 2 more rules skipped"),
             "{}",
             warnings[0]
+        );
+
+        // A rule too long, one nested too deep and one globset cannot
+        // compile are skipped and not counted.
+        let skipped = [
+            format!("a/{}", "x".repeat(4998)),
+            format!("{}a{}", "{".repeat(201), "}".repeat(201)),
+            format!("{}a{}", "{a,b".repeat(90), "}".repeat(90)),
+        ];
+        let after_skipped: Vec<&str> = skipped
+            .iter()
+            .map(String::as_str)
+            .chain(patterns[..1024].iter().copied())
+            .collect();
+        let (kept, warnings) = logged_warnings(|| matcher(&after_skipped));
+        for n in 0..1024 {
+            assert!(
+                applies(&kept, n),
+                "rule {n}: 1,024 rules after three skipped rules all apply"
+            );
+        }
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("more than 1024 deprioritize rules")),
+            "the skipped rules are not counted: {warnings:#?}"
         );
     }
 }
