@@ -3054,3 +3054,53 @@ fn a_project_link_into_git_metadata_is_left_alone_by_install_and_init() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
+
+#[test]
+fn a_project_link_to_a_file_not_made_yet_in_git_metadata_makes_nothing_there() {
+    if !file_links_work("a_project_link_to_a_file_not_made_yet_in_git_metadata_makes_nothing_there")
+    {
+        return;
+    }
+    // `.git/info` is there after `git init`; the file the link names is not.
+    let fx = Fixture::new("git-metadata-not-made-yet");
+    let made = git(&fx.project, &["init", "-q"]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let info = fx.project.join(".git").join("info");
+    let entries = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entries(&info);
+    let agents_md = fx.project.join("AGENTS.md");
+    let text = fx.link(&agents_md, &native(".git/info/agents.md"));
+
+    let output = fx.output(&["install", "--target=codex", "--local", "--yes"]);
+    let out = all_output(&output);
+    assert!(output.status.success(), "{out}");
+    assert_eq!(entries(&info), before, "{out}");
+    assert_eq!(link_text(&agents_md), Some(text), "{out}");
+    let shown = fx.cwd().join("AGENTS.md");
+    assert!(
+        out.contains(&format!(
+            "Codex CLI: Skipped (left unchanged) {}\n",
+            shown.display()
+        )),
+        "{out}"
+    );
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} leads through a link to ", shown.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(
+        note.contains("agents.md") && note.contains("git metadata"),
+        "{note}"
+    );
+}
