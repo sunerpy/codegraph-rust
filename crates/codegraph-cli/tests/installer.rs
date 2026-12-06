@@ -40,9 +40,10 @@ impl Fixture {
         }
     }
 
-    /// Run the binary with `args`, whatever its exit status.
-    fn output(&self, args: &[&str]) -> std::process::Output {
-        Command::new(bin())
+    /// The binary with `args`, run in the project with this fixture's home.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(bin());
+        command
             .args(args)
             .current_dir(&self.project)
             .env("HOME", &self.home)
@@ -52,9 +53,13 @@ impl Fixture {
             .env("HERMES_HOME", self.root.join("hermes"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
-            .env_remove("APPDATA")
-            .output()
-            .expect("run codegraph")
+            .env_remove("APPDATA");
+        command
+    }
+
+    /// Run the binary with `args`, whatever its exit status.
+    fn output(&self, args: &[&str]) -> std::process::Output {
+        self.command(args).output().expect("run codegraph")
     }
 
     fn run(&self, args: &[&str]) -> String {
@@ -3103,4 +3108,228 @@ fn a_project_link_to_a_file_not_made_yet_in_git_metadata_makes_nothing_there() {
         note.contains("agents.md") && note.contains("git metadata"),
         "{note}"
     );
+}
+
+// ===================== A project's agent file is read only if it is regular ===
+//
+// Before it edits a file, the installer reads it, and that read went through
+// a project's links wherever they led: to a FIFO, which blocks a read until
+// something writes to it, or to `/dev/zero`, which never ends and fills
+// memory. A local install reads a project's agent file only where its real
+// location is a regular file inside the project, outside git metadata; any
+// other is left unchanged with a note. Each command here runs with a
+// deadline, and on Linux with its address space capped, so a read that never
+// ends fails the test instead of hanging it or exhausting the host.
+
+/// How long one command here may run.
+#[cfg(unix)]
+const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Address-space cap of a command here on Linux, where it holds.
+#[cfg(target_os = "linux")]
+const ADDRESS_SPACE_CAP: libc::rlim_t = 2 << 30;
+
+#[cfg(unix)]
+fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path that outlives the call.
+    let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+    assert_eq!(
+        made,
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Lower `command`'s address-space soft limit to [`ADDRESS_SPACE_CAP`], with
+/// glibc's allocator held to two arenas so that the cap bounds reads rather
+/// than per-thread reservations.
+#[cfg(target_os = "linux")]
+fn cap_address_space(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    command.env("MALLOC_ARENA_MAX", "2");
+    // SAFETY: the closure runs in the forked child before exec and calls only
+    // getrlimit and setrlimit, which are async-signal-safe, on its own stack.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_AS, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = limit.rlim_max.min(ADDRESS_SPACE_CAP);
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(unix)]
+impl Fixture {
+    /// [`Fixture::output`], killed at [`READ_LIMIT`] and on Linux run with its
+    /// address space capped, and whether it had to be killed. Its output goes
+    /// to files, so a full pipe never stalls it.
+    fn output_within(&self, args: &[&str]) -> (std::process::Output, bool) {
+        let serial = now_nanos();
+        let stdout = self.root.join(format!("stdout-{serial}"));
+        let stderr = self.root.join(format!("stderr-{serial}"));
+        let mut command = self.command(args);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap());
+        #[cfg(target_os = "linux")]
+        cap_address_space(&mut command);
+        let mut child = command.spawn().expect("run codegraph");
+        let deadline = std::time::Instant::now() + READ_LIMIT;
+        let (status, killed) = loop {
+            if let Some(status) = child.try_wait().expect("wait for codegraph") {
+                break (status, false);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                break (child.wait().expect("reap codegraph"), true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let output = std::process::Output {
+            status,
+            stdout: fs::read(&stdout).unwrap(),
+            stderr: fs::read(&stderr).unwrap(),
+        };
+        (output, killed)
+    }
+}
+
+/// `out` reports `file` as `Skipped (left unchanged)` by `name`, with a note
+/// that it leads through a link to something that says `why`.
+#[cfg(unix)]
+fn left_unread(out: &str, name: &str, file: &Path, why: &str, failures: &mut Vec<String>) {
+    if !out.contains(&format!(
+        "{name}: Skipped (left unchanged) {}\n",
+        file.display()
+    )) {
+        failures.push(format!("no Skipped line for {}", file.display()));
+    }
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} leads through a link to ", file.display())));
+    if !note.is_some_and(|note| note.contains(why)) {
+        failures.push(format!("{}: note {note:?}", file.display()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_file_that_leads_to_a_fifo_is_left_unread_and_unchanged() {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let fx = Fixture::new("fifo");
+    let fifo = fx.project.join("pipe");
+    make_fifo(&fifo);
+    let agents_md = fx.project.join("AGENTS.md");
+    let config_toml = fx.project.join(".codex").join("config.toml");
+    let skill = fx
+        .project
+        .join(".agents")
+        .join("skills")
+        .join("codegraph")
+        .join("SKILL.md");
+    let agents_text = fx.link(&agents_md, Path::new("pipe"));
+    let config_text = fx.link(&config_toml, &native("../pipe"));
+    let skill_text = fx.link(&skill, &native("../../../pipe"));
+    let cwd = fx.cwd();
+    let shown = |file: &Path| cwd.join(file.strip_prefix(&fx.project).unwrap());
+
+    for args in [
+        &["install", "--target=codex", "--local", "--yes"][..],
+        &["uninstall", "--target=codex", "--local"],
+    ] {
+        let (output, killed) = fx.output_within(args);
+        let out = all_output(&output);
+        assert!(
+            !killed,
+            "{args:?}: still running after {READ_LIMIT:?}, reading a FIFO: {out}"
+        );
+        assert!(output.status.success(), "{args:?}: {out}");
+        let mut failures = Vec::new();
+        let mut files = vec![&agents_md, &config_toml];
+        // Uninstall deletes the skill's link itself, which is CodeGraph's.
+        if args[0] == "install" {
+            files.push(&skill);
+        }
+        for file in files {
+            left_unread(
+                &out,
+                "Codex CLI",
+                &shown(file),
+                "not a regular file",
+                &mut failures,
+            );
+        }
+        assert!(failures.is_empty(), "{args:?}: {failures:#?}\n{out}");
+        assert_eq!(link_text(&agents_md), Some(agents_text.clone()), "{out}");
+        assert_eq!(link_text(&config_toml), Some(config_text.clone()), "{out}");
+        if args[0] == "install" {
+            assert_eq!(link_text(&skill), Some(skill_text.clone()), "{out}");
+        }
+        assert!(
+            fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
+            "{args:?}: {out}"
+        );
+    }
+
+    // A global agent file is still read through a link wherever it leads.
+    let dotfile = fx.dotfile("AGENTS.md", Some("# shared rules\n"));
+    let global = fx.home.join(".codex").join("AGENTS.md");
+    let global_text = fx.link(&global, &dotfile);
+    let (output, killed) = fx.output_within(&["install", "--target=codex", "--global"]);
+    let out = all_output(&output);
+    assert!(!killed && output.status.success(), "{out}");
+    assert_eq!(
+        read(&dotfile),
+        format!("# shared rules\n\n{}\n", fresh_section("codex", "global")),
+        "{out}"
+    );
+    assert_eq!(link_text(&global), Some(global_text), "{out}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_project_file_that_links_to_dev_zero_is_left_unread_and_unchanged() {
+    let fx = Fixture::new("dev-zero");
+    let agents_md = fx.project.join("AGENTS.md");
+    let text = fx.link(&agents_md, Path::new("/dev/zero"));
+    let shown = fx.cwd().join("AGENTS.md");
+
+    for args in [
+        &["install", "--target=codex", "--local", "--yes"][..],
+        &["uninstall", "--target=codex", "--local"],
+    ] {
+        let (output, killed) = fx.output_within(args);
+        let out = all_output(&output);
+        assert!(
+            !killed,
+            "{args:?}: still running after {READ_LIMIT:?}, reading /dev/zero: {out}"
+        );
+        assert!(output.status.success(), "{args:?}: {out}");
+        let mut failures = Vec::new();
+        left_unread(
+            &out,
+            "Codex CLI",
+            &shown,
+            "/dev/zero, outside the project",
+            &mut failures,
+        );
+        assert!(failures.is_empty(), "{args:?}: {failures:#?}\n{out}");
+        assert!(!out.contains("can't be read"), "{args:?}: {out}");
+        assert_eq!(link_text(&agents_md), Some(text.clone()), "{out}");
+    }
 }
