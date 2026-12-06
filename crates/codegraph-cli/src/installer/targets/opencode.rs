@@ -17,9 +17,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, parse_json_object,
-    read_config_file, remove_nested_key_jsonc, remove_three_level_key_jsonc, to_upstream_json,
-    upsert_instructions_entry, upsert_three_level_key_jsonc, write_json_file,
+    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, OPENCODE_INSTRUCTIONS_BLOCK,
+    parse_json_object, read_config_file, remove_nested_key_jsonc, remove_three_level_key_jsonc,
+    to_upstream_json, unreadable_note, upsert_instructions_entry, upsert_three_level_key_jsonc,
+    write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -127,27 +128,37 @@ impl AgentTarget for OpencodeTarget {
 
     // Ports opencodeTarget.install (opencode.ts:151).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
-        let mut files = vec![write_mcp_entry(ctx, loc)];
-        files.push(upsert_instructions_entry(&instructions_path(ctx, loc)));
+        let (mcp, mcp_note) = write_mcp_entry(ctx, loc);
+        let mut files = vec![mcp];
+        // OpenCode's block names the tools the way OpenCode lists them
+        // (`codegraph_codegraph_explore`, upstream #3403), and replaces the
+        // plain block an earlier install wrote.
+        let (instructions, note) = upsert_instructions_entry(
+            &instructions_path(ctx, loc),
+            self.managed_instructions_block(),
+        );
+        files.push(instructions);
         if loc == Location::Global {
             files.extend(cleanup_legacy_windows_state(ctx));
         }
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: mcp_note.into_iter().chain(note).collect(),
         }
     }
 
     // Ports opencodeTarget.uninstall (opencode.ts:167).
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
-        let mut files = vec![remove_mcp_entry_at(&config_path(ctx, loc))];
-        files.push(remove_instructions_entry(ctx, loc));
+        let (mcp, mcp_note) = remove_mcp_entry_at(&config_path(ctx, loc));
+        let mut files = vec![mcp];
+        let (instructions, note) = remove_instructions_entry(ctx, loc);
+        files.push(instructions);
         if loc == Location::Global {
             files.extend(cleanup_legacy_windows_state(ctx));
         }
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: mcp_note.into_iter().chain(note).collect(),
         }
     }
 
@@ -165,6 +176,10 @@ impl AgentTarget for OpencodeTarget {
         Some(instructions_path(ctx, loc))
     }
 
+    fn managed_instructions_block(&self) -> &'static str {
+        OPENCODE_INSTRUCTIONS_BLOCK.as_str()
+    }
+
     fn supports_skills(&self, _loc: Location) -> bool {
         true
     }
@@ -178,11 +193,19 @@ impl AgentTarget for OpencodeTarget {
     }
 }
 
-// Ports writeMcpEntry (opencode.ts:189).
-fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+// Ports writeMcpEntry (opencode.ts:189), with the note for a config that can't
+// be read as UTF-8 text.
+fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = config_path(ctx, loc);
     let after = opencode_server_entry();
-    match read_config_file(&file) {
+    let write = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
         ConfigRead::Unparseable => FileWrite {
             path: file,
             action: FileAction::Skipped,
@@ -207,10 +230,11 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
                 .and_then(|mcp| mcp.get("codegraph"))
                 .is_some();
             if had_legacy && remove_nested_key_jsonc(&file, "mcp", "codegraph").is_err() {
-                return FileWrite {
+                let file = FileWrite {
                     path: file,
                     action: FileAction::Skipped,
                 };
+                return (file, None);
             }
             let action = upsert_three_level_key_jsonc(
                 &file,
@@ -230,11 +254,20 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
             .unwrap_or(FileAction::Skipped);
             FileWrite { path: file, action }
         }
-    }
+    };
+    (write, None)
 }
 
-// Ports removeMcpEntryAt (opencode.ts:233).
-fn remove_mcp_entry_at(file: &Path) -> FileWrite {
+// Ports removeMcpEntryAt (opencode.ts:233), leaving a config it can't read as
+// UTF-8 text as it is, with the note.
+fn remove_mcp_entry_at(file: &Path) -> (FileWrite, Option<String>) {
+    if let Some(note) = unreadable_note(file) {
+        let file = FileWrite {
+            path: file.to_path_buf(),
+            action: FileAction::Skipped,
+        };
+        return (file, Some(note));
+    }
     let native = remove_three_level_key_jsonc(file, "mcp", "servers", "codegraph")
         .unwrap_or(FileAction::NotFound);
     let legacy = remove_nested_key_jsonc(file, "mcp", "codegraph").unwrap_or(FileAction::NotFound);
@@ -243,10 +276,11 @@ fn remove_mcp_entry_at(file: &Path) -> FileWrite {
     } else {
         FileAction::NotFound
     };
-    FileWrite {
+    let file = FileWrite {
         path: file.to_path_buf(),
         action,
-    }
+    };
+    (file, None)
 }
 
 // Ports cleanupLegacyWindowsState (opencode.ts:263).
@@ -259,13 +293,15 @@ fn cleanup_legacy_windows_state(ctx: &InstallContext) -> Vec<FileWrite> {
     }
     let mut out = Vec::new();
     for name in ["opencode.jsonc", "opencode.json"] {
-        let res = remove_mcp_entry_at(&dir.join(name));
+        let (res, _) = remove_mcp_entry_at(&dir.join(name));
         if res.action == FileAction::Removed {
             out.push(res);
         }
     }
     let agents = dir.join("AGENTS.md");
-    let action =
+    // The sweep reports only what it removed; a file it can't read is left as
+    // it is.
+    let (action, _) =
         shared::remove_marked_section(&agents, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
     if action == FileAction::Removed {
         out.push(FileWrite {
@@ -277,11 +313,11 @@ fn cleanup_legacy_windows_state(ctx: &InstallContext) -> Vec<FileWrite> {
 }
 
 // Ports removeInstructionsEntry (opencode.ts:282).
-fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = instructions_path(ctx, loc);
-    let action =
+    let (action, note) =
         shared::remove_marked_section(&file, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-    FileWrite { path: file, action }
+    (FileWrite { path: file, action }, note)
 }
 
 pub static OPENCODE_TARGET: OpencodeTarget = OpencodeTarget;
@@ -484,8 +520,9 @@ mod tests {
         let cfg = fx.ctx.cwd.join("opencode.jsonc");
         let corrupt = "{ not json";
         fs::write(&cfg, corrupt).unwrap();
-        let entry = write_mcp_entry(&fx.ctx, Location::Local);
+        let (entry, note) = write_mcp_entry(&fx.ctx, Location::Local);
         assert_eq!(entry.action, FileAction::Skipped);
+        assert_eq!(note, None, "an unparseable config has no note of its own");
         assert_eq!(fs::read_to_string(&cfg).unwrap(), corrupt);
     }
 

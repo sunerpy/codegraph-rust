@@ -2,6 +2,9 @@
 //! `sync-import-retry.test.ts`): what an added file can be imported as, the
 //! tail a parked reference waits under, and the lookup that joins them.
 
+use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
+
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind, UnresolvedRef};
 use codegraph_store::{Store, import_path_keys, reference_name_tail};
 
@@ -84,16 +87,66 @@ fn a_path_reference_waits_under_a_key_of_the_file_it_names() {
     );
 }
 
-fn store(label: &str) -> Store {
-    let path = std::env::temp_dir().join(format!(
-        "codegraph-store-import-retry-{label}-{}-{}.db",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let mut store = Store::open(&path).expect("open store");
+/// A fresh database path in the temporary folder. Dropping it removes the
+/// database and the sidecars SQLite may leave beside it.
+struct TempDbPath(PathBuf);
+
+impl Drop for TempDbPath {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut file = self.0.clone().into_os_string();
+            file.push(suffix);
+            let file = PathBuf::from(file);
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // The test is already failing; a second panic would abort.
+                Err(_) if std::thread::panicking() => {}
+                Err(error) => panic!("remove {}: {error}", file.display()),
+            }
+        }
+    }
+}
+
+/// A store on a [`TempDbPath`]. Fields drop in declaration order, so the
+/// store closes its connection before the path removes the files: Windows
+/// refuses to delete a file that is still open.
+struct TempStore {
+    store: Store,
+    _path: TempDbPath,
+}
+
+impl TempStore {
+    fn open(name: &str) -> Self {
+        let path = TempDbPath(std::env::temp_dir().join(format!(
+            "codegraph-store-{name}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let store = Store::open(&path.0).expect("open store");
+        Self { store, _path: path }
+    }
+}
+
+impl Deref for TempStore {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl DerefMut for TempStore {
+    fn deref_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
+}
+
+fn store(label: &str) -> TempStore {
+    let mut store = TempStore::open(&format!("import-retry-{label}"));
     let files = [
         "a.dart", "c.dart", "d.dart", "e.dart", "f.dart", "g.cs", "h.ts",
     ];
@@ -284,7 +337,7 @@ fn a_qualified_reference_is_found_by_its_tail_never_by_its_whole_name() {
 /// `store` with every one of its parked references resolved: each row moved
 /// into `resolved_refs` as a resolution pass moves it, and a parked
 /// `package:app/z.dart` left in `unresolved_refs`.
-fn resolved_store(label: &str) -> Store {
+fn resolved_store(label: &str) -> TempStore {
     let mut store = store(label);
     let ids: Vec<i64> = store
         .all_unresolved_refs()

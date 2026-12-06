@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    ConfigRead, read_config_file, read_json_file, remove_codegraph_from_mcp_servers,
-    to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    ConfigRead, read_config_file, read_json_file, remove_codegraph_from_config_file,
+    remove_codegraph_from_mcp_servers, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -118,14 +118,33 @@ impl AgentTarget for AntigravityTarget {
                 ],
             };
         }
-        let mut files = vec![write_mcp_entry(ctx)];
+        let (mcp, note) = write_mcp_entry(ctx);
+        let mut notes: Vec<String> = note.into_iter().collect();
+        if mcp.action == FileAction::Skipped {
+            // The entry an older install wrote to the legacy config stays
+            // until the unified one takes CodeGraph's: removing it now would
+            // leave CodeGraph in neither file. Nothing changed, so there is
+            // nothing to restart for.
+            if let Some((legacy, _)) = legacy_entry(ctx) {
+                notes.push(format!(
+                    "Neither {} nor {} was changed: the entry an earlier install wrote to {} is removed once CodeGraph's entry is added to {}.",
+                    mcp.path.display(),
+                    legacy.display(),
+                    legacy.display(),
+                    mcp.path.display()
+                ));
+            }
+            return WriteResult {
+                files: vec![mcp],
+                notes,
+            };
+        }
+        let mut files = vec![mcp];
         if let Some(cleanup) = cleanup_legacy_entry(ctx) {
             files.push(cleanup);
         }
-        WriteResult {
-            files,
-            notes: vec!["Restart Antigravity for MCP changes to take effect.".to_string()],
-        }
+        notes.push("Restart Antigravity for MCP changes to take effect.".to_string());
+        WriteResult { files, notes }
     }
 
     // Ports antigravityTarget.uninstall (antigravity.ts:195).
@@ -135,7 +154,8 @@ impl AgentTarget for AntigravityTarget {
         }
         let mut files = Vec::new();
         let preferred = preferred_mcp_config_path(ctx);
-        files.push(remove_codegraph_from_file(&preferred));
+        let (preferred_result, note) = remove_codegraph_from_file(&preferred);
+        files.push(preferred_result);
 
         let other = if preferred == unified_mcp_config_path(ctx) {
             legacy_mcp_config_path(ctx)
@@ -143,14 +163,16 @@ impl AgentTarget for AntigravityTarget {
             unified_mcp_config_path(ctx)
         };
         if preferred != other {
-            let other_result = remove_codegraph_from_file(&other);
+            // The other location is reported only when CodeGraph was removed
+            // from it.
+            let (other_result, _) = remove_codegraph_from_file(&other);
             if other_result.action == FileAction::Removed {
                 files.push(other_result);
             }
         }
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -183,14 +205,22 @@ impl AgentTarget for AntigravityTarget {
     }
 }
 
-// Ports writeMcpEntry (antigravity.ts:234).
-fn write_mcp_entry(ctx: &InstallContext) -> FileWrite {
+// Ports writeMcpEntry (antigravity.ts:234), with the note for a config that
+// can't be read as UTF-8 text.
+fn write_mcp_entry(ctx: &InstallContext) -> (FileWrite, Option<String>) {
     let file = preferred_mcp_config_path(ctx);
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
     let after = build_antigravity_entry();
-    match read_config_file(&file) {
+    let write = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
         ConfigRead::Unparseable => FileWrite {
             path: file,
             action: FileAction::Skipped,
@@ -209,11 +239,14 @@ fn write_mcp_entry(ctx: &InstallContext) -> FileWrite {
                 .unwrap_or(FileAction::Skipped);
             FileWrite { path: file, action }
         }
-    }
+    };
+    (write, None)
 }
 
-// Ports cleanupLegacyEntry (antigravity.ts:261).
-fn cleanup_legacy_entry(ctx: &InstallContext) -> Option<FileWrite> {
+/// The legacy config and what it holds, when the unified config is the
+/// preferred one and the legacy config still has CodeGraph's entry: the entry
+/// install moves out of it.
+fn legacy_entry(ctx: &InstallContext) -> Option<(PathBuf, Map<String, Value>)> {
     if preferred_mcp_config_path(ctx) != unified_mcp_config_path(ctx) {
         return None;
     }
@@ -221,8 +254,14 @@ fn cleanup_legacy_entry(ctx: &InstallContext) -> Option<FileWrite> {
     if !legacy.exists() {
         return None;
     }
-    let mut config = read_json_file(&legacy);
+    let config = read_json_file(&legacy);
     config.get("mcpServers").and_then(|s| s.get("codegraph"))?;
+    Some((legacy, config))
+}
+
+// Ports cleanupLegacyEntry (antigravity.ts:261).
+fn cleanup_legacy_entry(ctx: &InstallContext) -> Option<FileWrite> {
+    let (legacy, mut config) = legacy_entry(ctx)?;
     remove_codegraph_from_mcp_servers(&mut config);
     let _ = write_json_file(&legacy, &config);
     Some(FileWrite {
@@ -232,31 +271,15 @@ fn cleanup_legacy_entry(ctx: &InstallContext) -> Option<FileWrite> {
 }
 
 // Ports removeCodegraphFromFile (antigravity.ts:275): leaves an emptied `{}` in
-// place (Antigravity manages the file; a stray empty file is less surprising).
-fn remove_codegraph_from_file(file: &Path) -> FileWrite {
-    if !file.exists() {
-        return FileWrite {
-            path: file.to_path_buf(),
-            action: FileAction::NotFound,
-        };
-    }
-    let mut config = read_json_file(file);
-    if config
-        .get("mcpServers")
-        .and_then(|s| s.get("codegraph"))
-        .is_none()
-    {
-        return FileWrite {
-            path: file.to_path_buf(),
-            action: FileAction::NotFound,
-        };
-    }
-    remove_codegraph_from_mcp_servers(&mut config);
-    let _ = write_json_file(file, &config);
-    FileWrite {
+// place (Antigravity manages the file; a stray empty file is less surprising),
+// and a file it can't read as UTF-8 text as it is, with the note.
+fn remove_codegraph_from_file(file: &Path) -> (FileWrite, Option<String>) {
+    let (action, note) = remove_codegraph_from_config_file(file);
+    let file = FileWrite {
         path: file.to_path_buf(),
-        action: FileAction::Removed,
-    }
+        action,
+    };
+    (file, note)
 }
 
 pub static ANTIGRAVITY_TARGET: AntigravityTarget = AntigravityTarget;
@@ -415,6 +438,69 @@ mod tests {
         );
     }
 
+    // Install moves CodeGraph's entry out of the legacy config once the
+    // unified one is preferred. When it left the unified config unchanged, it
+    // removed the legacy entry all the same, so CodeGraph was then in neither
+    // file until the user fixed the unified one and installed again.
+    #[test]
+    fn a_unified_config_left_unchanged_keeps_the_legacy_entry_and_says_neither_file_changed() {
+        let legacy_with_entry = "{\n  \"mcpServers\": {\n    \"codegraph\": { \"command\": \"codegraph\" },\n    \"mine\": { \"command\": \"x\" }\n  }\n}\n";
+        let legacy_without = "{\n  \"mcpServers\": { \"mine\": { \"command\": \"x\" } }\n}\n";
+        let unusable: [(&str, &[u8]); 2] = [
+            ("not-utf8", b"{\"theme\": \"caf\xe9\"}\n"),
+            ("unparseable", b"{ broken"),
+        ];
+        for (label, unified_bytes) in unusable {
+            for legacy_text in [legacy_with_entry, legacy_without] {
+                let fx = TempAg::new(&format!("unified-left-{label}"));
+                let unified = unified_mcp_config_path(&fx.ctx);
+                let legacy = legacy_mcp_config_path(&fx.ctx);
+                fs::create_dir_all(unified.parent().unwrap()).unwrap();
+                fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+                fs::write(&unified, unified_bytes).unwrap();
+                fs::write(&legacy, legacy_text).unwrap();
+
+                let result = AntigravityTarget.install(&fx.ctx, Location::Global, opts());
+                let context = format!("{label}, legacy {legacy_text:?}: {result:?}");
+                assert_eq!(fs::read(&unified).unwrap(), unified_bytes, "{context}");
+                assert_eq!(
+                    fs::read_to_string(&legacy).unwrap(),
+                    legacy_text,
+                    "{context}"
+                );
+                let actions: Vec<(PathBuf, FileAction)> = result
+                    .files
+                    .iter()
+                    .map(|file| (file.path.clone(), file.action))
+                    .collect();
+                assert_eq!(
+                    actions,
+                    vec![(unified.clone(), FileAction::Skipped)],
+                    "{context}"
+                );
+                let neither = format!(
+                    "Neither {} nor {} was changed: the entry an earlier install wrote to {} is removed once CodeGraph's entry is added to {}.",
+                    unified.display(),
+                    legacy.display(),
+                    legacy.display(),
+                    unified.display()
+                );
+                assert_eq!(
+                    result.notes.contains(&neither),
+                    legacy_text == legacy_with_entry,
+                    "{context}"
+                );
+                assert!(
+                    !result
+                        .notes
+                        .iter()
+                        .any(|note| note.starts_with("Restart Antigravity")),
+                    "{context}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn install_skips_unparseable_config() {
         let fx = TempAg::new("unparseable");
@@ -423,8 +509,9 @@ mod tests {
         let corrupt = "{ not json at all";
         fs::write(&legacy, corrupt).unwrap();
 
-        let entry = write_mcp_entry(&fx.ctx);
+        let (entry, note) = write_mcp_entry(&fx.ctx);
         assert_eq!(entry.action, FileAction::Skipped);
+        assert_eq!(note, None, "an unparseable config has no note of its own");
         assert_eq!(fs::read_to_string(&legacy).unwrap(), corrupt);
     }
 
@@ -466,8 +553,9 @@ mod tests {
             "{\n  \"mcpServers\": { \"other\": { \"command\": \"foo\" } }\n}\n",
         )
         .unwrap();
-        let result = remove_codegraph_from_file(&legacy);
+        let (result, note) = remove_codegraph_from_file(&legacy);
         assert_eq!(result.action, FileAction::NotFound);
+        assert_eq!(note, None);
     }
 
     #[test]

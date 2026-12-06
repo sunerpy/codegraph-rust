@@ -650,6 +650,30 @@ mod tests {
         dir.canonicalize().unwrap()
     }
 
+    /// A folder from [`temp_dir`] that is removed when the guard drops, so it
+    /// also goes when an assertion fails first.
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // The test is already failing; a second panic would abort.
+                Err(_) if std::thread::panicking() => {}
+                Err(error) => panic!("remove {}: {error}", self.0.display()),
+            }
+        }
+    }
+
     #[test]
     fn default_current_root_is_codegraph() {
         let project = temp_dir("default");
@@ -744,11 +768,11 @@ mod tests {
 
     #[test]
     fn wsl_windows_drive_projects_default_to_their_own_index_root() {
-        let fresh = temp_dir("wsl-fresh");
+        let fresh = TempDir(temp_dir("wsl-fresh"));
         assert_eq!(default_directory_name(&fresh, false), DEFAULT_CURRENT_DIR);
         assert_eq!(default_directory_name(&fresh, true), WSL_CURRENT_DIR);
 
-        let legacy = temp_dir("wsl-legacy");
+        let legacy = TempDir(temp_dir("wsl-legacy"));
         std::fs::create_dir_all(legacy.join(DEFAULT_CURRENT_DIR)).unwrap();
         assert_eq!(
             default_directory_name(&legacy, true),

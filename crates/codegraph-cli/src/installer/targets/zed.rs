@@ -27,7 +27,8 @@ use serde_json::{Value, json};
 
 use super::super::shared::{
     ConfigRead, inject_zed_remote_comment, read_config_file, read_json_file,
-    remove_nested_key_jsonc, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    remove_nested_key_jsonc, to_upstream_json, unreadable_note, upsert_nested_key_jsonc,
+    write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -124,7 +125,13 @@ impl AgentTarget for ZedTarget {
             let _ = fs::create_dir_all(dir);
         }
         let entry = build_zed_entry(ctx, loc);
+        let mut mcp_note = None;
         let action = match read_config_file(&file) {
+            // Never clobber a config we cannot read as UTF-8 text, and say why.
+            ConfigRead::Unreadable(note) => {
+                mcp_note = Some(note);
+                FileAction::Skipped
+            }
             // Never clobber a config we cannot parse.
             ConfigRead::Unparseable => FileAction::Skipped,
             // `upsert_nested_key_jsonc` reads the file with `?` and errors on a
@@ -150,6 +157,8 @@ impl AgentTarget for ZedTarget {
             }
         };
         let notes = match loc {
+            // Nothing was configured when the file was left unchanged.
+            Location::Local if action == FileAction::Skipped => Vec::new(),
             Location::Local => vec![
                 format!(
                     "CodeGraph MCP configured for project {}.",
@@ -159,14 +168,19 @@ impl AgentTarget for ZedTarget {
             ],
             Location::Global => vec![ZED_GLOBAL_WHY.to_string(), ZED_GLOBAL_HOWTO.to_string()],
         };
-        WriteResult {
-            files: vec![FileWrite { path: file, action }],
-            notes,
-        }
+        WriteResult::for_file((FileWrite { path: file, action }, mcp_note), notes)
     }
 
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
         let file = settings_path(ctx, loc);
+        // A config that can't be read as UTF-8 text is left as it is.
+        if let Some(note) = unreadable_note(&file) {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return WriteResult::for_file((file, Some(note)), Vec::new());
+        }
         let action = remove_nested_key_jsonc(&file, "context_servers", "codegraph")
             .unwrap_or(FileAction::NotFound);
         WriteResult {

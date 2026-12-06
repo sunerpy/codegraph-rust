@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 
 use super::super::shared::{
     CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, ConfigRead, mcp_server_config,
-    read_config_file, read_json_file, remove_codegraph_from_mcp_servers, to_upstream_json,
-    upsert_nested_key_jsonc, write_json_file,
+    read_config_file, read_json_file, remove_codegraph_from_config_file, strip_marked_sections,
+    to_upstream_json, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -82,42 +82,37 @@ impl AgentTarget for CursorTarget {
 
     // Ports cursorTarget.install (cursor.ts:108).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
-        let mut files = vec![write_mcp_entry(ctx, loc)];
+        let (mcp, note) = write_mcp_entry(ctx, loc);
+        // Nothing changed when the MCP config was left unchanged.
+        let changed = mcp.action != FileAction::Skipped;
+        let mut files = vec![mcp];
         if loc == Location::Local {
             let cleanup = remove_rules_entry(ctx);
             if cleanup.action == FileAction::Removed {
                 files.push(cleanup);
             }
         }
-        WriteResult {
-            files,
-            notes: vec!["Restart Cursor for MCP changes to take effect.".to_string()],
+        let mut notes: Vec<String> = note.into_iter().collect();
+        if changed {
+            notes.push("Restart Cursor for MCP changes to take effect.".to_string());
         }
+        WriteResult { files, notes }
     }
 
     // Ports cursorTarget.uninstall (cursor.ts:128).
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
-        let mut files = Vec::new();
         let mcp_path = mcp_json_path(ctx, loc);
-        let mut config = read_json_file(&mcp_path);
-        if remove_codegraph_from_mcp_servers(&mut config) {
-            let _ = write_json_file(&mcp_path, &config);
-            files.push(FileWrite {
-                path: mcp_path,
-                action: FileAction::Removed,
-            });
-        } else {
-            files.push(FileWrite {
-                path: mcp_path,
-                action: FileAction::NotFound,
-            });
-        }
+        let (action, note) = remove_codegraph_from_config_file(&mcp_path);
+        let mut files = vec![FileWrite {
+            path: mcp_path,
+            action,
+        }];
         if loc == Location::Local {
             files.push(remove_rules_entry(ctx));
         }
         WriteResult {
             files,
-            notes: Vec::new(),
+            notes: note.into_iter().collect(),
         }
     }
 
@@ -142,11 +137,19 @@ impl AgentTarget for CursorTarget {
     }
 }
 
-// Ports writeMcpEntry (cursor.ts:177).
-fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+// Ports writeMcpEntry (cursor.ts:177), with the note for a config that can't
+// be read as UTF-8 text.
+fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = mcp_json_path(ctx, loc);
     let after = build_cursor_mcp_config(ctx, loc);
-    match read_config_file(&file) {
+    let write = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
         ConfigRead::Unparseable => FileWrite {
             path: file,
             action: FileAction::Skipped,
@@ -165,7 +168,8 @@ fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
                 .unwrap_or(FileAction::Skipped);
             FileWrite { path: file, action }
         }
-    }
+    };
+    (write, None)
 }
 
 // Ports removeRulesEntry (cursor.ts:208).
@@ -185,24 +189,20 @@ fn remove_rules_entry(ctx: &InstallContext) -> FileWrite {
     };
     let our_frontmatter = MDC_FRONTMATTER.trim();
 
-    if let (Some(start_idx), Some(end_idx)) = (
-        content.find(CODEGRAPH_SECTION_START),
-        content.find(CODEGRAPH_SECTION_END),
-    ) && end_idx > start_idx
+    // Our marked section is present: strip it, then decide what is left. Only
+    // well-formed sections are stripped, so a stray marker never takes the
+    // user's rules with it.
+    if let Some(remainder) =
+        strip_marked_sections(&content, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END)
     {
-        let before = content[..start_idx].trim_end();
-        let after = content[end_idx + CODEGRAPH_SECTION_END.len()..].trim_start();
-        let sep = if !before.is_empty() && !after.is_empty() {
-            "\n\n"
-        } else {
-            ""
-        };
-        let remainder = format!("{before}{sep}{after}");
-        let remainder = remainder.trim();
-        if remainder.is_empty() || remainder == our_frontmatter {
+        let rest = remainder
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&remainder)
+            .trim();
+        if rest.is_empty() || rest == our_frontmatter {
             let _ = fs::remove_file(&file);
         } else {
-            let _ = super::super::shared::atomic_write_file(&file, &format!("{remainder}\n"));
+            let _ = super::super::shared::atomic_write_file(&file, &remainder);
         }
         return FileWrite {
             path: file,
@@ -375,8 +375,9 @@ mod tests {
         fs::create_dir_all(mcp.parent().unwrap()).unwrap();
         let corrupt = "{ not json";
         fs::write(&mcp, corrupt).unwrap();
-        let entry = write_mcp_entry(&fx.ctx, Location::Local);
+        let (entry, note) = write_mcp_entry(&fx.ctx, Location::Local);
         assert_eq!(entry.action, FileAction::Skipped);
+        assert_eq!(note, None, "an unparseable config has no note of its own");
         assert_eq!(fs::read_to_string(&mcp).unwrap(), corrupt);
     }
 
@@ -417,6 +418,31 @@ mod tests {
         let remaining = fs::read_to_string(&rules).unwrap();
         assert!(remaining.contains("user rule text"));
         assert!(!remaining.contains(CODEGRAPH_SECTION_START));
+    }
+
+    #[test]
+    fn a_stray_start_marker_above_the_section_never_takes_the_users_rules_with_it() {
+        let fx = TempCursor::new("rules-stray-start");
+        let rules = rules_path(&fx.ctx);
+        fs::create_dir_all(rules.parent().unwrap()).unwrap();
+        let user_rules = format!("{CODEGRAPH_SECTION_START}\n## My own rule\nkeep me\n");
+        let section = format!(
+            "{CODEGRAPH_SECTION_START}\n## CodeGraph\n\nPrefer `codegraph_search` over grep.\n{CODEGRAPH_SECTION_END}"
+        );
+        fs::write(
+            &rules,
+            format!("{MDC_FRONTMATTER}\n{user_rules}\n{section}\n"),
+        )
+        .unwrap();
+
+        let result = remove_rules_entry(&fx.ctx);
+
+        assert!(rules.exists(), "the user's rules file is kept");
+        assert_eq!(
+            fs::read_to_string(&rules).unwrap(),
+            format!("{MDC_FRONTMATTER}\n{user_rules}")
+        );
+        assert_eq!(result.action, FileAction::Removed);
     }
 
     #[test]

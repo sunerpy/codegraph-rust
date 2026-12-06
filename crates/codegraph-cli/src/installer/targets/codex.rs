@@ -10,9 +10,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::super::shared::{
-    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, TomlUpsert, TomlValue, atomic_write_file,
-    build_toml_table, contains_toml_table, mcp_server_config, remove_toml_table,
-    upsert_instructions_entry, upsert_toml_table,
+    self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, TextRead, TomlConflictKind, TomlUpsert,
+    TomlValue, atomic_write_file, build_toml_table, contains_toml_table, is_blank,
+    mcp_server_config, read_text_file, remove_toml_table, toml_line_break,
+    toml_table_in_parent_value, upsert_instructions_entry, upsert_toml_table,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -88,6 +89,8 @@ impl AgentTarget for CodexTarget {
 
     fn detect(&self, ctx: &InstallContext, loc: Location) -> DetectionResult {
         let toml_path = toml_config_path(ctx, loc);
+        // However the table is written: an indented or quoted header, dotted
+        // keys, an inline table (upstream #2771).
         let already_configured = fs::read_to_string(&toml_path)
             .map(|content| contains_toml_table(&content, TOML_HEADER))
             .unwrap_or(false);
@@ -99,60 +102,68 @@ impl AgentTarget for CodexTarget {
 
     // Ports codexTarget.install (codex.ts:76).
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
-        let files = vec![
-            write_mcp_entry(ctx, loc),
-            upsert_instructions_entry(&instructions_path(ctx, loc)),
-        ];
-        WriteResult {
-            files,
-            notes: (loc == Location::Local)
-                .then(|| trust_note(ctx))
-                .into_iter()
-                .collect(),
+        let (mcp, mcp_note) = write_mcp_entry(ctx, loc);
+        // Nothing was configured when the file was left unchanged, so there
+        // is nothing for trusting the project to activate.
+        let trust = loc == Location::Local && mcp.action != FileAction::Skipped;
+        let (instructions, instructions_note) = upsert_instructions_entry(
+            &instructions_path(ctx, loc),
+            self.managed_instructions_block(),
+        );
+        let files = vec![mcp, instructions];
+        let mut notes: Vec<String> = mcp_note.into_iter().chain(instructions_note).collect();
+        if trust {
+            notes.push(trust_note(ctx));
         }
+        WriteResult { files, notes }
     }
 
     // Ports codexTarget.uninstall (codex.ts:95).
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
         let mut files = Vec::new();
+        let mut notes = Vec::new();
         let toml_path = toml_config_path(ctx, loc);
-        if let Ok(content) = fs::read_to_string(&toml_path) {
-            let line_ending = if content.contains("\r\n") {
-                "\r\n"
-            } else {
-                "\n"
-            };
-            let (next_content, removed) = remove_toml_table(&content, TOML_HEADER);
-            if removed {
-                if next_content.trim().is_empty() {
-                    let _ = fs::remove_file(&toml_path);
+        let action = match read_text_file(&toml_path) {
+            TextRead::Text(content) => {
+                let (next_content, removed) = remove_toml_table(&content, TOML_HEADER);
+                if removed {
+                    // Nothing but whitespace and a byte-order mark is left.
+                    if is_blank(&next_content) {
+                        let _ = fs::remove_file(&toml_path);
+                    } else {
+                        let _ = atomic_write_file(
+                            &toml_path,
+                            &format!("{}{}", next_content.trim_end(), toml_line_break(&content)),
+                        );
+                    }
+                    FileAction::Removed
                 } else {
-                    let _ = atomic_write_file(
-                        &toml_path,
-                        &format!("{}{line_ending}", next_content.trim_end()),
-                    );
+                    if let Some(conflict) = toml_table_in_parent_value(&content, TOML_HEADER) {
+                        notes.push(format!(
+                            "{} sets {TOML_HEADER} inside {} ({}, line {}), which CodeGraph can't edit safely. Remove it from there yourself.",
+                            toml_path.display(),
+                            conflict.key,
+                            conflict.form,
+                            conflict.line
+                        ));
+                    }
+                    FileAction::NotFound
                 }
-                files.push(FileWrite {
-                    path: toml_path,
-                    action: FileAction::Removed,
-                });
-            } else {
-                files.push(FileWrite {
-                    path: toml_path,
-                    action: FileAction::NotFound,
-                });
             }
-        } else {
-            files.push(FileWrite {
-                path: toml_path,
-                action: FileAction::NotFound,
-            });
-        }
-        files.push(remove_instructions_entry(ctx, loc));
-        WriteResult {
-            files,
-            notes: Vec::new(),
-        }
+            TextRead::Missing => FileAction::NotFound,
+            TextRead::Unreadable(note) => {
+                notes.push(note);
+                FileAction::Skipped
+            }
+        };
+        files.push(FileWrite {
+            path: toml_path,
+            action,
+        });
+        let (instructions, instructions_note) = remove_instructions_entry(ctx, loc);
+        files.push(instructions);
+        notes.extend(instructions_note);
+        WriteResult { files, notes }
     }
 
     // Ports codexTarget.printConfig (codex.ts:122).
@@ -182,39 +193,76 @@ impl AgentTarget for CodexTarget {
     }
 }
 
-// Ports writeMcpEntry (codex.ts:144).
-fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+// Ports writeMcpEntry (codex.ts:144): the config file's action, and a note
+// when the entry is left as the user wrote it or can't be added, or the file
+// can't be read as UTF-8 text.
+fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = toml_config_path(ctx, loc);
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
     let block = build_codegraph_block();
-    let existing = fs::read_to_string(&file).unwrap_or_default();
+    let existing = match read_text_file(&file) {
+        TextRead::Text(content) => content,
+        TextRead::Missing => String::new(),
+        TextRead::Unreadable(note) => {
+            let file = FileWrite {
+                path: file,
+                action: FileAction::Skipped,
+            };
+            return (file, Some(note));
+        }
+    };
     let created = existing.is_empty();
     let (next_content, action) = upsert_toml_table(&existing, TOML_HEADER, &block);
-    if action == TomlUpsert::Unchanged {
-        return FileWrite {
-            path: file,
-            action: FileAction::Unchanged,
-        };
-    }
-    let _ = atomic_write_file(&file, &next_content);
-    FileWrite {
-        path: file,
-        action: if created {
-            FileAction::Created
-        } else {
-            FileAction::Updated
+    let (action, note) = match action {
+        // Never a second definition: a table defined twice makes the whole
+        // file invalid TOML, and Codex then loads none of it (upstream #2771).
+        TomlUpsert::Conflict(conflict) => match conflict.kind {
+            // The user's own entry, in a form CodeGraph doesn't rewrite: it
+            // already configures Codex, so it is left exactly as written.
+            TomlConflictKind::Defined => (
+                FileAction::Unchanged,
+                Some(format!(
+                    "Left the {TOML_HEADER} entry in {} as you wrote it ({}, line {}): CodeGraph only rewrites a [{TOML_HEADER}] table.",
+                    file.display(),
+                    conflict.form,
+                    conflict.line
+                )),
+            ),
+            TomlConflictKind::Blocked => (
+                FileAction::Skipped,
+                Some(format!(
+                    "{} sets {} as {} (line {}), so a [{TOML_HEADER}] table can't be added without breaking the file. Add CodeGraph's server to {} yourself, or rewrite it as [{}.<name>] tables, then run this again.",
+                    file.display(),
+                    conflict.key,
+                    conflict.form,
+                    conflict.line,
+                    conflict.key,
+                    conflict.key
+                )),
+            ),
         },
-    }
+        TomlUpsert::Unchanged => (FileAction::Unchanged, None),
+        TomlUpsert::Inserted | TomlUpsert::Replaced => {
+            let _ = atomic_write_file(&file, &next_content);
+            let action = if created {
+                FileAction::Created
+            } else {
+                FileAction::Updated
+            };
+            (action, None)
+        }
+    };
+    (FileWrite { path: file, action }, note)
 }
 
 // Ports removeInstructionsEntry (codex.ts:169).
-fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+fn remove_instructions_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = instructions_path(ctx, loc);
-    let action =
+    let (action, note) =
         shared::remove_marked_section(&file, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
-    FileWrite { path: file, action }
+    (FileWrite { path: file, action }, note)
 }
 
 pub static CODEX_TARGET: CodexTarget = CodexTarget;
@@ -332,9 +380,33 @@ mod tests {
         let toml = toml_config_path(&fx.ctx, Location::Global);
         target.install(&fx.ctx, Location::Global, opts());
         let first = fs::read_to_string(&toml).unwrap();
-        let again = write_mcp_entry(&fx.ctx, Location::Global);
+        let (again, note) = write_mcp_entry(&fx.ctx, Location::Global);
         assert_eq!(again.action, FileAction::Unchanged);
+        assert_eq!(note, None);
         assert_eq!(fs::read_to_string(&toml).unwrap(), first);
+    }
+
+    #[test]
+    fn a_config_that_is_not_utf8_is_skipped_with_a_note_and_left_byte_for_byte() {
+        let fx = TempCodex::new("not-utf8");
+        let toml = toml_config_path(&fx.ctx, Location::Global);
+        fs::create_dir_all(toml.parent().unwrap()).unwrap();
+        let bytes = b"model = \"o3\"\n# caf\xe9\n";
+        fs::write(&toml, bytes).unwrap();
+        let note = format!(
+            "{} is not UTF-8 text, so CodeGraph left it unchanged. Save it as UTF-8, then run this again.",
+            toml.display()
+        );
+
+        let (write, written_note) = write_mcp_entry(&fx.ctx, Location::Global);
+        assert_eq!(write.action, FileAction::Skipped);
+        assert_eq!(written_note.as_deref(), Some(note.as_str()));
+        assert_eq!(fs::read(&toml).unwrap(), bytes);
+
+        let removed = CodexTarget.uninstall(&fx.ctx, Location::Global);
+        assert_eq!(removed.files[0].action, FileAction::Skipped);
+        assert_eq!(removed.notes, vec![note]);
+        assert_eq!(fs::read(&toml).unwrap(), bytes);
     }
 
     #[test]

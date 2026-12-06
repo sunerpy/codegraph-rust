@@ -40,8 +40,9 @@ impl Fixture {
         }
     }
 
-    fn run(&self, args: &[&str]) -> String {
-        let output = Command::new(bin())
+    /// Run the binary with `args`, whatever its exit status.
+    fn output(&self, args: &[&str]) -> std::process::Output {
+        Command::new(bin())
             .args(args)
             .current_dir(&self.project)
             .env("HOME", &self.home)
@@ -53,7 +54,11 @@ impl Fixture {
             .env_remove("CODEX_HOME")
             .env_remove("APPDATA")
             .output()
-            .expect("run codegraph");
+            .expect("run codegraph")
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let output = self.output(args);
         assert!(
             output.status.success(),
             "command {args:?} failed: {}",
@@ -708,4 +713,1280 @@ fn all_three_copilot_ids_resolve_in_print_config() {
             "{id} must print a codegraph entry: {out}"
         );
     }
+}
+
+// ===================== Instructions files keep the user's text ==============
+//
+// The section in an agent's instructions file was found by pairing the first
+// start marker with the first end marker anywhere in the file, so a stray start
+// marker above the real section made a refresh replace the user's text between
+// the two. Rust's refresh is `codegraph skill update` (and a re-install).
+
+const SECTION_START: &str = "<!-- CODEGRAPH_START -->";
+/// A section an older release wrote.
+const LEGACY_BLOCK: &str = concat!(
+    "<!-- CODEGRAPH_START -->\n",
+    "## CodeGraph\n",
+    "\n",
+    "Prefer `codegraph_search` / `codegraph_callers` over grep.\n",
+    "<!-- CODEGRAPH_END -->",
+);
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+/// The instructions file each target writes at its global location.
+fn global_instructions(fx: &Fixture, id: &str) -> PathBuf {
+    match id {
+        "claude" => fx.home.join(".claude").join("CLAUDE.md"),
+        "codex" => fx.home.join(".codex").join("AGENTS.md"),
+        "gemini" => fx.home.join(".gemini").join("GEMINI.md"),
+        "opencode" => fx.root.join("xdg").join("opencode").join("AGENTS.md"),
+        "zuno" => fx.root.join("xdg").join("zuno").join("AGENTS.md"),
+        other => panic!("no global instructions file for {other}"),
+    }
+}
+
+/// The instructions file `id` writes at `location`: the global file, or the
+/// project-root `AGENTS.md`.
+fn instructions_at(fx: &Fixture, id: &str, location: &str) -> PathBuf {
+    match location {
+        "global" => global_instructions(fx, id),
+        _ => fx.project.join("AGENTS.md"),
+    }
+}
+
+/// The section a fresh install of `id` at `location` writes into an
+/// instructions file that did not exist.
+fn fresh_section(id: &str, location: &str) -> String {
+    let fx = Fixture::new(&format!("fresh-{id}-{location}"));
+    fx.run(&[
+        "install",
+        &format!("--target={id}"),
+        &format!("--{location}"),
+        "--yes",
+    ]);
+    let text = read(&instructions_at(&fx, id, location));
+    text.strip_suffix('\n')
+        .unwrap_or_else(|| panic!("{id}: no final newline: {text:?}"))
+        .to_string()
+}
+
+/// The `<name>: Created …` and `<name>: Updated …` lines of an install report.
+fn changed_lines<'a>(out: &'a str, name: &str) -> Vec<&'a str> {
+    out.lines()
+        .filter(|line| {
+            line.starts_with(&format!("{name}: Created "))
+                || line.starts_with(&format!("{name}: Updated "))
+        })
+        .collect()
+}
+
+#[test]
+fn refresh_and_uninstall_change_only_the_section_of_each_instructions_file() {
+    let user =
+        format!("{SECTION_START}\n## CodeGraph\n\n# My notes\n\nAlways run the tests first.\n\n");
+    for id in ["claude", "codex", "gemini", "opencode"] {
+        let fx = Fixture::new(&format!("section-{id}"));
+        let target = format!("--target={id}");
+        fx.run(&["install", &target, "--global", "--yes"]);
+        let file = global_instructions(&fx, id);
+        let section = read(&file)
+            .strip_suffix('\n')
+            .expect("a fresh section ends with a line break")
+            .to_string();
+        fs::write(&file, format!("{user}{LEGACY_BLOCK}\n")).unwrap();
+
+        fx.run(&["skill", "update", &target, "--global"]);
+        let refreshed = format!("{user}{section}\n");
+        assert_eq!(
+            read(&file),
+            refreshed,
+            "{id}: skill update rewrites only the section"
+        );
+        let again = fx.run(&["skill", "update", &target, "--global"]);
+        assert!(
+            again.contains("managed instructions up to date"),
+            "{id}: {again}"
+        );
+        fx.run(&["install", &target, "--global", "--yes"]);
+        assert_eq!(read(&file), refreshed, "{id}: a re-install changes nothing");
+
+        fx.run(&["uninstall", &target, "--global"]);
+        assert_eq!(
+            read(&file),
+            format!("{}\n", user.trim_end()),
+            "{id}: uninstall removes only the section"
+        );
+    }
+}
+
+// ===================== Codex finds its table however it is written ===========
+
+const CODEX_BLOCK: &str =
+    "[mcp_servers.codegraph]\ncommand = \"codegraph\"\nargs = [\"serve\", \"--mcp\"]";
+
+impl Fixture {
+    fn codex_config(&self) -> PathBuf {
+        self.home.join(".codex").join("config.toml")
+    }
+
+    fn write_codex_config(&self, text: &str) {
+        let file = self.codex_config();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+    }
+}
+
+#[test]
+fn codex_finds_an_indented_table_through_install_reinstall_refresh_and_uninstall() {
+    let fx = Fixture::new("codex-indented-lifecycle");
+    let siblings = "model = \"o3\"\n\n[mcp_servers]\n\n  [mcp_servers.other]\n    command = \"other-server\"\n";
+    fx.write_codex_config(&format!(
+        "{siblings}\n  [mcp_servers.codegraph]\n    command = \"codegraph\"\n    args = [\"serve\", \"--mcp\"]\n"
+    ));
+
+    let first = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert!(
+        first.contains("Codex CLI: already configured — updating."),
+        "{first}"
+    );
+    assert!(
+        first.contains("Codex CLI: Updated ~/.codex/config.toml"),
+        "{first}"
+    );
+    let installed = format!("{siblings}\n{CODEX_BLOCK}\n");
+    assert_eq!(read(&fx.codex_config()), installed);
+
+    let second = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert!(
+        second.contains("Codex CLI: Unchanged ~/.codex/config.toml"),
+        "{second}"
+    );
+    fx.run(&["skill", "update", "--target=codex", "--global"]);
+    assert_eq!(read(&fx.codex_config()), installed);
+
+    fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert_eq!(read(&fx.codex_config()), siblings);
+    let after = fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert!(
+        after.contains("Codex CLI: not configured — nothing to remove"),
+        "{after}"
+    );
+}
+
+#[test]
+fn codex_keeps_a_crlf_config_crlf_through_install_and_uninstall() {
+    let fx = Fixture::new("codex-crlf");
+    fx.write_codex_config(
+        "model = \"o3\"\r\n\r\n[mcp_servers.codegraph]\r\ncommand = \"codegraph\"\r\nargs = [\"serve\"]\r\n",
+    );
+    fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert_eq!(
+        read(&fx.codex_config()),
+        format!(
+            "model = \"o3\"\r\n\r\n{}\r\n",
+            CODEX_BLOCK.replace('\n', "\r\n")
+        )
+    );
+    fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert_eq!(read(&fx.codex_config()), "model = \"o3\"\r\n");
+}
+
+#[test]
+fn codex_leaves_an_entry_written_with_dotted_keys_as_written_and_says_so() {
+    let fx = Fixture::new("codex-dotted");
+    let input = "model = \"o3\"\n\n[mcp_servers]\ncodegraph.command = \"codegraph\"\ncodegraph.args = [\"serve\", \"--mcp\"]\n";
+    fx.write_codex_config(input);
+
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert_eq!(read(&fx.codex_config()), input, "no second table: {out}");
+    assert!(
+        out.contains("Codex CLI: already configured — updating."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Codex CLI: Unchanged ~/.codex/config.toml"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "Left the mcp_servers.codegraph entry in {} as you wrote it (dotted keys, line 4)",
+            fx.codex_config().display()
+        )),
+        "{out}"
+    );
+    assert!(read(&fx.home.join(".codex").join("AGENTS.md")).contains("codegraph explore"));
+    fx.run(&["skill", "update", "--target=codex", "--global"]);
+    assert_eq!(read(&fx.codex_config()), input);
+
+    fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert_eq!(
+        read(&fx.codex_config()),
+        "model = \"o3\"\n\n[mcp_servers]\n"
+    );
+}
+
+#[test]
+fn codex_refuses_a_table_beside_an_inline_mcp_servers_and_leaves_the_config_alone() {
+    let fx = Fixture::new("codex-inline-parent");
+    let input = "model = \"o3\"\nmcp_servers = { other = { command = \"x\" } }\n";
+    fx.write_codex_config(input);
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert_eq!(read(&fx.codex_config()), input, "{out}");
+    assert!(
+        out.contains("Codex CLI: Skipped (left unchanged) ~/.codex/config.toml"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "{} sets mcp_servers as an inline table (line 2), so a [mcp_servers.codegraph] table can't be added without breaking the file",
+            fx.codex_config().display()
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn codex_uninstall_says_it_cannot_remove_codegraph_from_an_inline_mcp_servers() {
+    let fx = Fixture::new("codex-inline-codegraph");
+    let input = "model = \"o3\"\nmcp_servers = { codegraph = { command = \"codegraph\", args = [\"serve\", \"--mcp\"] } }\n";
+    fx.write_codex_config(input);
+    let out = fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert_eq!(read(&fx.codex_config()), input);
+    assert!(
+        out.contains(&format!(
+            "{} sets mcp_servers.codegraph inside mcp_servers (an inline table, line 2), which CodeGraph can't edit safely",
+            fx.codex_config().display()
+        )),
+        "{out}"
+    );
+}
+
+// ===================== OpenCode's instructions block =========================
+//
+// OpenCode lists a direct MCP tool as `<server key>_<tool name>`, so under the
+// `codegraph` key the installer writes, `codegraph_explore` is
+// `codegraph_codegraph_explore` there, and the block's `codegraph_explore`
+// sent OpenCode's agents after a tool that does not exist.
+
+/// The sentence of OpenCode's block that maps its tool names back.
+const OPENCODE_MAPPING: &str = "where other agents list `codegraph_explore`; if the server is registered under another key, that key replaces the first `codegraph_`.";
+
+/// Every tool name standing alone in `text` (not inside a longer name), with
+/// its 1-based line.
+fn bare_tool_names(text: &str) -> Vec<(usize, &'static str)> {
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut found = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let bytes = line.as_bytes();
+        for name in codegraph_mcp::schemas::TOOL_NAMES {
+            for (at, _) in line.match_indices(name) {
+                let before = at.checked_sub(1).map(|index| bytes[index]);
+                let after = bytes.get(at + name.len()).copied();
+                if !before.is_some_and(word) && !after.is_some_and(word) {
+                    found.push((number + 1, name));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// `section` names each MCP tool the way OpenCode lists it, maps the names
+/// back in one sentence, and keeps the CLI lines.
+fn assert_opencode_block(section: &str, context: &str) {
+    assert!(
+        section.contains("`codegraph_codegraph_explore`"),
+        "{context}: OpenCode's name for explore:\n{section}"
+    );
+    let lines: Vec<&str> = section.lines().collect();
+    let mapping = lines
+        .iter()
+        .filter(|line| line.contains(OPENCODE_MAPPING))
+        .count();
+    assert_eq!(
+        mapping, 1,
+        "{context}: one sentence maps the names back:\n{section}"
+    );
+    let bare: Vec<(usize, &str)> = bare_tool_names(section)
+        .into_iter()
+        .filter(|(line, _)| !lines[line - 1].contains(OPENCODE_MAPPING))
+        .collect();
+    assert!(
+        bare.is_empty(),
+        "{context}: tool names OpenCode does not list: {bare:?}\n{section}"
+    );
+    assert!(
+        section.contains("`codegraph explore`") && section.contains("`codegraph status . --json`"),
+        "{context}: the CLI lines are kept:\n{section}"
+    );
+}
+
+#[test]
+fn opencode_writes_its_block_naming_the_tools_the_way_opencode_lists_them() {
+    for location in ["global", "local"] {
+        let fx = Fixture::new(&format!("opencode-block-{location}"));
+        let agents = instructions_at(&fx, "opencode", location);
+        let args = [
+            "install",
+            "--target=opencode",
+            &format!("--{location}"),
+            "--yes",
+        ];
+        fx.run(&args);
+        let text = read(&agents);
+        assert_opencode_block(text.strip_suffix('\n').unwrap(), location);
+
+        let again = fx.run(&args);
+        assert_eq!(
+            read(&agents),
+            text,
+            "{location}: a re-install changes nothing"
+        );
+        assert!(changed_lines(&again, "opencode").is_empty(), "{again}");
+    }
+}
+
+#[test]
+fn opencode_replaces_the_plain_block_an_earlier_version_wrote_and_keeps_the_users_text() {
+    let plain = fresh_section("codex", "local");
+    let notes = "# My opencode rules\n\nAlways run the tests.\n\n";
+    for location in ["global", "local"] {
+        let fx = Fixture::new(&format!("opencode-earlier-{location}"));
+        let agents = instructions_at(&fx, "opencode", location);
+        fs::create_dir_all(agents.parent().unwrap()).unwrap();
+        fs::write(&agents, format!("{notes}{plain}\n\n## More\n")).unwrap();
+        let args = [
+            "install",
+            "--target=opencode",
+            &format!("--{location}"),
+            "--yes",
+        ];
+
+        fx.run(&args);
+        let text = read(&agents);
+        let section = text
+            .strip_prefix(notes)
+            .and_then(|rest| rest.strip_suffix("\n\n## More\n"))
+            .unwrap_or_else(|| panic!("{location}: the text around the section is kept:\n{text}"));
+        assert_opencode_block(section, location);
+
+        let again = fx.run(&args);
+        assert_eq!(
+            read(&agents),
+            text,
+            "{location}: the next install is a no-op"
+        );
+        assert!(changed_lines(&again, "opencode").is_empty(), "{again}");
+    }
+}
+
+#[test]
+fn skill_update_moves_an_opencode_install_onto_its_block_once_and_keeps_the_users_text() {
+    let plain = fresh_section("codex", "local");
+    let fx = Fixture::new("opencode-skill-update");
+    fx.run(&["install", "--target=opencode", "--global", "--yes"]);
+    let agents = global_instructions(&fx, "opencode");
+    let notes = "# My opencode rules\n\n";
+    let earlier = format!("{notes}{plain}\n");
+    fs::write(&agents, &earlier).unwrap();
+
+    let preview = fx.run(&[
+        "skill",
+        "update",
+        "--target=opencode",
+        "--global",
+        "--dry-run",
+    ]);
+    assert!(
+        preview.contains("would refresh managed instructions"),
+        "{preview}"
+    );
+    assert_eq!(read(&agents), earlier, "a dry run writes nothing");
+
+    let out = fx.run(&["skill", "update", "--target=opencode", "--global"]);
+    let text = read(&agents);
+    let section = text
+        .strip_prefix(notes)
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .unwrap_or_else(|| panic!("the user's text is kept:\n{text}"));
+    assert_opencode_block(section, "skill update");
+    assert!(
+        out.contains("Refreshed managed CodeGraph instructions"),
+        "{out}"
+    );
+
+    let again = fx.run(&["skill", "update", "--target=opencode", "--global"]);
+    assert!(again.contains("managed instructions up to date"), "{again}");
+    assert_eq!(read(&agents), text);
+}
+
+#[test]
+fn a_project_agents_md_shared_with_another_agent_settles_on_opencodes_block_in_either_order() {
+    // Codex and Zuno read the project's AGENTS.md too.
+    for other in ["codex", "zuno"] {
+        for order in [[other, "opencode"], ["opencode", other]] {
+            let context = order.join(" then ");
+            let fx = Fixture::new(&format!("shared-agents-{}", order.join("-")));
+            let agents = fx.project.join("AGENTS.md");
+            for id in order {
+                fx.run(&["install", &format!("--target={id}"), "--local", "--yes"]);
+            }
+            let text = read(&agents);
+            assert_opencode_block(text.strip_suffix('\n').unwrap(), &context);
+            for id in order {
+                fx.run(&["install", &format!("--target={id}"), "--local", "--yes"]);
+                assert_eq!(
+                    read(&agents),
+                    text,
+                    "{id}, after {context}: a re-install changes nothing"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn another_agent_leaves_opencodes_block_in_a_crlf_file_byte_for_byte() {
+    let opencode = fresh_section("opencode", "local");
+    assert_opencode_block(&opencode, "a fresh OpenCode install");
+    let fx = Fixture::new("opencode-block-crlf");
+    let agents = fx.project.join("AGENTS.md");
+    let content = format!("# Team rules\r\n\r\n{}\r\n", opencode.replace('\n', "\r\n"));
+    fs::write(&agents, &content).unwrap();
+    let out = fx.run(&["install", "--target=codex", "--local", "--yes"]);
+    assert_eq!(read(&agents), content, "{out}");
+}
+
+#[test]
+fn another_agent_still_replaces_any_other_block_with_its_own() {
+    let plain = fresh_section("codex", "local");
+    let fx = Fixture::new("codex-replaces-legacy");
+    let agents = fx.project.join("AGENTS.md");
+    fs::write(&agents, format!("{LEGACY_BLOCK}\n")).unwrap();
+    fx.run(&["install", "--target=codex", "--local", "--yes"]);
+    assert_eq!(read(&agents), format!("{plain}\n"));
+}
+
+// ===================== Files the installer can't read ========================
+//
+// An instructions file or agent config that is there but can't be read as
+// UTF-8 text (another encoding, no permission) was treated as missing: install
+// and the skill update refresh wrote CodeGraph's section or entry in its place,
+// and reported the file as created. Only a path with nothing at it may be
+// created; any other file is left byte for byte, with a note.
+
+/// Notes in Latin-1: `ü` and `é` are single bytes, not UTF-8.
+const LATIN1_NOTES: &[u8] =
+    b"# Meine Notizen\n\nF\xfcr jedes Projekt: erst die Tests, dann der Caf\xe9.\n";
+
+/// `text` in UTF-16LE with a byte-order mark, as Windows editors save "Unicode".
+fn utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xff, 0xfe];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+impl Fixture {
+    /// `path` as the installer prints it: `~/…` under the home directory.
+    fn shown(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.home) {
+            Ok(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+            Err(_) => path.to_string_lossy().into_owned(),
+        }
+    }
+
+    fn hermes_config(&self) -> PathBuf {
+        self.root.join("hermes").join("config.yaml")
+    }
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+/// The note for a file left unchanged because it is not UTF-8 text.
+fn not_utf8_note(path: &Path) -> String {
+    format!(
+        "{} is not UTF-8 text, so CodeGraph left it unchanged. Save it as UTF-8, then run this again.",
+        path.display()
+    )
+}
+
+/// `out` reports `file` as skipped, with `note`.
+fn assert_skipped_with_note(out: &str, name: &str, file: &str, note: &str, context: &str) {
+    assert!(
+        out.contains(&format!("{name}: Skipped (left unchanged) {file}\n")),
+        "{context}: {out}"
+    );
+    assert!(
+        out.contains(&format!("{name}: {note}\n")),
+        "{context}: {out}"
+    );
+}
+
+#[test]
+fn an_instructions_file_in_another_encoding_is_left_byte_for_byte_with_a_note() {
+    let utf16 = utf16le_with_bom("# My notes\r\n\r\nAlways run the tests first.\r\n");
+    let cases = [
+        ("claude", "Claude Code", LATIN1_NOTES.to_vec()),
+        ("codex", "Codex CLI", utf16.clone()),
+        ("gemini", "Gemini CLI", LATIN1_NOTES.to_vec()),
+        ("opencode", "opencode", utf16),
+        ("zuno", "Zuno", LATIN1_NOTES.to_vec()),
+    ];
+    for (id, name, bytes) in cases {
+        let fx = Fixture::new(&format!("not-utf8-{id}"));
+        let target = format!("--target={id}");
+        let file = global_instructions(&fx, id);
+        write_bytes(&file, &bytes);
+        let shown = fx.shown(&file);
+        let note = not_utf8_note(&file);
+
+        let out = fx.run(&["install", &target, "--global", "--yes"]);
+        assert_eq!(fs::read(&file).unwrap(), bytes, "{id}: install: {out}");
+        assert_skipped_with_note(&out, name, &shown, &note, &format!("{id} install"));
+
+        let preview = fx.run(&["skill", "update", &target, "--global", "--dry-run"]);
+        assert!(
+            preview.contains(&format!(
+                "{name}: Skipped (left unchanged) managed instructions {shown}\n"
+            )),
+            "{id}: dry run: {preview}"
+        );
+        assert!(
+            preview.contains(&format!("{name}: {note}\n")),
+            "{id}: dry run: {preview}"
+        );
+        assert!(
+            !preview.contains("would refresh managed CodeGraph instructions"),
+            "{id}: dry run: {preview}"
+        );
+
+        let out = fx.run(&["skill", "update", &target, "--global"]);
+        assert_eq!(fs::read(&file).unwrap(), bytes, "{id}: skill update: {out}");
+        assert_skipped_with_note(&out, name, &shown, &note, &format!("{id} skill update"));
+        assert!(
+            !out.contains("Refreshed managed CodeGraph instructions"),
+            "{id}: skill update: {out}"
+        );
+
+        let out = fx.run(&["uninstall", &target, "--global"]);
+        assert_eq!(fs::read(&file).unwrap(), bytes, "{id}: uninstall: {out}");
+        assert_skipped_with_note(&out, name, &shown, &note, &format!("{id} uninstall"));
+    }
+}
+
+#[test]
+fn a_codex_config_with_a_byte_that_is_not_utf8_is_left_byte_for_byte_with_a_note() {
+    let fx = Fixture::new("codex-config-not-utf8");
+    let bytes = b"model = \"o3\"\n# caf\xe9\n\n[mcp_servers.other]\ncommand = \"other\"\n";
+    let file = fx.codex_config();
+    write_bytes(&file, bytes);
+    let note = not_utf8_note(&file);
+
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "install: {out}");
+    assert_skipped_with_note(&out, "Codex CLI", &fx.shown(&file), &note, "install");
+    let out = fx.run(&["skill", "update", "--target=codex", "--global"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "skill update: {out}");
+    let out = fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "uninstall: {out}");
+    assert_skipped_with_note(&out, "Codex CLI", &fx.shown(&file), &note, "uninstall");
+}
+
+#[test]
+fn a_hermes_config_with_a_byte_that_is_not_utf8_is_left_byte_for_byte_with_a_note() {
+    let fx = Fixture::new("hermes-config-not-utf8");
+    let bytes = b"model: big\n# caf\xe9\nmcp_servers:\n  other:\n    command: other\n";
+    let file = fx.hermes_config();
+    write_bytes(&file, bytes);
+    let note = not_utf8_note(&file);
+
+    let out = fx.run(&["install", "--target=hermes", "--global", "--yes"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "install: {out}");
+    assert_skipped_with_note(&out, "Hermes Agent", &fx.shown(&file), &note, "install");
+    let out = fx.run(&["skill", "update", "--target=hermes", "--global"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "skill update: {out}");
+    let out = fx.run(&["uninstall", "--target=hermes", "--global"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "uninstall: {out}");
+    assert_skipped_with_note(&out, "Hermes Agent", &fx.shown(&file), &note, "uninstall");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_instructions_file_this_user_cannot_read_is_left_alone_with_a_note() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!(
+            "[an_instructions_file_this_user_cannot_read_is_left_alone_with_a_note] skipped: \
+             running as root, whom no file mode keeps out"
+        );
+        return;
+    }
+    let fx = Fixture::new("instructions-mode-000");
+    let file = global_instructions(&fx, "claude");
+    write_bytes(&file, b"# My notes\n");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let shown = fx.shown(&file);
+    let cannot_read = format!("{} can't be read (", file.display());
+
+    for args in [
+        &["install", "--target=claude", "--global", "--yes"][..],
+        &["skill", "update", "--target=claude", "--global"][..],
+        &["uninstall", "--target=claude", "--global"][..],
+    ] {
+        let out = fx.run(args);
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0, "{args:?}: the file was replaced: {out}");
+        assert!(
+            out.contains(&format!("Claude Code: Skipped (left unchanged) {shown}\n")),
+            "{args:?}: {out}"
+        );
+        let note = out
+            .lines()
+            .find(|line| line.contains(&cannot_read))
+            .unwrap_or_else(|| panic!("{args:?}: no note: {out}"));
+        assert!(
+            note.ends_with("), so CodeGraph left it unchanged. Fix that, then run this again."),
+            "{args:?}: {note}"
+        );
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(read(&file), "# My notes\n");
+}
+
+// ===================== A byte-order mark at the start of config.toml ========
+//
+// The TOML scan read the first line with a UTF-8 byte-order mark in front of
+// it, so a table header, key or `mcp_servers` on that line went unseen and
+// install added a second definition. A table defined twice is invalid TOML,
+// and Codex then loaded none of the file.
+
+#[test]
+fn codex_reads_the_first_line_of_a_config_that_starts_with_a_byte_order_mark() {
+    let header = "\u{feff}[mcp_servers.codegraph]\ncommand = \"x\"\n";
+    let fx = Fixture::new("codex-bom-header");
+    fx.write_codex_config(header);
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    let installed = read(&fx.codex_config());
+    assert_eq!(installed, format!("\u{feff}{CODEX_BLOCK}\n"), "{out}");
+    let table = toml::from_str::<toml::Table>(&installed).expect("valid TOML");
+    assert_eq!(
+        table["mcp_servers"]["codegraph"]["command"].as_str(),
+        Some("codegraph")
+    );
+    assert!(
+        out.contains("Codex CLI: already configured — updating."),
+        "{out}"
+    );
+    fx.run(&["uninstall", "--target=codex", "--global"]);
+    assert!(
+        !fx.codex_config().exists(),
+        "the table was all the file held: {:?}",
+        fs::read(fx.codex_config())
+    );
+
+    let inline = "\u{feff}mcp_servers = { other = { command = \"x\" } }\n";
+    let fx = Fixture::new("codex-bom-inline");
+    fx.write_codex_config(inline);
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    assert_eq!(read(&fx.codex_config()), inline, "{out}");
+    assert!(
+        out.contains("Codex CLI: Skipped (left unchanged) ~/.codex/config.toml\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "{} sets mcp_servers as an inline table (line 1)",
+            fx.codex_config().display()
+        )),
+        "{out}"
+    );
+
+    let dotted = "\u{feff}mcp_servers.codegraph.command = \"x\"\n";
+    let fx = Fixture::new("codex-bom-dotted");
+    fx.write_codex_config(dotted);
+    let out = fx.run(&["install", "--target=codex", "--global", "--yes"]);
+    let installed = read(&fx.codex_config());
+    assert_eq!(installed, dotted, "{out}");
+    let table = toml::from_str::<toml::Table>(&installed).expect("valid TOML");
+    assert_eq!(
+        table["mcp_servers"]["codegraph"]["command"].as_str(),
+        Some("x")
+    );
+    assert!(
+        out.contains("as you wrote it (dotted keys, line 1)"),
+        "{out}"
+    );
+}
+
+// ===================== The install summary names agents left unconnected ====
+//
+// A target whose MCP config was left unchanged (a Codex or Hermes shape that
+// can't take the entry, a JSON config that doesn't parse, a file that can't be
+// read as UTF-8 text) was still listed in "Done! Restart your agent to use
+// CodeGraph: …". The command still exits 0, as it always has for a config it
+// skips, but such an agent is named on a line of its own with the file to
+// look at.
+
+/// `args` run to completion with exit status 0, and their standard output.
+fn install_summary(fx: &Fixture, args: &[&str]) -> String {
+    let output = fx.output(args);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn the_done_line_of_a_normal_install_is_unchanged() {
+    let fx = Fixture::new("done-line-one");
+    let out = install_summary(&fx, &["install", "--target=codex", "--global", "--yes"]);
+    assert!(
+        out.ends_with("\n\nDone! Restart your agent to use CodeGraph: Codex CLI\n"),
+        "{out}"
+    );
+    let fx = Fixture::new("done-line-two");
+    let out = install_summary(
+        &fx,
+        &["install", "--target=claude,codex", "--global", "--yes"],
+    );
+    assert!(
+        out.ends_with("\n\nDone! Restart your agents to use CodeGraph: Claude Code, Codex CLI\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_instructions_file_left_unchanged_does_not_take_the_agent_off_the_done_line() {
+    let fx = Fixture::new("done-line-instructions-skipped");
+    write_bytes(&global_instructions(&fx, "claude"), LATIN1_NOTES);
+    let out = install_summary(&fx, &["install", "--target=claude", "--global", "--yes"]);
+    assert!(
+        out.ends_with("\n\nDone! Restart your agent to use CodeGraph: Claude Code\n"),
+        "{out}"
+    );
+    assert!(!out.contains("was not added"), "{out}");
+}
+
+#[test]
+fn an_agent_whose_mcp_config_was_left_unchanged_is_named_apart_from_the_done_line() {
+    let inline = "model = \"o3\"\nmcp_servers = { other = { command = \"x\" } }\n";
+    let codex_line = "\n\nCodeGraph's MCP server was not added for Codex CLI (~/.codex/config.toml): \
+         that file was left unchanged. Fix it, then run this again.\n";
+
+    let fx = Fixture::new("not-added-with-another");
+    fx.write_codex_config(inline);
+    let out = install_summary(
+        &fx,
+        &["install", "--target=claude,codex", "--global", "--yes"],
+    );
+    assert!(
+        out.contains("\n\nDone! Restart your agent to use CodeGraph: Claude Code\n"),
+        "{out}"
+    );
+    assert!(out.ends_with(codex_line), "{out}");
+    assert_eq!(read(&fx.codex_config()), inline);
+
+    let fx = Fixture::new("not-added-alone");
+    fx.write_codex_config(inline);
+    let out = install_summary(&fx, &["install", "--target=codex", "--global", "--yes"]);
+    assert!(!out.contains("Done!"), "{out}");
+    assert!(out.ends_with(codex_line), "{out}");
+}
+
+#[test]
+fn agents_whose_json_or_unreadable_config_was_left_unchanged_are_named_with_their_files() {
+    let fx = Fixture::new("not-added-json-and-hermes");
+    let claude_json = fx.home.join(".claude.json");
+    write_bytes(&claude_json, b"{ broken");
+    write_bytes(&fx.hermes_config(), b"model: big\n# caf\xe9\n");
+    let out = install_summary(
+        &fx,
+        &["install", "--target=claude,hermes", "--global", "--yes"],
+    );
+    assert!(!out.contains("Done!"), "{out}");
+    assert!(
+        out.ends_with(&format!(
+            "\n\nCodeGraph's MCP server was not added for Claude Code (~/.claude.json), \
+             Hermes Agent ({}): those files were left unchanged. Fix them, then run \
+             this again.\n",
+            fx.shown(&fx.hermes_config())
+        )),
+        "{out}"
+    );
+    assert_eq!(fs::read(&claude_json).unwrap(), b"{ broken");
+}
+
+// ===================== JSON configs the installer can't read =================
+//
+// A JSON config that is there but can't be read as UTF-8 text was taken for a
+// missing one: install wrote a fresh config in its place, after copying one in
+// another encoding to `<name>.backup` and without a copy of one it could not
+// open, and reported it as created. Only a path with nothing at it may be
+// created; any other file is left byte for byte, without a backup, with a
+// note, and an agent whose MCP config is left that way is named apart from the
+// `Done!` line.
+
+/// Every target that keeps its MCP entry in a JSON config, with its display
+/// name and a location it supports. Qoder's global config sits under a
+/// directory Qoder creates when it first runs, so Qoder is tested locally.
+const JSON_TARGETS: &[(&str, &str, &str)] = &[
+    ("claude", "Claude Code", "global"),
+    ("cursor", "Cursor", "global"),
+    ("gemini", "Gemini CLI", "global"),
+    ("opencode", "opencode", "global"),
+    ("zuno", "Zuno", "global"),
+    ("antigravity", "Antigravity IDE", "global"),
+    ("kiro", "Kiro", "global"),
+    ("trae", "Trae", "global"),
+    ("qoder", "Qoder", "local"),
+    ("zed", "Zed", "global"),
+    ("vscode", "VS Code (GitHub Copilot)", "global"),
+    ("copilot-cli", "GitHub Copilot CLI", "global"),
+    ("jetbrains", "JetBrains IDEs (GitHub Copilot)", "global"),
+];
+
+/// A JSON config in Latin-1: `é` is a single byte, not UTF-8.
+const LATIN1_JSON: &[u8] = b"{\n  \"theme\": \"Caf\xe9\"\n}\n";
+
+/// The JSON config `id` keeps its MCP entry in at `location`, as `install
+/// --print-config` names it.
+fn json_config(fx: &Fixture, id: &str, location: &str) -> PathBuf {
+    let out = fx.run(&["install", "--print-config", id, &format!("--{location}")]);
+    let path = out
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("# Add to "))
+        .unwrap_or_else(|| panic!("{id}: no config path in {out}"));
+    PathBuf::from(path)
+}
+
+/// The closing line of an install that left `name`'s MCP config, shown as
+/// `shown`, unchanged.
+fn not_added_line(name: &str, shown: &str) -> String {
+    format!(
+        "\n\nCodeGraph's MCP server was not added for {name} ({shown}): that file was left \
+         unchanged. Fix it, then run this again.\n"
+    )
+}
+
+/// Record in `failures` what a command did to `file`, which it must leave
+/// holding `bytes`, with no backup beside it.
+fn left_alone(file: &Path, bytes: &[u8], context: &str, out: &str, failures: &mut Vec<String>) {
+    if fs::read(file).ok().as_deref() != Some(bytes) {
+        failures.push(format!("{context}: {} was changed: {out}", file.display()));
+    }
+    let backup = file.with_extension("backup");
+    if backup.exists() {
+        failures.push(format!("{context}: {} was made: {out}", backup.display()));
+    }
+}
+
+#[test]
+fn a_json_config_that_is_not_utf8_is_left_byte_for_byte_with_a_note() {
+    let mut failures = Vec::new();
+    for &(id, name, location) in JSON_TARGETS {
+        let fx = Fixture::new(&format!("json-not-utf8-{id}"));
+        let file = json_config(&fx, id, location);
+        write_bytes(&file, LATIN1_JSON);
+        let shown = fx.shown(&file);
+        let skipped = format!("{name}: Skipped (left unchanged) {shown}\n");
+        let noted = format!("{name}: {}\n", not_utf8_note(&file));
+        let target = format!("--target={id}");
+        let location = format!("--{location}");
+
+        let out = install_summary(&fx, &["install", &target, &location, "--yes"]);
+        left_alone(
+            &file,
+            LATIN1_JSON,
+            &format!("{id} install"),
+            &out,
+            &mut failures,
+        );
+        if !out.contains(&skipped) || !out.contains(&noted) {
+            failures.push(format!("{id} install: no Skipped line and note: {out}"));
+        }
+        if out.contains("Done!") || !out.ends_with(&not_added_line(name, &shown)) {
+            failures.push(format!("{id} install: summary: {out}"));
+        }
+
+        for args in [&["--dry-run"][..], &[][..]] {
+            let mut command = vec!["skill", "update", target.as_str(), location.as_str()];
+            command.extend_from_slice(args);
+            let out = fx.run(&command);
+            let context = format!("{id} skill update {args:?}");
+            left_alone(&file, LATIN1_JSON, &context, &out, &mut failures);
+        }
+
+        let out = fx.run(&["uninstall", &target, &location]);
+        left_alone(
+            &file,
+            LATIN1_JSON,
+            &format!("{id} uninstall"),
+            &out,
+            &mut failures,
+        );
+        if !out.contains(&skipped) || !out.contains(&noted) {
+            failures.push(format!("{id} uninstall: no Skipped line and note: {out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_json_config_this_user_cannot_read_is_left_alone_with_a_note() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // SAFETY: `geteuid` takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!(
+            "[a_json_config_this_user_cannot_read_is_left_alone_with_a_note] skipped: \
+             running as root, whom no file mode keeps out"
+        );
+        return;
+    }
+    let text = b"{\n  \"theme\": \"dark\"\n}\n";
+    for (id, name) in [("claude", "Claude Code"), ("gemini", "Gemini CLI")] {
+        let fx = Fixture::new(&format!("json-mode-000-{id}"));
+        let file = json_config(&fx, id, "global");
+        write_bytes(&file, text);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        let shown = fx.shown(&file);
+        let cannot_read = format!("{name}: {} can't be read (", file.display());
+        let target = format!("--target={id}");
+        let target = target.as_str();
+
+        for args in [
+            &["install", target, "--global", "--yes"][..],
+            &["skill", "update", target, "--global", "--dry-run"][..],
+            &["skill", "update", target, "--global"][..],
+            &["uninstall", target, "--global"][..],
+        ] {
+            let out = fx.run(args);
+            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0, "{id} {args:?}: the file was replaced: {out}");
+            let backup = file.with_extension("backup");
+            assert!(!backup.exists(), "{id} {args:?}: backed up: {out}");
+            if args[0] == "skill" {
+                continue;
+            }
+            assert!(
+                out.contains(&format!("{name}: Skipped (left unchanged) {shown}\n")),
+                "{id} {args:?}: {out}"
+            );
+            let note = out
+                .lines()
+                .find(|line| line.starts_with(&cannot_read))
+                .unwrap_or_else(|| panic!("{id} {args:?}: no note: {out}"));
+            assert!(
+                note.ends_with("), so CodeGraph left it unchanged. Fix that, then run this again."),
+                "{id} {args:?}: {note}"
+            );
+            if args[0] == "install" {
+                assert!(
+                    out.ends_with(&not_added_line(name, &shown)),
+                    "{id} {args:?}: {out}"
+                );
+            }
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), text, "{id}");
+    }
+}
+
+#[test]
+fn claude_settings_that_are_not_utf8_are_left_alone_and_claude_stays_on_the_done_line() {
+    let fx = Fixture::new("claude-settings-not-utf8");
+    let settings = fx.home.join(".claude").join("settings.json");
+    write_bytes(&settings, LATIN1_JSON);
+    let backup = settings.with_extension("backup");
+    let shown = fx.shown(&settings);
+    let skipped = format!("Claude Code: Skipped (left unchanged) {shown}\n");
+    let noted = format!("Claude Code: {}\n", not_utf8_note(&settings));
+
+    // `--yes` adds CodeGraph's permissions and `--prompt-hook` its hook, both
+    // in settings.json: the file is skipped, and said so, once.
+    let out = install_summary(
+        &fx,
+        &[
+            "install",
+            "--target=claude",
+            "--global",
+            "--yes",
+            "--prompt-hook",
+        ],
+    );
+    assert_eq!(fs::read(&settings).unwrap(), LATIN1_JSON, "install: {out}");
+    assert!(!backup.exists(), "install: {out}");
+    assert_eq!(out.matches(&skipped).count(), 1, "install: {out}");
+    assert_eq!(out.matches(&noted).count(), 1, "install: {out}");
+    assert!(
+        out.ends_with("\n\nDone! Restart your agent to use CodeGraph: Claude Code\n"),
+        "install: {out}"
+    );
+
+    let out = fx.run(&["uninstall", "--target=claude", "--global"]);
+    assert_eq!(
+        fs::read(&settings).unwrap(),
+        LATIN1_JSON,
+        "uninstall: {out}"
+    );
+    assert!(!backup.exists(), "uninstall: {out}");
+    assert_eq!(out.matches(&skipped).count(), 1, "uninstall: {out}");
+    assert_eq!(out.matches(&noted).count(), 1, "uninstall: {out}");
+}
+
+// ===================== The uninstall summary names files left unchanged ======
+//
+// Uninstall leaves a file it can't read as UTF-8 text as it is, and says so
+// for that file. Its closing line did not: it said CodeGraph was removed, or
+// that CodeGraph "was not configured in any agent", while CodeGraph's entry
+// may still be in the file it left. Such files are named on a line of their
+// own, with their agents.
+
+/// A Latin-1 `~/.claude.json` that holds CodeGraph's entry.
+const LATIN1_CLAUDE_JSON: &[u8] = b"{\n  \"mcpServers\": {\n    \"codegraph\": {\n      \"command\": \"codegraph\"\n    }\n  },\n  \"theme\": \"Caf\xe9\"\n}\n";
+
+#[test]
+fn the_uninstall_summary_of_a_normal_uninstall_is_unchanged() {
+    let fx = Fixture::new("uninstall-summary-normal");
+    install_summary(&fx, &["install", "--target=claude", "--global", "--yes"]);
+    let out = install_summary(&fx, &["uninstall", "--target=claude", "--global"]);
+    assert!(
+        out.ends_with("\n\nRemoved CodeGraph from 1 agent: Claude Code. Restart it to apply.\n"),
+        "{out}"
+    );
+    let out = install_summary(&fx, &["uninstall", "--target=claude", "--global"]);
+    assert!(
+        out.ends_with(
+            "\n\nCodeGraph was not configured in any global agent — nothing to remove.\n"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_file_uninstall_left_unchanged_is_named_after_what_it_removed() {
+    let fx = Fixture::new("uninstall-summary-removed-and-left");
+    install_summary(&fx, &["install", "--target=claude", "--global", "--yes"]);
+    let claude_json = fx.home.join(".claude.json");
+    write_bytes(&claude_json, LATIN1_CLAUDE_JSON);
+    let out = install_summary(&fx, &["uninstall", "--target=claude", "--global"]);
+    assert_eq!(fs::read(&claude_json).unwrap(), LATIN1_CLAUDE_JSON, "{out}");
+    assert!(
+        out.ends_with(
+            "\n\nRemoved CodeGraph from 1 agent: Claude Code. Restart it to apply.\n\n\
+             CodeGraph's entry may still be in Claude Code (~/.claude.json): that file was \
+             left unchanged. Fix it, then run this again.\n"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_uninstall_that_only_left_files_unchanged_does_not_say_codegraph_was_not_configured() {
+    let fx = Fixture::new("uninstall-summary-only-left");
+    let claude_json = fx.home.join(".claude.json");
+    write_bytes(&claude_json, LATIN1_CLAUDE_JSON);
+    let out = install_summary(&fx, &["uninstall", "--target=claude", "--global"]);
+    assert_eq!(fs::read(&claude_json).unwrap(), LATIN1_CLAUDE_JSON, "{out}");
+    assert!(!out.contains("was not configured"), "{out}");
+    assert!(!out.contains("Removed CodeGraph"), "{out}");
+    assert!(
+        out.ends_with(
+            "\n\nCodeGraph's entry may still be in Claude Code (~/.claude.json): that file was \
+             left unchanged. Fix it, then run this again.\n"
+        ),
+        "{out}"
+    );
+
+    let fx = Fixture::new("uninstall-summary-only-left-several");
+    write_bytes(&fx.home.join(".claude.json"), LATIN1_CLAUDE_JSON);
+    write_bytes(&global_instructions(&fx, "claude"), LATIN1_NOTES);
+    let codex_bytes = b"# caf\xe9\n[mcp_servers.codegraph]\ncommand = \"codegraph\"\n";
+    write_bytes(&fx.codex_config(), codex_bytes);
+    let out = install_summary(&fx, &["uninstall", "--target=claude,codex", "--global"]);
+    assert_eq!(fs::read(fx.codex_config()).unwrap(), codex_bytes, "{out}");
+    assert!(!out.contains("was not configured"), "{out}");
+    assert!(
+        out.ends_with(
+            "\n\nCodeGraph's entries may still be in Claude Code (~/.claude.json, \
+             ~/.claude/CLAUDE.md), Codex CLI (~/.codex/config.toml): those files were left \
+             unchanged. Fix them, then run this again.\n"
+        ),
+        "{out}"
+    );
+}
+
+// ===================== No note about MCP changes after a skipped config ======
+//
+// An install that left an agent's MCP config unchanged still printed what
+// follows a change to it: "CodeGraph MCP configured for project …", "Restart …
+// for MCP changes to take effect." and, for a Codex project, that its config
+// applies once the project is trusted. None of it holds when the config was
+// skipped, and the summary says the server was not added.
+
+/// Each target and location whose install follows a change to its MCP config
+/// with notes, and those notes.
+const MCP_CHANGE_NOTES: &[(&str, &str, &[&str])] = &[
+    (
+        "zed",
+        "local",
+        &[
+            "CodeGraph MCP configured for project",
+            "Restart Zed for MCP changes to take effect.",
+        ],
+    ),
+    (
+        "kiro",
+        "local",
+        &[
+            "CodeGraph MCP configured for project",
+            "Restart Kiro for MCP changes to take effect.",
+        ],
+    ),
+    (
+        "trae",
+        "local",
+        &[
+            "CodeGraph MCP configured for project",
+            "Restart Trae for MCP changes to take effect.",
+        ],
+    ),
+    (
+        "qoder",
+        "local",
+        &[
+            "CodeGraph MCP configured for project",
+            "Restart Qoder for MCP changes to take effect.",
+        ],
+    ),
+    (
+        "vscode",
+        "local",
+        &[
+            "CodeGraph MCP configured for project",
+            "Reload VS Code for MCP changes to take effect.",
+        ],
+    ),
+    (
+        "cursor",
+        "local",
+        &["Restart Cursor for MCP changes to take effect."],
+    ),
+    (
+        "cursor",
+        "global",
+        &["Restart Cursor for MCP changes to take effect."],
+    ),
+    (
+        "antigravity",
+        "global",
+        &["Restart Antigravity for MCP changes to take effect."],
+    ),
+    (
+        "trae",
+        "global",
+        &["Restart Trae for MCP changes to take effect."],
+    ),
+    (
+        "qoder",
+        "global",
+        &["Restart Qoder for MCP changes to take effect."],
+    ),
+    (
+        "vscode",
+        "global",
+        &["Reload VS Code for MCP changes to take effect."],
+    ),
+    (
+        "jetbrains",
+        "global",
+        &["Restart the IDE for MCP changes to take effect."],
+    ),
+    (
+        "codex",
+        "local",
+        &["only after this project is marked trusted"],
+    ),
+];
+
+/// The MCP config `id` installs into at `location`, put in place holding
+/// `bytes` when given. Qoder's global config is found only once Qoder has
+/// made its directory, so that config is always put in place.
+fn mcp_config_for(fx: &Fixture, id: &str, location: &str, bytes: Option<&[u8]>) -> PathBuf {
+    if (id, location) == ("qoder", "global") {
+        let file = fx
+            .home
+            .join(".qoder-server")
+            .join("data")
+            .join("Machine")
+            .join("mcp.json");
+        write_bytes(&file, bytes.unwrap_or(b"{}\n"));
+        return file;
+    }
+    let file = json_config(fx, id, location);
+    if let Some(bytes) = bytes {
+        write_bytes(&file, bytes);
+    }
+    file
+}
+
+#[test]
+fn an_install_that_left_the_mcp_config_unchanged_prints_no_note_about_mcp_changes() {
+    let mut failures = Vec::new();
+    for &(id, location, notes) in MCP_CHANGE_NOTES {
+        let target = format!("--target={id}");
+        let at = format!("--{location}");
+        let args = ["install", target.as_str(), at.as_str(), "--yes"];
+
+        let fx = Fixture::new(&format!("mcp-notes-normal-{id}-{location}"));
+        mcp_config_for(&fx, id, location, None);
+        let out = install_summary(&fx, &args);
+        for note in notes {
+            if !out.contains(note) {
+                failures.push(format!(
+                    "{id} {location} normal install: no {note:?}: {out}"
+                ));
+            }
+        }
+
+        let fx = Fixture::new(&format!("mcp-notes-skipped-{id}-{location}"));
+        let unusable: &[u8] = if id == "codex" {
+            b"mcp_servers = 1\n"
+        } else {
+            b"{ broken"
+        };
+        let file = mcp_config_for(&fx, id, location, Some(unusable));
+        let out = install_summary(&fx, &args);
+        if fs::read(&file).unwrap() != unusable {
+            failures.push(format!(
+                "{id} {location}: {} was changed: {out}",
+                file.display()
+            ));
+        }
+        let skipped = format!(": Skipped (left unchanged) {}\n", fx.shown(&file));
+        if !out.contains(&skipped) {
+            failures.push(format!("{id} {location}: no Skipped line: {out}"));
+        }
+        for note in notes {
+            if out.contains(note) {
+                failures.push(format!("{id} {location} skipped config: {note:?}: {out}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

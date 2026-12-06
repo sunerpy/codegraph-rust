@@ -4833,20 +4833,73 @@ fn now_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::ops::{Deref, DerefMut};
+    use std::path::{Path, PathBuf};
 
-    fn temp_db_path(test_name: &str) -> PathBuf {
+    /// A fresh database path in the temporary folder. Dropping it removes the
+    /// database and the sidecars SQLite may leave beside it, so a test that
+    /// opens stores on the path itself keeps it alive past their last one.
+    struct TempDbPath(PathBuf);
+
+    impl Deref for TempDbPath {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDbPath {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let file = crate::connection::database_sidecar_path(&self.0, suffix);
+                match std::fs::remove_file(&file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    // The test is already failing; a second panic would abort.
+                    Err(_) if std::thread::panicking() => {}
+                    Err(error) => panic!("remove {}: {error}", file.display()),
+                }
+            }
+        }
+    }
+
+    fn temp_db_path(test_name: &str) -> TempDbPath {
         let mut path = std::env::temp_dir();
         path.push(format!(
             "codegraph-store-{test_name}-{}-{}.db",
             std::process::id(),
             now_millis()
         ));
-        path
+        TempDbPath(path)
     }
 
-    fn store(test_name: &str) -> Store {
-        Store::open(&temp_db_path(test_name)).expect("open temp store")
+    /// A store on a [`TempDbPath`]. Fields drop in declaration order, so the
+    /// store closes its connection before the path removes the files: Windows
+    /// refuses to delete a file that is still open.
+    struct TempStore {
+        store: Store,
+        _path: TempDbPath,
+    }
+
+    impl Deref for TempStore {
+        type Target = Store;
+
+        fn deref(&self) -> &Store {
+            &self.store
+        }
+    }
+
+    impl DerefMut for TempStore {
+        fn deref_mut(&mut self) -> &mut Store {
+            &mut self.store
+        }
+    }
+
+    fn store(test_name: &str) -> TempStore {
+        let path = temp_db_path(test_name);
+        let store = Store::open(&path).expect("open temp store");
+        TempStore { store, _path: path }
     }
 
     /// A value's byte length (W9-00 row 27): its UTF-8 bytes, for a value
@@ -5570,21 +5623,40 @@ mod tests {
                 .unwrap();
         }
 
-        let churn_path = path.clone();
+        // Stops and joins the churn thread on every way out of the test, a
+        // failed assertion included, so the thread's connection is closed and
+        // it cannot recreate the database after `path` removes it.
+        struct StopAndJoin(
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            Option<std::thread::JoinHandle<()>>,
+        );
+        impl Drop for StopAndJoin {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(handle) = self.1.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let churn_path = path.to_path_buf();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let churn_stop = std::sync::Arc::clone(&stop);
-        let churn = std::thread::spawn(move || {
-            let mut churner = Store::open(&churn_path).unwrap();
-            let dst = node("function:dst", "dst", "a.rs");
-            while !churn_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                // Lock contention against the writer's IMMEDIATE transaction is
-                // expected; a real concurrent writer just retries, so ignore it.
-                let _ = churner.upsert_nodes(std::slice::from_ref(&dst));
-                let _ = churner
-                    .connection()
-                    .execute("DELETE FROM nodes WHERE id = 'function:dst'", []);
-            }
-        });
+        let mut churn = StopAndJoin(
+            std::sync::Arc::clone(&stop),
+            Some(std::thread::spawn(move || {
+                let mut churner = Store::open(&churn_path).unwrap();
+                let dst = node("function:dst", "dst", "a.rs");
+                while !churn_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Lock contention against the writer's IMMEDIATE transaction is
+                    // expected; a real concurrent writer just retries, so ignore it.
+                    let _ = churner.upsert_nodes(std::slice::from_ref(&dst));
+                    let _ = churner
+                        .connection()
+                        .execute("DELETE FROM nodes WHERE id = 'function:dst'", []);
+                }
+            })),
+        );
 
         // When: the other writer inserts an edge to the churned endpoint many times.
         let mut writer = Store::open(&path).unwrap();
@@ -5606,7 +5678,7 @@ mod tests {
             }
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        churn.join().unwrap();
+        churn.1.take().expect("the churn thread").join().unwrap();
 
         // Then: no iteration ever aborted with a foreign-key error.
         assert!(
@@ -8348,7 +8420,7 @@ mod tests {
         );
     }
 
-    fn requeue_fixture(test_name: &str) -> (Store, ReferenceSite, UnresolvedRef) {
+    fn requeue_fixture(test_name: &str) -> (TempStore, ReferenceSite, UnresolvedRef) {
         let mut store = store(test_name);
         store
             .upsert_nodes(&[

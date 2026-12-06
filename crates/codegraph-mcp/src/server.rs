@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -37,6 +38,13 @@ const SERVER_NAME: &str = "codegraph";
 /// `SERVER_INFO.version` — follows the real crate version (`CARGO_PKG_VERSION`),
 /// so it auto-tracks release-please bumps instead of drifting.
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Test-only tool name whose call panics inside the tool handler, so a
+/// handler panic on this server can be exercised (see `tests/golden_mcp.rs`);
+/// the rmcp handler has the same seam. Gated on the `test-hooks` feature,
+/// which the shipped binary never enables.
+#[cfg(feature = "test-hooks")]
+const PANIC_TOOL: &str = "__panic__";
 
 /// Stable identity of the on-disk database file, used to tell a REPLACEMENT
 /// (a fresh file at the same path) apart from an in-place write. Keyed on the
@@ -591,7 +599,10 @@ impl McpServer {
                 TOOL_ARGUMENTS_NOT_OBJECT.to_string(),
             );
         };
-        if !schemas::is_known_tool(&tool_name) {
+        // `__panic__` is known only to test builds, as in the rmcp handler.
+        let known = schemas::is_known_tool(&tool_name)
+            || (cfg!(feature = "test-hooks") && tool_name == "__panic__");
+        if !known {
             return Dispatch::Err(
                 error_codes::INVALID_PARAMS,
                 format!("Unknown tool: {tool_name}"),
@@ -682,7 +693,13 @@ impl McpServer {
             }
         };
 
-        let result = engine.execute(&tool_name, &args);
+        // A tool that panics answers this call with an error and the session
+        // goes on, as on the rmcp paths. Each call opens its own engine, so
+        // nothing the panic left half-updated serves a later call.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            execute_tool(&engine, &tool_name, &args)
+        }))
+        .unwrap_or_else(|_| ToolResult::error("tool handler panicked"));
         let reply = serde_json::to_value(result).expect("ToolResult serializes");
         adopted.map_or(Dispatch::Reply(reply.clone()), |adopted| {
             Dispatch::ReplyWithAdoption { reply, adopted }
@@ -834,6 +851,15 @@ fn opens_inline_lifecycle(line: &str) -> bool {
         Some("initialize") | None => false,
         Some(_) => crate::rmcp_handler::request_declares_protocol_version(&request),
     }
+}
+
+/// Run one tool call on its request-scoped engine.
+fn execute_tool(engine: &CodeGraphEngine, tool_name: &str, args: &Value) -> ToolResult {
+    #[cfg(feature = "test-hooks")]
+    if tool_name == PANIC_TOOL {
+        panic!("simulated tool handler panic (hand-rolled server test)");
+    }
+    engine.execute(tool_name, args)
 }
 
 fn json_response(response: JsonRpcResponse) -> Value {
