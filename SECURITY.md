@@ -65,12 +65,13 @@ behind it are indexed under the link's path, and their names, signatures
 list results. Their source bodies are not returned.
 
 A project install (`codegraph install --local`, `codegraph init --target`, and
-the `--local` uninstall and skill commands) reads, writes and deletes an
-agent's files only where they really are inside the project and outside git
-metadata there (`.git`), and reads only regular files: a file or folder in the
-project that is a link leading outside it or into `.git`, whether or not the
-folder it leads into is there yet, and a file that is or leads to a FIFO, a
-socket or a device, is left unread and unchanged, and the install says so
+the `--local` uninstall and skill commands, `skill status` among them) reads,
+writes and deletes an agent's files only where they really are inside the
+project and outside git metadata there (`.git`), and reads only regular files:
+a file or folder in the project that is a link leading outside it or into
+`.git`, whether or not the folder it leads into is there yet, and a file that is
+or leads to a FIFO, a socket or a device, is left unread and unchanged, and the
+command says so
 ([`docs/cli.md`](docs/cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
 The check is made before each read and write. It does not cover another
 process that replaces a folder or a link in the project while the install
