@@ -314,6 +314,54 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-06 — A deprioritize rule that globset cannot compile or build is ignored
+
+Not an upstream port: a Rust-side fix. A deprioritize rule, from
+`[indexing].deprioritize` or `.codegraph/codegraph.json`, is compiled with
+globset as up to three globs, and the rules are loaded for every
+`codegraph search` and for every MCP tool call. Each glob that parsed became a
+matcher through `Glob::compile_matcher`, which in globset 0.4.20 panics when the
+glob's regex does not compile: braces nested too deeply for the regex parser
+(from 84 levels when each holds two elements and a comma, 125 with a comma
+alone, 250 with one element), or a regex over the size limit. One such rule
+made `codegraph search` exit 101 and every MCP tool call for the project fail,
+`codegraph_status` included: rmcp answered that the tool handler panicked, and
+the hand-written server let the panic out of the session. Braces nested
+thousands of levels deeper overflowed the stack of the thread loading the rules
+while globset built the regex, which ends the process.
+
+Each glob now compiles into a set that holds only it. A set reports a regex
+that does not compile as an error, so that glob is skipped with the warning a
+glob that does not parse already got (`ignoring invalid deprioritize glob`), and
+the rule's other globs and the other rules still apply. Before any glob reaches
+globset, a rule whose braces nest more than 200 deep is skipped whole with the
+same warning; the depth is counted the way globset reads classes, and 200 is
+the depth `affected --filter` already stops at. Braces with one element on
+every level, nested 201 to 249 deep, compiled before and are skipped now. For
+the options these rules use and the stored paths they are asked about, a
+one-glob set matches what the glob's matcher matched, so a rule that compiled
+before ranks the same. It is on the branch and unreleased.
+
+Upstream cannot fail this way (`461a5d87`; read, not run), so this adds no
+difference. `extractPatternList` (`src/project-config.ts:284-300`) keeps the
+non-blank strings; `currentMatcher` (`src/index.ts:263-271`) compiles them with
+node-ignore 7.0.14 (`package-lock.json:2159-2160`) as gitignore lines, where `{`
+is a literal character (node-ignore `index.js:461-462`); and compiling and
+matching sit in a try/catch (`src/index.ts:280-299`, "Ranking must never take
+the search down with it.") that ranks every path as usual for that request. The
+rule syntax itself differs: Rust has read the rules as globset globs since #255
+(`036330cf`), where braces and classes are syntax, so the same text can be a
+literal line upstream and an alternation here. That difference is older than
+this fix and stays open between recording it as KEEP-RUST and porting the
+gitignore syntax; KNOWN_DIFFS is unchanged.
+
+The graph is unchanged, so there is no extraction-version bump and no golden
+change; rules that compiled before match the same paths. Unit tests pin a rule
+that does not compile, the 200-level limit and how the count reads classes;
+`codegraph search` and `codegraph_status`, over rmcp and over the hand-written
+server, answer for a project whose `config.toml` holds such a rule, and
+`search` for one whose braces nest 30,000 deep.
+
 ### 2026-12-06 — A read-only open scans the node table for a name infix once
 
 Not an upstream port: a Rust-side performance change. Explore looks the names
