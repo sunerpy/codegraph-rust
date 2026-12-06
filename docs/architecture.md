@@ -1378,15 +1378,21 @@ and the `package.json` files framework detection reads are probed only where
 first segment shaped like a Windows drive (`C:web`) on every host. The workspace
 loader applies the same rule to its entries and to every folder it reads, so a
 member's `package.json` is read, and given a digest, only where the rule keeps
-it. Of the workspace loader's inputs, the `js` row holds the digest of each
-file it read and, under `workspace:members`, of the member map it found (each
-member's name and folder, and each entry an ohpm manifest names, in name order,
-as upstream's `workspaceFingerprint` digests them); each folder a glob's walk
-lists, and each manifest the loader looks for and finds no file at, holds
-`"trigger"`, which no sync compares: it only has the kind read again. A folder
-that comes into the walk and names no member (an empty one, a build's `dist/`)
-so re-resolves no file, and the sync still writes the row as a fresh index
-writes it.
+it. Of the workspace loader's inputs, the `js` row holds, under
+`workspace:members`, the digest of the member map it found (each member's name
+and folder, and each entry an ohpm manifest names, in name order, as upstream's
+`workspaceFingerprint` digests them), and the digest of each file that makes
+the map: the root's `package.json` and `pnpm-workspace.yaml`, each ohpm
+manifest, and each member's own `package.json`. Each folder a glob's walk
+lists, each manifest the loader looks for and finds no file at, and each other
+manifest the walk probes for a member (one that declares no name, such as a
+build's `{"type":"module"}` marker in `dist/esm`, or a name a member nearer the
+root keeps, such as a copy of the package's manifest in `dist`) holds
+`"trigger"`, which no sync compares: it only has the kind read again. Another
+reader of the `js` kind that reads such a manifest keeps its own digest for it.
+A folder or a manifest that comes into the walk and names no member so
+re-resolves no file, and the sync still writes the row as a fresh index writes
+it.
 A sync re-reads a kind's inputs (a CLI sync always; a watcher's when a
 path it was handed is a recorded input, a control file of the kind, or a folder
 coming into a workspace glob's listing, or when a file of the kind came, went

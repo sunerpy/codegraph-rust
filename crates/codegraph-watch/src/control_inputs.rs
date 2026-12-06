@@ -28,10 +28,13 @@
 //! migration and sync writes one row per kind holding a digest of each input
 //! (a file's text, a directory's listing, `null` for a missing one), and one
 //! row naming the detected frameworks. Of the workspace loader's inputs, the
-//! JS row holds the digest of each file it read and of the member map it
-//! found ([`WORKSPACE_MEMBERS_KEY`]); each folder a glob's walk lists, and
-//! each manifest it finds no file at, is a [`TRIGGER`]. A sync re-reads a
-//! kind's inputs (the CLI's full sync always, the watcher's when a changed
+//! JS row holds the digest of the member map it found
+//! ([`WORKSPACE_MEMBERS_KEY`]) and of the files that make it: the root's
+//! `package.json` and `pnpm-workspace.yaml`, each ohpm manifest and each
+//! member's own `package.json`; each folder a glob's walk lists, and each
+//! other manifest it probes for a member, read or found missing, is a
+//! [`TRIGGER`]. A sync re-reads a kind's inputs (the CLI's full sync
+//! always, the watcher's when a changed
 //! path is one of them, names a control file, is a folder coming into a
 //! workspace glob's listing, or changes which files the kind's readers start
 //! from) and compares all but the triggers: a kind
@@ -78,9 +81,12 @@ pub const FRAMEWORKS_VERSION: &str = "1";
 pub const WORKSPACE_MEMBERS_KEY: &str = "workspace:members";
 /// The value of a key no sync compares: one that only tells the watcher and
 /// the sync to read its kind again. The workspace loader's are each folder a
-/// glob's walk lists and each manifest it finds no file at: what either can
-/// move is the member map, which [`WORKSPACE_MEMBERS_KEY`] holds, so a folder
-/// that comes or goes and names no member re-resolves no file.
+/// glob's walk lists, each manifest it finds no file at, and each manifest it
+/// reads in a folder that names no member (it declares no name, or a name a
+/// member nearer the root keeps): what any of them can move is the member
+/// map, which [`WORKSPACE_MEMBERS_KEY`] holds, so a folder or a manifest that
+/// comes or goes and names no member re-resolves no file. A key another
+/// reader of the kind also reads keeps that reader's digest.
 pub const TRIGGER: &str = "trigger";
 
 /// A kind of control input, by the languages whose resolution reads it.
@@ -335,10 +341,14 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             for path in codegraph_resolve::path_aliases::alias_config_inputs(&root) {
                 out.insert(key_of(project_root, &path), file_digest(&path));
             }
-            // The workspace members: the map one load found, and each file it
-            // read. Each folder its globs' walks list, and each manifest it
-            // finds no file at, only has the kind read again: a folder that
-            // comes or goes moves the kind when it moves the members.
+            // The workspace members: the map one load found (upstream
+            // `workspaceFingerprint`), and the files that make it: the root's
+            // `package.json` and `pnpm-workspace.yaml`, each ohpm manifest,
+            // and each member's own `package.json`. Each other manifest its
+            // globs' walks probe for a member, which declares no name or a
+            // name a member nearer the root keeps, each folder they list, and
+            // each manifest they find no file at only has the kind read
+            // again: it moves the kind when it moves the members.
             let workspace = codegraph_resolve::workspace_packages::read_workspace(&root);
             // Once a load: the resolver's own loads have no logger.
             if workspace.truncated {
@@ -349,10 +359,26 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
                 );
             }
             let trigger = || Some(TRIGGER.to_string());
+            let member_manifests: BTreeSet<String> = workspace
+                .packages
+                .iter()
+                .flat_map(|packages| packages.by_name.values())
+                .map(|dir| match dir.as_str() {
+                    "" | "." => "package.json".to_string(),
+                    dir => format!("{dir}/package.json"),
+                })
+                .collect();
             for input in workspace.inputs {
                 match input {
                     WorkspaceInput::File(path) => {
                         let key = key_of(project_root, &path);
+                        // A manifest the walks probe in a folder that names no
+                        // member. Another reader of the kind that reads it
+                        // keeps its own digest, written before or after.
+                        if key.ends_with("/package.json") && !member_manifests.contains(&key) {
+                            out.entry(key).or_insert_with(trigger);
+                            continue;
+                        }
                         match file_digest(&path) {
                             Some(digest) => {
                                 out.insert(key, Some(digest));
@@ -1716,9 +1742,9 @@ mod tests {
         }
     }
 
-    /// The JS row holds the member map's digest and each file the workspace
-    /// loader reads by its digest, and a trigger for each folder a glob's
-    /// walk lists and each manifest the loader finds no file at. The member
+    /// The JS row holds the member map's digest and a member's own manifest
+    /// by its digest, and a trigger for each folder a glob's walk lists and
+    /// each manifest the loader finds no file at. The member
     /// map names no file an event can name; each trigger stays a recorded
     /// input. A project with no member holds no member map.
     #[test]
