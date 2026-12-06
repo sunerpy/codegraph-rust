@@ -10392,20 +10392,81 @@ mod tests {
 
     #[test]
     fn exact_name_single_cross_language_half_confidence() {
-        // Single candidate but a different language within the same family (web)
-        // — passes the gate for Calls (other kind) yet is cross-language.
+        // Single candidate in another language family (Python calling C):
+        // name matching gives it 0.5; the gate on the chosen result judges
+        // the code boundary afterwards.
         let n = mk(
             "function:x",
             NodeKind::Function,
             "run",
             "run",
-            "src/a.jsx",
-            Language::Jsx,
+            "native/run.c",
+            Language::C,
         );
         let ctx = Ctx::default().name("run", vec![n]);
-        let r = refv("run", EdgeKind::Calls, "src/b.ts", Language::TypeScript, 1);
+        let r = refv("run", EdgeKind::Calls, "app/b.py", Language::Python, 1);
         let res = match_by_exact_name(&r, &ctx).expect("single cross match");
         assert!((res.confidence - 0.5).abs() < 1e-9);
+    }
+
+    /// #3052: the one candidate of a name in another language of the
+    /// reference's family is no cross-language guess: a `.jsx` helper
+    /// called from `.ts`, `.ts` from `.tsx`, Java from Kotlin, C from
+    /// Objective-C, Swift from Objective-C.
+    #[test]
+    fn c14_a_lone_candidate_in_the_references_family_scores_0_9() {
+        for (candidate_path, candidate_language, reference_path, reference_language) in [
+            ("src/a.jsx", Language::Jsx, "src/b.ts", Language::TypeScript),
+            ("src/a.ts", Language::TypeScript, "src/b.tsx", Language::Tsx),
+            ("src/A.java", Language::Java, "src/B.kt", Language::Kotlin),
+            ("src/a.c", Language::C, "src/b.m", Language::ObjC),
+            ("src/A.swift", Language::Swift, "src/b.m", Language::ObjC),
+        ] {
+            let n = mk(
+                "function:x",
+                NodeKind::Function,
+                "run",
+                "run",
+                candidate_path,
+                candidate_language,
+            );
+            let ctx = Ctx::default().name("run", vec![n]);
+            let r = refv(
+                "run",
+                EdgeKind::Calls,
+                reference_path,
+                reference_language,
+                1,
+            );
+            let res = match_by_exact_name(&r, &ctx).expect("single family match");
+            assert_eq!(
+                (reference_path, res.confidence),
+                (reference_path, 0.9),
+                "{candidate_path}"
+            );
+        }
+    }
+
+    /// #3052: judging a lone candidate by family lets no Go call into C
+    /// through: the two are no family, so the match stays a 0.5 guess, and
+    /// the gate on the chosen result still wants the cgo bridge.
+    #[test]
+    fn c14_a_go_call_into_c_still_needs_the_cgo_bridge() {
+        let add = mk(
+            "function:add",
+            NodeKind::Function,
+            "add",
+            "add",
+            "native/add.c",
+            Language::C,
+        );
+        let ctx = Ctx::default()
+            .name("add", vec![add.clone()])
+            .node_by_id(add);
+        let r = refv("add", EdgeKind::Calls, "cmd/main.go", Language::Go, 3);
+        let res = match_by_exact_name(&r, &ctx).expect("single cross match");
+        assert!((res.confidence - 0.5).abs() < 1e-9, "{}", res.confidence);
+        assert!(gate_language_match(Some(res), &r, &ctx).is_none());
     }
 
     #[test]
@@ -12153,7 +12214,25 @@ mod tests {
 
     #[test]
     fn fuzzy_single_cross_language_lower_confidence() {
-        // Only a cross-language (same family) callable => confidence 0.3.
+        // Only a callable in another language family => confidence 0.3.
+        let n = mk(
+            "function:x",
+            NodeKind::Function,
+            "run",
+            "run",
+            "src/A.java",
+            Language::Java,
+        );
+        let ctx = Ctx::default().lower("run", vec![n]);
+        let r = refv("run", EdgeKind::Calls, "src/b.ts", Language::TypeScript, 1);
+        let res = match_fuzzy(&r, &ctx).expect("fuzzy cross");
+        assert!((res.confidence - 0.3).abs() < 1e-9);
+    }
+
+    /// #3052: fuzzy matching judges its one candidate by family too: a
+    /// `.jsx` callable for a `.ts` call is no cross-language guess.
+    #[test]
+    fn c14_fuzzy_judges_its_candidate_by_family() {
         let n = mk(
             "function:x",
             NodeKind::Function,
@@ -12164,8 +12243,8 @@ mod tests {
         );
         let ctx = Ctx::default().lower("run", vec![n]);
         let r = refv("run", EdgeKind::Calls, "src/b.ts", Language::TypeScript, 1);
-        let res = match_fuzzy(&r, &ctx).expect("fuzzy cross");
-        assert!((res.confidence - 0.3).abs() < 1e-9);
+        let res = match_fuzzy(&r, &ctx).expect("fuzzy family");
+        assert!((res.confidence - 0.5).abs() < 1e-9, "{}", res.confidence);
     }
 
     #[test]
@@ -12323,6 +12402,153 @@ mod tests {
         let pool = [cross, same];
         let best = find_best_match(&r, &pool).expect("best");
         assert_eq!(best.id, "function:s");
+    }
+
+    /// #3052: C, C++ and Objective-C rank as one language. An Objective-C
+    /// call reaches the nearer of two C definitions, which both scored as
+    /// cross-language and declined before; a C++ call the C definition a
+    /// folder nearer than the C++ one, the very language only breaking a
+    /// tie: between a C and an Objective-C definition equally near, a C
+    /// call takes C's.
+    #[test]
+    fn c14_c_cpp_and_objc_rank_as_one_language() {
+        let function = |id: &str, name: &str, path: &str, language: Language| {
+            mk(id, NodeKind::Function, name, name, path, language)
+        };
+        let pool = [
+            function(
+                "function:win",
+                "setTls",
+                "native/win/win32_thread.c",
+                Language::C,
+            ),
+            function(
+                "function:posix",
+                "setTls",
+                "native/app/posix_thread.c",
+                Language::C,
+            ),
+        ];
+        let objc = refv(
+            "setTls",
+            EdgeKind::Calls,
+            "native/app/window.m",
+            Language::ObjC,
+            4,
+        );
+        assert_eq!(
+            find_best_match(&objc, &pool).map(|best| best.id.as_str()),
+            Some("function:posix")
+        );
+        let ctx = Ctx::default().name("setTls", pool.to_vec());
+        assert_match(match_by_exact_name(&objc, &ctx), "function:posix", 0.7);
+
+        let pool = [
+            function(
+                "function:cpp",
+                "getTime",
+                "native/lib/clock.cpp",
+                Language::Cpp,
+            ),
+            function("function:c", "getTime", "native/app/clock.c", Language::C),
+        ];
+        let cpp = refv(
+            "getTime",
+            EdgeKind::Calls,
+            "native/app/main.cpp",
+            Language::Cpp,
+            2,
+        );
+        assert_eq!(
+            find_best_match(&cpp, &pool).map(|best| best.id.as_str()),
+            Some("function:c")
+        );
+
+        let pool = [
+            function(
+                "function:objc",
+                "inputError",
+                "native/app/a.m",
+                Language::ObjC,
+            ),
+            function("function:c", "inputError", "native/app/b.c", Language::C),
+        ];
+        let plain = refv(
+            "inputError",
+            EdgeKind::Calls,
+            "native/app/main.c",
+            Language::C,
+            2,
+        );
+        assert_eq!(
+            find_best_match(&plain, &pool).map(|best| best.id.as_str()),
+            Some("function:c")
+        );
+    }
+
+    /// #3052: the ranking group is C, C++ and Objective-C alone. Swift, of
+    /// their family, stays a cross-language candidate for an Objective-C
+    /// call, and TypeScript and TSX rank as their own languages: a `.ts`
+    /// call takes the `.ts` definition over a nearer `.tsx` one.
+    #[test]
+    fn c14_only_c_cpp_and_objc_rank_as_one_language() {
+        let swift = mk(
+            "function:swift",
+            NodeKind::Function,
+            "tally",
+            "tally",
+            "native/app/Tally.swift",
+            Language::Swift,
+        );
+        let c = mk(
+            "function:c",
+            NodeKind::Function,
+            "tally",
+            "tally",
+            "native/lib/tally.c",
+            Language::C,
+        );
+        let objc = refv(
+            "tally",
+            EdgeKind::Calls,
+            "native/app/window.m",
+            Language::ObjC,
+            4,
+        );
+        let pool = [swift, c];
+        assert_eq!(
+            find_best_match(&objc, &pool).map(|best| best.id.as_str()),
+            Some("function:c")
+        );
+
+        let tsx = mk(
+            "method:App::scheduleCapture",
+            NodeKind::Method,
+            "scheduleCapture",
+            "App::scheduleCapture",
+            "web/components/App.tsx",
+            Language::Tsx,
+        );
+        let ts = mk(
+            "method:Store::scheduleCapture",
+            NodeKind::Method,
+            "scheduleCapture",
+            "Store::scheduleCapture",
+            "web/store/store.ts",
+            Language::TypeScript,
+        );
+        let r = refv(
+            "scheduleCapture",
+            EdgeKind::Calls,
+            "web/components/App.clipboard.ts",
+            Language::TypeScript,
+            4,
+        );
+        let pool = [tsx, ts];
+        assert_eq!(
+            find_best_match(&r, &pool).map(|best| best.id.as_str()),
+            Some("method:Store::scheduleCapture")
+        );
     }
 
     // ================= match_scoped_call_chain ================================

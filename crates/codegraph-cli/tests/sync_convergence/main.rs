@@ -2100,6 +2100,7 @@ matrix! {
     cpp_exact_match_member_moves_out_of_caller_class,
     python_exact_match_copy_file_added,
     python_exact_match_copy_file_removed,
+    objc_namesake_of_a_cpp_function_added,
     python_django_model_loses_its_second_candidate,
     python_django_model_moves_into_a_function_body,
     python_django_model_moves_under_tests,

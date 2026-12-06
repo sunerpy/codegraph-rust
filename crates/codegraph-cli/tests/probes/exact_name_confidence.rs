@@ -382,3 +382,97 @@ fn a_lone_survivor_of_the_scope_filters_scores_as_a_lone_candidate() {
         "{report}"
     );
 }
+
+/// Upstream `name-match-language-family.test.ts` (#3052, its four cases in
+/// one tree): the one candidate of a name is judged by language family, so
+/// a TSX component's call to the one TypeScript helper of the name is no
+/// cross-language guess; and C, C++ and Objective-C, whose files share one
+/// table of names, rank as one language, so an Objective-C or C++ call into
+/// C reaches the one definition, or the nearer of two. TypeScript and TSX
+/// still rank as their own languages: a `.ts` file's
+/// `this.app.store.scheduleCapture()` means the `.ts` Store's method, not
+/// the `.tsx` App's beside it.
+#[test]
+fn name_matching_reads_language_families() {
+    let project = Project::new()
+        .file(
+            "web/ui/Row.tsx",
+            "export function Row() { return <div>{formatDate(new Date())}</div>; }\n",
+        )
+        .file(
+            "web/lib/fmt.ts",
+            "function formatDate(d: Date) { return d.toISOString(); }\n",
+        )
+        .file(
+            "web/components/App.tsx",
+            "export class App {\n  store = new Store();\n  scheduleCapture() { return 1; }\n  render() { return <div />; }\n}\n",
+        )
+        .file(
+            "web/components/App.clipboard.ts",
+            "export class AppClipboard {\n  constructor(private app: any) {}\n  paste() {\n    this.app.store.scheduleCapture();\n  }\n}\n",
+        )
+        .file(
+            "web/store/store.ts",
+            "export class Store {\n  scheduleCapture() { return 2; }\n}\n",
+        )
+        .file(
+            "native/app/init.c",
+            "void inputError(int code) { (void)code; }\n",
+        )
+        .file(
+            "native/app/posix_thread.c",
+            "void setTls(int *slot) { (void)slot; }\n",
+        )
+        .file(
+            "native/win/win32_thread.c",
+            "void setTls(int *slot) { (void)slot; }\n",
+        )
+        .file(
+            "native/app/window.m",
+            "#import <Foundation/Foundation.h>\n\nvoid makeCurrent(int *slot) {\n  setTls(slot);\n  inputError(1);\n}\n",
+        )
+        .file("native/app/clock.c", "long getTime(void) { return 1; }\n")
+        .file("native/win/clock_win.c", "long getTime(void) { return 2; }\n")
+        .file("native/app/main.cpp", "long run() {\n  return getTime();\n}\n")
+        .index();
+    let graph = project.graph();
+    let report = graph.report();
+    assert_eq!(
+        edges_to(graph, "function Row", "calls", "formatDate"),
+        ["function formatDate @web/lib/fmt.ts:1 exact-match 0.9"],
+        "{report}"
+    );
+    let paste = edges_to(
+        graph,
+        "method AppClipboard::paste",
+        "calls",
+        "scheduleCapture",
+    );
+    assert_eq!(paste.len(), 1, "{report}");
+    assert!(
+        paste[0].starts_with("method Store::scheduleCapture @web/store/store.ts:2 "),
+        "{paste:?}\n{report}"
+    );
+    assert_eq!(
+        edges_to(graph, "function makeCurrent", "calls", "inputError"),
+        ["function inputError @native/app/init.c:1 exact-match 0.9"],
+        "{report}"
+    );
+    let set_tls = edges_to(graph, "function makeCurrent", "calls", "setTls");
+    assert_eq!(set_tls.len(), 1, "{report}");
+    assert!(
+        set_tls[0].starts_with("function setTls @native/app/posix_thread.c:1 exact-match "),
+        "{set_tls:?}\n{report}"
+    );
+    let get_time = edges_to(
+        graph,
+        "function run @native/app/main.cpp",
+        "calls",
+        "getTime",
+    );
+    assert_eq!(get_time.len(), 1, "{report}");
+    assert!(
+        get_time[0].starts_with("function getTime @native/app/clock.c:1 exact-match "),
+        "{get_time:?}\n{report}"
+    );
+}

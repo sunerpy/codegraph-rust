@@ -11956,6 +11956,34 @@ pub fn python_exact_match_copy_file_removed() -> Case {
         )
 }
 
+/// #3052: an Objective-C file gains a C function of the name a C++ call
+/// reached as its one candidate. C, C++ and Objective-C rank as one
+/// language, so the unchanged call takes the nearer definition, the new one.
+pub fn objc_namesake_of_a_cpp_function_added() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::ObjC])
+        .file("native/lib/clock.cpp", "long getTime() { return 1; }\n")
+        .file(
+            "native/app/main.cpp",
+            "long run() {\n  return getTime();\n}\n",
+        )
+        .write("native/app/clock.m", "long getTime(void) { return 2; }\n")
+        .edge_before(
+            "function run",
+            "calls",
+            "function getTime @native/lib/clock.cpp",
+        )
+        .edge_after(
+            "function run",
+            "calls",
+            "function getTime @native/app/clock.m",
+        )
+        .no_edge_after(
+            "function run",
+            "calls",
+            "function getTime @native/lib/clock.cpp",
+        )
+}
+
 /// W7-19b (#2225): the second model goes away: the pick is Django's again.
 pub fn python_django_model_loses_its_second_candidate() -> Case {
     Case::new(Change::AddCompetitor, &[Language::Python])
