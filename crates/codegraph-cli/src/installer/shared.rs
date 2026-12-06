@@ -590,14 +590,24 @@ enum WriteTarget {
     Link(PathBuf),
 }
 
-/// Where a write to `path` lands, once the project fence allows it.
+/// Where a write to `path` lands, once the project fence allows it. A link
+/// that can't be written through because the folder it leads into is not
+/// there is judged by the fence first, where it would lead: one out of the
+/// project or into git metadata is left alone like any other there.
 fn write_target(path: &Path) -> io::Result<WriteTarget> {
     if !is_link(path) {
         check_within_project(path, None)?;
         return Ok(WriteTarget::Path);
     }
-    let target = link_target(path)
-        .map_err(|(error, target)| link_write_error(path, target.as_deref(), error))?;
+    let target = match link_target(path) {
+        Ok(target) => target,
+        Err((error, target)) => {
+            if let Some(target) = &target {
+                check_within_project(path, Some(target))?;
+            }
+            return Err(link_write_error(path, target.as_deref(), error));
+        }
+    };
     check_within_project(path, Some(&target))?;
     Ok(WriteTarget::Link(target))
 }
@@ -663,7 +673,9 @@ fn is_link(path: &Path) -> bool {
 /// exist yet: each hop of a dangling chain is resolved from the real folder
 /// that holds the link, as the operating system resolves it, not by joining
 /// names, and the end of the chain must be in a folder that exists. On
-/// failure, the error and the file the chain was found to lead to, if any.
+/// failure, the error and the file the chain was found to lead to, if any:
+/// for a chain that ends in a folder not made yet, where that file would be
+/// ([`resolved_as_far_as_it_goes`]).
 fn link_target(link: &Path) -> Result<PathBuf, (io::Error, Option<PathBuf>)> {
     if let Ok(real) = fs::canonicalize(link) {
         return Ok(real);
@@ -687,7 +699,7 @@ fn link_target(link: &Path) -> Result<PathBuf, (io::Error, Option<PathBuf>)> {
     };
     match real_folder_of(&current) {
         Ok(folder) => Ok(folder.join(name)),
-        Err(error) => Err((error, Some(lexically_normal(&current)))),
+        Err(error) => Err((error, Some(resolved_as_far_as_it_goes(&current)))),
     }
 }
 
@@ -699,8 +711,25 @@ fn real_folder_of(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// `path` with `.` and `..` folded away by name, for a message about a file
-/// whose folder does not exist and so has no real path.
+/// `path`, which does not resolve, as far as it does: the real path of its
+/// longest leading part that resolves, with the rest joined on by name and
+/// its `.` and `..` folded away. The links on the way are followed as the
+/// system follows them, and the part not made yet has none to follow, so
+/// this is where the file would be once its folders were made.
+fn resolved_as_far_as_it_goes(path: &Path) -> PathBuf {
+    for part in path.ancestors() {
+        if part.as_os_str().is_empty() {
+            break;
+        }
+        if let (Ok(real), Ok(rest)) = (fs::canonicalize(part), path.strip_prefix(part)) {
+            return lexically_normal(&real.join(rest));
+        }
+    }
+    lexically_normal(path)
+}
+
+/// `path` with `.` and `..` folded away by name, for a path whose folder
+/// does not exist and so has no real path.
 fn lexically_normal(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
@@ -1032,9 +1061,10 @@ fn is_git_metadata(relative: &Path) -> bool {
 /// The change lands where `path` really is when it resolves. Otherwise it
 /// lands under the nearest part of the path that resolves, where missing
 /// folders would be made, or where a link on the way that leads nowhere yet
-/// would lead. [`containment`] decides each part, lexically and through the
-/// links on disk; git metadata is looked for in the path as written and in
-/// the real path it leads to.
+/// would lead, also into folders not made yet
+/// ([`resolved_as_far_as_it_goes`]). [`containment`] decides each part,
+/// lexically and through the links on disk; git metadata is looked for in
+/// the path as written and in the real path it leads to.
 fn check_within_project(path: &Path, link_target: Option<&Path>) -> io::Result<()> {
     let Some(fence) = PROJECT_FENCE.with(|cell| cell.borrow().clone()) else {
         return Ok(());
@@ -1084,12 +1114,16 @@ fn check_within_project(path: &Path, link_target: Option<&Path>) -> io::Result<(
                 return refuse(&with_rest(part, real));
             }
             Containment::Unresolved => {
-                // A link that leads nowhere yet: where it would lead decides.
-                // One whose folder is missing takes no write at all.
+                // A link that leads nowhere yet: where it would lead decides,
+                // into a folder not made yet too, though no write reaches
+                // that. A loop leads nowhere, and its write fails.
                 if is_link(&at) {
                     let target = match link_target {
                         Some(target) if part == relative => Some(target.to_path_buf()),
-                        _ => self::link_target(&at).ok(),
+                        _ => match self::link_target(&at) {
+                            Ok(target) => Some(target),
+                            Err((_, target)) => target,
+                        },
                     };
                     return match target {
                         Some(target) if !target.starts_with(canonical_root) => {
