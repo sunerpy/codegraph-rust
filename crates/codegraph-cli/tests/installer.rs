@@ -3572,6 +3572,7 @@ fn a_skill_file_that_leads_to_a_folder_fails_before_anything_is_made_beside_the_
 /// Make `first` a chain of `links` links that ends at `end`: `first` leads to
 /// `<folder>/link2`, that one to `<folder>/link3`, and the last one to `end`.
 /// Each link, with its text.
+#[cfg(unix)]
 fn link_chain(
     fx: &Fixture,
     first: &Path,
@@ -3597,18 +3598,27 @@ fn link_chain(
 #[cfg(target_os = "linux")]
 #[test]
 fn a_chain_of_forty_links_to_a_file_not_made_yet_is_written_through() {
+    // The chain, and the home folder the install is given, are named by real
+    // paths: a path through a link of its own, as through a temporary folder
+    // that is one, would add a link to every hop.
     let fx = Fixture::new("link-chain-40");
-    let folder = fx.root.join("chain");
+    let root = fs::canonicalize(&fx.root).unwrap();
+    let home = root.join("home");
+    let folder = root.join("chain");
     let end = folder.join("AGENTS.md");
     let links = link_chain(
         &fx,
-        &fx.home.join(".codex").join("AGENTS.md"),
+        &home.join(".codex").join("AGENTS.md"),
         &folder,
         40,
         &end,
     );
 
-    let output = fx.output(&["install", "--target=codex", "--yes"]);
+    let output = fx
+        .command(&["install", "--target=codex", "--yes"])
+        .env("HOME", &home)
+        .output()
+        .expect("run codegraph");
     let out = all_output(&output);
     assert!(output.status.success(), "{out}");
     assert_eq!(
