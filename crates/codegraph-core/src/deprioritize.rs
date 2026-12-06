@@ -93,9 +93,20 @@ impl DeprioritizeMatcher {
 
     /// Compile an ordered rule stream. Blank or invalid rules are ignored, and
     /// so is every rule from the first that would take the rules kept past
-    /// [`MAX_RULES`] rules or [`MAX_RULES_LEN`] bytes in total.
+    /// [`MAX_RULES`] rules or [`MAX_RULES_LEN`] bytes in total, each with a
+    /// warning that says why.
     #[must_use]
     pub fn from_patterns(patterns: impl IntoIterator<Item = String>) -> Self {
+        Self::compile(patterns, |skipped| skipped.log())
+    }
+
+    /// Compile an ordered rule stream as [`Self::from_patterns`] does, handing
+    /// `report` what the load leaves out, in order, instead of logging it:
+    /// each rule skipped on its own, then the rules a limit cuts off.
+    fn compile(
+        patterns: impl IntoIterator<Item = String>,
+        mut report: impl FnMut(Skipped),
+    ) -> Self {
         let mut rules = Vec::new();
         let mut kept = Kept::default();
         // The limit the load stopped at, and how many rules it left out: the
@@ -106,7 +117,7 @@ impl DeprioritizeMatcher {
                 *skipped += 1;
                 continue;
             }
-            match compile_rule(&pattern, &mut kept) {
+            match compile_rule(&pattern, &mut kept, &mut report) {
                 Ok(Some(rule)) => rules.push(rule),
                 Ok(None) => {}
                 Err(limit) => cut_off = Some((limit, 1)),
@@ -122,11 +133,10 @@ impl DeprioritizeMatcher {
                      {skipped} more rules skipped"
                 ),
             };
-            tracing::warn!(
-                target: "codegraph_core::deprioritize",
-                %error,
-                "ignoring invalid deprioritize glob"
-            );
+            report(Skipped {
+                pattern: None,
+                error,
+            });
         }
         Self { rules }
     }
@@ -216,9 +226,44 @@ enum Limit {
     Total,
 }
 
+/// What a load leaves out and why, as its warning gives it: a rule, or a
+/// glob of a rule, skipped on its own, or the rules a limit cuts off.
+#[derive(Debug, PartialEq, Eq)]
+struct Skipped {
+    /// The rule as written, or its start when it is too long to keep
+    /// ([`quote_start`]); `None` for the rules a limit cuts off.
+    pattern: Option<String>,
+    /// Why it is left out.
+    error: String,
+}
+
+impl Skipped {
+    /// Log the warning for it.
+    fn log(&self) {
+        let error = &self.error;
+        match &self.pattern {
+            Some(pattern) => tracing::warn!(
+                target: "codegraph_core::deprioritize",
+                %pattern,
+                %error,
+                "ignoring invalid deprioritize glob"
+            ),
+            None => tracing::warn!(
+                target: "codegraph_core::deprioritize",
+                %error,
+                "ignoring invalid deprioritize glob"
+            ),
+        }
+    }
+}
+
 /// Compile one rule. `kept` holds the rules kept before it, and grows by
-/// this rule when it is kept.
-fn compile_rule(raw: &str, kept: &mut Kept) -> Result<Option<Rule>, Limit> {
+/// this rule when it is kept; what is skipped of it goes to `report`.
+fn compile_rule(
+    raw: &str,
+    kept: &mut Kept,
+    report: &mut impl FnMut(Skipped),
+) -> Result<Option<Rule>, Limit> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -236,16 +281,13 @@ fn compile_rule(raw: &str, kept: &mut Kept) -> Result<Option<Rule>, Limit> {
         return Ok(None);
     }
     if normalized.len() > MAX_RULE_LEN {
-        let error = format!(
-            "rule longer than {MAX_RULE_LEN} bytes ({} bytes)",
-            normalized.len()
-        );
-        tracing::warn!(
-            target: "codegraph_core::deprioritize",
-            pattern = %quote_start(raw),
-            %error,
-            "ignoring invalid deprioritize glob"
-        );
+        report(Skipped {
+            pattern: Some(quote_start(raw)),
+            error: format!(
+                "rule longer than {MAX_RULE_LEN} bytes ({} bytes)",
+                normalized.len()
+            ),
+        });
         return Ok(None);
     }
     if kept.rules >= MAX_RULES {
@@ -256,13 +298,10 @@ fn compile_rule(raw: &str, kept: &mut Kept) -> Result<Option<Rule>, Limit> {
     }
     // The globs derived below add no braces, so one count covers them all.
     if brace_depth(&normalized) > MAX_BRACE_DEPTH {
-        let error = format!("braces nested more than {MAX_BRACE_DEPTH} deep");
-        tracing::warn!(
-            target: "codegraph_core::deprioritize",
-            pattern = %raw,
-            %error,
-            "ignoring invalid deprioritize glob"
-        );
+        report(Skipped {
+            pattern: Some(raw.to_owned()),
+            error: format!("braces nested more than {MAX_BRACE_DEPTH} deep"),
+        });
         return Ok(None);
     }
     let mut globs = vec![normalized.clone()];
@@ -290,14 +329,10 @@ fn compile_rule(raw: &str, kept: &mut Kept) -> Result<Option<Rule>, Limit> {
             .and_then(|glob| GlobSetBuilder::new().add(glob).build());
         match set {
             Ok(set) => matchers.push(set),
-            Err(error) => {
-                tracing::warn!(
-                    target: "codegraph_core::deprioritize",
-                    pattern = %raw,
-                    %error,
-                    "ignoring invalid deprioritize glob"
-                );
-            }
+            Err(error) => report(Skipped {
+                pattern: Some(raw.to_owned()),
+                error: error.to_string(),
+            }),
         }
     }
     if matchers.is_empty() {
@@ -405,6 +440,17 @@ mod tests {
 
     fn matcher(patterns: &[&str]) -> DeprioritizeMatcher {
         DeprioritizeMatcher::from_patterns(patterns.iter().map(|p| (*p).to_string()))
+    }
+
+    /// The matcher `patterns` compile to, and what the load leaves out, as
+    /// its warnings would give it.
+    fn compiled(patterns: &[&str]) -> (DeprioritizeMatcher, Vec<Skipped>) {
+        let mut skipped = Vec::new();
+        let matcher =
+            DeprioritizeMatcher::compile(patterns.iter().map(|p| (*p).to_string()), |skip| {
+                skipped.push(skip)
+            });
+        (matcher, skipped)
     }
 
     #[test]
@@ -613,7 +659,7 @@ mod tests {
         ];
         let rules = rules_of_4096_bytes(16);
         let patterns: Vec<&str> = skipped.iter().chain(&rules).map(String::as_str).collect();
-        let (after_skipped, warnings) = logged_warnings(|| matcher(&patterns));
+        let (after_skipped, left_out) = compiled(&patterns);
         for (n, rule) in rules.iter().enumerate() {
             assert!(
                 after_skipped.is_match(&format!("{rule}/f.rs")),
@@ -621,40 +667,17 @@ mod tests {
             );
         }
         assert!(
-            !warnings.iter().any(|warning| warning.contains("in total")),
-            "the skipped rules take nothing of the total: {warnings:#?}"
+            !left_out.iter().any(|skip| skip.error.contains("in total")),
+            "the skipped rules take nothing of the total: {left_out:#?}"
         );
     }
 
-    /// The events `body` logs at WARN or above, one formatted line each.
-    fn logged_warnings<T>(body: impl FnOnce() -> T) -> (T, Vec<String>) {
-        #[derive(Clone, Default)]
-        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let sink = Sink::default();
-        let writer = sink.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .finish();
-        let value = tracing::subscriber::with_default(subscriber, body);
-        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-        (value, text.lines().map(str::to_owned).collect())
-    }
-
-    /// A rule left out for its length is logged with its length and the
+    /// A rule left out for its length is reported with its length and the
     /// first 80 characters of its text, before its braces are counted. The
-    /// rules left out once the rules reach 65,536 bytes in total are logged
-    /// once, with how many they are.
+    /// rules left out once the rules reach 65,536 bytes in total are reported
+    /// once, with how many they are. That these are logged as reported,
+    /// under this module's target and with its message, is checked by
+    /// `the_rules_a_load_leaves_out_are_logged`.
     #[test]
     fn rules_left_out_for_their_length_are_logged() {
         // 4,097 bytes, and braces nested 201 deep.
@@ -664,42 +687,29 @@ mod tests {
             "{".repeat(201),
             "}".repeat(201)
         );
-        let (kept, warnings) = logged_warnings(|| matcher(&[&long_and_deep]));
+        let (kept, left_out) = compiled(&[&long_and_deep]);
         assert!(kept.is_empty());
-        assert_eq!(warnings.len(), 1, "{warnings:#?}");
-        let warning = &warnings[0];
-        assert!(
-            warning.contains("rule longer than 4096 bytes (4097 bytes)"),
-            "{warning}"
-        );
-        assert!(
-            warning.contains("codegraph_core::deprioritize")
-                && warning.contains("ignoring invalid deprioritize glob"),
-            "{warning}"
-        );
         let quoted = format!("{}…", "é".repeat(80));
-        assert!(
-            warning.contains(&quoted),
-            "the warning quotes the first 80 characters: {warning}"
+        assert_eq!(
+            left_out,
+            [Skipped {
+                pattern: Some(quoted),
+                error: "rule longer than 4096 bytes (4097 bytes)".to_owned(),
+            }],
+            "one warning, with the length, quoting the first 80 characters and no more"
         );
-        assert!(!warning.contains(&"é".repeat(81)), "and no more: {warning}");
 
         let rules = rules_of_4096_bytes(17);
         let mut patterns: Vec<&str> = rules.iter().map(String::as_str).collect();
         patterns.push("vendor/**");
-        let (_, warnings) = logged_warnings(|| matcher(&patterns));
-        assert_eq!(warnings.len(), 1, "{warnings:#?}");
-        let warning = &warnings[0];
-        assert!(
-            warning.contains(
-                "deprioritize rules longer than 65536 bytes in total; 2 more rules skipped"
-            ),
-            "{warning}"
-        );
-        assert!(
-            warning.contains("codegraph_core::deprioritize")
-                && warning.contains("ignoring invalid deprioritize glob"),
-            "{warning}"
+        let (_, left_out) = compiled(&patterns);
+        assert_eq!(
+            left_out,
+            [Skipped {
+                pattern: None,
+                error: "deprioritize rules longer than 65536 bytes in total; 2 more rules skipped"
+                    .to_owned(),
+            }]
         );
     }
 
@@ -713,45 +723,42 @@ mod tests {
         let applies =
             |matcher: &DeprioritizeMatcher, n: usize| matcher.is_match(&format!("d{n}/f.rs"));
 
-        let (kept, warnings) = logged_warnings(|| matcher(&patterns[..1024]));
-        assert!(warnings.is_empty(), "{warnings:#?}");
+        let (kept, left_out) = compiled(&patterns[..1024]);
+        assert!(left_out.is_empty(), "{left_out:#?}");
         for n in 0..1024 {
             assert!(applies(&kept, n), "rule {n}: 1,024 rules all apply");
         }
 
-        let (past, warnings) = logged_warnings(|| matcher(&patterns));
+        let (past, left_out) = compiled(&patterns);
         for n in 0..1024 {
             assert!(applies(&past, n), "rule {n}: the first 1,024 rules apply");
         }
         assert!(
             !applies(&past, 1024),
-            "the 1,025th rule is skipped, with a warning: {warnings:#?}"
+            "the 1,025th rule is skipped, with a warning: {left_out:#?}"
         );
-        assert_eq!(warnings.len(), 1, "{warnings:#?}");
-        let warning = &warnings[0];
-        assert!(
-            warning.contains("more than 1024 deprioritize rules; 1 more rules skipped"),
-            "{warning}"
-        );
-        assert!(
-            warning.contains("codegraph_core::deprioritize")
-                && warning.contains("ignoring invalid deprioritize glob"),
-            "{warning}"
+        assert_eq!(
+            left_out,
+            [Skipped {
+                pattern: None,
+                error: "more than 1024 deprioritize rules; 1 more rules skipped".to_owned(),
+            }]
         );
 
         // The rules after the 1,025th are skipped too, and counted.
         let mut longer = patterns.clone();
         longer.push("!d0/**");
-        let (after, warnings) = logged_warnings(|| matcher(&longer));
+        let (after, left_out) = compiled(&longer);
         assert!(
             applies(&after, 0),
             "a rule after the 1,025th is skipped too"
         );
-        assert_eq!(warnings.len(), 1, "{warnings:#?}");
-        assert!(
-            warnings[0].contains("more than 1024 deprioritize rules; 2 more rules skipped"),
-            "{}",
-            warnings[0]
+        assert_eq!(
+            left_out,
+            [Skipped {
+                pattern: None,
+                error: "more than 1024 deprioritize rules; 2 more rules skipped".to_owned(),
+            }]
         );
 
         // A rule too long, one nested too deep and one globset cannot
@@ -766,7 +773,7 @@ mod tests {
             .map(String::as_str)
             .chain(patterns[..1024].iter().copied())
             .collect();
-        let (kept, warnings) = logged_warnings(|| matcher(&after_skipped));
+        let (kept, left_out) = compiled(&after_skipped);
         for n in 0..1024 {
             assert!(
                 applies(&kept, n),
@@ -774,10 +781,121 @@ mod tests {
             );
         }
         assert!(
-            !warnings
+            !left_out
                 .iter()
-                .any(|warning| warning.contains("more than 1024 deprioritize rules")),
-            "the skipped rules are not counted: {warnings:#?}"
+                .any(|skip| skip.error.contains("more than 1024 deprioritize rules")),
+            "the skipped rules are not counted: {left_out:#?}"
         );
+    }
+
+    /// The loads `the_rules_a_load_leaves_out_are_logged` logs: the first
+    /// leaves out a rule globset cannot parse, one nested too deep, one too
+    /// long and the rule past the count limit, the second the rules past the
+    /// total.
+    fn loads_to_log() -> [Vec<String>; 2] {
+        let mut first = vec![
+            "[".to_owned(),
+            format!("{}a{}", "{".repeat(201), "}".repeat(201)),
+            format!(
+                "{}{}a{}",
+                "é".repeat(1847),
+                "{".repeat(201),
+                "}".repeat(201)
+            ),
+        ];
+        first.extend((0..1025).map(|n| format!("d{n}/**")));
+        let mut second = rules_of_4096_bytes(17);
+        second.push("vendor/**".to_owned());
+        [first, second]
+    }
+
+    /// `from_patterns` logs what its load leaves out as `compile` reports
+    /// it, in order: a warning for each rule or glob skipped on its own, with
+    /// the rule as its `pattern`, and one for the rules a limit cuts off,
+    /// without one; each at WARN, under this module's target, with the same
+    /// message and the reason as its `error`.
+    ///
+    /// A child process that runs only this test logs the loads to a global
+    /// subscriber and prints what it captured. In a process that runs other
+    /// tests, a capture scoped to one thread can miss the events: tracing
+    /// remembers for each callsite, for every thread at once, whether any
+    /// subscriber wants its events, and a test that first reaches a callsite
+    /// on a thread with no subscriber, while the capture's is the only one,
+    /// can leave it remembered as wanted by none.
+    #[test]
+    fn the_rules_a_load_leaves_out_are_logged() {
+        const CHILD: &str = "CODEGRAPH_TEST_DEPRIORITIZE_LOG_CHILD";
+        let loads = loads_to_log();
+        if std::env::var_os(CHILD).is_some() {
+            #[derive(Clone, Default)]
+            struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+            impl std::io::Write for Sink {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let sink = Sink::default();
+            let writer = sink.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("this child process sets the only subscriber");
+            for (n, load) in loads.iter().enumerate() {
+                let _ = DeprioritizeMatcher::from_patterns(load.iter().cloned());
+                let logged = std::mem::take(&mut *sink.0.lock().unwrap());
+                for line in String::from_utf8(logged).unwrap().lines() {
+                    eprintln!("load {n} logged: {line}");
+                }
+            }
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("deprioritize::tests::the_rules_a_load_leaves_out_are_logged")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child failed\nstdout:\n{}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        for (n, load) in loads.iter().enumerate() {
+            let prefix = format!("load {n} logged: ");
+            let logged: Vec<&str> = stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix(prefix.as_str()))
+                .collect();
+            let patterns: Vec<&str> = load.iter().map(String::as_str).collect();
+            let (_, left_out) = compiled(&patterns);
+            assert_eq!(
+                logged.len(),
+                left_out.len(),
+                "load {n}: a warning for each entry\n{logged:#?}\n{left_out:#?}"
+            );
+            for (line, skip) in logged.iter().zip(&left_out) {
+                assert!(
+                    line.contains(
+                        " WARN codegraph_core::deprioritize: ignoring invalid deprioritize glob "
+                    ),
+                    "{line}"
+                );
+                let fields = match &skip.pattern {
+                    Some(pattern) => format!(" glob pattern={pattern} error={}", skip.error),
+                    None => format!(" glob error={}", skip.error),
+                };
+                assert!(line.ends_with(&fields), "{fields:?} ends {line:?}");
+            }
+        }
     }
 }
