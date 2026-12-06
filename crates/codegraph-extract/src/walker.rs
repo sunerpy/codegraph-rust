@@ -14,17 +14,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::Node as SyntaxNode;
 
+use crate::engine::{
+    clamped_end_position, clamped_start_byte, clamped_start_position, clamped_text,
+};
 use crate::lang::rust_impl_type_name;
 use crate::spec::{LanguageSpec, has_type};
 
+/// `node`'s text in `source`, cut at `source`'s end (see
+/// [`crate::engine::parser_input`]); empty when the node's range does not
+/// fall on character boundaries.
 pub fn node_text(node: SyntaxNode<'_>, source: &str) -> String {
-    let bytes = source.as_bytes();
-    let start = node.start_byte();
-    let end = node.end_byte();
-    if start > end || end > bytes.len() {
-        return String::new();
-    }
-    node.utf8_text(bytes).unwrap_or_default().to_string()
+    clamped_text(node, source).unwrap_or_default().to_string()
 }
 
 pub fn child_by_field<'tree>(node: SyntaxNode<'tree>, field: &str) -> Option<SyntaxNode<'tree>> {
@@ -3629,14 +3629,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             return None;
         }
 
-        let start_line = node.start_position().row as u32 + 1;
+        // Positions in the file: a node of a padded parse can end past it
+        // (see `crate::engine::parser_input`).
+        let start = clamped_start_position(node, self.source);
+        let end = clamped_end_position(node, self.source);
+        let start_line = start.row as u32 + 1;
         let value_target = !extra.local_value;
         let id = self.node_ids.generate(
             self.file_path,
             kind,
             name,
             start_line,
-            utf16_column(self.source, node.start_byte()),
+            utf16_column(self.source, clamped_start_byte(node, self.source)),
         );
         let mut new_node = Node {
             id: id.clone(),
@@ -3646,9 +3650,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             file_path: self.file_path.to_string(),
             language: self.spec.language(),
             start_line: start_line as i64,
-            end_line: node.end_position().row as i64 + 1,
-            start_column: node.start_position().column as i64,
-            end_column: node.end_position().column as i64,
+            end_line: end.row as i64 + 1,
+            start_column: start.column as i64,
+            end_column: end.column as i64,
             docstring: extra.docstring,
             signature: extra.signature,
             visibility: extra.visibility,
@@ -9026,13 +9030,14 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         kind: EdgeKind,
         node: SyntaxNode<'tree>,
     ) {
+        let start = clamped_start_position(node, self.source);
         self.unresolved_references.push(UnresolvedRef {
             id: None,
             from_node_id: from_node_id.to_string(),
             reference_name: reference_name.to_string(),
             reference_kind: kind,
-            line: node.start_position().row as i64 + 1,
-            col: node.start_position().column as i64,
+            line: start.row as i64 + 1,
+            col: start.column as i64,
             candidates: None,
             file_path: self.file_path.to_string(),
             language: self.spec.language(),

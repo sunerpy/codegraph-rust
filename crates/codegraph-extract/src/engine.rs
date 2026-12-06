@@ -11,12 +11,13 @@ use codegraph_core::project_path::{is_stored_name, stored_name, stored_relative}
 use codegraph_core::types::{ExtractionResult, Language};
 use rayon::prelude::*;
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use tree_sitter::Parser;
+use tree_sitter::{Node as SyntaxNode, Parser, Point};
 
 use crate::ext_config::ExtensionOverrides;
 use crate::lang::{cpp_code_mask, spec_for_language};
@@ -569,7 +570,9 @@ fn extract_source_with_settings(
         };
     }
     observer(ExtractionStage::TreeSitterParse);
-    let Some(tree) = parser.parse(&parsed_source, None) else {
+    // The walker reads `parsed_source` and `source`, never the parser's own
+    // text (see `parser_input`): every position and text is the file's.
+    let Some(tree) = parser.parse(parser_input(&parsed_source, language).as_ref(), None) else {
         return ExtractionResult {
             nodes: Vec::new(),
             edges: Vec::new(),
@@ -611,6 +614,80 @@ fn extract_source_with_settings(
         ));
     }
     result
+}
+
+/// The text tree-sitter reads for `source` in `language`: `source` itself,
+/// except a Kotlin text that does not end in `'\n'`, which the parser reads
+/// with one `'\n'` appended. tree-sitter-kotlin-ng 1.1.0's external scanner
+/// does not return on a text that ends in `@` or an annotation after a
+/// property or a class head: two of its loops skip to the next whitespace
+/// or newline, and at the end of the text the lookahead stays 0. Both stop
+/// at a `'\n'`.
+///
+/// Only the parser reads the appended newline. What reads the tree reads
+/// `source`, its positions and text through [`clamped_start_position`],
+/// [`clamped_end_position`], [`clamped_start_byte`], [`clamped_end_byte`]
+/// and [`clamped_text`]: every byte before the newline is `source`'s own, at
+/// its own offset, so only a node that ends (or starts) on the newline lies
+/// past `source`, and those helpers move it back to `source`'s end.
+pub fn parser_input(source: &str, language: Language) -> Cow<'_, str> {
+    if language == Language::Kotlin && !source.ends_with('\n') {
+        let mut padded = String::with_capacity(source.len() + 1);
+        padded.push_str(source);
+        padded.push('\n');
+        Cow::Owned(padded)
+    } else {
+        Cow::Borrowed(source)
+    }
+}
+
+/// `byte`, an offset in a tree parsed from [`parser_input`]'s text, no
+/// further than the end of `source`.
+pub fn clamped_byte(byte: usize, source: &str) -> usize {
+    byte.min(source.len())
+}
+
+/// `node`'s start byte in `source` (see [`parser_input`]).
+pub fn clamped_start_byte(node: SyntaxNode<'_>, source: &str) -> usize {
+    clamped_byte(node.start_byte(), source)
+}
+
+/// `node`'s end byte in `source` (see [`parser_input`]).
+pub fn clamped_end_byte(node: SyntaxNode<'_>, source: &str) -> usize {
+    clamped_byte(node.end_byte(), source)
+}
+
+/// Where `node` starts in `source`: tree-sitter's row and byte column, or
+/// the end of `source` for a node that starts past it (see
+/// [`parser_input`]).
+pub fn clamped_start_position(node: SyntaxNode<'_>, source: &str) -> Point {
+    clamped_point(node.start_position(), node.start_byte(), source)
+}
+
+/// Where `node` ends in `source`, as [`clamped_start_position`] reads its
+/// start.
+pub fn clamped_end_position(node: SyntaxNode<'_>, source: &str) -> Point {
+    clamped_point(node.end_position(), node.end_byte(), source)
+}
+
+/// `node`'s text in `source`, between [`clamped_start_byte`] and
+/// [`clamped_end_byte`]; `None` when either falls inside a character.
+pub fn clamped_text<'s>(node: SyntaxNode<'_>, source: &'s str) -> Option<&'s str> {
+    source.get(clamped_start_byte(node, source)..clamped_end_byte(node, source))
+}
+
+/// `point`, the tree's position of `byte`, or, when `byte` lies past the
+/// end of `source`, that end: the last line, at a column of that line's
+/// length in bytes, the unit of tree-sitter's columns.
+fn clamped_point(point: Point, byte: usize, source: &str) -> Point {
+    if byte <= source.len() {
+        return point;
+    }
+    let last_line = source.rfind('\n').map_or(0, |newline| newline + 1);
+    Point {
+        row: source.bytes().filter(|&byte| byte == b'\n').count(),
+        column: source.len() - last_line,
+    }
 }
 
 /// Extract one file under the DEFAULT options (no project config). Kept for

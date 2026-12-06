@@ -18,6 +18,7 @@
 use codegraph_core::types::Language;
 use tree_sitter::{Node, Parser};
 
+use crate::engine::{clamped_byte, clamped_text, parser_input};
 use crate::lang::spec_for_language;
 use crate::spec::LanguageSpec;
 
@@ -172,7 +173,7 @@ fn definition_types(spec: &dyn LanguageSpec) -> Vec<&'static str> {
 }
 
 struct Walk<'a> {
-    source: &'a [u8],
+    source: &'a str,
     out: Vec<SyntaxSpan>,
     def_types: Vec<&'static str>,
     name_field: &'static str,
@@ -182,6 +183,10 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn emit(&mut self, start: usize, end: usize, class: SyntaxClass) {
+        // A node of a padded parse can end past the text (see
+        // `crate::engine::parser_input`): a span stops at its end.
+        let start = clamped_byte(start, self.source);
+        let end = clamped_byte(end, self.source);
         if end <= start {
             return;
         }
@@ -202,7 +207,7 @@ impl Walk<'_> {
     }
 
     fn text(&self, node: Node<'_>) -> &str {
-        std::str::from_utf8(&self.source[node.start_byte()..node.end_byte()]).unwrap_or("")
+        clamped_text(node, self.source).unwrap_or("")
     }
 
     fn visit(&mut self, node: Node<'_>, in_string: bool) {
@@ -286,7 +291,7 @@ pub fn classify_tree(
 ) -> Vec<SyntaxSpan> {
     let spec = spec_for_language(language);
     let mut walk = Walk {
-        source: source.as_bytes(),
+        source,
         out: Vec::new(),
         def_types: spec.map(definition_types).unwrap_or_default(),
         name_field: spec.map(|s| s.name_field()).unwrap_or("name"),
@@ -416,7 +421,9 @@ fn tokenize_region(source: &str, language: Language, offset: usize) -> Option<Ve
     parser
         .set_language(&spec.tree_sitter_language_for_source(source))
         .ok()?;
-    let tree = parser.parse(source, None)?;
+    // Classified against `source`, not the parser's own text (see
+    // `parser_input`): every span lies within it.
+    let tree = parser.parse(parser_input(source, language).as_ref(), None)?;
     Some(classify_tree(tree.root_node(), source, language, offset))
 }
 
