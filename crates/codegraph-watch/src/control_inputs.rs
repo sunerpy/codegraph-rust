@@ -81,12 +81,12 @@ pub const FRAMEWORKS_VERSION: &str = "1";
 pub const WORKSPACE_MEMBERS_KEY: &str = "workspace:members";
 /// The value of a key no sync compares: one that only tells the watcher and
 /// the sync to read its kind again. The workspace loader's are each folder a
-/// glob's walk lists, each manifest it finds no file at, and each manifest it
-/// reads in a folder that names no member (it declares no name, or a name a
-/// member nearer the root keeps): what any of them can move is the member
-/// map, which [`WORKSPACE_MEMBERS_KEY`] holds, so a folder or a manifest that
-/// comes or goes and names no member re-resolves no file. A key another
-/// reader of the kind also reads keeps that reader's digest.
+/// glob's walk lists, each manifest it finds no file at, and each manifest a
+/// walk probes in a folder that names no member, whatever name it declares:
+/// what any of them can move is the member map, which
+/// [`WORKSPACE_MEMBERS_KEY`] holds, so a folder or a manifest that comes or
+/// goes and names no member re-resolves no file. A key another reader of the
+/// kind also reads keeps that reader's digest.
 pub const TRIGGER: &str = "trigger";
 
 /// A kind of control input, by the languages whose resolution reads it.
@@ -358,10 +358,10 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // `workspaceFingerprint`), and the files that make it: the root's
             // `package.json` and `pnpm-workspace.yaml`, each ohpm manifest,
             // and each member's own `package.json`. Each other manifest its
-            // globs' walks probe for a member, which declares no name or a
-            // name a member nearer the root keeps, each folder they list, and
-            // each manifest they find no file at only has the kind read
-            // again: it moves the kind when it moves the members.
+            // globs' walks probe, in a folder that names no member whatever
+            // name it declares, each folder they list, and each manifest they
+            // find no file at only has the kind read again: it moves the kind
+            // when it moves the members.
             let workspace = codegraph_resolve::workspace_packages::read_workspace(&root);
             // The resolver's own loads have no logger. A process warns once a
             // project; a daemon reads the kind again on every sync.

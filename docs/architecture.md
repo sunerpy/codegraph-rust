@@ -1390,9 +1390,9 @@ and folder, and each entry an ohpm manifest names, in name order, as upstream's
 the map: the root's `package.json` and `pnpm-workspace.yaml`, each ohpm
 manifest, and each member's own `package.json`. Each folder a glob's walk
 lists, each manifest the loader looks for and finds no file at, and each other
-manifest the walk probes for a member (one that declares no name, such as a
-build's `{"type":"module"}` marker in `dist/esm`, or a name a member nearer the
-root keeps, such as a copy of the package's manifest in `dist`) holds
+manifest the walk probes in a folder that names no member, whatever name it
+declares (such as a build's `{"type":"module"}` marker in `dist/esm`, or a copy
+of the package's manifest in `dist`, whose name the member keeps), holds
 `"trigger"`, which no sync compares: it only has the kind read again. Another
 reader of the `js` kind that reads such a manifest keeps its own digest for it.
 A folder or a manifest that comes into the walk and names no member so
