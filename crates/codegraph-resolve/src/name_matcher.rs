@@ -3316,9 +3316,17 @@ pub fn match_by_exact_name(
     }
     let best = find_best_match(reference, &candidates)?;
     // The pick the call site's own file settles scores as a lone candidate
-    // does (upstream `cde4cd74`); any other, by how near it is.
+    // does (upstream `cde4cd74`). When every candidate is a copy of one
+    // symbol and this is the caller's own, the name is not in doubt, only
+    // which copy: above a proximity guess, below a settled pick (upstream
+    // `81559dcc`). The copies are those `find_best_match` weighs, where a
+    // namesake in another language never wins while one in the reference's
+    // own exists; the caller's own copy being the caller is no evidence, as
+    // for a same-file match. Any other pick scores by how near it is.
     let confidence = if is_decisive_same_file_match(best, reference, &candidates, context) {
         0.9
+    } else if best.id != reference.from_node_id && is_closest_copy(best, reference, &candidates) {
+        0.8
     } else if compute_path_proximity(&reference.file_path, &best.file_path) >= 30.0 {
         0.7
     } else {
@@ -7525,6 +7533,8 @@ pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
 ) -> Option<&'a Node> {
     let mut best_score = -1.0f64;
     let mut best_node: Option<&Node> = None;
+    // The later candidates scoring `best_score`, beside `best_node`.
+    let mut tied: Vec<&Node> = Vec::new();
 
     for candidate in candidates {
         let candidate = candidate.borrow();
@@ -7587,10 +7597,78 @@ pub(crate) fn find_best_match<'a, T: Borrow<Node>>(
         if score > best_score {
             best_score = score;
             best_node = Some(candidate);
+            tied.clear();
+        } else if score == best_score {
+            tied.push(candidate);
         }
     }
 
+    // Proximity is capped, so on a deep tree two copies of one symbol in
+    // sibling modules tie: the caller's own copy, when it is uniquely
+    // closest, wins (upstream `81559dcc`).
+    if !tied.is_empty() {
+        let tied: Vec<&Node> = best_node.into_iter().chain(tied).collect();
+        if let Some(copy) = closest_copy(reference, &tied) {
+            return Some(copy);
+        }
+    }
     best_node
+}
+
+/// Whether `best` is the [`closest_copy`] among the `candidates`
+/// [`find_best_match`] weighs: those in the reference's own language when
+/// one is.
+fn is_closest_copy(best: &Node, reference: &RefView, candidates: &[Arc<Node>]) -> bool {
+    let own_language = candidates.iter().any(|c| c.language == reference.language);
+    let weighed: Vec<&Node> = candidates
+        .iter()
+        .filter(|c| !own_language || c.language == reference.language)
+        .map(AsRef::as_ref)
+        .collect();
+    closest_copy(reference, &weighed).is_some_and(|copy| copy.id == best.id)
+}
+
+/// The leading directory segments two file paths share, uncapped
+/// (`sharedDirDepth`).
+fn shared_dir_depth(file_path1: &str, file_path2: &str) -> usize {
+    drop_last(file_path1)
+        .iter()
+        .zip(drop_last(file_path2).iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// When every candidate is a copy of one symbol — the same qualified name,
+/// kind and file name, as when a module is duplicated under another source
+/// root (`rc2/…` beside `rcpro2/…`) — the copy whose file shares the longest
+/// directory prefix with the reference: the one in the caller's own module
+/// (`closestCopy`, upstream `81559dcc`). `None` when the candidates are not
+/// all copies or no copy is uniquely closest.
+fn closest_copy<'a>(reference: &RefView, candidates: &[&'a Node]) -> Option<&'a Node> {
+    let (first, _) = candidates
+        .split_first()
+        .filter(|(_, rest)| !rest.is_empty())?;
+    let base = crate::pathutil::basename(&first.file_path);
+    let mut best: Option<&'a Node> = None;
+    let mut best_depth = 0usize;
+    let mut unique = false;
+    for &candidate in candidates {
+        if candidate.qualified_name != first.qualified_name
+            || candidate.kind != first.kind
+            || crate::pathutil::basename(&candidate.file_path) != base
+        {
+            return None;
+        }
+        let depth = shared_dir_depth(&reference.file_path, &candidate.file_path);
+        if best.is_none() || depth > best_depth {
+            best_depth = depth;
+            best = Some(candidate);
+            unique = true;
+        } else if depth == best_depth {
+            unique = false;
+        }
+    }
+    best.filter(|_| unique)
 }
 
 /// Fuzzy match — last resort with lower confidence (`matchFuzzy`,
