@@ -390,9 +390,11 @@ normalized lexically (`lexical_relative`): one that could leave the root
 (`../x`, `../*`, `packages/../../x`, an absolute, drive or UNC path) names no
 member, and nothing outside the project is read or listed for it. Every folder
 the loader reads is joined to the root under the same rule, which also refuses
-a first segment shaped like a drive (`C:web`). A member folder that is a link
-inside the project to a folder outside it still counts: the rule is lexical,
-and indexing follows such a link too. An ArkTS import resolves as a TypeScript
+a first segment shaped like a drive (`C:web`). A member folder an entry writes
+out, or a glob's literal prefix before its first wildcard, that is a link inside
+the project to a folder outside it still counts: the rule is lexical, and
+indexing follows such a link too. A wildcard, and the literal segments after it,
+never step into a link, as upstream's walk does not. An ArkTS import resolves as a TypeScript
 one, with ArkTS's own extensions and ohpm's `Index.ets` entry, and a bare name an
 `oh-package.json5` `file:` dependency declares is the workspace member it
 names, which resolves to the member's `main`: a bounded walk reads every

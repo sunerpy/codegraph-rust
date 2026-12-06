@@ -26,9 +26,12 @@
 //! outside the project is read for it. Every folder the loader reads is
 //! joined to the root under the same rule
 //! ([`crate::pathutil::lexical_path_within_root`]), which also refuses a
-//! drive-shaped first segment (`C:web`) on every host. A member folder that
-//! is a link inside the project to a folder outside it still counts: the rule
-//! is lexical, as indexing follows such a link.
+//! drive-shaped first segment (`C:web`) on every host. A member folder an
+//! entry writes out, or a glob's literal prefix before its first wildcard,
+//! that is a link inside the project to a folder outside it still counts:
+//! the rule is lexical, as indexing follows such a link. A wildcard, and the
+//! literal segments after it, never step into a link, as upstream's walk
+//! does not.
 //!
 //! HarmonyOS / OpenHarmony (ArkTS) modules are members too (W7-24a1, upstream
 //! #1186, `b635dd46` `workspace-packages.ts:67-198`): a bounded walk finds
