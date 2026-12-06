@@ -926,18 +926,23 @@ to match.
   `0.95` answer for `NativeModules.Mod.m()`, which colby returns before the
   gate, is (`frameworks/react_native.rs`). The other frameworks' low
   answers in the two branches stay a difference.
-- **A lone survivor of the scope filters from another code family (#211).**
-  An exact-name match whose scope filters narrow several candidates to one,
-  in a language that shares no code family with the reference's, is
-  declined, where colby's `name-matcher.ts` at `461a5d87` scores the one left
-  `0.5` (16107-16116). colby's language gate after the pipeline drops such a
-  match when both languages have a code family and no bridge (cgo,
-  `extern "C"`) vouches for it, but not when either has none, as GDScript and
-  the config and markup formats have none: a GDScript `extends Node` would
-  reach a Rust `struct Node` once its same-named enum entry was filtered out.
-  Rust declines both shapes before the gate, a bridged one too. A lone
-  candidate the filters did not narrow to, and a survivor in a code family
-  the reference shares, score as colby's do (`name_matcher.rs`).
+- **A lone survivor of the scope filters where a language has no code family
+  (#211).** An exact-name match whose scope filters narrow several
+  candidates to one in another language family is declined when that
+  language or the reference's has no code family, as GDScript and the config
+  and markup formats have none, where colby's `name-matcher.ts` at
+  `461a5d87` scores the one left `0.5` (`matchByExactName`, 16107-16116).
+  colby's language gate after the pipeline judges a match only between two
+  code families, so it lets such a match through: a GDScript `extends Node`
+  would reach a Rust `struct Node` once its same-named enum entry was
+  filtered out. When both languages have a code family, Rust scores the
+  survivor `0.5` as colby does and leaves it to the same gate, which drops
+  it across two code families unless a bridge (cgo, `extern "C"`) vouches
+  for it. The decline is exact-name matching's: fuzzy matching after it can
+  still link a function, method or class survivor at `0.3`, as it could
+  when the shortcut counted before the filters. Every other survivor, and a
+  lone candidate the filters did not narrow to, score as colby's do
+  (`name_matcher.rs`).
 - **No Expo export is bridge evidence (#2032).** colby's language gate takes
   an exported Swift or Kotlin `expo-module:` node as bridge evidence for a
   web `calls` reference (`hasBridgeEvidence`, `name-matcher.ts` at

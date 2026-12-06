@@ -3293,17 +3293,19 @@ pub fn match_by_exact_name(
         return None;
     }
 
-    // The one candidate the scope filters leave is the match (upstream #211
-    // counts after them): 0.9, or 0.5 in another language family (a `.tsx`
-    // component calling the one `.ts` helper is not one, upstream #3052). A
-    // lone survivor they cut out of several candidates, in another language
-    // family, stays declined, though, when its language or the reference's
-    // has no code family (KEEP-RUST, where upstream gives 0.5): the language
-    // gate after the pipeline judges a pair only when both have one, so a
-    // GDScript `extends Node` would bind a Rust `struct Node` once its
-    // same-named enum member was filtered out. Between two code families the
-    // 0.5 match is left to the gate, as upstream's is, which keeps it across
-    // a bridge (an Objective-C call to the Go function cgo exports to C).
+    // The one candidate the scope filters leave is the match, counted after
+    // them as upstream's `matchByExactName` counts it (`name-matcher.ts` at
+    // `461a5d87`, 16107-16116): 0.9, or 0.5 in another language family (a
+    // `.tsx` component calling the one `.ts` helper is not one, upstream
+    // #3052). A lone survivor they cut out of several candidates, in another
+    // language family, stays declined, though, when its language or the
+    // reference's has no code family (KEEP-RUST, KNOWN_DIFFS #211, where
+    // upstream gives 0.5): the language gate after the pipeline judges a
+    // pair only when both have one, so a GDScript `extends Node` would bind a
+    // Rust `struct Node` once its same-named enum member was filtered out.
+    // Between two code families the 0.5 match is left to the gate, as
+    // upstream's is, which keeps it across a bridge (an Objective-C call to
+    // the Go function cgo exports to C).
     if let [candidate] = candidates.as_slice() {
         let is_cross_language = !same_language_family(candidate.language, reference.language);
         if is_cross_language

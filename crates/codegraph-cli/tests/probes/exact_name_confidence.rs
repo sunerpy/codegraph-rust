@@ -2,7 +2,7 @@
 //! candidate, the one definition in the call site's own file and the caller's
 //! own copy of a duplicated module are settled picks; a pick among unrelated
 //! namesakes by how many folders the paths share is a guess (upstream
-//! `cde4cd74`, `81559dcc` and #211).
+//! `cde4cd74`, `81559dcc` and `matchByExactName`; KNOWN_DIFFS #211).
 
 use super::support::{Graph, Project};
 

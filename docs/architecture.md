@@ -329,9 +329,10 @@ Store()` there) reaches the method of the class that file imports or
 Exact-name matching scores its pick by the evidence that decided it. The one
 candidate its scope filters leave scores 0.9, or 0.5 in another language
 family (a `.tsx` call to a `.ts` helper stays in one, as does Kotlin calling
-Java or C++ calling C); a survivor the filters cut out of several is declined
-instead when its language shares no code family with the reference's. Of
-several candidates, the pick (ranked by file, directory proximity, language,
+Java or C++ calling C); a survivor the filters cut out of several, in another
+language family, is declined instead when its language or the reference's has
+no code family: the language gate after the pipeline would let it through.
+Of several candidates, the pick (ranked by file, directory proximity, language,
 kind and export, with C, C++ and Objective-C ranking as one language and the
 very language only breaking a tie) scores 0.9 when it is the one candidate in
 the reference's own file, is not the caller itself, and, as a member of a
