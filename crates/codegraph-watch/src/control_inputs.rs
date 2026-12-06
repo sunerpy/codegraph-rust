@@ -1460,34 +1460,46 @@ mod tests {
         );
     }
 
-    /// The same directory as a workspace member on Unix: the workspace
-    /// loader reads `C:web/package.json` without the lexical rule, so the
-    /// manifest keeps the digest the workspace inputs give it, though
-    /// framework detection lists the same key and never reads it. The
-    /// Angular marker there, which only its own reader would read, keeps no
-    /// digest.
+    /// The same directory named as a workspace member on Unix, written out
+    /// and through a glob: the workspace loader applies the lexical rule to
+    /// its entries and member folders too, so `C:web` is no member and its
+    /// `package.json` is read by no reader of the kind. Framework detection
+    /// lists the key, which keeps no digest, as the Angular marker there
+    /// does; nothing the loader lists is below `C:web`.
     #[cfg(unix)]
     #[test]
-    fn js_digests_keep_a_workspace_member_manifest_another_reader_skips() {
+    fn js_digests_give_a_workspace_member_the_lexical_rule_refuses_no_digest() {
         let tree = OutsideTree::new("js-drive-workspace-member");
         let root = tree.root();
         std::fs::create_dir_all(root.join("C:web")).unwrap();
         std::fs::write(root.join("C:web/index.ts"), "export class Button {}\n").unwrap();
-        let member = "{\"name\":\"@acme/ui\"}\n";
-        std::fs::write(
-            root.join("package.json"),
-            "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"C:web\"]}\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("C:web/package.json"), member).unwrap();
+        std::fs::write(root.join("C:web/package.json"), "{\"name\":\"@acme/ui\"}\n").unwrap();
         std::fs::write(root.join("C:web/angular.json"), "{}\n").unwrap();
-        let digests = digests_of(ControlKind::Js, &root, &[typescript_row("C:web/index.ts")]);
-        let member_digest = Some(hash_content(member));
-        assert_eq!(
-            digests.get("C:web/package.json"),
-            Some(&member_digest),
-            "the workspace loader reads the member's manifest"
-        );
-        assert_eq!(digests.get("C:web/angular.json"), Some(&None));
+        for workspaces in ["[\"C:web\"]", "[\"*\"]"] {
+            std::fs::write(
+                root.join("package.json"),
+                format!("{{\"name\":\"root\",\"private\":true,\"workspaces\":{workspaces}}}\n"),
+            )
+            .unwrap();
+            let digests = digests_of(ControlKind::Js, &root, &[typescript_row("C:web/index.ts")]);
+            assert_eq!(
+                digests.get("C:web/package.json"),
+                Some(&None),
+                "{workspaces}: no reader reads the manifest"
+            );
+            assert_eq!(
+                digests.get("C:web/angular.json"),
+                Some(&None),
+                "{workspaces}"
+            );
+            let below: Vec<&String> = digests
+                .keys()
+                .filter(|key| {
+                    key.strip_prefix("dir:")
+                        .is_some_and(|dir| dir.starts_with("C:web"))
+                })
+                .collect();
+            assert!(below.is_empty(), "{workspaces}: listed {below:?}");
+        }
     }
 }

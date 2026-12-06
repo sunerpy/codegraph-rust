@@ -187,6 +187,7 @@ pub struct Case {
     edit: Vec<Op>,
     edges_before: Vec<EdgeSpec>,
     edges_after: Vec<EdgeSpec>,
+    absent_before: Vec<EdgeSpec>,
     absent_after: Vec<EdgeSpec>,
     metadata_before: Vec<MetadataSpec>,
     metadata_after: Vec<MetadataSpec>,
@@ -222,6 +223,7 @@ impl Case {
             edit: Vec::new(),
             edges_before: Vec::new(),
             edges_after: Vec::new(),
+            absent_before: Vec::new(),
             absent_after: Vec::new(),
             metadata_before: Vec::new(),
             metadata_after: Vec::new(),
@@ -380,7 +382,6 @@ impl Case {
 
     /// A file every tree of this case holds beside its project root, at
     /// `path` under the root's parent directory.
-    #[cfg(unix)]
     pub fn beside(mut self, path: &'static str, contents: &'static str) -> Self {
         self.beside.push((path, contents));
         self
@@ -442,6 +443,17 @@ impl Case {
         target: &'static str,
     ) -> Self {
         self.edges_after.push((source, kind, target));
+        self
+    }
+
+    /// An edge the `before` index must NOT hold, between nodes it does hold.
+    pub fn no_edge_before(
+        mut self,
+        source: &'static str,
+        kind: &'static str,
+        target: &'static str,
+    ) -> Self {
+        self.absent_before.push((source, kind, target));
         self
     }
 
@@ -699,6 +711,7 @@ fn run_case(name: &str, case: &Case) {
         expect_stored_files(name, "before", cli.graph(), &case.storable(&before_tree));
     }
     expect_edges(name, "before", cli.graph(), &case.edges_before);
+    expect_no_edges(name, "before", cli.graph(), &case.absent_before);
     expect_edge_metadata(name, "before", cli.graph(), &case.metadata_before);
     expect_names(name, "before", cli.graph(), &case.names_before);
     expect_detected(name, "before", &cli.db(), &case.detected_before);
@@ -2432,6 +2445,10 @@ matrix! {
     typescript_workspace_member_manifest_is_deleted,
     typescript_workspace_glob_gains_a_member,
     typescript_workspace_member_directory_appears,
+    typescript_workspaces_entry_comes_to_leave_the_project,
+    typescript_workspaces_entry_leaves_the_project_and_comes_back,
+    typescript_nested_workspace_member_gains_its_manifest,
+    typescript_negated_workspace_glob_comes_to_leave_a_member_out,
     tauri_config_marker_appears,
     tauri_command_attribute_makes_an_invoke_call_its_edge,
     tauri_command_body_edit_keeps_the_invoke_edges_resolver_name,
@@ -2950,10 +2967,10 @@ fn typescript_angular_drive_letter_directory_source_leaves() {
     );
 }
 
-// A workspace member in a directory named `C:web`, Unix-only for the same
-// reason: the workspace loader reads its manifest, so the manifest's edits,
-// deletion and arrival must reach the sync. Each sync must equal a fresh
-// index.
+// A workspace entry naming a directory `C:web`, Unix-only for the same
+// reason: the workspace loader refuses it by the same lexical rule, so the
+// manifest's edits, deletion and arrival move no member. Each sync must
+// equal a fresh index.
 #[cfg(unix)]
 #[test]
 fn typescript_drive_named_workspace_member_renames_its_package() {

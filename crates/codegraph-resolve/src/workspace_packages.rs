@@ -1057,4 +1057,612 @@ mod tests {
         assert_eq!(ws.by_name.get("kept"), Some(&"app/kept".to_string()));
         assert_eq!(ws.by_name.get("aliased"), None, "{ws:?}");
     }
+
+    /// The layout of upstream's `workspace-outside-project.test.ts` (#3351,
+    /// at `461a5d87`): the project is the `app/` folder of a temporary
+    /// folder, and `sibling/` beside it, outside the project, holds a
+    /// package named like the one the app imports. `workspaces` is the root
+    /// manifest's field, when given; `extra` files are written last. Returns
+    /// the project root and the folder holding both.
+    fn outside_layout(
+        tag: &str,
+        workspaces: Option<Value>,
+        extra: &[(&str, &str)],
+    ) -> (PathBuf, PathBuf) {
+        let root = temp_dir(tag);
+        let mut manifest = serde_json::json!({
+            "name": "app",
+            "dependencies": { "left-pad2": "^1.0.0" },
+        });
+        if let Some(workspaces) = workspaces {
+            manifest["workspaces"] = workspaces;
+        }
+        write(&root, "app/package.json", &manifest.to_string());
+        write(
+            &root,
+            "app/src/util.ts",
+            "export function pad(s: string) { return s; }\n",
+        );
+        write(
+            &root,
+            "app/src/main.ts",
+            "import { pad } from 'left-pad2';\nexport function run() { return pad('x'); }\n",
+        );
+        write(
+            &root,
+            "sibling/package.json",
+            r#"{"name":"left-pad2","main":"index.ts"}"#,
+        );
+        write(
+            &root,
+            "sibling/index.ts",
+            "export function pad(s: string) { return s; }\n",
+        );
+        for (relative, text) in extra {
+            write(&root, relative, text);
+        }
+        (root.join("app"), root)
+    }
+
+    /// The member map of `project`, as `name -> dir` lines in name order
+    /// (upstream's `members` helper).
+    fn members_of(project: &Path) -> Vec<String> {
+        load_workspace_packages(&project.to_string_lossy())
+            .map(|ws| {
+                ws.by_name
+                    .into_iter()
+                    .map(|(name, dir)| format!("{name} -> {dir}"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `path` with `.` dropped and each `..` taking the component before it,
+    /// lexically.
+    fn lexical(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
+    /// What [`workspace_inputs`] reports for `project` that is not
+    /// lexically inside it.
+    fn inputs_outside(project: &Path) -> Vec<WorkspaceInput> {
+        let inside = lexical(project);
+        workspace_inputs(&project.to_string_lossy())
+            .into_iter()
+            .filter(|input| {
+                let (WorkspaceInput::File(path) | WorkspaceInput::MemberListing(path)) = input;
+                !lexical(path).starts_with(&inside)
+            })
+            .collect()
+    }
+
+    /// #3351 (`workspace-outside-project.test.ts`): an entry that leaves the
+    /// project names no member: `../sibling`, a glob over the parent folder,
+    /// a path that climbs back out through a folder that exists, Yarn's
+    /// object form, `pnpm-workspace.yaml` and an absolute path. The loader
+    /// reads nothing outside the project for one: neither the sibling's
+    /// `package.json` nor a listing of the parent folder.
+    #[test]
+    fn pr3351_an_entry_that_leaves_the_project_names_no_member() {
+        let shapes: [(&str, Option<Value>, &[(&str, &str)]); 5] = [
+            ("dotdot", Some(serde_json::json!(["../sibling"])), &[]),
+            ("parent-glob", Some(serde_json::json!(["../*"])), &[]),
+            (
+                "climb-out",
+                Some(serde_json::json!(["packages/../../sibling"])),
+                &[("app/packages/README.md", "members\n")],
+            ),
+            (
+                "yarn-object",
+                Some(serde_json::json!({ "packages": ["../sibling"] })),
+                &[],
+            ),
+            (
+                "pnpm-yaml",
+                None,
+                &[("app/pnpm-workspace.yaml", "packages:\n  - '../sibling'\n")],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (tag, workspaces, extra) in shapes {
+            let (project, root) = outside_layout(tag, workspaces, extra);
+            let members = members_of(&project);
+            let outside = inputs_outside(&project);
+            std::fs::remove_dir_all(&root).ok();
+            if !members.is_empty() {
+                wrong.push(format!("{tag}: members {members:?}"));
+            }
+            if !outside.is_empty() {
+                wrong.push(format!("{tag}: read outside the project {outside:?}"));
+            }
+        }
+        // The sibling by its absolute path (on Windows, a drive path).
+        let (project, root) = outside_layout("absolute", None, &[]);
+        let sibling = root.join("sibling");
+        write(
+            &root,
+            "app/package.json",
+            &serde_json::json!({ "name": "app", "workspaces": [sibling.to_string_lossy()] })
+                .to_string(),
+        );
+        let members = members_of(&project);
+        let outside = inputs_outside(&project);
+        std::fs::remove_dir_all(&root).ok();
+        if !members.is_empty() {
+            wrong.push(format!("absolute: members {members:?}"));
+        }
+        if !outside.is_empty() {
+            wrong.push(format!("absolute: read outside the project {outside:?}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Plan 3.42: an entry written with a drive (`C:/x`, `C:x`, `c:\x`) or
+    /// as a UNC share (`//server/share`, `\\server\share`) names no member
+    /// and is not read, on any host. On Windows each leaves the project; on
+    /// Linux and macOS a drive-shaped first segment is an ordinary folder
+    /// name, and the loader refuses it as the lexical rule the other project
+    /// readers apply does (`pathutil::lexical_relative`). The folders exist
+    /// there, so a loader that still followed an entry would name them.
+    #[test]
+    fn pr3351_a_drive_or_share_entry_names_no_member() {
+        let entries = [
+            "C:/outside",
+            "C:outside",
+            "c:\\outside",
+            "//server/share",
+            "\\\\server\\share",
+        ];
+        let (project, root) = outside_layout("drive", Some(serde_json::json!(entries)), &[]);
+        if cfg!(unix) {
+            for dir in ["C:/outside", "C:outside", "c:/outside"] {
+                write_pkg(&project.join(dir), "left-pad2");
+            }
+        }
+        let members = members_of(&project);
+        let read: Vec<WorkspaceInput> = workspace_inputs(&project.to_string_lossy())
+            .into_iter()
+            .filter(|input| {
+                let (WorkspaceInput::File(path) | WorkspaceInput::MemberListing(path)) = input;
+                let text = path.to_string_lossy().replace('\\', "/");
+                text.contains("outside") || text.contains("server")
+            })
+            .collect();
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(members, Vec::<String>::new());
+        assert_eq!(read, []);
+    }
+
+    /// #3351: a member inside the project stays one beside an entry that
+    /// leaves it, written with or without `./`, as a glob or exactly, with
+    /// `\` or a trailing `/`, and its folder is named the same way each time.
+    #[test]
+    fn pr3351_members_inside_the_project_are_kept_written_with_or_without_dot_slash() {
+        let shapes = [
+            serde_json::json!(["./packages/*", "../sibling"]),
+            serde_json::json!(["./packages/*"]),
+            serde_json::json!(["packages/*"]),
+            serde_json::json!(["./packages/left-pad2"]),
+            serde_json::json!(["packages\\left-pad2\\"]),
+            serde_json::json!(["./packages/./left-pad2/"]),
+        ];
+        let mut wrong = Vec::new();
+        for (index, workspaces) in shapes.into_iter().enumerate() {
+            let shown = workspaces.to_string();
+            let (project, root) = outside_layout(
+                &format!("inside-{index}"),
+                Some(workspaces),
+                &[
+                    (
+                        "app/packages/left-pad2/package.json",
+                        r#"{"name":"left-pad2","main":"index.ts"}"#,
+                    ),
+                    (
+                        "app/packages/left-pad2/index.ts",
+                        "export function pad(s: string) { return s; }\n",
+                    ),
+                    ("sibling/package.json", r#"{"name":"outside-pkg"}"#),
+                ],
+            );
+            let members = members_of(&project);
+            std::fs::remove_dir_all(&root).ok();
+            if members != ["left-pad2 -> packages/left-pad2"] {
+                wrong.push(format!("{shown}: {members:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Plan 3.42: a folder at the project root whose name starts like a
+    /// drive (`C:web`, an ordinary name on Linux and macOS) is no member a
+    /// glob finds either, and the walk lists nothing below it: the loader
+    /// joins every folder it reads to the root under the lexical rule, which
+    /// refuses that shape on every host. A folder below another may hold a
+    /// `:` (`apps/C:web`).
+    #[cfg(unix)]
+    #[test]
+    fn a_root_folder_named_like_a_drive_is_no_member_a_glob_finds() {
+        let root = temp_dir("drive-named-glob");
+        std::fs::write(
+            root.join("package.json"),
+            r#"{ "workspaces": ["*", "*/*"] }"#,
+        )
+        .unwrap();
+        write_pkg(&root.join("C:web"), "@acme/web");
+        write_pkg(&root.join("C:web/inner"), "@acme/inner");
+        write_pkg(&root.join("apps/C:web"), "@acme/apps-web");
+        write_pkg(&root.join("kit"), "@acme/kit");
+        let members = members_of(&root);
+        let listed: Vec<WorkspaceInput> = workspace_inputs(&root.to_string_lossy())
+            .into_iter()
+            .filter(|input| {
+                let (WorkspaceInput::File(path) | WorkspaceInput::MemberListing(path)) = input;
+                path.strip_prefix(&root)
+                    .is_ok_and(|relative| relative.starts_with("C:web"))
+            })
+            .collect();
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            members,
+            ["@acme/apps-web -> apps/C:web", "@acme/kit -> kit"]
+        );
+        assert_eq!(listed, []);
+    }
+
+    /// A temporary project holding `files`, for upstream's
+    /// `workspace-nested-globs.test.ts` (#2638, at `461a5d87`).
+    fn glob_workspace(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = temp_dir(tag);
+        for (relative, text) in files {
+            write(&root, relative, text);
+        }
+        root
+    }
+
+    fn named(name: &str) -> String {
+        serde_json::json!({ "name": name }).to_string()
+    }
+
+    /// `pnpm-workspace.yaml` listing `globs`, quoted.
+    fn pnpm(globs: &[&str]) -> String {
+        let mut yaml = String::from("packages:\n");
+        for glob in globs {
+            yaml.push_str(&format!("  - '{glob}'\n"));
+        }
+        yaml
+    }
+
+    /// #2638: pnpm's `packages/**/*` reaches members at any depth below
+    /// `packages/`; a folder holding a member but no manifest is none.
+    #[test]
+    fn pr2638_globs_reach_pnpms_nested_members_through_a_globstar() {
+        let root = glob_workspace(
+            "nested-pnpm",
+            &[
+                ("package.json", &named("root")),
+                ("pnpm-workspace.yaml", &pnpm(&["apps/*", "packages/**/*"])),
+                ("apps/web/package.json", &named("@acme/web")),
+                ("packages/cli/package.json", &named("@acme/cli")),
+                (
+                    "packages/internal/utils/package.json",
+                    &named("@acme/utils"),
+                ),
+                ("packages/internal/ui/package.json", &named("@acme/ui")),
+                ("packages/internal/AGENTS.md", "# not a package\n"),
+            ],
+        );
+        let members = members_of(&root);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            members,
+            [
+                "@acme/cli -> packages/cli",
+                "@acme/ui -> packages/internal/ui",
+                "@acme/utils -> packages/internal/utils",
+                "@acme/web -> apps/web",
+            ]
+        );
+    }
+
+    /// #2638: npm's `libs/**/*` reaches nested members too, and `**` alone
+    /// counts the folder itself (`tools/**` is `tools` and what is below).
+    #[test]
+    fn pr2638_globs_reach_npms_nested_members_and_a_globstar_counts_its_folder() {
+        let root = glob_workspace(
+            "nested-npm",
+            &[
+                (
+                    "package.json",
+                    r#"{ "name": "root", "workspaces": ["libs/**/*", "tools/**"] }"#,
+                ),
+                ("libs/common/package.json", &named("@bw/common")),
+                (
+                    "libs/tools/generator/core/package.json",
+                    &named("@bw/generator-core"),
+                ),
+                ("tools/package.json", &named("@bw/tools")),
+                ("tools/lint/package.json", &named("@bw/lint")),
+            ],
+        );
+        let members = members_of(&root);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            members,
+            [
+                "@bw/common -> libs/common",
+                "@bw/generator-core -> libs/tools/generator/core",
+                "@bw/lint -> tools/lint",
+                "@bw/tools -> tools",
+            ]
+        );
+    }
+
+    /// #2638: a glob matches part of a folder name (`plugin-*`), a choice of
+    /// names (`{apps,sites}`) and folders below the wildcard (`*/web`); `?`
+    /// is one character (plan 3.42).
+    #[test]
+    fn pr2638_globs_match_part_of_a_name_a_choice_of_names_and_folders_below_the_wildcard() {
+        let root = glob_workspace(
+            "partial-names",
+            &[
+                (
+                    "package.json",
+                    r#"{ "name": "root", "workspaces": ["packages/plugin-*", "{apps,sites}/*/web", "libs/v?"] }"#,
+                ),
+                ("packages/plugin-a/package.json", &named("plugin-a")),
+                ("packages/core/package.json", &named("core")),
+                ("apps/shop/web/package.json", &named("shop-web")),
+                ("apps/shop/package.json", &named("shop")),
+                ("sites/blog/web/package.json", &named("blog-web")),
+                ("libs/v1/package.json", &named("v1")),
+                ("libs/v10/package.json", &named("v10")),
+            ],
+        );
+        let members = members_of(&root);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            members,
+            [
+                "blog-web -> sites/blog/web",
+                "plugin-a -> packages/plugin-a",
+                "shop-web -> apps/shop/web",
+                "v1 -> libs/v1",
+            ]
+        );
+    }
+
+    /// #2638: what a negated glob matches is no member, wherever the glob is
+    /// listed; folo writes them quoted both ways and bare.
+    #[test]
+    fn pr2638_a_negated_glob_leaves_out_what_it_matches_wherever_it_is_listed() {
+        let root = glob_workspace(
+            "negated",
+            &[
+                ("package.json", &named("root")),
+                (
+                    "pnpm-workspace.yaml",
+                    "packages:\n  - '!packages/legacy'\n  - packages/*\n  - \"apps/**\"\n  - \"!**/example\"\n  - '!examples/with-*'\n  - examples/*\n",
+                ),
+                ("packages/core/package.json", &named("core")),
+                ("packages/legacy/package.json", &named("legacy")),
+                ("apps/mobile/package.json", &named("mobile")),
+                (
+                    "apps/mobile/native/example/package.json",
+                    &named("mobile-example"),
+                ),
+                ("examples/basic/package.json", &named("example-basic")),
+                ("examples/with-nx/package.json", &named("example-nx")),
+            ],
+        );
+        let members = members_of(&root);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            members,
+            [
+                "core -> packages/core",
+                "example-basic -> examples/basic",
+                "mobile -> apps/mobile",
+            ]
+        );
+    }
+
+    /// #2638: a glob takes no installed package, hidden folder or a `**`
+    /// walk's test fixture for a member, unless it names the folder: a
+    /// wildcard skips dot folders, `node_modules` and `bower_components`, a
+    /// `**` also `test` and `tests`, and a folder written literally is
+    /// entered whatever its name (`e2e/tests/*`, `apps/*/.web`).
+    #[test]
+    fn pr2638_globs_skip_installed_hidden_and_test_folders_unless_they_name_them() {
+        let root = glob_workspace(
+            "skipped",
+            &[
+                (
+                    "package.json",
+                    r#"{ "name": "root", "workspaces": ["packages/**", "e2e/tests/*", "apps/*/.web"] }"#,
+                ),
+                ("packages/core/package.json", &named("core")),
+                (
+                    "packages/core/test/fixtures/react/package.json",
+                    &named("react"),
+                ),
+                (
+                    "packages/core/node_modules/lodash/package.json",
+                    &named("lodash"),
+                ),
+                (
+                    "packages/core/bower_components/jquery/package.json",
+                    &named("jquery"),
+                ),
+                ("packages/.cache/stale/package.json", &named("stale")),
+                ("e2e/tests/smoke/package.json", &named("smoke")),
+                ("apps/shop/.web/package.json", &named("shop-web")),
+                ("apps/.hidden/.web/package.json", &named("hidden-web")),
+            ],
+        );
+        let members = members_of(&root);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            members,
+            [
+                "core -> packages/core",
+                "shop-web -> apps/shop/.web",
+                "smoke -> e2e/tests/smoke",
+            ]
+        );
+    }
+
+    /// #2638: the member nearest the root keeps a name a deeper copy also
+    /// declares (`packages/a-build/core` sorts first, but `packages/core` is
+    /// a level up).
+    #[test]
+    fn pr2638_the_member_nearest_the_root_keeps_a_name_a_deeper_copy_declares() {
+        let root = glob_workspace(
+            "nearest",
+            &[
+                ("package.json", &named("root")),
+                ("pnpm-workspace.yaml", &pnpm(&["packages/**"])),
+                ("packages/a-build/core/package.json", &named("@acme/core")),
+                ("packages/core/package.json", &named("@acme/core")),
+            ],
+        );
+        let members = members_of(&root);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(members, ["@acme/core -> packages/core"]);
+    }
+
+    /// Plan 3.42: of two members that declare one name, the one nearer the
+    /// root wins, and of two at one depth, the first in name order, in
+    /// whichever order the folders were made.
+    #[test]
+    fn a_name_two_members_declare_goes_to_the_nearer_then_the_first_by_name_in_either_order() {
+        let members = [
+            ("packages/a-build/group/core", "@acme/core"),
+            ("packages/group/core", "@acme/core"),
+            ("packages/x/zeta", "dup"),
+            ("packages/x/alpha", "dup"),
+        ];
+        for reversed in [false, true] {
+            let root = temp_dir(&format!("same-name-{reversed}"));
+            write(&root, "pnpm-workspace.yaml", &pnpm(&["packages/**"]));
+            let mut made = members.to_vec();
+            if reversed {
+                made.reverse();
+            }
+            for (dir, name) in made {
+                write_pkg(&root.join(dir), name);
+            }
+            let got = members_of(&root);
+            std::fs::remove_dir_all(&root).ok();
+            assert_eq!(
+                got,
+                [
+                    "@acme/core -> packages/group/core",
+                    "dup -> packages/x/alpha"
+                ],
+                "folders made in {} order",
+                if reversed { "reverse" } else { "forward" }
+            );
+        }
+    }
+
+    /// Plan 3.42: a glob's walk reads each folder's names in name order and
+    /// goes level by level, so its members come out nearest first, then by
+    /// name, whatever order the file system lists them in.
+    #[test]
+    fn a_globs_members_come_out_nearest_first_then_in_name_order() {
+        let root = temp_dir("walk-order");
+        let mut names: Vec<String> = (0..40)
+            .map(|index| format!("m{:02}", (index * 17) % 40))
+            .collect();
+        for name in &names {
+            std::fs::create_dir_all(root.join("packages").join(name)).unwrap();
+        }
+        std::fs::create_dir_all(root.join("packages/m07/deep")).unwrap();
+        std::fs::create_dir_all(root.join("packages/m01/deep")).unwrap();
+        let out = expand_workspace_glob(&root.to_string_lossy(), "packages/**/*");
+        std::fs::remove_dir_all(&root).ok();
+        names.sort();
+        let mut expected: Vec<String> = names
+            .iter()
+            .map(|name| format!("packages/{name}"))
+            .collect();
+        expected.push("packages/m01/deep".to_string());
+        expected.push("packages/m07/deep".to_string());
+        assert_eq!(out, expected);
+    }
+
+    /// Plan 3.42 and upstream `GLOB_DIR_BUDGET`: one glob's walk lists at
+    /// most 10,000 folders. `packages/**` lists `packages`, then each folder
+    /// in it in name order: with 9,998 folders before `zz`, `zz` is the
+    /// 10,000th folder listed, so its member `zz/deep` is found; with one
+    /// more, it would be the 10,001st, and is not listed.
+    #[test]
+    fn a_globs_walk_lists_at_most_ten_thousand_folders() {
+        let root = temp_dir("glob-budget");
+        write(&root, "pnpm-workspace.yaml", &pnpm(&["packages/**"]));
+        for index in 0..9_998 {
+            std::fs::create_dir_all(root.join(format!("packages/f{index:05}"))).unwrap();
+        }
+        write_pkg(&root.join("packages/zz/deep"), "deep");
+        let within = load_workspace_packages(&root.to_string_lossy())
+            .is_some_and(|ws| ws.by_name.contains_key("deep"));
+        std::fs::create_dir_all(root.join("packages/f09998")).unwrap();
+        let past = load_workspace_packages(&root.to_string_lossy())
+            .is_some_and(|ws| ws.by_name.contains_key("deep"));
+        std::fs::remove_dir_all(&root).ok();
+        assert!(within, "the 10,000th folder listed holds a member");
+        assert!(!past, "the 10,001st folder is not listed");
+    }
+
+    /// Upstream `GLOBSTAR_MAX_DEPTH`: a glob's walk lists folders at most
+    /// eight levels below its literal prefix, so a member nine levels below
+    /// `packages/` is found and one ten levels below is not.
+    #[test]
+    fn a_globs_walk_stops_eight_levels_below_its_prefix() {
+        let root = temp_dir("glob-depth");
+        write(&root, "pnpm-workspace.yaml", &pnpm(&["packages/**"]));
+        write_pkg(&root.join("packages/1/2/3/4/5/6/7/8/nine"), "nine");
+        write_pkg(&root.join("packages/a/b/c/d/e/f/g/h/i/ten"), "ten");
+        let ws = load_workspace_packages(&root.to_string_lossy());
+        std::fs::remove_dir_all(&root).ok();
+        let ws = ws.expect("the members");
+        assert!(ws.by_name.contains_key("nine"), "{ws:?}");
+        assert!(!ws.by_name.contains_key("ten"), "{ws:?}");
+    }
+
+    /// Plan 3.42: `workspace_inputs` records each folder a glob's walk
+    /// lists, the levels below its literal prefix included, so a member
+    /// folder coming in at any depth moves a listing a sync compares.
+    #[test]
+    fn workspace_inputs_record_each_folder_a_globs_walk_lists() {
+        let root = temp_dir("walk-inputs");
+        write(&root, "pnpm-workspace.yaml", &pnpm(&["packages/**/*"]));
+        write_pkg(&root.join("packages/internal/utils"), "@acme/utils");
+        let listed: Vec<PathBuf> = workspace_inputs(&root.to_string_lossy())
+            .into_iter()
+            .filter_map(|input| match input {
+                WorkspaceInput::MemberListing(dir) => Some(dir),
+                WorkspaceInput::File(_) => None,
+            })
+            .collect();
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            listed,
+            [
+                root.join("packages"),
+                root.join("packages/internal"),
+                root.join("packages/internal/utils"),
+            ]
+        );
+    }
 }

@@ -15985,6 +15985,116 @@ pub fn typescript_workspace_member_directory_appears() -> Case {
         .edge_after("file:src/app.ts", "imports", "class Button")
 }
 
+/// Upstream #3351's layout (`workspace-outside-project.test.ts`) in a sync:
+/// `src/main.ts` imports `pad` from `left-pad2`, the project's own
+/// `src/util.ts` declares an unrelated `pad`, a member named `left-pad2`
+/// sits under `packages/`, and another folder of that name sits beside the
+/// project root, outside it.
+const WS_LEFT_PAD_MANIFEST: &str = "{\"name\":\"left-pad2\",\"main\":\"index.ts\"}\n";
+const WS_PAD: &str = "export function pad(s: string) { return s; }\n";
+const WS_RUN: &str =
+    "import { pad } from 'left-pad2';\nexport function run() { return pad('x'); }\n";
+/// The root manifest naming the member inside the project.
+const WS_INSIDE_ROOT: &str = "{\"name\":\"app\",\"workspaces\":[\"packages/*\"]}\n";
+/// The root manifest naming the folder beside the project root.
+const WS_OUTSIDE_ROOT: &str = "{\"name\":\"app\",\"workspaces\":[\"../sibling\"]}\n";
+/// The call through the import, into the member.
+const WS_RUN_CALLS_MEMBER: (&str, &str, &str) = (
+    "function run",
+    "calls",
+    "function pad @packages/left-pad2/index.ts",
+);
+/// The call bound by name to the project's unrelated `pad`.
+const WS_RUN_CALLS_UTIL: (&str, &str, &str) =
+    ("function run", "calls", "function pad @src/util.ts");
+
+fn workspace_outside_case(root_manifest: &'static str) -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .beside("sibling/package.json", WS_LEFT_PAD_MANIFEST)
+        .beside("sibling/index.ts", WS_PAD)
+        .file("package.json", root_manifest)
+        .file("packages/left-pad2/package.json", WS_LEFT_PAD_MANIFEST)
+        .file("packages/left-pad2/index.ts", WS_PAD)
+        .file("src/util.ts", WS_PAD)
+        .file("src/main.ts", WS_RUN)
+}
+
+/// #3351: the workspaces entry comes to name `../sibling`, outside the
+/// project: no member is named `left-pad2` any more, so its import is an
+/// outside package's and the call binds neither the member's `pad` nor,
+/// by name, the project's unrelated one; each sync equals a fresh index.
+pub fn typescript_workspaces_entry_comes_to_leave_the_project() -> Case {
+    let (source, kind, member) = WS_RUN_CALLS_MEMBER;
+    let (_, _, util) = WS_RUN_CALLS_UTIL;
+    workspace_outside_case(WS_INSIDE_ROOT)
+        .write("package.json", WS_OUTSIDE_ROOT)
+        .edge_before(source, kind, member)
+        .no_edge_before(source, kind, util)
+        .no_edge_after(source, kind, util)
+        .no_edge_after(source, kind, member)
+}
+
+/// #3351: the entry leaves the project, then names `packages/*` again: the
+/// call goes back into the member, as a fresh index binds it, and never to
+/// the project's unrelated `pad`.
+pub fn typescript_workspaces_entry_leaves_the_project_and_comes_back() -> Case {
+    let (source, kind, member) = WS_RUN_CALLS_MEMBER;
+    let (_, _, util) = WS_RUN_CALLS_UTIL;
+    workspace_outside_case(WS_INSIDE_ROOT)
+        .write("package.json", WS_OUTSIDE_ROOT)
+        .then()
+        .write("package.json", WS_INSIDE_ROOT)
+        .edge_before(source, kind, member)
+        .edge_after(source, kind, member)
+        .no_edge_after(source, kind, util)
+}
+
+/// The pnpm workspace of upstream's nested-glob test (#2638,
+/// `workspace-nested-globs.test.ts`): `packages/**/*` names members at any
+/// depth below `packages/`, and `main` calls a member's `fmt` under another
+/// name, so only the import can link the call.
+const WS_NESTED_PNPM: &str = "packages:\n  - 'apps/*'\n  - 'packages/**/*'\n";
+const WS_NESTED_FMT: &str = "export function fmt(s: string) {\n  return s.trim();\n}\n";
+const WS_NESTED_MAIN: &str = "import { fmt as format } from '@acme/utils';\nexport function main() {\n  return format('x');\n}\n";
+
+/// #2638: a member two folders below `packages/` gains its manifest: the
+/// import of its package resolves into it, through the listing of a folder
+/// below the glob's literal prefix.
+pub fn typescript_nested_workspace_member_gains_its_manifest() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_NESTED_PNPM)
+        .file("apps/web/package.json", "{\"name\":\"@acme/web\"}\n")
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .file("packages/internal/utils/index.ts", WS_NESTED_FMT)
+        .write(
+            "packages/internal/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .no_edge_before("function main", "calls", "function fmt")
+        .edge_after("function main", "calls", "function fmt")
+}
+
+/// #2638: a negated glob comes to leave a member out, from wherever it is
+/// listed: the import of its package is an outside package's again.
+pub fn typescript_negated_workspace_glob_comes_to_leave_a_member_out() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n")
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file("src/main.ts", WS_NESTED_MAIN)
+        .write(
+            "pnpm-workspace.yaml",
+            "packages:\n  - '!**/utils'\n  - 'packages/*'\n",
+        )
+        .edge_before("function main", "calls", "function fmt")
+        .no_edge_after("function main", "calls", "function fmt")
+}
+
 /// W5-06: a Tauri config appearing makes the project a Tauri one: the
 /// command reference an `invoke` call site gains at extraction, parked here
 /// with no command to bind, and the detected frameworks match a fresh index.
@@ -28112,11 +28222,12 @@ const DRIVE_NAMED_MEMBER_BUTTON: &str = "export class Button {}\n";
 const DRIVE_NAMED_MEMBER_APP: &str =
     "import { Button } from '@acme/ui';\n\nexport const b = new Button();\n";
 
-/// A workspace member in a directory named `C:web`, an ordinary name on
-/// Unix, renames its package. The workspace loader reads the member's
-/// manifest whatever the lexical rule framework detection probes by says,
-/// so the import of the old name stops resolving into the member and each
-/// sync equals a fresh index.
+/// A folder named `C:web`, an ordinary name on Unix, that the root manifest
+/// names as a workspace member renames its package. The workspace loader
+/// refuses the entry by the lexical rule framework detection probes by,
+/// which refuses a drive-shaped first segment on every host, so `C:web` is
+/// no member before or after: the import of its package is an outside
+/// package's throughout, and each sync equals a fresh index.
 #[cfg(unix)]
 pub fn typescript_drive_named_workspace_member_renames_its_package() -> Case {
     Case::new(Change::ControlFile, &[Language::TypeScript])
@@ -28125,11 +28236,12 @@ pub fn typescript_drive_named_workspace_member_renames_its_package() -> Case {
         .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
         .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
         .write("C:web/package.json", "{\"name\":\"@acme/kit\"}\n")
-        .edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_before("file:src/app.ts", "imports", "class Button")
         .no_edge_after("file:src/app.ts", "imports", "class Button")
 }
 
-/// The same member found by a workspace glob.
+/// The same folder found by a workspace glob: the loader joins the folders
+/// a glob finds to the root by the same rule, so it is no member either.
 #[cfg(unix)]
 pub fn typescript_drive_named_workspace_glob_member_renames_its_package() -> Case {
     Case::new(Change::ControlFile, &[Language::TypeScript])
@@ -28138,12 +28250,12 @@ pub fn typescript_drive_named_workspace_glob_member_renames_its_package() -> Cas
         .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
         .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
         .write("C:web/package.json", "{\"name\":\"@acme/kit\"}\n")
-        .edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_before("file:src/app.ts", "imports", "class Button")
         .no_edge_after("file:src/app.ts", "imports", "class Button")
 }
 
-/// The drive-named member's manifest deleted: the import of its package
-/// stops resolving into the member.
+/// The drive-named folder's manifest deleted: the import of its package
+/// never resolved into the folder, and still does not.
 #[cfg(unix)]
 pub fn typescript_drive_named_workspace_member_manifest_is_deleted() -> Case {
     Case::new(Change::ControlFile, &[Language::TypeScript])
@@ -28152,12 +28264,12 @@ pub fn typescript_drive_named_workspace_member_manifest_is_deleted() -> Case {
         .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
         .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
         .remove("C:web/package.json")
-        .edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_before("file:src/app.ts", "imports", "class Button")
         .no_edge_after("file:src/app.ts", "imports", "class Button")
 }
 
-/// The drive-named member's manifest appears: the import of its package
-/// resolves into the member.
+/// The drive-named folder's manifest appears: the folder is no member, so
+/// the import of its package stays an outside package's.
 #[cfg(unix)]
 pub fn typescript_drive_named_workspace_member_manifest_appears() -> Case {
     Case::new(Change::ControlFile, &[Language::TypeScript])
@@ -28165,7 +28277,8 @@ pub fn typescript_drive_named_workspace_member_manifest_appears() -> Case {
         .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
         .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
         .write("C:web/package.json", "{\"name\":\"@acme/ui\"}\n")
-        .edge_after("file:src/app.ts", "imports", "class Button")
+        .no_edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_after("file:src/app.ts", "imports", "class Button")
 }
 
 /// W7-24a1: the ohpm member `data` of upstream's test, entry `Index.ets`.
