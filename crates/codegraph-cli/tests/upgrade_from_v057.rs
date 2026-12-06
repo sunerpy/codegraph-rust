@@ -25,6 +25,15 @@
 //! source without keeping a row of it. A session with automatic initialization
 //! on upgrades an outdated index the same way and never builds it as a
 //! missing one.
+//!
+//! `tests/fixtures/upgrade_v0_57_workspaces/` holds a project, `app/`, whose
+//! `workspaces` entry names `../sibling`, the folder beside it, and the
+//! database v0.57.0 wrote for it. That release took the sibling's package for
+//! a member of the project and bound the import of it, and the call through
+//! it, to the project's own unrelated `pad`. The database holds both edges; a
+//! read refuses it as outdated, and once `codegraph sync` or a cold session's
+//! daemon has rebuilt the index, neither edge is there, from the first answer
+//! the session serves on.
 
 mod upgrade_support;
 
@@ -707,4 +716,261 @@ fn assert_upgraded(project: &Path, release: Release, label: &str) {
             release.name()
         );
     }
+}
+
+/// The fixture of a project whose `workspaces` entry names a folder outside
+/// it: `app/`, the project, beside `sibling/`, and `codegraph.db`, the
+/// database v0.57.0 wrote for `app/`.
+fn workspaces_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/upgrade_v0_57_workspaces")
+}
+
+/// Copy the fixture's `app/` and `sibling/` into `dir`, create a namespace
+/// for `app/` with the current binary, then replace its database with the
+/// one v0.57.0 wrote, under the `current` slot that release published for
+/// the project, with the binding read from the database: it must read as
+/// outdated.
+fn plant_workspaces(dir: &TestDir) -> PathBuf {
+    let fixture = workspaces_fixture();
+    let project = dir.path().join("app");
+    copy_tree(&fixture.join("app"), &project);
+    copy_tree(&fixture.join("sibling"), &dir.path().join("sibling"));
+    let init = cli(&["init", path_str(&project)]);
+    assert!(init.ok, "init failed: {}", init.stderr);
+    let paths = index_paths(&project);
+    let db = paths.current_db();
+    for sidecar in ["-wal", "-shm"] {
+        let _ = fs::remove_file(PathBuf::from(format!("{}{sidecar}", db.display())));
+    }
+    fs::copy(fixture.join("codegraph.db"), &db).expect("plant the release's database");
+    let binding = recorded_binding(&db).expect("v0.57.0's database records a binding");
+    stage_state_slot_bound(
+        &paths,
+        2,
+        CURRENT_STORAGE_PROTOCOL,
+        V0_57_EXTRACTION_VERSION,
+        "current",
+        &binding,
+    );
+    assert_reads_as_outdated(
+        &project,
+        "a v0.57.0 index of a project whose workspaces entry leaves it",
+    );
+    project
+}
+
+/// The edges `db` holds from `src/main.ts` to the project's own `pad` in
+/// `src/util.ts`, as `kind source`: only an import taken for a member of the
+/// project binds them, by name.
+fn edges_to_the_projects_own_pad(db: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        format!("{}?immutable=1", sqlite_file_uri(db)),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .expect("open the database read-only");
+    let mut statement = conn
+        .prepare(
+            "SELECT e.kind, s.name FROM edges e \
+             JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target \
+             WHERE e.kind IN ('calls', 'imports') AND s.file_path = 'src/main.ts' \
+             AND t.name = 'pad' AND t.file_path = 'src/util.ts' ORDER BY e.kind, s.name",
+        )
+        .expect("prepare the edge read");
+    statement
+        .query_map([], |row| {
+            Ok(format!(
+                "{} {}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .expect("read the edges")
+}
+
+/// The upgraded index of the planted workspaces project is current at the
+/// current schema and extraction version, equals a fresh `init` of a copy of
+/// the same tree, holds no edge to the project's own `pad`, and its state
+/// slot names the rebuilt database's binding, not the one v0.57.0 published.
+fn assert_workspaces_index_rebuilt(project: &Path, label: &str) {
+    let paths = index_paths(project);
+    assert_eq!(
+        Store::extraction_status(&paths),
+        ExtractionStatus::Current,
+        "the upgraded namespace must be current"
+    );
+    let db = paths.current_db();
+    assert_eq!(
+        edges_to_the_projects_own_pad(&db),
+        Vec::<String>::new(),
+        "the rebuilt index must not bind the import to the project's own pad"
+    );
+    let conn = rusqlite::Connection::open_with_flags(
+        format!("{}?immutable=1", sqlite_file_uri(&db)),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .expect("open the upgraded database");
+    let schema: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_versions", [], |row| {
+            row.get(0)
+        })
+        .expect("schema version");
+    assert_eq!(
+        schema,
+        codegraph_store::migrations::CURRENT_SCHEMA_VERSION,
+        "schema must be current"
+    );
+    let stamp: String = conn
+        .query_row(
+            "SELECT value FROM project_metadata WHERE key = 'indexed_with_extraction_version'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("extraction stamp");
+    assert_eq!(
+        stamp,
+        codegraph_store::CURRENT_EXTRACTION_VERSION.to_string()
+    );
+    drop(conn);
+
+    let peer_dir = TestDir::new(&format!("{label}-fresh"));
+    let fixture = workspaces_fixture();
+    let peer = peer_dir.path().join("app");
+    copy_tree(&fixture.join("app"), &peer);
+    copy_tree(&fixture.join("sibling"), &peer_dir.path().join("sibling"));
+    let init = cli(&["init", path_str(&peer)]);
+    assert!(init.ok, "fresh init failed: {}", init.stderr);
+    let upgraded = codegraph_bench::oracle::canonicalize_db(&db).expect("canonicalize upgraded");
+    let fresh = codegraph_bench::oracle::canonicalize_db(&index_paths(&peer).current_db())
+        .expect("canonicalize fresh");
+    if let Err(report) = codegraph_bench::oracle::diff_canonical(&fresh, &upgraded, None) {
+        panic!("the upgraded index differs from a fresh init:\n{report}");
+    }
+
+    let recorded = recorded_binding(&db);
+    assert!(
+        recorded.is_some(),
+        "the rebuilt database records no binding"
+    );
+    let slot = classify(&paths)
+        .authoritative()
+        .cloned()
+        .expect("an authoritative state slot");
+    assert_eq!(
+        slot.record.database_binding, recorded,
+        "the upgraded state slot must name the rebuilt database's binding"
+    );
+    assert_ne!(
+        recorded,
+        recorded_binding(&fixture.join("codegraph.db")),
+        "the upgrade must bind a new database"
+    );
+}
+
+/// `codegraph sync` over the index v0.57.0 wrote for a project whose
+/// `workspaces` entry names `../sibling`: before it, the database holds the
+/// call and the import bound to the project's own `pad`, and a read refuses
+/// the outdated index without showing them; after it, neither edge is there
+/// and `callees` of `run` names nothing.
+#[test]
+fn cli_sync_drops_the_edges_v0_57_0_bound_through_a_workspaces_entry_outside_the_project() {
+    let label = "workspaces-cli";
+    let dir = TestDir::new(label);
+    let project = plant_workspaces(&dir);
+    assert_eq!(
+        edges_to_the_projects_own_pad(&index_paths(&project).current_db()),
+        ["calls run", "imports main.ts"],
+        "v0.57.0's index binds the import and the call to the project's own pad"
+    );
+
+    let before = cli(&["callees", "run", "-p", path_str(&project)]);
+    assert!(
+        !before.ok && !before.stdout.contains("util.ts"),
+        "a read must refuse the outdated index:\nstdout:\n{}\nstderr:\n{}",
+        before.stdout,
+        before.stderr
+    );
+    assert!(
+        before.stderr.contains("outdated"),
+        "the read must refuse it as outdated: {}",
+        before.stderr
+    );
+
+    let sync = cli(&["sync", path_str(&project)]);
+    assert!(
+        sync.ok,
+        "sync over the index failed:\nstdout:\n{}\nstderr:\n{}",
+        sync.stdout, sync.stderr
+    );
+    assert_workspaces_index_rebuilt(&project, label);
+    let after = cli(&["callees", "run", "-p", path_str(&project), "--json"]);
+    assert!(
+        after.ok && !after.stdout.contains("util.ts"),
+        "callees of run after the upgrade:\nstdout:\n{}\nstderr:\n{}",
+        after.stdout,
+        after.stderr
+    );
+}
+
+/// The same index under a cold `serve --mcp` session in the default daemon
+/// mode: no answer the session gives, from its first on, names the
+/// project's own `pad` as a callee of `run`, and once the daemon serves, the
+/// index it rebuilt holds neither edge.
+#[cfg(unix)]
+#[test]
+fn a_cold_mcp_session_never_serves_the_edges_v0_57_0_bound_through_a_workspaces_entry_outside_the_project()
+ {
+    let label = "workspaces-daemon";
+    let dir = TestDir::new(label);
+    let project = plant_workspaces(&dir);
+    let paths = index_paths(&project);
+    assert_eq!(
+        edges_to_the_projects_own_pad(&paths.current_db()),
+        ["calls run", "imports main.ts"],
+        "v0.57.0's index binds the import and the call to the project's own pad"
+    );
+    let mut session = cold::Session::start(&project, dir.path());
+
+    let deadline = Instant::now() + cold::UPGRADED_WITHIN;
+    let mut answers = Vec::new();
+    loop {
+        let answer = session.tool_text("codegraph_callees", serde_json::json!({ "symbol": "run" }));
+        let served =
+            answer.contains("No callees found for \"run\"") || answer.contains("Callees of run");
+        answers.push(answer);
+        if served && Store::extraction_status(&paths) == ExtractionStatus::Current {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the index was not served within {:?}; answers:\n{}\nsession stderr:\n{}",
+            cold::UPGRADED_WITHIN,
+            answers.join("\n---\n"),
+            session.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let named: Vec<&String> = answers
+        .iter()
+        .filter(|answer| answer.contains("util.ts"))
+        .collect();
+    assert!(
+        named.is_empty(),
+        "an answer named the project's own pad as a callee of run:\n{}",
+        named
+            .iter()
+            .map(|answer| answer.as_str())
+            .collect::<Vec<_>>()
+            .join("\n---\n")
+    );
+    assert!(
+        answers
+            .last()
+            .is_some_and(|answer| answer.contains("No callees found for \"run\"")),
+        "the served answer names no callee of run: {answers:?}"
+    );
+    cold::wait_for_daemon(&project, &session);
+    assert_workspaces_index_rebuilt(&project, label);
+    session.close();
+    cold::shutdown_daemon(&project);
 }

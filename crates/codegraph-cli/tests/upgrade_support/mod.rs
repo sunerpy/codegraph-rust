@@ -159,12 +159,17 @@ pub mod cold {
         }
 
         pub fn search(&mut self, query: &str) -> String {
+            self.tool_text("codegraph_search", json!({ "query": query }))
+        }
+
+        /// The text of the tool `name`'s answer to `arguments`.
+        pub fn tool_text(&mut self, name: &str, arguments: Value) -> String {
             let id = self.next_id();
             self.write(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "method": "tools/call",
-                "params": { "name": "codegraph_search", "arguments": { "query": query } }
+                "params": { "name": name, "arguments": arguments }
             }));
             let response = self.read_id(id);
             response["result"]["content"][0]["text"]
