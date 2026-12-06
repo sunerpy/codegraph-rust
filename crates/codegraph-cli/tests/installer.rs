@@ -3559,3 +3559,100 @@ fn a_skill_file_that_leads_to_a_folder_fails_before_anything_is_made_beside_the_
         assert!(!skill.with_file_name(".codegraph-skill.json").exists());
     }
 }
+
+// ===================== A chain of links as long as the system follows =======
+//
+// Linux follows 40 links when it opens a file, and CodeGraph follows a chain
+// that ends at a file not made yet itself, from link to link, as far. It took
+// the 40th link for one too many, so a chain of exactly 40 links, which a
+// shell writes through, was refused. A longer chain, or a loop, fails the
+// read before any write: the file is reported `Skipped (left unchanged)` with
+// a note that it can't be read, and the command exits 0.
+
+/// Make `first` a chain of `links` links that ends at `end`: `first` leads to
+/// `<folder>/link2`, that one to `<folder>/link3`, and the last one to `end`.
+/// Each link, with its text.
+fn link_chain(
+    fx: &Fixture,
+    first: &Path,
+    folder: &Path,
+    links: usize,
+    end: &Path,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut made = Vec::new();
+    let mut link = first.to_path_buf();
+    for hop in 2..=links {
+        let next = folder.join(format!("link{hop}"));
+        let text = fx.link(&link, &next);
+        made.push((link, text));
+        link = next;
+    }
+    let text = fx.link(&link, end);
+    made.push((link, text));
+    made
+}
+
+// As many links as Linux follows when it opens a file; a system that follows
+// fewer fails the read of this chain as it does the longer one below.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chain_of_forty_links_to_a_file_not_made_yet_is_written_through() {
+    let fx = Fixture::new("link-chain-40");
+    let folder = fx.root.join("chain");
+    let end = folder.join("AGENTS.md");
+    let links = link_chain(
+        &fx,
+        &fx.home.join(".codex").join("AGENTS.md"),
+        &folder,
+        40,
+        &end,
+    );
+
+    let output = fx.output(&["install", "--target=codex", "--yes"]);
+    let out = all_output(&output);
+    assert!(output.status.success(), "{out}");
+    assert_eq!(
+        read(&end),
+        format!("{}\n", fresh_section("codex", "global")),
+        "{out}"
+    );
+    for (link, text) in &links {
+        assert_eq!(link_text(link).as_ref(), Some(text), "{out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_chain_of_more_links_than_the_system_follows_or_a_loop_is_left_unread() {
+    // One link more than Linux follows, and two links that lead to each other.
+    for (label, links) in [("link-chain-41", 41), ("link-loop", 2)] {
+        let fx = Fixture::new(label);
+        let folder = fx.root.join("chain");
+        let agents_md = fx.home.join(".codex").join("AGENTS.md");
+        let end = if links == 2 {
+            agents_md.clone()
+        } else {
+            folder.join("AGENTS.md")
+        };
+        let made = link_chain(&fx, &agents_md, &folder, links, &end);
+
+        let output = fx.output(&["install", "--target=codex", "--yes"]);
+        let out = all_output(&output);
+        assert!(output.status.success(), "{label}: {out}");
+        assert!(
+            out.contains(&format!(
+                "Codex CLI: Skipped (left unchanged) {}\n",
+                fx.shown(&agents_md)
+            )),
+            "{label}: {out}"
+        );
+        assert!(
+            out.contains(&format!("{} can't be read (", agents_md.display())),
+            "{label}: {out}"
+        );
+        assert!(!folder.join("AGENTS.md").exists(), "{label}: {out}");
+        for (link, text) in &made {
+            assert_eq!(link_text(link).as_ref(), Some(text), "{label}: {out}");
+        }
+    }
+}

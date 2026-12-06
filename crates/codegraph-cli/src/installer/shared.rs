@@ -4388,6 +4388,39 @@ name = "important-user-tool"
 
     #[cfg(unix)]
     #[test]
+    fn a_chain_of_forty_links_is_followed_to_its_end_and_one_of_forty_one_is_not() {
+        let (_scratch, dir) = link_dir();
+        // `<name>1` -> `<name>2` -> … -> `<name><links>` -> `<name>.md`, a
+        // file not made yet in a folder that is there.
+        let chain = |name: &str, links: usize| {
+            for hop in 1..links {
+                symlink(
+                    format!("{name}{}", hop + 1),
+                    &dir.join(format!("{name}{hop}")),
+                );
+            }
+            symlink(format!("{name}.md"), &dir.join(format!("{name}{links}")));
+            dir.join(format!("{name}1"))
+        };
+        // As many links as Linux follows when it opens a file.
+        let forty = chain("a", 40);
+        assert_eq!(link_target(&forty).unwrap(), dir.join("a.md"));
+        atomic_write_file(&forty, "through\n").unwrap();
+        assert_eq!(fs::read_to_string(dir.join("a.md")).unwrap(), "through\n");
+        for hop in 1..=40 {
+            assert!(is_link(&dir.join(format!("a{hop}"))), "a{hop}");
+        }
+
+        let forty_one = chain("b", 41);
+        let (error, target) = link_target(&forty_one).unwrap_err();
+        assert_eq!(error.to_string(), "too many levels of links");
+        assert_eq!(target, None);
+        assert!(atomic_write_file(&forty_one, "x\n").is_err());
+        assert!(!dir.join("b.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_temporary_name_that_is_taken_is_never_written_through() {
         let (_scratch, dir) = link_dir();
         let elsewhere = dir.join("elsewhere.md");
