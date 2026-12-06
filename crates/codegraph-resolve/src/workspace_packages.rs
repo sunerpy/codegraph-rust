@@ -1447,6 +1447,14 @@ mod tests {
             .collect()
     }
 
+    /// One shape of [`outside_layout`]: its tag, the root manifest's
+    /// `workspaces` field and the extra files.
+    type OutsideShape = (
+        &'static str,
+        Option<Value>,
+        &'static [(&'static str, &'static str)],
+    );
+
     /// #3351 (`workspace-outside-project.test.ts`): an entry that leaves the
     /// project names no member: `../sibling`, a glob over the parent folder,
     /// a path that climbs back out through a folder that exists, Yarn's
@@ -1455,7 +1463,7 @@ mod tests {
     /// `package.json` nor a listing of the parent folder.
     #[test]
     fn pr3351_an_entry_that_leaves_the_project_names_no_member() {
-        let shapes: [(&str, Option<Value>, &[(&str, &str)]); 5] = [
+        let shapes: [OutsideShape; 5] = [
             ("dotdot", Some(serde_json::json!(["../sibling"])), &[]),
             ("parent-glob", Some(serde_json::json!(["../*"])), &[]),
             (
