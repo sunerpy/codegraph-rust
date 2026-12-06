@@ -287,4 +287,39 @@ mod tests {
         assert!(!matcher.is_match("src/a.rs"));
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    /// A rule that parses as a glob but whose regex globset cannot compile,
+    /// here braces nested 90 deep that hold two elements and a comma on every
+    /// level, is ignored, and the rules around it still apply.
+    #[test]
+    fn a_rule_globset_cannot_compile_is_ignored_and_the_rest_apply() {
+        let uncompilable = format!("{}a{}", "{a,b".repeat(90), "}".repeat(90));
+        assert!(matcher(&[&uncompilable]).is_empty());
+
+        let matcher = matcher(&["vendor/**", &uncompilable, "!vendor/keep/**"]);
+        assert!(matcher.is_match("vendor/sdk/a.rs"));
+        assert!(!matcher.is_match("vendor/keep/a.rs"));
+        // The rule would match `a` if it compiled.
+        assert!(!matcher.is_match("a"));
+    }
+
+    /// A rule whose braces nest more than 200 deep is skipped whole, never
+    /// handed to globset. The depth is how deep braces nest, not how many
+    /// there are, and braces in a class are members of it.
+    #[test]
+    fn a_rule_with_braces_nested_too_deep_is_ignored() {
+        let nested = |depth: usize| format!("{}a{}", "{".repeat(depth), "}".repeat(depth));
+        assert!(matcher(&[&nested(200)]).is_match("a"));
+
+        let too_deep = matcher(&[&nested(201)]);
+        assert!(
+            too_deep.is_empty(),
+            "a rule nested 201 deep is skipped whole"
+        );
+        assert!(!too_deep.is_match("a"));
+
+        assert!(matcher(&[&"{a}".repeat(201)]).is_match(&"a".repeat(201)));
+        let in_class = format!("[{}]{{a,b}}", "{".repeat(201));
+        assert!(matcher(&[&in_class]).is_match("{a"));
+    }
 }
