@@ -2808,4 +2808,34 @@ mod tests {
         assert!(*truncated, "the load says it stopped");
         assert_eq!(loads[0], loads[1], "listings in name order and reversed");
     }
+
+    /// The matching budget counts the steps of globs that compile nothing
+    /// as well: after `packages/*`, 2,000 distinct `**/zN`, which match no
+    /// folder and compile no expression, each walk the tree's 782 folders
+    /// until the budget is spent, so `.extra/*` after them is never walked.
+    /// The load keeps the members `packages/*` found, says it stopped, and
+    /// finds the same whatever order the listings give.
+    #[test]
+    fn distinct_entries_that_compile_nothing_stop_at_the_matching_budget() {
+        let mut patterns = vec!["packages/*".to_string()];
+        patterns.extend((0..2_000).map(|index| format!("**/z{index}")));
+        patterns.push(".extra/*".to_string());
+        let loads = compiling_loads(&big_tree(), &patterns, |dir| {
+            if dir == ".extra/x" {
+                return Some("@acme/extra".to_string());
+            }
+            dir.strip_prefix("packages/")
+                .filter(|package| !package.contains('/'))
+                .map(|package| format!("@acme/{package}"))
+        });
+        let (members, truncated, _) = &loads[0];
+        assert!(
+            *truncated,
+            "2,000 entries over 782 folders: {} members",
+            members.len()
+        );
+        assert_eq!(members.len(), 30, "{members:?}");
+        assert!(!members.contains_key("@acme/extra"), "{members:?}");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
 }
