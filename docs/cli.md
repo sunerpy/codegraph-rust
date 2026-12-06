@@ -395,19 +395,19 @@ to, and so is the skill's `SKILL.md` or its `.codegraph-skill.json` marker that
 can't be written or deleted. A file in a folder that is a link leading nowhere
 yet, such as `~/.gemini` linked into a dotfiles repository not cloned yet, is
 reported the same way before anything is made: the note names that link and
-where the file would be, or says that the link can't be followed when the
-system gives up on it. The other agents are still handled, and install,
+where the file would be. The other agents are still handled, and install,
 uninstall, `skill install`, `skill update` and `skill uninstall` then end with
 an error that names the files they could not change and exit 1. For a file that
-is a folder or a link to one, a link loop, or a chain of more links than the
-system follows when it opens a file (40 on Linux), the result depends on the
-kind of file. An instructions or config file is read before it is changed, and
-that read fails: the file is reported `Skipped (left unchanged)` with a note
-that it can't be read, and the command exits 0. The skill's `SKILL.md` or
-`.codegraph-skill.json` marker that install, `skill install` or `skill update`
-writes is reported `Failed (left unchanged)` before anything is made beside it,
-with a note that says it is a folder or that its link can't be followed, and
-the command exits 1.
+is a folder or a link to one, a link loop, a chain of more links than the
+system follows when it opens a file (40 on Linux, 32 on macOS), or a file in a
+folder that is a link the system gives up on in one of these ways, the result
+depends on the kind of file. An instructions or config file is read before it
+is changed, and that read fails: the file is reported `Skipped (left unchanged)`
+with a note that it can't be read, and the command exits 0. The skill's
+`SKILL.md` or `.codegraph-skill.json` marker that install, `skill install` or
+`skill update` writes is reported `Failed (left unchanged)` before anything is
+made beside it, with a note that says it is a folder or that its link, or the
+folder link on the way, can't be followed, and the command exits 1.
 
 A local install, uninstall, skill install, skill uninstall, refresh or
 `skill status` (`--local`, or `codegraph init --target`) neither reads nor
