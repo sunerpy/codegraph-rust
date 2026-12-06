@@ -4207,6 +4207,174 @@ fn a_folder_link_on_the_way_into_a_folder_not_made_yet_is_followed_to_where_it_l
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
+// ===================== A config folder that links into a folder not made yet
+//
+// A file in a folder that is a link into a folder not made yet, as `~/.gemini`
+// is when it links into a dotfiles repository not cloned yet, can't be
+// written: no folder is made where a link points. The write still tried to
+// make the folder, which failed with the system's "File exists", a note that
+// named neither the link nor where it leads. It fails before anything is made
+// now, with the note of a link into a folder that does not exist: it names the
+// link and where the file would be.
+
+#[test]
+fn a_config_folder_that_links_into_a_folder_not_made_yet_fails_with_a_note_naming_the_link() {
+    let mut failures = Vec::new();
+    for location in ["global", "local"] {
+        let fx = Fixture::new(&format!("config-folder-link-not-made-yet-{location}"));
+        // The folder that holds the link as the install names it, and the
+        // folder the link leads into, which holds nothing named `not-yet`.
+        let (at, holder) = if location == "global" {
+            (fx.home.clone(), fx.home.join("dot"))
+        } else {
+            (fx.cwd(), fx.cwd())
+        };
+        fs::create_dir_all(&holder).unwrap();
+        let gemini_dir = at.join(".gemini");
+        make_folder_link(&holder.join("not-yet"), &gemini_dir);
+        let text = fs::read_link(&gemini_dir).unwrap();
+        let leads_to = real_path_as_noted(&holder).join("not-yet");
+        let mut files = vec![native("settings.json"), native("skills/codegraph/SKILL.md")];
+        // In a project, GEMINI.md is beside the folder, not in it.
+        if location == "global" {
+            files.push(native("GEMINI.md"));
+        }
+
+        let output = fx.output(&[
+            "install",
+            "--target=gemini",
+            &format!("--{location}"),
+            "--yes",
+        ]);
+        let out = all_output(&output);
+        let mut found = Vec::new();
+        if output.status.code() != Some(1) {
+            found.push(format!("exit {:?}", output.status.code()));
+        }
+        for file in &files {
+            let path = gemini_dir.join(file);
+            let shown = if location == "global" {
+                fx.shown(&path)
+            } else {
+                path.display().to_string()
+            };
+            if !out.contains(&format!("Gemini CLI: Failed (left unchanged) {shown}\n")) {
+                found.push(format!("no Failed line for {shown}"));
+            }
+            let note = format!(
+                "Gemini CLI: {} is a link to {}, which can't be written (its folder does not exist). CodeGraph writes through a link and never replaces it with a copy: fix the link or make its file writable, then run this again.",
+                gemini_dir.display(),
+                leads_to.join(file).display()
+            );
+            if !out.lines().any(|line| line == note) {
+                found.push(format!("no line {note:?}"));
+            }
+        }
+        let mut made = vec![".gemini".to_string(), "dot".to_string()];
+        if location == "local" {
+            let gemini_md = at.join("GEMINI.md");
+            if !out.contains(&format!("Gemini CLI: Created {}\n", gemini_md.display())) {
+                found.push(format!("no Created line for {}", gemini_md.display()));
+            }
+            made = vec![".gemini".to_string(), "GEMINI.md".to_string()];
+        } else if names_in(&holder) != Vec::<String>::new() {
+            found.push(format!(
+                "{} holds {:?}",
+                holder.display(),
+                names_in(&holder)
+            ));
+        }
+        if names_in(&at) != made {
+            found.push(format!("{} holds {:?}", at.display(), names_in(&at)));
+        }
+        if link_text(&gemini_dir) != Some(text) {
+            found.push(format!("{} is no longer the link", gemini_dir.display()));
+        }
+        if !found.is_empty() {
+            failures.push(format!("{location}: {found:#?}\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+// With no link on the way that leads nowhere, a config folder that is a file,
+// or a link to one, gets the notes it had: its config and instructions files
+// can't be read, and the skill file can't be written.
+#[cfg(unix)]
+#[test]
+fn a_config_folder_that_is_a_file_or_a_link_to_one_keeps_the_notes_it_had() {
+    let mut failures = Vec::new();
+    for location in ["global", "local"] {
+        for shape in ["file", "link to a file"] {
+            let fx = Fixture::new(&format!(
+                "config-folder-not-a-folder-{location}-{}",
+                shape.replace(' ', "-")
+            ));
+            let at = if location == "global" {
+                fx.home.clone()
+            } else {
+                fx.cwd()
+            };
+            let gemini_dir = at.join(".gemini");
+            if shape == "file" {
+                fs::write(&gemini_dir, "not a folder\n").unwrap();
+            } else {
+                let file = at.join("a-file");
+                fs::write(&file, "not a folder\n").unwrap();
+                fx.link(&gemini_dir, &file);
+            }
+            let mut made = names_in(&at);
+
+            let output = fx.output(&[
+                "install",
+                "--target=gemini",
+                &format!("--{location}"),
+                "--yes",
+            ]);
+            let out = all_output(&output);
+            let mut found = Vec::new();
+            if output.status.code() != Some(1) {
+                found.push(format!("exit {:?}", output.status.code()));
+            }
+            let unread = |file: &str| {
+                let path = gemini_dir.join(file);
+                format!(
+                    "Gemini CLI: {} can't be read ({}), so CodeGraph left it unchanged. Fix that, then run this again.",
+                    path.display(),
+                    fs::read(&path).unwrap_err()
+                )
+            };
+            let skill_dir = gemini_dir.join(native("skills/codegraph"));
+            let mut notes = vec![
+                unread("settings.json"),
+                format!(
+                    "Gemini CLI: {} can't be written ({}), so CodeGraph left it unchanged. Fix that, then run this again.",
+                    skill_dir.join("SKILL.md").display(),
+                    fs::create_dir_all(&skill_dir).unwrap_err()
+                ),
+            ];
+            if location == "global" {
+                notes.push(unread("GEMINI.md"));
+            } else {
+                made.push("GEMINI.md".to_string());
+                made.sort();
+            }
+            for note in &notes {
+                if !out.lines().any(|line| line == note) {
+                    found.push(format!("no line {note:?}"));
+                }
+            }
+            if names_in(&at) != made {
+                found.push(format!("{} holds {:?}", at.display(), names_in(&at)));
+            }
+            if !found.is_empty() {
+                failures.push(format!("{location}, {shape}: {found:#?}\n{out}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 // ===================== A rewritten file keeps its permissions ================
 //
 // A write renames a new temporary file onto the file it replaces, and a new

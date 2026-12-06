@@ -5100,6 +5100,66 @@ name = "important-user-tool"
         assert!(!system_gives_up_on(&dir.join("dangling")));
     }
 
+    // A file in a folder that is a link into a folder not made yet can't be
+    // written, as no folder is made where a link points. The write still tried
+    // to make the folder, which failed with the system's "File exists", a note
+    // that named neither the link nor where it leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_on_the_way_that_leads_nowhere_fails_the_write_and_names_it() {
+        let (_scratch, dir) = link_dir();
+        symlink("not-yet", &dir.join(".gemini"));
+        let names_the_link = |file: &str| {
+            format!(
+                "{} is a link to {}, which can't be written (its folder does not exist). CodeGraph writes through a link and never replaces it with a copy: fix the link or make its file writable, then run this again.",
+                dir.join(".gemini").display(),
+                dir.join("not-yet").join(file).display()
+            )
+        };
+        let settings = dir.join(".gemini/settings.json");
+        let error = atomic_write_file(&settings, "{}\n").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.to_string(), names_the_link("settings.json"));
+        assert_eq!(
+            reported(&settings, Err(error)),
+            (FileAction::Failed, Some(names_the_link("settings.json")))
+        );
+        assert_eq!(
+            create_dirs(&dir.join(".gemini/skills/codegraph"))
+                .unwrap_err()
+                .to_string(),
+            names_the_link("skills/codegraph")
+        );
+        // In a project the link leads into, the same, not a file left alone.
+        {
+            let _fence = ProjectWrites::fence(&dir);
+            let error = atomic_write_file(&dir.join(".gemini/GEMINI.md"), "x\n").unwrap_err();
+            assert!(!is_fenced(&error), "{error}");
+            assert_eq!(error.to_string(), names_the_link("GEMINI.md"));
+        }
+
+        // A folder link on the way that the system gives up on, a loop.
+        symlink("loop", &dir.join("loop"));
+        let note = atomic_write_file(&dir.join("loop/AGENTS.md"), "x\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            note.starts_with(&format!(
+                "{} is a link that can't be followed (too many levels of links).",
+                dir.join("loop").display()
+            )),
+            "{note}"
+        );
+
+        // Nothing was made, a temporary file included.
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".gemini", "loop"]);
+    }
+
     #[test]
     fn a_fenced_project_leaves_its_git_metadata_alone_whatever_the_case_of_the_name() {
         let (_scratch, dir) = link_dir();
