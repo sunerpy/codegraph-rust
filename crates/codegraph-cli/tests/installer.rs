@@ -3399,3 +3399,39 @@ fn every_local_target_leaves_each_of_its_files_that_leads_to_a_fifo_unread() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_global_file_that_leads_to_a_socket_is_still_read_as_it_was() {
+    // A global location is not the project's: the file there is read wherever
+    // its links lead, and a socket fails that read at once, as it always has.
+    // The socket's path is kept short for the platform's limit on it.
+    let fx = Fixture::new("global-socket");
+    let folder = RemovedOnDrop(std::env::temp_dir().join(format!(
+        "cg-s-{}-{}",
+        std::process::id(),
+        now_nanos()
+    )));
+    fs::create_dir_all(&folder.0).unwrap();
+    let socket = folder.0.join("s");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let agents_md = fx.home.join(".codex").join("AGENTS.md");
+    let text = fx.link(&agents_md, &socket);
+
+    let (output, killed) = fx.output_within(&["install", "--target=codex", "--global"]);
+    let out = all_output(&output);
+    assert!(!killed && output.status.success(), "{out}");
+    assert!(
+        out.contains(&format!(
+            "Codex CLI: Skipped (left unchanged) {}\n",
+            fx.shown(&agents_md)
+        )),
+        "{out}"
+    );
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} can't be read (", agents_md.display())))
+        .unwrap_or_else(|| panic!("no note that the file can't be read: {out}"));
+    assert!(!note.contains("not a regular file"), "{note}");
+    assert_eq!(link_text(&agents_md), Some(text), "{out}");
+}

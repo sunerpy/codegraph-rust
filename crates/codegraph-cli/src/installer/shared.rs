@@ -4506,6 +4506,91 @@ name = "important-user-tool"
         create_dirs(&project.join(".gitlab")).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fenced_project_reads_only_regular_files_and_says_why() {
+        let (_scratch, dir) = link_dir();
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        // A socket fails a read at once, so each refusal shows without a read
+        // that would block. Its path stays under the platform's limit.
+        let socket = project.join("s");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        symlink("s", &project.join("settings.json"));
+        let value = Value::Bool(true);
+        let mut data = Map::new();
+        data.insert("a".into(), value.clone());
+
+        let fence = ProjectWrites::fence(&project);
+        let left_unread = |result: io::Result<FileAction>, path: &Path, what: &str| {
+            let (action, note) = reported(path, result);
+            let note = note.unwrap_or_default();
+            assert_eq!(action, FileAction::Skipped, "{what}: {note}");
+            assert!(note.contains("not a regular file"), "{what}: {note}");
+        };
+        for path in [socket.clone(), project.join("settings.json")] {
+            let shown = path.display().to_string();
+            match read_text_file(&path) {
+                TextRead::Unreadable(note) => {
+                    assert!(
+                        note.contains("not a regular file") && !note.contains("can't be read"),
+                        "{shown}: {note}"
+                    );
+                }
+                _ => panic!("{shown}: read"),
+            }
+            left_unread(
+                write_json_file(&path, &data).map(|()| FileAction::Created),
+                &path,
+                &format!("{shown}: write_json_file"),
+            );
+            left_unread(
+                upsert_nested_key_jsonc(&path, "mcpServers", "codegraph", &value, None),
+                &path,
+                &format!("{shown}: upsert_nested_key_jsonc"),
+            );
+            left_unread(
+                upsert_three_level_key_jsonc(&path, "mcp", "servers", "codegraph", &value, None),
+                &path,
+                &format!("{shown}: upsert_three_level_key_jsonc"),
+            );
+            left_unread(
+                remove_nested_key_jsonc(&path, "mcpServers", "codegraph"),
+                &path,
+                &format!("{shown}: remove_nested_key_jsonc"),
+            );
+            left_unread(
+                remove_three_level_key_jsonc(&path, "mcp", "servers", "codegraph"),
+                &path,
+                &format!("{shown}: remove_three_level_key_jsonc"),
+            );
+        }
+        // A folder is left to the read, which fails at once.
+        fs::create_dir_all(project.join("docs")).unwrap();
+        symlink("docs", &project.join("AGENTS.md"));
+        match read_text_file(&project.join("AGENTS.md")) {
+            TextRead::Unreadable(note) => {
+                assert!(
+                    note.contains("can't be read") && !note.contains("not a regular file"),
+                    "{note}"
+                );
+            }
+            _ => panic!("read the folder"),
+        }
+        // Outside a local install the socket is read, and fails the read.
+        drop(fence);
+        match read_text_file(&socket) {
+            TextRead::Unreadable(note) => {
+                assert!(
+                    note.contains("can't be read") && !note.contains("not a regular file"),
+                    "{note}"
+                );
+            }
+            _ => panic!("read the socket"),
+        }
+        assert!(socket.exists());
+    }
+
     #[test]
     fn the_fence_is_lifted_when_dropped_and_only_on_its_own_thread() {
         let (_scratch, dir) = link_dir();
