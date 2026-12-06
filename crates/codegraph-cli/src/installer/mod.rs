@@ -160,6 +160,7 @@ fn run_install_with_ctx(ctx: InstallContext, args: InstallArgs) -> Result<()> {
         if target.supports_skills(location) {
             let skill_result = target.install_skill(&ctx, location, false);
             report_write_result(target.display_name(), &ctx, &skill_result);
+            failed.extend(failed_files(target.display_name(), &skill_result));
         }
     }
 
@@ -501,13 +502,20 @@ fn uninstall_targets(
             } else {
                 UninstallStatus::Removed
             };
+            // The skill's notes say why a skill file was left in place; a
+            // target without skills only notes that it has none.
+            let skill_notes = if skill_result.files.iter().any(|f| f.action.left_alone()) {
+                skill_result.notes
+            } else {
+                Vec::new()
+            };
             UninstallReport {
                 display_name: target.display_name(),
                 status,
                 removed_paths,
                 skipped_paths,
                 failed_paths,
-                notes: result.notes,
+                notes: result.notes.into_iter().chain(skill_notes).collect(),
             }
         })
         .collect()
@@ -551,6 +559,9 @@ pub fn run_skill_install(args: SkillArgs) -> Result<()> {
     let _fence = project_fence(&ctx, location);
 
     let mut names: Vec<&str> = Vec::new();
+    // Files a write to went wrong, with their agents: the others are still
+    // installed, and the command exits non-zero at the end.
+    let mut failed: Vec<(&'static str, PathBuf)> = Vec::new();
     for target in &targets {
         if !target.supports_skills(location) {
             println!(
@@ -569,6 +580,7 @@ pub fn run_skill_install(args: SkillArgs) -> Result<()> {
             names.push(target.display_name());
         }
         report_write_result(target.display_name(), &ctx, &result);
+        failed.extend(failed_files(target.display_name(), &result));
     }
 
     if !names.is_empty() {
@@ -579,7 +591,7 @@ pub fn run_skill_install(args: SkillArgs) -> Result<()> {
             names.join(", ")
         );
     }
-    Ok(())
+    failed_writes(&ctx, &failed)
 }
 
 /// `codegraph skill update`: preview the version transition + line counts, then
@@ -656,6 +668,7 @@ pub fn run_skill_update(args: SkillArgs) -> Result<()> {
             skill_changed_names.push(target.display_name());
         }
         report_write_result(target.display_name(), &ctx, &result);
+        failed.extend(failed_files(target.display_name(), &result));
 
         if let Some((file, note)) = target.refresh_managed_instructions(&ctx, location) {
             if matches!(file.action, FileAction::Created | FileAction::Updated) {
@@ -765,7 +778,9 @@ fn managed_instructions_preview_line(
 // AGENTS/CLAUDE/GEMINI block still needs a safe refresh.
 
 /// `codegraph skill uninstall`. Removes the installed skill from each resolved
-/// target; an absent skill is reported as "not configured" (success exit).
+/// target; an absent skill is reported as "not configured" (success exit). A
+/// skill file left in place is named with its note, and one that could not be
+/// deleted makes the command exit non-zero once every target was handled.
 pub fn run_skill_uninstall(args: SkillArgs) -> Result<()> {
     let _ = args.yes;
     let ctx = context_from_env()?;
@@ -777,6 +792,9 @@ pub fn run_skill_uninstall(args: SkillArgs) -> Result<()> {
     let _fence = project_fence(&ctx, location);
 
     let mut removed_names: Vec<&str> = Vec::new();
+    // Agents with skill files the uninstall left in place, and those files.
+    let mut left_unchanged: Vec<(&str, Vec<PathBuf>)> = Vec::new();
+    let mut failed: Vec<(&'static str, PathBuf)> = Vec::new();
     for target in &targets {
         if !target.supports_skills(location) {
             println!(
@@ -793,33 +811,80 @@ pub fn run_skill_uninstall(args: SkillArgs) -> Result<()> {
             .filter(|f| f.action == FileAction::Removed)
             .map(|f| &f.path)
             .collect();
-        if removed.is_empty() {
+        let left: Vec<&types::FileWrite> = result
+            .files
+            .iter()
+            .filter(|f| f.action.left_alone())
+            .collect();
+        if removed.is_empty() && left.is_empty() {
             println!(
                 "{}: not configured — nothing to remove",
                 target.display_name()
             );
-        } else {
-            for path in removed {
-                println!("{}: removed {}", target.display_name(), tildify(&ctx, path));
-            }
+            continue;
+        }
+        for path in &removed {
+            println!("{}: removed {}", target.display_name(), tildify(&ctx, path));
+        }
+        if !removed.is_empty() {
             removed_names.push(target.display_name());
         }
+        // A skill file a local uninstall leaves because it is outside the
+        // project, or one that could not be deleted, stays; its note follows.
+        for file in &left {
+            println!(
+                "{}: {} {}",
+                target.display_name(),
+                file.action.verb(),
+                tildify(&ctx, &file.path)
+            );
+        }
+        for note in &result.notes {
+            println!("{}: {note}", target.display_name());
+        }
+        if !left.is_empty() {
+            left_unchanged.push((
+                target.display_name(),
+                left.iter().map(|f| f.path.clone()).collect(),
+            ));
+        }
+        failed.extend(failed_files(target.display_name(), &result));
     }
 
-    if removed_names.is_empty() {
-        println!(
-            "\nThe CodeGraph skill was not installed in any {} agent — nothing to remove.",
-            location.as_str()
-        );
-    } else {
+    if !removed_names.is_empty() {
         println!(
             "\nRemoved the CodeGraph skill from {} agent{}: {}.",
             removed_names.len(),
             if removed_names.len() > 1 { "s" } else { "" },
             removed_names.join(", ")
         );
+    } else if left_unchanged.is_empty() {
+        println!(
+            "\nThe CodeGraph skill was not installed in any {} agent — nothing to remove.",
+            location.as_str()
+        );
     }
-    Ok(())
+    if !left_unchanged.is_empty() {
+        println!("\n{}", skill_left_unchanged_line(&ctx, &left_unchanged));
+    }
+    failed_writes(&ctx, &failed)
+}
+
+/// The line that names each agent with skill files `skill uninstall` left in
+/// place, and those files.
+fn skill_left_unchanged_line(
+    ctx: &InstallContext,
+    left_unchanged: &[(&str, Vec<PathBuf>)],
+) -> String {
+    let (agents, files) = agents_with_files(ctx, left_unchanged);
+    let (left, fix) = if files == 1 {
+        ("that file was", "it")
+    } else {
+        ("those files were", "them")
+    };
+    format!(
+        "The CodeGraph skill may still be in {agents}: {left} left unchanged. Fix {fix}, then run this again."
+    )
 }
 
 /// `codegraph skill status`. Prints one line per target: "up to date" /

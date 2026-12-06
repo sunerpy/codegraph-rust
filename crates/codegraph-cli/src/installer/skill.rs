@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::shared::{atomic_write_file, delete_empty_dir, delete_file};
+use super::shared::{atomic_write_file, delete_empty_dir, delete_file, reported};
 use super::types::{FileAction, FileWrite, WriteResult};
 
 /// The canonical CodeGraph skill, embedded at compile time.
@@ -225,9 +225,10 @@ pub fn read_installed(skill_parent_dir: &Path) -> (Option<String>, Option<SkillM
 /// - `Update`/fresh/force → atomically writes SKILL.md + a refreshed sidecar;
 ///   `FileAction::Created` (was absent) or `FileAction::Updated` (existed).
 ///
-/// On an I/O failure the returned [`WriteResult`] carries a `Skipped` action +
-/// an explanatory note (the caller's report loop surfaces it) rather than
-/// panicking.
+/// A write that goes wrong is reported like any other file's
+/// ([`reported`]): `Failed`, with the note that says why, or `Skipped`, with
+/// its note, for a file a local install leaves alone because it is outside
+/// the project. The caller's report loop prints the note.
 pub fn write_skill_to_dir(skill_parent_dir: &Path, force: bool) -> WriteResult {
     let skill_path = skill_file(skill_parent_dir);
     let sidecar_path = sidecar_file(skill_parent_dir);
@@ -253,33 +254,37 @@ pub fn write_skill_to_dir(skill_parent_dir: &Path, force: bool) -> WriteResult {
         },
         SkillUpdateDecision::Update => {
             let marker = SkillMarker::for_embedded();
-            if let Err(err) = atomic_write_file(&skill_path, SKILL_MD) {
-                return WriteResult {
-                    files: vec![FileWrite {
-                        path: skill_path,
-                        action: FileAction::Skipped,
-                    }],
-                    notes: vec![format!("failed to write skill: {err}")],
-                };
-            }
-            if let Err(err) = atomic_write_file(&sidecar_path, &marker.to_pretty_json()) {
-                return WriteResult {
-                    files: vec![FileWrite {
-                        path: skill_path,
-                        action: if existed {
-                            FileAction::Updated
-                        } else {
-                            FileAction::Created
-                        },
-                    }],
-                    notes: vec![format!("wrote skill but failed to write marker: {err}")],
-                };
-            }
             let action = if existed {
                 FileAction::Updated
             } else {
                 FileAction::Created
             };
+            if let Err(error) = atomic_write_file(&skill_path, SKILL_MD) {
+                let (action, note) = reported(&skill_path, Err(error));
+                return WriteResult {
+                    files: vec![FileWrite {
+                        path: skill_path,
+                        action,
+                    }],
+                    notes: note.into_iter().collect(),
+                };
+            }
+            if let Err(error) = atomic_write_file(&sidecar_path, &marker.to_pretty_json()) {
+                let (marker_action, note) = reported(&sidecar_path, Err(error));
+                return WriteResult {
+                    files: vec![
+                        FileWrite {
+                            path: skill_path,
+                            action,
+                        },
+                        FileWrite {
+                            path: sidecar_path,
+                            action: marker_action,
+                        },
+                    ],
+                    notes: note.into_iter().collect(),
+                };
+            }
             WriteResult {
                 files: vec![
                     FileWrite {
@@ -301,24 +306,28 @@ pub fn write_skill_to_dir(skill_parent_dir: &Path, force: bool) -> WriteResult {
 ///
 /// Removes SKILL.md + the sidecar, then removes the now-empty `codegraph/`
 /// directory. Reports `FileAction::Removed` for each file actually removed, or
-/// a single `FileAction::NotFound` entry when nothing was installed.
+/// a single `FileAction::NotFound` entry when nothing was installed. A file
+/// left in place is reported like any other ([`reported`]): `Skipped`, with
+/// its note, when a local uninstall leaves it because it is outside the
+/// project, and `Failed`, with the note that says why, when it can't be
+/// deleted.
 pub fn uninstall_from_dir(skill_parent_dir: &Path) -> WriteResult {
     let dir = skill_dir(skill_parent_dir);
     let skill_path = skill_file(skill_parent_dir);
     let sidecar_path = sidecar_file(skill_parent_dir);
 
     let mut files = Vec::new();
-    if skill_path.exists() && delete_file(&skill_path).is_ok() {
+    let mut notes = Vec::new();
+    for path in [&skill_path, &sidecar_path] {
+        if !path.exists() {
+            continue;
+        }
+        let (action, note) = reported(path, delete_file(path).map(|()| FileAction::Removed));
         files.push(FileWrite {
-            path: skill_path.clone(),
-            action: FileAction::Removed,
+            path: path.clone(),
+            action,
         });
-    }
-    if sidecar_path.exists() && delete_file(&sidecar_path).is_ok() {
-        files.push(FileWrite {
-            path: sidecar_path,
-            action: FileAction::Removed,
-        });
+        notes.extend(note);
     }
 
     if files.is_empty() {
@@ -333,11 +342,10 @@ pub fn uninstall_from_dir(skill_parent_dir: &Path) -> WriteResult {
 
     // Best-effort removal of the now-empty skill dir; ignore failures (e.g. the
     // user dropped extra files in there).
-    let _ = delete_empty_dir(&dir);
-    WriteResult {
-        files,
-        notes: Vec::new(),
+    if files.iter().any(|file| file.action == FileAction::Removed) {
+        let _ = delete_empty_dir(&dir);
     }
+    WriteResult { files, notes }
 }
 
 /// Report installed-skill status with marker version provenance.
