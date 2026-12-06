@@ -3208,8 +3208,9 @@ impl Fixture {
     }
 }
 
-/// `out` reports `file` as `Skipped (left unchanged)` by `name`, with a note
-/// that it leads through a link to something that says `why`.
+/// `out` reports `file` as `Skipped (left unchanged)` by `name`, or by any
+/// agent when `name` is empty, with a note that it leads through a link to
+/// something that says `why`.
 #[cfg(unix)]
 fn left_unread(out: &str, name: &str, file: &Path, why: &str, failures: &mut Vec<String>) {
     if !out.contains(&format!(
@@ -3331,5 +3332,70 @@ fn a_project_file_that_links_to_dev_zero_is_left_unread_and_unchanged() {
         assert!(failures.is_empty(), "{args:?}: {failures:#?}\n{out}");
         assert!(!out.contains("can't be read"), "{args:?}: {out}");
         assert_eq!(link_text(&agents_md), Some(text.clone()), "{out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn every_local_target_leaves_each_of_its_files_that_leads_to_a_fifo_unread() {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let fx = Fixture::new("fifo-every-target");
+    let fifo = fx.project.join("pipe");
+    make_fifo(&fifo);
+    // The files each target's local install writes, and the rules file an
+    // older release gave Cursor, which install and uninstall clean up.
+    let mut files = vec![
+        fx.project
+            .join(".cursor")
+            .join("rules")
+            .join("codegraph.mdc"),
+    ];
+    let mut ids = Vec::new();
+    for &(id, locations) in LINKED_TARGETS {
+        if !locations.contains(&"local") {
+            continue;
+        }
+        ids.push(id);
+        for (relative, _) in installed_files(id, "local") {
+            let file = fx.root.join(relative);
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    for file in &files {
+        fx.link(file, &fifo);
+    }
+    let cwd = fx.cwd();
+    let shown = |file: &Path| cwd.join(file.strip_prefix(&fx.project).unwrap());
+    let targets = format!("--target={}", ids.join(","));
+
+    // Detecting the agents (`skill install` and `skill update` without a
+    // target) reads their files too.
+    for args in [
+        &["install", &targets, "--local", "--yes"][..],
+        &["skill", "install", "--local"],
+        &["skill", "update", "--local"],
+        &["uninstall", "--local"],
+    ] {
+        let (output, killed) = fx.output_within(args);
+        let out = all_output(&output);
+        assert!(
+            !killed,
+            "{args:?}: still running after {READ_LIMIT:?}, reading a FIFO: {out}"
+        );
+        assert!(output.status.success(), "{args:?}: {out}");
+        assert!(
+            fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
+            "{args:?}: {out}"
+        );
+        if args[0] == "install" {
+            let mut failures = Vec::new();
+            for file in &files {
+                left_unread(&out, "", &shown(file), "not a regular file", &mut failures);
+            }
+            assert!(failures.is_empty(), "{failures:#?}\n{out}");
+        }
     }
 }
