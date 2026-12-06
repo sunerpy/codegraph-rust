@@ -15986,18 +15986,19 @@ pub fn typescript_workspace_member_directory_appears() -> Case {
 }
 
 /// Upstream #3351's layout (`workspace-outside-project.test.ts`) in a sync:
-/// `src/main.ts` imports `pad` from `left-pad2`, the project's own
-/// `src/util.ts` declares an unrelated `pad`, a member named `left-pad2`
-/// sits under `packages/`, and another folder of that name sits beside the
-/// project root, outside it.
+/// `src/main.ts` imports `pad` from `left-pad2`, which the root manifest
+/// declares as a registry dependency, the project's own `src/util.ts`
+/// declares an unrelated `pad`, a member named `left-pad2` sits under
+/// `packages/`, and another folder of that name sits beside the project
+/// root, outside it.
 const WS_LEFT_PAD_MANIFEST: &str = "{\"name\":\"left-pad2\",\"main\":\"index.ts\"}\n";
 const WS_PAD: &str = "export function pad(s: string) { return s; }\n";
 const WS_RUN: &str =
     "import { pad } from 'left-pad2';\nexport function run() { return pad('x'); }\n";
 /// The root manifest naming the member inside the project.
-const WS_INSIDE_ROOT: &str = "{\"name\":\"app\",\"workspaces\":[\"packages/*\"]}\n";
+const WS_INSIDE_ROOT: &str = "{\"name\":\"app\",\"workspaces\":[\"packages/*\"],\"dependencies\":{\"left-pad2\":\"^1.0.0\"}}\n";
 /// The root manifest naming the folder beside the project root.
-const WS_OUTSIDE_ROOT: &str = "{\"name\":\"app\",\"workspaces\":[\"../sibling\"]}\n";
+const WS_OUTSIDE_ROOT: &str = "{\"name\":\"app\",\"workspaces\":[\"../sibling\"],\"dependencies\":{\"left-pad2\":\"^1.0.0\"}}\n";
 /// The call through the import, into the member.
 const WS_RUN_CALLS_MEMBER: (&str, &str, &str) = (
     "function run",
