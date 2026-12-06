@@ -14,10 +14,11 @@
 //! wildcard never matches a dot folder, `node_modules` or `bower_components`,
 //! a `**` no `test` or `tests` either, and a folder the glob names literally
 //! is always entered. What a negated glob (`!**/example`) matches is no
-//! member. One load reads each entry once and lists each folder once, its
-//! globs together at most 10,000 folders (KEEP-RUST: upstream gives each
-//! glob 10,000), none more than eight levels below its glob's literal
-//! prefix.
+//! member. One load reads each entry once, lists each folder once and reads
+//! each folder's manifest once, its globs together at most 10,000 folders
+//! (KEEP-RUST: upstream gives each glob 10,000), none more than eight levels
+//! below its glob's literal prefix, and matching folder names at most
+//! 200,000 times (KEEP-RUST: upstream has no such bound).
 //!
 //! A member is a folder of the project (upstream `d2facd72`, #3351): an entry
 //! is read with `\` as `/` and normalized lexically (`./packages/*` is
@@ -43,7 +44,7 @@
 //! project lexically.
 
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -240,8 +241,8 @@ fn distinct_entries(patterns: &[String]) -> Vec<Entry> {
 
 /// The members `patterns` name, by package name (`loadWorkspacePackages`,
 /// upstream `8ed02020`): each glob's member folders in walk order, `name_of`
-/// giving a folder's package name, and the first folder to declare a name
-/// keeping it. What a negated glob (`!examples/with-nx`, pnpm's
+/// giving a folder's package name, once a load for each folder, and the
+/// first folder to declare a name keeping it. What a negated glob (`!examples/with-nx`, pnpm's
 /// `!**/example`) matches is no member, wherever the glob is listed; a
 /// negation reads nothing.
 fn members_of_globs<L: FnMut(&str) -> Vec<String>>(
@@ -258,15 +259,27 @@ fn members_of_globs<L: FnMut(&str) -> Vec<String>>(
         })
         .collect();
     let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+    // Each folder's package name, once a load: a negated glob leaves it
+    // out, or its manifest names it.
+    let mut decided: HashMap<String, Option<String>> = HashMap::new();
     for entry in &entries {
         let Entry::Glob(normalized) = entry else {
             continue;
         };
         for dir in expand_in(walk, normalized) {
-            if excluded.iter().any(|glob| glob_matches(glob, &dir)) {
-                continue;
-            }
-            if let Some(pkg_name) = name_of(&dir) {
+            let name = match decided.get(&dir) {
+                Some(name) => name.clone(),
+                None => {
+                    let name = if excluded.iter().any(|glob| glob_matches(glob, &dir)) {
+                        None
+                    } else {
+                        name_of(&dir)
+                    };
+                    decided.insert(dir.clone(), name.clone());
+                    name
+                }
+            };
+            if let Some(pkg_name) = name {
                 // First declaration wins (workspace-packages.ts:54).
                 by_name.entry(pkg_name).or_insert(dir);
             }
@@ -603,6 +616,13 @@ const GLOBSTAR_MAX_DEPTH: usize = 8;
 /// How many distinct folders one load's glob walks list at most, together
 /// (upstream `GLOB_DIR_BUDGET`, which is each glob's).
 pub const GLOB_DIR_BUDGET: usize = 10_000;
+/// How many matching steps one load's glob walks take at most, together
+/// (KEEP-RUST: upstream has no such bound): a step is one glob matching one
+/// folder's name. Each glob walks the folders it reaches whatever another
+/// glob walked, so distinct entries over the same folders cost entries
+/// times folders; the bound leaves room for twenty globs that each match
+/// every one of the [`GLOB_DIR_BUDGET`] folders a load may list.
+pub const GLOB_STEP_BUDGET: usize = 200_000;
 
 /// Whether a wildcard skips the folder `name` while a glob walks: a dot
 /// folder or one of [`GLOB_SKIP_DIRS`].
@@ -618,8 +638,10 @@ enum SegmentKind {
     /// `**`: any number of folders, none included.
     Globstar,
     /// `*`, `?` or `{a,b}` within one name: a name the expression matches,
-    /// none when it does not compile.
-    Wildcard(Option<regex::Regex>),
+    /// none when it does not compile. The expression is compiled the first
+    /// time a name is matched against the segment, so a glob that matches
+    /// no name compiles none.
+    Wildcard(OnceCell<Option<regex::Regex>>),
 }
 
 /// One folder segment of a workspace glob (upstream `GlobSegment`).
@@ -647,7 +669,7 @@ fn compile_glob(pattern: &str) -> Vec<GlobSegment> {
             let kind = if text == "**" {
                 SegmentKind::Globstar
             } else if text.contains(['*', '?', '{']) {
-                SegmentKind::Wildcard(segment_regex(text))
+                SegmentKind::Wildcard(OnceCell::new())
             } else {
                 SegmentKind::Literal
             };
@@ -730,7 +752,12 @@ fn glob_step(
                 }
             }
             SegmentKind::Wildcard(regex) => {
-                if !hidden && regex.as_ref().is_some_and(|regex| regex.is_match(name)) {
+                if !hidden
+                    && regex
+                        .get_or_init(|| segment_regex(&segment.text))
+                        .as_ref()
+                        .is_some_and(|regex| regex.is_match(name))
+                {
                     next.insert(state + 1);
                 }
             }
@@ -812,7 +839,8 @@ fn list_folder(project_root: &str, relative: &str) -> Vec<String> {
 /// [`GLOB_DIR_BUDGET`] distinct folders are queued for listing across the
 /// load's globs, the first in the order the globs walk them. Only a folder
 /// a walk goes on to list is queued, as upstream counts only the folders
-/// it reads.
+/// it reads. The load's walks together take at most [`GLOB_STEP_BUDGET`]
+/// matching steps.
 struct GlobWalk<L> {
     /// The names of the folders in a folder, by project path (`""` the
     /// root), in any order.
@@ -821,7 +849,9 @@ struct GlobWalk<L> {
     listed: HashMap<String, Vec<String>>,
     /// Each folder queued for listing so far.
     admitted: HashSet<String>,
-    /// Whether the budget left a folder unqueued.
+    /// The matching steps the load's walks took ([`GLOB_STEP_BUDGET`]).
+    steps: usize,
+    /// Whether a budget left a folder unqueued or a name unmatched.
     truncated: bool,
 }
 
@@ -831,8 +861,21 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
             lister,
             listed: HashMap::new(),
             admitted: HashSet::new(),
+            steps: 0,
             truncated: false,
         }
+    }
+
+    /// Whether the load's walks may take one more matching step, which it
+    /// then takes: once [`GLOB_STEP_BUDGET`] are taken, every walk stops
+    /// where it is.
+    fn step(&mut self) -> bool {
+        if self.steps < GLOB_STEP_BUDGET {
+            self.steps += 1;
+            return true;
+        }
+        self.truncated = true;
+        false
     }
 
     /// Whether `relative` may be listed: it is queued already, or the
@@ -875,6 +918,8 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
 /// [`GLOBSTAR_MAX_DEPTH`] levels below the prefix, and none past `walk`'s
 /// budget; each folder it lists is a workspace input. A folder the last
 /// level matches is a member or nothing, and takes no place in the budget.
+/// It stops where it is once the load's walks have taken
+/// [`GLOB_STEP_BUDGET`] steps, keeping the members it found.
 fn expand_in<L: FnMut(&str) -> Vec<String>>(
     walk: &mut GlobWalk<L>,
     normalized: &str,
@@ -913,6 +958,9 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
         let mut next = Vec::new();
         for (relative, states) in level {
             for name in walk.names(&relative).to_vec() {
+                if !walk.step() {
+                    return out;
+                }
                 let advanced = glob_step(&glob, &states, &name, true);
                 if advanced.is_empty() {
                     continue;

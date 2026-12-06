@@ -353,9 +353,10 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             // Once a load: the resolver's own loads have no logger.
             if workspace.truncated {
                 tracing::warn!(
-                    budget = codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET,
-                    "the workspace globs stopped at their folder budget: a member below a \
-                     folder they left unlisted is not found"
+                    folders = codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET,
+                    steps = codegraph_resolve::workspace_packages::GLOB_STEP_BUDGET,
+                    "the workspace globs stopped at their budget of folders listed or names \
+                     matched: a member past it is not found"
                 );
             }
             let trigger = || Some(TRIGGER.to_string());
