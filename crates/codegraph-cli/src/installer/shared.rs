@@ -614,7 +614,8 @@ fn write_target(path: &Path) -> io::Result<WriteTarget> {
 
 /// Write `content` to `path` through a temporary file in the same folder,
 /// so the rename never crosses volumes, creating the folder first when
-/// `create_folder` is set.
+/// `create_folder` is set. The file keeps its permissions
+/// ([`keep_permissions`]).
 fn write_then_rename(path: &Path, content: &str, create_folder: bool) -> io::Result<()> {
     if create_folder
         && let Some(dir) = path.parent()
@@ -623,7 +624,7 @@ fn write_then_rename(path: &Path, content: &str, create_folder: bool) -> io::Res
         fs::create_dir_all(dir)?;
     }
     let (tmp, mut file) = create_temp_beside(path)?;
-    let written = file.write_all(content.as_bytes());
+    let written = keep_permissions(path, &file).and_then(|()| file.write_all(content.as_bytes()));
     drop(file);
     match written.and_then(|()| fs::rename(&tmp, path)) {
         Ok(()) => Ok(()),
@@ -632,6 +633,29 @@ fn write_then_rename(path: &Path, content: &str, create_folder: bool) -> io::Res
             Err(error)
         }
     }
+}
+
+/// On Unix, give `file`, the temporary file a write renames onto `path`, the
+/// permission bits `path` has, before anything is written to it. A new file
+/// gets the default permissions, so the rename left a `0600` config readable
+/// by others (`0644` under a `022` umask). A file not made yet gets the
+/// defaults, as before.
+#[cfg(unix)]
+fn keep_permissions(path: &Path, file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    match fs::metadata(path) {
+        Ok(meta) => file.set_permissions(fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o7777,
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Elsewhere the system decides the permissions of the file a write replaces.
+#[cfg(not(unix))]
+fn keep_permissions(_path: &Path, _file: &fs::File) -> io::Result<()> {
+    Ok(())
 }
 
 /// Create the temporary file a write renames onto `path`:
