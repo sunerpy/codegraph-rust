@@ -147,3 +147,34 @@ fn a_constructor_is_named_before_its_parameters_and_by_its_own_type() {
         .collect();
     assert_eq!(methods, ["Box::of", "_BoxImpl::named"]);
 }
+
+/// A named constructor called through a type with type arguments
+/// (`Box<Report>.named()`, `p.Box<Report>.named()`) references its type
+/// arguments, never the class it names or its import prefix: the call links
+/// the class, as a `new` or `const` call does. A `new` called through type
+/// arguments (`Box<Report>.new()`) references its class as well, as its
+/// tear-off is read.
+#[test]
+fn a_constructor_called_through_type_arguments_references_only_what_they_name() {
+    let source = "import 'box.dart' as p;\n\nvoid f() {\n  Box<Report>.named();\n  p.Box<Report>.named();\n  Box<Report>.new();\n}\n";
+    let result = extract_source("lib/use.dart", source, Some(Language::Dart));
+    let mut references: Vec<(i64, String)> = result
+        .unresolved_references
+        .iter()
+        .filter(|r| r.reference_kind == EdgeKind::References)
+        .map(|r| (r.line, r.reference_name.clone()))
+        .collect();
+    references.sort();
+    let at = |line: i64, name: &str| (line, name.to_string());
+    assert_eq!(
+        references,
+        [
+            at(4, "Report"),
+            at(5, "Report"),
+            at(6, "Box"),
+            at(6, "Report"),
+        ],
+        "{:#?}",
+        result.unresolved_references
+    );
+}
