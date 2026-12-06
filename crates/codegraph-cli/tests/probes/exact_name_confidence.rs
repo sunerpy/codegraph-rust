@@ -384,6 +384,33 @@ fn a_lone_survivor_of_the_scope_filters_scores_as_a_lone_candidate() {
     );
 }
 
+/// The decline takes only a survivor the scope filters cut out of several
+/// candidates: a candidate alone from the start scores 0.5 in another
+/// language family, as upstream's lone candidate does, though the
+/// reference's language has no code family. A GDScript `extends Node`
+/// reaches the one `Node` of the project, a Rust struct.
+#[test]
+fn a_candidate_alone_from_the_start_scores_0_5_in_another_language() {
+    let project = Project::new()
+        .file("project.godot", "[application]\nconfig/name=\"x\"\n")
+        .file(
+            "scripts/effect_manager.gd",
+            "extends Node\n\nfunc start():\n\tpass\n",
+        )
+        .file(
+            "crate/src/types.rs",
+            "pub struct Node {\n    pub id: u32,\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        edges_to(graph, "file:scripts/effect_manager.gd", "extends", "Node"),
+        ["struct Node @crate/src/types.rs:1 exact-match 0.5"],
+        "{}",
+        graph.report()
+    );
+}
+
 /// An Objective-C C call `GoFunc(1)` beside a Go function and a Go method of
 /// the name: C call syntax is no message, so the scope filters leave the
 /// function. `export` is the function's file.
