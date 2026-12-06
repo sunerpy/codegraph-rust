@@ -1302,6 +1302,26 @@ to match.
   with a custom `ignore_dirs` list in `.codegraph/config.toml`
   ([`godot.md`](../godot.md); `codegraph-core/src/config.rs`).
 
+### Ranking
+
+- **Deprioritize rule limits (OD-C82).** colby keeps every non-blank
+  `deprioritize` string in `codegraph.json` and compiles them all with
+  node-ignore (`extractPatternList`, `src/project-config.ts:284-300`;
+  `currentMatcher`, `src/index.ts:263-271`; at `461a5d87`). The port skips a
+  rule longer than 4,096 bytes once normalized, and keeps at most 1,024 rules
+  and 65,536 bytes of rules in one load, `codegraph.json` and `config.toml`
+  together: the rule that would pass either limit is skipped with every rule
+  after it, under one warning (`MAX_RULE_LEN`, `MAX_RULES` and
+  `MAX_RULES_LEN`, `deprioritize.rs`; the
+  [CLI reference](../cli.md#ranking-only-path-de-prioritization)). The port
+  compiles each rule with globset as up to three globs, each a set of its own,
+  for every `codegraph search` and MCP tool call, and without the limits the
+  memory of one load grew with the rules: a rule a few MiB long took GBs,
+  65,536 rules of `*` nearly 2 GB, and under a memory limit the process
+  aborted. The limits bound only the memory compiling the rules takes: each
+  glob that globset matches with a regex also fills a lazy DFA cache of its
+  own while ranking, of up to 10 MiB, which no limit bounds.
+
 ### Path order, not index order
 
 Where a walk is capped or the first declaration wins, colby reads same-named

@@ -345,18 +345,21 @@ bytes once normalized is skipped whole, and the rule that would take the rules
 kept past 1,024 rules or 65,536 bytes in total is skipped with every rule after
 it. It is on the branch and unreleased.
 
-Upstream cannot fail this way (`461a5d87`; read, not run), so this adds no
-difference. `extractPatternList` (`src/project-config.ts:284-300`) keeps the
-non-blank strings; `currentMatcher` (`src/index.ts:263-271`) compiles them with
+Upstream cannot fail this way (`461a5d87`; read, not run).
+`extractPatternList` (`src/project-config.ts:284-300`) keeps the non-blank
+strings; `currentMatcher` (`src/index.ts:263-271`) compiles them with
 node-ignore 7.0.14 (`package-lock.json:2159-2160`) as gitignore lines, where `{`
 is a literal character (node-ignore `index.js:461-462`); and compiling and
 matching sit in a try/catch (`src/index.ts:280-299`, "Ranking must never take
-the search down with it.") that ranks every path as usual for that request. The
-rule syntax itself differs: Rust has read the rules as globset globs since #255
+the search down with it.") that ranks every path as usual for that request.
+Upstream limits neither the length nor the number of the rules, so the three
+limits are Rust's own: a rule past them is skipped here and applied upstream.
+KNOWN_DIFFS records them as KEEP-RUST, with their reason. The rule syntax
+itself differs: Rust has read the rules as globset globs since #255
 (`036330cf`), where braces and classes are syntax, so the same text can be a
 literal line upstream and an alternation here. That difference is older than
 this fix and stays open between recording it as KEEP-RUST and porting the
-gitignore syntax; KNOWN_DIFFS is unchanged.
+gitignore syntax; KNOWN_DIFFS does not list it.
 
 The graph is unchanged, so there is no extraction-version bump and no golden
 change; rules that compiled before match the same paths, but for those the

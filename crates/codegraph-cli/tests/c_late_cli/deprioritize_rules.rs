@@ -1,6 +1,6 @@
 //! A deprioritize rule in the project's `config.toml` that globset cannot
 //! compile, whose braces nest so deep that globset would overflow the stack
-//! building it, or so long that matching it would take memory without bound,
+//! building it, or so long that compiling it would take memory without bound,
 //! is ignored with a warning, and `codegraph search`, which loads the rules on
 //! every run, still answers.
 //!

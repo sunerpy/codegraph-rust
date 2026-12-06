@@ -32,16 +32,16 @@ const MAX_BRACE_DEPTH: usize = 200;
 /// How long a rule may be, in bytes once normalized, for it to be handed to
 /// globset. A longer rule is skipped whole, with the warning a rule that does
 /// not parse gets, before its braces are counted. This and [`MAX_RULES_LEN`]
-/// bound the memory that grows with the length of the rules. Each glob of a
-/// rule is compiled into a set of its own, and a set matches a literal path
-/// followed by `/**`, or `**/` followed by a literal path with a `/` in it,
-/// with an Aho-Corasick automaton of the literal. For a set of one glob that
-/// automaton is a DFA with a state per byte of the literal and, in every
-/// state, a transition of four bytes for each class of bytes the literal tells
-/// apart, rounded up to a power of two: up to 1 KiB per byte of a literal of
-/// varied characters, with no limit of its own. A rule a few MiB long took GBs
-/// to load; one of this length takes at most about 4 MiB. The regex of a glob
-/// grows with its length as well, by less.
+/// bound the memory compiling the rules takes that grows with their length.
+/// Each glob of a rule is compiled into a set of its own, and a set matches a
+/// literal path followed by `/**`, or `**/` followed by a literal path with a
+/// `/` in it, with an Aho-Corasick automaton of the literal. For a set of one
+/// glob that automaton is a DFA with a state per byte of the literal and, in
+/// every state, a transition of four bytes for each class of bytes the literal
+/// tells apart, rounded up to a power of two: up to 1 KiB per byte of a
+/// literal of varied characters, with no limit of its own. A rule a few MiB
+/// long took GBs to load; one of this length takes at most about 4 MiB. The
+/// regex of a glob grows with its length as well, by less.
 const MAX_RULE_LEN: usize = 4096;
 
 /// How long, in bytes once normalized, the rules one load keeps may be in
@@ -50,17 +50,24 @@ const MAX_RULE_LEN: usize = 4096;
 /// after it, with one warning for them all, so what a load keeps depends only
 /// on the order of its rules. The rules are loaded again for every `codegraph
 /// search` and every MCP tool call. A rule builds at most one Aho-Corasick
-/// automaton, so one load holds at most about 64 MiB of them; rules of `?`
-/// and `*` that fill this took up to about 40 MiB of regexes.
+/// automaton, so one load holds at most about 64 MiB of them. Of the rules of
+/// `?` and `*` measured that fill this, 1,024 rules of 64 `*` took the most
+/// to compile, about 70 MiB.
 const MAX_RULES_LEN: usize = 65_536;
 
 /// How many rules one load keeps. Once that many are kept, the next rule
 /// within the length limit is skipped, and so is every rule after it, with
 /// one warning for them all, as for [`MAX_RULES_LEN`]. This bounds the memory
-/// that grows with the number of rules rather than their length: each glob
-/// compiled into a regex takes about 10 KB however short it is, and a rule
-/// stands for up to three globs. 65,536 rules of `*`, within both length
-/// limits, took nearly 2 GB to load; 1,024 take about 30 MiB of regexes.
+/// compiling the rules takes that grows with their number rather than their
+/// length: each glob compiled into a regex takes about 10 KB however short it
+/// is, and a rule stands for up to three globs. 65,536 rules of `*`, within
+/// both length limits, took nearly 2 GB to load; 1,024 take about 30 MiB of
+/// regexes.
+///
+/// The three limits bound only the memory compiling the rules takes, not
+/// what ranking with them takes: each glob globset matches with a regex has
+/// a lazy DFA cache of its own, which globset lets grow to 10 MiB and which
+/// fills as the glob matches the paths ranked.
 const MAX_RULES: usize = 1024;
 
 /// How many characters of a rule too long to keep its warning quotes.
