@@ -430,4 +430,126 @@ mod tests {
         assert_eq!(brace_depth("{[{"), 2);
         assert_eq!(brace_depth("}}{a}"), 1);
     }
+
+    /// `count` different rules of 4,096 bytes each.
+    fn rules_of_4096_bytes(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|n| format!("{n:02}/{}", "x".repeat(4093)))
+            .collect()
+    }
+
+    /// A rule longer than 4,096 bytes is skipped whole, and the rules around
+    /// it still apply. Rules of 4,096 bytes apply until they reach 65,536
+    /// bytes in total: the rule that would take them past that is skipped,
+    /// and so is every rule after it.
+    #[test]
+    fn a_rule_too_long_is_skipped_and_the_rest_apply() {
+        let too_long = format!("a/{}", "x".repeat(4095));
+        let around = matcher(&["vendor/**", &too_long, "!vendor/keep/**"]);
+        assert!(around.is_match("vendor/sdk/a.rs"));
+        assert!(!around.is_match("vendor/keep/a.rs"));
+        assert!(
+            !around.is_match(&format!("{too_long}/f.rs")),
+            "a rule of 4,097 bytes is skipped"
+        );
+
+        let longest = format!("a/{}", "x".repeat(4094));
+        assert!(matcher(&[&longest]).is_match(&format!("{longest}/f.rs")));
+
+        let rules = rules_of_4096_bytes(17);
+        let mut patterns: Vec<&str> = rules.iter().map(String::as_str).collect();
+        patterns.push("vendor/**");
+        let full = matcher(&patterns);
+        for (n, rule) in rules[..16].iter().enumerate() {
+            assert!(
+                full.is_match(&format!("{rule}/f.rs")),
+                "rule {n}: sixteen rules of 4,096 bytes all apply"
+            );
+        }
+        assert!(
+            !full.is_match(&format!("{}/f.rs", rules[16])),
+            "the seventeenth rule of 4,096 bytes is skipped"
+        );
+        assert!(
+            !full.is_match("vendor/sdk/a.rs"),
+            "a rule after the seventeenth is skipped too"
+        );
+    }
+
+    /// The events `body` logs at WARN or above, one formatted line each.
+    fn logged_warnings<T>(body: impl FnOnce() -> T) -> (T, Vec<String>) {
+        #[derive(Clone, Default)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let value = tracing::subscriber::with_default(subscriber, body);
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        (value, text.lines().map(str::to_owned).collect())
+    }
+
+    /// A rule left out for its length is logged with its length and the
+    /// first 80 characters of its text, before its braces are counted. The
+    /// rules left out once the rules reach 65,536 bytes in total are logged
+    /// once, with how many they are.
+    #[test]
+    fn rules_left_out_for_their_length_are_logged() {
+        // 4,097 bytes, and braces nested 201 deep.
+        let long_and_deep = format!(
+            "{}{}a{}",
+            "é".repeat(1847),
+            "{".repeat(201),
+            "}".repeat(201)
+        );
+        let (kept, warnings) = logged_warnings(|| matcher(&[&long_and_deep]));
+        assert!(kept.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        let warning = &warnings[0];
+        assert!(
+            warning.contains("rule longer than 4096 bytes (4097 bytes)"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("codegraph_core::deprioritize")
+                && warning.contains("ignoring invalid deprioritize glob"),
+            "{warning}"
+        );
+        let quoted = format!("{}…", "é".repeat(80));
+        assert!(
+            warning.contains(&quoted),
+            "the warning quotes the first 80 characters: {warning}"
+        );
+        assert!(!warning.contains(&"é".repeat(81)), "and no more: {warning}");
+
+        let rules = rules_of_4096_bytes(17);
+        let mut patterns: Vec<&str> = rules.iter().map(String::as_str).collect();
+        patterns.push("vendor/**");
+        let (_, warnings) = logged_warnings(|| matcher(&patterns));
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        let warning = &warnings[0];
+        assert!(
+            warning.contains(
+                "deprioritize rules longer than 65536 bytes in total; 2 more rules skipped"
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("codegraph_core::deprioritize")
+                && warning.contains("ignoring invalid deprioritize glob"),
+            "{warning}"
+        );
+    }
 }

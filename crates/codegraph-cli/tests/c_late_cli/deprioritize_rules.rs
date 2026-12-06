@@ -1,7 +1,8 @@
 //! A deprioritize rule in the project's `config.toml` that globset cannot
-//! compile, or whose braces nest so deep that globset would overflow the
-//! stack building it, is ignored with a warning, and `codegraph search`, which
-//! loads the rules on every run, still answers.
+//! compile, whose braces nest so deep that globset would overflow the stack
+//! building it, or so long that matching it would take memory without bound,
+//! is ignored with a warning, and `codegraph search`, which loads the rules on
+//! every run, still answers.
 //!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own,
 //! no daemon, no watcher and none of the switches a developer's shell may set
@@ -20,6 +21,9 @@ static NEXT_FIXTURE: AtomicU32 = AtomicU32::new(0);
 /// What the log says for each glob or rule it leaves out.
 const IGNORED: &str = "ignoring invalid deprioritize glob";
 
+/// What that line adds for a rule left out for its length.
+const TOO_LONG: &str = "rule longer than 4096 bytes";
+
 /// Braces nested 90 deep that hold two elements and a comma on every level:
 /// the glob parses, and its regex nests too deeply to compile.
 fn uncompilable_rule() -> String {
@@ -32,6 +36,13 @@ fn uncompilable_rule() -> String {
 /// test build, which ends the process.
 fn deeply_nested_rule() -> String {
     format!("{}a{}", "{a,".repeat(30_000), "}".repeat(30_000))
+}
+
+/// A literal path of 5,000 two-byte characters, 10,002 bytes. globset matches
+/// a literal path and what is under it with an automaton whose size grows
+/// with the literal's length and the number of different bytes in it.
+fn long_rule() -> String {
+    format!("a/{}", "é".repeat(5_000))
 }
 
 /// The mini fixture's source, indexed, in a scratch directory of its own whose
@@ -109,9 +120,9 @@ impl Fixture {
     }
 
     /// `search add` ends well, lists `add` from `src/math.ts` and logs that
-    /// it left the rule out.
+    /// it left the rule out, on a line that also says `why` when given.
     #[track_caller]
-    fn assert_search_answers(&self) {
+    fn assert_search_answers(&self, why: Option<&str>) {
         let search = self.run(&["search", "add", "-p", &self.project]);
         assert!(search.status.success(), "search: {}", describe(&search));
         let stdout = String::from_utf8_lossy(&search.stdout);
@@ -121,6 +132,15 @@ impl Fixture {
             describe(&search)
         );
         let stderr = String::from_utf8_lossy(&search.stderr);
+        if let Some(why) = why {
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line.contains(IGNORED) && line.contains(why)),
+                "search logs {IGNORED:?} with {why:?}: {}",
+                describe(&search)
+            );
+        }
         assert!(stderr.contains(IGNORED), "search: {}", describe(&search));
     }
 }
@@ -163,10 +183,15 @@ fn describe(output: &Output) -> String {
 
 #[test]
 fn a_rule_globset_cannot_compile_is_ignored_with_a_warning() {
-    Fixture::with_rule(&uncompilable_rule()).assert_search_answers();
+    Fixture::with_rule(&uncompilable_rule()).assert_search_answers(None);
 }
 
 #[test]
 fn a_rule_too_deeply_nested_for_globset_to_build_is_ignored_with_a_warning() {
-    Fixture::with_rule(&deeply_nested_rule()).assert_search_answers();
+    Fixture::with_rule(&deeply_nested_rule()).assert_search_answers(None);
+}
+
+#[test]
+fn a_rule_too_long_to_match_in_bounded_memory_is_ignored_with_a_warning() {
+    Fixture::with_rule(&long_rule()).assert_search_answers(Some(TOO_LONG));
 }
