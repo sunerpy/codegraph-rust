@@ -526,7 +526,9 @@ mod tests {
     /// A rule longer than 4,096 bytes is skipped whole, and the rules around
     /// it still apply. Rules of 4,096 bytes apply until they reach 65,536
     /// bytes in total: the rule that would take them past that is skipped,
-    /// and so is every rule after it.
+    /// and so is every rule after it. A rule's length is that of its text
+    /// once normalized, without the `!` of a negation, and only the rules
+    /// kept count toward the total.
     #[test]
     fn a_rule_too_long_is_skipped_and_the_rest_apply() {
         let too_long = format!("a/{}", "x".repeat(4095));
@@ -558,6 +560,36 @@ mod tests {
         assert!(
             !full.is_match("vendor/sdk/a.rs"),
             "a rule after the seventeenth is skipped too"
+        );
+
+        // 4,097 bytes as written, 4,096 after its `!`.
+        let negated = format!("vendor/{}", "x".repeat(4089));
+        let cleared = matcher(&["vendor/**", &format!("!{negated}")]);
+        assert!(cleared.is_match("vendor/sdk/a.rs"));
+        assert!(
+            !cleared.is_match(&format!("{negated}/f.rs")),
+            "a negation of 4,096 bytes after its `!` applies"
+        );
+
+        // A rule too long, one nested too deep and one globset cannot
+        // compile are skipped and take nothing of the total.
+        let skipped = [
+            format!("a/{}", "x".repeat(4998)),
+            format!("{}a{}", "{".repeat(201), "}".repeat(201)),
+            format!("{}a{}", "{a,b".repeat(90), "}".repeat(90)),
+        ];
+        let rules = rules_of_4096_bytes(16);
+        let patterns: Vec<&str> = skipped.iter().chain(&rules).map(String::as_str).collect();
+        let (after_skipped, warnings) = logged_warnings(|| matcher(&patterns));
+        for (n, rule) in rules.iter().enumerate() {
+            assert!(
+                after_skipped.is_match(&format!("{rule}/f.rs")),
+                "rule {n}: sixteen rules of 4,096 bytes after three skipped rules all apply"
+            );
+        }
+        assert!(
+            !warnings.iter().any(|warning| warning.contains("in total")),
+            "the skipped rules take nothing of the total: {warnings:#?}"
         );
     }
 
@@ -635,6 +667,58 @@ mod tests {
             warning.contains("codegraph_core::deprioritize")
                 && warning.contains("ignoring invalid deprioritize glob"),
             "{warning}"
+        );
+    }
+
+    /// A load keeps at most 1,024 rules. The rule that would be the 1,025th
+    /// kept is skipped, and so is every rule after it, with one warning for
+    /// them all that says how many they are.
+    #[test]
+    fn rules_past_the_count_limit_are_skipped() {
+        let rules: Vec<String> = (0..1025).map(|n| format!("d{n}/**")).collect();
+        let patterns: Vec<&str> = rules.iter().map(String::as_str).collect();
+        let applies =
+            |matcher: &DeprioritizeMatcher, n: usize| matcher.is_match(&format!("d{n}/f.rs"));
+
+        let (kept, warnings) = logged_warnings(|| matcher(&patterns[..1024]));
+        assert!(warnings.is_empty(), "{warnings:#?}");
+        for n in 0..1024 {
+            assert!(applies(&kept, n), "rule {n}: 1,024 rules all apply");
+        }
+
+        let (past, warnings) = logged_warnings(|| matcher(&patterns));
+        for n in 0..1024 {
+            assert!(applies(&past, n), "rule {n}: the first 1,024 rules apply");
+        }
+        assert!(
+            !applies(&past, 1024),
+            "the 1,025th rule is skipped, with a warning: {warnings:#?}"
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        let warning = &warnings[0];
+        assert!(
+            warning.contains("more than 1024 deprioritize rules; 1 more rules skipped"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("codegraph_core::deprioritize")
+                && warning.contains("ignoring invalid deprioritize glob"),
+            "{warning}"
+        );
+
+        // The rules after the 1,025th are skipped too, and counted.
+        let mut longer = patterns.clone();
+        longer.push("!d0/**");
+        let (after, warnings) = logged_warnings(|| matcher(&longer));
+        assert!(
+            applies(&after, 0),
+            "a rule after the 1,025th is skipped too"
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(
+            warnings[0].contains("more than 1024 deprioritize rules; 2 more rules skipped"),
+            "{}",
+            warnings[0]
         );
     }
 }
