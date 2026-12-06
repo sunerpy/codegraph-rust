@@ -1742,6 +1742,105 @@ mod tests {
         }
     }
 
+    /// Of two members that declare one name, the one `a/**` finds keeps it
+    /// over the exact entry `b/core`. Then 10,000 folders come into `a`,
+    /// before `a/x` in name order, and the walk stops at its folder budget
+    /// before it lists `a/x`, so `b/core` takes the name. No file the row
+    /// compares moved: each member's manifest is also read, with the same
+    /// digest, by the readers of the module below it, and the new folders
+    /// are triggers. The member map alone moves the kind, for a CLI sync
+    /// and for a watcher's sync handed a new folder.
+    #[test]
+    fn the_member_map_alone_moves_the_js_kind_when_the_budget_hands_a_name_to_another_member() {
+        let tree = WalkTree::new("walk-member-map");
+        let root = tree.root();
+        tree.write(
+            "pnpm-workspace.yaml",
+            "packages:\n  - 'a/**'\n  - 'b/core'\n",
+        );
+        for dir in ["a/x/core", "b/core"] {
+            tree.write(
+                &format!("{dir}/package.json"),
+                "{\"name\":\"@acme/core\"}\n",
+            );
+            tree.write(&format!("{dir}/index.ts"), "export const core = 1;\n");
+        }
+        let store = Store::open(&tree.base.join("index.db")).unwrap();
+        for dir in ["a/x/core", "b/core"] {
+            store
+                .upsert_file(&typescript_row(&format!("{dir}/index.ts")))
+                .unwrap();
+        }
+        write_index_rows(&store, &root, &[]).unwrap();
+        let before = read_row(&store, ControlKind::Js).unwrap().expect("the row");
+        for index in 0..codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET {
+            std::fs::create_dir_all(root.join(format!("a/f{index:05}"))).unwrap();
+        }
+        let full = check(&store, &root, true, false, &[], &[]).unwrap();
+        let watched = check(&store, &root, false, false, &["a/f00000".to_string()], &[]).unwrap();
+        drop(store);
+        let members =
+            codegraph_resolve::workspace_packages::load_workspace_packages(&root.to_string_lossy())
+                .map(|packages| packages.by_name);
+        assert_eq!(
+            members,
+            Some(BTreeMap::from([(
+                "@acme/core".to_string(),
+                "b/core".to_string()
+            )]))
+        );
+        for (sync, checked) in [("a CLI sync", &full), ("a watcher's sync", &watched)] {
+            assert!(
+                checked.changed.contains(&ControlKind::Js),
+                "{sync} keeps the JavaScript-family files' resolution while another member \
+                 takes the name"
+            );
+        }
+        let files = |row: &Digests| -> Vec<(String, Option<String>)> {
+            compared(row)
+                .filter(|(key, _)| *key != WORKSPACE_MEMBERS_KEY)
+                .map(|(key, digest)| (key.clone(), digest.clone()))
+                .collect()
+        };
+        let after = &full.rows[&ControlKind::Js];
+        assert_eq!(files(&before), files(after), "the files the row compares");
+        assert_ne!(
+            before.get(WORKSPACE_MEMBERS_KEY),
+            after.get(WORKSPACE_MEMBERS_KEY)
+        );
+    }
+
+    /// A manifest the walk probes in a folder that names no member keeps
+    /// the digest another reader of the kind gives it, whichever writes the
+    /// key first: the alias reader, which reads it here as a config's
+    /// `extends` before the workspace loader reads it, and the manifest
+    /// reader of the indexed module below it, after.
+    #[test]
+    fn a_manifest_that_names_no_member_keeps_the_digest_another_reader_gives_it() {
+        let tree = WalkTree::new("walk-other-readers");
+        let root = tree.root();
+        let config = "packages/p0/lib/package.json";
+        let marker = "packages/p0/src/package.json";
+        tree.write(config, "{\"compilerOptions\":{}}\n");
+        tree.write(marker, "{\"type\":\"module\"}\n");
+        tree.write(
+            "tsconfig.json",
+            "{\"extends\":\"./packages/p0/lib/package.json\"}\n",
+        );
+        let digests = digests_of(
+            ControlKind::Js,
+            &root,
+            &[typescript_row("packages/p0/src/a/d/f0.ts")],
+        );
+        assert_eq!(
+            [config, marker].map(|key| digests.get(key).cloned()),
+            [
+                Some(Some(hash_content("{\"compilerOptions\":{}}\n"))),
+                Some(Some(hash_content("{\"type\":\"module\"}\n"))),
+            ]
+        );
+    }
+
     /// The JS row holds the member map's digest and a member's own manifest
     /// by its digest, and a trigger for each folder a glob's walk lists and
     /// each manifest the loader finds no file at. The member
