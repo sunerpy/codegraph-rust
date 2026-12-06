@@ -629,4 +629,35 @@ mod tests {
             ]
         );
     }
+
+    /// A Kotlin slice whose last node runs onto the newline the parser reads
+    /// after it (see `crate::engine::parser_input`) is classified within its
+    /// own bytes: a string or a block comment left open at its end, and an
+    /// empty slice, whose root node is that newline alone.
+    #[test]
+    fn a_kotlin_slice_whose_last_node_runs_onto_the_appended_newline_stays_within_it() {
+        let cases: [(&str, &[(usize, usize, &str)]); 3] = [
+            (
+                "val s = \"abc",
+                &[
+                    (0, 3, "keyword"),
+                    (4, 5, "ident"),
+                    (6, 7, "other"),
+                    (8, 9, "other"),
+                    (9, 12, "string"),
+                ],
+            ),
+            ("/* unterminated", &[(0, 15, "other")]),
+            ("", &[]),
+        ];
+        for (source, expected) in cases {
+            let result = tokenize_source(source, Language::Kotlin).expect("grammar");
+            let spans: Vec<(usize, usize, &str)> = result
+                .spans
+                .iter()
+                .map(|span| (span.start, span.end, span.class.name()))
+                .collect();
+            assert_eq!(spans, expected, "{source:?}");
+        }
+    }
 }

@@ -16349,4 +16349,39 @@ impl Greet for Bits { fn greet(&self) -> String { "bits".to_string() } }
             );
         }
     }
+
+    /// `node_text` cuts a node of a padded parse at the end of the text it
+    /// is given. `val s = "abc` reaches the parser with a newline appended
+    /// (`crate::engine::parser_input`); the root, the ERROR around the
+    /// declaration and the string's content end on that newline, one byte
+    /// past the text.
+    #[test]
+    fn node_text_cuts_a_node_ending_on_the_appended_newline_at_the_text() {
+        let source = "val s = \"abc";
+        let spec = crate::lang::spec_for_language(Language::Kotlin).expect("kotlin");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&spec.tree_sitter_language_for_source(source))
+            .expect("grammar");
+        let padded = crate::engine::parser_input(source, Language::Kotlin);
+        let tree = parser.parse(padded.as_ref(), None).expect("tree");
+        let mut past = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.end_byte() > source.len() {
+                past.push((node.kind(), super::node_text(node, source)));
+            }
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+        }
+        assert_eq!(
+            past,
+            [
+                ("source_file", source.to_string()),
+                ("ERROR", source.to_string()),
+                ("string_content", "abc".to_string()),
+            ]
+        );
+    }
 }

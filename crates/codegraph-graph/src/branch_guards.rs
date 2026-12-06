@@ -2779,4 +2779,30 @@ int main(int argc, char **argv) {
         assert_eq!(guard.line, 2);
         assert_eq!(guard.branch, "2:4");
     }
+
+    /// `text_of` cuts a node of a padded parse at the end of the source it
+    /// is given. `val s = "abc` reaches the parser with a newline appended
+    /// (`parser_input`); the root, the ERROR around the declaration and the
+    /// string's content end on that newline, one byte past the source.
+    #[test]
+    fn text_of_cuts_a_node_ending_on_the_appended_newline_at_the_source() {
+        let source = "val s = \"abc";
+        let tree = parse(source, Language::Kotlin).expect("tree");
+        let mut past = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.end_byte() > source.len() {
+                past.push((node.kind(), text_of(node, source)));
+            }
+            stack.extend(children(node).into_iter().rev());
+        }
+        assert_eq!(
+            past,
+            [
+                ("source_file", source),
+                ("ERROR", source),
+                ("string_content", "abc"),
+            ]
+        );
+    }
 }
