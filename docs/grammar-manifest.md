@@ -111,7 +111,11 @@ classifications:
 - `.metal`, `.cu`, and `.cuh` use the C++ grammar with dialect-specific preparse;
 - `.kt` and `.kts` pass a preparse that rewrites syntax newer than
   `tree-sitter-kotlin-ng` (`when` guards, multi-dollar strings) to same-length
-  equivalents; revisit it when the grammar learns them;
+  equivalents; revisit it when the grammar learns them; a Kotlin text that does
+  not end in a newline (a file, the source a branch-guard label reads, a viewer
+  code-block slice) is parsed with one newline appended, which only the parser
+  reads, because the grammar's 1.1.0 scanner does not return on a trailing `@`
+  or annotation; node positions and text still come from the original;
 - a JavaScript or JSX file whose leading comments carry Flow's `@flow` pragma
   (not `@noflow`) is TSX, parsed with the TSX grammar after the TypeScript
   spec's preparse blanks Flow-only syntax in `.js`, `.jsx`, `.mjs` and `.cjs`
