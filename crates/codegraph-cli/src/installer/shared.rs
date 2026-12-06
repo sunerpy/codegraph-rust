@@ -4961,6 +4961,75 @@ name = "important-user-tool"
         assert!(!dir.join("not-yet").exists());
     }
 
+    /// In `dir`, make `<name>1` a chain of `links` links whose every text is
+    /// a path through the folder link `c`, to `c-real`: `<name>1` leads to
+    /// `c/<name>2`, `c-real/<name>2` to `c/<name>3`, and the last one to
+    /// `end`. Opening `<name>1`, Linux also follows `c` on the way to each
+    /// link after the first, `2 × links - 1` links in all.
+    #[cfg(target_os = "linux")]
+    fn chain_through_a_folder_link(dir: &Path, name: &str, links: usize, end: &Path) -> PathBuf {
+        if !is_link(&dir.join("c")) {
+            fs::create_dir_all(dir.join("c-real")).unwrap();
+            symlink("c-real", &dir.join("c"));
+        }
+        let hop = |n: usize| dir.join("c").join(format!("{name}{n}"));
+        symlink(hop(2), &dir.join(format!("{name}1")));
+        for n in 2..links {
+            symlink(hop(n + 1), &dir.join("c-real").join(format!("{name}{n}")));
+        }
+        symlink(end, &dir.join("c-real").join(format!("{name}{links}")));
+        dir.join(format!("{name}1"))
+    }
+
+    // Linux counts every link it follows to open a file, those in each link's
+    // own path too. Followed link by link, a chain whose links all lead
+    // through a folder link counted half the links Linux follows.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chain_whose_links_lead_through_a_folder_link_counts_it_on_every_hop() {
+        let (_scratch, dir) = link_dir();
+        fs::create_dir_all(dir.join("files")).unwrap();
+        // 39 links in all, to a file not made yet in a folder that is there.
+        let followed = chain_through_a_folder_link(&dir, "a", 20, &dir.join("files/a.md"));
+        assert_eq!(link_target(&followed).unwrap(), dir.join("files/a.md"));
+        // 41, one more than Linux follows, though the chain itself has 21.
+        let too_many = chain_through_a_folder_link(&dir, "b", 21, &dir.join("files/b.md"));
+        let (error, target) = link_target(&too_many).unwrap_err();
+        assert_eq!(error.to_string(), "too many levels of links");
+        assert_eq!(target, None);
+        let note = atomic_write_file(&too_many, "x\n").unwrap_err().to_string();
+        assert!(
+            note.starts_with(&format!(
+                "{} is a link that can't be followed (too many levels of links).",
+                too_many.display()
+            )),
+            "{note}"
+        );
+        assert!(!dir.join("files/b.md").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn where_a_folder_chain_through_a_folder_link_leads_counts_it_on_every_hop() {
+        let (_scratch, dir) = link_dir();
+        // Folder links into a folder not made yet, every one through `c`:
+        // where a file in them would be is worked out only within the links
+        // Linux follows to reach it, 39 and then 41.
+        let within = chain_through_a_folder_link(&dir, "m", 20, &dir.join("not-yet"));
+        assert_eq!(
+            resolved_as_far_as_it_goes(&within.join("settings.json"), 0).unwrap(),
+            dir.join("not-yet/settings.json")
+        );
+        let beyond = chain_through_a_folder_link(&dir, "n", 21, &dir.join("not-yet"));
+        assert_eq!(
+            resolved_as_far_as_it_goes(&beyond.join("settings.json"), 0)
+                .unwrap_err()
+                .to_string(),
+            "too many levels of links"
+        );
+        assert!(!dir.join("not-yet").exists());
+    }
+
     #[test]
     fn a_fenced_project_leaves_its_git_metadata_alone_whatever_the_case_of_the_name() {
         let (_scratch, dir) = link_dir();

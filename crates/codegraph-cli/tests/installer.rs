@@ -3802,6 +3802,196 @@ fn a_chain_of_more_links_than_the_system_follows_or_a_loop_is_left_unread() {
     }
 }
 
+// Linux counts every link it follows to open a file, those in each link's own
+// path too. A chain whose links all lead through a folder link was counted by
+// its own links only, half as many: the skill was written to the file at the
+// end of the chain, which the agent can't open through it, and in a project
+// such a chain was left alone as leading out of the project, where the system
+// never gets.
+
+/// Make `first` a chain of `links` links whose every text is a path through
+/// the folder link `<folder>/c`, to `<folder>/c-real`: `first` leads to
+/// `c/link2`, `c-real/link2` to `c/link3`, and the last one to `end`. Opening
+/// `first`, the system follows `2 × links - 1` links. Each link, `c`
+/// included, with its text.
+#[cfg(target_os = "linux")]
+fn chain_through_a_folder_link(
+    fx: &Fixture,
+    first: &Path,
+    folder: &Path,
+    links: usize,
+    end: &Path,
+) -> Vec<(PathBuf, PathBuf)> {
+    let real = folder.join("c-real");
+    fs::create_dir_all(&real).unwrap();
+    let c = folder.join("c");
+    make_folder_link(&real, &c);
+    let mut made = vec![(c.clone(), fs::read_link(&c).unwrap())];
+    let mut link = first.to_path_buf();
+    for hop in 2..=links {
+        let text = fx.link(&link, &c.join(format!("link{hop}")));
+        made.push((link, text));
+        link = real.join(format!("link{hop}"));
+    }
+    let text = fx.link(&link, end);
+    made.push((link, text));
+    made
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_skill_chain_through_a_folder_link_on_every_hop_counts_it_as_the_system_does() {
+    let mut failures = Vec::new();
+    // 41 links in all, one more than Linux follows, and then 39.
+    for links in [21, 20] {
+        let fx = Fixture::new(&format!("skill-chain-through-a-folder-link-{links}"));
+        // Real paths, so that no link of the temporary folder adds to the count.
+        let root = fs::canonicalize(&fx.root).unwrap();
+        let home = root.join("home");
+        let skill = home.join(native(".claude/skills/codegraph/SKILL.md"));
+        let end = root.join(native("dot/files/SKILL.md"));
+        fs::create_dir_all(end.parent().unwrap()).unwrap();
+        let made = chain_through_a_folder_link(&fx, &skill, &root.join("dot"), links, &end);
+
+        let output = fx
+            .command(&["skill", "install", "--target=claude"])
+            .env("HOME", &home)
+            .output()
+            .expect("run codegraph");
+        let out = all_output(&output);
+        let mut found = Vec::new();
+        if links == 21 {
+            if output.status.code() != Some(1) {
+                found.push(format!("exit {:?}", output.status.code()));
+            }
+            if !out.contains(
+                "Claude Code: Failed (left unchanged) ~/.claude/skills/codegraph/SKILL.md\n",
+            ) {
+                found.push("no Failed line for SKILL.md".to_string());
+            }
+            if !out.contains(&format!(
+                "{} is a link that can't be followed (too many levels of links).",
+                skill.display()
+            )) {
+                found.push("no note that the link can't be followed".to_string());
+            }
+            if end.exists() {
+                found.push(format!("{} was written", end.display()));
+            }
+        } else {
+            if !output.status.success() {
+                found.push(format!("exit {:?}", output.status.code()));
+            }
+            if !out.contains("Claude Code: Created ~/.claude/skills/codegraph/SKILL.md\n") {
+                found.push("no Created line for SKILL.md".to_string());
+            }
+            // The system opens the skill through the chain.
+            let written = fs::read(&end).ok();
+            if written.as_ref().is_none_or(Vec::is_empty) || fs::read(&skill).ok() != written {
+                found.push(format!(
+                    "{} does not read as what was written",
+                    skill.display()
+                ));
+            }
+        }
+        for (link, text) in &made {
+            if link_text(link).as_ref() != Some(text) {
+                found.push(format!("{} is no longer the link", link.display()));
+            }
+        }
+        if !found.is_empty() {
+            failures.push(format!("{links} links: {found:#?}\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_project_chain_through_a_folder_link_on_every_hop_counts_it_as_the_system_does() {
+    let mut failures = Vec::new();
+    // The chain ends through `sub`, a folder link to a folder not made yet
+    // out of the project: 42 links in all, and then exactly as many as Linux
+    // follows, 40.
+    for links in [21, 20] {
+        let fx = Fixture::new(&format!("project-chain-through-a-folder-link-{links}"));
+        // Real paths, as the project's are where the install runs.
+        let root = fs::canonicalize(&fx.root).unwrap();
+        let project = root.join("project");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let sub = project.join("sub");
+        make_folder_link(&outside.join("not-yet"), &sub);
+        let skill = project.join(native(".agents/skills/codegraph/SKILL.md"));
+        let mut made = chain_through_a_folder_link(
+            &fx,
+            &skill,
+            &project.join("chain"),
+            links,
+            &sub.join("SKILL.md"),
+        );
+        made.push((sub.clone(), fs::read_link(&sub).unwrap()));
+
+        let output = fx.output(&["install", "--target=codex", "--local", "--yes"]);
+        let out = all_output(&output);
+        let mut found = Vec::new();
+        let leads_out = format!("{} leads through a link to ", skill.display());
+        if links == 21 {
+            if output.status.code() != Some(1) {
+                found.push(format!("exit {:?}", output.status.code()));
+            }
+            if !out.contains(&format!(
+                "Codex CLI: Failed (left unchanged) {}\n",
+                skill.display()
+            )) {
+                found.push("no Failed line for SKILL.md".to_string());
+            }
+            if !out.contains(&format!(
+                "{} is a link that can't be followed (too many levels of links).",
+                skill.display()
+            )) {
+                found.push("no note that the link can't be followed".to_string());
+            }
+            if out.contains(&leads_out) {
+                found.push("a note says where the chain leads".to_string());
+            }
+        } else {
+            if !output.status.success() {
+                found.push(format!("exit {:?}", output.status.code()));
+            }
+            if !out.contains(&format!(
+                "Codex CLI: Skipped (left unchanged) {}\n",
+                skill.display()
+            )) {
+                found.push("no Skipped line for SKILL.md".to_string());
+            }
+            let note = out.lines().find(|line| line.contains(&leads_out));
+            let end = outside.join(native("not-yet/SKILL.md"));
+            if !note.is_some_and(|note| {
+                note.contains(&end.display().to_string()) && note.contains("outside the project")
+            }) {
+                found.push(format!("note {note:?}"));
+            }
+        }
+        if names_in(&outside) != Vec::<String>::new() {
+            found.push(format!(
+                "{} holds {:?}",
+                outside.display(),
+                names_in(&outside)
+            ));
+        }
+        for (link, text) in &made {
+            if link_text(link).as_ref() != Some(text) {
+                found.push(format!("{} is no longer the link", link.display()));
+            }
+        }
+        if !found.is_empty() {
+            failures.push(format!("{links} links: {found:#?}\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 // ===================== A project link into a folder not made yet =============
 //
 // A link in the project to a file or folder in a folder not made yet leads
