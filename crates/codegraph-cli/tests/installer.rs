@@ -3656,3 +3656,115 @@ fn a_chain_of_more_links_than_the_system_follows_or_a_loop_is_left_unread() {
         }
     }
 }
+
+// ===================== A project link into a folder not made yet =============
+//
+// A link in the project to a file or folder in a folder not made yet leads
+// nowhere a write can reach. It was reported `Failed (left unchanged)` with a
+// note to fix the link, and the install exited 1, also when the link leads
+// out of the project or into its git metadata, where a project's agent files
+// are never written. Where it would lead now decides first: followed from
+// link to link, with what is not there yet joined on by name, it is outside
+// the project or in git metadata, so the file is left alone like any other
+// there, `Skipped (left unchanged)` with a note, and the install exits 0.
+
+#[test]
+fn a_project_link_into_a_folder_not_made_yet_outside_the_project_is_left_alone() {
+    if !file_links_work(
+        "a_project_link_into_a_folder_not_made_yet_outside_the_project_is_left_alone",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("link-local-folder-not-made-yet");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    // Nothing is at `outside/not-yet`.
+    let agents_md = fx.project.join("AGENTS.md");
+    let agents_text = fx.link(&agents_md, &outside.join("not-yet").join("AGENTS.md"));
+    let gemini_dir = fx.project.join(".gemini");
+    make_folder_link(&outside.join("not-yet").join("gemini"), &gemini_dir);
+    let gemini_text = fs::read_link(&gemini_dir).unwrap();
+
+    let output = fx.output(&["install", "--target=codex,gemini", "--local", "--yes"]);
+    let out = all_output(&output);
+    let mut failures = Vec::new();
+    if !output.status.success() {
+        failures.push(format!("exit {:?}", output.status.code()));
+    }
+    if out.contains("fix the link") {
+        failures.push("a note asks to fix the link".to_string());
+    }
+    for (name, file, leads_to) in [
+        (
+            "Codex CLI",
+            fx.cwd().join("AGENTS.md"),
+            native("outside/not-yet/AGENTS.md"),
+        ),
+        (
+            "Gemini CLI",
+            fx.cwd().join(".gemini").join("settings.json"),
+            native("outside/not-yet/gemini/settings.json"),
+        ),
+    ] {
+        if !out.contains(&format!(
+            "{name}: Skipped (left unchanged) {}\n",
+            file.display()
+        )) {
+            failures.push(format!("no Skipped line for {}", file.display()));
+        }
+        let note = out
+            .lines()
+            .find(|line| line.contains(&format!("{} leads through a link to ", file.display())));
+        if !note.is_some_and(|note| {
+            note.contains(&leads_to.display().to_string()) && note.contains("outside the project")
+        }) {
+            failures.push(format!("{}: note {note:?}", file.display()));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}\n{out}");
+    assert_eq!(names_in(&outside), Vec::<String>::new(), "{out}");
+    assert_eq!(link_text(&agents_md), Some(agents_text), "{out}");
+    assert_eq!(link_text(&gemini_dir), Some(gemini_text), "{out}");
+}
+
+#[test]
+fn a_project_link_into_a_folder_not_made_yet_in_git_metadata_is_left_alone() {
+    if !file_links_work("a_project_link_into_a_folder_not_made_yet_in_git_metadata_is_left_alone") {
+        return;
+    }
+    // `.git` is there after `git init`; nothing is at `.git/not-yet`.
+    let fx = Fixture::new("git-metadata-folder-not-made-yet");
+    let made = git(&fx.project, &["init", "-q"]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let git_dir = fx.project.join(".git");
+    let before = names_in(&git_dir);
+    let agents_md = fx.project.join("AGENTS.md");
+    let text = fx.link(&agents_md, &native(".git/not-yet/AGENTS.md"));
+
+    let output = fx.output(&["install", "--target=codex", "--local", "--yes"]);
+    let out = all_output(&output);
+    assert!(output.status.success(), "{out}");
+    assert_eq!(names_in(&git_dir), before, "{out}");
+    assert_eq!(link_text(&agents_md), Some(text), "{out}");
+    let shown = fx.cwd().join("AGENTS.md");
+    assert!(
+        out.contains(&format!(
+            "Codex CLI: Skipped (left unchanged) {}\n",
+            shown.display()
+        )),
+        "{out}"
+    );
+    let note = out
+        .lines()
+        .find(|line| line.contains(&format!("{} leads through a link to ", shown.display())))
+        .unwrap_or_else(|| panic!("no note naming the link: {out}"));
+    assert!(
+        note.contains(&native(".git/not-yet/AGENTS.md").display().to_string())
+            && note.contains("git metadata"),
+        "{note}"
+    );
+}

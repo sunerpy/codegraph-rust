@@ -4634,6 +4634,90 @@ name = "important-user-tool"
         assert!(outside.join("notes.md").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fenced_link_into_a_folder_not_made_yet_is_judged_by_where_it_would_lead() {
+        let (_scratch, dir) = link_dir();
+        let project = dir.join("project");
+        let outside = dir.join("outside");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        // Nothing is at `outside/not-yet`, `project/not-yet` or
+        // `project/.git/not-yet`.
+        symlink(
+            outside.join("not-yet/AGENTS.md"),
+            &project.join("AGENTS.md"),
+        );
+        symlink(outside.join("not-yet/gemini"), &project.join(".gemini"));
+        symlink(".git/not-yet/GEMINI.md", &project.join("GEMINI.md"));
+        // `alias`, outside the project, leads into it.
+        symlink(&project, &dir.join("alias"));
+        symlink(
+            dir.join("alias/not-yet/CLAUDE.md"),
+            &project.join("CLAUDE.md"),
+        );
+
+        let _fence = ProjectWrites::fence(&project);
+        let refused = |result: io::Result<()>, what: &str| {
+            let error = result.expect_err(what);
+            assert!(is_fenced(&error), "{what}: {error}");
+            error.to_string()
+        };
+        let note = refused(
+            atomic_write_file(&project.join("AGENTS.md"), "x\n"),
+            "AGENTS.md",
+        );
+        assert!(
+            note.contains(&format!(
+                "leads through a link to {}, outside the project",
+                outside.join("not-yet/AGENTS.md").display()
+            )),
+            "{note}"
+        );
+        let note = refused(
+            atomic_write_file(&project.join(".gemini/settings.json"), "{}\n"),
+            ".gemini/settings.json",
+        );
+        assert!(
+            note.contains(&format!(
+                "leads through a link to {}, outside the project",
+                outside.join("not-yet/gemini/settings.json").display()
+            )),
+            "{note}"
+        );
+        refused(
+            create_dirs(&project.join(".gemini/skills/codegraph")),
+            ".gemini/skills/codegraph",
+        );
+        let note = refused(
+            atomic_write_file(&project.join("GEMINI.md"), "x\n"),
+            "GEMINI.md",
+        );
+        assert!(
+            note.contains(&format!(
+                "leads through a link to {}, which is git metadata",
+                project.join(".git/not-yet/GEMINI.md").display()
+            )),
+            "{note}"
+        );
+        // Through `alias` it would lead into the project, so the write fails
+        // as one through a link into a folder that is not there, and the note
+        // names the real place.
+        let error = atomic_write_file(&project.join("CLAUDE.md"), "x\n").unwrap_err();
+        assert!(!is_fenced(&error), "{error}");
+        let note = error.to_string();
+        assert!(
+            note.contains(&format!(
+                "is a link to {}, which can't be written (its folder does not exist)",
+                project.join("not-yet/CLAUDE.md").display()
+            )),
+            "{note}"
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        assert!(!project.join("not-yet").exists());
+        assert!(!project.join(".git/not-yet").exists());
+    }
+
     #[test]
     fn a_fenced_project_leaves_its_git_metadata_alone_whatever_the_case_of_the_name() {
         let (_scratch, dir) = link_dir();
