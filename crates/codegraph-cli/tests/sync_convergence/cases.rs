@@ -3003,6 +3003,47 @@ pub fn kotlin_when_guard_keeps_the_class_around_it() -> Case {
         .edge_after("function app::use", "calls", "method app::Dialect::after")
 }
 
+/// The text of `kotlin_file_ends_in_an_annotation_without_a_newline`'s
+/// `Tools.kt` before its edit, and of
+/// `kotlin_file_ending_in_an_annotation_is_restored`'s after its last one.
+const KOTLIN_TOOLS: &str = "package app\n\nfun size(): Int = 3\nval limit = 3\n";
+
+/// `KOTLIN_TOOLS` with an annotation after its property and no newline
+/// after that: tree-sitter-kotlin-ng 1.1.0's scanner never returns on it.
+const KOTLIN_TOOLS_ENDING_IN_AN_ANNOTATION: &str =
+    "package app\n\nfun size(): Int = 3\nval limit = 3\n@Suppress";
+
+/// A Kotlin file edited to end in an annotation after a property, with no
+/// newline after it, as a half-typed annotation leaves it, syncs, and the
+/// index is what a fresh index of that tree holds: the call into the file
+/// stays.
+pub fn kotlin_file_ends_in_an_annotation_without_a_newline() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/app/Tools.kt", KOTLIN_TOOLS)
+        .file(
+            "src/app/Report.kt",
+            "package app\n\nfun report() = size()\n",
+        )
+        .write("src/app/Tools.kt", KOTLIN_TOOLS_ENDING_IN_AN_ANNOTATION)
+        .edge_throughout("function app::report", "calls", "function app::size")
+}
+
+/// The same edit, synced, then undone and synced again: the index is what
+/// a fresh index of the restored tree holds, so the sync of the annotated
+/// text leaves nothing behind.
+pub fn kotlin_file_ending_in_an_annotation_is_restored() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/app/Tools.kt", KOTLIN_TOOLS)
+        .file(
+            "src/app/Report.kt",
+            "package app\n\nfun report() = size()\n",
+        )
+        .write("src/app/Tools.kt", KOTLIN_TOOLS_ENDING_IN_AN_ANNOTATION)
+        .then()
+        .write("src/app/Tools.kt", KOTLIN_TOOLS)
+        .edge_throughout("function app::report", "calls", "function app::size")
+}
+
 /// Upstream #2206: a lambda runs on the receiver its function's last
 /// parameter type names, so that function's declaration changing in another
 /// file moves the bare call inside an unchanged lambda, as on a fresh index.

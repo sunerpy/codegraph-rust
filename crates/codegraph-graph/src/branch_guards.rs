@@ -2740,4 +2740,29 @@ int main(int argc, char **argv) {
         assert!(guards_at(key, &huge, Language::TypeScript, 2, Some(9)).is_empty());
         assert!(guards_at(key, first, Language::Ruby, 2, Some(9)).is_empty());
     }
+
+    /// A Kotlin file that ends in an annotation after a property, with no
+    /// newline after it, still labels its call sites: tree-sitter-kotlin-ng
+    /// 1.1.0's scanner never returns on one. The walk runs on a thread of its
+    /// own, under a key no other test uses, so a parse that does not return
+    /// fails the test instead of hanging the test binary.
+    #[test]
+    fn a_kotlin_file_ending_in_an_annotation_without_a_newline_keeps_its_guards() {
+        let src = "fun f(x: Int) {\n    if (x > 0) {\n        g()\n    }\n}\nfun g() {}\nval y = 1\n@Suppress";
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let key = "/branch-guards-test/ends-in-an-annotation.kt";
+            let _ = sender.send(guards_at(key, src, Language::Kotlin, 3, None));
+        });
+        let guards = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk returns within 10 s");
+        assert_eq!(guard_label(&guards), "x > 0");
+        assert_eq!(guards.len(), 1, "{guards:?}");
+        let guard = &guards[0];
+        assert_eq!(guard.form, GuardForm::If);
+        assert!(!guard.negated);
+        assert_eq!(guard.line, 2);
+        assert_eq!(guard.branch, "2:4");
+    }
 }

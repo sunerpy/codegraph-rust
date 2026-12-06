@@ -8436,6 +8436,67 @@ mod kotlin {
             graph.report()
         );
     }
+
+    /// A Kotlin file that ends in `@` after a class head, with no newline
+    /// after it, is indexed: tree-sitter-kotlin-ng 1.1.0's scanner never
+    /// returns on one, and `codegraph init` did not finish. An init still
+    /// running after 20 s is killed before the test fails, so no spinning
+    /// process outlives the test.
+    #[test]
+    fn a_kotlin_file_ending_in_an_annotation_without_a_newline_is_indexed() {
+        use std::ffi::OsStr;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        let project = Project::new().file("src/A.kt", "class A\n@");
+        let logs = assert_fs::TempDir::new().expect("create a log directory");
+        let log = |name: &str| std::fs::File::create(logs.path().join(name)).expect("create a log");
+        let mut init = Command::new(super::support::bin())
+            .arg("init")
+            .arg(project.root())
+            .current_dir(project.root())
+            .env("CODEGRAPH_NO_DAEMON", "1")
+            .env("CODEGRAPH_NO_WATCH", "1")
+            .stdin(Stdio::null())
+            .stdout(log("init.out"))
+            .stderr(log("init.err"))
+            .spawn()
+            .expect("spawn codegraph init");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let exit = loop {
+            if let Some(exit) = init.try_wait().expect("poll codegraph init") {
+                break Some(exit);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let stderr = || std::fs::read_to_string(logs.path().join("init.err")).unwrap_or_default();
+        let Some(exit) = exit else {
+            let _ = init.kill();
+            let _ = init.wait();
+            panic!(
+                "`codegraph init` did not finish within 20 s and was killed\n--- stderr\n{}",
+                stderr()
+            );
+        };
+        assert!(
+            exit.success(),
+            "`codegraph init` exited with {exit}\n--- stderr\n{}",
+            stderr()
+        );
+        let output = super::support::codegraph(
+            project.root(),
+            [
+                OsStr::new("status"),
+                project.root().as_os_str(),
+                OsStr::new("--json"),
+            ],
+        );
+        let status: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("`status --json` prints JSON");
+        assert_eq!(status["fileCount"], 1, "{status}");
+    }
 }
 
 mod scala {

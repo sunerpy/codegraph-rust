@@ -578,4 +578,48 @@ mod tests {
         assert_eq!(grammar_for(Language::Yaml), None);
         assert_eq!(grammar_for(Language::Svelte), Some(Language::TypeScript));
     }
+
+    /// A Kotlin slice that stops on an annotation after a property, with no
+    /// newline after it, as a viewer code block cut at that line does, is
+    /// classified: tree-sitter-kotlin-ng 1.1.0's scanner never returns on
+    /// one. The slice is classified on a thread of its own, so a parse that
+    /// does not return fails the test instead of hanging the test binary.
+    /// Every span lies within the slice's 48 bytes.
+    #[test]
+    fn a_kotlin_slice_ending_in_an_annotation_without_a_newline_is_classified() {
+        let source = "class Repo {\n    val cache = 1\n    @Synchronized";
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(tokenize_source(source, Language::Kotlin));
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("classifying the slice returns within 10 s")
+            .expect("grammar");
+        assert_eq!(source.len(), 48);
+        assert!(
+            result.spans.iter().all(|span| span.end <= source.len()),
+            "{:?}",
+            result.spans
+        );
+        let spans: Vec<(usize, usize, &str)> = result
+            .spans
+            .iter()
+            .map(|span| (span.start, span.end, span.class.name()))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (0, 5, "keyword"),
+                (6, 10, "def"),
+                (11, 12, "other"),
+                (17, 20, "keyword"),
+                (21, 26, "ident"),
+                (27, 28, "other"),
+                (29, 30, "number"),
+                (35, 36, "other"),
+                (36, 48, "ident"),
+            ]
+        );
+    }
 }

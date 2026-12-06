@@ -1914,6 +1914,8 @@ matrix! {
     kotlin_infix_function_appears_in_another_file,
     kotlin_number_bitwise_extension_appears_in_another_file,
     kotlin_when_guard_keeps_the_class_around_it,
+    kotlin_file_ends_in_an_annotation_without_a_newline,
+    kotlin_file_ending_in_an_annotation_is_restored,
     java_nested_type_follows_a_base_change_in_another_file,
     java_nested_type_ignores_an_added_namesake,
     java_import_package_appears_in_the_project,

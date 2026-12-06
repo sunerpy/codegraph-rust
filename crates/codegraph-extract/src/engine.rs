@@ -2960,6 +2960,74 @@ mod tests {
         }
     }
 
+    /// A Kotlin file that ends in `@` or an annotation after a class head or
+    /// a property, with no newline after it, is extracted:
+    /// tree-sitter-kotlin-ng 1.1.0's scanner never returns on one. Each file
+    /// is extracted on a thread of its own, so a parse that does not return
+    /// fails the test instead of hanging the test binary. Every node stays
+    /// within the file's own two lines.
+    #[test]
+    fn a_kotlin_file_ending_in_an_annotation_without_a_newline_is_extracted() {
+        use codegraph_core::types::NodeKind;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::{Duration, Instant};
+        let files = [
+            ("class A\n@", Some((NodeKind::Class, "A"))),
+            ("val x = 1\n@Suppress", None),
+            ("interface I\n@", Some((NodeKind::Interface, "I"))),
+            ("class A\n@Suppress(\"x\"", Some((NodeKind::Class, "A"))),
+        ];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let results: Vec<_> = files
+            .iter()
+            .map(|&(source, _)| {
+                let (sender, receiver) = channel();
+                std::thread::spawn(move || {
+                    let _ = sender.send(extract_source("src/a.kt", source, None));
+                });
+                receiver
+            })
+            .collect();
+        let mut hung = Vec::new();
+        for (&(source, declared), receiver) in files.iter().zip(results) {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let result = match receiver.recv_timeout(wait) {
+                Ok(result) => result,
+                Err(RecvTimeoutError::Timeout) => {
+                    hung.push(source);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => panic!("extracting {source:?} panicked"),
+            };
+            let file = result
+                .nodes
+                .iter()
+                .find(|node| node.kind == NodeKind::File)
+                .unwrap_or_else(|| panic!("{source:?}: no file node: {:?}", result.nodes));
+            assert_eq!(file.end_line, 2, "{source:?}: the file node's last line");
+            for node in &result.nodes {
+                assert!(
+                    node.end_line <= 2,
+                    "{source:?}: a node ends past the file's last line: {node:?}"
+                );
+            }
+            if let Some((kind, name)) = declared {
+                assert!(
+                    result
+                        .nodes
+                        .iter()
+                        .any(|node| node.kind == kind && node.name == name),
+                    "{source:?}: no {kind:?} {name}: {:?}",
+                    result.nodes
+                );
+            }
+        }
+        assert!(
+            hung.is_empty(),
+            "extracting {hung:?} did not return within 10 s"
+        );
+    }
+
     #[test]
     fn observed_extraction_reports_stages_without_changing_output() {
         let source = "export function answer(): number { return 42; }\n";
