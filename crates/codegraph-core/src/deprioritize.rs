@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use globset::{GlobBuilder, GlobMatcher};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::{IndexPaths, config::Config};
 
@@ -19,7 +19,8 @@ pub struct DeprioritizeMatcher {
 
 #[derive(Debug, Clone)]
 struct Rule {
-    matchers: Vec<GlobMatcher>,
+    /// One set per glob the rule stands for, each holding only that glob.
+    matchers: Vec<GlobSet>,
     deprioritize: bool,
 }
 
@@ -144,12 +145,18 @@ fn compile_rule(raw: &str) -> Option<Rule> {
 
     let mut matchers = Vec::new();
     for glob in globs {
-        match GlobBuilder::new(&glob)
+        // A set holding only this glob matches what the glob's own matcher
+        // matches, for these options and the stored paths a rule is asked
+        // about. It reports a regex that does not compile, such as one nested
+        // too deeply for the regex parser or over the size limit, as an
+        // error, where `Glob::compile_matcher` panics.
+        let set = GlobBuilder::new(&glob)
             .literal_separator(true)
             .backslash_escape(false)
             .build()
-        {
-            Ok(glob) => matchers.push(glob.compile_matcher()),
+            .and_then(|glob| GlobSetBuilder::new().add(glob).build());
+        match set {
+            Ok(set) => matchers.push(set),
             Err(error) => {
                 tracing::warn!(
                     target: "codegraph_core::deprioritize",
