@@ -11,6 +11,24 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::{IndexPaths, config::Config};
 
+/// How deep the braces of a rule may nest for it to be handed to globset. A
+/// rule nested deeper is skipped whole, with the warning a rule that does not
+/// parse gets. globset 0.4.20 builds the regex of a glob by recursion, one
+/// level per level of braces, and a rule nested thousands of levels deep
+/// overflows the stack of the thread that loads the rules before the regex
+/// parser can refuse the pattern: a stack overflow ends the process, and no
+/// panic handler catches it. That parser refuses a pattern nested more than 250
+/// deep, counting each group, alternation, concatenation, repetition and class
+/// on the way in. A level of braces that holds one element is one group, so
+/// such braces compile up to this depth, with room left for what the innermost
+/// level holds. A level that also holds a comma or a second element counts
+/// twice, and three times with both, so such braces compile only up to about
+/// 124 levels, or 83 with both; deeper, the set of each glob fails to build,
+/// and only that glob is skipped. A rule nests braces two or three deep.
+/// `affected --filter` stops at the same depth: when one of the two values
+/// changes, the other changes with it.
+const MAX_BRACE_DEPTH: usize = 200;
+
 /// Ordered, immutable last-match-wins matcher for project-relative paths.
 #[derive(Debug, Clone, Default)]
 pub struct DeprioritizeMatcher {
@@ -132,6 +150,17 @@ fn compile_rule(raw: &str) -> Option<Rule> {
     if normalized.is_empty() {
         return None;
     }
+    // The globs derived below add no braces, so one count covers them all.
+    if brace_depth(&normalized) > MAX_BRACE_DEPTH {
+        let error = format!("braces nested more than {MAX_BRACE_DEPTH} deep");
+        tracing::warn!(
+            target: "codegraph_core::deprioritize",
+            pattern = %raw,
+            %error,
+            "ignoring invalid deprioritize glob"
+        );
+        return None;
+    }
     let mut globs = vec![normalized.clone()];
 
     // Gitignore-style bare patterns match a path component at any depth.
@@ -198,6 +227,58 @@ fn has_glob_meta(pattern: &str) -> bool {
     pattern
         .bytes()
         .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b'{'))
+}
+
+/// How deep the braces of `glob` nest, read the way globset reads a glob, so
+/// that the count is never less than the depth globset recurses to: a class
+/// runs from its `[` to the `]` that closes it ([`class_end`]) and the braces
+/// in it are members, nesting nothing; outside classes each `{` goes a level
+/// deeper and a `}` closes the innermost open level. A `[` that no `]`
+/// closes, which globset refuses, reads as a character, and so does every
+/// `[` after it, as no `]` is left to close one.
+fn brace_depth(glob: &str) -> usize {
+    // Every character this looks at is ASCII, which is never a byte of
+    // another character in UTF-8.
+    let bytes = glob.as_bytes();
+    let (mut open, mut deepest) = (0usize, 0usize);
+    let mut unclosed_class = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'[' if !unclosed_class => match class_end(bytes, at) {
+                Some(end) => {
+                    at = end + 1;
+                    continue;
+                }
+                None => unclosed_class = true,
+            },
+            b'{' => {
+                open += 1;
+                deepest = deepest.max(open);
+            }
+            b'}' => open = open.saturating_sub(1),
+            _ => {}
+        }
+        at += 1;
+    }
+    deepest
+}
+
+/// Where the class that the `[` at `open` opens closes, read as globset
+/// reads a class: at the first `]` after it, but for one right after the
+/// `[`, or after its `!` or `^`, which is a member.
+fn class_end(glob: &[u8], open: usize) -> Option<usize> {
+    let mut first = open + 1;
+    if matches!(glob.get(first), Some(b'!' | b'^')) {
+        first += 1;
+    }
+    if glob.get(first) == Some(&b']') {
+        first += 1;
+    }
+    glob.get(first..)?
+        .iter()
+        .position(|&byte| byte == b']')
+        .map(|offset| first + offset)
 }
 
 #[cfg(test)]
@@ -310,23 +391,43 @@ mod tests {
         assert!(!matcher.is_match("a"));
     }
 
-    /// A rule whose braces nest more than 200 deep is skipped whole, never
-    /// handed to globset. The depth is how deep braces nest, not how many
-    /// there are, and braces in a class are members of it.
+    /// A rule whose braces nest more than [`MAX_BRACE_DEPTH`] deep is skipped
+    /// whole, never handed to globset. The depth is how deep braces nest, not
+    /// how many there are, and braces in a class are members of it.
     #[test]
     fn a_rule_with_braces_nested_too_deep_is_ignored() {
         let nested = |depth: usize| format!("{}a{}", "{".repeat(depth), "}".repeat(depth));
-        assert!(matcher(&[&nested(200)]).is_match("a"));
+        assert!(matcher(&[&nested(MAX_BRACE_DEPTH)]).is_match("a"));
 
-        let too_deep = matcher(&[&nested(201)]);
+        let too_deep = matcher(&[&nested(MAX_BRACE_DEPTH + 1)]);
         assert!(
             too_deep.is_empty(),
-            "a rule nested 201 deep is skipped whole"
+            "a rule nested {} deep is skipped whole",
+            MAX_BRACE_DEPTH + 1
         );
         assert!(!too_deep.is_match("a"));
 
-        assert!(matcher(&[&"{a}".repeat(201)]).is_match(&"a".repeat(201)));
-        let in_class = format!("[{}]{{a,b}}", "{".repeat(201));
+        assert!(
+            matcher(&[&"{a}".repeat(MAX_BRACE_DEPTH + 1)])
+                .is_match(&"a".repeat(MAX_BRACE_DEPTH + 1))
+        );
+        let in_class = format!("[{}]{{a,b}}", "{".repeat(MAX_BRACE_DEPTH + 1));
         assert!(matcher(&[&in_class]).is_match("{a"));
+    }
+
+    /// The depth is read the way globset reads a glob, never less than the
+    /// depth it recurses to: a `}` in a class closes no level, a `]` right
+    /// after `[`, `[!` or `[^` is a member rather than the class's end, and a
+    /// `[` that no `]` closes is a character.
+    #[test]
+    fn brace_depth_reads_classes_as_globset_does() {
+        assert_eq!(brace_depth("a{b,{c,d}}"), 2);
+        let closed_in_classes = format!("{}{}", "{[}]".repeat(3), "}".repeat(3));
+        assert_eq!(brace_depth(&closed_in_classes), 3);
+        assert_eq!(brace_depth("[]{]{a}"), 1);
+        assert_eq!(brace_depth("[!]{]{a}"), 1);
+        assert_eq!(brace_depth("[^]{]{a}"), 1);
+        assert_eq!(brace_depth("{[{"), 2);
+        assert_eq!(brace_depth("}}{a}"), 1);
     }
 }
