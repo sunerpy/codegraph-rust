@@ -543,14 +543,43 @@ pub fn read_file_to_string(path: &Path) -> io::Result<String> {
 /// that does not exist yet gets that file created, but only in a folder that
 /// exists: no folder is ever created where a link points. When the file a
 /// link leads to can't be written, the error names the link and its target,
-/// and nothing changes. During a local install nothing is written whose real
-/// location is outside the project ([`ProjectWrites`]).
+/// and nothing changes; when that file is a folder, nothing is made at all
+/// ([`refuse_a_folder`]). During a local install nothing is written whose
+/// real location is outside the project ([`ProjectWrites`]).
 pub fn atomic_write_file(path: &Path, content: &str) -> io::Result<()> {
     match write_target(path)? {
-        WriteTarget::Path => write_then_rename(path, content, true),
-        WriteTarget::Link(target) => write_then_rename(&target, content, false)
-            .map_err(|error| link_write_error(path, Some(&target), error)),
+        WriteTarget::Path => {
+            refuse_a_folder(path, None)?;
+            write_then_rename(path, content, true)
+        }
+        WriteTarget::Link(target) => {
+            refuse_a_folder(path, Some(&target))?;
+            write_then_rename(&target, content, false)
+                .map_err(|error| link_write_error(path, Some(&target), error))
+        }
     }
+}
+
+/// Refuse a write to `path` whose file is a folder before anything is made:
+/// a rename onto a folder fails, and the temporary file made first would sit
+/// beside the folder, outside it, as beside a project a skill file links to.
+/// `target` is the file at the end of `path` when `path` is a link.
+fn refuse_a_folder(path: &Path, target: Option<&Path>) -> io::Result<()> {
+    if !fs::metadata(target.unwrap_or(path)).is_ok_and(|meta| meta.is_dir()) {
+        return Ok(());
+    }
+    let message = match target {
+        Some(target) => format!(
+            "{} is a link to {}, which is a folder, so CodeGraph left both unchanged. CodeGraph writes through a link and never replaces it with a copy: make the link lead to a file, then run this again.",
+            path.display(),
+            shown(target)
+        ),
+        None => format!(
+            "{} is a folder, so CodeGraph left it unchanged. Move the folder out of the way, then run this again.",
+            path.display()
+        ),
+    };
+    Err(io::Error::new(io::ErrorKind::IsADirectory, Noted(message)))
 }
 
 /// Where a write to a path lands.
