@@ -671,19 +671,24 @@ fn link_target(link: &Path) -> Result<PathBuf, (io::Error, Option<PathBuf>)> {
     let mut current = link.to_path_buf();
     for _ in 0..MAX_LINK_HOPS {
         if !is_link(&current) {
-            let Some(name) = current.file_name() else {
-                return Err((io::Error::from(io::ErrorKind::InvalidInput), Some(current)));
-            };
-            return match real_folder_of(&current) {
-                Ok(folder) => Ok(folder.join(name)),
-                Err(error) => Err((error, Some(lexically_normal(&current)))),
-            };
+            break;
         }
         let text = fs::read_link(&current).map_err(|error| (error, None))?;
         let folder = real_folder_of(&current).map_err(|error| (error, None))?;
         current = win32_form(folder).join(text);
     }
-    Err((io::Error::other("too many levels of links"), None))
+    // The last hop may end the chain: one of exactly as many links as the
+    // limit is followed to its end, as the system follows it.
+    if is_link(&current) {
+        return Err((io::Error::other("too many levels of links"), None));
+    }
+    let Some(name) = current.file_name() else {
+        return Err((io::Error::from(io::ErrorKind::InvalidInput), Some(current)));
+    };
+    match real_folder_of(&current) {
+        Ok(folder) => Ok(folder.join(name)),
+        Err(error) => Err((error, Some(lexically_normal(&current)))),
+    }
 }
 
 /// The real path of the folder that holds `path`.
