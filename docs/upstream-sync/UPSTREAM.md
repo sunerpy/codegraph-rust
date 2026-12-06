@@ -315,6 +315,44 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-05 — A declaration's decorators are found without numbering its siblings
+
+Not an upstream port: a Rust-side performance change. To find the decorators
+written before a function, class, method or property declaration, the walker
+numbered its parent's named children from the first until one started where
+the declaration did, collected them all, and looked back from that index. Each
+declaration walked its parent's whole list of named children, so the work in a
+file, class body or function body grew with the square of the number of
+declarations it holds. ArkTS's decorator names, read for structs, fields,
+methods and functions, were found the same way. Upstream's
+`extractDecoratorsFor` numbers the siblings from the first in the same way
+(`src/extraction/tree-sitter.ts:7529-7552` at `461a5d87`; read, not run), so
+there is no upstream fix to port.
+
+Both lookups now start from the declaration itself.
+`named_sibling_before_run` (`crates/codegraph-extract/src/walker.rs`) takes
+the declaration's previous named sibling, and the decorators are read
+backwards from there with `prev_named_sibling`. A tree-sitter node keeps no
+link to its parent, so each `prev_named_sibling` call walks down from the root
+of the tree; a declaration makes one such call, plus one per decorator. Where
+error recovery left a zero-width node, as the declaration or as the named
+sibling right before it at the same byte, the helper scans the parent's named
+children as before: tree-sitter 0.27.1's `prev_named_sibling` can skip the
+named siblings before a zero-width node that ends a hidden node that is not
+empty (for the missing name in Dart's `void f(@A final) {}` it answers `None`,
+not the annotation). The decorator kinds, the stop at the first sibling of
+another kind, the declaration's own children, the `modifiers` descent and the
+Dart wrappers are unchanged. It is on the branch and unreleased.
+
+The graph is unchanged, so there is no extraction-version bump and no golden
+change. The 32 golden corpora check identical, and fixtures with decorators in
+13 languages, with syntax errors, and with thousands of declarations under
+one parent index to the same canonical nodes, edges, references, files and
+schema as before. A unit test checks the helper against the scan it replaces
+over every node of TypeScript, Python, Java, ArkTS, C# and Dart trees with
+decorators and syntax errors: two put a zero-width name right before the
+parameters or the body, and the Dart one leaves the missing name above.
+
 ### 2026-12-05 — `d6e8c91e` (#2765), `0de94978` (#2771), `7dfef845` (#2774) and the installer half of `c4ecf345` (#3403) PORTED: the installer keeps the user's text and entries
 
 The 2026-10-22 audit recorded `d6e8c91e` (row 91) and `7dfef845` (row 95) as
