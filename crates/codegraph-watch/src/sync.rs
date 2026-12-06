@@ -2492,6 +2492,11 @@ fn sync_paths_with_store(
             &scope.framework,
             stored_refs_marker.as_deref(),
         )?;
+    } else {
+        // Nothing moved, yet a folder a workspace glob's walk lists may have
+        // come or gone and named no member: the row that lists it is
+        // written as a fresh index writes it, and no file re-resolves.
+        control.write_trigger_rows(store)?;
     }
     // A sync with nothing to resolve spent its time on the files alone.
     let rest = lap.take();

@@ -694,7 +694,11 @@ files, which are no source files: `control_inputs:<kind>`, one row for each kind
 `swift`), holds a JSON object from each input's path (project-relative, or the
 absolute path its reader used for one outside the project) to the sha256 of its
 text or of a listed folder's names, `null` for one that is missing or for a
-project path that could leave the root and that none of its readers reads.
+project path that could leave the root and that none of its readers reads. The
+`js` row also holds `workspace:members`, the sha256 of the workspace member map
+the loader found, and `"trigger"` for each folder a workspace glob's walk lists
+and each workspace manifest the loader finds missing: a value no sync compares,
+which only has the kind read again.
 `frameworks_detected` holds the detected frameworks, sorted, and, when a
 framework runs only in its own apps, a digest of where it runs. A full index, a
 migration and every sync write the rows, last. `control_inputs_version` (1) is

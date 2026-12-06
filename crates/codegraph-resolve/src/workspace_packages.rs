@@ -68,20 +68,40 @@ fn note_read(input: WorkspaceInput) {
 /// directory it lists for a glob's members, once each, in the order it first
 /// does: the root `package.json` and `pnpm-workspace.yaml`, each member's
 /// `package.json`, a missing one included, and every `oh-package.json5` the
-/// ohpm walk reads (W7-24a1), so the set of manifests is part of what a sync
-/// compares. Each is inside the project lexically: an entry that leaves it
-/// is read for nothing. What a sync compares to know when the workspace may
-/// have moved (W5-06).
+/// ohpm walk reads (W7-24a1). Each is inside the project lexically: an entry
+/// that leaves it is read for nothing. What a sync reads again to know when
+/// the workspace may have moved (W5-06); [`read_workspace`] also gives the
+/// members that load found.
 pub fn workspace_inputs(project_root: &str) -> Vec<WorkspaceInput> {
+    read_workspace(project_root).inputs
+}
+
+/// What one [`load_workspace_packages`] read, and what it found.
+#[derive(Debug, Default)]
+pub struct WorkspaceRead {
+    /// What it read and listed ([`workspace_inputs`]).
+    pub inputs: Vec<WorkspaceInput>,
+    /// The members it found.
+    pub packages: Option<WorkspacePackages>,
+}
+
+/// [`load_workspace_packages`] for `project_root`, with what it read: a
+/// sync compares the members one load found, and reads again what that
+/// load read to know when to compare them.
+pub fn read_workspace(project_root: &str) -> WorkspaceRead {
     READS.with(|reads| *reads.borrow_mut() = Some(Vec::new()));
-    let _ = load_workspace_packages(project_root);
+    let packages = load_workspace_packages(project_root);
     let read = READS
         .with(|reads| reads.borrow_mut().take())
         .unwrap_or_default();
     let mut seen = HashSet::new();
-    read.into_iter()
-        .filter(|input| seen.insert(input.clone()))
-        .collect()
+    WorkspaceRead {
+        inputs: read
+            .into_iter()
+            .filter(|input| seen.insert(input.clone()))
+            .collect(),
+        packages,
+    }
 }
 
 /// The names a glob's wildcards can match among the folders a glob's walk
@@ -109,6 +129,18 @@ pub struct WorkspacePackages {
     /// resolves straight to it, whatever the importer's language
     /// (`entryByName`, upstream `b635dd46` `workspace-packages.ts:36-43`).
     pub entry_by_name: BTreeMap<String, String>,
+}
+
+impl WorkspacePackages {
+    /// The member map as one digest (upstream `workspaceFingerprint`,
+    /// `461a5d87` `workspace-packages.ts:820-838`): each member's name and
+    /// folder, then each entry an ohpm manifest names, in name order. Two
+    /// loads that agree on it resolve every workspace import alike.
+    pub fn fingerprint(&self) -> String {
+        let canonical =
+            serde_json::to_string(&(&self.by_name, &self.entry_by_name)).unwrap_or_default();
+        codegraph_core::node_id::hash_content(&canonical)
+    }
 }
 
 /// Load workspace member packages for `project_root`

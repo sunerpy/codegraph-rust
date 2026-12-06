@@ -1373,12 +1373,20 @@ and the `package.json` files framework detection reads are probed only where
 first segment shaped like a Windows drive (`C:web`) on every host. The workspace
 loader applies the same rule to its entries and to every folder it reads, so a
 member's `package.json` is read, and given a digest, only where the rule keeps
-it.
+it. Of the workspace loader's inputs, the `js` row holds the digest of each
+file it read and, under `workspace:members`, of the member map it found (each
+member's name and folder, and each entry an ohpm manifest names, in name order,
+as upstream's `workspaceFingerprint` digests them); each folder a glob's walk
+lists, and each manifest the loader looks for and finds no file at, holds
+`"trigger"`, which no sync compares: it only has the kind read again. A folder
+that comes into the walk and names no member (an empty one, a build's `dist/`)
+so re-resolves no file, and the sync still writes the row as a fresh index
+writes it.
 A sync re-reads a kind's inputs (a CLI sync always; a watcher's when a
 path it was handed is a recorded input, a control file of the kind, or a folder
 coming into a workspace glob's listing, or when a file of the kind came, went
 or changed language), whole, with no size or time shortcut; a kind whose inputs
-moved re-resolves every file of its languages whole (the `python`, `jvm`, `php`,
+moved (its triggers aside) re-resolves every file of its languages whole (the `python`, `jvm`, `php`,
 `ruby`, `dotnet` and `swift` kinds have none: a move, or a row missing from an older index, only has the sync detect
 the frameworks again), and a framework that came
 or went, or an app that moved onto or off a framework that runs only in its

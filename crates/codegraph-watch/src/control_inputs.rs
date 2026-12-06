@@ -27,16 +27,21 @@
 //! full index,
 //! migration and sync writes one row per kind holding a digest of each input
 //! (a file's text, a directory's listing, `null` for a missing one), and one
-//! row naming the detected frameworks. A sync re-reads a kind's inputs (the
-//! CLI's full sync always, the watcher's when a changed path is one of them,
-//! names a control file, is a folder coming into a workspace glob's listing,
-//! or changes which files the kind's readers start from) and compares: a kind
+//! row naming the detected frameworks. Of the workspace loader's inputs, the
+//! JS row holds the digest of each file it read and of the member map it
+//! found ([`WORKSPACE_MEMBERS_KEY`]); each folder a glob's walk lists, and
+//! each manifest it finds no file at, is a [`TRIGGER`]. A sync re-reads a
+//! kind's inputs (the CLI's full sync always, the watcher's when a changed
+//! path is one of them, names a control file, is a folder coming into a
+//! workspace glob's listing, or changes which files the kind's readers start
+//! from) and compares all but the triggers: a kind
 //! that moved re-resolves every file of its languages whole (the Python,
 //! JVM, PHP, Ruby, .NET and Swift kinds' languages are none: they move only
 //! which frameworks a sync detects); a framework that
 //! came or went, or a manifest edit that moves which files a framework that
 //! runs only in its own apps extracts, re-extracts every file, since
-//! framework nodes are made at extraction. The rows are written last;
+//! framework nodes are made at extraction. The rows are written last, and a
+//! row whose triggers alone moved by a sync that writes nothing else;
 //! `control_inputs_version` is withdrawn and restored with the other
 //! markers, and `frameworks_version` only by a sync that re-extracts for a
 //! framework change.
@@ -50,7 +55,7 @@ use codegraph_core::project_path::{is_stored_form, join_within_root};
 use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_file};
 use codegraph_core::types::{FileRecord, Language};
 use codegraph_resolve::module_surface::has_module_surface;
-use codegraph_resolve::workspace_packages::{WorkspaceInput, member_listing};
+use codegraph_resolve::workspace_packages::WorkspaceInput;
 use codegraph_store::Store;
 
 /// Metadata key present when no sync left a control-file change unresolved.
@@ -67,6 +72,16 @@ pub const FRAMEWORKS_KEY: &str = "frameworks_detected";
 pub const FRAMEWORKS_VERSION_KEY: &str = "frameworks_version";
 /// Value of [`FRAMEWORKS_VERSION_KEY`].
 pub const FRAMEWORKS_VERSION: &str = "1";
+/// The JS row's key of the workspace member map's digest
+/// ([`codegraph_resolve::workspace_packages::WorkspacePackages::fingerprint`]),
+/// present when the loader finds a member. It names no file.
+pub const WORKSPACE_MEMBERS_KEY: &str = "workspace:members";
+/// The value of a key no sync compares: one that only tells the watcher and
+/// the sync to read its kind again. The workspace loader's are each folder a
+/// glob's walk lists and each manifest it finds no file at: what either can
+/// move is the member map, which [`WORKSPACE_MEMBERS_KEY`] holds, so a folder
+/// that comes or goes and names no member re-resolves no file.
+pub const TRIGGER: &str = "trigger";
 
 /// A kind of control input, by the languages whose resolution reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -227,8 +242,15 @@ pub fn is_control_file(relative: &str) -> bool {
 
 /// A kind's inputs and their digests, by key: a project path for an input
 /// inside the project, the absolute path a reader used for one outside it,
-/// and `dir:` before a directory listing's.
+/// and `dir:` before a directory listing's; [`WORKSPACE_MEMBERS_KEY`] for
+/// the JS row's member map. A [`TRIGGER`] is no digest.
 pub type Digests = BTreeMap<String, Option<String>>;
+
+/// `row` as a sync compares it: without its [`TRIGGER`] keys.
+fn compared(row: &Digests) -> impl Iterator<Item = (&String, &Option<String>)> {
+    row.iter()
+        .filter(|(_, digest)| digest.as_deref() != Some(TRIGGER))
+}
 
 /// `path` with `.` dropped and each `..` taking the component before it,
 /// lexically (no link is followed).
@@ -313,19 +335,36 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
             for path in codegraph_resolve::path_aliases::alias_config_inputs(&root) {
                 out.insert(key_of(project_root, &path), file_digest(&path));
             }
-            for input in codegraph_resolve::workspace_packages::workspace_inputs(&root) {
+            // The workspace members: the map one load found, and each file it
+            // read. Each folder its globs' walks list, and each manifest it
+            // finds no file at, only has the kind read again: a folder that
+            // comes or goes moves the kind when it moves the members.
+            let workspace = codegraph_resolve::workspace_packages::read_workspace(&root);
+            let trigger = || Some(TRIGGER.to_string());
+            for input in workspace.inputs {
                 match input {
                     WorkspaceInput::File(path) => {
-                        out.insert(key_of(project_root, &path), file_digest(&path));
+                        let key = key_of(project_root, &path);
+                        match file_digest(&path) {
+                            Some(digest) => {
+                                out.insert(key, Some(digest));
+                            }
+                            None => {
+                                out.entry(key).or_insert_with(trigger);
+                            }
+                        }
                     }
                     WorkspaceInput::MemberListing(dir) => {
-                        let names = member_listing(&dir);
-                        out.insert(
-                            format!("dir:{}", key_of(project_root, &dir)),
-                            listing_digest(&dir, &names),
-                        );
+                        out.entry(format!("dir:{}", key_of(project_root, &dir)))
+                            .or_insert_with(trigger);
                     }
                 }
+            }
+            if let Some(packages) = &workspace.packages {
+                out.insert(
+                    WORKSPACE_MEMBERS_KEY.to_string(),
+                    Some(packages.fingerprint()),
+                );
             }
             // The Tauri markers a framework is detected by.
             for marker in TAURI_MARKERS {
@@ -544,6 +583,10 @@ pub fn recorded_paths(store: &Store) -> Result<RecordedInputs> {
     let mut out = RecordedInputs::default();
     for kind in ControlKind::ALL {
         for key in read_row(store, kind)?.unwrap_or_default().into_keys() {
+            // The member map names no file an event can name.
+            if key == WORKSPACE_MEMBERS_KEY {
+                continue;
+            }
             let (listing, path) = match key.strip_prefix("dir:") {
                 Some(dir) => (true, dir),
                 None => (false, key.as_str()),
@@ -576,6 +619,9 @@ pub(crate) type MembershipChange = (String, Option<Language>, Option<Language>);
 pub(crate) struct ControlCheck {
     /// The kinds whose inputs moved, or every kind on a bootstrap.
     pub(crate) changed: BTreeSet<ControlKind>,
+    /// The kinds whose rows moved in their [`TRIGGER`]s alone: no file
+    /// re-resolves, but the row is written as a fresh index writes it.
+    retriggered: BTreeSet<ControlKind>,
     /// The rows to write once the sync's resolution is persisted.
     rows: BTreeMap<ControlKind, Digests>,
 }
@@ -593,6 +639,18 @@ impl ControlCheck {
         }
         Ok(())
     }
+
+    /// Write the rows whose triggers alone moved, for a sync that writes no
+    /// other row: a folder a workspace glob's walk lists came or went, and
+    /// named no member.
+    pub(crate) fn write_trigger_rows(&self, store: &Store) -> Result<()> {
+        for kind in &self.retriggered {
+            if let Some(digests) = self.rows.get(kind) {
+                write_row(store, *kind, digests)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Compare the control inputs after a sync's paths are processed (the store
@@ -601,8 +659,9 @@ impl ControlCheck {
 /// recorded inputs, is a listed directory or one directly in a workspace
 /// glob's listing, or names one of its control files, or a `membership`
 /// change touches a file its readers start from (for the JS kind, any file
-/// that comes or goes). A `bootstrap` (the marker was missing when the sync
-/// began) re-reads every kind and counts each as moved.
+/// that comes or goes). A kind moved when its row, [`TRIGGER`]s left out,
+/// is not the recorded one. A `bootstrap` (the marker was missing when the
+/// sync began) re-reads every kind and counts each as moved.
 pub(crate) fn check(
     store: &Store,
     project_root: &Path,
@@ -655,8 +714,11 @@ pub(crate) fn check(
             None => files.insert(store.all_files()?),
         };
         let now = digests_of(kind, project_root, files);
-        if bootstrap || recorded.get(&kind).and_then(Option::as_ref) != Some(&now) {
+        let row = recorded.get(&kind).and_then(Option::as_ref);
+        if bootstrap || row.is_none_or(|row| !compared(row).eq(compared(&now))) {
             out.changed.insert(kind);
+        } else if row != Some(&now) {
+            out.retriggered.insert(kind);
         }
         out.rows.insert(kind, now);
     }
