@@ -15153,6 +15153,132 @@ mod tests {
         );
     }
 
+    // === The node scans an engine's read-only Store keeps ===================
+
+    /// A project in the temporary folder with a `Current` index, which every
+    /// [`CodeGraphEngine::open`] opens read-only; removed when it drops.
+    struct ReadOnlyProject(PathBuf);
+
+    impl ReadOnlyProject {
+        fn new(label: &str, nodes: &[Node]) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cg-mcp-read-only-{label}-{}-{}",
+                std::process::id(),
+                TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            // A dead process whose pid came back may have left one here.
+            match std::fs::remove_dir_all(&root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("remove the stale {}: {error}", root.display()),
+            }
+            std::fs::create_dir_all(&root).unwrap();
+            let project = Self(root);
+            project.write(nodes);
+            project
+        }
+
+        /// Writes `nodes` into the index and publishes it `Current` again; no
+        /// engine may hold it open.
+        fn write(&self, nodes: &[Node]) {
+            let paths = codegraph_core::IndexPaths::resolve(&self.0, None).unwrap();
+            std::fs::create_dir_all(paths.current_root()).unwrap();
+            Store::open(&paths.current_db())
+                .unwrap()
+                .upsert_nodes(nodes)
+                .unwrap();
+            codegraph_store::test_support::finalize_current_test_fixture(&paths).unwrap();
+        }
+
+        fn engine(&self) -> CodeGraphEngine {
+            CodeGraphEngine::open(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for ReadOnlyProject {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn profile_id_definer(name: &str, file: &str) -> Node {
+        node_lang(
+            name,
+            name,
+            file,
+            1,
+            3,
+            NodeKind::Function,
+            Language::TypeScript,
+        )
+    }
+
+    /// The files of the definers explore seeds for the `userProfileId` field.
+    fn profile_id_definer_files(engine: &CodeGraphEngine) -> Vec<String> {
+        engine
+            .camel_infix_definers("userProfileId")
+            .unwrap()
+            .into_iter()
+            .map(|n| n.file_path)
+            .collect()
+    }
+
+    fn infix_scan_count(engine: &CodeGraphEngine) -> usize {
+        engine.store.node_scan_counts().infix.values().sum()
+    }
+
+    /// Each engine opens a read-only Store of its own, so what one Store's
+    /// scans found never answers another: two projects asked the same field
+    /// get their own definers, and each engine scans its index once.
+    #[test]
+    fn two_engines_keep_their_own_node_scans() {
+        let alpha = ReadOnlyProject::new(
+            "alpha",
+            &[profile_id_definer("getUserProfileId", "src/alpha.ts")],
+        );
+        let beta = ReadOnlyProject::new(
+            "beta",
+            &[profile_id_definer("setUserProfileId", "lib/beta.ts")],
+        );
+        let first = alpha.engine();
+        let second = beta.engine();
+        for _ in 0..2 {
+            assert_eq!(profile_id_definer_files(&first), ["src/alpha.ts"]);
+            assert_eq!(profile_id_definer_files(&second), ["lib/beta.ts"]);
+        }
+        assert_eq!(infix_scan_count(&first), 1);
+        assert_eq!(infix_scan_count(&second), 1);
+    }
+
+    /// A Store keeps its scans only while it is open: an engine opened after a
+    /// write sees the node it added, in the infix scan and in the distinct
+    /// names alike.
+    #[test]
+    fn a_new_engine_sees_a_node_added_after_the_last_one() {
+        let project = ReadOnlyProject::new(
+            "reopened",
+            &[profile_id_definer("getUserProfileId", "src/a.ts")],
+        );
+        let names = |engine: &CodeGraphEngine| -> Vec<String> {
+            engine
+                .store
+                .distinct_non_file_node_names()
+                .unwrap()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        {
+            let engine = project.engine();
+            assert_eq!(profile_id_definer_files(&engine), ["src/a.ts"]);
+            assert_eq!(names(&engine), ["getUserProfileId"]);
+        }
+        project.write(&[profile_id_definer("loadUserProfileId", "src/b.ts")]);
+        let engine = project.engine();
+        assert_eq!(profile_id_definer_files(&engine), ["src/a.ts", "src/b.ts"]);
+        assert_eq!(names(&engine), ["getUserProfileId", "loadUserProfileId"]);
+    }
+
     // === W9-01a: the walk takes its limits ==================================
 
     /// Three entry points in rank order, `alphaStep` (`src/alpha.ts`),

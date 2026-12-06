@@ -119,7 +119,6 @@
   - React's Pattern 1 taking a same-directory namesake before the file's own
     declaration, in `.tsx`, `.jsx` and `.js` alike (OD-B67);
   - value references in `.jsx` files (`has_value_refs` lacks JSX, OD-B68);
-  - the six whole-table scans each explore runs (OD-B75);
   - a shorter sync-convergence matrix on Windows CI, such as an in-process CLI
     driver (OD-B77);
   - the read-only open's read of the whole main database into memory, untimed
@@ -314,6 +313,39 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-06 — A read-only open scans the node table for a name infix once
+
+Not an upstream port: a Rust-side performance change. Explore looks the names
+of a query up from its entry-point search, its exact targets and its Flow.
+Each lookup goes through codegraph-graph's `search_nodes`, which seeds the
+definers of a multi-segment name from `Store::seedable_nodes_by_name_infix`,
+and that query reads every node of the seedable kinds and sorts the matches.
+On typescript-large, a query naming two qualified symbols scanned the node
+table six times, three times for each name. A query naming no multi-segment
+symbol runs no such scan.
+
+A read-only open now keeps each scan's answer by the lowercase needle and the
+limit, and reads `distinct_non_file_node_names` at most once. Such a Store
+queries the read-only image it deserialized and holds its shared lease until
+it drops, so a second scan would read the same rows. Every MCP tool call,
+viewer request and CLI command opens one of its own, so nothing it keeps
+outlives the request. A writer's Store and a legacy open keep nothing. Each
+limit is a scan of its own: the order ends at the start line, and SQLite
+promises no order between rows that tie on all four keys, so a shorter answer
+is not cut from a longer one. The two-name queries now scan twice. This takes
+the scans each explore ran (OD-B75) off the list left for the next round. It
+is on the branch and unreleased.
+
+The graph and every answer are unchanged, so there is no extraction-version
+bump and no golden change. The 32 golden corpora check identical, the MCP
+structural goldens are unchanged, and explore's answers to the five measured
+queries on typescript-large and express-medium are byte-identical before and
+after. Store unit tests check one scan per needle and limit on a read-only
+open, two limits as two scans, and a new scan after a write on a writer and on
+a legacy open, and the same for the distinct names; engine tests check that
+two engines keep their own answers and that an engine opened after a write
+sees the node it added.
 
 ### 2026-12-06 — `0abae119` (#2768) PORTED: installer writes go through a linked file, and a project install writes only inside the project
 
