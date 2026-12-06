@@ -10257,8 +10257,8 @@ mod tests {
 
     #[test]
     fn exact_name_multi_candidate_ranks_same_file_high_confidence() {
-        // Multiple candidates; the same-file one wins and shares >=2 leading dir
-        // segments with the ref (proximity 2*15=30 >= 30) => confidence 0.7.
+        // Multiple candidates; the same-file one wins, and as the one candidate
+        // in the reference's own file it is a settled pick => confidence 0.9.
         let same = mk(
             "function:same",
             NodeKind::Function,
@@ -10285,6 +10285,39 @@ mod tests {
         );
         let res = match_by_exact_name(&r, &ctx).expect("multi match");
         assert_eq!(res.target_node_id, "function:same");
+        assert!((res.confidence - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exact_name_multi_candidate_near_pick_high_confidence() {
+        // Multiple candidates; the winner, in another file, shares >=2 leading
+        // dir segments with the ref (proximity 2*15=30 >= 30) => confidence 0.7.
+        let near = mk(
+            "function:near",
+            NodeKind::Function,
+            "run",
+            "run",
+            "src/app/a.ts",
+            Language::TypeScript,
+        );
+        let other = mk(
+            "function:other",
+            NodeKind::Function,
+            "run",
+            "run",
+            "far/away/x.ts",
+            Language::TypeScript,
+        );
+        let ctx = Ctx::default().name("run", vec![near, other]);
+        let r = refv(
+            "run",
+            EdgeKind::Calls,
+            "src/app/b.ts",
+            Language::TypeScript,
+            5,
+        );
+        let res = match_by_exact_name(&r, &ctx).expect("multi near match");
+        assert_eq!(res.target_node_id, "function:near");
         assert!((res.confidence - 0.7).abs() < 1e-9);
     }
 
@@ -10317,6 +10350,532 @@ mod tests {
         );
         let res = match_by_exact_name(&r, &ctx).expect("multi far match");
         assert!((res.confidence - 0.4).abs() < 1e-9);
+    }
+
+    // ---- exact-name confidence: what decided the pick scores it ------------
+
+    /// `node` starting and ending at `line`.
+    fn at_line(mut node: Node, line: i64) -> Node {
+        node.start_line = line;
+        node.end_line = line;
+        node
+    }
+
+    /// `node` spanning `start..=end`.
+    fn spanning(mut node: Node, start: i64, end: i64) -> Node {
+        node.start_line = start;
+        node.end_line = end;
+        node
+    }
+
+    /// `reference` written inside the node `from`.
+    fn from(mut reference: RefView, from: &str) -> RefView {
+        reference.from_node_id = from.to_string();
+        reference
+    }
+
+    #[track_caller]
+    fn assert_match(result: Option<ResolvedRef>, target: &str, confidence: f64) {
+        let result =
+            result.unwrap_or_else(|| panic!("no match; expected {target} at {confidence}"));
+        assert_eq!(
+            (result.target_node_id.as_str(), result.confidence),
+            (target, confidence)
+        );
+    }
+
+    /// #211: the one candidate the scope filters leave is the match, counted
+    /// after them: a Rust `impl Error` whose enum-member namesake the
+    /// supertype filter drops reaches the trait at 0.9, not at the proximity
+    /// score of a pick between two.
+    #[test]
+    fn x12_the_survivor_of_the_scope_filters_scores_as_a_lone_candidate() {
+        let member = mk(
+            "enum_member:Error",
+            NodeKind::EnumMember,
+            "Error",
+            "MapperError::Error",
+            "src/lib.rs",
+            Language::Rust,
+        );
+        let trait_node = mk(
+            "trait:Error",
+            NodeKind::Trait,
+            "Error",
+            "Error",
+            "src/ports.rs",
+            Language::Rust,
+        );
+        let ctx = Ctx::default().name("Error", vec![member, trait_node]);
+        let r = refv(
+            "Error",
+            EdgeKind::Implements,
+            "src/lib.rs",
+            Language::Rust,
+            8,
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "trait:Error", 0.9);
+    }
+
+    /// #211: a survivor the filters cut out of several candidates, in
+    /// another language of the reference's code family, is a 0.5 guess: a
+    /// bare Lua call reaches no table's method, which leaves the Luau
+    /// function.
+    #[test]
+    fn x12_a_survivor_in_another_language_of_the_code_family_is_a_guess() {
+        let method = mk(
+            "method:M::shared",
+            NodeKind::Method,
+            "shared",
+            "M::shared",
+            "lib/mod.lua",
+            Language::Lua,
+        );
+        let luau = mk(
+            "function:shared",
+            NodeKind::Function,
+            "shared",
+            "shared",
+            "lib/util.luau",
+            Language::Luau,
+        );
+        let ctx = Ctx::default().name("shared", vec![method, luau]);
+        let r = refv("shared", EdgeKind::Calls, "main.lua", Language::Lua, 2);
+        assert_match(match_by_exact_name(&r, &ctx), "function:shared", 0.5);
+    }
+
+    /// KEEP-RUST (#211): a survivor the filters cut out of several candidates
+    /// is declined, where upstream gives it 0.5, when its language shares no
+    /// code family with the reference's, both having one: a Python class
+    /// extending `Node` is no C++ struct once the enum entry of the name is
+    /// filtered out. (With a language that has none, such as GDScript, see
+    /// `kind_filter_does_not_reach_the_single_candidate_shortcut`.)
+    #[test]
+    fn x12_a_survivor_from_another_code_family_is_declined() {
+        let member = mk(
+            "enum_member:Kind::Node",
+            NodeKind::EnumMember,
+            "Node",
+            "Kind::Node",
+            "native/kind.h",
+            Language::Cpp,
+        );
+        let strukt = mk(
+            "struct:Node",
+            NodeKind::Struct,
+            "Node",
+            "Node",
+            "native/node.h",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default().name("Node", vec![member, strukt]);
+        let r = refv(
+            "Node",
+            EdgeKind::Extends,
+            "app/tree.py",
+            Language::Python,
+            3,
+        );
+        assert_eq!(
+            match_by_exact_name(&r, &ctx).map(|res| res.target_node_id),
+            None
+        );
+    }
+
+    /// `cde4cd74`: of several candidates, the one definition in the call
+    /// site's own file is a settled pick and scores 0.9 however shallow the
+    /// path.
+    #[test]
+    fn n58_the_one_definition_in_the_call_sites_file_is_a_settled_pick() {
+        let own = mk(
+            "function:x.helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "x.py",
+            Language::Python,
+        );
+        let other = mk(
+            "function:other.helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "pkg/other.py",
+            Language::Python,
+        );
+        let ctx = Ctx::default().name("helper", vec![other, own]);
+        let r = refv("helper", EdgeKind::Calls, "x.py", Language::Python, 5);
+        assert_match(match_by_exact_name(&r, &ctx), "function:x.helper", 0.9);
+    }
+
+    /// `cde4cd74`: a pick the file does not settle keeps the proximity score:
+    /// a second candidate in the file, where line distance decides, or the
+    /// caller itself, which a call that lost its receiver reaches too.
+    #[test]
+    fn n58_a_pick_the_file_does_not_settle_keeps_the_proximity_score() {
+        let first = at_line(
+            mk(
+                "function:helper@2",
+                NodeKind::Function,
+                "helper",
+                "helper",
+                "x.c",
+                Language::C,
+            ),
+            2,
+        );
+        let second = at_line(
+            mk(
+                "function:helper@4",
+                NodeKind::Function,
+                "helper",
+                "helper",
+                "x.c",
+                Language::C,
+            ),
+            4,
+        );
+        let other = mk(
+            "function:other.helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "lib/other.c",
+            Language::C,
+        );
+        let ctx = Ctx::default().name("helper", vec![other, first, second]);
+        let r = refv("helper", EdgeKind::Calls, "x.c", Language::C, 6);
+        assert_match(match_by_exact_name(&r, &ctx), "function:helper@4", 0.4);
+
+        let walk = mk(
+            "function:walk",
+            NodeKind::Function,
+            "walk",
+            "walk",
+            "x.py",
+            Language::Python,
+        );
+        let other = mk(
+            "function:other.walk",
+            NodeKind::Function,
+            "walk",
+            "walk",
+            "pkg/other.py",
+            Language::Python,
+        );
+        let ctx = Ctx::default().name("walk", vec![other, walk]);
+        let r = from(
+            refv("walk", EdgeKind::Calls, "x.py", Language::Python, 2),
+            "function:walk",
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "function:walk", 0.4);
+    }
+
+    /// `cde4cd74`: the file settles a method only for a caller inside the
+    /// method's class, and another member only for a caller inside its
+    /// owner, unless the file declares that owner as nothing but a function
+    /// or method (lexical reachability scoped the member already) or not at
+    /// all. A sibling class's method and the entry of an enum beside the
+    /// caller keep the proximity score.
+    #[test]
+    fn n58_a_member_is_settled_only_inside_its_owner() {
+        let run = mk(
+            "method:A::run",
+            NodeKind::Method,
+            "run",
+            "A::run",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let free = mk(
+            "function:run",
+            NodeKind::Function,
+            "run",
+            "run",
+            "pkg/other.h",
+            Language::Cpp,
+        );
+        let in_class = mk(
+            "method:A::go",
+            NodeKind::Method,
+            "go",
+            "A::go",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let outside = mk(
+            "function:go",
+            NodeKind::Function,
+            "go",
+            "go",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default()
+            .name("run", vec![free, run])
+            .node_by_id(in_class)
+            .node_by_id(outside);
+        let call = refv("run", EdgeKind::Calls, "x.cpp", Language::Cpp, 5);
+        assert_match(
+            match_by_exact_name(&from(call.clone(), "method:A::go"), &ctx),
+            "method:A::run",
+            0.9,
+        );
+        assert_match(
+            match_by_exact_name(&from(call, "function:go"), &ctx),
+            "method:A::run",
+            0.4,
+        );
+
+        // An enum's entry, read beside the enum by a function outside it.
+        let entry = mk(
+            "enum_member:Param::Dns",
+            NodeKind::EnumMember,
+            "Dns",
+            "Param::Dns",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let class = mk(
+            "class:Dns",
+            NodeKind::Class,
+            "Dns",
+            "Dns",
+            "dns.h",
+            Language::Cpp,
+        );
+        let param = mk(
+            "enum:Param",
+            NodeKind::Enum,
+            "Param",
+            "Param",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let make = mk(
+            "function:make",
+            NodeKind::Function,
+            "make",
+            "make",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default()
+            .name("Dns", vec![class, entry])
+            .qualified("Param", vec![param])
+            .node_by_id(make);
+        let read = from(
+            refv("Dns", EdgeKind::References, "x.cpp", Language::Cpp, 6),
+            "function:make",
+        );
+        assert_match(
+            match_by_exact_name(&read, &ctx),
+            "enum_member:Param::Dns",
+            0.4,
+        );
+
+        // An owner the file declares only as a function, or not at all: the
+        // caller's whereabouts do not matter.
+        let inner = mk(
+            "function:outer::inner",
+            NodeKind::Function,
+            "inner",
+            "outer::inner",
+            "x.ts",
+            Language::TypeScript,
+        );
+        let elsewhere = mk(
+            "function:inner",
+            NodeKind::Function,
+            "inner",
+            "inner",
+            "lib/inner.ts",
+            Language::TypeScript,
+        );
+        let outer = spanning(
+            mk(
+                "function:outer",
+                NodeKind::Function,
+                "outer",
+                "outer",
+                "x.ts",
+                Language::TypeScript,
+            ),
+            1,
+            10,
+        );
+        let ctx = Ctx::default()
+            .name("inner", vec![elsewhere.clone(), inner])
+            .qualified("outer", vec![outer]);
+        let call = refv("inner", EdgeKind::Calls, "x.ts", Language::TypeScript, 5);
+        assert_match(
+            match_by_exact_name(&call, &ctx),
+            "function:outer::inner",
+            0.9,
+        );
+        let undeclared = mk(
+            "function:ns::helper",
+            NodeKind::Function,
+            "helper",
+            "ns::helper",
+            "x.cpp",
+            Language::Cpp,
+        );
+        let free = mk(
+            "function:helper",
+            NodeKind::Function,
+            "helper",
+            "helper",
+            "lib/helper.h",
+            Language::Cpp,
+        );
+        let ctx = Ctx::default().name("helper", vec![free, undeclared]);
+        let call = refv("helper", EdgeKind::Calls, "x.cpp", Language::Cpp, 5);
+        assert_match(match_by_exact_name(&call, &ctx), "function:ns::helper", 0.9);
+    }
+
+    /// `81559dcc`: proximity is capped, so on a deep tree two copies of one
+    /// symbol tie; the caller's own copy, uniquely closest, wins, and exact
+    /// matching scores it 0.8: the name is not in doubt, only which copy.
+    #[test]
+    fn n61_a_tie_among_copies_goes_to_the_callers_own_copy() {
+        let rc2 = mk(
+            "function:rc2.compute",
+            NodeKind::Function,
+            "compute",
+            "compute",
+            "a/b/c/d/e/f/rc2/util.py",
+            Language::Python,
+        );
+        let rcpro2 = mk(
+            "function:rcpro2.compute",
+            NodeKind::Function,
+            "compute",
+            "compute",
+            "a/b/c/d/e/f/rcpro2/util.py",
+            Language::Python,
+        );
+        let r = refv(
+            "compute",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/rcpro2/main.py",
+            Language::Python,
+            2,
+        );
+        let pool = [rc2.clone(), rcpro2.clone()];
+        assert_eq!(
+            find_best_match(&r, &pool).map(|best| best.id.as_str()),
+            Some("function:rcpro2.compute")
+        );
+        let ctx = Ctx::default().name("compute", vec![rc2, rcpro2]);
+        assert_match(
+            match_by_exact_name(&r, &ctx),
+            "function:rcpro2.compute",
+            0.8,
+        );
+    }
+
+    /// `81559dcc`: without a copy uniquely closest, or when the tied
+    /// candidates are not all copies of one symbol, the first of the tie
+    /// keeps the pick and the proximity score; the caller's own copy being
+    /// the caller keeps the proximity score too.
+    #[test]
+    fn n61_without_a_uniquely_closest_copy_the_pick_stays() {
+        let copy = |id: &str, path: &str| {
+            mk(
+                id,
+                NodeKind::Function,
+                "compute",
+                "compute",
+                path,
+                Language::Python,
+            )
+        };
+        let rc2 = copy("function:rc2", "a/b/c/d/e/f/rc2/util.py");
+        let rcpro2 = copy("function:rcpro2", "a/b/c/d/e/f/rcpro2/util.py");
+        let ctx = Ctx::default().name("compute", vec![rc2.clone(), rcpro2]);
+        let top = refv(
+            "compute",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/top.py",
+            Language::Python,
+            2,
+        );
+        assert_match(match_by_exact_name(&top, &ctx), "function:rc2", 0.7);
+
+        // Another file name: not a copy.
+        let tools = copy("function:tools", "a/b/c/d/e/f/rcpro2/tools.py");
+        let ctx = Ctx::default().name("compute", vec![rc2, tools]);
+        let r = refv(
+            "compute",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/rcpro2/main.py",
+            Language::Python,
+            2,
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "function:rc2", 0.7);
+
+        let walk = |id: &str, path: &str| {
+            mk(
+                id,
+                NodeKind::Function,
+                "walk",
+                "walk",
+                path,
+                Language::Python,
+            )
+        };
+        let ctx = Ctx::default().name(
+            "walk",
+            vec![
+                walk("function:rc2.walk", "a/b/c/d/e/f/rc2/walk.py"),
+                walk("function:rcpro2.walk", "a/b/c/d/e/f/rcpro2/walk.py"),
+            ],
+        );
+        let r = from(
+            refv(
+                "walk",
+                EdgeKind::Calls,
+                "a/b/c/d/e/f/rcpro2/walk.py",
+                Language::Python,
+                2,
+            ),
+            "function:rcpro2.walk",
+        );
+        assert_match(match_by_exact_name(&r, &ctx), "function:rcpro2.walk", 0.7);
+    }
+
+    /// `81559dcc`: the tie rule is `find_best_match`'s, so an Erlang call
+    /// into a header two copies of an application define reaches the
+    /// caller's own copy too; its score stays the header pick's proximity
+    /// score, the 0.8 being exact matching's alone.
+    #[test]
+    fn n61_an_erlang_header_pick_takes_the_callers_own_copy() {
+        let header = |id: &str, path: &str| {
+            mk(
+                id,
+                NodeKind::Function,
+                "f",
+                "defs::f/1",
+                path,
+                Language::Erlang,
+            )
+        };
+        let ctx = Ctx::default().name(
+            "f",
+            vec![
+                header("function:rc2.f", "a/b/c/d/e/f/rc2/include/defs.hrl"),
+                header("function:rcpro2.f", "a/b/c/d/e/f/rcpro2/include/defs.hrl"),
+            ],
+        );
+        let r = refv(
+            "f/1",
+            EdgeKind::Calls,
+            "a/b/c/d/e/f/rcpro2/src/app.erl",
+            Language::Erlang,
+            3,
+        );
+        assert_match(match_reference(&r, &ctx), "function:rcpro2.f", 0.7);
     }
 
     // ================= match_by_qualified_name ================================

@@ -8,6 +8,7 @@
 //! `cargo test --test probes -- pr2392` finds every probe of one family. The
 //! harness and its selector notation are documented in [`support`].
 
+mod exact_name_confidence;
 mod grammar_upgrades;
 mod support;
 
@@ -7525,10 +7526,12 @@ mod java {
     }
 
     /// #2195 with a package only Scala files declare: Scala files index no
-    /// namespace node (neither upstream nor here), so the package is no
-    /// project package and the import owns its name, as upstream decides it.
+    /// namespace node (neither upstream nor here), but the import's leading
+    /// `app` is a project package, so the import owns no name. The Java
+    /// `Circle` of another package is not in reach, which leaves Scala's,
+    /// the class the import names, as the one candidate.
     #[test]
-    fn pr2195_a_package_only_scala_declares_is_outside() {
+    fn pr2195_an_import_of_a_package_only_scala_declares_names_its_class() {
         let project = Project::new()
             .file(
                 "src/scala/Geometry.scala",
@@ -7553,9 +7556,15 @@ mod java {
         );
         assert_eq!(
             edges_from(graph, "src/app/Area.java"),
-            Vec::<String>::new(),
+            ["references Circle"],
             "{}",
             graph.report()
+        );
+        graph.assert_edge(
+            "method app::Area::of",
+            "references",
+            "class Circle @src/scala/Geometry.scala",
+            Some("exact-match"),
         );
     }
 
@@ -20327,12 +20336,13 @@ mod frameworks {
             "class UsersService @src/admin/users.service.ts",
         );
         // The file's own class, though another file is named by the
-        // convention.
+        // convention: the one candidate in the reference's file is a
+        // settled exact-name pick, above the convention's guess.
         graph.assert_edge(
             "method Session::constructor",
             "references",
             "class AuthGuard @src/auth/session.ts",
-            Some("framework"),
+            Some("exact-match"),
         );
         graph.assert_no_edge(
             "method Session::constructor",
@@ -21491,14 +21501,13 @@ mod express {
         }
     }
 
-    /// Strategy 1 asks Express first, as upstream registers it, so where it
-    /// and a later framework answer one reference at the same confidence,
-    /// Express's answer stands. `validateContext()` is a middleware name to
-    /// Express and a context name to React, each `0.8` to the file's own
-    /// declaration; a second declaration elsewhere keeps name matching
-    /// below them. Without Express the edge is React's.
+    /// `validateContext()` is a middleware name to Express and a context
+    /// name to React, each `0.8` to the file's own declaration. A bare call
+    /// reaches no other file's namesake of a name its file binds, so that
+    /// declaration is the one candidate left to name matching, which scores
+    /// it 0.9 and outranks both conventions, with Express or without it.
     #[test]
-    fn express_answers_a_confidence_tie_ahead_of_react() {
+    fn a_files_own_declaration_outranks_the_express_and_react_conventions() {
         let app = "import express from 'express';\nconst app = express();\nfunction validateContext() {\n  return (req: any, res: any, next: any) => next();\n}\napp.use(validateContext());\nexport default app;\n";
         for (dependencies, framework) in [
             ("\"express\":\"^4.18.0\",\"react\":\"^18.2.0\"", "express"),
@@ -21521,9 +21530,9 @@ mod express {
                 "function validateContext @server/app.ts",
             );
             assert_eq!(edges.len(), 1, "{framework}\n{}", graph.report());
-            assert_eq!(edges[0].resolved_by(), Some("framework"));
-            assert_eq!(edges[0].metadata["framework"], framework);
-            assert_eq!(edges[0].confidence(), Some(0.8));
+            assert_eq!(edges[0].resolved_by(), Some("exact-match"));
+            assert_eq!(edges[0].metadata.get("framework"), None);
+            assert_eq!(edges[0].confidence(), Some(0.9));
         }
     }
 }
@@ -44138,16 +44147,17 @@ mod mobile_bridges {
     }
 
     /// KEEP-RUST (W7-21): an Objective-C message to `self` reaches the
-    /// sender's own method by name. Another class's method of the selector
-    /// makes that match score 0.4, below the 0.6 the bridge gives the
-    /// `@objc` Swift method the selector's base name names, but a bridge
-    /// fills in only where no candidate in the message's language is.
+    /// sender's own method by name. A category's method of the selector in
+    /// the sender's file makes that match score 0.4, a pick by line distance,
+    /// below the 0.6 the bridge gives the `@objc` Swift method the selector's
+    /// base name names, but a bridge fills in only where no candidate in the
+    /// message's language is.
     #[test]
     fn w721_a_message_the_sender_answers_stays_off_the_bridge() {
         let project = index(&[
             (
                 "Foo.m",
-                "@implementation Foo\n- (id)objectAtIndex:(NSUInteger)index {\n    return nil;\n}\n- (id)first {\n    return [self objectAtIndex:0];\n}\n@end\n",
+                "@implementation Foo\n- (id)objectAtIndex:(NSUInteger)index {\n    return nil;\n}\n- (id)first {\n    return [self objectAtIndex:0];\n}\n@end\n\n@implementation Foo (Paging)\n- (id)objectAtIndex:(NSUInteger)index {\n    return nil;\n}\n@end\n",
             ),
             (
                 "Bar.m",
@@ -44178,10 +44188,11 @@ mod mobile_bridges {
     }
 
     /// KEEP-RUST (W7-21): a bare JavaScript call reaches the function its
-    /// own file declares. A Java `@ReactMethod` of the name makes that match
-    /// score 0.4, below the bridge's 0.6 answer by name, but the bridge fills
-    /// in only where no candidate in the call's language is. A call through
-    /// `NativeModules.Fx` still reaches the Java method at 0.95.
+    /// own file declares. A Java `@ReactMethod` of the name is no candidate
+    /// of a bare call, so that function is the one left and scores 0.9, above
+    /// the bridge's 0.6 answer by name, which would fill in only where no
+    /// candidate in the call's language is. A call through `NativeModules.Fx`
+    /// still reaches the Java method at 0.95.
     #[test]
     fn w721_a_function_the_file_declares_stays_off_the_bridge() {
         let project = index(&[
@@ -44205,7 +44216,7 @@ mod mobile_bridges {
         );
         let local = out_of(graph, use_feature, "calls");
         assert_eq!(local[0].resolved_by(), Some("exact-match"));
-        assert_eq!(local[0].confidence(), Some(0.4));
+        assert_eq!(local[0].confidence(), Some(0.9));
         let native_feature = node(graph, "nativeFeature", "src/index.ts");
         assert_eq!(
             callees(graph, native_feature),

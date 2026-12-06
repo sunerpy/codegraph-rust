@@ -11844,6 +11844,118 @@ pub fn python_django_model_gains_a_second_candidate_in_its_tier() -> Case {
         )
 }
 
+/// `cde4cd74`: a C++ call's one candidate in its own file settles the match
+/// only inside the class it belongs to. The method moves from a sibling class
+/// into the caller's, and the call it already reached scores 0.9, not 0.4.
+pub fn cpp_exact_match_member_moves_into_caller_class() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Cpp])
+        .file("src/other.h", "inline int area() { return 0; }\n")
+        .file(
+            "src/shapes.cpp",
+            "#include \"other.h\"\nstruct Square {\n  int area() { return 1; }\n};\nstruct Circle {\n  int twice() { return area() * 2; }\n};\n",
+        )
+        .write(
+            "src/shapes.cpp",
+            "#include \"other.h\"\nstruct Square {\n  int side() { return 1; }\n};\nstruct Circle {\n  int area() { return 2; }\n  int twice() { return area() * 2; }\n};\n",
+        )
+        .edge_before("method Circle::twice", "calls", "method Square::area")
+        .edge_after("method Circle::twice", "calls", "method Circle::area")
+}
+
+/// `cde4cd74`: the method moves out of the caller's class into a sibling
+/// one, and the call scores 0.4 again.
+pub fn cpp_exact_match_member_moves_out_of_caller_class() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Cpp])
+        .file("src/other.h", "inline int area() { return 0; }\n")
+        .file(
+            "src/shapes.cpp",
+            "#include \"other.h\"\nstruct Square {\n  int side() { return 1; }\n};\nstruct Circle {\n  int area() { return 2; }\n  int twice() { return area() * 2; }\n};\n",
+        )
+        .write(
+            "src/shapes.cpp",
+            "#include \"other.h\"\nstruct Square {\n  int area() { return 1; }\n};\nstruct Circle {\n  int twice() { return area() * 2; }\n};\n",
+        )
+        .edge_before("method Circle::twice", "calls", "method Circle::area")
+        .edge_after("method Circle::twice", "calls", "method Square::area")
+}
+
+/// `81559dcc`: a second copy of a module appears under another source root.
+/// The unchanged callers in either copy reach their own copy at 0.8: the
+/// first copy's caller kept its target, at 0.9 as the one candidate before,
+/// and the new copy's caller moves to the new copy.
+pub fn python_exact_match_copy_file_added() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Python])
+        .file("a/b/c/d/e/f/rc2/util.py", "def compute():\n    return 1\n")
+        .file(
+            "a/b/c/d/e/f/rc2/main.py",
+            "def run():\n    return compute()\n",
+        )
+        .file(
+            "a/b/c/d/e/f/rcpro2/main.py",
+            "def run():\n    return compute()\n",
+        )
+        .write(
+            "a/b/c/d/e/f/rcpro2/util.py",
+            "def compute():\n    return 1\n",
+        )
+        .edge_before(
+            "function run @a/b/c/d/e/f/rcpro2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rc2/util.py",
+        )
+        .edge_throughout(
+            "function run @a/b/c/d/e/f/rc2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rc2/util.py",
+        )
+        .edge_after(
+            "function run @a/b/c/d/e/f/rcpro2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rcpro2/util.py",
+        )
+        .no_edge_after(
+            "function run @a/b/c/d/e/f/rcpro2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rc2/util.py",
+        )
+}
+
+/// `81559dcc`: one copy of a duplicated module goes. The unchanged callers
+/// reach the copy left, now the one candidate, at 0.9: the first copy's
+/// caller keeps its target, the gone copy's caller moves to it.
+pub fn python_exact_match_copy_file_removed() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Python])
+        .file("a/b/c/d/e/f/rc2/util.py", "def compute():\n    return 1\n")
+        .file(
+            "a/b/c/d/e/f/rcpro2/util.py",
+            "def compute():\n    return 1\n",
+        )
+        .file(
+            "a/b/c/d/e/f/rc2/main.py",
+            "def run():\n    return compute()\n",
+        )
+        .file(
+            "a/b/c/d/e/f/rcpro2/main.py",
+            "def run():\n    return compute()\n",
+        )
+        .remove("a/b/c/d/e/f/rcpro2/util.py")
+        .edge_before(
+            "function run @a/b/c/d/e/f/rcpro2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rcpro2/util.py",
+        )
+        .edge_throughout(
+            "function run @a/b/c/d/e/f/rc2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rc2/util.py",
+        )
+        .edge_after(
+            "function run @a/b/c/d/e/f/rcpro2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rc2/util.py",
+        )
+}
+
 /// W7-19b (#2225): the second model goes away: the pick is Django's again.
 pub fn python_django_model_loses_its_second_candidate() -> Case {
     Case::new(Change::AddCompetitor, &[Language::Python])
@@ -15129,7 +15241,10 @@ pub fn go_route_handler_leaves_another_file_of_its_package() -> Case {
 
 /// A bare parameter type `Order`, its package's own `type Order` (and a
 /// build-tag twin of it) perhaps beside it, and namesakes in other
-/// packages; once with the type written through `model`.
+/// packages; once with the type written through `model`. The other
+/// packages' files are `orders.go`: in an `order.go` of their own, the
+/// namesakes would be copies of the type, and exact name matching scores
+/// the caller's own copy 0.8, above the convention's 0.7.
 const GO_SHIP_FILE: &str = "api/ship.go";
 const GO_SHIP: &str = "package api\n\nfunc Ship(o Order) int { return 0 }\n";
 const GO_SHIP_QUALIFIED: &str = "package api\n\nimport \"example.com/shop/model\"\n\nfunc Ship(o model.Order) int { return 0 }\n";
@@ -15137,16 +15252,16 @@ const GO_API_ORDER_FILE: &str = "api/order.go";
 const GO_API_ORDER: &str = "package api\n\ntype Order struct{}\n";
 const GO_API_ORDER_TWIN_FILE: &str = "api/order_windows.go";
 const GO_API_ORDER_TWIN: &str = "//go:build windows\n\npackage api\n\ntype Order struct{}\n";
-const GO_MODEL_ORDER_FILE: &str = "model/order.go";
+const GO_MODEL_ORDER_FILE: &str = "model/orders.go";
 const GO_MODEL_ORDER: &str = "package model\n\ntype Order struct{}\n";
-const GO_STORE_ORDER_FILE: &str = "store/order.go";
+const GO_STORE_ORDER_FILE: &str = "store/orders.go";
 const GO_STORE_ORDER: &str = "package store\n\ntype Order struct{}\n";
 const GO_SHIP_API_ORDER: (&str, &str, &str) =
     ("function Ship", "references", "struct Order @api/order.go");
 const GO_SHIP_MODEL_ORDER: (&str, &str, &str) = (
     "function Ship",
     "references",
-    "struct Order @model/order.go",
+    "struct Order @model/orders.go",
 );
 const GO_SHIP_ORDER_TWIN: (&str, &str, &str) = (
     "function Ship",
