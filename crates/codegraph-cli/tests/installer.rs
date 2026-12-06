@@ -2832,3 +2832,124 @@ fn a_link_to_a_file_on_another_volume_is_written_in_that_files_folder() {
     );
     assert!(left.is_empty(), "{left:?}: {out}");
 }
+
+// ===================== The skill's files are reported like the others ========
+//
+// A write to the skill's `SKILL.md` or its marker that went wrong was reported
+// `Skipped` and the command still exited 0, and a local uninstall that left a
+// skill file alone because it is outside the project said CodeGraph was not
+// configured. They are reported like any other file now: `Failed`, which makes
+// the command exit non-zero once every agent was handled, or `Skipped` with
+// the note that says why.
+
+#[test]
+fn a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_are_refreshed() {
+    if !file_links_work(
+        "a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_are_refreshed",
+    ) {
+        return;
+    }
+    let fx = Fixture::new("skill-write-failure");
+    fx.run(&["install", "--target=claude,codex", "--global", "--yes"]);
+    // Claude Code's skill file is now a link into a folder that is gone, while
+    // its instructions file is fine.
+    let skill = fx.home.join(".claude/skills/codegraph/SKILL.md");
+    fs::remove_file(&skill).unwrap();
+    fs::remove_file(skill.with_file_name(".codegraph-skill.json")).unwrap();
+    let gone = fx.root.join("gone").join("SKILL.md");
+    let text = fx.link(&skill, &gone);
+    // Codex CLI's skill is missing and its section is out of date.
+    let codex_skill = fx.home.join(".agents/skills/codegraph/SKILL.md");
+    fs::remove_file(&codex_skill).unwrap();
+    let codex_md = global_instructions(&fx, "codex");
+    fs::write(&codex_md, format!("{LEGACY_BLOCK}\n")).unwrap();
+    let failed = format!("Claude Code: Failed (left unchanged) {}\n", fx.shown(&skill));
+    let names_the_link = |args: &[&str], out: &str| {
+        let note = out
+            .lines()
+            .find(|line| line.contains(&format!("{} is a link to ", skill.display())))
+            .unwrap_or_else(|| panic!("{args:?}: no note naming the link: {out}"));
+        assert!(
+            note.starts_with("Claude Code: ")
+                && note.contains(&gone.display().to_string())
+                && note.contains("its folder does not exist"),
+            "{args:?}: {note}"
+        );
+    };
+
+    let args = ["skill", "update", "--target=claude,codex", "--global"];
+    let output = fx.output(&args);
+    let out = all_output(&output);
+    assert!(!output.status.success(), "{args:?}: {out}");
+    assert!(out.contains(&failed), "{args:?}: {out}");
+    names_the_link(&args, &out);
+    assert!(codex_skill.is_file(), "{args:?}: {out}");
+    assert_eq!(
+        read(&codex_md),
+        format!("{}\n", fresh_section("codex", "global")),
+        "{args:?}: {out}"
+    );
+
+    for args in [
+        &["install", "--target=claude", "--yes"][..],
+        &["skill", "install", "--target=claude"],
+    ] {
+        let output = fx.output(args);
+        let out = all_output(&output);
+        assert!(!output.status.success(), "{args:?}: {out}");
+        assert!(out.contains(&failed), "{args:?}: {out}");
+        names_the_link(args, &out);
+    }
+    assert_eq!(link_text(&skill), Some(text));
+    assert!(!gone.parent().unwrap().exists());
+}
+
+#[test]
+fn a_project_skill_folder_that_links_out_of_the_project_is_named_by_uninstall_and_skill_uninstall()
+{
+    // The project's `.agents/skills` is a link to the folder that holds the
+    // global CodeGraph skill, outside the project.
+    let fx = Fixture::new("skill-folder-out");
+    fx.run(&["skill", "install", "--target=codex", "--global"]);
+    let outside = fx.home.join(".agents").join("skills");
+    let files = [
+        outside.join("codegraph").join("SKILL.md"),
+        outside.join("codegraph").join(".codegraph-skill.json"),
+    ];
+    let before: Vec<Vec<u8>> = files.iter().map(|file| fs::read(file).unwrap()).collect();
+    make_folder_link(&outside, &fx.project.join(".agents").join("skills"));
+    let skill = fx
+        .cwd()
+        .join(".agents")
+        .join("skills")
+        .join("codegraph")
+        .join("SKILL.md");
+
+    for args in [
+        &["uninstall", "--target=codex", "--local"][..],
+        &["skill", "uninstall", "--target=codex", "--location=local"],
+    ] {
+        let output = fx.output(args);
+        let out = all_output(&output);
+        assert!(output.status.success(), "{args:?}: {out}");
+        assert!(
+            out.contains(&format!(
+                "Codex CLI: Skipped (left unchanged) {}\n",
+                skill.display()
+            )),
+            "{args:?}: {out}"
+        );
+        let note = out
+            .lines()
+            .find(|line| line.contains(&format!("{} leads through a link to ", skill.display())))
+            .unwrap_or_else(|| panic!("{args:?}: no note naming the link: {out}"));
+        assert!(
+            note.starts_with("Codex CLI: ") && note.contains("outside the project"),
+            "{args:?}: {note}"
+        );
+        assert!(!out.contains("nothing to remove"), "{args:?}: {out}");
+        for (file, bytes) in files.iter().zip(&before) {
+            assert_eq!(&fs::read(file).unwrap(), bytes, "{args:?}: {out}");
+        }
+    }
+}
