@@ -541,11 +541,13 @@ pub fn read_file_to_string(path: &Path) -> io::Result<String> {
 /// shared file. The write lands on the file at the end of the link instead,
 /// and the link, relative or absolute, is left as it was. A link to a file
 /// that does not exist yet gets that file created, but only in a folder that
-/// exists: no folder is ever created where a link points. When the file a
-/// link leads to can't be written, the error names the link and its target,
-/// and nothing changes; when that file is a folder, nothing is made at all
-/// ([`refuse_a_folder`]). During a local install nothing is written whose
-/// real location is outside the project ([`ProjectWrites`]).
+/// exists: no folder is ever created where a link points, and a file in a
+/// folder that is a link into a folder not made yet is not written
+/// ([`refuse_a_link_on_the_way`]). When the file a link leads to can't be
+/// written, the error names the link and its target, and nothing changes;
+/// when that file is a folder, nothing is made at all ([`refuse_a_folder`]).
+/// During a local install nothing is written whose real location is outside
+/// the project ([`ProjectWrites`]).
 pub fn atomic_write_file(path: &Path, content: &str) -> io::Result<()> {
     match write_target(path)? {
         WriteTarget::Path => {
@@ -593,10 +595,12 @@ enum WriteTarget {
 /// Where a write to `path` lands, once the project fence allows it. A link
 /// that can't be written through because the folder it leads into is not
 /// there is judged by the fence first, where it would lead: one out of the
-/// project or into git metadata is left alone like any other there.
+/// project or into git metadata is left alone like any other there. So is a
+/// path in a folder that is such a link ([`refuse_a_link_on_the_way`]).
 fn write_target(path: &Path) -> io::Result<WriteTarget> {
     if !is_link(path) {
         check_within_project(path, None)?;
+        refuse_a_link_on_the_way(path)?;
         return Ok(WriteTarget::Path);
     }
     let target = match link_target(path) {
@@ -610,6 +614,48 @@ fn write_target(path: &Path) -> io::Result<WriteTarget> {
     };
     check_within_project(path, Some(&target))?;
     Ok(WriteTarget::Link(target))
+}
+
+/// Refuse a write or a folder at `path` in a folder that is a link leading
+/// nowhere yet, before anything is made: no folder is made where a link
+/// points, and making the folder would fail on the link anyway, with an error
+/// that names neither. The note is the one of a link into a folder that does
+/// not exist: it names the link and where the file would be
+/// ([`resolved_as_far_as_it_goes`]), or says that the link can't be
+/// followed. `path` itself counts when it is a link, as a folder
+/// [`create_dirs`] makes may be.
+fn refuse_a_link_on_the_way(path: &Path) -> io::Result<()> {
+    let Some(link) = link_on_the_way(path) else {
+        return Ok(());
+    };
+    Err(match resolved_as_far_as_it_goes(path, 0) {
+        Ok(target) => link_write_error(
+            link,
+            Some(&target),
+            io::Error::from(io::ErrorKind::NotFound),
+        ),
+        Err(error) => link_write_error(link, None, error),
+    })
+}
+
+/// The first part of `path`, from its end, that is a link leading nowhere
+/// yet: into a folder not made yet, or one the system gives up on, a loop.
+/// `None` once a part resolves, as everything before it does too.
+fn link_on_the_way(path: &Path) -> Option<&Path> {
+    for part in path.ancestors() {
+        if part.as_os_str().is_empty() {
+            break;
+        }
+        match fs::metadata(part) {
+            Ok(_) => return None,
+            Err(error) if is_link(part) => {
+                let nowhere = error.kind() == io::ErrorKind::NotFound || is_too_many_links(&error);
+                return nowhere.then_some(part);
+            }
+            Err(_) => {}
+        }
+    }
+    None
 }
 
 /// Write `content` to `path` through a temporary file in the same folder,
@@ -1012,9 +1058,12 @@ pub fn delete_empty_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// `fs::create_dir_all`, except that during a local install no folder is
-/// made whose real location is outside the project ([`ProjectWrites`]).
+/// made whose real location is outside the project ([`ProjectWrites`]), and
+/// none where a link on the way leads nowhere yet
+/// ([`refuse_a_link_on_the_way`]).
 pub fn create_dirs(dir: &Path) -> io::Result<()> {
     check_within_project(dir, None)?;
+    refuse_a_link_on_the_way(dir)?;
     fs::create_dir_all(dir)
 }
 
