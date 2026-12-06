@@ -2486,7 +2486,11 @@ the readers.
   4 MiB, or (where it is read as text) is not UTF-8 counts as absent, as a
   missing file does. A reader that already had a size limit keeps it. Godot
   scenes and their `.gd.uid` sidecars are read from regular files only, with no
-  size limit.
+  size limit. A workspace member is a folder inside the project: a `workspaces`
+  or `pnpm-workspace.yaml` entry that leaves it (`../shared`, `../*`, an
+  absolute path) names none, and no `package.json` or folder outside the
+  project is read for one
+  ([`architecture.md`](architecture.md#resolution)).
 - **The project `config.toml`.** The selected index root's `config.toml` gives
   the defaults when it is missing, a dangling link included. When it is not a
   regular file or is larger than 4 MiB, the command fails, as it already does

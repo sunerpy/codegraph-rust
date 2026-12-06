@@ -372,8 +372,25 @@ framework's virtual module (`$app/…`, `astro:…`); an alias the resolver does
 not follow (`$lib/…`, `~/…`) stays the project's. A JS-family import's path
 alias comes from the `tsconfig.json` or `jsconfig.json` nearest the importing
 file below the root that declares `paths` (a monorepo app's own `@/*`, upstream
-#2165), then from the root's. An ArkTS import resolves as a TypeScript one,
-with ArkTS's own extensions and ohpm's `Index.ets` entry, and a bare name an
+#2165), then from the root's. A bare JS-family import of a workspace member's
+package resolves into the member's folder. The members are the folders the root
+`package.json`'s `workspaces` (an array, or Yarn's `{ "packages": [...] }`) and
+`pnpm-workspace.yaml`'s `packages` name, a glob matched folder by folder: `*`,
+`?` and `{a,b}` within a name, `**` across folders, breadth-first with each
+folder's names in name order, so a member nearer the root keeps a name a deeper
+one also declares. A wildcard never matches a dot folder, `node_modules` or
+`bower_components`, and a `**` also skips `test` and `tests`; a folder the glob
+writes out is entered whatever its name. One glob lists at most 10,000 folders,
+none more than eight levels below its literal prefix, and what a negated glob
+(`!**/example`) matches is no member. An entry is read with `\` as `/` and
+normalized lexically (`lexical_relative`): one that could leave the root
+(`../x`, `../*`, `packages/../../x`, an absolute, drive or UNC path) names no
+member, and nothing outside the project is read or listed for it. Every folder
+the loader reads is joined to the root under the same rule, which also refuses
+a first segment shaped like a drive (`C:web`). A member folder that is a link
+inside the project to a folder outside it still counts: the rule is lexical,
+and indexing follows such a link too. An ArkTS import resolves as a TypeScript
+one, with ArkTS's own extensions and ohpm's `Index.ets` entry, and a bare name an
 `oh-package.json5` `file:` dependency declares is the workspace member it
 names, which resolves to the member's `main`: a bounded walk reads every
 `oh-package.json5` of the project, and a name two manifests point at different
@@ -1326,7 +1343,7 @@ that file's row rather than its source; the `class_heads_version` marker is
 withdrawn and restored with the others. Resolution also reads control files, which are no
 source files: the JS/TS path-alias configs along their `extends` chains (the
 root's, and those in each directory above a JavaScript-family file), the
-workspace manifests and the folders a workspace glob lists, the
+workspace manifests and each folder a workspace glob's walk lists, the
 `oh-package.json5` manifests the ohpm walk reads, the `package.json`
 and Deno manifests above each JavaScript-family file and the `package.json`
 files framework detection reads, the `angular.json` and `nx.json` in each
@@ -1353,9 +1370,10 @@ row (the detected frameworks, sorted, and, when a framework runs only in its
 own apps, a digest of where it runs). The `angular.json` and `nx.json` markers
 and the `package.json` files framework detection reads are probed only where
 `lexical_relative`, the rule their readers apply, keeps them; it also refuses a
-first segment shaped like a Windows drive (`C:web`) on every host. A workspace
-member's `package.json` keeps its digest there, since the workspace loader reads
-it without that rule.
+first segment shaped like a Windows drive (`C:web`) on every host. The workspace
+loader applies the same rule to its entries and to every folder it reads, so a
+member's `package.json` is read, and given a digest, only where the rule keeps
+it.
 A sync re-reads a kind's inputs (a CLI sync always; a watcher's when a
 path it was handed is a recorded input, a control file of the kind, or a folder
 coming into a workspace glob's listing, or when a file of the kind came, went

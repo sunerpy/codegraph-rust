@@ -998,6 +998,17 @@ to match.
   macros then decide whether a call is a macro expansion. Such a file comes
   and goes without changing the index, so no sync would resolve the import
   again (`import_resolver.rs`, `c_macro_visibility.rs`).
+- **npm, Yarn and pnpm workspace members (#3351, #2638).** An entry is
+  normalized lexically before it is expanded, so `packages/*/..` names
+  `packages`, where colby walks the `..` segment as a folder name and finds no
+  member. An entry with a drive (`C:/x`, `C:x`) names no member on any host,
+  and neither does a folder at the root named like a drive
+  (`C:web`, an ordinary name on Linux and macOS), written out or found by a
+  glob: the loader applies the lexical rule the other project readers apply
+  (`pathutil::lexical_relative`), where colby on Linux and macOS takes `C:/x`
+  for a folder `C:` of the project. A glob's `?` matches one character, where
+  colby's expression matches one UTF-16 code unit, and the walk skips a folder
+  whose name the index cannot store, as the scan does (`workspace_packages.rs`).
 - **ohpm workspace members (W7-24a1).** The walk for `oh-package.json5` lists
   each directory in name order, where colby reads `readdir` order, which
   decides what its directory budget cuts; it follows no link to a directory
