@@ -1777,8 +1777,17 @@ mod tests {
         for index in 0..codegraph_resolve::workspace_packages::GLOB_DIR_BUDGET {
             std::fs::create_dir_all(root.join(format!("a/f{index:05}"))).unwrap();
         }
-        let full = check(&store, &root, true, false, &[], &[]).unwrap();
-        let watched = check(&store, &root, false, false, &["a/f00000".to_string()], &[]).unwrap();
+        // Under a subscriber of its own: these reads stop at the budget and
+        // log it, and `tracing` caches a callsite's interest, so a log
+        // callsite first reached on a thread with no subscriber can stay
+        // disabled for the tests that record this module's events.
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (full, watched) = tracing::subscriber::with_default(LevelRecorder(events), || {
+            (
+                check(&store, &root, true, false, &[], &[]).unwrap(),
+                check(&store, &root, false, false, &["a/f00000".to_string()], &[]).unwrap(),
+            )
+        });
         drop(store);
         let members =
             codegraph_resolve::workspace_packages::load_workspace_packages(&root.to_string_lossy())
@@ -1996,6 +2005,9 @@ mod tests {
         }
         let levels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         tracing::subscriber::with_default(LevelRecorder(levels.clone()), || {
+            // A callsite another thread reached first may be cached as
+            // disabled for this subscriber; ask every subscriber again.
+            tracing::callsite::rebuild_interest_cache();
             for tree in [&trees[0], &trees[0], &trees[1]] {
                 digests_of(ControlKind::Js, &tree.root(), &[]);
             }
