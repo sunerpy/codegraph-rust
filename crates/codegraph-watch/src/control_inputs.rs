@@ -36,7 +36,10 @@
 //! which frameworks a sync detects); a framework that
 //! came or went, or a manifest edit that moves which files a framework that
 //! runs only in its own apps extracts, re-extracts every file, since
-//! framework nodes are made at extraction. The rows are written last;
+//! framework nodes are made at extraction. Before it does so, or extracts
+//! every Lua file again for new Lua loader names, a sync removes the files
+//! among them that are gone from disk and compares again from the files
+//! left, so the rows describe the files it leaves. The rows are written last;
 //! `control_inputs_version` is withdrawn and restored with the other
 //! markers, and `frameworks_version` only by a sync that re-extracts for a
 //! framework change.

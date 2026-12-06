@@ -1138,40 +1138,20 @@ fn sync_paths_with_store(
     // N2).
     let extraction_dependents: BTreeSet<String> = dependent_sites.keys().cloned().collect();
 
-    // What resolution reads of the control files (W5-06), compared once the
-    // paths are processed and before any lane reads the changes: a kind that
-    // moved re-resolves its files whole below, and a framework that came or
-    // went re-extracts every file now, so the lanes see those files too.
-    let control = crate::control_inputs::check(
+    // What resolution reads of the control files and the Dart pubspec
+    // manifests (W5-06), compared once the paths are processed and before any
+    // lane reads the changes: a kind that moved re-resolves its files whole
+    // below, and a framework that came or went re-extracts every file now, so
+    // the lanes see those files too.
+    let (mut control, mut pubspecs) = check_control_inputs(
         store,
         project_root,
         scanned.is_some(),
         control_bootstrap,
         &requested,
-        &changed_names.membership,
+        &mut changed_names,
+        &mut synthesis_reuse,
     )?;
-    if control.any() {
-        changed_names.begin_mutation(store)?;
-        synthesis_reuse.whole(store)?;
-    }
-    // The pubspec manifests the Dart library model reads (W5-06), compared
-    // with their rows once the paths are processed: when they moved, the
-    // Dart lane compares the sync's two states, each with its own.
-    let dart_manifests_touched = scanned.is_some()
-        || requested
-            .iter()
-            .any(|path| crate::dart_libraries::is_pubspec_path(path))
-        || changed_names
-            .added_files
-            .iter()
-            .chain(&changed_names.removed_files)
-            .any(|path| path.ends_with(".dart"));
-    let pubspecs =
-        crate::dart_libraries::pubspec_check(store, project_root, dart_manifests_touched)?;
-    if pubspecs.moved() {
-        changed_names.begin_mutation(store)?;
-        synthesis_reuse.whole(store)?;
-    }
     let any_bootstrap = surface_bootstrap
         || cpp_bootstrap
         || java_bootstrap
@@ -1224,13 +1204,53 @@ fn sync_paths_with_store(
         .with_lua_loaders(Arc::clone(&scope.options.lua_loaders));
     let mut frameworks = Vec::new();
     let mut frameworks_changed = false;
+    // Whether the Lua loader names changed, or the record of them is
+    // missing: every Lua and Luau file is extracted again below (W9-02).
+    let lua_reextract = matches!(
+        loaders_change,
+        crate::lua_modules::LoadersChange::Loaders | crate::lua_modules::LoadersChange::Bootstrap
+    );
     if block {
-        {
-            let context = resolver.store_context(store);
-            resolver.initialize(&context);
+        (frameworks, frameworks_changed) = detect_frameworks(&mut resolver, store)?;
+        // Extracting every stored file again for a framework change, or every
+        // Lua file for the loaders, drops the row of one gone from disk, which
+        // the sync was not handed: the control inputs, the manifests and the
+        // frameworks above were read with it, and a fresh index reads them
+        // without it. So the files gone go first, judged by the stat
+        // `sync_one` starts with, and those are read again from the files
+        // left. A framework change only the Lua files' removal brings has
+        // every other file judged too.
+        let mut judge = if frameworks_changed {
+            Some(GoneFiles::Every)
+        } else {
+            lua_reextract.then_some(GoneFiles::Lua)
+        };
+        while let Some(files) = judge {
+            if !remove_gone_files(
+                project_root,
+                store,
+                files,
+                &mut listings,
+                &mut outcome,
+                &mut dependent_sites,
+                &mut dependent_fallbacks,
+                &mut changed_names,
+                &mut reindexed,
+            )? {
+                break;
+            }
+            (control, pubspecs) = check_control_inputs(
+                store,
+                project_root,
+                scanned.is_some(),
+                control_bootstrap,
+                &requested,
+                &mut changed_names,
+                &mut synthesis_reuse,
+            )?;
+            (frameworks, frameworks_changed) = detect_frameworks(&mut resolver, store)?;
+            judge = (files == GoneFiles::Lua && frameworks_changed).then_some(GoneFiles::Every);
         }
-        frameworks = resolver.framework_signature();
-        frameworks_changed = crate::control_inputs::frameworks_changed(store, &frameworks)?;
     }
     if frameworks_changed {
         changed_names.begin_mutation(store)?;
@@ -1270,11 +1290,7 @@ fn sync_paths_with_store(
     // (W9-02): when the loader names changed, or the record is missing,
     // every Lua and Luau file is extracted again, before any lane reads
     // the changes. A framework change has re-extracted every file already.
-    if matches!(
-        loaders_change,
-        crate::lua_modules::LoadersChange::Loaders | crate::lua_modules::LoadersChange::Bootstrap
-    ) && !frameworks_changed
-    {
+    if lua_reextract && !frameworks_changed {
         let skip =
             |path: &str| reindexed.contains(path) || changed_names.removed_files.contains(path);
         for path in crate::lua_modules::every_lua_file(store, &skip)? {
@@ -2989,6 +3005,155 @@ pub(crate) fn default_db_path(project_root: &Path) -> Result<PathBuf> {
     .current_db())
 }
 
+/// What resolution reads of the control files and of the Dart pubspec
+/// manifests (W5-06), compared with their rows for the files `store` holds:
+/// `full` (the CLI's full sync) re-reads every kind, `requested` and the
+/// membership changes so far say which kinds and whether the manifests are
+/// read otherwise, and `bootstrap` counts every kind as moved. A kind or the
+/// manifests that moved withdraw the markers and run the synthesis stage
+/// whole.
+fn check_control_inputs(
+    store: &Store,
+    project_root: &Path,
+    full: bool,
+    bootstrap: bool,
+    requested: &[String],
+    changed_names: &mut ChangedNames,
+    synthesis_reuse: &mut SynthesisReuse,
+) -> Result<(
+    crate::control_inputs::ControlCheck,
+    crate::dart_libraries::PubspecCheck,
+)> {
+    let control = crate::control_inputs::check(
+        store,
+        project_root,
+        full,
+        bootstrap,
+        requested,
+        &changed_names.membership,
+    )?;
+    if control.any() {
+        changed_names.begin_mutation(store)?;
+        synthesis_reuse.whole(store)?;
+    }
+    // The pubspec manifests the Dart library model reads: when they moved,
+    // the Dart lane compares the sync's two states, each with its own.
+    let dart_manifests_touched = full
+        || requested
+            .iter()
+            .any(|path| crate::dart_libraries::is_pubspec_path(path))
+        || changed_names
+            .added_files
+            .iter()
+            .chain(&changed_names.removed_files)
+            .any(|path| path.ends_with(".dart"));
+    let pubspecs =
+        crate::dart_libraries::pubspec_check(store, project_root, dart_manifests_touched)?;
+    if pubspecs.moved() {
+        changed_names.begin_mutation(store)?;
+        synthesis_reuse.whole(store)?;
+    }
+    Ok((control, pubspecs))
+}
+
+/// The frameworks `resolver` detects for the files `store` holds, as the
+/// frameworks row records them, and whether they differ from the row's
+/// (W5-06).
+fn detect_frameworks(
+    resolver: &mut ReferenceResolver,
+    store: &Store,
+) -> Result<(Vec<String>, bool)> {
+    {
+        let context = resolver.store_context(store);
+        resolver.initialize(&context);
+    }
+    let frameworks = resolver.framework_signature();
+    let changed = crate::control_inputs::frameworks_changed(store, &frameworks)?;
+    Ok((frameworks, changed))
+}
+
+/// The stored files a sync about to extract them again judges gone first
+/// ([`remove_gone_files`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoneFiles {
+    /// Every one, for a framework change.
+    Every,
+    /// The Lua and Luau files, for the Lua loader names.
+    Lua,
+}
+
+/// Removes, before `files` are extracted again, the row of each that is gone
+/// from disk or at a path where the scan admits no file, judged by the stat
+/// `sync_one` starts with ([`tracked_stat`]) and removed as `sync_one`
+/// removes it; a file this sync changed or removed already is left alone.
+/// Returns whether a row went.
+#[allow(clippy::too_many_arguments)]
+fn remove_gone_files(
+    project_root: &Path,
+    store: &mut Store,
+    files: GoneFiles,
+    listings: &mut ListingCache,
+    outcome: &mut SyncOutcome,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+    changed_names: &mut ChangedNames,
+    reindexed: &mut HashSet<String>,
+) -> Result<bool> {
+    let skip = |path: &str| reindexed.contains(path) || changed_names.removed_files.contains(path);
+    let candidates = match files {
+        GoneFiles::Every => store
+            .all_files()?
+            .into_iter()
+            .map(|file| file.path)
+            .filter(|path| !skip(path))
+            .collect(),
+        GoneFiles::Lua => crate::lua_modules::every_lua_file(store, &skip)?,
+    };
+    let mut removed = false;
+    for path in candidates {
+        if tracked_stat(project_root, store, &path, listings)?.is_some() {
+            continue;
+        }
+        if remove_tracked_file(
+            store,
+            &path,
+            outcome,
+            dependent_sites,
+            dependent_fallbacks,
+            changed_names,
+        )? {
+            reindexed.insert(path);
+            removed = true;
+        }
+    }
+    Ok(removed)
+}
+
+/// What `sync_one` judges a stored path by before it reads it: the stat of
+/// the regular file there; the error of a stat refused for a reason other
+/// than the path naming no regular file (a directory on it lost its search
+/// permission), for a file that is there but cannot be read; `None` where
+/// no regular file is, or where the scan admits none though the lookup that
+/// would tell is refused as well ([`scan_admits_no_file`]).
+fn tracked_stat(
+    project_root: &Path,
+    store: &Store,
+    relative: &str,
+    listings: &mut ListingCache,
+) -> Result<Option<std::io::Result<fs::Metadata>>> {
+    Ok(match fs::metadata(project_root.join(relative)) {
+        Ok(metadata) if metadata.is_file() => Some(Ok(metadata)),
+        Err(error) if SourceText::of_failed_read(&error).is_some() => {
+            if scan_admits_no_file(project_root, store, relative, listings)? {
+                None
+            } else {
+                Some(Err(error))
+            }
+        }
+        _ => None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_one(
     project_root: &Path,
@@ -3014,16 +3179,10 @@ fn sync_one(
     // lookup that would tell is refused as well: one behind a link the scan
     // cannot follow, or one its directory lists as no regular file or does
     // not list. A fresh index has no row for such a path either.
-    let stat = match (!force_absent).then(|| fs::metadata(&full)) {
-        Some(Ok(metadata)) if metadata.is_file() => Some(Ok(metadata)),
-        Some(Err(error)) if SourceText::of_failed_read(&error).is_some() => {
-            if scan_admits_no_file(project_root, store, relative, listings)? {
-                None
-            } else {
-                Some(Err(error))
-            }
-        }
-        _ => None,
+    let stat = if force_absent {
+        None
+    } else {
+        tracked_stat(project_root, store, relative, listings)?
     };
     let Some(stat) = stat else {
         return remove_tracked_file(
