@@ -360,10 +360,42 @@ pub fn pending_full_inventory(
     full_inventory(project_root, store, &scope)
 }
 
+/// The most threads a full inventory judges its files on, however many CPUs
+/// the process may use. On a 32-CPU Linux host a 40,000-file inventory took no
+/// less wall time on more than eight threads, and on 32 it spent about six
+/// times the system time it did on eight.
+const INVENTORY_MAX_THREADS: usize = 8;
+
+/// The files a full inventory has for each of its threads at least: an
+/// inventory of fewer files than this is judged on the calling thread alone.
+const INVENTORY_FILES_PER_THREAD: usize = 256;
+
+/// How many files an inventory thread takes at a time, at most.
+const INVENTORY_BATCH: usize = 64;
+
 fn full_inventory(
     project_root: &Path,
     store: &Store,
     scope: &ProjectScope,
+) -> Result<PendingChanges> {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    full_inventory_on(
+        project_root,
+        store,
+        scope,
+        cpus.min(INVENTORY_MAX_THREADS),
+        INVENTORY_FILES_PER_THREAD,
+    )
+}
+
+/// [`full_inventory`] with its files judged on at most `max_threads` threads,
+/// and on no more than one for each `files_per_thread` files (0 counts as 1).
+fn full_inventory_on(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    max_threads: usize,
+    files_per_thread: usize,
 ) -> Result<PendingChanges> {
     let scan = codegraph_extract::engine::scan_project_with_stats(project_root, &scope.options)?;
     // A status read only notes the skipped names; init and sync report them.
@@ -386,27 +418,25 @@ fn full_inventory(
     // never the store, so the files are judged in parallel: an unchanged one
     // costs a stat and an open, and this inventory answers `status` wherever
     // git's fast path declines, as `core.ignorecase` makes it by default on
-    // Windows and macOS. Collecting keeps the scan's order.
-    let changes = on_disk
-        .par_iter()
-        .map(|relative| {
-            // The scan yields stored forms only (S1b-1).
-            debug_assert!(
-                codegraph_core::project_path::is_stored_form(relative),
-                "scan produced {relative:?}"
-            );
-            let full = project_root.join(relative);
-            match tracked.get(relative) {
-                None => untracked_is_added(&full, relative, max_file_size)
-                    .then_some(ScannedChange::Added),
-                Some(stored) => {
-                    let reread = rehash.covers(relative);
-                    tracked_change(&full, relative, stored, max_file_size, reread)
-                        .map(ScannedChange::Tracked)
-                }
+    // Windows and macOS.
+    let changes = judge_scanned(&on_disk, max_threads, files_per_thread, |relative| {
+        // The scan yields stored forms only (S1b-1).
+        debug_assert!(
+            codegraph_core::project_path::is_stored_form(relative),
+            "scan produced {relative:?}"
+        );
+        let full = project_root.join(relative);
+        match tracked.get(relative) {
+            None => {
+                untracked_is_added(&full, relative, max_file_size).then_some(ScannedChange::Added)
             }
-        })
-        .collect::<Vec<_>>();
+            Some(stored) => {
+                let reread = rehash.covers(relative);
+                tracked_change(&full, relative, stored, max_file_size, reread)
+                    .map(ScannedChange::Tracked)
+            }
+        }
+    });
     let mut pending = PendingChanges::default();
     for (relative, change) in on_disk.into_iter().zip(changes) {
         match change {
@@ -446,6 +476,78 @@ pub(crate) enum PendingChange {
 enum ScannedChange {
     Added,
     Tracked(PendingChange),
+}
+
+/// `judge`'s verdict on each of `files`, in their order, worked out on the
+/// calling thread and up to `max_threads - 1` threads of the inventory's own,
+/// no more threads in all than one for each `files_per_thread` files (0 counts
+/// as 1).
+///
+/// Never on rayon's global pool: a pool worker takes a job sent in from
+/// outside only once it has no work of its own left to do or steal, so an
+/// inventory would wait for the whole of any parallel section another sync in
+/// the process is running. The threads take the next batch of files from a
+/// shared counter and keep each verdict's index, so the answer is the same
+/// whatever the number of threads and however they are scheduled. A panic on
+/// one of them is raised again on the calling thread, as if it had judged the
+/// file itself.
+fn judge_scanned(
+    files: &[String],
+    max_threads: usize,
+    files_per_thread: usize,
+    judge: impl Fn(&String) -> Option<ScannedChange> + Sync,
+) -> Vec<Option<ScannedChange>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let threads = max_threads.min(files.len().div_ceil(files_per_thread.max(1)));
+    if threads <= 1 {
+        return files.iter().map(judge).collect();
+    }
+    // Small enough batches that every thread has one.
+    let batch = files.len().div_ceil(threads).min(INVENTORY_BATCH);
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut found = Vec::new();
+        loop {
+            let start = next.fetch_add(batch, Ordering::Relaxed);
+            if start >= files.len() {
+                return found;
+            }
+            let end = (start + batch).min(files.len());
+            for (offset, relative) in files[start..end].iter().enumerate() {
+                if let Some(change) = judge(relative) {
+                    found.push((start + offset, change));
+                }
+            }
+        }
+    };
+    let found = std::thread::scope(|scope| {
+        // A thread the system will not start leaves its share to the others.
+        let helpers = (1..threads)
+            .map_while(|_| {
+                std::thread::Builder::new()
+                    .name("codegraph-inventory".to_string())
+                    .spawn_scoped(scope, work)
+                    .inspect_err(|error| {
+                        tracing::debug!("full inventory: one thread fewer: {error}");
+                    })
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        let mut found = work();
+        for helper in helpers {
+            match helper.join() {
+                Ok(more) => found.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        found
+    });
+    let mut verdicts = vec![None; files.len()];
+    for (index, change) in found {
+        verdicts[index] = Some(change);
+    }
+    verdicts
 }
 
 /// Whether the next sync records the file at `full` (`relative` in the
@@ -5067,16 +5169,28 @@ pub(crate) mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// The full inventory judges the scanned files in parallel, so whatever
-    /// order the probes finish in, it must report what the next sync does
-    /// with each file, every list sorted, and the same on every run. Here is
-    /// a file of each kind: ninety-six unchanged, new, edited and deleted
-    /// ones, one edited under its old stamp (which still stands for its
-    /// content), one turned into video, files over `max_file_size`, files
-    /// reached through a link that now points elsewhere, and on Unix files
-    /// no read can open.
-    #[test]
-    fn a_full_inventory_reports_every_change_sorted_and_alike_on_every_run() {
+    /// A project indexed with a file of each kind and changed since, the
+    /// directories its link reaches (removed on drop), and what a full
+    /// inventory reports.
+    struct InventoryFixture {
+        dir: TestDir,
+        _outside: OutsideDirs,
+        expected: PendingChanges,
+    }
+
+    impl InventoryFixture {
+        fn open(&self) -> Store {
+            let paths = index_paths(self.dir.path()).unwrap();
+            Store::open_for_read(&paths, Instant::now() + Duration::from_secs(30), || false)
+                .unwrap()
+        }
+    }
+
+    /// Ninety-six unchanged files, new, edited and deleted ones, one edited
+    /// under its old stamp (which still stands for its content), one turned
+    /// into video, files over `max_file_size`, files reached through a link
+    /// that now points elsewhere, and on Unix files no read can open.
+    fn inventory_fixture() -> InventoryFixture {
         const MAX: usize = 4096;
         let dir = TestDir::new("full-inventory-parallel");
         let root = dir.path();
@@ -5147,15 +5261,15 @@ pub(crate) mod tests {
         }
         sync_project_once(root).unwrap();
         let paths = index_paths(root).unwrap();
-        let open = || {
+        let store =
             Store::open_for_read(&paths, Instant::now() + Duration::from_secs(30), || false)
-                .unwrap()
-        };
+                .unwrap();
         assert_eq!(
-            pending_full_inventory(root, &open()).unwrap(),
+            pending_full_inventory(root, &store).unwrap(),
             PendingChanges::default(),
             "nothing is pending once the index is built"
         );
+        drop(store);
 
         let restamped = root.join("src/restamped.ts");
         let stamp = fs::metadata(&restamped).unwrap().modified().unwrap();
@@ -5208,8 +5322,21 @@ pub(crate) mod tests {
         ] {
             list.sort();
         }
+        InventoryFixture {
+            dir,
+            _outside: outside,
+            expected,
+        }
+    }
 
-        let store = open();
+    /// Whatever order the probes finish in, the full inventory must report
+    /// what the next sync does with each file of [`inventory_fixture`], every
+    /// list sorted, and the same on every run.
+    #[test]
+    fn a_full_inventory_reports_every_change_sorted_and_alike_on_every_run() {
+        let fixture = inventory_fixture();
+        let root = fixture.dir.path();
+        let store = fixture.open();
         let runs = (0..20)
             .map(|_| pending_full_inventory(root, &store).unwrap())
             .collect::<Vec<_>>();
@@ -5224,7 +5351,39 @@ pub(crate) mod tests {
         ] {
             assert!(paths.is_sorted(), "{list} is sorted: {paths:?}");
         }
-        assert_eq!(pending, &expected);
+        assert_eq!(pending, &fixture.expected);
+    }
+
+    /// The full inventory's answer does not depend on how many threads judge
+    /// its files. [`inventory_fixture`] has fewer than
+    /// [`INVENTORY_FILES_PER_THREAD`] files, which the default judges on the
+    /// calling thread, so the floor is lifted to split them over 2, 3 and 8
+    /// threads (however many CPUs the host has). Every answer, the default's
+    /// too, must be the one the calling thread gives alone.
+    #[test]
+    fn a_full_inventory_is_the_same_on_any_number_of_threads() {
+        let fixture = inventory_fixture();
+        let root = fixture.dir.path();
+        let store = fixture.open();
+        let scope = ProjectScope::load(root, &index_paths(root).unwrap()).unwrap();
+        let serial = full_inventory_on(root, &store, &scope, 1, usize::MAX).unwrap();
+        assert_eq!(serial, fixture.expected);
+        for (max_threads, files_per_thread) in [(1, 0), (2, 0), (3, 0), (8, 0)] {
+            for run in 0..5 {
+                assert_eq!(
+                    full_inventory_on(root, &store, &scope, max_threads, files_per_thread).unwrap(),
+                    serial,
+                    "at most {max_threads} threads, run {run}"
+                );
+            }
+        }
+        for run in 0..5 {
+            assert_eq!(
+                full_inventory(root, &store, &scope).unwrap(),
+                serial,
+                "the default threads, run {run}"
+            );
+        }
     }
 
     const SYNTH_SCENE: (&str, &str) = (
