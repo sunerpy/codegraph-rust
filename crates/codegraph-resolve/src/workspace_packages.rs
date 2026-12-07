@@ -4083,7 +4083,8 @@ mod tests {
     /// manifest of 256 KiB (63 pieces past the first, 13,878 steps), would
     /// otherwise each be read whole. The load keeps as many members, each
     /// with its entry, as the budget holds whole, in name order; a member
-    /// whose probe or read it refuses is none; and it says it stopped.
+    /// whose probe or read it refuses is none, its name and folder kept as
+    /// refused; and it says it stopped.
     #[test]
     fn ohpm_main_reads_take_steps_of_the_loads_budget() {
         let root = temp_dir("ohpm-main-steps");
@@ -4118,6 +4119,12 @@ mod tests {
         );
         let entries: Vec<&String> = ws.entry_by_name.keys().collect();
         assert_eq!(entries, names[..whole].iter().collect::<Vec<_>>());
+        let refused: Vec<&String> = ws.refused_by_name.keys().collect();
+        assert_eq!(
+            refused,
+            names[whole..].iter().collect::<Vec<_>>(),
+            "the refused names, their folders kept"
+        );
         // Each read the budget refuses takes in the piece it could not
         // charge, and after the first only probes fit in the steps left:
         // at most 1 + 220 / 18 such reads.
@@ -4259,8 +4266,8 @@ mod tests {
     /// paths: 17,576 names on `lX/lY/lZ/core`, through three levels of
     /// links to the root, read `core`'s manifest once and stop at the
     /// budget's worth of probes, the first names in name order members
-    /// with their entries, a name whose probe the budget refuses none, and
-    /// the load says it stopped.
+    /// with their entries, a name whose probe the budget refuses none (its
+    /// name and folder kept as refused), and the load says it stopped.
     #[cfg(unix)]
     #[test]
     fn ohpm_main_probes_take_their_steps_whichever_file_they_name() {
@@ -4312,6 +4319,15 @@ mod tests {
             resolve_workspace_import("lzlzlz", &ws),
             None,
             "the last name, its probe refused"
+        );
+        assert_eq!(
+            ws.refused_by_name.len(),
+            17_576 - GLOB_STEP_BUDGET / MANIFEST_PROBE_STEPS,
+            "the names whose probes were refused"
+        );
+        assert_eq!(
+            ws.refused_by_name.get("lzlzlz"),
+            Some(&"lz/lz/lz/core".to_string())
         );
         assert!(reads <= 2 + 1, "{reads} ohpm manifests read");
         assert!(read.truncated, "the load says it stopped");
@@ -4391,8 +4407,9 @@ mod tests {
     /// a member folder whose manifest read it refuses is none: a bare import
     /// of `data4` names nothing, rather than its folder, where the resolver
     /// would guess `Index.ets` though the manifest names `src/entry.ets`.
-    /// The members read whole keep their entries, and the load says it
-    /// stopped.
+    /// Its folder, which the `file:` dependency names without the read, is
+    /// still a member's. The members read whole keep their entries, and the
+    /// load says it stopped.
     #[test]
     fn an_ohpm_member_whose_main_read_the_budget_refuses_is_no_member() {
         let root = refused_ohpm_main_project("ohpm-main-refused", &[]);
@@ -4404,6 +4421,11 @@ mod tests {
         let members: Vec<&String> = ws.by_name.keys().collect();
         assert_eq!(members, ["data1", "data2", "data3"]);
         assert_eq!(
+            ws.member_dirs().collect::<Vec<_>>(),
+            ["core/data1", "core/data2", "core/data3", "core/data4"],
+            "the refused name's folder is still a member's"
+        );
+        assert_eq!(
             resolve_workspace_import("data3", &ws),
             Some("core/data3/src/entry.ets".to_string())
         );
@@ -4413,7 +4435,8 @@ mod tests {
     /// A refused `main` read leaves the file's other paths no member too:
     /// `data5` names `data4`'s folder through the link `la` to `core`, its
     /// probe fits in the steps left, and the file, read once a load by its
-    /// identity, was refused, so `data5` does not fall back to `la/data4`.
+    /// identity, was refused, so `data5` does not fall back to `la/data4`;
+    /// each refused name keeps its own folder.
     #[cfg(unix)]
     #[test]
     fn a_refused_ohpm_main_read_leaves_no_member_through_another_path() {
@@ -4429,6 +4452,14 @@ mod tests {
         );
         assert_eq!(resolve_workspace_import("data5", &ws), None);
         assert_eq!(ws.by_name.get("data4"), None, "the refused member");
+        assert_eq!(
+            ws.refused_by_name.clone().into_iter().collect::<Vec<_>>(),
+            [
+                ("data4".to_string(), "core/data4".to_string()),
+                ("data5".to_string(), "la/data4".to_string()),
+            ],
+            "each refused name's own folder"
+        );
         assert!(read.truncated, "the load says it stopped");
     }
 
@@ -4450,6 +4481,11 @@ mod tests {
         assert_eq!(
             ws.by_name.keys().collect::<Vec<_>>(),
             ["data1", "data2", "data3"]
+        );
+        assert_eq!(
+            ws.refused_by_name.keys().collect::<Vec<_>>(),
+            ["data4", "data4b"],
+            "both names on the refused folder"
         );
         assert!(read.truncated, "the load says it stopped");
     }
@@ -4495,6 +4531,11 @@ mod tests {
             refused.entry_by_name, undeclared.entry_by_name,
             "the same entries"
         );
+        assert_eq!(
+            refused.refused_by_name.get("data4"),
+            Some(&"core/data4".to_string())
+        );
+        assert!(undeclared.refused_by_name.is_empty());
         assert_ne!(refused.fingerprint(), undeclared.fingerprint());
     }
 
@@ -4576,6 +4617,11 @@ mod tests {
         assert!(small.truncated, "the fourth manifest's read is refused");
         let ws = large.packages.expect("the refused name's folder");
         assert!(ws.by_name.is_empty(), "{ws:?}");
+        assert_eq!(
+            ws.member_dirs().collect::<Vec<_>>(),
+            ["core/data1"],
+            "{ws:?}"
+        );
         assert_eq!(resolve_workspace_import("data1", &ws), None);
         assert!(large.truncated, "the load says it stopped");
     }
