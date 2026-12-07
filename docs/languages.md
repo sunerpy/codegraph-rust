@@ -41,9 +41,9 @@ UTF-16 code units, as upstream counts a string: `...` follows a text of 100 unit
 a surrogate pair the cut splits is written U+FFFD, so 50 CJK characters keep no `...` and an
 emoji across the 100th unit ends in U+FFFD. This holds for TypeScript, TSX, JavaScript, JSX
 and ArkTS declarations, the TypeScript and JavaScript object literals that own functions, Python
-assignments, Ruby constants, Lua locals, Rust `const` and `static` items, C globals, Dart
-constants, Go specs and Nix bindings. An empty initializer gives `= `, and no signature in Go
-and Nix.
+assignments, Ruby constants, Lua and Luau locals, Rust `const` and `static` items, C globals,
+Dart constants, Go specs and Nix bindings. An empty initializer gives `= `, and no signature
+in Go and Nix.
 
 PHP, Pascal and CFML names ignore case: a reference written in another case than its
 declaration (`formatprice()` for `FormatPrice`) passes the name pre-filter and is matched by its
