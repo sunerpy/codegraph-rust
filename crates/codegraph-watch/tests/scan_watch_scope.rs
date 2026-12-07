@@ -180,6 +180,9 @@ fn a_build_folder_below_src_keeps_its_rust_source() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// A root `.gitignore`, `exclude` rules, and the files kept and dropped.
+type RuleCase<'a> = (Option<&'a str>, &'a [&'a str], &'a [&'a str], &'a [&'a str]);
+
 /// Upstream #2681 ("follows the project's own rules first"): an explicit
 /// exclusion wins over the folder's source, and re-including the folder, a
 /// folder inside it or a file there keeps every type, as before; without
@@ -204,7 +207,7 @@ fn a_build_folder_below_src_follows_the_projects_own_rules_first() {
         };
         (root, options)
     };
-    let cases: [(Option<&str>, &[&str], &[&str], &[&str]); 6] = [
+    let cases: [RuleCase; 6] = [
         (Some("build/\n"), &[], &[], &FILES),
         (None, &["src/build/"], &[], &FILES),
         (
