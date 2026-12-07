@@ -846,6 +846,60 @@ pub fn wrapper_receiver_becomes_this_and_back() -> Case {
         )
 }
 
+/// A class named after the wrapper's receiver, in a file of its own.
+const WRAPPED_CLASS_TS: &str =
+    "export class Wrapped {\n  unbind(value: string): string {\n    return value;\n  }\n}\n";
+
+/// Upstream `0b194448`: a class named after the wrapper's receiver appears
+/// in another file, and the wrapper's call, which linked no edge back to
+/// the wrapper, reaches that class's method, as the other method's call
+/// does, after a sync as on a fresh index.
+pub fn wrapper_call_reaches_an_added_class_named_after_its_receiver() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::TypeScript])
+        .file("src/wrapped.ts", WRAPPER_TS)
+        .write("src/impl.ts", WRAPPED_CLASS_TS)
+        .edge_before(
+            "method WrappedMapping::rebind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+        .edge_after(
+            "method WrappedMapping::unbind",
+            "calls",
+            "method Wrapped::unbind",
+        )
+        .edge_after(
+            "method WrappedMapping::rebind",
+            "calls",
+            "method Wrapped::unbind",
+        )
+}
+
+/// Upstream `0b194448`: that class leaves, and the one method of the name
+/// left to the wrapper's call is the wrapper itself: no edge, after a sync
+/// as on a fresh index, while the other method's call reaches the wrapper.
+pub fn wrapper_call_leaves_a_removed_class_named_after_its_receiver() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::TypeScript])
+        .file("src/wrapped.ts", WRAPPER_TS)
+        .file("src/impl.ts", WRAPPED_CLASS_TS)
+        .remove("src/impl.ts")
+        .edge_before(
+            "method WrappedMapping::unbind",
+            "calls",
+            "method Wrapped::unbind",
+        )
+        .edge_after(
+            "method WrappedMapping::rebind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+        .no_edge_after(
+            "method WrappedMapping::unbind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+}
+
 /// `util.js` with `u` on its first line and, below it, a data array: on one
 /// line of 5,000 characters of code (a minified script), or split over many.
 fn util_script(minified: bool) -> String {

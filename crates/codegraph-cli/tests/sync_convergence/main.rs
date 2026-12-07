@@ -1618,6 +1618,8 @@ matrix! {
     typescript_local_receiver_declared_above_repeated_calls,
     wrapper_receiver_becomes_this,
     wrapper_receiver_becomes_this_and_back,
+    wrapper_call_reaches_an_added_class_named_after_its_receiver,
+    wrapper_call_leaves_a_removed_class_named_after_its_receiver,
     python_function_value_bound_by_an_added_parameter,
     javascript_minified_script_becomes_readable,
     javascript_readable_script_becomes_minified,
