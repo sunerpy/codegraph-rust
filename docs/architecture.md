@@ -346,17 +346,20 @@ copies of a symbol tie; wherever the ranking is used, a tie goes to the copy
 that shares more leading directories with the reference than any other.
 
 A receiver-word guess whose one candidate is the method making the call, on
-a receiver that is another object, gives no edge: a wrapper handing its call
-on (`wrapped.unbind(value)` inside `unbind`) would otherwise look recursive,
-and a method value taken the same way (`later(wrapped.once)` inside `once`)
-is matched as that call is. Recursion through another instance of the
-caller's own type gets no edge either. The guess stays for a receiver naming
-the current object (`this`, `self`, `Self`, `super`, `cls`; such a call
-reaches the guess only when the owner's name has that word); for a Go call,
-which reaches it only on a local the resolver could not type, mostly a range
-variable over the type's own children; and for a C# extension method calling
-itself on an element a lambda of its body receives
-(`Select(value => value.LiteralValue())`).
+a receiver that is another object, gives no edge: that guess would otherwise
+make a wrapper handing its call on (`wrapped.unbind(value)` inside `unbind`)
+look recursive, and a method value taken the same way (`later(wrapped.once)`
+inside `once`) is matched as that call is. Recursion through another
+instance of the caller's own type gets no edge either. The guess stays for a
+receiver naming the current object (`this`, `self`, `Self`, `super`, `cls`;
+such a call reaches the guess only when the owner's name has that word); for
+a Go call, which reaches it only on a local the resolver could not type,
+mostly a range variable over the type's own children; and for a C# extension
+method calling itself on an element a lambda of its body receives
+(`Select(value => value.LiteralValue())`). Only the guess's self loop goes:
+a Scala or Swift call down a receiver chain (`holder.wrapped.unbind(value)`
+inside `unbind`) then matches its bare name, and the exact-name match links
+it to the caller itself, as upstream's does.
 
 The selected target then passes fail-closed correctness gates: language/module
 visibility, C-family macro and translation-unit scope, Go local bindings,
