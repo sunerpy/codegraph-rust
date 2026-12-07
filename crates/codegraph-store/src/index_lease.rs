@@ -100,6 +100,17 @@ pub enum IndexLeaseError {
     /// Explicit namespace creation was requested for an existing root.
     #[error("cannot create an initial index lease because the namespace already exists: {path}")]
     NamespaceAlreadyExists { path: PathBuf },
+    /// The project folder a new namespace's creation opened is not the one
+    /// the index paths were resolved for: since they were resolved, the
+    /// folder, or a folder above it, was replaced. Nothing was created.
+    #[error(
+        "{} is no longer the project folder its index paths were resolved for, so no index directory was created in it",
+        codegraph_core::display::escape_path(.path)
+    )]
+    ProjectReplaced {
+        /// The project path the index paths name.
+        path: PathBuf,
+    },
     /// The current root could not be created or inspected.
     #[error("cannot create or inspect index root {path}: {source}")]
     CreateRoot {
@@ -267,14 +278,21 @@ impl IndexLease {
         }
         #[cfg(feature = "test-hooks")]
         lease_test_project_root_opening();
-        let project =
-            cap_std::fs::Dir::from_std_file(open_directory_no_follow(paths.project()).map_err(
-                |source| IndexLeaseError::CreateRoot {
-                    path: paths.project().to_path_buf(),
-                    source,
-                },
-            )?);
+        let opened = open_directory_no_follow(paths.project()).map_err(|source| {
+            IndexLeaseError::CreateRoot {
+                path: paths.project().to_path_buf(),
+                source,
+            }
+        })?;
         checkpoint(AcquireCheckpoint::ProjectRootOpened);
+        // Only the last component is opened without following a link, so a
+        // folder above it replaced since `paths` were resolved leads the open
+        // to another folder. Before anything is created, the folder actually
+        // opened must be the one `paths` were resolved for, compared by the
+        // physical identity of the open handle; what is created afterwards
+        // stays relative to that handle.
+        refuse_unless_resolved_project(&opened, paths)?;
+        let project = cap_std::fs::Dir::from_std_file(opened);
         debug_assert_eq!(root_path.parent(), Some(paths.project()));
         let root_name = root_path
             .file_name()
@@ -736,6 +754,29 @@ fn validate_initial_root(
         ));
     }
     Ok(())
+}
+
+/// Refuse the project folder `opened` unless it is the one `paths` were
+/// resolved for: its identity, read from the open handle, must be
+/// [`IndexPaths::project_identity`]. An identity that cannot be read is
+/// refused too.
+fn refuse_unless_resolved_project(
+    opened: &File,
+    paths: &IndexPaths,
+) -> Result<(), IndexLeaseError> {
+    let identity =
+        codegraph_core::index_paths::project_identity_of_open_directory(opened, paths.project())
+            .map_err(|error| IndexLeaseError::CreateRoot {
+                path: paths.project().to_path_buf(),
+                source: io::Error::other(error),
+            })?;
+    if identity == paths.project_identity() {
+        Ok(())
+    } else {
+        Err(IndexLeaseError::ProjectReplaced {
+            path: paths.project().to_path_buf(),
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -1228,8 +1269,11 @@ mod tests {
             "nothing may be created in the project folder either"
         );
         assert!(
-            outcome.is_err(),
-            "creating the index through a replaced parent must fail"
+            matches!(
+                &outcome,
+                Err(IndexLeaseError::ProjectReplaced { path }) if path == paths.project()
+            ),
+            "creating the index through a replaced parent must fail: {outcome:?}"
         );
     }
 
@@ -1668,8 +1712,11 @@ mod deadline_tests {
             "nothing may be created in the moved folder either"
         );
         assert!(
-            outcome.is_err(),
-            "creating the index of a replaced project folder must fail"
+            matches!(
+                &outcome,
+                Err(IndexLeaseError::ProjectReplaced { path }) if path == paths.project()
+            ),
+            "creating the index of a replaced project folder must fail: {outcome:?}"
         );
     }
 }

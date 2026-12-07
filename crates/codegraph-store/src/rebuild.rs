@@ -329,9 +329,13 @@ pub fn begin_full_rebuild(
 /// is resolved again: unless that gives `paths` once more and `paths` carry
 /// the checked identity, the rebuild ends with
 /// [`RebuildError::NotTheCheckedProject`] and writes no database and no state.
-/// Refused before the lease, it creates nothing; refused under it, what taking
-/// the lease created (a new index directory with its lock and `.gitignore`)
-/// stays.
+/// Taking the lease of a missing namespace opens the folder and creates the
+/// new index directory only in the folder `paths` were resolved for, compared
+/// by the open folder's identity before anything is created; when the folder
+/// opened is another one, the rebuild ends with the same error. Refused before
+/// the lease or while taking it, it creates nothing; refused under it, what
+/// taking the lease created (a new index directory with its lock and
+/// `.gitignore`, in the folder `paths` were resolved for) stays.
 pub fn begin_auto_init_rebuild(
     paths: &IndexPaths,
     checked: &str,
@@ -382,6 +386,33 @@ impl CheckedProject<'_> {
     }
 }
 
+/// The lease of an automatic initialization that found the project folder
+/// replaced before it created a new namespace
+/// ([`IndexLeaseError::ProjectReplaced`]) ends the rebuild as a folder other
+/// than the checked one does: with [`RebuildError::NotTheCheckedProject`],
+/// naming the folder the path leads to now, or the one `paths` name when it
+/// no longer resolves. Every other error, and this one for the other kinds,
+/// is returned as it is.
+fn replaced_folder_refusal(
+    error: RebuildError,
+    paths: &IndexPaths,
+    kind: RebuildKind,
+) -> RebuildError {
+    match error {
+        RebuildError::Lease(IndexLeaseError::ProjectReplaced { .. })
+            if kind == RebuildKind::AutoInit =>
+        {
+            RebuildError::NotTheCheckedProject {
+                path: paths
+                    .project()
+                    .canonicalize()
+                    .unwrap_or_else(|_| paths.project().to_path_buf()),
+            }
+        }
+        other => other,
+    }
+}
+
 fn begin_full_rebuild_with(
     paths: &IndexPaths,
     kind: RebuildKind,
@@ -403,10 +434,13 @@ fn begin_checked_full_rebuild(
     // Before the lease is taken, so that a folder replaced since `paths` were
     // resolved gets no index directory, lock or `.gitignore` from it, and
     // again first under the lease, before anything of the namespace is read.
+    // A folder replaced in between is refused by the lease itself, before it
+    // creates a new namespace.
     if let Some(checked) = checked {
         checked.refuse_unless_named_by(paths)?;
     }
-    let lease = acquire_outer_exclusive(paths, kind, deadline, cancelled)?;
+    let lease = acquire_outer_exclusive(paths, kind, deadline, cancelled)
+        .map_err(|error| replaced_folder_refusal(error, paths, kind))?;
     if let Some(checked) = checked {
         checked.refuse_unless_named_by(paths)?;
     }
@@ -3119,10 +3153,26 @@ mod tests {
                 std::fs::symlink_metadata(moved.join(".codegraph")).is_err(),
                 "{kind:?}: nothing may be created in the moved folder either"
             );
-            assert!(
-                outcome.is_err(),
-                "{kind:?}: the rebuild of a replaced project folder must fail"
-            );
+            let error = outcome.expect_err("the rebuild of a replaced project folder must fail");
+            if kind == RebuildKind::AutoInit {
+                // An automatic initialization names the folder the path
+                // leads to now: the new one.
+                assert_names(
+                    &error,
+                    &resolved
+                        .canonicalize()
+                        .expect("canonicalize the new folder"),
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &error,
+                        RebuildError::Lease(IndexLeaseError::ProjectReplaced { path })
+                            if path == paths.project()
+                    ),
+                    "{kind:?}: unexpected error: {error}"
+                );
+            }
         }
     }
 }
