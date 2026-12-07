@@ -311,11 +311,6 @@ pub struct SyntaxRegion {
     pub language: Language,
 }
 
-fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
-    let lower = haystack.get(from..)?.to_ascii_lowercase();
-    lower.find(&needle.to_ascii_lowercase()).map(|i| i + from)
-}
-
 /// The sub-language regions of a file, or `None` when the file is one language.
 /// `Some(vec![])` means "a grammar covers none of it".
 pub fn syntax_regions_for(source: &str, language: Language) -> Option<Vec<SyntaxRegion>> {
@@ -365,45 +360,21 @@ pub fn syntax_regions_for(source: &str, language: Language) -> Option<Vec<Syntax
             }
         }
     }
-    let mut from = 0;
-    while let Some(open) = find_ci(source, "<script", from) {
-        let after = open + "<script".len();
-        // `<script` must end the tag name: whitespace or `>`.
-        let next = source[after..].chars().next();
-        if !matches!(next, Some(c) if c == '>' || c.is_whitespace()) {
-            from = after;
+    // The extractors' own script element, read in any case here; a
+    // self-closing `<script … />` has no body and runs on to nothing.
+    for element in crate::embedded::sfc_script_elements_any_case(source) {
+        let Some((start, body)) = element.body else {
+            continue;
+        };
+        if body.trim().is_empty() {
             continue;
         }
-        let Some(tag_end) = source[after..].find('>').map(|i| i + after) else {
-            break;
-        };
-        let attrs = &source[after..tag_end];
-        let body_start = tag_end + 1;
-        let Some(close) = find_ci(source, "</script>", body_start) else {
-            break;
-        };
-        let body = &source[body_start..close];
-        if !body.trim().is_empty() {
-            let lower = attrs.to_ascii_lowercase();
-            let is_ts = [
-                "lang=\"ts\"",
-                "lang='ts'",
-                "lang=\"typescript\"",
-                "lang='typescript'",
-            ]
-            .iter()
-            .any(|p| lower.replace(' ', "").contains(p));
-            regions.push(SyntaxRegion {
-                start: body_start,
-                end: close,
-                language: if is_ts {
-                    Language::TypeScript
-                } else {
-                    Language::JavaScript
-                },
-            });
-        }
-        from = close + "</script>".len();
+        regions.push(SyntaxRegion {
+            start,
+            end: start + body.len(),
+            // The grammar the extractor read this block with.
+            language: crate::embedded::sfc_script_language(element.attrs, language),
+        });
     }
     Some(regions)
 }

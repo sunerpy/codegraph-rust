@@ -162,6 +162,12 @@ fn element_pattern(tag: &str) -> String {
 static SCRIPT_ELEMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&element_pattern("script")).expect("script element"));
 
+/// The same element in any ASCII case, as the viewer reads it (upstream
+/// builds its pattern with the `i` flag).
+static SCRIPT_ELEMENT_ANY_CASE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&element_pattern("(?i-u:script)")).expect("script element in any case")
+});
+
 /// A `<script>` or `<style>` element, which a template scan skips. The
 /// regex crate has no backreference, so each tag is its own branch where
 /// upstream's pattern closes on `</\1>`.
@@ -237,6 +243,11 @@ fn script_elements<'s>(
 /// extractors read them.
 pub fn sfc_script_elements(source: &str) -> impl Iterator<Item = SfcScriptElement<'_>> {
     script_elements(&SCRIPT_ELEMENT, source)
+}
+
+/// [`sfc_script_elements`] with the tag name in any ASCII case.
+pub fn sfc_script_elements_any_case(source: &str) -> impl Iterator<Item = SfcScriptElement<'_>> {
+    script_elements(&SCRIPT_ELEMENT_ANY_CASE, source)
 }
 
 /// The byte ranges of the `<script>` and `<style>` elements with a body
