@@ -31330,3 +31330,18 @@ pub fn c_header_gains_cpp_declaration_syntax() -> Case {
         .edge_throughout("file:main.c", "imports", "file:path.h")
         .file_language_after("path.h", "cpp")
 }
+
+/// Upstream #3050: a root `.gitignore` rule with a run of three asterisks
+/// is a globstar, as git reads it, so a sync after the rule arrives drops
+/// the folder's file as a fresh index does.
+pub fn typescript_gitignore_globstar_of_three_asterisks_arrives() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file(
+            "src/app.ts",
+            "import { z } from '../stars/z';\n\nexport function run(): number {\n  return z();\n}\n",
+        )
+        .file("stars/z.ts", "export function z(): number {\n  return 1;\n}\n")
+        .write(".gitignore", "stars/***/z.ts\n")
+        .edge_before("function run", "calls", "function z @stars/z.ts")
+        .unindexed_after("stars/z.ts")
+}

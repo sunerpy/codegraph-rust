@@ -477,3 +477,143 @@ fn a_build_folder_below_src_is_read_by_the_name_on_disk_on_windows() {
     );
     let _ = fs::remove_dir_all(&lower);
 }
+
+/// The files git leaves out of `root`, a git repository, beside its root
+/// `.gitignore`: `git ls-files --others --ignored --exclude-standard` with
+/// no user-wide exclude file (one that does not exist). `None` when git
+/// cannot run.
+fn git_ignored(root: &Path) -> Option<Vec<String>> {
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command.current_dir(root);
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CEILING_DIRECTORIES",
+        ] {
+            command.env_remove(var);
+        }
+        let excludes = format!("core.excludesFile={}", root.join(".no-excludes").display());
+        command
+            .args(["-c", excludes.as_str()])
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+    };
+    git(&["init", "-q", "."])?;
+    let out = git(&[
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+    ])?;
+    let mut ignored = String::from_utf8(out.stdout)
+        .ok()?
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    ignored.sort();
+    Some(ignored)
+}
+
+/// Upstream #3050 (`gitignore-pattern-parity.test.ts`, "reads escapes, POSIX
+/// classes, brackets, *** and trailing spaces as git does"): the root
+/// `.gitignore` keeps and drops each file as git does, on a walk and in a git
+/// repository alike, and the watcher agrees.
+#[test]
+fn gitignore_patterns_follow_git() {
+    const GITIGNORE: &str =
+        "\\d.ts\n[[:digit:]]x.ts\n[!a]neg.ts\n[]]bracket.ts\nstars/***/z.ts\ntrail.ts   \n";
+    let kept = ["1.ts", "aneg.ts", "ax.ts", "other.ts"];
+    let dropped = [
+        "d.ts",
+        "1x.ts",
+        "bneg.ts",
+        "]bracket.ts",
+        "stars/z.ts",
+        "stars/b/z.ts",
+        "stars/b/c/z.ts",
+        "trail.ts",
+    ];
+    for git in [false, true] {
+        let root = project(if git { "parity-git" } else { "parity-walk" });
+        touch_all(&root, &kept);
+        touch_all(&root, &dropped);
+        write(&root, ".gitignore", GITIGNORE);
+        if git && let Some(ignored) = git_ignored(&root) {
+            let mut want = dropped.to_vec();
+            want.sort_unstable();
+            assert_eq!(ignored, want, "git's own answer");
+        }
+        assert_scope(&root, &ExtractOptions::default(), &kept, &dropped);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// Upstream #3050 ("treats a lone "!" line as no pattern"): a lone `!` line
+/// re-includes nothing, so the files the `.gitignore` and the defaults leave
+/// out stay out.
+#[test]
+fn a_lone_negation_line_is_no_pattern() {
+    for git in [false, true] {
+        let root = project(if git {
+            "lone-bang-git"
+        } else {
+            "lone-bang-walk"
+        });
+        touch_all(
+            &root,
+            &["kept.ts", "skipped.ts", "node_modules/pkg/index.ts"],
+        );
+        write(&root, ".gitignore", "skipped.ts\n!\n");
+        if git {
+            let _ = git_ignored(&root);
+        }
+        assert_scope(
+            &root,
+            &ExtractOptions::default(),
+            &["kept.ts"],
+            &["skipped.ts", "node_modules/pkg/index.ts"],
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// A run of three or more asterisks reads as git reads it: a whole path
+/// segment is `**`, which crosses any number of folders, none included; a run
+/// beside other characters is a `*` (git's wildmatch). Each case is checked
+/// against git when it can run.
+#[test]
+fn a_run_of_asterisks_reads_as_git_reads_it() {
+    let files = [
+        "z.ts", "a/z.ts", "a/b/z.ts", "ab.ts", "axb.ts", "axyb.ts", "a/xb.ts", "d/e/f.ts", "d/f.ts",
+    ];
+    for (rule, dropped) in [
+        ("a/***/z.ts", &["a/z.ts", "a/b/z.ts"][..]),
+        ("a/****/z.ts", &["a/z.ts", "a/b/z.ts"]),
+        ("***/z.ts", &["z.ts", "a/z.ts", "a/b/z.ts"]),
+        ("d/***", &["d/e/f.ts", "d/f.ts"]),
+        ("a***b.ts", &["ab.ts", "axb.ts", "axyb.ts"]),
+        ("a/**/z.ts", &["a/z.ts", "a/b/z.ts"]),
+    ] {
+        let root = project("asterisks");
+        touch_all(&root, &files);
+        write(&root, ".gitignore", &format!("{rule}\n"));
+        if let Some(ignored) = git_ignored(&root) {
+            let mut want = dropped.to_vec();
+            want.sort_unstable();
+            assert_eq!(ignored, want, "git's own answer for {rule}");
+        }
+        let kept = files
+            .iter()
+            .copied()
+            .filter(|file| !dropped.contains(file))
+            .collect::<Vec<_>>();
+        assert_scope(&root, &ExtractOptions::default(), &kept, dropped);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

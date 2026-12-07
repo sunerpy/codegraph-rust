@@ -207,6 +207,10 @@ pub struct Case {
     names_after: Vec<(&'static str, &'static str)>,
     detected_before: Vec<(&'static str, bool)>,
     detected_after: Vec<(&'static str, bool)>,
+    /// Files on disk the `before` index must not hold.
+    unindexed_before: Vec<&'static str>,
+    /// Files on disk no index of the final tree may hold, fresh or synced.
+    unindexed_after: Vec<&'static str>,
     /// Edits after the first, each applied and synced in turn.
     later: Vec<Vec<Op>>,
     /// The synthesis steps the last sync must run again (W9-00 row 27).
@@ -245,6 +249,8 @@ impl Case {
             names_after: Vec::new(),
             detected_before: Vec::new(),
             detected_after: Vec::new(),
+            unindexed_before: Vec::new(),
+            unindexed_after: Vec::new(),
             later: Vec::new(),
             reruns: Vec::new(),
             keeps: Vec::new(),
@@ -540,6 +546,20 @@ impl Case {
         self
     }
 
+    /// A file of the `before` tree its index must not hold: one the scan
+    /// leaves out.
+    pub fn unindexed_before(mut self, path: &'static str) -> Self {
+        self.unindexed_before.push(path);
+        self
+    }
+
+    /// A file of the final tree that neither a fresh index nor a synced one
+    /// may hold: one the scan leaves out.
+    pub fn unindexed_after(mut self, path: &'static str) -> Self {
+        self.unindexed_after.push(path);
+        self
+    }
+
     /// The language a fresh index of the final tree records for file `path`.
     pub fn file_language_after(mut self, path: &'static str, language: &'static str) -> Self {
         self.languages_after.push((path, language));
@@ -773,6 +793,7 @@ fn run_case(name: &str, case: &Case) {
     if case.writes_unstorable(&before_tree) {
         expect_stored_files(name, "before", cli.graph(), &case.storable(&before_tree));
     }
+    expect_unindexed(name, "before", cli.graph(), &case.unindexed_before);
     expect_edges(name, "before", cli.graph(), &case.edges_before);
     expect_no_edges(name, "before", cli.graph(), &case.absent_before);
     expect_edge_metadata(name, "before", cli.graph(), &case.metadata_before);
@@ -807,6 +828,9 @@ fn run_case(name: &str, case: &Case) {
         for (label, project) in [("fresh", &fresh), ("cli", &cli), ("watch", &watch)] {
             expect_stored_files(name, label, project.graph(), &storable);
         }
+    }
+    for (label, project) in [("fresh", &fresh), ("cli", &cli), ("watch", &watch)] {
+        expect_unindexed(name, label, project.graph(), &case.unindexed_after);
     }
     expect_edges(name, "fresh", fresh.graph(), &case.edges_after);
     expect_no_edges(name, "fresh", fresh.graph(), &case.absent_after);
@@ -1162,6 +1186,19 @@ fn event_path(root: &Path, path: &str) -> PathBuf {
         return root.join(literal::relative(path));
     }
     root.join(support::checked_relative(path))
+}
+
+/// None of `paths` may be a file row of `graph`.
+#[track_caller]
+fn expect_unindexed(name: &str, label: &str, graph: &Graph, paths: &[&'static str]) {
+    let held = paths
+        .iter()
+        .filter(|path| graph.files.iter().any(|file| file.path == **path))
+        .collect::<Vec<_>>();
+    assert!(
+        held.is_empty(),
+        "[{name}] the {label} index holds {held:?}, which the scan leaves out"
+    );
 }
 
 /// The paths of `graph`'s file rows must be exactly `expected`.
@@ -3036,6 +3073,7 @@ matrix! {
     godot_project_file_leaves_beside_addons,
     c_cmake_build_tree_stays_out,
     c_header_gains_cpp_declaration_syntax,
+    typescript_gitignore_globstar_of_three_asterisks_arrives,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named
