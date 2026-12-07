@@ -641,6 +641,79 @@ fn a_javascript_call_walks_only_the_namesake_class_its_file_can_see() {
     );
 }
 
+/// Past the first class, a JavaScript walk climbs each class's own
+/// `extends` edge, whichever `Widget` the call's file can see: an imported
+/// `Gadget` extends the `Widget` its own module imports, so its method is
+/// that `Widget`'s base's, when the call's file sees no `Widget` at all and
+/// when it declares a `Widget` of its own over another base. A `Widget`
+/// with no base ends the walk, whatever base another module's `Widget` has.
+#[test]
+fn a_javascript_walk_past_the_first_class_climbs_each_class_s_own_base() {
+    const GADGET: &str = "import { Widget } from './a';\nexport class Gadget extends Widget {}\n";
+    let seen_nowhere = Project::new()
+        .file("package.json", APP)
+        .file("src/zeta.js", "export class Zeta {\n  render() {\n    return 1;\n  }\n}\n")
+        .file("src/alpha.js", "export class Alpha {\n  draw() {\n    return 2;\n  }\n}\n")
+        .file(
+            "src/a.js",
+            "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n",
+        )
+        .file(
+            "src/b.js",
+            "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n",
+        )
+        .file("src/g.js", GADGET)
+        .file(
+            "src/c.js",
+            "import { Gadget } from './g';\nexport function go() {\n  const x = new Gadget();\n  x.render();\n}\n",
+        )
+        .index();
+    let own_namesake = Project::new()
+        .file("package.json", APP)
+        .file("src/alpha.js", "export class Alpha {\n  render() {\n    return 1;\n  }\n}\n")
+        .file("src/zeta.js", "export class Zeta {\n  render() {\n    return 2;\n  }\n}\n")
+        .file(
+            "src/a.js",
+            "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n",
+        )
+        .file("src/g.js", GADGET)
+        .file(
+            "src/c.js",
+            "import { Zeta } from './zeta';\nimport { Gadget } from './g';\nclass Widget extends Zeta {}\nexport function go() {\n  const x = new Gadget();\n  x.render();\n}\nexport { Widget };\n",
+        )
+        .index();
+    let baseless = Project::new()
+        .file("package.json", APP)
+        .file("src/alpha.js", "export class Alpha {\n  render() {\n    return 1;\n  }\n}\n")
+        .file("src/a.js", "export class Widget {}\n")
+        .file(
+            "src/b.js",
+            "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n",
+        )
+        .file("src/g.js", GADGET)
+        .file(
+            "src/c.js",
+            "import { Gadget } from './g';\nexport function go() {\n  const x = new Gadget();\n  x.render();\n}\n",
+        )
+        .index();
+    let got: Vec<Vec<String>> = [&seen_nowhere, &own_namesake, &baseless]
+        .into_iter()
+        .map(|project| callees(project.graph(), "src/c.js", "go"))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            vec!["src/zeta.js:Zeta::render".to_string()],
+            vec!["src/alpha.js:Alpha::render".to_string()],
+            Vec::new(),
+        ],
+        "{}\n{}\n{}",
+        seen_nowhere.graph().report(),
+        own_namesake.graph().report(),
+        baseless.graph().report()
+    );
+}
+
 /// The negatives an interface's `extends` keeps: two modules each declaring
 /// an interface of the name, the file's import picks; a name another module
 /// exports, unimported, links nothing; `implements ns.Other<number>` with no
