@@ -551,6 +551,18 @@ another version, or a row it cannot read, withdraws the marker before changing
 anything, re-resolves every Dart file and rebuilds the rows. Neither is a
 canonical surface.
 
+Class-head rows record what a call through a class name (`User.create()`)
+reads of a file's type declarations: `class_heads:<path>` holds the JSON
+`{"entries": [{"language", "name", "heads"}]}`, one entry per type declaration
+of the Java, C#, Kotlin, Dart, Swift, Objective-C, Scala, Pascal, Python, Ruby,
+PHP, TypeScript and JavaScript families (a Vue, Svelte or Astro script's
+included), sorted, with the supertypes its own head names. A TypeScript or
+JavaScript head is read from its keyword to its body, past its type parameters,
+over at most eight lines. A file with no such declaration has no row. They are
+written, withdrawn and checked like the head rows under `class_heads_version`
+(2); a sync that finds it missing or at another version re-resolves every file
+such a walk reads once and rebuilds the rows. Neither is a canonical surface.
+
 Lua module rows record what a Lua call in another file reads of a Lua file:
 `lua_module:<path>` holds the JSON `{"locals", "reads", "globals", "surface"}`:
 every `local` declaration in source order as `[name, kind, line]`, the modules
