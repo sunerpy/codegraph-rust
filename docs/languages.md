@@ -36,6 +36,15 @@ type it names; a lowercase namespace (`std::`) and a global-scope read (`::g`) n
 references the constants and variables of its own file that it reads (value references, see
 [`data-model.md`](data-model.md#edges)).
 
+A variable's or constant's signature is `= ` and the text of its initializer, cut at 100
+UTF-16 code units, as upstream counts a string: `...` follows a text of 100 units or more, and
+a surrogate pair the cut splits is written U+FFFD, so 50 CJK characters keep no `...` and an
+emoji across the 100th unit ends in U+FFFD. This holds for TypeScript, TSX, JavaScript, JSX
+and ArkTS declarations, the TypeScript and JavaScript object literals that own functions, Python
+assignments, Ruby constants, Lua locals, Rust `const` and `static` items, C globals, Dart
+constants, Go specs and Nix bindings. An empty initializer gives `= `, and no signature in Go
+and Nix.
+
 PHP, Pascal and CFML names ignore case: a reference written in another case than its
 declaration (`formatprice()` for `FormatPrice`) passes the name pre-filter and is matched by its
 name in any case, still only when one node has that name in any case.
