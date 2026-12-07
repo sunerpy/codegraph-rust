@@ -841,12 +841,7 @@ fn execute_owned(project_path: &Path, tool_name: &str, args: &Value) -> ToolResu
     let engine = match CodeGraphEngine::open(project_path) {
         Ok(engine) => engine,
         Err(e) => {
-            return ToolResult::error(format!(
-                "Failed to open project at {}: {e}{}",
-                project_path.display(),
-                codegraph_store::wsl_shared_index_guidance(e.as_ref())
-                    .map_or(String::new(), |guidance| format!("\n{guidance}"))
-            ));
+            return ToolResult::error(crate::roots::open_failure_message(project_path, &e));
         }
     };
     engine.execute(tool_name, args)
@@ -1097,9 +1092,9 @@ impl ServerHandler for CodeGraphHandler {
                 && let Some(project_services) = &project_services
                 && let Err(error) = project_services.ensure(&project_path)
             {
-                return ToolResult::error(format!(
-                    "Failed to prepare live synchronization for {}: {error:#}",
-                    project_path.display()
+                return ToolResult::error(crate::roots::live_sync_failure_message(
+                    &project_path,
+                    &error,
                 ));
             }
             execute_owned(&project_path, &tool_name, &args)
@@ -1855,6 +1850,149 @@ mod handler_tests {
             text.contains("Failed to open project at"),
             "open-failure message, got: {text}"
         );
+    }
+
+    #[test]
+    fn execute_owned_open_failure_says_what_to_check_and_to_retry_once() {
+        // The placeholder is not a SQLite database.
+        let project = placeholder_indexed("exec-open-hint");
+        let result = execute_owned(&project.path, "codegraph_search", &json!({}));
+        assert_eq!(result.is_error, Some(true));
+        let text: String = result.content.iter().map(|c| c.text.clone()).collect();
+        assert_says_what_to_check_and_to_retry_once(&text);
+    }
+
+    /// What the answer for a project whose database is not SQLite says, in
+    /// this order: SQLite's code and what to do, that removing the files is
+    /// the user's decision, and to retry once.
+    #[track_caller]
+    fn assert_says_what_to_check_and_to_retry_once(text: &str) {
+        let hint = text
+            .find("SQLITE_NOTADB: The file is not a SQLite database; ")
+            .unwrap_or_else(|| panic!("SQLite's code and what to do, got: {text}"));
+        let decision = text
+            .find("Removing those files is the user's decision: do not run that command yourself.")
+            .unwrap_or_else(|| panic!("removing the files is the user's decision, got: {text}"));
+        let retry = text
+            .find(
+                "Retry the call once; if it fails again, stop using CodeGraph for this and \
+                 tell the user the message above.",
+            )
+            .unwrap_or_else(|| panic!("the retry-once note, got: {text}"));
+        assert!(hint < decision && decision < retry, "in order, got: {text}");
+    }
+
+    /// A broker whose live services never start, as when the project's
+    /// daemon cannot come up.
+    fn failing_project_services() -> ProjectServiceBroker {
+        ProjectServiceBroker::new(Arc::new(|_: &Path| {
+            Err(anyhow::anyhow!("the daemon did not come up"))
+        }))
+    }
+
+    async fn call_text(handler: CodeGraphHandler, project: &Path) -> (Option<bool>, String) {
+        let (is_error, text, _) = timed_call_text(handler, project).await;
+        (is_error, text)
+    }
+
+    /// [`call_text`], with how long the `tools/call` itself took.
+    async fn timed_call_text(
+        handler: CodeGraphHandler,
+        project: &Path,
+    ) -> (Option<bool>, String, Duration) {
+        let (client, task) = connect(handler).await;
+        let started = std::time::Instant::now();
+        let result = client
+            .call_tool(call_params(
+                "codegraph_search",
+                json!({ "query": "add", "projectPath": project }),
+            ))
+            .await
+            .expect("an isError result, not a transport error");
+        let elapsed = started.elapsed();
+        let text: String = result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect();
+        let _ = client.cancel().await;
+        let _ = task.await;
+        (result.is_error, text, elapsed)
+    }
+
+    #[test]
+    fn a_project_whose_live_sync_fails_and_whose_index_cannot_open_says_what_to_check() {
+        rt().block_on(async {
+            // The placeholder is not a SQLite database.
+            let project = placeholder_indexed("live-sync-open-hint");
+            let handler =
+                CodeGraphHandler::new_with_project_services(None, Some(failing_project_services()));
+            let (is_error, text) = call_text(handler, &project.path).await;
+            assert_eq!(is_error, Some(true), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "Failed to open project at {}: ",
+                    project.path.display()
+                )),
+                "the open failure, got: {text}"
+            );
+            assert_says_what_to_check_and_to_retry_once(&text);
+        });
+    }
+
+    #[test]
+    fn a_project_whose_live_sync_fails_but_whose_index_opens_keeps_the_live_sync_error() {
+        rt().block_on(async {
+            let project = real_indexed_project("live-sync-opens");
+            let handler =
+                CodeGraphHandler::new_with_project_services(None, Some(failing_project_services()));
+            let (is_error, text) = call_text(handler, &project.path).await;
+            assert_eq!(is_error, Some(true), "{text}");
+            assert!(
+                text.ends_with(&format!(
+                    "Failed to prepare live synchronization for {}: the daemon did not come up",
+                    project.path.display()
+                )),
+                "the live-sync failure as before, got: {text}"
+            );
+        });
+    }
+
+    /// How long a call whose live synchronization could not be prepared may
+    /// take when its services fail at once: checking the index does not wait
+    /// for a process writing it.
+    const LIVE_SYNC_CHECK_WITHIN: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_project_whose_live_sync_fails_while_a_writer_holds_its_index_keeps_the_live_sync_error_at_once()
+     {
+        rt().block_on(async {
+            let project = real_indexed_project("live-sync-writer");
+            let paths = codegraph_core::IndexPaths::resolve(&project.path, None).unwrap();
+            // Another handle holds the index's lease exclusively, as a
+            // process writing the index does.
+            let _writer = codegraph_store::IndexLease::acquire_exclusive_existing(
+                &paths,
+                std::time::Instant::now() + Duration::from_secs(5),
+                || false,
+            )
+            .expect("the writer's lease");
+            let handler =
+                CodeGraphHandler::new_with_project_services(None, Some(failing_project_services()));
+            let (is_error, text, elapsed) = timed_call_text(handler, &project.path).await;
+            assert_eq!(is_error, Some(true), "{text}");
+            assert!(
+                text.ends_with(&format!(
+                    "Failed to prepare live synchronization for {}: the daemon did not come up",
+                    project.path.display()
+                )),
+                "the live-sync failure as before, after {elapsed:?}, got: {text}"
+            );
+            assert!(
+                elapsed < LIVE_SYNC_CHECK_WITHIN,
+                "the check of the index waits for no writer: the call took {elapsed:?}"
+            );
+        });
     }
 
     #[test]

@@ -613,6 +613,63 @@ pub(crate) fn format_subproject_candidates(base: Option<&Path>, roots: &[PathBuf
 /// and never runs it on its own (sunerpy/codegraph-rust#269).
 const ASK_BEFORE_INIT: &str = "If the project has no CodeGraph index yet, tell the user so, offer to run `codegraph init .` in the project directory, and do not run it without the user's consent.";
 
+/// What an answer whose project SQLite could not open asks of the agent, after
+/// SQLite's code and what to check (upstream #2796).
+const RETRY_ONCE: &str = "Retry the call once; if it fails again, stop using CodeGraph for this and tell the user the message above.";
+
+/// What an answer whose hint names files to remove says about them: as with
+/// [`ASK_BEFORE_INIT`], the step is the user's, and the agent does not take it.
+const USER_REMOVES: &str =
+    "Removing those files is the user's decision: do not run that command yourself.";
+
+/// The error text of a tool call whose project at `project_path` could not be
+/// opened: the failure, then the Windows and WSL guidance for an index the two
+/// share, or else SQLite's code, what to check, [`USER_REMOVES`] when that
+/// names files to remove, and [`RETRY_ONCE`].
+pub(crate) fn open_failure_message(project_path: &Path, error: &anyhow::Error) -> String {
+    let mut message = format!(
+        "Failed to open project at {}: {error}",
+        project_path.display()
+    );
+    if let Some(guidance) = codegraph_store::wsl_shared_index_guidance(error.as_ref()) {
+        message.push('\n');
+        message.push_str(&guidance);
+    } else if let Some(guidance) = codegraph_store::sqlite_open_guidance(error.as_ref()) {
+        message.push('\n');
+        message.push_str(&guidance);
+        if codegraph_store::sqlite_open_guidance_removes_files(error.as_ref()) {
+            message.push_str(USER_REMOVES);
+            message.push('\n');
+        }
+        message.push_str(RETRY_ONCE);
+    }
+    message
+}
+
+/// The error text of a tool call whose live synchronization for the explicit
+/// project at `project_path` could not be prepared. A daemon refuses to start
+/// on an index it cannot open, so the failure may only be the daemon not
+/// coming up: the project's index is then opened read-only once, without
+/// waiting for a process that writes it. If that open fails with an error
+/// that has SQLite's hint or the Windows and WSL guidance, the call answers
+/// with [`open_failure_message`], which says what to check. Any other outcome
+/// (the index opens, a writer holds it, some other open failure) keeps the
+/// live synchronization error.
+pub(crate) fn live_sync_failure_message(project_path: &Path, error: &anyhow::Error) -> String {
+    match crate::engine::CodeGraphEngine::open_within(project_path, std::time::Duration::ZERO) {
+        Err(open_error)
+            if codegraph_store::wsl_shared_index_guidance(open_error.as_ref()).is_some()
+                || codegraph_store::sqlite_open_guidance(open_error.as_ref()).is_some() =>
+        {
+            open_failure_message(project_path, &open_error)
+        }
+        _ => format!(
+            "Failed to prepare live synchronization for {}: {error:#}",
+            project_path.display()
+        ),
+    }
+}
+
 pub(crate) fn not_indexed_message(
     raw_project: Option<&str>,
     search_from: Option<&Path>,

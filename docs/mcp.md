@@ -614,7 +614,27 @@ Three error channels:
 - **A project whose index cannot be opened** — the same `isError` tool result,
   `Failed to open project at <path>: <reason>`. An index a newer CodeGraph wrote
   is one: the reason names both schema versions and nothing in the index changes
-  ([`cli.md`](cli.md#an-index-a-newer-codegraph-wrote)).
+  ([`cli.md`](cli.md#an-index-a-newer-codegraph-wrote)). When SQLite itself
+  failed with one of the result codes an open meets in practice (busy, no
+  permission, read-only, I/O error, damaged, disk full, cannot open, not a
+  database), the next line names the code and what to check, the line the CLI
+  prints on stderr
+  ([`troubleshooting.md`](troubleshooting.md#sqlite-cannot-open-the-index)).
+  When that line names files to remove (a damaged database, or a file that is
+  not a database), the answer goes on with
+  `Removing those files is the user's decision: do not run that command yourself.`,
+  which the CLI does not print. The answer ends with
+  `Retry the call once; if it fails again, stop using CodeGraph for this and tell the user the message above.`
+  An I/O error on an index Windows and WSL share gets the WSL guidance instead,
+  without the retry sentence. A call with `projectPath` first prepares the
+  project's live synchronization ([Daemon & live watch](#daemon--live-watch)),
+  and a daemon refuses to start on an index it cannot open. When that
+  preparation fails, the index is opened read-only once, without waiting for a
+  process that is writing it. If that open fails with one of the SQLite codes
+  above, or with the I/O error of an index Windows and WSL share, the call gets
+  this same answer. Otherwise (the index opens, a writer holds it, or the open
+  fails some other way) the call keeps
+  `Failed to prepare live synchronization for <project>: <reason>`.
 
 A `tools/call` passes its arguments as an object. A missing `arguments`, `null`
 and `{}` mean no arguments, and so does `""`, which some clients send for none:

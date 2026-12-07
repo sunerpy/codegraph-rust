@@ -670,9 +670,9 @@ impl McpServer {
             && let Err(error) = project_services.ensure(&project_path)
         {
             return Dispatch::Reply(
-                serde_json::to_value(ToolResult::error(format!(
-                    "Failed to prepare live synchronization for {}: {error:#}",
-                    project_path.display()
+                serde_json::to_value(ToolResult::error(crate::roots::live_sync_failure_message(
+                    &project_path,
+                    &error,
                 )))
                 .expect("ToolResult serializes"),
             );
@@ -682,11 +682,9 @@ impl McpServer {
             Ok(e) => e,
             Err(e) => {
                 return Dispatch::Reply(
-                    serde_json::to_value(ToolResult::error(format!(
-                        "Failed to open project at {}: {e}{}",
-                        project_path.display(),
-                        codegraph_store::wsl_shared_index_guidance(e.as_ref())
-                            .map_or(String::new(), |guidance| format!("\n{guidance}"))
+                    serde_json::to_value(ToolResult::error(crate::roots::open_failure_message(
+                        &project_path,
+                        &e,
                     )))
                     .expect("ToolResult serializes"),
                 );
@@ -1597,6 +1595,165 @@ mod tests {
             text.contains("Failed to open project at"),
             "engine open-failure message, got: {text}"
         );
+    }
+
+    #[test]
+    fn tools_call_open_failure_says_what_to_check_and_to_retry_once() {
+        // The placeholder is not a SQLite database.
+        let project = indexed_project("open-hint");
+        let raw = project.path().display().to_string();
+        let mut server = McpServer::new(None);
+        let out = one_line(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "codegraph_search",
+                    "arguments": { "query": "x", "projectPath": raw }
+                }
+            }),
+        );
+        assert_eq!(out[0]["result"]["isError"], json!(true));
+        let text = out[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert_says_what_to_check_and_to_retry_once(text);
+    }
+
+    /// What the answer for a project whose database is not SQLite says, in
+    /// this order: SQLite's code and what to do, that removing the files is
+    /// the user's decision, and to retry once.
+    #[track_caller]
+    fn assert_says_what_to_check_and_to_retry_once(text: &str) {
+        let hint = text
+            .find("SQLITE_NOTADB: The file is not a SQLite database; ")
+            .unwrap_or_else(|| panic!("SQLite's code and what to do, got: {text}"));
+        let decision = text
+            .find("Removing those files is the user's decision: do not run that command yourself.")
+            .unwrap_or_else(|| panic!("removing the files is the user's decision, got: {text}"));
+        let retry = text
+            .find(
+                "Retry the call once; if it fails again, stop using CodeGraph for this and \
+                 tell the user the message above.",
+            )
+            .unwrap_or_else(|| panic!("the retry-once note, got: {text}"));
+        assert!(hint < decision && decision < retry, "in order, got: {text}");
+    }
+
+    /// A broker whose live services never start, as when the project's
+    /// daemon cannot come up.
+    fn failing_project_services() -> ProjectServiceBroker {
+        ProjectServiceBroker::new(std::sync::Arc::new(|_: &Path| {
+            Err(anyhow::anyhow!("the daemon did not come up"))
+        }))
+    }
+
+    /// The text of one `codegraph_search` call naming `project`, which must
+    /// be an error, from a server whose live services never start.
+    fn live_sync_failure_text(project: &Path) -> String {
+        let mut server =
+            McpServer::new_with_project_services(None, Some(failing_project_services()));
+        let out = one_line(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": {
+                    "name": "codegraph_search",
+                    "arguments": { "query": "add", "projectPath": project.display().to_string() }
+                }
+            }),
+        );
+        assert_eq!(out[0]["result"]["isError"], json!(true), "{}", out[0]);
+        out[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn tools_call_whose_live_sync_fails_and_whose_index_cannot_open_says_what_to_check() {
+        // The placeholder is not a SQLite database.
+        let project = indexed_project("live-sync-open-hint");
+        let text = live_sync_failure_text(project.path());
+        assert!(
+            text.contains(&format!(
+                "Failed to open project at {}: ",
+                project.path().display()
+            )),
+            "the open failure, got: {text}"
+        );
+        assert_says_what_to_check_and_to_retry_once(&text);
+    }
+
+    #[test]
+    fn tools_call_whose_live_sync_fails_but_whose_index_opens_keeps_the_live_sync_error() {
+        let project = real_indexed_project("live-sync-opens");
+        let text = live_sync_failure_text(project.path());
+        assert!(
+            text.ends_with(&format!(
+                "Failed to prepare live synchronization for {}: the daemon did not come up",
+                project.path().display()
+            )),
+            "the live-sync failure as before, got: {text}"
+        );
+    }
+
+    /// How long a call whose live synchronization could not be prepared may
+    /// take when its services fail at once: checking the index does not wait
+    /// for a process writing it.
+    const LIVE_SYNC_CHECK_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+    #[test]
+    fn tools_call_whose_live_sync_fails_while_a_writer_holds_its_index_keeps_the_live_sync_error_at_once()
+     {
+        let project = real_indexed_project("live-sync-writer");
+        let paths = codegraph_core::IndexPaths::resolve(project.path(), None).unwrap();
+        // Another handle holds the index's lease exclusively, as a process
+        // writing the index does.
+        let _writer = codegraph_store::IndexLease::acquire_exclusive_existing(
+            &paths,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            || false,
+        )
+        .expect("the writer's lease");
+        let started = std::time::Instant::now();
+        let text = live_sync_failure_text(project.path());
+        let elapsed = started.elapsed();
+        assert!(
+            text.ends_with(&format!(
+                "Failed to prepare live synchronization for {}: the daemon did not come up",
+                project.path().display()
+            )),
+            "the live-sync failure as before, after {elapsed:?}, got: {text}"
+        );
+        assert!(
+            elapsed < LIVE_SYNC_CHECK_WITHIN,
+            "the check of the index waits for no writer: the call took {elapsed:?}"
+        );
+    }
+
+    /// A real indexed project (the golden mini database and the fixture's
+    /// sources), so the engine opens.
+    fn real_indexed_project(tag: &str) -> TempProject {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("cg-mcp-real-{tag}-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let db = db_path_for(&path).expect("default project resolves");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::copy(root.join("reference/golden/mini/colby.db"), &db).unwrap();
+        let fixtures = root.join("crates/codegraph-bench/fixtures/mini");
+        for rel in ["src/app.ts", "src/math.ts"] {
+            let dst = path.join(rel);
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            std::fs::copy(fixtures.join(rel), &dst).unwrap();
+        }
+        let paths = codegraph_core::IndexPaths::resolve(&path, None).unwrap();
+        codegraph_store::test_support::finalize_current_test_fixture(&paths).unwrap();
+        TempProject { path }
     }
 
     #[test]

@@ -253,6 +253,9 @@ fn cli_main() {
         if let Some(guidance) = codegraph_store::wsl_shared_index_guidance(err.as_ref()) {
             eprint!("{guidance}");
         }
+        if let Some(guidance) = codegraph_store::sqlite_open_guidance(err.as_ref()) {
+            eprint!("{guidance}");
+        }
         std::process::exit(auto_init::exit_code(&err));
     }
 }
@@ -10564,11 +10567,10 @@ fn resolve_required_project(path: Option<PathBuf>) -> Result<PathBuf> {
     match status {
         ExtractionStatus::Current if paths.current_db().is_file() => Ok(project),
         ExtractionStatus::Current => bail!(
-            "CodeGraph index state is current in {}, but {} is missing; no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -rf -- \"{}\" && codegraph init \"{}\"`.",
+            "CodeGraph index state is current in {}, but {} is missing; {}",
             project.display(),
             paths.current_db().display(),
-            paths.current_root().display(),
-            project.display()
+            codegraph_store::damaged_namespace_recovery(paths.current_root(), &project)
         ),
         ExtractionStatus::Building { built: _ } if uninit_tombstone_present(&paths) => bail!(
             "CodeGraph index build was interrupted in {}; reads remain blocked to avoid false empty results. Run `codegraph init {}` to rebuild it: the index still carries an uninit tombstone, which only `init` removes.",

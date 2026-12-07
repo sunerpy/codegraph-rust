@@ -323,6 +323,44 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-07 — `63ca5681` (#2796) PORTED: an index SQLite cannot open names SQLite's code and what to check
+
+The 2026-10-22 audit recorded `63ca5681` (row 106) as `PARTIAL`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md): the port
+already reported SQLite's error with the database's path, and an MCP tool call
+already answered `isError`, but nothing said what to check, and nothing asked
+the agent to retry once. This change ports the per-code hint and the retry-once
+note; the audit row stays as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `63ca5681` per-code hint | **PORT** (the recovery for `SQLITE_CORRUPT` and `SQLITE_NOTADB` is KEEP-RUST, below) | `HINTS` and `DatabaseOpenError` (`src/db/open-error.ts`): SQLite's name for the low byte of the extended code and one sentence for BUSY, PERM, READONLY, IOERR, CORRUPT, FULL, CANTOPEN and NOTADB; the Windows/WSL shared-index guidance wins its case (`toDatabaseOpenError`); `__tests__/sqlite-open-error.test.ts` | `sqlite_open_guidance` and `damaged_namespace_recovery` (`crates/codegraph-store/src/sqlite_open_guidance.rs`), printed on stderr after the error by the CLI's top level (`crates/codegraph-cli/src/main.rs`), including for `index --force` and `uninit --force`, whose `RebuildError::Store` and `UninitError::Store` wrap the Store error transparently; the WSL guidance (`crates/codegraph-store/src/wsl_shared_index.rs`) reads through the same two wrappers and still wins its case; the missing-database message of `resolve_required_project` takes its recovery from `damaged_namespace_recovery` too | one stderr line; exit status, stdout and JSON unchanged; no graph or schema change ([`troubleshooting.md`](../troubleshooting.md#sqlite-cannot-open-the-index)) | `sqlite_open_guidance::tests` (codegraph-store); `crates/codegraph-cli/tests/c_late_cli/db_open_errors.rs` (`a_database_this_process_may_not_open_says_what_to_check`, `a_text_file_in_place_of_the_database_names_the_recovery_that_works`, `a_damaged_database_names_the_recovery_that_works`, `rebuilding_or_removing_an_index_sqlite_cannot_read_says_what_to_check`, `an_index_directory_codegraph_dir_names_is_named_in_the_recovery_that_works`); `building_state_recovery_current_without_database_names_the_working_manual_remedy` (`batch_m_uninit.rs`); `an_io_error_from_a_rebuild_or_an_uninit_on_a_shared_default_index_explains_the_wsl_fix` (`wsl_shared_index::tests`) |
+| `63ca5681` MCP retry-once note | **PORT** | `databaseOpenFailureText` (`src/mcp/tools.ts`): the open failure, then a retry-once note, for a `DatabaseOpenError` and not for the WSL guidance | `open_failure_message` (`crates/codegraph-mcp/src/roots.rs`), used by `execute_owned` (`rmcp_handler.rs`) and the stdio loop's `tools/call` (`server.rs`), and by `live_sync_failure_message` when a call's live synchronization cannot be prepared (the default daemon mode, whose daemon refuses such an index) and the index, opened once without waiting for a writer, fails with an error that has the SQLite hint or the WSL guidance; any other outcome, a writer holding the index included, keeps the live synchronization error | `isError` text only ([`mcp.md`](../mcp.md#error-channels)) | `execute_owned_open_failure_says_what_to_check_and_to_retry_once`, `a_project_whose_live_sync_fails_and_whose_index_cannot_open_says_what_to_check`, `a_project_whose_live_sync_fails_but_whose_index_opens_keeps_the_live_sync_error`, `a_project_whose_live_sync_fails_while_a_writer_holds_its_index_keeps_the_live_sync_error_at_once` (`rmcp_handler.rs`); `tools_call_open_failure_says_what_to_check_and_to_retry_once` and the three `tools_call_whose_live_sync_fails_*` tests (`server.rs`); `db_open_errors.rs` (`in_the_default_daemon_mode_a_call_naming_the_project_says_what_to_check`) |
+| `63ca5681` path on the first statements' failures; the default project's failure reaching the tool call | **ALREADY-HAVE** | `DatabaseConnection.open`/`initialize` wrap the connection's first statements (`src/db/sqlite-adapter.ts`); `src/mcp/engine.ts` answers a default project's open failure instead of "no project loaded" | every `StoreError` SQLite variant (`Open`, `Configure`, `Migrate`, `ReadNamespaceBinding` and the rest) names the database (`crates/codegraph-store/src/connection.rs`); a default project's open failure answers `Failed to open project at <path>: <reason>` | — | `execute_owned_open_failure_returns_error_result`, `tools_call_open_failure_returns_engine_error_result` |
+| `63ca5681` Node runtime wording | **N/A** | `NodeSqliteUnavailableError` (`src/db/node-sqlite.ts`) | no Node runtime: SQLite is linked into the binary | — | — |
+
+Differences remain. colby's hint for `SQLITE_CORRUPT` says to run
+`codegraph index`, and for `SQLITE_NOTADB` to move the file aside and run
+`codegraph init`. Neither works in the port. On a current index whose database
+SQLite cannot read, `codegraph index --force`, `init`, `sync` and
+`uninit --force` all exit 1 and change nothing: the rebuild refuses a database
+whose schema version it cannot read (OD-19). A database moved aside leaves a
+current state without a database, which the same four commands refuse too. The
+port's hint for both codes names the recovery it also gives for a current
+state without a database: after confirming no CodeGraph process uses the index,
+remove the database, its `-wal` and `-shm` files and both index-state slots, and
+run `codegraph init`; the index directory and the user's `config.toml` and
+`codegraph.json` in it stay. For an index directory other than `.codegraph` (one
+`CODEGRAPH_DIR` names, or WSL's `.codegraph-wsl`) the command puts
+`CODEGRAPH_DIR="<name>"` before `codegraph init`, so it rebuilds that directory
+in a shell without `CODEGRAPH_DIR`. Because that command removes files, the port's MCP
+answer adds, after the hint, that removing them is the user's decision and not
+the agent's, as colby's WSL guidance (`wslSharedIndexGuidance`,
+`src/mcp/tools.ts`) leaves setting `CODEGRAPH_DIR` and building the index to the
+user ("don't do either yourself").
+colby appends the hint to the error message; the port prints it on its own line
+after the error, so the error text itself does not change.
+
 ### 2026-12-07 — the read commands' half of `475e56b2` (#2936) and `01873666` PORTED: read commands and `status` name the process writing the index
 
 The v1.6.4 audit recorded `475e56b2` (row 75) and `01873666` (row 67) as
