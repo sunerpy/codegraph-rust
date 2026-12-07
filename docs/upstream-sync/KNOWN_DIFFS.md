@@ -1625,9 +1625,11 @@ the directory's real path does not change (`watcher.rs`).
   exceeds a debounce configured below it (the environment and config values
   are clamped to at least 100 ms already). A pending path counts as one file
   whether it is a file's own path or an alias of it (`queue_with_aliases`),
-  and a burst that owes a full reconcile (a removed directory, a control
-  file, a sign of dropped events) waits the whole debounce (`watcher.rs`,
-  `quiet_window`).
+  and a burst that owes a full reconcile (a removed directory, a watched
+  directory's permission change, a control file, a sign of dropped events or
+  a mount) waits the whole debounce (`watcher.rs`, `quiet_window`). As in
+  colby, whose `handleChange` filters an event before `scheduleSync`, only an
+  event that queues a path restarts the wait (`queue_path`).
 
 ### Diagnostics
 
