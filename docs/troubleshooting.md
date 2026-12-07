@@ -63,7 +63,10 @@ When SQLite cannot open or read a project's index database
 error, which names the database and what SQLite reported, and a line that
 starts with SQLite's name for the result code and says what to check. The
 hint goes to stderr only, so `--json` output does not change. An MCP tool call
-that meets the same database answers with the same text as an `isError` result
+that meets the same database answers with the same text as an `isError` result,
+also in the default daemon mode, where the project's daemon refuses to start on
+such a database; when the hint names files to remove, the answer adds that
+removing them is the user's decision, so an agent does not run the command
 ([`mcp.md`](mcp.md#error-channels)).
 
 ```text

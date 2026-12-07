@@ -646,6 +646,22 @@ pub(crate) fn open_failure_message(project_path: &Path, error: &anyhow::Error) -
     message
 }
 
+/// The error text of a tool call whose live synchronization for the explicit
+/// project at `project_path` could not be prepared. A daemon refuses to start
+/// on an index it cannot open, so the failure may only be the daemon not
+/// coming up: the project's index is then opened read-only once, and if that
+/// fails too the call answers with [`open_failure_message`], which says what
+/// to check. An index that opens keeps the live synchronization error.
+pub(crate) fn live_sync_failure_message(project_path: &Path, error: &anyhow::Error) -> String {
+    match crate::engine::CodeGraphEngine::open(project_path) {
+        Ok(_) => format!(
+            "Failed to prepare live synchronization for {}: {error:#}",
+            project_path.display()
+        ),
+        Err(open_error) => open_failure_message(project_path, &open_error),
+    }
+}
+
 pub(crate) fn not_indexed_message(
     raw_project: Option<&str>,
     search_from: Option<&Path>,

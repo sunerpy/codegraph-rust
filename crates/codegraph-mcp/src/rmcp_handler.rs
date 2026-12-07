@@ -1092,9 +1092,9 @@ impl ServerHandler for CodeGraphHandler {
                 && let Some(project_services) = &project_services
                 && let Err(error) = project_services.ensure(&project_path)
             {
-                return ToolResult::error(format!(
-                    "Failed to prepare live synchronization for {}: {error:#}",
-                    project_path.display()
+                return ToolResult::error(crate::roots::live_sync_failure_message(
+                    &project_path,
+                    &error,
                 ));
             }
             execute_owned(&project_path, &tool_name, &args)

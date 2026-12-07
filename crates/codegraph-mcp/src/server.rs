@@ -670,9 +670,9 @@ impl McpServer {
             && let Err(error) = project_services.ensure(&project_path)
         {
             return Dispatch::Reply(
-                serde_json::to_value(ToolResult::error(format!(
-                    "Failed to prepare live synchronization for {}: {error:#}",
-                    project_path.display()
+                serde_json::to_value(ToolResult::error(crate::roots::live_sync_failure_message(
+                    &project_path,
+                    &error,
                 )))
                 .expect("ToolResult serializes"),
             );

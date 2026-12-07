@@ -626,7 +626,12 @@ Three error channels:
   which the CLI does not print. The answer ends with
   `Retry the call once; if it fails again, stop using CodeGraph for this and tell the user the message above.`
   An I/O error on an index Windows and WSL share gets the WSL guidance instead,
-  without the retry sentence.
+  without the retry sentence. A call with `projectPath` first prepares the
+  project's live synchronization ([Daemon & live watch](#daemon--live-watch)),
+  and a daemon refuses to start on an index it cannot open. When that
+  preparation fails, the index is opened read-only once: if it does not open,
+  the call gets this same answer; if it opens, the call keeps
+  `Failed to prepare live synchronization for <project>: <reason>`.
 
 A `tools/call` passes its arguments as an object. A missing `arguments`, `null`
 and `{}` mean no arguments, and so does `""`, which some clients send for none:
