@@ -8452,7 +8452,7 @@ mod tests {
         let dir = crate::sync::tests::TestDir::new("watch-unmount-rewatch");
         fs::create_dir_all(dir.path().join("mnt")).unwrap();
         let root = w729_root(dir.path());
-        let (watcher, synced, _) = recording_watcher(dir.path());
+        let (watcher, synced, full) = recording_watcher(dir.path());
         // What the unmount does to the directory's watch.
         watcher
             .watcher
@@ -8465,6 +8465,11 @@ mod tests {
         watcher.ingest_notify_event_for_tests(Ok(unmount_event(root.join("mnt"))));
         // Answered only once the loop has handled the unmount before it.
         watcher.flush_for_tests();
+        // The unmount owes one full sync. Let it run first: a file written
+        // while it is still owed can be taken by it, and then only the new
+        // watch can bring the next file to a path-scoped sync.
+        let reconciled = wait_until(|| full.load(AtomicOrdering::SeqCst) > 0);
+        assert!(reconciled, "the unmount runs its full sync");
         fs::write(dir.path().join("mnt/b.ts"), "export const b = 1;\n").unwrap();
         let written_synced = wait_until(|| saw_path(&synced, "mnt/b.ts"));
         watcher.stop();
