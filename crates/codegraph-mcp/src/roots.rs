@@ -1952,6 +1952,50 @@ mod tests {
         ));
     }
 
+    /// On Windows a `projectPath` that starts with two separators and names no
+    /// share is refused as a network path, taken exactly as given, even when
+    /// the folder it reads as once joined to the current directory
+    /// (`\\server\` as `C:\server`) holds an index. Elsewhere the same text is
+    /// an ordinary path and resolves as before.
+    #[test]
+    fn a_two_separator_project_path_that_names_no_share_is_refused_as_given() {
+        let cwd = PathBuf::from(if cfg!(windows) {
+            r"C:\cg-stub-cwd"
+        } else {
+            "/tmp/cg-stub-cwd"
+        });
+        for raw in [
+            r"\\server\",
+            r"\\server",
+            r"\\server\\share\proj",
+            "//server//share/proj",
+        ] {
+            let joined = cwd.join(raw);
+            let probe = stub_probe(vec![(joined.clone(), RootStatus::Indexed)]);
+            let resolved =
+                resolve_project_arg_with(Some(raw), Some(&cwd), None, None, &probe, never_refused);
+            if cfg!(windows) {
+                match resolved {
+                    ProjectArg::Refused(refused) => {
+                        assert_eq!(refused.kind, RootRefusal::NetworkPath, "{raw}");
+                        // Byte for byte: `PathBuf` equality compares
+                        // components, which cannot tell `\\server\` from
+                        // `\server`.
+                        assert_eq!(
+                            refused.spelled.as_os_str(),
+                            std::ffi::OsStr::new(raw),
+                            "{raw}"
+                        );
+                        assert_eq!(refused.resolved, None, "{raw}");
+                    }
+                    other => panic!("{raw} must be refused as a network path, got {other:?}"),
+                }
+            } else {
+                assert_eq!(resolved.resolved(), Some(joined.as_path()), "{raw}");
+            }
+        }
+    }
+
     /// The shared invalid-config message embeds the verbatim diagnostic AND the
     /// actionable remedy both front-ends surface.
     #[test]
