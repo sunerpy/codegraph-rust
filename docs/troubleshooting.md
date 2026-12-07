@@ -106,6 +106,17 @@ message names each file and the project:
 rm -f -- "/repo/.codegraph/codegraph.db" "/repo/.codegraph/codegraph.db-wal" "/repo/.codegraph/codegraph.db-shm" "/repo/.codegraph/index-state.0.json" "/repo/.codegraph/index-state.1.json" && codegraph init "/repo"
 ```
 
+Run it in the same environment as the CodeGraph that printed it: the same
+`CODEGRAPH_DIR`, and for an MCP server the environment your agent's
+configuration starts it with. When the index directory is not `.codegraph`
+(`CODEGRAPH_DIR` names another one, or WSL uses its own `.codegraph-wsl`), the
+command also names it for `codegraph init`, so a shell without `CODEGRAPH_DIR`
+rebuilds the same directory instead of creating a `.codegraph`:
+
+```bash
+rm -f -- "/repo/.cgx/codegraph.db" "/repo/.cgx/codegraph.db-wal" "/repo/.cgx/codegraph.db-shm" "/repo/.cgx/index-state.0.json" "/repo/.cgx/index-state.1.json" && CODEGRAPH_DIR=".cgx" codegraph init "/repo"
+```
+
 In PowerShell, with the index directory and the project the message names:
 
 ```powershell
@@ -116,6 +127,21 @@ $index = "C:\repo\.codegraph"
   ForEach-Object { Remove-Item -Force -LiteralPath $_ }
 codegraph init "C:\repo"
 ```
+
+For an index directory other than `.codegraph`, set `$index` to it and put
+`$env:CODEGRAPH_DIR='.cgx';` (with the name the message gives) before
+`codegraph init`; the variable then stays set for the rest of that PowerShell
+session.
+
+On a Windows drive under WSL, an index that WSL kept in the `.codegraph` it
+shares with Windows (built before WSL got its own `.codegraph-wsl`) is used only
+while `.codegraph/codegraph.db` exists. Once the command removes that file,
+`codegraph init` in WSL builds the new index in `.codegraph-wsl`. Your
+`config.toml` and `codegraph.json` stay in `.codegraph`, where WSL no longer
+reads them: copy them into `.codegraph-wsl` and run `codegraph index --force`
+for WSL's index to use them. Putting `CODEGRAPH_DIR=.codegraph` before
+`codegraph init` keeps WSL on the shared `.codegraph` instead, which is what
+leads to the I/O errors the WSL guidance describes.
 
 The same recovery applies when the index state says current but the database
 file is missing.

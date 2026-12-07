@@ -17,6 +17,7 @@ use std::error::Error;
 use std::path::Path;
 
 use codegraph_core::IndexPaths;
+use codegraph_core::index_paths::DEFAULT_CURRENT_DIR;
 use rusqlite::ffi;
 
 use crate::connection::database_sidecar_path;
@@ -52,7 +53,10 @@ fn removes_files(
 /// index-state slots under `index_dir`, and initializes `project` again. The
 /// index directory and everything else in it stay, such as the user's
 /// `config.toml` and `codegraph.json`, and on a WSL Windows drive the
-/// `.codegraph-wsl` directory that keeps the index apart from Windows'.
+/// `.codegraph-wsl` directory that keeps the index apart from Windows'. An
+/// index directory other than [`DEFAULT_CURRENT_DIR`] is named to `init` as
+/// `CODEGRAPH_DIR`, so the command rebuilds the same directory wherever it
+/// runs.
 pub fn damaged_namespace_recovery(index_dir: &Path, project: &Path) -> String {
     let db = IndexPaths::database_in(index_dir);
     let [slot0, slot1] = IndexPaths::state_slots_in(index_dir);
@@ -67,8 +71,14 @@ pub fn damaged_namespace_recovery(index_dir: &Path, project: &Path) -> String {
         .map(|file| format!("\"{}\"", file.display()))
         .collect::<Vec<_>>()
         .join(" ");
+    let init_env = match index_dir.file_name() {
+        Some(name) if name != DEFAULT_CURRENT_DIR => {
+            format!("CODEGRAPH_DIR=\"{}\" ", Path::new(name).display())
+        }
+        _ => String::new(),
+    };
     format!(
-        "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -f -- {files} && codegraph init \"{}\"`.",
+        "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -f -- {files} && {init_env}codegraph init \"{}\"`.",
         project.display()
     )
 }
