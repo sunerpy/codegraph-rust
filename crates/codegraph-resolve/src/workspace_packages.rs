@@ -1026,6 +1026,8 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
         let last = depth == GLOBSTAR_MAX_DEPTH;
         let mut next = Vec::new();
         for (relative, states) in level {
+            #[cfg(test)]
+            tests::note_names_copied(walk.names(&relative).len());
             for name in walk.names(&relative).to_vec() {
                 if !walk.step() {
                     return out;
@@ -1094,14 +1096,16 @@ mod tests {
 
     thread_local! {
         /// Folder listings, manifest reads, recorded inputs, compiled
-        /// expressions, the places of a glob matched against a name and the
-        /// `**` a closure stepped over on this thread.
+        /// expressions, the places of a glob matched against a name, the
+        /// `**` a closure stepped over and the names a walk copied out of
+        /// its listings on this thread.
         static LISTINGS: Cell<usize> = const { Cell::new(0) };
         static MANIFESTS: Cell<usize> = const { Cell::new(0) };
         static RECORDED: Cell<usize> = const { Cell::new(0) };
         static COMPILES: Cell<usize> = const { Cell::new(0) };
         static PLACES: Cell<usize> = const { Cell::new(0) };
         static CLOSURE: Cell<usize> = const { Cell::new(0) };
+        static COPIED: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The loader lists a folder.
@@ -1132,6 +1136,11 @@ mod tests {
     /// A closure steps over a `**` after a place.
     pub(super) fn note_closure_step() {
         CLOSURE.with(|count| count.set(count.get() + 1));
+    }
+
+    /// A walk copies `names` names out of a folder's listing.
+    pub(super) fn note_names_copied(names: usize) {
+        COPIED.with(|count| count.set(count.get() + names));
     }
 
     /// What `run` returns, with how many folders it listed and how many
@@ -2887,6 +2896,8 @@ mod tests {
         places: usize,
         /// The folders whose manifest it read.
         reads: usize,
+        /// The names its walks copied out of the listings.
+        copied: usize,
     }
 
     /// The [`BudgetLoad`] of `patterns` over `tree`, `name_of` reading a
@@ -2900,6 +2911,7 @@ mod tests {
             .into_iter()
             .map(|reversed| {
                 PLACES.with(|count| count.set(0));
+                COPIED.with(|count| count.set(0));
                 let reads = Cell::new(0);
                 let mut walk = GlobWalk::new(tree_lister(tree, reversed));
                 let members = members_of_globs(&mut walk, patterns, |dir| {
@@ -2911,6 +2923,7 @@ mod tests {
                     truncated: walk.truncated,
                     places: PLACES.with(Cell::get),
                     reads: reads.get(),
+                    copied: COPIED.with(Cell::get),
                 }
             })
             .collect()
@@ -3075,5 +3088,85 @@ mod tests {
                 "b", "a/b", "a/b/c", "a/b/z", "a/b/z/c", "a/x/b", "a/x/y/b", "b/x"
             ]
         );
+    }
+
+    /// Matching a negated glob takes a step for each place the glob may be
+    /// at, as its work grows with them: a folder 2,000 levels deep against a
+    /// negation that alternates `**` and `a` 1,000 times matches about 3
+    /// million places for its 2,000 folders. The load stops at the budget,
+    /// leaves the folder out, says it stopped, and finds the same whatever
+    /// order the listings give.
+    #[test]
+    fn a_negated_glob_takes_a_step_for_each_place_it_may_be_at() {
+        let patterns = [
+            vec!["a"; 2_000].join("/"),
+            format!("!{}b", "**/a/".repeat(1_000)),
+        ];
+        let loads = budget_loads(&one_member_root(), &patterns, acme_any);
+        for load in &loads {
+            assert!(
+                load.places <= GLOB_STEP_BUDGET + 2_002,
+                "{} places matched for a folder 2,000 levels deep",
+                load.places
+            );
+        }
+        let load = &loads[0];
+        assert!(load.members.is_empty(), "{:?}", load.members.keys());
+        assert!(load.truncated, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// A folder an entry names by matching no folder at all, as `qN/**`
+    /// names `qN`, takes a step, as an exact entry's does: 250,000 distinct
+    /// `qN/**` would otherwise each read their folder's manifest. The load
+    /// reads at most the budget's worth, says it stopped, and finds the same
+    /// whatever order the listings give.
+    #[test]
+    fn a_folder_a_globstar_names_by_matching_none_takes_a_step() {
+        let patterns: Vec<String> = (0..250_000).map(|index| format!("q{index}/**")).collect();
+        let loads = budget_loads(&one_member_root(), &patterns, acme_any);
+        for load in &loads {
+            assert!(
+                load.reads <= GLOB_STEP_BUDGET,
+                "{} manifests read for 250,000 entries",
+                load.reads
+            );
+        }
+        assert!(
+            loads[0].members.contains_key("@acme/q0"),
+            "{} members",
+            loads[0].members.len()
+        );
+        assert!(loads[0].truncated, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// A walk lists a folder and copies its names only while the load has a
+    /// step left: 20,000 distinct `{*,zN}` over a root of 1,003 folders
+    /// would otherwise each copy the root's names once the budget is spent,
+    /// 20 million copies for the steps the budget allows. The load keeps the
+    /// member the first glob finds, says it stopped, and finds the same
+    /// whatever order the listings give.
+    #[test]
+    fn a_walk_past_the_matching_budget_copies_no_folders_names() {
+        let mut root: Vec<String> = (0..1_000).map(|index| format!("d{index:03}")).collect();
+        root.extend([".codegraph", "a", "src"].map(str::to_string));
+        let tree = BTreeMap::from([(String::new(), root)]);
+        let patterns: Vec<String> = (0..20_000).map(|index| format!("{{*,z{index}}}")).collect();
+        let loads = budget_loads(&tree, &patterns, acme_a);
+        for load in &loads {
+            assert!(
+                load.copied <= GLOB_STEP_BUDGET + 1_003,
+                "{} names copied for 20,000 globs over 1,003 folders",
+                load.copied
+            );
+        }
+        let load = &loads[0];
+        assert_eq!(
+            load.members,
+            BTreeMap::from([("@acme/a".to_string(), "a".to_string())])
+        );
+        assert!(load.truncated, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
     }
 }
