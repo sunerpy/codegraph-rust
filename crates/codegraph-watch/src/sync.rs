@@ -366,8 +366,9 @@ pub fn pending_full_inventory(
 /// times the system time it did on eight.
 const INVENTORY_MAX_THREADS: usize = 8;
 
-/// The files a full inventory has for each of its threads at least: an
-/// inventory of fewer files than this is judged on the calling thread alone.
+/// A full inventory takes one thread for each this many files, a last part
+/// counting as a whole, up to [`INVENTORY_MAX_THREADS`]: an inventory of this
+/// many files or fewer is judged on the calling thread alone.
 const INVENTORY_FILES_PER_THREAD: usize = 256;
 
 /// How many files an inventory thread takes at a time, at most.
@@ -389,7 +390,8 @@ fn full_inventory(
 }
 
 /// [`full_inventory`] with its files judged on at most `max_threads` threads,
-/// and on no more than one for each `files_per_thread` files (0 counts as 1).
+/// and on no more than one for each `files_per_thread` files or part of them
+/// (0 counts as 1).
 fn full_inventory_on(
     project_root: &Path,
     store: &Store,
@@ -480,8 +482,8 @@ enum ScannedChange {
 
 /// `judge`'s verdict on each of `files`, in their order, worked out on the
 /// calling thread and up to `max_threads - 1` threads of the inventory's own,
-/// no more threads in all than one for each `files_per_thread` files (0 counts
-/// as 1).
+/// no more threads in all than one for each `files_per_thread` files or part
+/// of them (0 counts as 1).
 ///
 /// Never on rayon's global pool: a pool worker takes a job sent in from
 /// outside only once it has no work of its own left to do or steal, so an
