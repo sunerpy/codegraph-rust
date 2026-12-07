@@ -170,8 +170,20 @@ fn a_full_inventory_answers_while_every_worker_of_the_global_pool_is_busy() {
     });
     let outcome = answered.recv_timeout(ANSWER_WITHIN);
     // Let the workers go before waiting for the inventory: an inventory that
-    // queued on the pool finishes only then.
+    // queued on the pool finishes only then. One that still does not answer is
+    // stuck for another reason, and the case fails rather than wait for it.
     drop(gate);
+    if matches!(outcome, Err(mpsc::RecvTimeoutError::Timeout))
+        && matches!(
+            answered.recv_timeout(ANSWER_WITHIN),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    {
+        panic!(
+            "the full inventory did not answer within {ANSWER_WITHIN:?} of the global \
+             pool's {workers} workers being let go either"
+        );
+    }
     if let Err(panic) = inventory.join() {
         std::panic::resume_unwind(panic);
     }
