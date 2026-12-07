@@ -598,6 +598,26 @@ mod tests {
         assert!(calls(&result, "format", 3));
     }
 
+    /// A Vue block's JSX tags are no references, a `lang="tsx"` block's
+    /// included, as for a JavaScript block (KNOWN_DIFFS "JSX render"):
+    /// upstream folds a block into the component and reads no tag of it.
+    #[test]
+    fn a_tsx_scripts_jsx_tags_are_no_references() {
+        let result = extract(
+            "src/Badges.vue",
+            "<script setup lang=\"tsx\">\nconst el = <Badge label=\"x\" />;\n</script>\n",
+        );
+        assert!(has_node(&result, NodeKind::Constant, "el"));
+        assert!(
+            !result
+                .unresolved_references
+                .iter()
+                .any(|reference| reference.reference_name == "Badge"),
+            "{:?}",
+            result.unresolved_references
+        );
+    }
+
     /// The `lang` attribute is read as written, as upstream's `TS_LANG_ATTR`
     /// reads it: `LANG="TS"` is JavaScript, which reads no interface.
     #[test]
