@@ -9621,9 +9621,10 @@ mod tests {
 
     /// Each metadata change notify may report at a watched directory that can
     /// change what the index reads below it runs the one full sync: inotify
-    /// reports a chmod, chown or utime as `Metadata(Any)`, FSEvents a mode
-    /// change as `Metadata(Any)` and an owner change as `Metadata(Ownership)`,
-    /// and `Metadata(Permissions)` names a mode change outright.
+    /// reports a chmod, chown or utime as `Metadata(Any)`; FSEvents reports a
+    /// directory's chmod, chown and ACL change as `Metadata(Ownership)` and
+    /// its utime as `Metadata(Any)`; and `Metadata(Permissions)` names a mode
+    /// change outright.
     #[test]
     fn a_mode_or_owner_change_of_a_watched_directory_runs_a_full_sync_as_each_kind() {
         use notify::event::MetadataKind;

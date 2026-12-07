@@ -2043,7 +2043,9 @@ runs:
 - on Linux and macOS, the file system mounted at a watched directory, or at
   the project root itself, was unmounted, which takes the files it held away
   without an event for each; on Linux the directory left at the mount point, or
-  the project root's directories, are watched again;
+  the project root's directories, are watched again. When the project root's
+  own volume goes, its index goes with it, and the reconcile indexes what is
+  left at the mount point, usually nothing;
 - on macOS, a file system was mounted at a watched directory, which brings the
   files it holds without an event for each;
 - on Windows, an idle watcher compares the index with the disk every
@@ -2063,9 +2065,12 @@ owner on Linux and macOS, a followed link's target directory included: it can
 let the index read the files in it, or stop it, and the backend names the
 directory alone. inotify reports every attribute change of a directory the same
 way, so on Linux a change of its times or extended attributes runs the
-reconcile too; on macOS a change of a directory's extended attributes or Finder
-information does not. Creating, writing or removing files in a directory is no
-such change. On ReFS, a Dev Drive included, a tree removed with Rust's
+reconcile too. On macOS a change of a directory's mode, owner or access control
+list runs it, and so does a change of its times; a change of its extended
+attributes or Finder information alone does not, though FSEvents gathers a
+directory's recent changes into one report, so an extended attribute written
+seconds after a mode change can run it again. Creating, writing, renaming or
+removing files in a directory is no such change on either system. On ReFS, a Dev Drive included, a tree removed with Rust's
 `std::fs::remove_dir_all` reports only its files' removals, so a removal whose
 known directory is gone when the burst settles counts as that directory's
 removal. A directory removed that way and replaced by another tree at the
