@@ -2625,13 +2625,15 @@ fn event_loop(ctx: EventLoopCtx) {
                 match drift_check_fn() {
                     Ok(Some(detail)) => {
                         // A backend that lost events may also have dropped its
-                        // watch: notify's Windows backend reports a failed read
-                        // and then stops that watch, and the loop only logs the
-                        // error. The sentinel stays the backstop: register the
-                        // root again.
-                        rewatch_root(
+                        // watches: notify's Windows backend reports a failed read
+                        // and then stops that watch, a followed link's as the
+                        // root's, and the loop only logs the error. The sentinel
+                        // stays the backstop: register the root and each link
+                        // again.
+                        rewatch_after_drift(
                             &watcher,
                             &project_root,
+                            &supplemental,
                             &on_sync_error,
                             #[cfg(test)]
                             watch_calls.as_ref(),
@@ -2809,22 +2811,31 @@ fn begin_lost_event_recovery(
     *deadline = Some(Instant::now() + delay);
 }
 
-/// Register the recursive root watch again. Only single-root backends need it:
-/// when a read of directory changes fails, notify's Windows backend reports the
-/// error and then ends that watch, and the loop only logs the error.
-fn rewatch_root(
+/// Register the recursive root watch again, and each followed link's
+/// supplemental watch. Only single-root backends need it: when a read of
+/// directory changes fails, notify's Windows backend reports the error and then
+/// ends that watch, whichever it was, and the loop only logs the error. The
+/// sentinel's own cadence bounds how often this runs; re-watching on the error
+/// itself would loop while the read keeps failing.
+fn rewatch_after_drift(
     watcher: &SharedWatcher,
     project_root: &Path,
+    supplemental: &[(String, PathBuf)],
     on_sync_error: &Option<NoticeCallback>,
     #[cfg(test)] watch_calls: Option<&WatchCallFn>,
 ) {
     if watch_registration(platform_watch_backend()) != WatchRegistration::SingleRootRecursive {
         return;
     }
+    let paths = std::iter::once(project_root.to_path_buf())
+        .chain(supplemental.iter().map(|(dir, _)| project_root.join(dir)))
+        .collect::<Vec<_>>();
     #[cfg(test)]
     if let Some(told) = watch_calls {
-        told(WatchCall::Unwatch, project_root);
-        told(WatchCall::Watch, project_root);
+        for path in &paths {
+            told(WatchCall::Unwatch, path);
+            told(WatchCall::Watch, path);
+        }
     }
     let Ok(mut guard) = watcher.lock() else {
         return;
@@ -2832,14 +2843,16 @@ fn rewatch_root(
     let Some(watcher) = guard.as_mut() else {
         return;
     };
-    let _ = watcher.unwatch(project_root);
-    if let Err(err) = watcher.watch(project_root, RecursiveMode::Recursive)
-        && let Some(callback) = on_sync_error
-    {
-        callback(format!(
-            "re-watching {} after drift failed: {err}",
-            project_root.display()
-        ));
+    for path in &paths {
+        let _ = watcher.unwatch(path);
+        if let Err(err) = watcher.watch(path, RecursiveMode::Recursive)
+            && let Some(callback) = on_sync_error
+        {
+            callback(format!(
+                "re-watching {} after drift failed: {err}",
+                path.display()
+            ));
+        }
     }
 }
 
@@ -8397,7 +8410,7 @@ mod tests {
 
     /// The watcher registers a directory it already watches again, with the
     /// same mode and path: `register_dir_alone` and `register_new_dirs` on the
-    /// per-directory backends, and `rewatch_root`'s unwatch and watch on the
+    /// per-directory backends, and `rewatch_after_drift`'s unwatch and watch on the
     /// recursive ones. One watch must stay live: a change arrives once for each
     /// kind and path, and a single unwatch stops the events. Real backend;
     /// FSEvents gets up to 5 s to deliver.
@@ -8425,8 +8438,8 @@ mod tests {
         if per_dir {
             watcher.watch(&root, mode).expect("the same watch again");
         } else {
-            watcher.unwatch(&root).expect("rewatch_root's unwatch");
-            watcher.watch(&root, mode).expect("rewatch_root's watch");
+            watcher.unwatch(&root).expect("the re-watch's unwatch");
+            watcher.watch(&root, mode).expect("the re-watch's watch");
         }
         // inotify reports a write as create, open, modify and close-write;
         // FSEvents and Windows report a new directory once.
