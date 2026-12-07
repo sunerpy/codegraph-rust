@@ -16,7 +16,7 @@ use std::path::Path;
 
 use rusqlite::ffi;
 
-use crate::{SchemaVersionReadError, StoreError};
+use crate::{RebuildError, SchemaVersionReadError, StoreError, UninitError};
 
 /// Guidance for `error` when SQLite reported one of the result codes an index
 /// open meets in practice; `None` for any other error, and when the Windows
@@ -49,7 +49,7 @@ fn guidance_for(
         cause = current.source();
         Some(current)
     })
-    .find_map(|error| sqlite_failure(error.downcast_ref::<StoreError>()?))?;
+    .find_map(|error| sqlite_failure(store_error_of(error)?))?;
     let (name, hint) = match code {
         ffi::SQLITE_BUSY => (
             "SQLITE_BUSY",
@@ -102,6 +102,23 @@ fn guidance_for(
 fn damaged_recovery(db: &Path) -> Option<String> {
     let index_dir = db.parent()?;
     Some(damaged_namespace_recovery(index_dir, index_dir.parent()?))
+}
+
+/// The Store error `error` is or wraps. [`RebuildError::Store`] and
+/// [`UninitError::Store`] wrap one transparently: their `source()` is the
+/// Store error's own source, so a walk down the source chain never meets the
+/// Store error itself.
+fn store_error_of<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a StoreError> {
+    if let Some(store) = error.downcast_ref::<StoreError>() {
+        return Some(store);
+    }
+    if let Some(RebuildError::Store(store)) = error.downcast_ref::<RebuildError>() {
+        return Some(store);
+    }
+    match error.downcast_ref::<UninitError>() {
+        Some(UninitError::Store(store)) => Some(store),
+        _ => None,
+    }
 }
 
 /// The database and SQLite's primary result code of `error`, if SQLite
