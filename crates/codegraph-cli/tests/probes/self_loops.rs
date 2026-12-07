@@ -173,3 +173,30 @@ fn n63_recursion_the_receiver_allows_keeps_its_edge() {
         None,
     );
 }
+
+/// A method taken as a value through another object is that object's
+/// method too, since a receiver-qualified method value is matched as a call
+/// on that receiver is: `later(wrapped.once, evt)` inside `once` references
+/// no method of its own, while the same value taken in `relay` references
+/// `once`.
+#[test]
+fn n63_a_method_value_taken_through_another_object_references_no_self() {
+    let project = Project::new()
+        .file(
+            "js/emitter.js",
+            "export class WrappedEmitter {\n  once(wrapped, evt) {\n    return later(wrapped.once, evt);\n  }\n\n  relay(wrapped, evt) {\n    return later(wrapped.once, evt);\n  }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    graph.assert_no_edge(
+        "method WrappedEmitter::once",
+        "references",
+        "method WrappedEmitter::once",
+    );
+    graph.assert_edge(
+        "method WrappedEmitter::relay",
+        "references",
+        "method WrappedEmitter::once",
+        Some("function-ref"),
+    );
+}
