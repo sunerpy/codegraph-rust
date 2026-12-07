@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use crate::embedded::shared::{
     ScriptBlock, ScriptFold, contains_edge, empty_result, extract_script_blocks,
-    fold_script_result, sfc_block_line_ranges, sfc_file_node,
+    fold_script_result, sfc_block_line_ranges, sfc_file_node, sfc_script_language,
 };
 
 /// `<script setup>`.
@@ -144,11 +144,8 @@ impl<'a> VueExtractor<'a> {
     /// per component instance.
     fn process_script_block(&mut self, block: &ScriptBlock, component_id: &str) {
         let is_setup = SETUP_ATTR.is_match(&block.attrs);
-        let language = if block.is_typescript {
-            Language::TypeScript
-        } else {
-            Language::JavaScript
-        };
+        // TypeScript, TSX or JavaScript, from the `lang` attribute.
+        let language = sfc_script_language(&block.attrs, Language::Vue);
         let mut delegated =
             crate::engine::extract_source(self.file_path, &block.content, Some(language));
         // An Options API component's functions (`methods`, `computed`,

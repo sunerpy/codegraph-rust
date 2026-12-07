@@ -15,7 +15,6 @@ pub struct ScriptBlock {
     pub line_offset: i64,
     /// The opening tag's attributes.
     pub attrs: String,
-    pub is_typescript: bool,
 }
 
 pub fn empty_result(duration_ms: i64) -> ExtractionResult {
@@ -175,9 +174,34 @@ static SCRIPT_OR_STYLE_ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
     .expect("script or style element")
 });
 
-/// A block's `lang` naming TypeScript.
+/// A block's `lang` naming TypeScript (upstream `TS_LANG_ATTR`).
 static TS_LANG_ATTR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"lang\s*=\s*["'](ts|typescript)["']"#).expect("ts lang"));
+
+/// A block's `lang` naming TSX (upstream `TSX_LANG_ATTR`).
+static TSX_LANG_ATTR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"lang\s*=\s*["']tsx["']"#).expect("tsx lang"));
+
+/// The grammar a `<script>` block of a `host` file is read with, from its
+/// opening tag's attributes (upstream `sfcScriptLanguage`): by the Vue and
+/// Svelte extractors, and by the viewer's syntax regions, so a component's
+/// code is highlighted with the grammar its symbols came from.
+///
+/// `ts` / `typescript` is TypeScript. A Vue block can also be `tsx`
+/// (upstream #2570): TypeScript with JSX, which only the TSX grammar reads;
+/// the JavaScript grammar stops at the first type, so a `defineProps<{…}>()`
+/// or an `interface` was lost. Svelte has no TSX scripts. Anything else is
+/// JavaScript, whose grammar reads JSX (`lang="jsx"`) already. The attribute
+/// is read as written, `LANG="TS"` being JavaScript, as upstream reads it.
+pub fn sfc_script_language(attrs: &str, host: Language) -> Language {
+    if TS_LANG_ATTR.is_match(attrs) {
+        Language::TypeScript
+    } else if host == Language::Vue && TSX_LANG_ATTR.is_match(attrs) {
+        Language::Tsx
+    } else {
+        Language::JavaScript
+    }
+}
 
 /// One `<script>` element of a Vue, Svelte or Astro file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +275,6 @@ pub fn extract_script_blocks(source: &str) -> Vec<ScriptBlock> {
                 content: content.to_string(),
                 line_offset: source[..body_start].matches('\n').count() as i64,
                 attrs: element.attrs.to_string(),
-                is_typescript: TS_LANG_ATTR.is_match(element.attrs),
             })
         })
         .collect()
@@ -390,4 +413,36 @@ pub fn fold_script_result(
 
     target.errors.append(&mut delegated.errors);
     target.duration_ms += delegated.duration_ms;
+}
+
+#[cfg(test)]
+mod tests {
+    use codegraph_core::types::Language;
+
+    use super::sfc_script_language;
+
+    #[test]
+    fn a_scripts_language_follows_its_lang_attribute_and_its_host() {
+        for (attrs, host, language) in [
+            (r#" lang="ts""#, Language::Vue, Language::TypeScript),
+            (
+                r#" setup lang='typescript'"#,
+                Language::Svelte,
+                Language::TypeScript,
+            ),
+            (r#" setup lang = "tsx""#, Language::Vue, Language::Tsx),
+            (r#" lang="tsx""#, Language::Svelte, Language::JavaScript),
+            (r#" lang="tsx""#, Language::Astro, Language::JavaScript),
+            (r#" lang="jsx""#, Language::Vue, Language::JavaScript),
+            (r#" LANG="TS""#, Language::Vue, Language::JavaScript),
+            (r#" lang="TSX""#, Language::Vue, Language::JavaScript),
+            ("", Language::Vue, Language::JavaScript),
+        ] {
+            assert_eq!(
+                sfc_script_language(attrs, host),
+                language,
+                "{attrs} in {host:?}"
+            );
+        }
+    }
 }

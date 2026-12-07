@@ -5,7 +5,7 @@ use regex::Regex;
 
 use crate::embedded::shared::{
     ScriptFold, component_node, contains_edge, empty_result, extract_script_blocks,
-    fold_script_result, sfc_block_line_ranges, sfc_file_node, unresolved_ref,
+    fold_script_result, sfc_block_line_ranges, sfc_file_node, sfc_script_language, unresolved_ref,
 };
 
 const SVELTE_RUNES: &[&str] = &[
@@ -62,11 +62,8 @@ impl<'a> SvelteExtractor<'a> {
 
         for block in extract_script_blocks(self.source) {
             let is_module = MODULE_ATTR.is_match(&block.attrs);
-            let language = if block.is_typescript {
-                Language::TypeScript
-            } else {
-                Language::JavaScript
-            };
+            // TypeScript or JavaScript: Svelte has no TSX scripts.
+            let language = sfc_script_language(&block.attrs, Language::Svelte);
             let delegated =
                 crate::engine::extract_source(self.file_path, &block.content, Some(language));
             // An instance script runs per component instance; a module script
