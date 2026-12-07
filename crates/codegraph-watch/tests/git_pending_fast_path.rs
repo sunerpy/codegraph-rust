@@ -2341,3 +2341,71 @@ fn an_ignored_file_git_tracked_only_while_the_build_ran_reads_as_removed_once_de
     );
     assert_sync_matches_a_fresh_index(&repo, "an ignored file tracked during the build, deleted");
 }
+
+/// A file git ignores, force-added and committed while a full sync is still
+/// reading git's state (here right after its `git status`, through a stand-in
+/// git), then dropped from git again and deleted. The record names the commit
+/// HEAD was before that, which does not hold the file, so the record must name
+/// the file too: no diff or status line does once it is deleted.
+#[cfg(unix)]
+#[test]
+fn an_ignored_file_committed_while_the_build_reads_git_reads_as_removed_once_deleted() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("ignored-committed-during-git-capture");
+    repo.write("sub/.gitignore", "*.gen.ts\n");
+    repo.write("sub/tracked.ts", "export const t = 1;\n");
+    repo.write("sub/x.gen.ts", "export const x = 1;\n");
+    repo.commit("init");
+    let init = repo.git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    // On its first `git status`, the stand-in runs it, then commits the
+    // ignored file (quietly: a word on stderr would decline the capture).
+    let fake = repo.top.with_extension("racing-git");
+    let done = repo.top.with_extension("racing-git-done");
+    let commit_quietly =
+        "git -c user.name=cg -c user.email=cg@example.invalid -c commit.gpgsign=false";
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = status ] && [ ! -e '{done}' ]; then\n    : > '{done}'\n    git \"$@\"\n    rc=$?\n    {commit_quietly} add -f sub/x.gen.ts >/dev/null 2>&1\n    {commit_quietly} commit -q -m 'track x' >/dev/null 2>&1\n    exit $rc\n  fi\ndone\nexec git \"$@\"\n",
+            done = done.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&fake);
+    git_pending_hooks::set_git_program(Some(fake.clone()));
+    repo.sync();
+    git_pending_hooks::set_git_program(None);
+    fs::remove_file(&fake).ok();
+    assert!(done.exists(), "the stand-in git ran git status");
+    fs::remove_file(&done).ok();
+    assert!(
+        repo.git(&["ls-files", "sub/x.gen.ts"]).contains("x.gen.ts"),
+        "git tracked the file once the build ended"
+    );
+    assert_eq!(
+        repo.record().expect("a git record")["commit"],
+        serde_json::json!(init),
+        "the record names the commit from before the file was committed"
+    );
+
+    repo.git(&["rm", "-q", "--cached", "sub/x.gen.ts"]);
+    repo.git(&["commit", "-q", "-m", "stop tracking x"]);
+    fs::remove_file(repo.root.join("sub/x.gen.ts")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["sub/x.gen.ts"],
+        "an ignored file committed while the build read git, deleted",
+    );
+    assert_sync_matches_a_fresh_index(
+        &repo,
+        "an ignored file committed while the build read git, deleted",
+    );
+}
