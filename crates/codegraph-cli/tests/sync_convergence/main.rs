@@ -2883,6 +2883,8 @@ matrix! {
     arkts_ohpm_manifest_appears,
     arkts_ohpm_main_manifest_the_budget_refused_shrinks,
     arkts_ohpm_main_manifest_the_budget_refused_beside_an_index_shrinks,
+    arkts_ohpm_main_manifest_the_budget_refused_keeps_its_module_and_shrinks,
+    arkts_ohpm_main_manifest_grows_past_the_budget_and_keeps_its_module,
     arkts_relative_import_target_appears,
     arkts_extend_decorator_added_elsewhere,
     arkts_extend_decorator_removed_elsewhere,

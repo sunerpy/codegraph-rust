@@ -28713,6 +28713,130 @@ pub fn arkts_ohpm_main_manifest_the_budget_refused_beside_an_index_shrinks() -> 
     )
 }
 
+/// `data4`'s small ohpm manifest, which a load reads whole after the three
+/// of 1,024,000 bytes.
+const OHPM_SCOPE_DATA4_SMALL: &str =
+    "{\n  \"name\": \"data4\",\n  \"main\": \"src/entry.ets\",\n}\n";
+const OHPM_SCOPE_PAGE_DETAIL: &str = "@Entry\n@Component\nstruct Detail {\n  build() {\n  }\n}\n";
+
+/// The ohpm members `data1` to `data4` under `core/`, the first three
+/// manifests of 1,024,000 bytes and `data4`'s `data4_manifest`, and a
+/// consumer of `data4`'s entry. `data4` holds a router call to
+/// `pages/Detail`, a page `core/data1` (a member) and `entry/` (no member)
+/// each hold, one to `pages/Cart`, which only `data4` holds, and an emit of
+/// a dotted key that a function in `data4` and one in `entry/` subscribe
+/// to.
+fn ohpm_scope_case(data4_manifest: &'static str) -> Case {
+    let mut case = Case::new(Change::ControlFile, &[Language::ArkTs])
+        .file(
+            "feature/goods/oh-package.json5",
+            "{\n  \"name\": \"goods\",\n  \"dependencies\": {\n    \"data1\": \"file:../../core/data1\",\n    \"data2\": \"file:../../core/data2\",\n    \"data3\": \"file:../../core/data3\",\n    \"data4\": \"file:../../core/data4\",\n  },\n}\n",
+        )
+        .file(
+            "feature/goods/src/main/ets/Use.ets",
+            "import { v4 } from \"data4\";\n\nexport function use(): number {\n  return v4();\n}\n",
+        )
+        .file(
+            "core/data4/src/entry.ets",
+            "export function v4(): number {\n  return 4;\n}\n",
+        )
+        .file(
+            "core/data4/src/main/ets/Nav.ets",
+            "import router from '@ohos.router';\n\nexport function go(): void {\n  router.pushUrl({ url: 'pages/Detail' });\n}\n\nexport function open(): void {\n  router.pushUrl({ url: 'pages/Cart' });\n}\n",
+        )
+        .file(
+            "core/data4/src/main/ets/Bus.ets",
+            "import emitter from '@ohos.events.emitter';\n\nexport function fire(): void {\n  emitter.emit(EventIds.CART_CHANGED);\n}\n\nexport function hear(): void {\n  emitter.on(EventIds.CART_CHANGED, () => {});\n}\n",
+        )
+        .file(
+            "core/data4/src/main/ets/pages/Cart.ets",
+            "@Entry\n@Component\nstruct Cart {\n  build() {\n  }\n}\n",
+        )
+        .file(
+            "core/data1/src/main/ets/pages/Detail.ets",
+            OHPM_SCOPE_PAGE_DETAIL,
+        )
+        .file("entry/src/main/ets/pages/Detail.ets", OHPM_SCOPE_PAGE_DETAIL)
+        .file(
+            "entry/src/main/ets/Listen.ets",
+            "import emitter from '@ohos.events.emitter';\n\nexport function listen(): void {\n  emitter.on(EventIds.CART_CHANGED, () => {});\n}\n",
+        )
+        .file("core/data4/oh-package.json5", data4_manifest);
+    for (path, manifest) in [
+        "core/data1/oh-package.json5",
+        "core/data2/oh-package.json5",
+        "core/data3/oh-package.json5",
+    ]
+    .into_iter()
+    .zip(BUDGET_OHPM_MANIFESTS.iter())
+    {
+        case = case.file(path, manifest);
+    }
+    case
+}
+
+/// The edges of [`ohpm_scope_case`] that hold whether or not the budget
+/// refused `data4`'s read: its folder is its module either way, so its
+/// call to `pages/Detail` stays ambiguous and its emit pairs only with the
+/// subscriber in its own folder.
+fn ohpm_scope_edges(case: Case) -> Case {
+    let entry_detail = "struct Detail @entry/src/main/ets/pages/Detail.ets";
+    let data1_detail = "struct Detail @core/data1/src/main/ets/pages/Detail.ets";
+    case.no_edge_before("function go", "calls", entry_detail)
+        .no_edge_before("function go", "calls", data1_detail)
+        .no_edge_before("function fire", "calls", "function listen")
+        .edge_before("function fire", "calls", "function hear")
+        .edge_before("function open", "calls", "struct Cart")
+        .no_edge_after("function go", "calls", entry_detail)
+        .no_edge_after("function go", "calls", data1_detail)
+        .no_edge_after("function fire", "calls", "function listen")
+        .edge_after("function fire", "calls", "function hear")
+        .edge_after("function open", "calls", "struct Cart")
+}
+
+/// The budget refuses `data4`'s `main` read part way, so no import of it
+/// resolves, but its folder stays its module, as the `file:` dependency
+/// names it without the read; the manifest shrinks, its read fits, and the
+/// import comes to name the entry's function while the router and emitter
+/// edges stay as they were, as a fresh index finds them.
+pub fn arkts_ohpm_main_manifest_the_budget_refused_keeps_its_module_and_shrinks() -> Case {
+    ohpm_scope_edges(
+        ohpm_scope_case(&BUDGET_OHPM_MANIFESTS[3])
+            .write("core/data4/oh-package.json5", OHPM_SCOPE_DATA4_SMALL)
+            .no_edge_before(
+                "file:feature/goods/src/main/ets/Use.ets",
+                "imports",
+                "function v4",
+            )
+            .edge_after(
+                "file:feature/goods/src/main/ets/Use.ets",
+                "imports",
+                "function v4",
+            ),
+    )
+}
+
+/// `data4`'s manifest grows past what the budget holds after the three of
+/// 1,024,000 bytes, so the import of it stops resolving, and its folder
+/// stays its module: the router and emitter edges stay as they were, as a
+/// fresh index finds them.
+pub fn arkts_ohpm_main_manifest_grows_past_the_budget_and_keeps_its_module() -> Case {
+    ohpm_scope_edges(
+        ohpm_scope_case(OHPM_SCOPE_DATA4_SMALL)
+            .write("core/data4/oh-package.json5", &BUDGET_OHPM_MANIFESTS[3])
+            .edge_before(
+                "file:feature/goods/src/main/ets/Use.ets",
+                "imports",
+                "function v4",
+            )
+            .no_edge_after(
+                "file:feature/goods/src/main/ets/Use.ets",
+                "imports",
+                "function v4",
+            ),
+    )
+}
+
 /// W7-24a1: the module an ArkTS relative import names appears; the import
 /// and its binding come to name it.
 pub fn arkts_relative_import_target_appears() -> Case {

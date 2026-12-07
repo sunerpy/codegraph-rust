@@ -45025,6 +45025,105 @@ mod arkui {
             Vec::<String>::new()
         );
     }
+
+    /// An ohpm manifest of 1,024,000 bytes naming `name` and the entry
+    /// `src/entry.ets`: the step budget of one workspace load reads three
+    /// such manifests whole and refuses the fourth's read part way.
+    fn large_ohpm_manifest(name: &str) -> String {
+        let head = format!("{{ \"name\": \"{name}\", \"main\": \"src/entry.ets\", \"pad\": \"");
+        let tail = "\" }\n";
+        let text = format!(
+            "{head}{}{tail}",
+            "x".repeat(1_024_000 - head.len() - tail.len())
+        );
+        assert_eq!(text.len(), 1_024_000);
+        text
+    }
+
+    /// The ohpm members `data1` to `data4` under `core/`, each manifest of
+    /// 1,024,000 bytes but `data4`'s when `refused` is false, and a consumer
+    /// of `data4`'s entry. `data4` holds a router call to `pages/Detail`, a
+    /// page `core/data1` (a member) and `entry/` (no member) each hold, one
+    /// to `pages/Cart`, which only `data4` holds, and an emit of a dotted
+    /// key that a function in `data4` and one in `entry/` subscribe to.
+    fn ohpm_scope_project(refused: bool) -> Project {
+        let page =
+            |name: &str| format!("@Entry\n@Component\nstruct {name} {{\n  build() {{\n  }}\n}}\n");
+        let mut project = Project::new()
+            .file(
+                "feature/goods/oh-package.json5",
+                "{ \"name\": \"goods\", \"dependencies\": { \"data1\": \"file:../../core/data1\", \"data2\": \"file:../../core/data2\", \"data3\": \"file:../../core/data3\", \"data4\": \"file:../../core/data4\" } }\n",
+            )
+            .file(
+                "feature/goods/src/main/ets/Use.ets",
+                "import { v4 } from \"data4\";\n\nexport function use(): number {\n  return v4();\n}\n",
+            )
+            .file(
+                "core/data4/src/main/ets/Nav.ets",
+                "import router from '@ohos.router';\n\nexport function go(): void {\n  router.pushUrl({ url: 'pages/Detail' });\n}\n\nexport function open(): void {\n  router.pushUrl({ url: 'pages/Cart' });\n}\n",
+            )
+            .file(
+                "core/data4/src/main/ets/Bus.ets",
+                "import emitter from '@ohos.events.emitter';\n\nexport function fire(): void {\n  emitter.emit(EventIds.CART_CHANGED);\n}\n\nexport function hear(): void {\n  emitter.on(EventIds.CART_CHANGED, () => {});\n}\n",
+            )
+            .file("core/data4/src/main/ets/pages/Cart.ets", &page("Cart"))
+            .file("core/data1/src/main/ets/pages/Detail.ets", &page("Detail"))
+            .file("entry/src/main/ets/pages/Detail.ets", &page("Detail"))
+            .file(
+                "entry/src/main/ets/Listen.ets",
+                "import emitter from '@ohos.events.emitter';\n\nexport function listen(): void {\n  emitter.on(EventIds.CART_CHANGED, () => {});\n}\n",
+            );
+        for index in 1..=4 {
+            let name = format!("data{index}");
+            let manifest = if index == 4 && !refused {
+                "{ \"name\": \"data4\", \"main\": \"src/entry.ets\" }\n".to_string()
+            } else {
+                large_ohpm_manifest(&name)
+            };
+            project = project
+                .file(&format!("core/{name}/oh-package.json5"), &manifest)
+                .file(
+                    &format!("core/{name}/src/entry.ets"),
+                    &format!("export function v{index}(): number {{\n  return {index};\n}}\n"),
+                );
+        }
+        project
+    }
+
+    /// An ohpm member whose `main` read the workspace load's step budget
+    /// refuses resolves no import, but its folder, which the `file:`
+    /// dependency names without the read, stays its module for the router
+    /// and emitter bridges, as when its manifest is small and read whole:
+    /// its call to a page two other modules hold stays ambiguous, and its
+    /// emit pairs with the subscriber in its own folder, not the one in
+    /// `entry/`, which is no member.
+    #[test]
+    fn w724a2_a_refused_ohpm_members_folder_stays_its_module() {
+        let (refused, init) = ohpm_scope_project(true).index_capturing();
+        let small = ohpm_scope_project(false).index();
+        let stderr = String::from_utf8_lossy(&init.stderr);
+        assert!(
+            stderr.contains("stopped at their budget"),
+            "the load refused data4's read: {stderr}"
+        );
+        let consumer = "file:feature/goods/src/main/ets/Use.ets";
+        assert_no_edge!(refused, consumer => imports => "function v4");
+        assert_edge!(small, consumer => imports => "function v4");
+        for project in [&refused, &small] {
+            assert_no_edge!(project, "function go" => calls => "struct Detail @entry/src/main/ets/pages/Detail.ets");
+            assert_no_edge!(project, "function go" => calls => "struct Detail @core/data1/src/main/ets/pages/Detail.ets");
+            assert_edge!(project, "function open" => calls => "struct Cart");
+            assert_edge!(project, "function fire" => calls => "function hear");
+            assert_no_edge!(project, "function fire" => calls => "function listen");
+        }
+        for by in ["arkui-route", "arkui-emitter"] {
+            assert_eq!(
+                synthesized(refused.graph(), by),
+                synthesized(small.graph(), by),
+                "{by}"
+            );
+        }
+    }
 }
 
 /// W7-24b: the Nix module system (upstream #1190): path imports name files,
