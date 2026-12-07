@@ -360,10 +360,44 @@ pub fn pending_full_inventory(
     full_inventory(project_root, store, &scope)
 }
 
+/// The most threads a full inventory judges its files on, however many CPUs
+/// the process may use. On a 32-CPU Linux host a 40,000-file inventory took no
+/// less wall time on more than eight threads, and on 32 it spent about six
+/// times the system time it did on eight.
+const INVENTORY_MAX_THREADS: usize = 8;
+
+/// A full inventory takes one thread for each this many files, a last part
+/// counting as a whole, up to [`INVENTORY_MAX_THREADS`]: an inventory of this
+/// many files or fewer is judged on the calling thread alone.
+const INVENTORY_FILES_PER_THREAD: usize = 256;
+
+/// How many files an inventory thread takes at a time, at most.
+const INVENTORY_BATCH: usize = 64;
+
 fn full_inventory(
     project_root: &Path,
     store: &Store,
     scope: &ProjectScope,
+) -> Result<PendingChanges> {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    full_inventory_on(
+        project_root,
+        store,
+        scope,
+        cpus.min(INVENTORY_MAX_THREADS),
+        INVENTORY_FILES_PER_THREAD,
+    )
+}
+
+/// [`full_inventory`] with its files judged on at most `max_threads` threads,
+/// and on no more than one for each `files_per_thread` files or part of them
+/// (0 counts as 1).
+fn full_inventory_on(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    max_threads: usize,
+    files_per_thread: usize,
 ) -> Result<PendingChanges> {
     let scan = codegraph_extract::engine::scan_project_with_stats(project_root, &scope.options)?;
     // A status read only notes the skipped names; init and sync report them.
@@ -382,24 +416,39 @@ fn full_inventory(
     let on_disk_set = on_disk.iter().cloned().collect::<BTreeSet<_>>();
 
     let max_file_size = scope.options.max_file_size;
-    let mut pending = PendingChanges::default();
-    for relative in on_disk {
+    // A file's verdict reads the filesystem, its stored row and the scope,
+    // never the store, so the files are judged in parallel: an unchanged one
+    // costs a stat and an open, and this inventory answers `status` wherever
+    // git's fast path declines, as `core.ignorecase` makes it by default on
+    // Windows and macOS.
+    let changes = judge_scanned(&on_disk, max_threads, files_per_thread, |relative| {
         // The scan yields stored forms only (S1b-1).
         debug_assert!(
-            codegraph_core::project_path::is_stored_form(&relative),
+            codegraph_core::project_path::is_stored_form(relative),
             "scan produced {relative:?}"
         );
-        let full = project_root.join(&relative);
-        let Some(stored) = tracked.get(&relative) else {
-            if untracked_is_added(&full, &relative, max_file_size) {
-                pending.added.push(relative);
+        let full = project_root.join(relative);
+        match tracked.get(relative) {
+            None => {
+                untracked_is_added(&full, relative, max_file_size).then_some(ScannedChange::Added)
             }
-            continue;
-        };
-        let reread = rehash.covers(&relative);
-        match tracked_change(&full, &relative, stored, max_file_size, reread) {
-            Some(PendingChange::Modified) => pending.modified.push(relative),
-            Some(PendingChange::Removed) => pending.removed.push(relative),
+            Some(stored) => {
+                let reread = rehash.covers(relative);
+                tracked_change(&full, relative, stored, max_file_size, reread)
+                    .map(ScannedChange::Tracked)
+            }
+        }
+    });
+    let mut pending = PendingChanges::default();
+    for (relative, change) in on_disk.into_iter().zip(changes) {
+        match change {
+            Some(ScannedChange::Added) => pending.added.push(relative),
+            Some(ScannedChange::Tracked(PendingChange::Modified)) => {
+                pending.modified.push(relative);
+            }
+            Some(ScannedChange::Tracked(PendingChange::Removed)) => {
+                pending.removed.push(relative);
+            }
             None => {}
         }
     }
@@ -420,6 +469,87 @@ fn full_inventory(
 pub(crate) enum PendingChange {
     Modified,
     Removed,
+}
+
+/// Where the full inventory lists a file the scan found, when the next sync
+/// does not keep it as it is: a file the index does not hold that it records,
+/// or an indexed one it changes or drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScannedChange {
+    Added,
+    Tracked(PendingChange),
+}
+
+/// `judge`'s verdict on each of `files`, in their order, worked out on the
+/// calling thread and up to `max_threads - 1` threads of the inventory's own,
+/// no more threads in all than one for each `files_per_thread` files or part
+/// of them (0 counts as 1).
+///
+/// Never on rayon's global pool: a pool worker takes a job sent in from
+/// outside only once it has no work of its own left to do or steal, so an
+/// inventory would wait for the whole of any parallel section another sync in
+/// the process is running. The threads take the next batch of files from a
+/// shared counter and keep each verdict's index, so the answer is the same
+/// whatever the number of threads and however they are scheduled. A panic on
+/// one of them is raised again on the calling thread, as if it had judged the
+/// file itself.
+fn judge_scanned(
+    files: &[String],
+    max_threads: usize,
+    files_per_thread: usize,
+    judge: impl Fn(&String) -> Option<ScannedChange> + Sync,
+) -> Vec<Option<ScannedChange>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let threads = max_threads.min(files.len().div_ceil(files_per_thread.max(1)));
+    if threads <= 1 {
+        return files.iter().map(judge).collect();
+    }
+    // Small enough batches that every thread has one.
+    let batch = files.len().div_ceil(threads).min(INVENTORY_BATCH);
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut found = Vec::new();
+        loop {
+            let start = next.fetch_add(batch, Ordering::Relaxed);
+            if start >= files.len() {
+                return found;
+            }
+            let end = (start + batch).min(files.len());
+            for (offset, relative) in files[start..end].iter().enumerate() {
+                if let Some(change) = judge(relative) {
+                    found.push((start + offset, change));
+                }
+            }
+        }
+    };
+    let found = std::thread::scope(|scope| {
+        // A thread the system will not start leaves its share to the others.
+        let helpers = (1..threads)
+            .map_while(|_| {
+                std::thread::Builder::new()
+                    .name("codegraph-inventory".to_string())
+                    .spawn_scoped(scope, work)
+                    .inspect_err(|error| {
+                        tracing::debug!("full inventory: one thread fewer: {error}");
+                    })
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        let mut found = work();
+        for helper in helpers {
+            match helper.join() {
+                Ok(more) => found.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        found
+    });
+    let mut verdicts = vec![None; files.len()];
+    for (index, change) in found {
+        verdicts[index] = Some(change);
+    }
+    verdicts
 }
 
 /// Whether the next sync records the file at `full` (`relative` in the
@@ -4965,6 +5095,297 @@ pub(crate) mod tests {
         let db = default_db_path(dir.path()).unwrap();
         sync_changed_paths(dir.path(), &db, files.iter().map(|(path, _)| *path)).unwrap();
         edge_projection(&db)
+    }
+
+    /// Directories outside a test project, removed on drop.
+    struct OutsideDirs(Vec<PathBuf>);
+
+    impl Drop for OutsideDirs {
+        fn drop(&mut self) {
+            for dir in &self.0 {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// Link `at` to the directory `target`. Without the privilege (Windows)
+    /// a local run goes without the link, but CI must exercise it, so there
+    /// a refusal fails loudly.
+    fn link_dir(target: &Path, at: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, at);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(target, at);
+        match made {
+            Ok(()) => true,
+            Err(error) if std::env::var_os("CI").is_some() => {
+                panic!("CI must be able to create symlinks: {error}")
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn unlink_dir(at: &Path) {
+        #[cfg(unix)]
+        fs::remove_file(at).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(at).unwrap();
+    }
+
+    fn set_modified(path: &Path, at: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    /// Sixteen MPEG transport stream packets: video named `.ts`, not source.
+    fn transport_stream() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 188 * 16];
+        for packet in bytes.chunks_mut(188) {
+            packet[0] = 0x47;
+        }
+        bytes
+    }
+
+    /// Whether a file's mode can keep this process from reading it: not when
+    /// its effective user, the owner of a file it creates, is root.
+    #[cfg(unix)]
+    fn modes_apply(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let probe = dir.join("owner-probe");
+        fs::write(&probe, "").unwrap();
+        let root = fs::metadata(&probe).unwrap().uid() == 0;
+        fs::remove_file(&probe).unwrap();
+        if root {
+            eprintln!("running as root, whom no file mode keeps out: no file is made unreadable");
+        }
+        !root
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A project indexed with a file of each kind and changed since, the
+    /// directories its link reaches (removed on drop), and what a full
+    /// inventory reports.
+    struct InventoryFixture {
+        dir: TestDir,
+        _outside: OutsideDirs,
+        expected: PendingChanges,
+    }
+
+    impl InventoryFixture {
+        fn open(&self) -> Store {
+            let paths = index_paths(self.dir.path()).unwrap();
+            Store::open_for_read(&paths, Instant::now() + Duration::from_secs(30), || false)
+                .unwrap()
+        }
+    }
+
+    /// Ninety-six unchanged files, new, edited and deleted ones, one edited
+    /// under its old stamp (which still stands for its content), one turned
+    /// into video, files over `max_file_size`, files reached through a link
+    /// that now points elsewhere, and on Unix files no read can open.
+    fn inventory_fixture() -> InventoryFixture {
+        const MAX: usize = 4096;
+        let dir = TestDir::new("full-inventory-parallel");
+        let root = dir.path();
+        write_project_config(
+            root,
+            &format!("[app]\nname = \"inventory\"\n\n[indexing]\nmax_file_size = {MAX}\n"),
+        );
+        for n in 0..96 {
+            let text = format!("export const k{n:03} = {n};\n");
+            write_files(root, &[(&format!("src/keep/k{n:03}.ts"), &text)]);
+        }
+        let over = "x".repeat(MAX + 1);
+        write_files(
+            root,
+            &[
+                ("src/edited.ts", "export const edited = 1;\n"),
+                ("src/restamped.ts", "export const restamped = 1;\n"),
+                ("src/a_gone.ts", "export const gone = 1;\n"),
+                ("src/z_clip.ts", "export const clip = 1;\n"),
+                ("big/kept.ts", &over),
+                ("big/grown.ts", "export const grown = 1;\n"),
+            ],
+        );
+        // `linked` reaches `a` while the index is built, then `b`, where
+        // `swapped.ts` has another text under the same size and stamp.
+        let outside = OutsideDirs(vec![
+            root.with_extension("outside-a"),
+            root.with_extension("outside-b"),
+        ]);
+        let (a, b) = (&outside.0[0], &outside.0[1]);
+        let same = "export const same = 1;\n";
+        write_files(
+            a,
+            &[
+                ("same.ts", same),
+                ("swapped.ts", "export const swapped = \"a\";\n"),
+                ("only_a.ts", "export const onlyA = 1;\n"),
+            ],
+        );
+        write_files(
+            b,
+            &[
+                ("same.ts", same),
+                ("swapped.ts", "export const swapped = \"b\";\n"),
+                ("fresh.ts", "export const fresh = 1;\n"),
+            ],
+        );
+        let stamp = fs::metadata(a.join("swapped.ts"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        set_modified(&b.join("swapped.ts"), stamp);
+        let linked = link_dir(a, &root.join("linked"));
+        #[cfg(unix)]
+        let modes = modes_apply(root);
+        #[cfg(unix)]
+        if modes {
+            write_files(
+                root,
+                &[
+                    ("locked/tracked.ts", "export const tracked = 1;\n"),
+                    ("locked/recorded.ts", "export const recorded = 1;\n"),
+                    ("big/locked.ts", &over),
+                ],
+            );
+            // The index records this one as a file it could not read.
+            set_mode(&root.join("locked/recorded.ts"), 0o000);
+        }
+        sync_project_once(root).unwrap();
+        let paths = index_paths(root).unwrap();
+        let store =
+            Store::open_for_read(&paths, Instant::now() + Duration::from_secs(30), || false)
+                .unwrap();
+        assert_eq!(
+            pending_full_inventory(root, &store).unwrap(),
+            PendingChanges::default(),
+            "nothing is pending once the index is built"
+        );
+        drop(store);
+
+        let restamped = root.join("src/restamped.ts");
+        let stamp = fs::metadata(&restamped).unwrap().modified().unwrap();
+        fs::write(&restamped, "export const restamped = 2;\n").unwrap();
+        set_modified(&restamped, stamp);
+        fs::write(root.join("src/edited.ts"), "export const edited = 22;\n").unwrap();
+        fs::remove_file(root.join("src/a_gone.ts")).unwrap();
+        fs::write(root.join("src/z_clip.ts"), transport_stream()).unwrap();
+        fs::write(root.join("src/new_clip.ts"), transport_stream()).unwrap();
+        fs::write(root.join("big/grown.ts"), &over).unwrap();
+        write_files(
+            root,
+            &[
+                ("src/new.ts", "export const added = 1;\n"),
+                ("big/new.ts", &over),
+            ],
+        );
+        let mut expected = PendingChanges {
+            added: vec!["big/new.ts".to_string(), "src/new.ts".to_string()],
+            modified: vec!["big/grown.ts".to_string(), "src/edited.ts".to_string()],
+            removed: vec!["src/a_gone.ts".to_string(), "src/z_clip.ts".to_string()],
+        };
+        if linked {
+            unlink_dir(&root.join("linked"));
+            assert!(link_dir(b, &root.join("linked")), "retarget the link");
+            expected.added.push("linked/fresh.ts".to_string());
+            expected.modified.push("linked/swapped.ts".to_string());
+            expected.removed.push("linked/only_a.ts".to_string());
+        }
+        #[cfg(unix)]
+        if modes {
+            write_files(root, &[("locked/new.ts", "export const lockedNew = 1;\n")]);
+            // An unchanged stamp: only the open finds `tracked.ts` changed.
+            // `big/locked.ts` is over the limit, which a read stamps unopened.
+            for path in ["locked/tracked.ts", "locked/new.ts", "big/locked.ts"] {
+                set_mode(&root.join(path), 0o000);
+                assert_eq!(
+                    fs::File::open(root.join(path)).unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{path} refuses a read"
+                );
+            }
+            expected.added.push("locked/new.ts".to_string());
+            expected.modified.push("locked/tracked.ts".to_string());
+        }
+        for list in [
+            &mut expected.added,
+            &mut expected.modified,
+            &mut expected.removed,
+        ] {
+            list.sort();
+        }
+        InventoryFixture {
+            dir,
+            _outside: outside,
+            expected,
+        }
+    }
+
+    /// Whatever order the probes finish in, the full inventory must report
+    /// what the next sync does with each file of [`inventory_fixture`], every
+    /// list sorted, and the same on every run.
+    #[test]
+    fn a_full_inventory_reports_every_change_sorted_and_alike_on_every_run() {
+        let fixture = inventory_fixture();
+        let root = fixture.dir.path();
+        let store = fixture.open();
+        let runs = (0..20)
+            .map(|_| pending_full_inventory(root, &store).unwrap())
+            .collect::<Vec<_>>();
+        for (run, pending) in runs.iter().enumerate().skip(1) {
+            assert_eq!(pending, &runs[0], "run {run} differs from the first");
+        }
+        let pending = &runs[0];
+        for (list, paths) in [
+            ("added", &pending.added),
+            ("modified", &pending.modified),
+            ("removed", &pending.removed),
+        ] {
+            assert!(paths.is_sorted(), "{list} is sorted: {paths:?}");
+        }
+        assert_eq!(pending, &fixture.expected);
+    }
+
+    /// The full inventory's answer does not depend on how many threads judge
+    /// its files. [`inventory_fixture`] has fewer than
+    /// [`INVENTORY_FILES_PER_THREAD`] files, which the default judges on the
+    /// calling thread, so the floor is lifted to split them over 2, 3 and 8
+    /// threads (however many CPUs the host has). Every answer, the default's
+    /// too, must be the one the calling thread gives alone.
+    #[test]
+    fn a_full_inventory_is_the_same_on_any_number_of_threads() {
+        let fixture = inventory_fixture();
+        let root = fixture.dir.path();
+        let store = fixture.open();
+        let scope = ProjectScope::load(root, &index_paths(root).unwrap()).unwrap();
+        let serial = full_inventory_on(root, &store, &scope, 1, usize::MAX).unwrap();
+        assert_eq!(serial, fixture.expected);
+        for (max_threads, files_per_thread) in [(1, 0), (2, 0), (3, 0), (8, 0)] {
+            for run in 0..5 {
+                assert_eq!(
+                    full_inventory_on(root, &store, &scope, max_threads, files_per_thread).unwrap(),
+                    serial,
+                    "at most {max_threads} threads, run {run}"
+                );
+            }
+        }
+        for run in 0..5 {
+            assert_eq!(
+                full_inventory(root, &store, &scope).unwrap(),
+                serial,
+                "the default threads, run {run}"
+            );
+        }
     }
 
     const SYNTH_SCENE: (&str, &str) = (
