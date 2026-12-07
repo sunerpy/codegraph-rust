@@ -282,3 +282,6 @@ fn a_sniffed_header_records_the_language_of_its_nodes() {
         }
     }
 }
+
+#[path = "c_family/cpp_declaration_headers.rs"]
+mod cpp_declaration_headers;

@@ -923,3 +923,6 @@ fn an_incremental_sync_stores_no_name_the_index_cannot_store() {
         "the incremental sync stored rows for names the index cannot store"
     );
 }
+
+#[path = "scope/scan_watch_scope.rs"]
+mod scan_watch_scope;
