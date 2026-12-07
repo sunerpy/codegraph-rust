@@ -3026,6 +3026,7 @@ matrix! {
     tsx_same_folder_namesake_added,
     tsx_own_declaration_removed,
     vue_sibling_folder_component_added,
+    tsx_folder_gains_a_second_namesake,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

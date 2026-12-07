@@ -31115,3 +31115,45 @@ pub fn vue_sibling_folder_component_added() -> Case {
         "component src/ui-kit/Widget.vue::Widget",
     )
 }
+
+/// A second component of a tag's name appears in the referencing file's
+/// folder, below it: the folder now holds two, and React's pick of the one
+/// it held (over `lib/`'s) gives way, as a fresh index has nothing to choose
+/// by.
+pub fn tsx_folder_gains_a_second_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Tsx])
+        .file(
+            "src/ui/Card.tsx",
+            "export function Card() {\n  return <Widget />;\n}\n",
+        )
+        .file(
+            "src/ui/Widget.tsx",
+            "export function Widget() {\n  return <b />;\n}\n",
+        )
+        .file(
+            "lib/Widget.tsx",
+            "export function Widget() {\n  return <u />;\n}\n",
+        )
+        .edge_metadata_before(
+            (
+                "function Card",
+                "references",
+                "function Widget @src/ui/Widget.tsx",
+            ),
+            "framework",
+            "react",
+        )
+        .write(
+            "src/ui/forms/Widget.tsx",
+            "export function Widget() {\n  return <i />;\n}\n",
+        )
+        .no_edge_metadata_after(
+            (
+                "function Card",
+                "references",
+                "function Widget @src/ui/Widget.tsx",
+            ),
+            "framework",
+            "react",
+        )
+}

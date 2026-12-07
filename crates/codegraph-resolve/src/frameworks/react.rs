@@ -10,11 +10,12 @@ use std::sync::{Arc, OnceLock};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 
-use super::js_language_for;
+use super::component_folder::in_referencing_folder;
 use super::js_scan::{self, JS_SPACE};
 use super::lazy_loader::{self, LoadedPage};
 use super::react_router::{self, LAYOUT_PREFIX, LAZY_ROUTE_PREFIX};
 use super::react_tables;
+use super::{js_language_for, sole};
 use crate::alias_binding::{default_export_binding, extract_local_export_aliases};
 use crate::framework::{CrossFileNodes, FrameworkResolver};
 use crate::import_resolver::{extract_import_mappings, resolve_import_path, resolve_via_import};
@@ -320,17 +321,19 @@ fn is_component_kind(kind: NodeKind) -> bool {
     )
 }
 
-/// `resolveComponent` (react.ts:296-323).
+/// `resolveComponent` (react.ts:296-323): the components of the name in the
+/// referencing file's folder or below it ([`in_referencing_folder`]), else
+/// those in a component folder, else all of them, each tier resolved only
+/// through its sole candidate. Upstream takes the first of a tier's; several
+/// are ambiguous here (#764), whichever the index lists first, and left to
+/// the name matcher.
 fn resolve_component(
     name: &str,
     from_file: &str,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
-    let candidates = context.get_nodes_by_name_shared(name);
-    if candidates.is_empty() {
-        return None;
-    }
-    let components: Vec<_> = candidates
+    let components: Vec<Arc<Node>> = context
+        .get_nodes_by_name_shared(name)
         .into_iter()
         .filter(|n| is_component_kind(n.kind))
         .collect();
@@ -338,12 +341,9 @@ fn resolve_component(
         return None;
     }
 
-    let from_dir = dir_of(from_file);
-    if let Some(same_dir) = components
-        .iter()
-        .find(|n| n.file_path.starts_with(&from_dir))
-    {
-        return Some(same_dir.id.clone());
+    let near = in_referencing_folder(from_file, &components, |n| n.file_path.as_str());
+    if !near.is_empty() {
+        return sole(near).map(|n| n.id.clone());
     }
 
     const COMPONENT_DIRS: [&str; 7] = [
@@ -355,19 +355,16 @@ fn resolve_component(
         "/views/",
         "/src/views/",
     ];
-    if let Some(preferred) = components
+    let preferred: Vec<&Arc<Node>> = components
         .iter()
-        .find(|n| COMPONENT_DIRS.iter().any(|d| n.file_path.contains(d)))
-    {
-        return Some(preferred.id.clone());
+        .filter(|n| COMPONENT_DIRS.iter().any(|d| n.file_path.contains(d)))
+        .collect();
+    if !preferred.is_empty() {
+        return sole(preferred).map(|n| n.id.clone());
     }
 
     // Only an unambiguous single may resolve (react.ts:322).
-    if components.len() == 1 {
-        Some(components[0].id.clone())
-    } else {
-        None
-    }
+    sole(&components).map(|n| n.id.clone())
 }
 
 /// A value a file declares under a component's name, and what it renders
@@ -1301,13 +1298,6 @@ fn strip_context_suffix(name: &str) -> &str {
     }
 }
 
-fn dir_of(file: &str) -> String {
-    match file.rfind('/') {
-        Some(idx) => file[..idx].to_string(),
-        None => String::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     /// Extraction context for a resolver that needs no project config.
@@ -1584,12 +1574,6 @@ mod tests {
         assert!(is_component_kind(NodeKind::Function));
         assert!(is_component_kind(NodeKind::Class));
         assert!(!is_component_kind(NodeKind::Variable));
-    }
-
-    #[test]
-    fn dir_of_cases() {
-        assert_eq!(dir_of("src/a/b.tsx"), "src/a");
-        assert_eq!(dir_of("top.tsx"), "");
     }
 
     #[test]
