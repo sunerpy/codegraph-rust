@@ -1044,8 +1044,9 @@ to match.
   A charge past those first steps is taken only when the budget holds it
   whole; otherwise its work is not done: a walk stops there and no later
   walk lists a folder, a folder whose negation check, probe or read the
-  budget refuses is no member, nor is an ohpm member whose `main` probe or
-  read it refuses, and later entries go on with the steps left. Once a budget
+  budget refuses is no member, no import of an ohpm name whose `main` probe
+  or read it refuses resolves, though its folder stays a member's, and later
+  entries go on with the steps left. Once a budget
   is spent, the walks stop where they are, as a single glob's does at its
   folder budget, and list no more folders. A load that stops at either
   budget makes the process warn once for each project. colby gives each glob its own budget
@@ -1065,9 +1066,13 @@ to match.
   value. A member's manifest is read for its `main` under the workspace
   load's step budget, once a load for each file however many names, or paths
   through links inside the project, point at it, where colby reads it whole
-  for each name; a member whose manifest probe or read the budget refuses is
-  no member, so its bare import names nothing rather than a file guessed in
-  its folder (`workspace_packages.rs`).
+  for each name; no import of a name whose manifest probe or read the budget
+  refuses resolves, neither the bare name nor a path into its folder, so
+  nothing is guessed there, and no shorter member's folder takes its
+  imports, while the folder, which the `file:` dependency names without the
+  read, stays a member's: the ArkUI router and emitter bridges scope its
+  files by it, and the member map's digest names it, as when the read fits
+  (`workspace_packages.rs`, `synthesis/arkui.rs`).
 - **Erlang macro uses (W7-24d, OD-B58).** A `?X` or `?X(…)` use binds only a
   `-define` of its name: the file's own, else that of the one header
   (`.hrl`) defining it. A same-named type, record or function never answers

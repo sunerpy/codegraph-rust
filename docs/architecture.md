@@ -406,9 +406,9 @@ charge past those first steps is taken only when the budget holds it whole,
 and otherwise its work is not done: a walk stops there, keeping the members it
 found, and no later walk lists a folder, as none does once the steps are
 spent; a folder whose negation check, probe or read the budget refuses is no
-member, nor is an ohpm member whose `main` probe or read it refuses, so its
-bare import is not guessed in its folder, and later entries go on with the
-steps left. Folders a walk queued before it stopped
+member, and no import of an ohpm name whose `main` probe or read it refuses
+resolves, so nothing is guessed in its folder, which stays a member's folder,
+and later entries go on with the steps left. Folders a walk queued before it stopped
 stay counted among the 10,000 though unlisted; since no later walk lists, none
 loses a folder to them. A run of `**` is read as one. When an index's or a sync's control-input read of the workspace
 stops at either budget, the process logs a warning, once for each project, and
@@ -430,9 +430,13 @@ one, with ArkTS's own extensions and ohpm's `Index.ets` entry, and a bare name a
 names, which resolves to the member's `main`: a bounded walk reads every
 `oh-package.json5` of the project, a member's manifest is read for its `main`
 under the same step budget, once a load however many names, or paths through
-links inside the project, point at the file, and a name whose manifest probe
-or read the budget refuses, a name two manifests point at different
-directories, or a target or entry outside the project, is no member. Nix has
+links inside the project, point at the file, and a name two manifests point at
+different directories, or a target or entry outside the project, is no member.
+No import of a name whose manifest probe or read the budget refuses resolves,
+neither the bare name nor a path into its folder, and no shorter member's
+folder takes its imports; the folder, which the `file:` dependency names
+without the read, is still a member's, so the ArkUI router and emitter bridges
+scope its files by it as they do when the read fits. Nix has
 no ambient cross-file namespace: a static relative path import (`import
 ./x.nix`, `callPackage ./pkgs/hello`, a module's `imports = [ ./a.nix ]`)
 resolves by import alone, to the indexed file its path names or a directory's
@@ -1415,9 +1419,11 @@ member's `package.json` is read, and given a digest, only where the rule keeps
 it. Of the workspace loader's inputs, the `js` row holds, under
 `workspace:members`, the digest of the member map it found (each member's name
 and folder, and each entry an ohpm manifest names, in name order, as upstream's
-`workspaceFingerprint` digests them), and the digest of each file that makes
-the map: the root's `package.json` and `pnpm-workspace.yaml`, each ohpm
-manifest, and each member's own `package.json`. Each folder a glob's walk
+`workspaceFingerprint` digests them, then, when the budget refused an ohpm
+member's read, each refused name and its folder), and the digest of each file
+that makes the map: the root's `package.json` and `pnpm-workspace.yaml`, each
+ohpm manifest, and each member folder's own `package.json`, a refused ohpm
+name's folder included. Each folder a glob's walk
 lists, each manifest the loader looks for and finds no file at, and each other
 manifest the walk probes in a folder that names no member, whatever name it
 declares (such as a build's `{"type":"module"}` marker in `dist/esm`, or a copy
