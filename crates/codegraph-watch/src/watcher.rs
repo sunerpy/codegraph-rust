@@ -311,6 +311,77 @@ fn classify_notify_error(err: &notify::Error) -> WatchErrorClass {
     }
 }
 
+/// Whether the backend's stream did not start. notify's FSEvents backend runs
+/// one stream for all of a watcher's paths and builds it again on each watch
+/// and unwatch that changes them; when it cannot create or start that stream
+/// it returns this error and leaves every path, the root's too, without
+/// events. Other backends never return it.
+fn stream_failed_to_start(err: &notify::Error) -> bool {
+    matches!(err.kind, notify::ErrorKind::WatchStartFailed)
+}
+
+/// How many more times a start or a relink asks for a watch whose stream did
+/// not start, and the first wait before it does, which doubles each time:
+/// notify's own tests ask FSEvents five more times from 50 ms
+/// (notify-9.0.0 `src/test.rs`).
+const STREAM_START_RETRIES: u32 = 5;
+const STREAM_START_FIRST_WAIT: Duration = Duration::from_millis(50);
+
+/// The retries one start or one relink has left for a stream that did not
+/// start. They are counted for the whole start or relink, not per path: the
+/// one stream serves every path, so a failure leaves them all without events
+/// alike, and five retries per path would hold a start with many followed
+/// links for minutes.
+#[derive(Debug, Default)]
+struct StreamRetries {
+    spent: u32,
+}
+
+impl StreamRetries {
+    /// Wait before the next retry, and say whether one is left.
+    fn wait(&mut self) -> bool {
+        if self.spent >= STREAM_START_RETRIES {
+            return false;
+        }
+        thread::sleep(STREAM_START_FIRST_WAIT * (1 << self.spent));
+        self.spent += 1;
+        true
+    }
+}
+
+/// Run `watch`, and again while it fails because the stream did not start and
+/// `retries` has a retry left. Watching a path whose entry is unchanged while
+/// the stream is down builds the stream again with every registered path.
+fn watch_retrying(
+    retries: &mut StreamRetries,
+    mut watch: impl FnMut() -> notify::Result<()>,
+) -> notify::Result<()> {
+    loop {
+        match watch() {
+            Err(err) if stream_failed_to_start(&err) && retries.wait() => {}
+            result => return result,
+        }
+    }
+}
+
+/// A stream that never started leaves the watcher without events: stop
+/// reporting it healthy, as when it runs out of file descriptors (DISABLED,
+/// until a restart). A recovery under way is a stop like any other.
+fn disable_for_a_stream_that_never_started(
+    err: &notify::Error,
+    degraded: &DegradedState,
+    on_degraded: &Option<NoticeCallback>,
+) {
+    if degraded.is_degraded() && !degraded.is_recovering() {
+        return;
+    }
+    let reason = format!("file watcher could not start watching: {err}");
+    degraded.mark(reason.clone());
+    if let Some(callback) = on_degraded {
+        callback(reason);
+    }
+}
+
 // Each production target constructs exactly one variant; unit tests exercise both.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -822,9 +893,11 @@ fn reconcile_watch_dirs(
 }
 
 /// Apply a link topology change to the OS watcher: unwatch every previously
-/// link-reached watch and watch the new set (see [`relink_plan`]). Returns the
+/// link-reached watch and watch the new set (see [`relink_plan`]). A watch
+/// whose stream did not start is asked again ([`StreamRetries`]), and an
+/// unwatch that left the stream stopped watches the root again. Returns the
 /// new supplemental watches and whether their cap truncated them, or `None`
-/// when a watch failure degraded the watcher.
+/// when a watch failure degraded or disabled the watcher.
 #[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn relink(
     watcher: &SharedWatcher,
@@ -877,6 +950,8 @@ fn relink(
         return Some((new_supplemental, truncated));
     };
     let (unwatch, watch) = relink_plan(&old_set, &new_set);
+    let mut retries = StreamRetries::default();
+    let mut stream_stopped = false;
     for dir in unwatch {
         let path = project_root.join(dir);
         // A test may refuse the unwatch in place of the backend.
@@ -887,11 +962,42 @@ fn relink(
         };
         #[cfg(not(test))]
         let unwatched = watcher.unwatch(&path);
-        // Best effort: a removed link's watch is often already gone.
-        let _ = unwatched;
+        // Best effort: a removed link's watch is often already gone. But an
+        // unwatch builds FSEvents' one stream again too, and one that did not
+        // start leaves every path without events.
+        if let Err(err) = unwatched {
+            stream_stopped |= stream_failed_to_start(&err);
+        }
+    }
+    if stream_stopped {
+        // The root's entry is unchanged, so watching it again only builds
+        // the stream again, with every path still registered.
+        #[cfg(test)]
+        if let Some(told) = watch_calls {
+            told(WatchCall::Watch, project_root);
+        }
+        let root_mode = match registration {
+            WatchRegistration::SingleRootRecursive => RecursiveMode::Recursive,
+            WatchRegistration::PerDirNonRecursive => RecursiveMode::NonRecursive,
+        };
+        if let Err(err) = watch_retrying(&mut retries, || watcher.watch(project_root, root_mode)) {
+            if stream_failed_to_start(&err) {
+                disable_for_a_stream_that_never_started(&err, degraded, on_degraded);
+                return None;
+            }
+            match handle_watch_error(&err, degraded, on_degraded, on_sync_error) {
+                WatchErrorClass::Degrade => return None,
+                WatchErrorClass::Warn | WatchErrorClass::Other => {}
+            }
+        }
     }
     for dir in watch {
-        if let Err(err) = watcher.watch(&project_root.join(dir), mode) {
+        let path = project_root.join(dir);
+        if let Err(err) = watch_retrying(&mut retries, || watcher.watch(&path, mode)) {
+            if stream_failed_to_start(&err) {
+                disable_for_a_stream_that_never_started(&err, degraded, on_degraded);
+                return None;
+            }
             match handle_watch_error(&err, degraded, on_degraded, on_sync_error) {
                 WatchErrorClass::Degrade => return None,
                 WatchErrorClass::Warn | WatchErrorClass::Other => {}
@@ -1512,15 +1618,16 @@ impl ProjectWatcher {
                 targets.push((info, RecursiveMode::NonRecursive));
             }
             let mut watch_err: Option<notify::Error> = None;
+            let mut retries = StreamRetries::default();
             for (dir, mode) in &targets {
-                // A test may refuse a target in place of the backend.
-                #[cfg(test)]
-                let registered = match options.watch_fault.as_ref().and_then(|fault| fault(dir)) {
-                    Some(err) => Err(err),
-                    None => watcher.watch(dir, *mode),
-                };
-                #[cfg(not(test))]
-                let registered = watcher.watch(dir, *mode);
+                let registered = watch_retrying(&mut retries, || {
+                    // A test may refuse a target in place of the backend.
+                    #[cfg(test)]
+                    if let Some(err) = options.watch_fault.as_ref().and_then(|fault| fault(dir)) {
+                        return Err(err);
+                    }
+                    watcher.watch(dir, *mode)
+                });
                 if let Err(err) = registered {
                     let is_root = dir == &project_root;
                     match classify_notify_error(&err) {
@@ -1544,6 +1651,16 @@ impl ProjectWatcher {
                         // the backend's reason.
                         WatchErrorClass::Warn | WatchErrorClass::Other if is_root => {
                             return Err(anyhow::anyhow!("watch {}: {err}", escape_path(dir)));
+                        }
+                        // A stream that still did not start after the retries
+                        // leaves every path without events, whichever path it
+                        // was asked for.
+                        WatchErrorClass::Other if stream_failed_to_start(&err) => {
+                            disable_for_a_stream_that_never_started(
+                                &err,
+                                &degraded,
+                                &options.on_degraded,
+                            );
                         }
                         // A user-raisable watch limit below the root: inotify's watch
                         // count or the FSEvents stream-root budget. Warn and keep the
