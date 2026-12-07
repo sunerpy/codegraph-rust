@@ -7253,6 +7253,127 @@ pub fn typescript_middle_class_barrel_two_levels_up_moves_a_typed_call() -> Case
         .no_edge_after("function use", "calls", "method Shape::area @src/shape-a.ts")
 }
 
+// A file appears that gives a middle type's import another answer: a barrel
+// for an import that failed, or a module ahead of the folder the import
+// named. The middle type's file is unchanged, its `extends` edge moves to
+// what the new file forwards, and a typed call in another unchanged file
+// that climbs it moves with it.
+
+const TS_MID_CLASS_VIA_INDEX: &str =
+    "import { Shape } from './index';\nexport class Mid extends Shape {}\n";
+const TS_USE_SQUARE_CLASS: &str = "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n";
+
+/// `./index` does not exist, so the middle class's `Shape` is read by its
+/// name; the barrel appears and forwards `./shape-b`'s.
+pub fn typescript_middle_class_barrel_appears_and_moves_a_typed_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_CLASS_A)
+        .file("src/shape-b.ts", TS_SHAPE_CLASS_B)
+        .file("src/square.ts", TS_MID_CLASS_VIA_INDEX)
+        .file("src/use.ts", TS_USE_SQUARE_CLASS)
+        .write("src/index.ts", "export { Shape } from './shape-b';\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// The same through interfaces.
+pub fn typescript_middle_interface_barrel_appears_and_moves_a_typed_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/square.ts", TS_MID_IFACE_VIA_INDEX)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .write("src/index.ts", "export { Shape } from './shape-b';\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// The same in JavaScript, the call on a value of the class.
+pub fn javascript_middle_class_barrel_appears_and_moves_a_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/shape-a.js",
+            "export class Shape {\n  area() {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/shape-b.js",
+            "export class Shape {\n  area() {\n    return 2;\n  }\n}\n",
+        )
+        .file(
+            "src/square.js",
+            "import { Shape } from './index';\nexport class Mid extends Shape {}\n",
+        )
+        .file(
+            "src/use.js",
+            "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use() {\n  const s = new Square();\n  return s.area();\n}\n",
+        )
+        .write("src/index.js", "export { Shape } from './shape-b';\n")
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.js")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.js")
+        .no_edge_after("function use", "calls", "method Shape::area @src/shape-a.js")
+}
+
+/// `./lib` named the folder `src/lib/index.ts`, which forwards
+/// `./shape-a`'s `Shape`; `src/lib.ts` appears, comes ahead of it and
+/// forwards `./shape-b`'s.
+pub fn typescript_middle_class_module_ahead_of_its_folder_moves_a_typed_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_CLASS_A)
+        .file("src/shape-b.ts", TS_SHAPE_CLASS_B)
+        .file("src/lib/index.ts", "export { Shape } from '../shape-a';\n")
+        .file(
+            "src/square.ts",
+            "import { Shape } from './lib';\nexport class Mid extends Shape {}\n",
+        )
+        .file("src/use.ts", TS_USE_SQUARE_CLASS)
+        .write("src/lib.ts", "export { Shape } from './shape-b';\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
 const PY_BASE: &str = "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n";
 const PY_OTHER: &str =
     "class Other:\n    @classmethod\n    def create(cls):\n        return cls()\n";
