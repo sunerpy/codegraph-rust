@@ -1331,9 +1331,14 @@ to match.
   [CLI reference](../cli.md#ranking-only-path-de-prioritization)). The same
   text can therefore match different paths on the two sides: `{a,b}/**`
   matches the files under the folders `a` and `b` here, and those under one
-  folder named `{a,b}` in colby. The port keeps globset's syntax, because
-  reading the rules as gitignore lines would change what the rules users
-  have already written mean.
+  folder named `{a,b}` in colby. Anchoring differs too: a leading `/` ties a
+  gitignore line to the root, while the port drops it, so `/foo` matches
+  `foo` at any depth here and only at the root in colby; and a line whose
+  only `/` is a trailing one matches at any depth as a gitignore line, while
+  the port reads `vendor/` as `vendor/**`, which matches only the top-level
+  `vendor`. The port keeps globset's syntax, because reading the rules as
+  gitignore lines would change what the rules users have already written
+  mean.
 
 ### Path order, not index order
 
