@@ -3029,9 +3029,11 @@ matrix! {
     tsx_folder_gains_a_second_namesake,
     tsx_dollar_named_wrapper_comes_to_wrap_a_link,
     tsx_route_layout_namesake_added,
-    typescript_feature_in_src_build_comes_and_goes,
+    typescript_feature_arrives_in_src_build,
+    typescript_feature_leaves_src_build,
     javascript_build_output_in_src_build_stays_out,
-    godot_project_file_comes_and_goes_beside_addons,
+    godot_project_file_arrives_beside_addons,
+    godot_project_file_leaves_beside_addons,
     c_cmake_build_tree_stays_out,
     c_header_gains_cpp_declaration_syntax,
 }

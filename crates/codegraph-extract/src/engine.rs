@@ -1017,6 +1017,7 @@ impl ScanScope {
         let include = IncludeSet::new(&self.include, &self.exclude);
         let rules = ScanRules {
             root: &self.root,
+            build_output: ignored_dirs.contains("build"),
             ignored_dirs: &ignored_dirs,
             reserved_roots: &self.reserved_roots,
             pattern_sets: &pattern_sets,
@@ -1124,6 +1125,7 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
     let mut walk = ScanWalk {
         rules: ScanRules {
             root,
+            build_output: ignored_dirs.contains("build"),
             ignored_dirs: &ignored_dirs,
             reserved_roots: &reserved_roots,
             pattern_sets: &pattern_sets,
@@ -1162,6 +1164,10 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
 /// that single-path membership cannot drift from what the walk yields.
 struct ScanRules<'a> {
     root: &'a Path,
+    /// Whether `ignore_dirs` prunes `build`, so that a `build` folder below
+    /// `src/` it walks keeps only hand-written source
+    /// ([`is_build_output_below_src`]).
+    build_output: bool,
     ignored_dirs: &'a HashSet<&'a str>,
     reserved_roots: &'a std::collections::BTreeSet<PathBuf>,
     pattern_sets: &'a [&'a [String]],
@@ -1185,8 +1191,10 @@ enum EntryDecision {
 impl ScanRules<'_> {
     /// Whether the entry `name` at `path` inside `dir` is pruned before its
     /// kind is read: `.git` directly under the root, an exact reserved index
-    /// root at any depth, or an `ignore_dirs` name — except a `build` that is a
-    /// JVM package segment under a conventional source root (#1642).
+    /// root at any depth, or an `ignore_dirs` name — except a `build`
+    /// directory that is a JVM package segment under a conventional source
+    /// root (#1642) or one below `src/` (upstream #2681), whose files
+    /// [`Self::decide`] holds to [`is_build_output_below_src`].
     fn prunes_by_name(
         &self,
         dir: &Path,
@@ -1203,15 +1211,21 @@ impl ScanRules<'_> {
             (dir == self.root && name == ".git") || self.reserved_roots.contains(path);
         // `build` is also a legal JVM package segment: keep it under a
         // conventional source root while still pruning build output (#1642).
-        let jvm_package = name == "build"
-            && codegraph_core::config::is_jvm_source_build_dir(relative)
+        // Below `src/` it is walked too, for the source a project keeps there
+        // (upstream #2681).
+        let walked_build = name == "build"
+            && (codegraph_core::config::is_jvm_source_build_dir(relative)
+                || codegraph_core::config::is_build_dir_below_src(relative))
             && resolves_to_dir();
-        is_reserved_root_here || (self.ignored_dirs.contains(name) && !jvm_package)
+        is_reserved_root_here || (self.ignored_dirs.contains(name) && !walked_build)
     }
 
     fn decide(&self, relative: &str, is_dir: bool, above: GitignoreAncestry) -> EntryDecision {
         let own = self.gitignore.matched(relative, is_dir);
-        let ignored = is_path_ignored(relative, self.pattern_sets, above.decide(own));
+        let ignored = is_path_ignored(relative, self.pattern_sets, above.decide(own))
+            || (!is_dir
+                && self.build_output
+                && is_build_output_below_src(relative, self.gitignore));
         if is_dir {
             // A model-ignored dir is normally pruned before descent, so a FILE
             // include under a gitignored ancestor would never be reached.
@@ -1528,6 +1542,22 @@ impl RootGitignore {
         above.decide(self.matched(relative, is_dir))
     }
 
+    /// Whether a `!` rule re-includes the file `relative` itself, or one of
+    /// the folders above it from `folder` (a folder `relative` is in) down.
+    pub fn reincludes_from(&self, relative: &str, folder: &str) -> bool {
+        if self.matcher.is_none() {
+            return false;
+        }
+        if self.matched(relative, false) == Some(false) {
+            return true;
+        }
+        relative
+            .match_indices('/')
+            .map(|(end, _)| &relative[..end])
+            .filter(|dir| dir.len() >= folder.len())
+            .any(|dir| self.matched(dir, true) == Some(false))
+    }
+
     /// The last rule matching `relative` itself, ignoring its ancestors.
     fn matched(&self, relative: &str, is_dir: bool) -> Option<bool> {
         match self.matcher.as_ref()?.matched(relative, is_dir) {
@@ -1587,6 +1617,26 @@ fn is_path_ignored(relative: &str, pattern_sets: &[&[String]], gitignore: Option
         }
     }
     gitignore.unwrap_or(ignored)
+}
+
+/// Whether the file `relative` is what a build step may have written into a
+/// `build` folder below `src/` that the default `build` prune walks
+/// (upstream #2681 `excludeBuildOutputUnderSrc`): it sits in such a folder
+/// ([`codegraph_core::config::src_build_folder_of`]), its name has an
+/// extension, and it is no hand-written source
+/// ([`codegraph_core::config::is_hand_written_build_source`]). The project's
+/// root rules decide first: a file the root `.gitignore` re-includes by
+/// name, or whose folder it re-includes from the `build` folder down
+/// (`!src/build/`), keeps every type. The scan reads it as an ignore rule
+/// below the other pattern sets, so `include` still forces such a file in;
+/// the watcher reads the same function.
+pub fn is_build_output_below_src(relative: &str, gitignore: &RootGitignore) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    if !name.contains('.') || codegraph_core::config::is_hand_written_build_source(name) {
+        return false;
+    }
+    codegraph_core::config::src_build_folder_of(relative)
+        .is_some_and(|folder| !gitignore.reincludes_from(relative, folder))
 }
 
 fn pattern_matches(relative: &str, pattern: &str) -> bool {

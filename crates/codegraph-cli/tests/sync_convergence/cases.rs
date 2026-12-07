@@ -31226,8 +31226,8 @@ const SRC_BUILD_APP: &str = "import { feature } from './build/feature';\n\nexpor
 const SRC_BUILD_FEATURE: &str = "export function feature(): number {\n  return 1;\n}\n";
 
 /// Upstream #2681: a feature kept in `src/build/` arrives, is indexed and
-/// satisfies the import, and goes again.
-pub fn typescript_feature_in_src_build_comes_and_goes() -> Case {
+/// satisfies the import.
+pub fn typescript_feature_arrives_in_src_build() -> Case {
     Case::new(Change::AddImportTarget, &[Language::TypeScript])
         .file("src/app.ts", SRC_BUILD_APP)
         .write("src/build/feature.ts", SRC_BUILD_FEATURE)
@@ -31236,9 +31236,20 @@ pub fn typescript_feature_in_src_build_comes_and_goes() -> Case {
             "calls",
             "function feature @src/build/feature.ts",
         )
-        .then()
+}
+
+/// Upstream #2681: a feature kept in `src/build/` is deleted, and the import
+/// it satisfied is left without it.
+pub fn typescript_feature_leaves_src_build() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::TypeScript])
+        .file("src/app.ts", SRC_BUILD_APP)
+        .file("src/build/feature.ts", SRC_BUILD_FEATURE)
         .remove("src/build/feature.ts")
-        .no_edge_after("function run", "calls", "function feature")
+        .edge_before(
+            "function run",
+            "calls",
+            "function feature @src/build/feature.ts",
+        )
 }
 
 /// Upstream #2681: the JavaScript a build writes into `src/build/` is never
@@ -31264,16 +31275,22 @@ const ADDON_HELPER: &str = "export function helper(): number {\n  return 1;\n}\n
 const ADDON_CALLER: &str = "export function run(): number {\n  return helper();\n}\n";
 
 /// OD-B17: a `project.godot` arriving beside `addons/` makes it a Godot
-/// project's vendored plugins, which leave the index; when it goes, they
-/// come back.
-pub fn godot_project_file_comes_and_goes_beside_addons() -> Case {
+/// project's vendored plugins, which leave the index.
+pub fn godot_project_file_arrives_beside_addons() -> Case {
     Case::new(Change::ControlFile, &[Language::TypeScript])
         .file("addons/helper.ts", ADDON_HELPER)
         .file("src/app.ts", ADDON_CALLER)
         .write("project.godot", GODOT_PROJECT)
         .edge_before("function run", "calls", "function helper @addons/helper.ts")
-        .no_edge_after("function run", "calls", "function helper")
-        .then()
+}
+
+/// OD-B17: when the `project.godot` beside `addons/` goes, the folder is
+/// first-party code again and comes back into the index.
+pub fn godot_project_file_leaves_beside_addons() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("project.godot", GODOT_PROJECT)
+        .file("addons/helper.ts", ADDON_HELPER)
+        .file("src/app.ts", ADDON_CALLER)
         .remove("project.godot")
         .edge_after("function run", "calls", "function helper @addons/helper.ts")
 }

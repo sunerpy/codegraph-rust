@@ -37,6 +37,10 @@ pub struct WatchPolicy {
     /// not a `.gitignore` negation, not `include` — exactly as `scan_dir`
     /// `continue`s on them before it evaluates any pattern set.
     ignore_dirs: BTreeSet<String>,
+    /// Whether `ignore_dirs` prunes `build`, so that a `build` folder below
+    /// `src/` it walks keeps only hand-written source, as the scan reads it
+    /// (`codegraph_extract::engine::is_build_output_below_src`).
+    build_output: bool,
     /// The project's configured `ignore_paths` — the FIRST set of the NEGOTIABLE
     /// last-match-wins stream, ahead of `exclude` and `.gitignore`, mirroring the
     /// scan's `pattern_sets`. Matched with the SHARED whole-path matcher the scan
@@ -92,6 +96,7 @@ impl WatchPolicy {
         let gitignore = RootGitignore::load(&root);
         Self {
             root,
+            build_output: ignore_dirs.contains("build"),
             ignore_dirs,
             ignore_paths: ignore_paths.to_vec(),
             gitignore,
@@ -219,7 +224,9 @@ impl WatchPolicy {
     /// watch-only defaults, or a file whose own name is in `ignore_dirs`. A
     /// `build` directory that is a JVM package under a conventional source
     /// root is source, not output, so it is kept (#1642, mirroring
-    /// `scan_dir`); a file named `build` is not, as in the scan.
+    /// `scan_dir`), and so is one below `src/` (upstream #2681), whose files
+    /// the negotiable stream holds to hand-written source; a file named
+    /// `build` is not, as in the scan.
     fn matches_structural(&self, relative: &str, is_dir: bool) -> bool {
         let segments = relative
             .split('/')
@@ -233,10 +240,11 @@ impl WatchPolicy {
         let directory_pruned = (0..directories).any(|index| {
             let name = segments[index];
             (self.ignore_dirs.contains(name) || WATCH_ONLY_DEFAULT_IGNORE_DIRS.contains(&name))
-                && !(name == "build"
-                    && codegraph_core::config::is_jvm_source_build_dir(
-                        &segments[..=index].join("/"),
-                    ))
+                && !(name == "build" && {
+                    let dir = segments[..=index].join("/");
+                    codegraph_core::config::is_jvm_source_build_dir(&dir)
+                        || codegraph_core::config::is_build_dir_below_src(&dir)
+                })
         });
         directory_pruned
             || (!is_dir
@@ -262,7 +270,9 @@ impl WatchPolicy {
     /// `pattern_matches`. The config sets are also matched WITHOUT `is_dir`,
     /// exactly as the scan feeds a bare `relative` to `is_path_ignored`; only
     /// the `.gitignore` verdict is `is_dir`-aware, and it walks the directories
-    /// above `relative` the way the scan carries them down its walk.
+    /// above `relative` the way the scan carries them down its walk. A file a
+    /// build may have written into a `build` folder below `src/` is ignored
+    /// after the stream, as the scan reads it.
     fn matches_negotiable(&self, relative: &str, is_dir: bool) -> bool {
         let mut ignored = false;
         for set in [&self.ignore_paths, &self.exclude] {
@@ -277,6 +287,9 @@ impl WatchPolicy {
             }
         }
         self.gitignore.verdict(relative, is_dir).unwrap_or(ignored)
+            || (!is_dir
+                && self.build_output
+                && codegraph_extract::engine::is_build_output_below_src(relative, &self.gitignore))
     }
 
     /// The scan's `IncludeSet::forces`/`wants_descend` knockout check, which is a

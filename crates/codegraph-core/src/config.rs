@@ -140,6 +140,69 @@ pub fn is_jvm_source_build_dir(relative_dir: &str) -> bool {
         })
 }
 
+/// Whether `relative_dir` — a project-relative, `/`-separated directory path —
+/// is a `build` directory below a `src` directory (`src/build`,
+/// `packages/app/src/core/build`, `src/build/nested/build`), compared in any
+/// case for `src` and as written for `build`, the name the default prune
+/// compares (upstream #2681's `!**/src/**/build/`). The default `build` prune
+/// walks such a directory, whose files are then held to
+/// [`is_hand_written_build_source`] ([`src_build_folder_of`]); the other
+/// defaults still apply inside it.
+pub fn is_build_dir_below_src(relative_dir: &str) -> bool {
+    let segments = relative_dir.split('/').collect::<Vec<_>>();
+    let Some((last, above)) = segments.split_last() else {
+        return false;
+    };
+    *last == "build"
+        && above
+            .iter()
+            .any(|segment| segment.eq_ignore_ascii_case("src"))
+}
+
+/// The `build` folder below a `src` folder that the file `relative` sits in
+/// (`src/build` for `src/build/legacy/page.tsx`): the first directory named
+/// `build` below a directory named `src` in any case, unless that `build` is
+/// a JVM package ([`is_jvm_source_build_dir`]), whose whole subtree keeps
+/// every file (upstream #2681 `srcBuildFolderOf`).
+pub fn src_build_folder_of(relative: &str) -> Option<&str> {
+    let mut in_src = false;
+    let mut end = 0;
+    let mut segments = relative.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segments.peek().is_none() {
+            break;
+        }
+        let folder_end = end + segment.len();
+        if segment.eq_ignore_ascii_case("src") {
+            in_src = true;
+        } else if segment == "build" && in_src {
+            let folder = &relative[..folder_end];
+            return (!is_jvm_source_build_dir(folder)).then_some(folder);
+        }
+        end = folder_end + 1;
+    }
+    None
+}
+
+/// Whether the file `name` is source no compiler or bundler writes into a
+/// build folder (upstream #2681 `HAND_WRITTEN_SOURCE`): TypeScript with its
+/// module and ArkTS variants, JSX, and Vue, Svelte and Astro components, whose
+/// builds emit JavaScript, declarations, CSS, HTML and source maps instead.
+/// A TypeScript declaration (`.d.ts`, `.d.mts`, `.d.cts`, `.d.ets`), which
+/// `tsc` writes beside its JavaScript, is not. Compared in any case.
+pub fn is_hand_written_build_source(name: &str) -> bool {
+    const SOURCE: &[&str] = &[
+        ".ts", ".mts", ".cts", ".tsx", ".ets", ".jsx", ".vue", ".svelte", ".astro",
+    ];
+    const DECLARATION: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".d.ets"];
+    let ends_with = |suffix: &&str| {
+        name.len() >= suffix.len()
+            && name.is_char_boundary(name.len() - suffix.len())
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    };
+    SOURCE.iter().any(ends_with) && !DECLARATION.iter().any(ends_with)
+}
+
 fn default_ignore_dirs() -> Vec<String> {
     // upstream extraction/index.ts:117-145
     // Directory names that are dependency, build, cache, or tooling output across the
@@ -504,6 +567,73 @@ mod tests {
             "lib/src/main/java/build/inner",
         ] {
             assert!(!is_jvm_source_build_dir(pruned), "{pruned}");
+        }
+    }
+
+    /// Upstream #2681: which `build` directories the default prune walks,
+    /// which folder a file's build output rule reads, and which names are
+    /// hand-written source.
+    #[test]
+    fn build_folders_below_src_and_their_hand_written_source() {
+        for walked in [
+            "src/build",
+            "Src/build",
+            "packages/app/src/core/build",
+            "src/build/nested/build",
+            "src/main/resources/build",
+        ] {
+            assert!(is_build_dir_below_src(walked), "{walked}");
+        }
+        for pruned in [
+            "build",
+            "app/build",
+            "src",
+            "src/Build",
+            "srcs/build",
+            "src/builds",
+        ] {
+            assert!(!is_build_dir_below_src(pruned), "{pruned}");
+        }
+        for (file, folder) in [
+            ("src/build/page.tsx", Some("src/build")),
+            ("src/build/nested/build/deep.ts", Some("src/build")),
+            ("SRC/build/x.js", Some("SRC/build")),
+            (
+                "packages/app/src/core/build/x.js",
+                Some("packages/app/src/core/build"),
+            ),
+            (
+                "src/main/resources/build/Generated.java",
+                Some("src/main/resources/build"),
+            ),
+            ("src/main/java/com/acme/build/Script.js", None),
+            ("src/Build/x.js", None),
+            ("build/x.js", None),
+            ("src/x/build", None),
+            ("src/build", None),
+        ] {
+            assert_eq!(src_build_folder_of(file), folder, "{file}");
+        }
+        for source in [
+            "a.ts",
+            "a.mts",
+            "a.cts",
+            "a.tsx",
+            "a.ets",
+            "a.jsx",
+            "a.vue",
+            "a.svelte",
+            "a.astro",
+            "A.TS",
+            "+page.svelte",
+        ] {
+            assert!(is_hand_written_build_source(source), "{source}");
+        }
+        for output in [
+            "a.js", "a.mjs", "a.cjs", "a.d.ts", "a.d.mts", "a.d.cts", "a.d.ets", "A.D.TS", "a.css",
+            "a.html", "a.map", "a.py", "a.c", "a.cxx", "a.php", "a.java", "ts",
+        ] {
+            assert!(!is_hand_written_build_source(output), "{output}");
         }
     }
 
