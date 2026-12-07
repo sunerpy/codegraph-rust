@@ -3734,7 +3734,7 @@ pub(crate) fn resolve_method_on_type(
                 ));
             }
             let supertypes = if es {
-                es_class_supertypes(type_name, reference.language, context)
+                es_class_supertypes(type_name, reference, context)
             } else {
                 context.get_supertypes(type_name, reference.language)
             };
@@ -3916,19 +3916,45 @@ fn es_inherited_method(
 /// the supertypes of the project's own `ReadableStream`, and a type whose
 /// import doesn't resolve those of whichever app declares one. A context
 /// that reads no edges walks by name as before.
+///
+/// In a JavaScript or JSX file, several classes of the name are one class
+/// the file can see, or none: its own declaration or the one its import of
+/// the name binds. Upstream unions them all, as the TypeScript walk here
+/// still does: a value of an imported `Widget` took the bases of every
+/// `Widget` in the project, another module's first by name. None visible,
+/// or more than one, walks nothing.
 fn es_class_supertypes(
     type_name: &str,
-    language: Language,
+    reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Vec<String> {
+    let language = reference.language;
     if !context.reads_supertype_nodes() {
         return context.get_supertypes(type_name, language);
     }
-    let mut names = std::collections::BTreeSet::new();
-    for class in context.get_nodes_by_name_shared(type_name) {
-        if class.language != language || class.kind != NodeKind::Class {
-            continue;
+    let mut classes: Vec<Arc<Node>> = context
+        .get_nodes_by_name_shared(type_name)
+        .into_iter()
+        .filter(|class| class.language == language && class.kind == NodeKind::Class)
+        .collect();
+    if classes.len() > 1 && matches!(language, Language::JavaScript | Language::Jsx) {
+        let imported = ts_imported_type_file(
+            type_name,
+            &reference.file_path,
+            language,
+            reference,
+            context,
+        );
+        classes.retain(|class| {
+            class.file_path == reference.file_path
+                || imported.as_deref() == Some(class.file_path.as_str())
+        });
+        if classes.len() != 1 {
+            return Vec::new();
         }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for class in classes {
         for supertype in context.get_supertype_nodes(&class.id) {
             if !supertype.name.is_empty() && supertype.name != type_name {
                 names.insert(supertype.name.clone());
