@@ -3950,12 +3950,18 @@ fn es_method_above(
 /// The method `method_name` a JavaScript or JSX value of the class
 /// `type_name` gets from a base, when the value's class is not declared in
 /// `declared_in` (the file declaring the value's class, or else the call's
-/// own, which [`es_inherited_method`] walked already): the one class of the
-/// name, or among several the one the call's file imports, climbing each
-/// class's own `extends` edge ([`es_method_above`]). Upstream unions the
-/// bases of every class of the name at each level (`esClassSupertypes`),
-/// so a value of one `Widget` took another module's `Widget`'s base. A
-/// class `declared_in` holds, none visible, or more than one walks nothing.
+/// own, which [`es_inherited_method`] walked already): the one class that
+/// file, which names the type, can see, climbing each class's own `extends`
+/// edge ([`es_method_above`]). A file that imports the name sees only the
+/// class the import binds, whatever other classes the project has of the
+/// name: a package's, one that doesn't resolve, or another module's
+/// function is no class (upstream's `tsOutsideTypeDeclaration` gate, read
+/// in the file the type was named in, for a package's). A file that
+/// declares the name itself, as no class, sees none. A file that does
+/// neither sees the one class of the name. Upstream unions the bases of
+/// every class of the name at each level (`esClassSupertypes`), so a value
+/// of one `Widget` took another module's `Widget`'s base. A class
+/// `declared_in` holds, none visible, or more than one walks nothing.
 fn es_class_walk(
     type_name: &str,
     method_name: &str,
@@ -3967,25 +3973,61 @@ fn es_class_walk(
         return None;
     }
     let language = reference.language;
-    let mut classes: Vec<Arc<Node>> = context
+    // The file naming the type reads its import in its own language.
+    let naming_language = if declared_in == reference.file_path {
+        language
+    } else {
+        context
+            .get_node_by_id_shared(&format!("file:{declared_in}"))?
+            .language
+    };
+    let classes = context
         .get_nodes_by_name_shared(type_name)
         .into_iter()
-        .filter(|class| class.language == language && class.kind == NodeKind::Class)
-        .collect();
-    if classes.len() > 1 {
-        let imported = ts_imported_type_file(
-            type_name,
-            &reference.file_path,
-            language,
-            reference,
-            context,
-        );
-        classes.retain(|class| imported.as_deref() == Some(class.file_path.as_str()));
-        if classes.len() != 1 {
-            return None;
-        }
-    }
-    es_method_above(&classes, method_name, reference, context)
+        .filter(|class| class.language == language && class.kind == NodeKind::Class);
+    let start: Vec<Arc<Node>> =
+        match imported_binding(type_name, declared_in, naming_language, reference, context) {
+            Some(bound) => classes
+                .filter(|class| bound.as_ref().is_some_and(|node| node.id == class.id))
+                .collect(),
+            None if declares_binding(type_name, declared_in, context) => return None,
+            None => {
+                let classes: Vec<Arc<Node>> = classes.collect();
+                if classes.len() != 1 {
+                    return None;
+                }
+                classes
+            }
+        };
+    es_method_above(&start, method_name, reference, context)
+}
+
+/// Whether `file_path` declares a value or type under the name `written`
+/// starts with (a class, an interface, a function, a variable, a
+/// constant, an enum or a type alias), as a JavaScript file's own
+/// `function Widget() {}` does.
+fn declares_binding(written: &str, file_path: &str, context: &dyn ResolutionContext) -> bool {
+    let Some(binding) =
+        leading_dotted_identifier(written.trim()).and_then(|name| name.split('.').next())
+    else {
+        return false;
+    };
+    context
+        .get_nodes_by_name_shared(binding)
+        .iter()
+        .any(|node| {
+            node.file_path == file_path
+                && matches!(
+                    node.kind,
+                    NodeKind::Class
+                        | NodeKind::Interface
+                        | NodeKind::Function
+                        | NodeKind::Variable
+                        | NodeKind::Constant
+                        | NodeKind::Enum
+                        | NodeKind::TypeAlias
+                )
+        })
 }
 
 /// The supertypes, by name, of the TS/JS classes named `type_name` (upstream
@@ -4033,6 +4075,21 @@ pub(crate) fn ts_imported_type_file(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
+    let node = imported_binding(written, file_path, language, reference, context)??;
+    (node.kind != NodeKind::File && node.file_path != file_path).then(|| node.file_path.clone())
+}
+
+/// The node `file_path`'s import binds under the name `written` starts
+/// with, resolved as resolution resolves it from `file_path`: `None` when
+/// that file imports no such name, `Some(None)` when the import binds no
+/// project node (a package's, or one that doesn't resolve).
+fn imported_binding(
+    written: &str,
+    file_path: &str,
+    language: Language,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Option<Arc<Node>>> {
     let name = leading_dotted_identifier(written.trim())?;
     let binding = name.split('.').next()?;
     if !context
@@ -4050,9 +4107,10 @@ pub(crate) fn ts_imported_type_file(
         language,
         ..reference.clone()
     };
-    let imported = crate::import_resolver::resolve_via_import(&view, context)?;
-    let node = context.get_node_by_id_shared(&imported.target_node_id)?;
-    (node.kind != NodeKind::File && node.file_path != file_path).then(|| node.file_path.clone())
+    Some(
+        crate::import_resolver::resolve_via_import(&view, context)
+            .and_then(|imported| context.get_node_by_id_shared(&imported.target_node_id)),
+    )
 }
 
 /// The longest leading `a.b.c` run of JavaScript identifiers in `text`
