@@ -317,10 +317,10 @@ Store()` there) reaches the method of the class that file imports or
    project extension method in scope that takes that type as `this` and fits
    its arguments; a class-name receiver also reaches the class
    methods its declared supertypes provide; a receiver-word guess never takes
-   a framework-dispatched handler, an unnamed test double or the caller
-   itself; in a language that overloads by arity, a call then moves to the
-   same-owner overload its argument count fits, or in Swift its argument
-   labels), then a
+   a framework-dispatched handler, an unnamed test double or, through
+   another object, the caller itself (below); in a language that overloads
+   by arity, a call then moves to the same-owner overload its argument count
+   fits, or in Swift its argument labels), then a
    last-resort fuzzy match that ignores case only in PHP, Pascal and CFML,
    whose identifiers do;
 3. detected `FrameworkResolver` implementations; and
@@ -344,6 +344,19 @@ caller itself; else 0.7 when the two paths share two leading directories and
 0.4 when they do not. Directory proximity is capped, so on a deep tree the
 copies of a symbol tie; wherever the ranking is used, a tie goes to the copy
 that shares more leading directories with the reference than any other.
+
+A receiver-word guess whose one candidate is the method making the call, on
+a receiver that is another object, gives no edge: a wrapper handing its call
+on (`wrapped.unbind(value)` inside `unbind`) would otherwise look recursive,
+and a method value taken the same way (`later(wrapped.once)` inside `once`)
+is matched as that call is. Recursion through another instance of the
+caller's own type gets no edge either. The guess stays for a receiver naming
+the current object (`this`, `self`, `Self`, `super`, `cls`; such a call
+reaches the guess only when the owner's name has that word); for a Go call,
+which reaches it only on a local the resolver could not type, mostly a range
+variable over the type's own children; and for a C# extension method calling
+itself on an element a lambda of its body receives
+(`Select(value => value.LiteralValue())`).
 
 The selected target then passes fail-closed correctness gates: language/module
 visibility, C-family macro and translation-unit scope, Go local bindings,
