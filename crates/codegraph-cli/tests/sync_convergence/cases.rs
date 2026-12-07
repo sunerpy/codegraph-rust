@@ -31157,3 +31157,29 @@ pub fn tsx_folder_gains_a_second_namesake() -> Case {
             "react",
         )
 }
+
+/// #2769: a module's `Nav$Link` comes to wrap React Router's `Link`; the
+/// `<Nav$Link to>` of a file that imports it, unchanged, navigates, the `$`
+/// of the wrapper's name escaped in the pass's prefilter.
+pub fn tsx_dollar_named_wrapper_comes_to_wrap_a_link() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Tsx])
+        .file("package.json", LINKS_REACT_ROUTER_PACKAGE)
+        .file("src/App.tsx", LINKS_REACT_ROUTER_FEATURES_APP)
+        .file(
+            "src/links.tsx",
+            "import { Link } from 'react-router-dom'\nimport styled from 'styled-components'\nimport { Button } from './Button'\nexport const Nav$Link = styled(Button)`\n  color: red;\n`\n",
+        )
+        .file(
+            "src/Nav.tsx",
+            "import { Nav$Link } from './links'\nexport function Nav() {\n  return <Nav$Link to=\"/features\">Features</Nav$Link>\n}\n",
+        )
+        .write(
+            "src/links.tsx",
+            "import { Link } from 'react-router-dom'\nimport styled from 'styled-components'\nimport { Button } from './Button'\nexport const Nav$Link = styled(Link)`\n  color: red;\n`\n",
+        )
+        .edge_after(
+            "function Nav",
+            "navigates",
+            "route src/App.tsx::route:/features",
+        )
+}
