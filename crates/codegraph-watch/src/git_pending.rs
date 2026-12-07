@@ -17,6 +17,10 @@
 //! - there is no record, or its scope fingerprint differs from now;
 //! - the index was built through symlinks, or the repository has submodules;
 //! - git is missing, slow (10 s), loud (64 MiB), or has no HEAD;
+//! - git writes anything on stderr while it walks the work tree (`git status`,
+//!   the listing of ignored paths): it says there what it could not read, such
+//!   as the files of a folder that lost its search bit, exits 0 and leaves them
+//!   out;
 //! - the recorded commit is no longer in the repository;
 //! - the repository ignores the project's own folder (upstream #2932): git
 //!   lists nothing inside it;
@@ -78,6 +82,9 @@ pub const GIT_PENDING_KEY: &str = "git_pending_state";
 const RECORD_VERSION: u32 = 2;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_MAX_STDOUT: u64 = 64 * 1024 * 1024;
+/// How much of git's stderr is kept for the log; the rest is read and dropped,
+/// so git never waits on a full pipe.
+const GIT_STDERR_KEPT: u64 = 64 * 1024;
 
 /// Which computation answered a pending-changes query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,14 +149,40 @@ pub fn scope_fingerprint(root: &Path, options: &ExtractOptions) -> String {
 /// repository-selection environment stripped. `None` on any failure, a
 /// timeout, or output over the cap.
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let (status, out) = run_git(root, args)?;
-    status.success().then_some(out)
+    let run = run_git(root, args)?;
+    run.status.success().then_some(run.stdout)
 }
 
-/// [`git`] with the exit status, for a command whose failing status is an
-/// answer. `None` when git cannot start, runs past the timeout, or writes
-/// more than the cap.
-fn run_git(root: &Path, args: &[&str]) -> Option<(ExitStatus, Vec<u8>)> {
+/// [`git`] for a command that walks the work tree. Git reports a path it
+/// cannot read there (a file in a folder that lost its search bit, say) on
+/// stderr, exits 0 and leaves the path out, so anything on stderr fails the
+/// command too. The text is not read for meaning: git translates it and words
+/// it differently from one version to the next.
+fn git_walk(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let run = run_git(root, args)?;
+    if let Some(first_line) = run.stderr {
+        tracing::debug!(
+            command = args.first().copied().unwrap_or_default(),
+            first_line = ?first_line,
+            "git wrote on stderr while walking the work tree; the full inventory answers"
+        );
+        return None;
+    }
+    run.status.success().then_some(run.stdout)
+}
+
+/// What a git run that finished in time left.
+struct GitRun {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    /// The first line git wrote on stderr, when it wrote anything there.
+    stderr: Option<String>,
+}
+
+/// [`git`] with the exit status and stderr, for a command whose failing status
+/// is an answer. `None` when git cannot start, runs past the timeout, or
+/// writes more than the cap on stdout.
+fn run_git(root: &Path, args: &[&str]) -> Option<GitRun> {
     let mut command = std::process::Command::new(test_hooks::git_program());
     command.current_dir(root);
     for var in crate::git::GIT_REPO_SELECTION_ENV {
@@ -160,10 +193,11 @@ fn run_git(root: &Path, args: &[&str]) -> Option<(ExitStatus, Vec<u8>)> {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     crate::git::hide_console_window(&mut command);
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
         stdout
@@ -172,6 +206,9 @@ fn run_git(root: &Path, args: &[&str]) -> Option<(ExitStatus, Vec<u8>)> {
             .ok()
             .map(|_| out)
     });
+    // Read alongside stdout: a git that fills the stderr pipe stops until
+    // someone reads it.
+    let warnings = std::thread::spawn(move || drain_stderr(stderr));
     let deadline = Instant::now() + test_hooks::git_timeout(GIT_TIMEOUT);
     let status = loop {
         match child.try_wait() {
@@ -185,7 +222,36 @@ fn run_git(root: &Path, args: &[&str]) -> Option<(ExitStatus, Vec<u8>)> {
         }
     };
     let out = reader.join().ok()??;
-    (out.len() as u64 <= GIT_MAX_STDOUT).then_some((status, out))
+    // A reader that cannot finish counts as a warning, as an unread one would.
+    let stderr = warnings.join().unwrap_or_else(|_| Some(String::new()));
+    (out.len() as u64 <= GIT_MAX_STDOUT).then_some(GitRun {
+        status,
+        stdout: out,
+        stderr,
+    })
+}
+
+/// Read git's stderr to the end, keeping [`GIT_STDERR_KEPT`] bytes: the first
+/// line when git wrote anything, `None` when it wrote nothing. A read that
+/// fails counts as something written.
+fn drain_stderr(mut stderr: impl std::io::Read) -> Option<String> {
+    let mut kept = Vec::new();
+    let read = (&mut stderr)
+        .take(GIT_STDERR_KEPT)
+        .read_to_end(&mut kept)
+        .and_then(|_| std::io::copy(&mut stderr, &mut std::io::sink()));
+    match read {
+        Ok(0) if kept.is_empty() => None,
+        Ok(_) => {
+            let line = kept.split(|byte| *byte == b'\n').next().unwrap_or_default();
+            Some(
+                String::from_utf8_lossy(line)
+                    .trim_end_matches('\r')
+                    .to_string(),
+            )
+        }
+        Err(_) => Some(String::new()),
+    }
 }
 
 /// HEAD and the project's prefix inside its work tree.
@@ -251,8 +317,9 @@ fn nul_fields(out: &[u8]) -> impl Iterator<Item = String> + '_ {
 
 /// Project-relative paths `git status` reports. An untracked directory entry
 /// (an embedded repository `-uall` cannot expand) keeps its trailing `/`.
+/// `None` when git fails or writes on stderr ([`git_walk`]).
 fn status_paths(root: &Path, repo: &Repo) -> Option<BTreeSet<String>> {
-    let out = git(
+    let out = git_walk(
         root,
         &[
             "status",
@@ -327,8 +394,8 @@ fn effective_config(root: &Path) -> Option<BTreeMap<String, String>> {
 /// deleted one nowhere (the gap the module docs name). Asked only below the
 /// work-tree root, which no rule ignores. `None` when git fails.
 fn project_folder_ignored(root: &Path) -> Option<bool> {
-    let (status, _) = run_git(root, &["check-ignore", "-q", "--", "."])?;
-    match status.code() {
+    let run = run_git(root, &["check-ignore", "-q", "--", "."])?;
+    match run.status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),
         _ => None,
@@ -470,9 +537,10 @@ fn index_flags(root: &Path, repo: &Repo) -> Option<IndexFlags> {
 
 /// Whether git ignores a path the scan would keep, or one that may hold a
 /// Shopify theme marker (which counts though ignored): a working-tree change
-/// there is invisible to `git status`. `None` when git fails.
+/// there is invisible to `git status`. `None` when git fails or writes on
+/// stderr ([`git_walk`]).
 fn ignores_scanned_path(root: &Path, repo: &Repo, options: &ExtractOptions) -> Option<bool> {
-    let out = git(
+    let out = git_walk(
         root,
         &[
             "ls-files",
