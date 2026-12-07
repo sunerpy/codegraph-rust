@@ -250,8 +250,14 @@ and the path alone does not show which. Keep the project on a local drive; for a
 project inside WSL, run CodeGraph inside WSL. `status`, `uninit` and the read
 commands still accept such a path, so an index built by an earlier version can
 be removed. A path argument that starts with two separators but names no share,
-such as `\\server\`, is read as a folder on the current drive (`C:\server`), so
-no server is asked.
+such as `\\server\` or `//server//share/x`, is refused by every command that
+takes a project path, `status`, `uninit` and the read commands included, with
+the refusal an MCP tool call gets for a network path
+(`Refusing to operate on a network or device path: <path>`), before anything
+is read: Rust would read it as a folder on the current drive (`C:\server`),
+while Windows opens it on the server it names. The prompt hook stays silent for
+such a `cwd` or `--path`. Device paths such as `\\?\C:\proj` and `\\.\C:\proj` are
+read as before.
 
 `init` checks the folder before it looks for an existing index, so an index an
 earlier version built in such a folder is not reported as already initialized,
