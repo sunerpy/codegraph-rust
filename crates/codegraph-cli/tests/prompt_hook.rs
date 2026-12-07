@@ -458,6 +458,81 @@ fn a_payload_with_no_prompt_is_silent() {
     );
 }
 
+/// Stdin that parses as JSON is the payload whatever its shape, and only a
+/// string `prompt` is its query: a prompt of another type, a `prompt` given
+/// twice whose last value is empty, and JSON that is not an object carry none,
+/// so the hook is silent and never reads the stdin text as the query.
+#[test]
+fn json_stdin_with_no_string_prompt_is_silent() {
+    let (_dir, project) = index_payload_field_names("payload-prompt-not-a-string");
+    let question = "what calls session_id()";
+    let asked = hook_in_project(
+        &project,
+        &payload_from(&project, Some(serde_json::json!(question))),
+    );
+    assert!(
+        asked.contains("<codegraph_context") && asked.contains("session_id"),
+        "a payload with a question is answered, got:\n{asked}"
+    );
+    // The same payload with an empty `prompt` after the question's.
+    let mut asked_then_emptied = payload_from(&project, Some(serde_json::json!(question)));
+    assert_eq!(asked_then_emptied.pop(), Some('}'));
+    asked_then_emptied.push_str(r#","prompt":""}"#);
+    let injected: Vec<String> = [
+        payload_from(&project, Some(serde_json::json!(42))),
+        payload_from(&project, Some(serde_json::json!({ "text": question }))),
+        payload_from(&project, Some(serde_json::json!([question]))),
+        asked_then_emptied,
+        serde_json::json!(question).to_string(),
+        serde_json::json!([question, project.to_str().unwrap()]).to_string(),
+    ]
+    .into_iter()
+    .filter_map(|stdin| {
+        let out = hook_in_project(&project, &stdin);
+        (!out.is_empty()).then(|| format!("stdin {stdin} injected:\n{out}"))
+    })
+    .collect();
+    assert!(
+        injected.is_empty(),
+        "JSON on stdin with no string prompt carries no query and must be silent:\n{}",
+        injected.join("\n")
+    );
+}
+
+/// A payload's `cwd` is read only when it is a string. With a `cwd` of another
+/// type, a number or a list naming a folder with no index, the hook still
+/// answers the `prompt`, from the project its working directory is in, exactly
+/// as it answers the same payload with the project's path as its `cwd`.
+#[test]
+fn a_payload_cwd_that_is_not_a_string_is_not_read() {
+    let (dir, project) = index_payload_field_names("payload-cwd-not-a-string");
+    let no_index = dir.path().join("no-index");
+    fs::create_dir_all(&no_index).unwrap();
+    let payload = payload_from(&project, Some(serde_json::json!("what calls session_id()")));
+    let asked = hook_in_project(&project, &payload);
+    assert!(
+        asked.contains("<codegraph_context") && asked.contains("session_id"),
+        "a payload with a question is answered, got:\n{asked}"
+    );
+    let differ: Vec<String> = [
+        serde_json::json!(42),
+        serde_json::json!([no_index.to_str().unwrap()]),
+    ]
+    .into_iter()
+    .filter_map(|cwd| {
+        let mut changed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        changed["cwd"] = cwd.clone();
+        let out = hook_in_project(&project, &changed.to_string());
+        (out != asked).then(|| format!("cwd {cwd} printed:\n{out}"))
+    })
+    .collect();
+    assert!(
+        differ.is_empty(),
+        "a cwd that is not a string is not read; the prompt is answered as usual:\n{}",
+        differ.join("\n")
+    );
+}
+
 /// Stdin that is not JSON is no payload: it is taken whole as the query.
 #[test]
 fn stdin_that_is_not_json_is_still_the_query() {
