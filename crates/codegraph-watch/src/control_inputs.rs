@@ -380,10 +380,13 @@ pub fn digests_of(kind: ControlKind, project_root: &Path, files: &[FileRecord]) 
                 }
             }
             let trigger = || Some(TRIGGER.to_string());
+            // Every member folder's, an ohpm name's whose `main` read the
+            // budget refused included: its folder is a member's whether or
+            // not the read fits.
             let member_manifests: BTreeSet<String> = workspace
                 .packages
                 .iter()
-                .flat_map(|packages| packages.by_name.values())
+                .flat_map(|packages| packages.member_dirs())
                 .map(|dir| match dir.as_str() {
                     "" | "." => "package.json".to_string(),
                     dir => format!("{dir}/package.json"),
