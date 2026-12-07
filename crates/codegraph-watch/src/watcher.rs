@@ -5701,6 +5701,88 @@ mod tests {
         );
     }
 
+    /// OD-B17: the default `addons` is skipped only beside a `project.godot`,
+    /// so once a Godot project's `project.godot` goes, the `addons/` beside
+    /// it is first-party code: the watcher walks it, hands its files to the
+    /// sync and watches it, so a file written there later reaches a sync.
+    #[test]
+    fn addons_is_watched_once_its_project_godot_goes() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-godot-addons");
+        fs::write(dir.path().join("project.godot"), "config_version=5\n").unwrap();
+        fs::create_dir_all(dir.path().join("addons/tool")).unwrap();
+        fs::write(
+            dir.path().join("addons/tool/plugin.ts"),
+            "export const p = 1;\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+
+        let synced = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let recorder = Arc::clone(&synced);
+        let sync_fn: SyncFn = Arc::new(move |paths| {
+            recorder.lock().unwrap().push(paths.clone());
+            Ok(SyncOutcome {
+                files_checked: paths.len(),
+                ..Default::default()
+            })
+        });
+        let watcher = ProjectWatcher::start(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                sync_fn: Some(sync_fn),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let reached = |file: &str| {
+            synced
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == file))
+        };
+        let wait_for = |file: &str| {
+            for _ in 0..60 {
+                if reached(file) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(
+            dir.path().join("addons/tool/vendored.ts"),
+            "export const v = 1;\n",
+        )
+        .unwrap();
+        fs::remove_file(dir.path().join("project.godot")).unwrap();
+        let removal_seen = wait_for("project.godot");
+        let walked = wait_for("addons/tool/plugin.ts");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(
+            dir.path().join("addons/tool/later.ts"),
+            "export const l = 1;\n",
+        )
+        .unwrap();
+        let later_seen = wait_for("addons/tool/later.ts");
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            removal_seen,
+            "the removed project.godot reaches a sync: {synced:?}"
+        );
+        assert!(walked, "the folder's files reach a sync: {synced:?}");
+        assert!(
+            later_seen,
+            "a file written there later reaches a sync: {synced:?}"
+        );
+    }
+
     /// W4-LIQ-01: a Shopify theme marker counts though ignored, so an ignored
     /// `config/` is still watched for one (itself, not below it, on
     /// per-directory backends), whether it exists at start or comes later,

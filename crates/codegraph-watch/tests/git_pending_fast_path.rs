@@ -1085,6 +1085,48 @@ fn a_shopify_theme_marker_declines() {
     );
 }
 
+/// OD-B17: the default `ignore_dirs` skips `addons` only beside a
+/// `project.godot`, so a `project.godot` among git's candidates declines:
+/// its coming or going moves the unchanged files of the `addons/` beside it
+/// in or out of scope, which git never reports. An edit of the file once
+/// committed stays a candidate that declines; other edits stay fast.
+#[test]
+fn a_godot_project_file_declines() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        return;
+    }
+    let repo = Repo::new("godot");
+    repo.write("src/app.ts", "export const app = 1;\n");
+    repo.write("addons/helper.ts", "export const helper = 1;\n");
+    repo.commit("init");
+    repo.sync();
+    assert!(repo.assert_fast("no Godot project").is_empty());
+
+    repo.write("src/app.ts", "export const app = 2;\n");
+    assert_eq!(
+        repo.assert_fast("an edit beside no project.godot").modified,
+        paths(&["src/app.ts"])
+    );
+    repo.commit("edit");
+    repo.sync();
+
+    repo.write("project.godot", "config_version=5\n");
+    assert_eq!(
+        repo.assert_declines("an added project.godot").removed,
+        paths(&["addons/helper.ts"])
+    );
+    repo.commit("make it a Godot project");
+    repo.sync();
+    assert!(repo.assert_fast("the project file, committed").is_empty());
+
+    fs::remove_file(repo.root.join("project.godot")).unwrap();
+    assert_eq!(
+        repo.assert_declines("a removed project.godot").added,
+        paths(&["addons/helper.ts"])
+    );
+}
+
 /// W4-LIQ-01: a Shopify theme marker counts though git ignores it, so git
 /// hiding one (an ignored marker, or an ignored `config/` beside a theme's
 /// JSON folders) declines: `git status` never reports its coming or going,

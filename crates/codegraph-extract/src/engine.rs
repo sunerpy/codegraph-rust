@@ -2288,12 +2288,14 @@ mod tests {
         fs::remove_dir_all(&project).ok();
     }
 
-    /// A real directory scan of a Godot project skips the regenerated `.godot/`
-    /// engine cache and the vendored `addons/` plugin tree while still finding
-    /// first-party `.gd` business code.
+    /// A real directory scan of a Godot project (a `project.godot` beside
+    /// `addons/`) skips the regenerated `.godot/` engine cache and the
+    /// vendored `addons/` plugin tree while still finding first-party `.gd`
+    /// business code.
     #[test]
     fn scan_ignores_godot_cache_and_addons_by_default() {
         let project = unique_project("godot");
+        touch(&project, "project.godot", "config_version=5\n");
         touch(&project, "player.gd", "extends Node");
         touch(&project, ".godot/imported/icon.png-abc.ctex", "cache");
         touch(&project, ".godot/global_script_class_cache.cfg", "[]");

@@ -689,9 +689,11 @@ mod tests {
 
     #[test]
     fn default_godot_dirs_are_ignored_without_gitignore() {
-        // Given: a project with no `.gitignore`, so only the default policy applies.
+        // Given: a Godot project (its `project.godot` beside `addons/`) with no
+        // `.gitignore`, so only the default policy applies.
         let dir = crate::sync::tests::TestDir::new("watch-policy-godot-defaults");
         assert!(!dir.path().join(".gitignore").exists());
+        std::fs::write(dir.path().join("project.godot"), "config_version=5\n").unwrap();
 
         // When: the watcher evaluates Godot noise and normal business paths.
         let policy = WatchPolicy::new(dir.path());
@@ -707,10 +709,11 @@ mod tests {
 
     #[test]
     fn with_config_include_does_not_reinclude_configured_ignore_dir() {
-        // Given: no `.gitignore`, the default ignored dirs, and a first-party addon
-        // explicitly included by config.
+        // Given: a Godot project with no `.gitignore`, the default ignored dirs,
+        // and a first-party addon explicitly included by config.
         let dir = crate::sync::tests::TestDir::new("watch-policy-addons-include");
         assert!(!dir.path().join(".gitignore").exists());
+        std::fs::write(dir.path().join("project.godot"), "config_version=5\n").unwrap();
         let indexing = codegraph_core::config::IndexingConfig::default();
         let include = ["addons/first_party/**".to_string()];
         let included = WatchPolicy::with_config(
