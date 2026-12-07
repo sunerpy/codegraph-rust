@@ -656,10 +656,22 @@ to match.
   one definition of the name in the referencing file's folder or a folder
   below it, the folder compared whole, else (React) the one in a component
   folder, else the one of the project. Several in one of these tiers link
-  none, whichever the index lists first, and the name goes on to name
-  matching; colby takes the first of the folder's, and of React's component
-  folders (`component_folder.rs`, `react.rs`, `vue.rs`, `astro.rs`,
-  `svelte.rs`).
+  none, whichever the index lists first: a name a file uses goes on to name
+  matching, and a React Router route's layout, which no name match follows,
+  stays unresolved (a layout the route file declares itself binds before the
+  tiers, next entry); colby takes the first of the folder's, and of React's
+  component folders (`component_folder.rs`, `react.rs`, `vue.rs`,
+  `astro.rs`, `svelte.rs`).
+- **The layout a React Router route file declares itself (W7-12).** A
+  route's layout the route file does not import is, after a module-level
+  value of the name, the function, class or component the route file
+  declares at its top level, the first by position, as the file's tags take
+  it; a name the file declares only as something else (a type alias, an
+  enum) is no other file's component, and only a name it does not declare
+  goes to the component tiers. colby's `layoutComponent` hands such a name
+  to `resolveComponent`, whose folder tier takes the first definition the
+  index lists, so a route file's own `Shell` lost to a `Shell` in
+  `src/components/` that the index listed first (`react.rs`).
 - **A tag imported from a module that exports no component under its name
   (W7-09e).** A JSX tag imported from a module of the project renders what
   the module exports under the name, as colby's (#2563); when the module

@@ -153,17 +153,7 @@ impl FrameworkResolver for ReactResolver {
             // the file declares only as something else (a type alias, an
             // enum) is not another file's component.
             let own = own_declarations(name, &reference.file_path, context);
-            if let Some(component) = own
-                .iter()
-                .filter(|node| is_component_kind(node.kind))
-                .min_by(|a, b| {
-                    (a.start_line, a.start_column, &a.id).cmp(&(
-                        b.start_line,
-                        b.start_column,
-                        &b.id,
-                    ))
-                })
-            {
+            if let Some(component) = first_own_component(&own) {
                 return Some(framework_resolved(reference, component.id.clone(), 0.8));
             }
             if !own.is_empty() {
@@ -450,6 +440,16 @@ fn own_declarations(
                 )
         })
         .collect()
+}
+
+/// The first function, class or component of a file's own declarations of a
+/// name ([`own_declarations`]), by position.
+fn first_own_component(own: &[Arc<Node>]) -> Option<&Arc<Node>> {
+    own.iter()
+        .filter(|node| is_component_kind(node.kind))
+        .min_by(|a, b| {
+            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+        })
 }
 
 /// The module-level `const`, `let` or `var` `file_path` declares as `name`
@@ -1119,6 +1119,18 @@ fn layout_component(
         // no component to find.
         if let Some(own) = declared_component(spec, &reference.file_path, context) {
             return Some(own.component.unwrap_or_else(|| own.declaration.id.clone()));
+        }
+        // So does a function, class or component it declares at its top
+        // level, the first by position, as the file's tags take it: never a
+        // namesake below its folder, which upstream's `resolveComponent`
+        // takes when the index lists it first. A name the file declares only
+        // as something else is no other file's component.
+        let own = own_declarations(spec, &reference.file_path, context);
+        if let Some(component) = first_own_component(&own) {
+            return Some(component.id.clone());
+        }
+        if !own.is_empty() {
+            return None;
         }
         return resolve_component(spec, &reference.file_path, context);
     };
