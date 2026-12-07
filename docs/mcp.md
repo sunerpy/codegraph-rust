@@ -1044,10 +1044,15 @@ Every place that would serve a folder checks it first:
   success-shaped text that starts with `No default project:` and names the
   refusal. A session that refused its own folder still adopts an ordinary
   indexed root the client reports, even when the folder came from `--path`.
+  The exception is a Windows `--path` that starts with two separators and names
+  no share, such as `\\server\`: `serve` exits with the network-path refusal
+  instead of starting ([Project resolution](#project-resolution), item 1).
 - **Sessions pinned to one project** (the daemon's sessions and
   `serve --http --path`): the project is checked on every call, and the HTTP
   server also says it once at startup. A refused `--path` is pinned as given,
-  so the server does not walk up from it to an index above it.
+  so the server does not walk up from it to an index above it. A Windows
+  `--path` that starts with two separators and names no share is not pinned:
+  `serve --http` exits with the network-path refusal before it listens.
 - **Background services:** no daemon, watcher or catch-up runs for a sensitive
   folder.
 
