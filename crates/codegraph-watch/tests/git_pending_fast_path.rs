@@ -2410,8 +2410,9 @@ fn an_ignored_file_committed_while_the_build_reads_git_reads_as_removed_once_del
     );
 }
 
-/// Run `pending` under git's `timeout` with a stand-in git that, on `status`,
-/// first leaves a background process behind holding one of git's pipes open
+/// Run `pending` under git's `timeout` with a stand-in git that, on the
+/// command `on`, first leaves a background process behind holding one of
+/// git's pipes open
 /// (`held`: 1 stdout, 2 stderr; the other goes to `/dev/null`), as a hook or
 /// a wrapper's `cmd >/dev/null &` does, then runs the real git. The answer and
 /// how long it took, or `None` when `pending` had not returned after `bound`;
@@ -2421,6 +2422,7 @@ fn an_ignored_file_committed_while_the_build_reads_git_reads_as_removed_once_del
 #[cfg(unix)]
 fn pending_with_a_git_that_leaves_a_pipe_open(
     repo: &Repo,
+    on: &str,
     held: u8,
     timeout: Duration,
     bound: Duration,
@@ -2433,7 +2435,7 @@ fn pending_with_a_git_that_leaves_a_pipe_open(
     fs::write(
         &fake,
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = status ]; then\n    ( exec sleep 60 ) {closed}>/dev/null </dev/null &\n    echo $! >> '{pids}'\n    break\n  fi\ndone\nexec git \"$@\"\n",
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = {on} ]; then\n    ( exec sleep 60 ) {closed}>/dev/null </dev/null &\n    echo $! >> '{pids}'\n    break\n  fi\ndone\nexec git \"$@\"\n",
             pids = pids.display(),
         ),
     )
@@ -2479,7 +2481,8 @@ fn assert_a_pipe_left_open_declines_at_the_deadline(held: u8, tag: &str, context
     repo.write("src/a.ts", "export const a = 2;\n");
     let timeout = Duration::from_secs(2);
     let bound = Duration::from_secs(20);
-    let (answer, started) = pending_with_a_git_that_leaves_a_pipe_open(&repo, held, timeout, bound);
+    let (answer, started) =
+        pending_with_a_git_that_leaves_a_pipe_open(&repo, "status", held, timeout, bound);
     assert_eq!(
         started, 1,
         "{context}: the stand-in git left one process behind"
@@ -2508,4 +2511,37 @@ fn a_git_that_leaves_its_stderr_open_declines_at_its_deadline() {
 #[test]
 fn a_git_that_leaves_its_stdout_open_declines_at_its_deadline() {
     assert_a_pipe_left_open_declines_at_the_deadline(1, "stdout-left-open", "stdout held open");
+}
+
+/// Only the commands that walk the work tree answer for what git wrote on
+/// stderr, so only they wait for it: a process `rev-parse` leaves behind
+/// holding stderr open delays nothing, and the fast path answers.
+#[cfg(unix)]
+#[test]
+fn a_stderr_another_git_command_leaves_open_keeps_the_fast_path() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("rev-parse-stderr-left-open") else {
+        skip("git is not installed");
+        return;
+    };
+    repo.write("src/a.ts", "export const a = 2;\n");
+    let timeout = Duration::from_secs(2);
+    let bound = Duration::from_secs(20);
+    let (answer, started) =
+        pending_with_a_git_that_leaves_a_pipe_open(&repo, "rev-parse", 2, timeout, bound);
+    assert!(started >= 1, "the stand-in git left a process behind");
+    let Some((pending, source, took)) = answer else {
+        panic!("pending had not returned after {bound:?}, with git's deadline at {timeout:?}");
+    };
+    assert_eq!(
+        source,
+        PendingSource::GitFastPath,
+        "a stderr rev-parse leaves open does not decline"
+    );
+    assert!(
+        took < timeout,
+        "nothing waited on the stderr rev-parse left open, took {took:?}"
+    );
+    assert_eq!(pending, repo.full());
+    assert_eq!(pending.modified, paths(&["src/a.ts"]));
 }
