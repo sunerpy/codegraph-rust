@@ -200,6 +200,10 @@ struct GitRun {
 /// has not exited with the output it is read for ended by the timeout, or
 /// writes more than the cap on stdout.
 fn run_git(root: &Path, args: &[&str], on_stderr: Warnings) -> Option<GitRun> {
+    let stderr_to = match on_stderr {
+        Warnings::Read => Stdio::piped(),
+        Warnings::Discard => Stdio::null(),
+    };
     let mut command = std::process::Command::new(test_hooks::git_program());
     command.current_dir(root);
     for var in crate::git::GIT_REPO_SELECTION_ENV {
@@ -210,10 +214,7 @@ fn run_git(root: &Path, args: &[&str], on_stderr: Warnings) -> Option<GitRun> {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(match on_stderr {
-            Warnings::Read => Stdio::piped(),
-            Warnings::Discard => Stdio::null(),
-        });
+        .stderr(stderr_to);
     crate::git::hide_console_window(&mut command);
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
