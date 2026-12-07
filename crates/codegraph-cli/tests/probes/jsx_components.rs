@@ -4,8 +4,9 @@
 //! prefer the definitions in the referencing file's folder or a folder below
 //! it, compared as whole folders, and a file at the project root has no
 //! folder to prefer; a React tag the file declares itself renders that
-//! declaration, never a namesake beside it, in tsx, jsx and JavaScript alike;
-//! and a styled link wrapper whose name holds a `$` links like any other
+//! declaration, never a namesake beside it, in tsx, jsx and JavaScript alike,
+//! and so does a React Router route's layout its route file declares; and a
+//! styled link wrapper whose name holds a `$` links like any other
 //! (`6bd217a2` #2769, the React Router prefilter's half).
 
 use super::support::{Graph, Project, assert_edge, assert_no_edge};
@@ -550,6 +551,101 @@ fn x16_a_name_the_file_declares_as_no_component_takes_no_component() {
         "{}",
         graph.report()
     );
+}
+
+// ----- a route's layout its route file declares ------------------------------
+
+const REACT_ROUTER: &str =
+    "{\"name\":\"app\",\"dependencies\":{\"react\":\"^18.0.0\",\"react-router-dom\":\"^6.0.0\"}}\n";
+
+/// A route file that renders its `/` route inside `<Shell />`; `shell` is
+/// what it declares as `Shell`.
+fn route_file(shell: &str) -> String {
+    format!(
+        "import {{ BrowserRouter, Routes, Route, Outlet }} from 'react-router-dom';\nimport Home from './pages/Home';\n\n{shell}\n\nexport default function App() {{\n  return (\n    <BrowserRouter>\n      <Routes>\n        <Route element={{<Shell />}}>\n          <Route path=\"/\" element={{<Home />}} />\n        </Route>\n      </Routes>\n    </BrowserRouter>\n  );\n}}\n"
+    )
+}
+
+/// The `layout: true` edges, as `route -> target`, sorted.
+fn layouts(graph: &Graph) -> Vec<String> {
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.metadata.get("layout").and_then(|v| v.as_bool()) == Some(true))
+        .map(|edge| {
+            let target = graph.node(&edge.target).map_or_else(
+                || "?".to_string(),
+                |node| format!("{} {} @{}", node.kind, node.name, node.file_path),
+            );
+            format!(
+                "{} -> {target}",
+                graph
+                    .node(&edge.source)
+                    .map_or("?", |node| node.name.as_str()),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The route file `routes` beside `src/components/Shell.tsx`, which
+/// declares another `Shell`, and the page under the layout.
+fn layout_project(routes: &str, shell: &str) -> Project {
+    let text = route_file(shell);
+    project(
+        REACT_ROUTER,
+        &[
+            (routes, text.as_str()),
+            (
+                "src/components/Shell.tsx",
+                "export function Shell() { return null; }\n",
+            ),
+            (
+                "src/pages/Home.tsx",
+                "export default function Home() { return <h1>Home</h1>; }\n",
+            ),
+        ],
+    )
+}
+
+/// A route file that declares its layout function renders its route inside
+/// it, never inside the namesake below its folder, whether the route file is
+/// listed before that namesake (`src/App.tsx`) or after it
+/// (`src/routes.tsx`). No name match follows a `layout:` reference, so the
+/// resolver's answer is the edge.
+#[test]
+fn a_route_renders_inside_the_layout_its_file_declares() {
+    for routes in ["src/App.tsx", "src/routes.tsx"] {
+        let project = layout_project(
+            routes,
+            "function Shell() {\n  return <div><Outlet /></div>;\n}",
+        )
+        .index();
+        let graph = project.graph();
+        assert_eq!(
+            layouts(graph),
+            [format!("/ -> function Shell @{routes}")],
+            "{routes}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// A route file whose only `Shell` is a type alias it declares renders its
+/// route inside no other file's `Shell`, as its tags take none.
+#[test]
+fn a_layout_name_the_route_file_declares_as_no_component_takes_no_component() {
+    for routes in ["src/App.tsx", "src/routes.tsx"] {
+        let project = layout_project(routes, "type Shell = { title: string };").index();
+        let graph = project.graph();
+        assert_eq!(
+            layouts(graph),
+            Vec::<String>::new(),
+            "{routes}\n{}",
+            graph.report()
+        );
+    }
 }
 
 // ----- the React Router prefilter escapes a wrapper's name (#2769) ---------

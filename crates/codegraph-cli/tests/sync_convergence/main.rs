@@ -3028,6 +3028,7 @@ matrix! {
     vue_sibling_folder_component_added,
     tsx_folder_gains_a_second_namesake,
     tsx_dollar_named_wrapper_comes_to_wrap_a_link,
+    tsx_route_layout_namesake_added,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

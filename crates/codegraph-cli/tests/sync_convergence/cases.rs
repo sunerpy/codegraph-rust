@@ -31183,3 +31183,39 @@ pub fn tsx_dollar_named_wrapper_comes_to_wrap_a_link() -> Case {
             "route src/App.tsx::route:/features",
         )
 }
+
+/// A route file that declares its layout `Shell` and renders its `/` route
+/// inside it.
+const ROUTES_WITH_OWN_LAYOUT: &str = "import { Routes, Route, Outlet } from 'react-router-dom'\nimport { Home } from './pages/Home'\nfunction Shell() {\n  return <div><Outlet /></div>\n}\nexport function App() {\n  return (\n    <Routes>\n      <Route element={<Shell />}>\n        <Route path=\"/\" element={<Home />} />\n      </Route>\n    </Routes>\n  )\n}\n";
+
+/// Another `Shell` appears below the route file's folder, listed before the
+/// route file: the route keeps rendering inside the layout its file
+/// declares, which no name match would give back.
+pub fn tsx_route_layout_namesake_added() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Tsx])
+        .file("package.json", REACT_ROUTER_PACKAGE)
+        .file("src/routes.tsx", ROUTES_WITH_OWN_LAYOUT)
+        .file(
+            "src/pages/Home.tsx",
+            "export function Home() {\n  return null\n}\n",
+        )
+        .edge_before(
+            "route src/routes.tsx::route:/",
+            "references",
+            "function Shell @src/routes.tsx",
+        )
+        .write(
+            "src/components/Shell.tsx",
+            "export function Shell() {\n  return null\n}\n",
+        )
+        .edge_after(
+            "route src/routes.tsx::route:/",
+            "references",
+            "function Shell @src/routes.tsx",
+        )
+        .no_edge_after(
+            "route src/routes.tsx::route:/",
+            "references",
+            "function Shell @src/components/Shell.tsx",
+        )
+}
