@@ -14,10 +14,12 @@
 //! the same but whose `extends` or `implements` references, resolved again
 //! over the store the sync has written, lead to other nodes than its edges
 //! did (an import naming another module, or one removed), in a changed file
-//! or in an unchanged one the sync re-resolves whole by then (an importer of
-//! a barrel whose re-exports moved): the types those edges led to and lead
-//! to count among its supertypes, the edges into a changed file's types that
-//! went with its old nodes included. For each seed:
+//! or in an unchanged one the sync re-resolves whole (an importer of a
+//! barrel whose re-exports moved, of a file that now answers its import),
+//! compared once every lane has sent its files whole
+//! ([`ClassHeadRefresh::compare_dependents`]): the types those edges led to
+//! and lead to count among its supertypes, the edges into a changed file's
+//! types that went with its old nodes included. For each seed:
 //!
 //! - the receivers whose walk reads the seed's head are the seed and the
 //!   types below it, at most four levels down the rows' heads, before or
@@ -317,9 +319,64 @@ pub(crate) struct ClassHeadRefresh {
     rows: BTreeMap<String, Option<HeadsRow>>,
     /// Whether every row was rebuilt, so the prefix is cleared first.
     rebuilt: bool,
+    /// The seeds so far: the changed files' and the moved dependents'.
+    seeded: BTreeSet<TypeKey>,
+    /// The dependents whose supertype edges were compared
+    /// ([`Self::compare_dependents`]).
+    compared: BTreeSet<String>,
+}
+
+/// What a moved dependent's types call for: the names whose edges
+/// re-resolve at their sites, and the references to retry at theirs.
+#[derive(Debug, Default)]
+pub(crate) struct ClassHeadSpread {
+    pub(crate) names: BTreeSet<String>,
+    pub(crate) sites: Vec<FileReferenceSite>,
 }
 
 impl ClassHeadRefresh {
+    /// Compare the TS/JS supertype edges of the files of `dependents` not
+    /// compared yet ([`moved_dependent_supertypes`]), and spread what the
+    /// moved types call for. `None` when every one was compared already, or
+    /// the rows were rebuilt (every file a walk reads re-resolves whole
+    /// then). A sync calls it after every lane that sends a file whole,
+    /// again for the files its spread sent whole, until it returns `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compare_dependents(
+        &mut self,
+        store: &Store,
+        changes: &ClassHeadChanges,
+        dependents: &BTreeSet<String>,
+        reindexed: &std::collections::HashSet<String>,
+        removed: &BTreeSet<String>,
+        resolver: &ReferenceResolver,
+        refs_of: &dyn Fn(&str) -> Result<Option<Vec<UnresolvedRef>>>,
+    ) -> Result<Option<ClassHeadSpread>> {
+        if self.rebuilt {
+            return Ok(None);
+        }
+        let fresh: BTreeSet<String> = dependents.difference(&self.compared).cloned().collect();
+        if fresh.is_empty() {
+            return Ok(None);
+        }
+        self.compared.extend(fresh.iter().cloned());
+        let moved =
+            moved_dependent_supertypes(store, changes, &fresh, &self.seeded, resolver, refs_of)?;
+        if moved.is_empty() {
+            return Ok(Some(ClassHeadSpread::default()));
+        }
+        let seeds: BTreeSet<TypeKey> = moved.keys().cloned().collect();
+        self.seeded.extend(seeds.iter().cloned());
+        let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
+        Ok(Some(spread(store, changes, &seeds, &moved, &unchanged)?))
+    }
+
+    /// Whether every file of `dependents` had its supertype edges compared,
+    /// or none needed it (the rows were rebuilt).
+    pub(crate) fn compared_every(&self, dependents: &BTreeSet<String>) -> bool {
+        self.rebuilt || dependents.is_subset(&self.compared)
+    }
+
     /// Write the rows. Called after the sync's resolution is persisted.
     pub(crate) fn write_rows(&self, store: &Store) -> Result<()> {
         if self.rebuilt {
@@ -515,8 +572,9 @@ fn moved_supertypes(
 }
 
 /// The TS/JS types of `dependents` (unchanged files the sync re-resolves
-/// whole, among them every importer of a barrel whose re-exports moved)
-/// whose `extends` or `implements` references, `resolver` asked over the
+/// whole, among them every importer of a barrel whose re-exports moved, or
+/// of a file that now answers its import) whose `extends` or `implements`
+/// references, `resolver` asked over the
 /// store the sync has written, lead to other nodes than their edges did,
 /// each with the types its edges led to and lead to: a middle type whose
 /// import names a barrel that now forwards another module's `Shape` moves
@@ -642,8 +700,6 @@ pub(crate) fn class_head_refresh(
     removed: &BTreeSet<String>,
     bootstrap: bool,
     resolver: &ReferenceResolver,
-    dependents: &BTreeSet<String>,
-    refs_of: &dyn Fn(&str) -> Result<Option<Vec<UnresolvedRef>>>,
 ) -> Result<ClassHeadRefresh> {
     let mut refresh = ClassHeadRefresh::default();
     let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
@@ -673,16 +729,31 @@ pub(crate) fn class_head_refresh(
         refresh.rows.insert(path.clone(), change.new_row.clone());
     }
     let mut seeds = seeds(changes);
-    let mut moved = moved_supertypes(store, changes, &seeds, resolver)?;
-    for (key, led_to) in
-        moved_dependent_supertypes(store, changes, dependents, &seeds, resolver, refs_of)?
-    {
-        moved.entry(key).or_default().extend(led_to);
-    }
+    let moved = moved_supertypes(store, changes, &seeds, resolver)?;
     seeds.extend(moved.keys().cloned());
+    refresh.seeded.clone_from(&seeds);
     if seeds.is_empty() {
         return Ok(refresh);
     }
+    let ClassHeadSpread { names, sites } = spread(store, changes, &seeds, &moved, &unchanged)?;
+    refresh.names = names;
+    refresh.sites = sites;
+    Ok(refresh)
+}
+
+/// What the `seeds` call for (`moved`: the types a moved type's edges led
+/// to and lead to): the names of the methods a walk through one can reach,
+/// and the references written through a receiver below one, or parked under
+/// a TS/JS target's method name, to retry at their sites in the files
+/// `unchanged` holds.
+fn spread(
+    store: &Store,
+    changes: &ClassHeadChanges,
+    seeds: &BTreeSet<TypeKey>,
+    moved: &BTreeMap<TypeKey, BTreeSet<TypeKey>>,
+    unchanged: &dyn Fn(&str) -> bool,
+) -> Result<ClassHeadSpread> {
+    let mut refresh = ClassHeadSpread::default();
     let stored: Vec<(String, HeadsRow)> = store
         .project_metadata_with_prefix(ROW_KEY_PREFIX)?
         .into_iter()
@@ -714,7 +785,7 @@ pub(crate) fn class_head_refresh(
     let (up_after, down_after) = links(after_rows());
     let mut receivers: BTreeSet<TypeKey> = BTreeSet::new();
     let mut targets: BTreeSet<TypeKey> = BTreeSet::new();
-    for seed in &seeds {
+    for seed in seeds {
         receivers.insert(seed.clone());
         for down in [&down_before, &down_after] {
             receivers.extend(reached(down, seed, WALK_LEVELS - 1));

@@ -1811,23 +1811,10 @@ fn sync_paths_with_store(
         // What a call through a class name reads of the heads its walk climbs
         // (upstream #2180, W5-07): the edges to the methods the walk through a
         // changed head can reach re-resolve at their sites, in either file, and
-        // the calls parked through a receiver below it are retried. So do
-        // those a TS/JS type's moved `extends` edge reaches, in a dependent
-        // the sync re-resolves whole by now (the importers of a barrel that
-        // moved), its references read as `refresh_dependent_refs` reads them.
-        let dependent_refs =
-            |path: &str| -> Result<Option<Vec<codegraph_core::types::UnresolvedRef>>> {
-                if !is_stored_form(path) {
-                    return Ok(None);
-                }
-                if stored_refs_marker.is_some()
-                    && !resolver.framework_extraction_reads_other_files(path)
-                {
-                    return Ok(Some(store.stored_refs_of_file(path)?));
-                }
-                Ok(extract_dependent_refs(project_root, path, scope, &resolver))
-            };
-        let class_heads = crate::class_heads::class_head_refresh(
+        // the calls parked through a receiver below it are retried. The
+        // dependents' moved `extends` edges are compared below, once every
+        // lane has sent its files whole.
+        let mut class_heads = crate::class_heads::class_head_refresh(
             store,
             project_root,
             scope.options.max_file_size,
@@ -1836,30 +1823,16 @@ fn sync_paths_with_store(
             &changed_names.removed_files,
             class_heads_bootstrap,
             &resolver,
-            &dependent_fallbacks,
-            &dependent_refs,
         )?;
-        for file in &class_heads.files {
-            dependent_sites.remove(file);
-            dependent_fallbacks.insert(file.clone());
-        }
-        for affected in &class_heads.sites {
-            merge_dependent_site(
-                &mut dependent_sites,
-                &mut dependent_fallbacks,
-                affected.clone(),
-            );
-        }
-        let head_target_names: Vec<String> = class_heads.names.iter().cloned().collect();
-        for affected in store
-            .reference_sites_of_edges_to_named_targets(&head_target_names)?
-            .into_iter()
-            .chain(store.reference_sites_of_same_file_edges_to_named_targets(&head_target_names)?)
-        {
-            if !reindexed.contains(&affected.file_path) {
-                merge_dependent_site(&mut dependent_sites, &mut dependent_fallbacks, affected);
-            }
-        }
+        merge_class_head_sites(
+            store,
+            &class_heads.files,
+            &class_heads.sites,
+            &class_heads.names,
+            &reindexed,
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
         // What a bare Dart call reads of the class heads of a changed file's
         // types, and a core method name of an extension's `on` type
         // (W4-DART-01).
@@ -2547,6 +2520,54 @@ fn sync_paths_with_store(
             &mut dependent_sites,
             &mut dependent_fallbacks,
         )?;
+        // So does a TS/JS type's `extends` edge that moves in a dependent the
+        // sync re-resolves whole, though no head changed: the importers of a
+        // barrel that moved, of a file that now answers a parked import
+        // (#2392) or comes ahead of a resolved one's answer (W7-27), of an
+        // edited module's unresolved binding (#2450). Every lane above has
+        // sent its files whole by now, and none of the dependents' edges has
+        // gone yet; the files the moved types' sites send whole are compared
+        // in turn, until none joins.
+        loop {
+            let dependent_refs = |path: &str| {
+                class_head_dependent_refs(
+                    project_root,
+                    store,
+                    scope,
+                    &resolver,
+                    stored_refs_marker.is_some(),
+                    path,
+                )
+            };
+            let Some(spread) = class_heads.compare_dependents(
+                store,
+                &changed_names.class_heads,
+                &dependent_fallbacks,
+                &reindexed,
+                &changed_names.removed_files,
+                &resolver,
+                &dependent_refs,
+            )?
+            else {
+                break;
+            };
+            merge_class_head_sites(
+                store,
+                &BTreeSet::new(),
+                &spread.sites,
+                &spread.names,
+                &reindexed,
+                &mut dependent_sites,
+                &mut dependent_fallbacks,
+            )?;
+        }
+        // No file goes whole past this point: a lane that sends one goes
+        // above, where its supertype edges are compared.
+        let dependent_fallbacks = dependent_fallbacks;
+        debug_assert!(
+            class_heads.compared_every(&dependent_fallbacks),
+            "a file went whole after the class-head lane compared the dependents"
+        );
         let (mut scope_sites, fallback_files) = refresh_dependent_refs(
             project_root,
             store,
@@ -3108,6 +3129,60 @@ fn reference_matches_site(
     reference.from_node_id == site.from_node_id
         && reference.line == site.line
         && reference.col == site.col
+}
+
+/// Send what the class-head lane calls for to the dependents: the `files`
+/// it gives whole, the references it retries at their `sites`, and the
+/// edges to the methods of its `names`, at their sites, cross-file and
+/// same-file, in the files the sync did not re-extract.
+fn merge_class_head_sites(
+    store: &Store,
+    files: &BTreeSet<String>,
+    sites: &[FileReferenceSite],
+    names: &BTreeSet<String>,
+    reindexed: &HashSet<String>,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    for file in files {
+        dependent_sites.remove(file);
+        dependent_fallbacks.insert(file.clone());
+    }
+    for affected in sites {
+        merge_dependent_site(dependent_sites, dependent_fallbacks, affected.clone());
+    }
+    let names: Vec<String> = names.iter().cloned().collect();
+    for affected in store
+        .reference_sites_of_edges_to_named_targets(&names)?
+        .into_iter()
+        .chain(store.reference_sites_of_same_file_edges_to_named_targets(&names)?)
+    {
+        if !reindexed.contains(&affected.file_path) {
+            merge_dependent_site(dependent_sites, dependent_fallbacks, affected);
+        }
+    }
+    Ok(())
+}
+
+/// A whole-file dependent's references, as [`refresh_dependent_refs`]
+/// reads them: its stored ones while the marker holds (`stored_refs`) and
+/// no framework's extraction of it reads other files, else its extraction;
+/// `None` for one gone, unreadable or not in stored form.
+fn class_head_dependent_refs(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    stored_refs: bool,
+    path: &str,
+) -> Result<Option<Vec<codegraph_core::types::UnresolvedRef>>> {
+    if !is_stored_form(path) {
+        return Ok(None);
+    }
+    if stored_refs && !resolver.framework_extraction_reads_other_files(path) {
+        return Ok(Some(store.stored_refs_of_file(path)?));
+    }
+    Ok(extract_dependent_refs(project_root, path, scope, resolver))
 }
 
 fn merge_dependent_site(
