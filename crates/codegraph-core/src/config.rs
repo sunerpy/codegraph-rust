@@ -266,13 +266,18 @@ pub const GIT_POINTER_READ_LIMIT: u64 = 4 * 1024;
 /// files would index a second copy of a tree the project already holds.
 /// Its `.git` is a regular file, not a link, of at most
 /// [`GIT_POINTER_READ_LIMIT`] bytes, whose first line is `gitdir: <path>`
-/// with `<path>` running through `.git/worktrees/<name>` or
-/// `.git/modules/<module>/worktrees/<name>`, either separator, a drive
-/// prefix included. Only the text is read: the path is never opened, so a
-/// pointer to another repository's worktrees counts too, and a UNC target
-/// is never reached. A submodule (`.git/modules/<module>`), an embedded
-/// clone (a `.git` directory), and a `.git` that is a link, unreadable, too
-/// large or without a `gitdir:` first line are not.
+/// with `<path>` ending at a worktree's own entry, `worktrees/<name>`, and
+/// running through `.git/worktrees/` or `.git/modules/<module>/worktrees/`
+/// (`names_a_worktree`), either separator, a drive prefix and a trailing
+/// separator included. Only the text is read: the path is never opened, so
+/// a pointer to another repository's worktrees counts too, and a UNC target
+/// is never reached. A submodule (`.git/modules/<module>`, or
+/// `.git/worktrees/<wt>/modules/<module>` in a project that is itself a
+/// linked worktree), an embedded clone (a `.git` directory), and a `.git`
+/// that is a link, unreadable, too large or without a `gitdir:` first line
+/// are not. The scan and the watcher ask this of every directory, where
+/// upstream asks it only of an untracked nested repository and of a gitlink
+/// git did not expand, and lists a checked-out submodule's files from git.
 pub fn is_linked_worktree_dir(dir: &Path) -> bool {
     let Ok(bytes) =
         crate::source_file::read_regular_file_nofollow(&dir.join(".git"), GIT_POINTER_READ_LIMIT)
@@ -286,19 +291,28 @@ pub fn is_linked_worktree_dir(dir: &Path) -> bool {
         .is_some_and(|gitdir| names_a_worktree(gitdir.trim()))
 }
 
-/// Whether `gitdir` runs through `.git/worktrees/` or
-/// `.git/modules/<module>/worktrees/` (upstream's
+/// Whether `gitdir` names a worktree's own entry: its last two entries,
+/// trailing separators aside, are `worktrees/<name>`, and it runs through
+/// `.git/worktrees/` or `.git/modules/<module>/worktrees/` (upstream's
 /// `/(^|[\\/])\.git[\\/](modules[\\/][^\\/]+[\\/])?worktrees[\\/]/`).
+/// Read at its end, a submodule checked out in a linked worktree,
+/// `.git/worktrees/<wt>/modules/<module>`, is no worktree, while a worktree
+/// of it, `.git/worktrees/<wt>/modules/<module>/worktrees/<name>`, is one.
 fn names_a_worktree(gitdir: &str) -> bool {
-    let parts = gitdir.split(['/', '\\']).collect::<Vec<_>>();
-    (0..parts.len()).any(|at| {
-        parts[at] == ".git"
-            && (parts.get(at + 1) == Some(&"worktrees") && at + 2 < parts.len()
-                || parts.get(at + 1) == Some(&"modules")
-                    && parts.get(at + 2).is_some_and(|module| !module.is_empty())
-                    && parts.get(at + 3) == Some(&"worktrees")
-                    && at + 4 < parts.len())
-    })
+    let parts = gitdir
+        .trim_end_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .collect::<Vec<_>>();
+    let ends_at_an_entry = parts.len() >= 2 && parts[parts.len() - 2] == "worktrees";
+    ends_at_an_entry
+        && (0..parts.len()).any(|at| {
+            parts[at] == ".git"
+                && (parts.get(at + 1) == Some(&"worktrees") && at + 2 < parts.len()
+                    || parts.get(at + 1) == Some(&"modules")
+                        && parts.get(at + 2).is_some_and(|module| !module.is_empty())
+                        && parts.get(at + 3) == Some(&"worktrees")
+                        && at + 4 < parts.len())
+        })
 }
 
 fn default_ignore_dirs() -> Vec<String> {
