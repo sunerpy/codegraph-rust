@@ -617,3 +617,36 @@ fn a_run_of_asterisks_reads_as_git_reads_it() {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// Upstream #848 and #945: a linked worktree nested in the project, its
+/// `.git` a file naming a gitdir under `.git/worktrees/` or a submodule's
+/// `.git/modules/<module>/worktrees/`, is pruned by the scan and the watcher
+/// alike; a submodule's checkout and an embedded clone are kept.
+#[test]
+fn a_nested_linked_worktree_is_pruned_by_the_scan_and_the_watcher() {
+    let root = project("nested-worktree");
+    let kept = ["src/a.ts", "common/lib.ts", "vendored/lib.ts"];
+    let dropped = ["wt/src/a.ts", ".worktrees/common-feature/lib.ts"];
+    touch_all(&root, &kept);
+    touch_all(&root, &dropped);
+    write(
+        &root,
+        "wt/.git",
+        &format!("gitdir: {}/.git/worktrees/wt\n", root.display()),
+    );
+    write(
+        &root,
+        ".worktrees/common-feature/.git",
+        &format!(
+            "gitdir: {}/.git/modules/common/worktrees/common-feature\n",
+            root.display()
+        ),
+    );
+    write(&root, "common/.git", "gitdir: ../.git/modules/common\n");
+    fs::create_dir_all(root.join("vendored/.git")).unwrap();
+    assert_scope(&root, &ExtractOptions::default(), &kept, &dropped);
+    let watch = policy(&root, &ExtractOptions::default());
+    assert!(!watch.should_watch_dir("wt"), "the worktree is not watched");
+    assert!(!watch.should_watch_dir("wt/src"), "nor below it");
+    let _ = fs::remove_dir_all(&root);
+}

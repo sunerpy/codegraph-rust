@@ -3074,6 +3074,8 @@ matrix! {
     c_cmake_build_tree_stays_out,
     c_header_gains_cpp_declaration_syntax,
     typescript_gitignore_globstar_of_three_asterisks_arrives,
+    typescript_nested_worktree_arrives,
+    typescript_nested_worktree_leaves,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

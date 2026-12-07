@@ -31345,3 +31345,47 @@ pub fn typescript_gitignore_globstar_of_three_asterisks_arrives() -> Case {
         .edge_before("function run", "calls", "function z @stars/z.ts")
         .unindexed_after("stars/z.ts")
 }
+
+const WORKTREE_APP: &str = "import { feature } from './feature';\n\nexport function run(): number {\n  return feature();\n}\n";
+const WORKTREE_FEATURE: &str = "export function feature(): number {\n  return 1;\n}\n";
+const WORKTREE_POINTER: &str = "gitdir: ../.git/worktrees/wt\n";
+
+/// Upstream #848: a linked worktree added inside the project after it was
+/// indexed is a second copy of the tree; a sync leaves it out, as a fresh
+/// index does.
+pub fn typescript_nested_worktree_arrives() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::TypeScript])
+        .file("src/app.ts", WORKTREE_APP)
+        .file("src/feature.ts", WORKTREE_FEATURE)
+        .write("wt/.git", WORKTREE_POINTER)
+        .write("wt/src/app.ts", WORKTREE_APP)
+        .write("wt/src/feature.ts", WORKTREE_FEATURE)
+        .edge_throughout(
+            "function run @src/app.ts",
+            "calls",
+            "function feature @src/feature.ts",
+        )
+        .unindexed_after("wt/src/app.ts")
+        .unindexed_after("wt/src/feature.ts")
+}
+
+/// Upstream #848: a nested linked worktree removed after the index was
+/// built leaves nothing of it behind.
+pub fn typescript_nested_worktree_leaves() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::TypeScript])
+        .file("src/app.ts", WORKTREE_APP)
+        .file("src/feature.ts", WORKTREE_FEATURE)
+        .file("wt/.git", WORKTREE_POINTER)
+        .file("wt/src/app.ts", WORKTREE_APP)
+        .file("wt/src/feature.ts", WORKTREE_FEATURE)
+        .remove("wt/src/feature.ts")
+        .remove("wt/src/app.ts")
+        .remove("wt/.git")
+        .edge_throughout(
+            "function run @src/app.ts",
+            "calls",
+            "function feature @src/feature.ts",
+        )
+        .unindexed_before("wt/src/app.ts")
+        .unindexed_before("wt/src/feature.ts")
+}

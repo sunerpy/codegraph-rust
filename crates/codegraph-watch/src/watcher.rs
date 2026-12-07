@@ -5727,6 +5727,75 @@ mod tests {
         );
     }
 
+    /// Upstream #848: a linked worktree nested in the project is no part of
+    /// it, so the watcher watches nothing below it and an edit there reaches
+    /// no sync, while one beside it does.
+    #[test]
+    fn an_edit_in_a_nested_linked_worktree_reaches_no_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-nested-worktree");
+        fs::create_dir_all(dir.path().join("wt/src")).unwrap();
+        fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.ts"), "export const a = 1;\n").unwrap();
+
+        let synced = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let recorder = Arc::clone(&synced);
+        let sync_fn: SyncFn = Arc::new(move |paths| {
+            recorder.lock().unwrap().push(paths.clone());
+            Ok(SyncOutcome {
+                files_checked: paths.len(),
+                ..Default::default()
+            })
+        });
+        let watcher = ProjectWatcher::start(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                sync_fn: Some(sync_fn),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 2;\n").unwrap();
+        fs::write(dir.path().join("wt/src/b.ts"), "export const b = 2;\n").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("src/a.ts"), "export const a = 2;\n").unwrap();
+        let mut seen = false;
+        for _ in 0..60 {
+            if synced
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "src/a.ts"))
+            {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            seen,
+            "the edit beside the worktree reaches a sync: {synced:?}"
+        );
+        assert!(
+            !synced
+                .iter()
+                .any(|paths| paths.iter().any(|p| p.starts_with("wt/"))),
+            "no edit in the worktree reaches a sync: {synced:?}"
+        );
+    }
+
     /// OD-B17: the default `addons` is skipped only beside a `project.godot`,
     /// so once a Godot project's `project.godot` goes, the `addons/` beside
     /// it is first-party code: the watcher walks it, hands its files to the
