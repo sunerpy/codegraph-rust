@@ -765,6 +765,50 @@ fn a_javascript_value_of_a_known_class_walks_only_that_class() {
     );
 }
 
+/// A JavaScript value whose class a JSX module declares (`w`, a `new
+/// Widget()` of `./a`, which is `a.jsx`) walks no other class of the name
+/// when that class's bases lack the method: the project's one JavaScript
+/// `Widget` (`b.js`'s, extending `Zeta`) never answers `w.render()`,
+/// although it is the only class of the name in the call's language, and
+/// the call keeps the import of `w`.
+#[test]
+fn a_javascript_value_of_a_jsx_class_walks_no_javascript_namesake() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file(
+            "src/alpha.js",
+            "export class Alpha {\n  draw() {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/zeta.js",
+            "export class Zeta {\n  render() {\n    return 2;\n  }\n}\n",
+        )
+        .file(
+            "src/a.jsx",
+            "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n",
+        )
+        .file(
+            "src/b.js",
+            "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n",
+        )
+        .file(
+            "src/m.js",
+            "import { Widget } from './a';\nexport const w = new Widget();\n",
+        )
+        .file(
+            "src/c.js",
+            "import { w } from './m';\nexport function go() {\n  w.render();\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "src/c.js", "go"),
+        ["src/m.js:w"],
+        "{}",
+        graph.report()
+    );
+}
+
 /// A JavaScript value's class is walked only when the file naming it can
 /// see that class: a `Widget` the file imports from a package, or from a
 /// module whose `Widget` is a function, or declares itself as a function,
