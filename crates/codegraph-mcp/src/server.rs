@@ -1700,6 +1700,40 @@ mod tests {
         );
     }
 
+    /// How long a call whose live synchronization could not be prepared may
+    /// take when its services fail at once: checking the index does not wait
+    /// for a process writing it.
+    const LIVE_SYNC_CHECK_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+    #[test]
+    fn tools_call_whose_live_sync_fails_while_a_writer_holds_its_index_keeps_the_live_sync_error_at_once()
+     {
+        let project = real_indexed_project("live-sync-writer");
+        let paths = codegraph_core::IndexPaths::resolve(project.path(), None).unwrap();
+        // Another handle holds the index's lease exclusively, as a process
+        // writing the index does.
+        let _writer = codegraph_store::IndexLease::acquire_exclusive_existing(
+            &paths,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            || false,
+        )
+        .expect("the writer's lease");
+        let started = std::time::Instant::now();
+        let text = live_sync_failure_text(project.path());
+        let elapsed = started.elapsed();
+        assert!(
+            text.ends_with(&format!(
+                "Failed to prepare live synchronization for {}: the daemon did not come up",
+                project.path().display()
+            )),
+            "the live-sync failure as before, after {elapsed:?}, got: {text}"
+        );
+        assert!(
+            elapsed < LIVE_SYNC_CHECK_WITHIN,
+            "the check of the index waits for no writer: the call took {elapsed:?}"
+        );
+    }
+
     /// A real indexed project (the golden mini database and the fixture's
     /// sources), so the engine opens.
     fn real_indexed_project(tag: &str) -> TempProject {

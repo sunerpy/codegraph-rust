@@ -1891,7 +1891,17 @@ mod handler_tests {
     }
 
     async fn call_text(handler: CodeGraphHandler, project: &Path) -> (Option<bool>, String) {
+        let (is_error, text, _) = timed_call_text(handler, project).await;
+        (is_error, text)
+    }
+
+    /// [`call_text`], with how long the `tools/call` itself took.
+    async fn timed_call_text(
+        handler: CodeGraphHandler,
+        project: &Path,
+    ) -> (Option<bool>, String, Duration) {
         let (client, task) = connect(handler).await;
+        let started = std::time::Instant::now();
         let result = client
             .call_tool(call_params(
                 "codegraph_search",
@@ -1899,6 +1909,7 @@ mod handler_tests {
             ))
             .await
             .expect("an isError result, not a transport error");
+        let elapsed = started.elapsed();
         let text: String = result
             .content
             .iter()
@@ -1906,7 +1917,7 @@ mod handler_tests {
             .collect();
         let _ = client.cancel().await;
         let _ = task.await;
-        (result.is_error, text)
+        (result.is_error, text, elapsed)
     }
 
     #[test]
@@ -1943,6 +1954,43 @@ mod handler_tests {
                     project.path.display()
                 )),
                 "the live-sync failure as before, got: {text}"
+            );
+        });
+    }
+
+    /// How long a call whose live synchronization could not be prepared may
+    /// take when its services fail at once: checking the index does not wait
+    /// for a process writing it.
+    const LIVE_SYNC_CHECK_WITHIN: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_project_whose_live_sync_fails_while_a_writer_holds_its_index_keeps_the_live_sync_error_at_once()
+     {
+        rt().block_on(async {
+            let project = real_indexed_project("live-sync-writer");
+            let paths = codegraph_core::IndexPaths::resolve(&project.path, None).unwrap();
+            // Another handle holds the index's lease exclusively, as a
+            // process writing the index does.
+            let _writer = codegraph_store::IndexLease::acquire_exclusive_existing(
+                &paths,
+                std::time::Instant::now() + Duration::from_secs(5),
+                || false,
+            )
+            .expect("the writer's lease");
+            let handler =
+                CodeGraphHandler::new_with_project_services(None, Some(failing_project_services()));
+            let (is_error, text, elapsed) = timed_call_text(handler, &project.path).await;
+            assert_eq!(is_error, Some(true), "{text}");
+            assert!(
+                text.ends_with(&format!(
+                    "Failed to prepare live synchronization for {}: the daemon did not come up",
+                    project.path.display()
+                )),
+                "the live-sync failure as before, after {elapsed:?}, got: {text}"
+            );
+            assert!(
+                elapsed < LIVE_SYNC_CHECK_WITHIN,
+                "the check of the index waits for no writer: the call took {elapsed:?}"
             );
         });
     }
