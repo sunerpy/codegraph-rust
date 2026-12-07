@@ -3023,6 +3023,9 @@ matrix! {
     cfml_function_with_a_numeric_attribute_body_edit,
     erlang_local_call_body_edit,
     php_cast_and_clone_body_edit,
+    tsx_same_folder_namesake_added,
+    tsx_own_declaration_removed,
+    vue_sibling_folder_component_added,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

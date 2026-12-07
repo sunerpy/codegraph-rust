@@ -2337,4 +2337,79 @@ mod tests {
             assert_eq!(export_forwards(text), (vec![], vec![]), "{text:?}");
         }
     }
+
+    /// What `name`'s tag in `from` renders, over `nodes` listed in that
+    /// order (the order a name lookup gives them in).
+    fn tag_target(name: &str, from: &str, nodes: &[Node]) -> Option<String> {
+        let ctx = nodes.iter().cloned().fold(Ctx::default(), Ctx::node);
+        ReactResolver
+            .resolve(
+                &a_ref(name, EdgeKind::References, from, Language::Tsx),
+                &ctx,
+            )
+            .map(|resolved| resolved.target_node_id)
+    }
+
+    /// A function `name` declared at the top of `file`, at `line`.
+    fn top_function(name: &str, file: &str, line: i64) -> Node {
+        placed(NodeKind::Function, name, file, (line, line), (0, 0))
+    }
+
+    /// Two definitions in one tier, the referencing file's folder (or one
+    /// below it) or the component folders, resolve none, whichever the
+    /// lookup lists first.
+    #[test]
+    fn several_definitions_in_one_tier_resolve_none_in_either_order() {
+        let near = vec![
+            top_function("Widget", "src/ui/Widget.tsx", 1),
+            top_function("Widget", "src/ui/forms/Widget.tsx", 1),
+        ];
+        let preferred = vec![
+            top_function("Badge", "src/components/a/Badge.tsx", 1),
+            top_function("Badge", "src/pages/b/Badge.tsx", 1),
+        ];
+        for (name, nodes) in [("Widget", near), ("Badge", preferred)] {
+            let reversed: Vec<Node> = nodes.iter().rev().cloned().collect();
+            assert_eq!(tag_target(name, "src/ui/Card.tsx", &nodes), None, "{name}");
+            assert_eq!(
+                tag_target(name, "src/ui/Card.tsx", &reversed),
+                None,
+                "{name}, reversed"
+            );
+        }
+    }
+
+    /// A tag renders the component its own file declares over a namesake in
+    /// its folder, whichever the lookup lists first.
+    #[test]
+    fn the_files_own_component_wins_in_either_order() {
+        let own = top_function("Pill", "src/ui/Toolbar.tsx", 1);
+        let beside = top_function("Pill", "src/ui/Pill.tsx", 1);
+        for nodes in [[own.clone(), beside.clone()], [beside.clone(), own.clone()]] {
+            assert_eq!(
+                tag_target("Pill", "src/ui/Toolbar.tsx", &nodes),
+                Some(own.id.clone())
+            );
+        }
+    }
+
+    /// A name the file declares only as something no component is (a type
+    /// alias) resolves to no component elsewhere, even the one beside it.
+    #[test]
+    fn a_name_the_file_declares_as_no_component_resolves_none() {
+        let alias = placed(
+            NodeKind::TypeAlias,
+            "Option",
+            "src/ui/Select.tsx",
+            (1, 1),
+            (0, 30),
+        );
+        let beside = top_function("Option", "src/ui/Option.tsx", 1);
+        for nodes in [
+            [alias.clone(), beside.clone()],
+            [beside.clone(), alias.clone()],
+        ] {
+            assert_eq!(tag_target("Option", "src/ui/Select.tsx", &nodes), None);
+        }
+    }
 }

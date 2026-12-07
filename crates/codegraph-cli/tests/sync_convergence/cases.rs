@@ -31015,3 +31015,103 @@ pub fn php_cast_and_clone_body_edit() -> Case {
         .edge_throughout("method Store::run", "calls", "method Store::count")
         .edge_throughout("method Store::run", "calls", "method Store::make")
 }
+
+/// A component of the name a tsx file declares itself appears in its folder,
+/// sorting first: the file's tags keep rendering its own declaration, the
+/// one in its own body (`<Pill />` inside `Pill`, which name matching cannot
+/// tell from the namesake) too (X16).
+pub fn tsx_same_folder_namesake_added() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Tsx])
+        .file(
+            "src/ui/Toolbar.tsx",
+            "function Pill({ items }) {\n  return <span>{items.map((item) => <Pill items={item.items} />)}</span>;\n}\n\nexport function Toolbar() {\n  return <div><Pill items={[]} /></div>;\n}\n",
+        )
+        .edge_before(
+            "function Toolbar",
+            "references",
+            "function Pill @src/ui/Toolbar.tsx",
+        )
+        .write(
+            "src/ui/Pill.tsx",
+            "export function Pill() {\n  return <span>decoy</span>;\n}\n",
+        )
+        .edge_after(
+            "function Toolbar",
+            "references",
+            "function Pill @src/ui/Toolbar.tsx",
+        )
+        .no_edge_after(
+            "function Toolbar",
+            "references",
+            "function Pill @src/ui/Pill.tsx",
+        )
+        .no_edge_after(
+            "function Pill @src/ui/Toolbar.tsx",
+            "references",
+            "function Pill @src/ui/Pill.tsx",
+        )
+}
+
+/// A tsx file drops its own declaration of a name its tag renders: the tag
+/// then takes the one component of the name in its folder.
+pub fn tsx_own_declaration_removed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Tsx])
+        .file(
+            "src/ui/Toolbar.tsx",
+            "function Pill() {\n  return <span>local</span>;\n}\n\nexport function Toolbar() {\n  return <div><Pill /></div>;\n}\n",
+        )
+        .file(
+            "src/ui/Pill.tsx",
+            "export function Pill() {\n  return <span>beside</span>;\n}\n",
+        )
+        .edge_before(
+            "function Toolbar",
+            "references",
+            "function Pill @src/ui/Toolbar.tsx",
+        )
+        .write(
+            "src/ui/Toolbar.tsx",
+            "export function Toolbar() {\n  return <div><Pill /></div>;\n}\n",
+        )
+        .edge_after(
+            "function Toolbar",
+            "references",
+            "function Pill @src/ui/Pill.tsx",
+        )
+}
+
+/// A `Widget.vue` appears in `src/ui-kit/`, a sibling folder whose name only
+/// starts with `src/ui`: `src/ui/`'s reference keeps its folder's component.
+pub fn vue_sibling_folder_component_added() -> Case {
+    Case::new(
+        Change::AddCompetitor,
+        &[Language::Vue, Language::TypeScript],
+    )
+    .file(
+        "src/ui/mount.ts",
+        "export function mount() {\n  return Widget({});\n}\n",
+    )
+    .file(
+        "src/ui/Widget.vue",
+        "<template><span>ui</span></template>\n",
+    )
+    .edge_before(
+        "function mount",
+        "calls",
+        "component src/ui/Widget.vue::Widget",
+    )
+    .write(
+        "src/ui-kit/Widget.vue",
+        "<template><span>kit</span></template>\n",
+    )
+    .edge_after(
+        "function mount",
+        "calls",
+        "component src/ui/Widget.vue::Widget",
+    )
+    .no_edge_after(
+        "function mount",
+        "calls",
+        "component src/ui-kit/Widget.vue::Widget",
+    )
+}

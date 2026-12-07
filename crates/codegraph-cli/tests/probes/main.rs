@@ -11,6 +11,7 @@
 mod exact_name_confidence;
 mod grammar_upgrades;
 mod js_workspaces;
+mod jsx_components;
 mod self_loops;
 mod sfc_elements;
 mod support;
