@@ -7954,6 +7954,23 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
     }
 
+    /// The name a supertype clause's `target` is referenced by (upstream
+    /// `supertypeName`, `8f8f04b7`): in TypeScript a `generic_type`
+    /// (`Store<string>`, `ns.Other<number>`) by its first named child that is
+    /// not its `type_arguments`, since the index holds `Store`, never
+    /// `Store<string>`; any other type by its own text.
+    fn supertype_name(&self, target: SyntaxNode<'tree>) -> String {
+        if matches!(self.spec.language(), Language::TypeScript | Language::Tsx)
+            && target.kind() == "generic_type"
+            && let Some(name) = target
+                .named_children(&mut target.walk())
+                .find(|child| child.kind() != "type_arguments")
+        {
+            return node_text(name, self.source);
+        }
+        node_text(target, self.source)
+    }
+
     fn extract_inheritance(&mut self, node: SyntaxNode<'tree>, class_id: &str) {
         // G5 (upstream `61153f96`) — Objective-C `@interface Sub : Base <P, Q>`
         // extends its superclass and implements each adopted protocol.
@@ -8041,12 +8058,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 // Java's `implements A, B` is a `type_list`, read type by type.
                 let list = type_list(child).unwrap_or(child);
                 for iface in list.named_children(&mut list.walk()) {
-                    self.push_ref(
-                        class_id,
-                        &node_text(iface, self.source),
-                        EdgeKind::Implements,
-                        iface,
-                    );
+                    let name = self.supertype_name(iface);
+                    self.push_ref(class_id, &name, EdgeKind::Implements, iface);
                 }
             }
             // tree-sitter.ts:3445-3465 — Kotlin `class Foo : Bar(), Baz`:
