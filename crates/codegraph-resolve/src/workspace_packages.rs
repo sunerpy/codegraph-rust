@@ -4437,4 +4437,59 @@ mod tests {
         );
         assert!(read.truncated, "the load says it stopped");
     }
+
+    /// A name whose `main` read the budget refused moves the member map's
+    /// digest: its folder is still a module, which it is not once no
+    /// manifest names it, so the load that refused `data4` and the load of
+    /// the same tree without the `data4` dependency give two fingerprints,
+    /// though they find the same members and entries.
+    #[test]
+    fn a_refused_ohpm_name_moves_the_member_maps_fingerprint() {
+        let root = refused_ohpm_main_project("ohpm-main-refused-fingerprint", &[]);
+        let refused = load_workspace_packages(&root.to_string_lossy()).expect("the members");
+        write(
+            &root,
+            "feature/goods/oh-package.json5",
+            "{ \"name\": \"goods\", \"dependencies\": { \"data1\": \"file:../../core/data1\", \
+             \"data2\": \"file:../../core/data2\", \"data3\": \"file:../../core/data3\" } }",
+        );
+        let undeclared = load_workspace_packages(&root.to_string_lossy()).expect("the members");
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(refused.by_name, undeclared.by_name, "the same members");
+        assert_eq!(
+            refused.entry_by_name, undeclared.entry_by_name,
+            "the same entries"
+        );
+        assert_ne!(refused.fingerprint(), undeclared.fingerprint());
+    }
+
+    /// The longest name an import starts with decides it, a refused one
+    /// too: `kit/four`, whose folder's `main` read the budget refused, is
+    /// not read as the path `four` in the folder of the member `kit`, whose
+    /// small manifest fits in the steps left, and neither is a path below
+    /// it.
+    #[test]
+    fn a_refused_ohpm_name_is_no_path_into_a_shorter_members_folder() {
+        let root = refused_ohpm_main_project(
+            "ohpm-main-refused-nested",
+            &[("kit", "core/kit"), ("kit/four", "core/data4")],
+        );
+        write(
+            &root,
+            "core/kit/oh-package.json5",
+            "{ \"name\": \"kit\", \"main\": \"Index.ets\" }",
+        );
+        let read = read_workspace(&root.to_string_lossy());
+        std::fs::remove_dir_all(&root).ok();
+        let ws = read.packages.expect("the ohpm members");
+        assert_eq!(ws.by_name.get("kit"), Some(&"core/kit".to_string()));
+        assert_eq!(
+            resolve_workspace_import("kit/src/util", &ws),
+            Some("core/kit/src/util".to_string())
+        );
+        for import in ["kit/four", "kit/four/src/entry"] {
+            assert_eq!(resolve_workspace_import(import, &ws), None, "{import}");
+        }
+        assert!(read.truncated, "the load says it stopped");
+    }
 }
