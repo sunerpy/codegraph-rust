@@ -908,7 +908,7 @@ fn relink(
     on_degraded: &Option<NoticeCallback>,
     on_sync_error: &Option<NoticeCallback>,
     #[cfg(test)] watch_calls: Option<&WatchCallFn>,
-    #[cfg(test)] unwatch_fault: Option<&WatchFaultFn>,
+    #[cfg(test)] (watch_fault, unwatch_fault): (Option<&WatchFaultFn>, Option<&WatchFaultFn>),
 ) -> Option<(Vec<(String, PathBuf)>, bool)> {
     let registration = watch_registration(platform_watch_backend());
     let (new_supplemental, truncated) = match registration {
@@ -980,7 +980,15 @@ fn relink(
             WatchRegistration::SingleRootRecursive => RecursiveMode::Recursive,
             WatchRegistration::PerDirNonRecursive => RecursiveMode::NonRecursive,
         };
-        if let Err(err) = watch_retrying(&mut retries, || watcher.watch(project_root, root_mode)) {
+        let rewatched = watch_retrying(&mut retries, || {
+            // A test may refuse the watch in place of the backend.
+            #[cfg(test)]
+            if let Some(err) = watch_fault.and_then(|fault| fault(project_root)) {
+                return Err(err);
+            }
+            watcher.watch(project_root, root_mode)
+        });
+        if let Err(err) = rewatched {
             if stream_failed_to_start(&err) {
                 disable_for_a_stream_that_never_started(&err, degraded, on_degraded);
                 return None;
@@ -993,7 +1001,15 @@ fn relink(
     }
     for dir in watch {
         let path = project_root.join(dir);
-        if let Err(err) = watch_retrying(&mut retries, || watcher.watch(&path, mode)) {
+        let registered = watch_retrying(&mut retries, || {
+            // A test may refuse the watch in place of the backend.
+            #[cfg(test)]
+            if let Some(err) = watch_fault.and_then(|fault| fault(&path)) {
+                return Err(err);
+            }
+            watcher.watch(&path, mode)
+        });
+        if let Err(err) = registered {
             if stream_failed_to_start(&err) {
                 disable_for_a_stream_that_never_started(&err, degraded, on_degraded);
                 return None;
@@ -1227,9 +1243,9 @@ pub struct WatchOptions {
     /// [`QUICK_SYNC_QUIET`]; `None` makes every burst wait the whole debounce,
     /// for tests that hold their events pending.
     quick_window: Option<Duration>,
-    /// Tests: refuses a start target's watch with the error it returns, in
-    /// place of the backend, so a refused root or link watch needs no spent
-    /// OS limit.
+    /// Tests: refuses a start target's or a relink's watch with the error it
+    /// returns, in place of the backend, so a refused root or link watch
+    /// needs no spent OS limit.
     #[cfg(test)]
     watch_fault: Option<WatchFaultFn>,
     /// Tests: told of what each relink and each re-watch after drift
@@ -1695,6 +1711,8 @@ impl ProjectWatcher {
         #[cfg(test)]
         let watch_calls = options.watch_calls.clone();
         #[cfg(test)]
+        let watch_fault = options.watch_fault.clone();
+        #[cfg(test)]
         let unwatch_fault = options.unwatch_fault.clone();
         let thread = thread::spawn(move || {
             event_loop(EventLoopCtx {
@@ -1724,6 +1742,8 @@ impl ProjectWatcher {
                 quick_window,
                 #[cfg(test)]
                 watch_calls,
+                #[cfg(test)]
+                watch_fault,
                 #[cfg(test)]
                 unwatch_fault,
             });
@@ -2176,6 +2196,9 @@ struct EventLoopCtx {
     /// [`WatchOptions::watch_calls`].
     #[cfg(test)]
     watch_calls: Option<WatchCallFn>,
+    /// [`WatchOptions::watch_fault`].
+    #[cfg(test)]
+    watch_fault: Option<WatchFaultFn>,
     /// [`WatchOptions::unwatch_fault`].
     #[cfg(test)]
     unwatch_fault: Option<WatchFaultFn>,
@@ -2209,6 +2232,8 @@ fn event_loop(ctx: EventLoopCtx) {
         quick_window,
         #[cfg(test)]
         watch_calls,
+        #[cfg(test)]
+        watch_fault,
         #[cfg(test)]
         unwatch_fault,
     } = ctx;
@@ -2612,7 +2637,7 @@ fn event_loop(ctx: EventLoopCtx) {
                             #[cfg(test)]
                             watch_calls.as_ref(),
                             #[cfg(test)]
-                            unwatch_fault.as_ref(),
+                            (watch_fault.as_ref(), unwatch_fault.as_ref()),
                         ) else {
                             break;
                         };
@@ -8846,7 +8871,9 @@ mod tests {
 
     /// A watch whose stream never starts leaves the watcher without events,
     /// so it reports DISABLED, as when it runs out of file descriptors,
-    /// rather than healthy.
+    /// rather than healthy. Here the stream stops at the first watch after
+    /// the root's and no later watch of the start starts it again; together
+    /// they spend one budget of retries.
     #[test]
     fn a_watch_stream_that_never_starts_is_not_healthy() {
         let _env = crate::test_env::env_guard();
@@ -8857,9 +8884,15 @@ mod tests {
         if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
             return;
         }
-        let refused_link = w729_root(dir.path()).join("ext");
+        let root = w729_root(dir.path());
+        let asked: Asked = Arc::default();
+        let sink = Arc::clone(&asked);
         let (started, _, notices) = refusing_watcher(dir.path(), move |target| {
-            (target == refused_link.as_path()).then(stream_start_failed)
+            if target == root.as_path() {
+                return None;
+            }
+            sink.lock().unwrap().push(target.to_path_buf());
+            Some(stream_start_failed())
         });
         let watcher = started
             .expect("a link watch whose stream never starts does not fail the start")
@@ -8877,6 +8910,11 @@ mod tests {
                 notices.lock().unwrap()
             ),
         }
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            asked_with_one_budget(&asked),
+            "the start's watches spend one budget of retries: {asked:?}"
+        );
     }
 
     /// FSEvents restarts its one stream on an unwatch as on a watch. A
@@ -8933,6 +8971,228 @@ mod tests {
             "an unwatch that found the stream stopped watches the root again: {calls:?}"
         );
         assert_eq!(health, WatchHealth::Healthy, "calls {calls:?}");
+    }
+
+    /// Every target a start or a relink asked the backend to watch, once per
+    /// ask, retries included.
+    type Asked = Arc<Mutex<Vec<PathBuf>>>;
+
+    /// Whether the asks spent one budget of retries: each target asked once,
+    /// and the retries on top, however many of the targets failed.
+    fn asked_with_one_budget(asked: &[PathBuf]) -> bool {
+        let targets = asked.iter().collect::<BTreeSet<_>>();
+        asked.len() == targets.len() + STREAM_START_RETRIES as usize
+    }
+
+    /// How often `target` was asked, and whether `later` was asked after the
+    /// last of those asks.
+    fn asks_then_later(asked: &[PathBuf], target: &Path, later: &Path) -> (usize, bool) {
+        let asks = asked.iter().filter(|ask| ask.as_path() == target).count();
+        let last = asked.iter().rposition(|ask| ask.as_path() == target);
+        let after = asked.iter().rposition(|ask| ask.as_path() == later);
+        (
+            asks,
+            matches!((last, after), (Some(last), Some(after)) if after > last),
+        )
+    }
+
+    /// Wait up to twenty seconds for `condition`: a relink that spends its
+    /// retries sleeps for one and a half seconds before it goes on.
+    fn wait_long_until(mut condition: impl FnMut() -> bool) -> bool {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        condition()
+    }
+
+    /// FSEvents builds its one stream again, with every registered path, at
+    /// each watch that changes the paths. A followed link's watch whose
+    /// stream still did not start after the retries leaves no path without
+    /// events once a later watch of the same start starts the stream: the
+    /// start is healthy.
+    #[test]
+    fn symlink_watch_stream_a_later_watch_starts_leaves_the_start_healthy() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-link-stream-later");
+        let first = LinkTarget::new("link-stream-later-first");
+        let second = LinkTarget::new("link-stream-later-second");
+        fs::write(first.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::write(second.0.join("y.ts"), "export const y = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        if !symlink_at(&first.0, &dir.path().join("ext"), true)
+            || !symlink_at(&second.0, &dir.path().join("lib"), true)
+        {
+            return;
+        }
+        let root = w729_root(dir.path());
+        let refused = root.join("ext");
+        let asked: Asked = Arc::default();
+        let sink = Arc::clone(&asked);
+        let refused_link = refused.clone();
+        let (started, _, notices) = refusing_watcher(dir.path(), move |target| {
+            sink.lock().unwrap().push(target.to_path_buf());
+            (target == refused_link.as_path()).then(stream_start_failed)
+        });
+        let watcher = started
+            .expect("a link watch whose stream did not start does not fail the start")
+            .expect("watching is on for this project");
+        let health = watcher.health();
+        watcher.stop();
+        let asked = asked.lock().unwrap().clone();
+        let (asks, later) = asks_then_later(&asked, &refused, &root.join("lib"));
+        assert_eq!(
+            asks,
+            1 + STREAM_START_RETRIES as usize,
+            "the refused link's watch spends the retries: {asked:?}"
+        );
+        assert!(
+            later,
+            "the other link's watch comes after the refused one's: {asked:?}"
+        );
+        assert_eq!(
+            health,
+            WatchHealth::Healthy,
+            "a later watch started the stream again; notices {:?}",
+            notices.lock().unwrap()
+        );
+    }
+
+    /// A start's or a relink's fault that refuses nothing until `armed`, then
+    /// records each target it is asked for and refuses those `refuse` picks
+    /// with [`stream_start_failed`].
+    fn armed_stream_fault(
+        armed: &Arc<AtomicBool>,
+        asked: &Asked,
+        refuse: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> WatchFaultFn {
+        let armed = Arc::clone(armed);
+        let sink = Arc::clone(asked);
+        Arc::new(move |target| {
+            if !armed.load(AtomicOrdering::SeqCst) {
+                return None;
+            }
+            sink.lock().unwrap().push(target.to_path_buf());
+            refuse(target).then(stream_start_failed)
+        })
+    }
+
+    /// A relink's watch whose stream still did not start after the retries
+    /// leaves no path without events once a later watch of the same relink
+    /// starts the stream again: the watcher stays healthy and its loop goes
+    /// on, running the relink's full sync and syncing a later edit.
+    #[test]
+    fn symlink_relink_whose_stream_a_later_watch_starts_keeps_watching() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-relink-stream-later");
+        let first = LinkTarget::new("relink-later-first");
+        let second = LinkTarget::new("relink-later-second");
+        fs::write(first.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::write(second.0.join("y.ts"), "export const y = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        if !symlink_at(&first.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let root = w729_root(dir.path());
+        let refused = root.join("ext");
+        let armed = Arc::new(AtomicBool::new(false));
+        let asked: Asked = Arc::default();
+        let refused_link = refused.clone();
+        let (watcher, synced, full) = fenced_recording_watcher(
+            dir.path(),
+            WatchOptions {
+                watch_fault: Some(armed_stream_fault(&armed, &asked, move |target| {
+                    target == refused_link.as_path()
+                })),
+                ..WatchOptions::default()
+            },
+        );
+        armed.store(true, AtomicOrdering::SeqCst);
+        // A second followed link changes the links: the relink watches the
+        // first link again, refused, and then the second.
+        if !symlink_at(&second.0, &dir.path().join("lib"), true) {
+            watcher.stop();
+            return;
+        }
+        let relinked = wait_long_until(|| full.load(AtomicOrdering::SeqCst) > 0);
+        fs::write(dir.path().join("src/after.ts"), "export const after = 1;\n").unwrap();
+        let edit_synced = wait_long_until(|| saw_path(&synced, "src/after.ts"));
+        let health = watcher.health();
+        watcher.stop();
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            relinked,
+            "the relink goes on to its full sync; health {health:?}, asked {asked:?}"
+        );
+        let (asks, later) = asks_then_later(&asked, &refused, &root.join("lib"));
+        assert_eq!(
+            asks,
+            1 + STREAM_START_RETRIES as usize,
+            "the refused link's watch spends the retries: {asked:?}"
+        );
+        assert!(
+            later,
+            "the new link's watch comes after the refused one's: {asked:?}"
+        );
+        assert!(
+            edit_synced,
+            "the loop goes on and syncs a later edit: {:?}",
+            synced.lock().unwrap()
+        );
+        assert_eq!(health, WatchHealth::Healthy, "asked {asked:?}");
+    }
+
+    /// A relink none of whose watches starts the stream again leaves every
+    /// path without events: the watcher reports DISABLED and its loop stops.
+    /// The relink's watches together spend one budget of retries.
+    #[test]
+    fn symlink_relink_whose_stream_never_starts_disables_the_watcher() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-relink-stream-never");
+        let first = LinkTarget::new("relink-never-first");
+        let second = LinkTarget::new("relink-never-second");
+        fs::write(first.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::write(second.0.join("y.ts"), "export const y = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        if !symlink_at(&first.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let armed = Arc::new(AtomicBool::new(false));
+        let asked: Asked = Arc::default();
+        let (watcher, _, _) = fenced_recording_watcher(
+            dir.path(),
+            WatchOptions {
+                watch_fault: Some(armed_stream_fault(&armed, &asked, |_| true)),
+                ..WatchOptions::default()
+            },
+        );
+        armed.store(true, AtomicOrdering::SeqCst);
+        if !symlink_at(&second.0, &dir.path().join("lib"), true) {
+            watcher.stop();
+            return;
+        }
+        let stopped = wait_long_until(|| watcher.is_finished());
+        let health = watcher.health();
+        watcher.stop();
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            stopped,
+            "the loop stops; health {health:?}, asked {asked:?}"
+        );
+        match &health {
+            WatchHealth::Disabled { reason } => assert!(
+                reason.contains("Failed to start watching"),
+                "the reason says the stream did not start: {reason}"
+            ),
+            other => panic!("a relink whose stream never started reports DISABLED, got {other:?}"),
+        }
+        assert!(
+            asked_with_one_budget(&asked),
+            "the relink's watches spend one budget of retries: {asked:?}"
+        );
     }
 
     /// notify's Windows backend reports a failed read of directory changes and
