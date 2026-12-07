@@ -424,6 +424,8 @@ fn project_relative(relative: &str, path: &str) -> Option<String> {
 /// does not parse (KEEP-RUST: upstream's jsonc-parser recovers a partial
 /// value from a malformed file, this reads nothing).
 fn read_ohpm_manifest(path: &Path) -> Option<Value> {
+    #[cfg(test)]
+    tests::note_ohpm_read();
     note_read(WorkspaceInput::File(path.to_path_buf()));
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > codegraph_core::config::DEFAULT_MAX_FILE_SIZE {
@@ -1115,8 +1117,8 @@ mod tests {
     thread_local! {
         /// Folder listings, manifest reads, recorded inputs, compiled
         /// expressions, the places of a glob matched against a name, the
-        /// `**` a closure stepped over and the names a walk copied out of
-        /// its listings on this thread.
+        /// `**` a closure stepped over, the names a walk copied out of its
+        /// listings and the ohpm manifests read on this thread.
         static LISTINGS: Cell<usize> = const { Cell::new(0) };
         static MANIFESTS: Cell<usize> = const { Cell::new(0) };
         static RECORDED: Cell<usize> = const { Cell::new(0) };
@@ -1124,6 +1126,7 @@ mod tests {
         static PLACES: Cell<usize> = const { Cell::new(0) };
         static CLOSURE: Cell<usize> = const { Cell::new(0) };
         static COPIED: Cell<usize> = const { Cell::new(0) };
+        static OHPM_READS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The loader lists a folder.
@@ -1159,6 +1162,11 @@ mod tests {
     /// A walk copies `names` names out of a folder's listing.
     pub(super) fn note_names_copied(names: usize) {
         COPIED.with(|count| count.set(count.get() + names));
+    }
+
+    /// The loader reads an `oh-package.json5`.
+    pub(super) fn note_ohpm_read() {
+        OHPM_READS.with(|count| count.set(count.get() + 1));
     }
 
     /// What `run` returns, with how many folders it listed and how many
@@ -3186,5 +3194,41 @@ mod tests {
         );
         assert!(load.truncated, "the load says it stopped");
         assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// An ohpm member folder's manifest is read once a load, however many
+    /// names point at the folder: 1,000 `file:` dependencies on `core` read
+    /// its manifest twice (as the walk finds it, then for its `main`), not
+    /// 1,001 times, and every name resolves to the entry it names.
+    #[test]
+    fn an_ohpm_member_folders_manifest_is_read_once_a_load() {
+        let root = temp_dir("ohpm-shared-member");
+        let dependencies: Vec<String> = (0..1_000)
+            .map(|index| format!("\"d{index}\": \"file:./core\""))
+            .collect();
+        write(
+            &root,
+            "oh-package.json5",
+            &format!("{{ \"dependencies\": {{ {} }} }}", dependencies.join(", ")),
+        );
+        write(
+            &root,
+            "core/oh-package.json5",
+            "{ \"name\": \"core\", \"main\": \"Index.ets\" }",
+        );
+        OHPM_READS.with(|count| count.set(0));
+        let ws = load_workspace_packages(&root.to_string_lossy());
+        let reads = OHPM_READS.with(Cell::get);
+        std::fs::remove_dir_all(&root).ok();
+        let ws = ws.expect("the ohpm members");
+        assert_eq!(ws.by_name.len(), 1_000, "{:?}", ws.by_name.keys().take(3));
+        assert_eq!(
+            resolve_workspace_import("d999", &ws),
+            Some("core/Index.ets".to_string())
+        );
+        assert!(
+            reads <= 3,
+            "{reads} ohpm manifests read for 1,000 names on one folder"
+        );
     }
 }
