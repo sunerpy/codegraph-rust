@@ -54,7 +54,7 @@ const USER_DECIDES: &str =
     "Removing those files is the user's decision: do not run that command yourself.";
 
 /// A user's `config.toml` in the index directory.
-const USER_CONFIG: &str = "[indexing]\nexclude = [\"vendor/\"]\n";
+const USER_CONFIG: &str = "[app]\nname = \"mini\"\n\n[indexing]\nexclude = [\"vendor/\"]\n";
 /// A user's `codegraph.json` in the index directory.
 const USER_EXTENSIONS: &str = "{\"extensions\":{}}\n";
 
