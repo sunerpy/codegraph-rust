@@ -5796,6 +5796,191 @@ mod tests {
         );
     }
 
+    /// Starts a watcher on `root` whose sync records the paths it is handed,
+    /// with a wait for a path to reach one.
+    fn pointer_watcher(root: &Path) -> (ProjectWatcher, Arc<Mutex<Vec<Vec<String>>>>) {
+        let synced = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let recorder = Arc::clone(&synced);
+        let sync_fn: SyncFn = Arc::new(move |paths| {
+            recorder.lock().unwrap().push(paths.clone());
+            Ok(SyncOutcome {
+                files_checked: paths.len(),
+                ..Default::default()
+            })
+        });
+        let watcher = ProjectWatcher::start(
+            root,
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                sync_fn: Some(sync_fn),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        (watcher, synced)
+    }
+
+    /// Whether `file` reaches a sync `synced` records within three seconds.
+    fn pointer_reaches_sync(synced: &Mutex<Vec<Vec<String>>>, file: &str) -> bool {
+        for _ in 0..60 {
+            if synced
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == file))
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Upstream #848: when only the `.git` pointer of a nested linked
+    /// worktree goes, the folder is no worktree any more, though none of its
+    /// files changed: the pointer reaches the sync, which reclassifies the
+    /// folder's files, the watcher walks the folder's directories, and a file
+    /// written there later reaches a sync.
+    #[test]
+    fn a_nested_worktree_whose_pointer_goes_is_watched_again() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-worktree-pointer-goes");
+        fs::create_dir_all(dir.path().join("wt/src")).unwrap();
+        fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        fs::write(dir.path().join("wt/src/only.ts"), "export const o = 1;\n").unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::remove_file(dir.path().join("wt/.git")).unwrap();
+        let pointer_seen = pointer_reaches_sync(&synced, "wt/.git");
+        let walked = pointer_reaches_sync(&synced, "wt/src/only.ts");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("wt/src/later.ts"), "export const l = 1;\n").unwrap();
+        let later_seen = pointer_reaches_sync(&synced, "wt/src/later.ts");
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            pointer_seen,
+            "the removed pointer reaches a sync: {synced:?}"
+        );
+        assert!(walked, "the folder's files reach a sync: {synced:?}");
+        assert!(
+            later_seen,
+            "a file written there later reaches a sync: {synced:?}"
+        );
+    }
+
+    /// Upstream #848: a `.git` pointer naming a worktree written into a
+    /// watched folder makes it a linked worktree, though none of its files
+    /// changed: the pointer reaches the sync, which drops the folder's files,
+    /// and an edit there afterwards reaches none.
+    #[test]
+    fn a_pointer_written_into_a_watched_folder_reaches_a_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-worktree-pointer-arrives");
+        fs::create_dir_all(dir.path().join("wt/src")).unwrap();
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        let pointer_seen = pointer_reaches_sync(&synced, "wt/.git");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 2;\n").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("main.ts"), "export const m = 2;\n").unwrap();
+        let beside_seen = pointer_reaches_sync(&synced, "main.ts");
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            pointer_seen,
+            "the written pointer reaches a sync: {synced:?}"
+        );
+        assert!(beside_seen, "an edit beside it reaches a sync: {synced:?}");
+        assert!(
+            !synced
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "wt/src/a.ts")),
+            "no edit in the worktree reaches a sync: {synced:?}"
+        );
+    }
+
+    /// Upstream #848: a nested linked worktree that arrives whole, its
+    /// pointer in place, by itself or inside a folder that arrives, is
+    /// watched for its `.git` alone, so the pointer's going later reaches a
+    /// sync and the worktree's files with it; a `.git` directory made in a
+    /// watched folder, an embedded clone, hands nothing on.
+    #[test]
+    fn a_nested_worktree_that_arrives_whole_is_watched_for_its_pointer() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-worktree-arrives-whole");
+        let staging = dir.path().join(".codegraph-staging");
+        for worktree in ["wt", "group/inner"] {
+            fs::create_dir_all(staging.join(worktree).join("src")).unwrap();
+            fs::write(
+                staging.join(worktree).join(".git"),
+                format!(
+                    "gitdir: {}/.git/worktrees/{}\n",
+                    dir.path().display(),
+                    worktree.rsplit('/').next().unwrap()
+                ),
+            )
+            .unwrap();
+            fs::write(
+                staging.join(worktree).join("src/only.ts"),
+                "export const o = 1;\n",
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir.path().join("vendored")).unwrap();
+        fs::write(dir.path().join("vendored/lib.ts"), "export const v = 1;\n").unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::rename(staging.join("wt"), dir.path().join("wt")).unwrap();
+        fs::rename(staging.join("group"), dir.path().join("group")).unwrap();
+        fs::create_dir_all(dir.path().join("vendored/.git/objects")).unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 2;\n").unwrap();
+        let arrival_handled = pointer_reaches_sync(&synced, "main.ts");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::remove_file(dir.path().join("wt/.git")).unwrap();
+        fs::remove_file(dir.path().join("group/inner/.git")).unwrap();
+        let seen = [
+            "wt/.git",
+            "wt/src/only.ts",
+            "group/inner/.git",
+            "group/inner/src/only.ts",
+        ]
+        .map(|file| (file, pointer_reaches_sync(&synced, file)));
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            arrival_handled,
+            "the edit beside it reaches a sync: {synced:?}"
+        );
+        for (file, reached) in seen {
+            assert!(reached, "{file} reaches a sync: {synced:?}");
+        }
+        assert!(
+            !synced
+                .iter()
+                .any(|paths| paths.iter().any(|p| p.starts_with("vendored/"))),
+            "an embedded clone's `.git` hands nothing on: {synced:?}"
+        );
+    }
+
     /// OD-B17: the default `addons` is skipped only beside a `project.godot`,
     /// so once a Godot project's `project.godot` goes, the `addons/` beside
     /// it is first-party code: the watcher walks it, hands its files to the

@@ -108,8 +108,10 @@ pub enum Change {
     /// a Tauri config, an Angular workspace's `angular.json` or `nx.json`,
     /// a folder a workspace glob's walk lists),
     /// the root `.gitignore`, `.git/info/exclude`, the index root's
-    /// `config.toml` or `codegraph.json`, or a Shopify theme marker
-    /// (`layout/theme.liquid`, `config/settings_schema.json`).
+    /// `config.toml` or `codegraph.json`, a Shopify theme marker
+    /// (`layout/theme.liquid`, `config/settings_schema.json`), or a file
+    /// that moves a folder's unchanged files in or out of scope (a
+    /// `project.godot`, a nested `.git` pointer).
     ControlFile,
     /// A `.h` header changes from C to C++ content, or an `.inc` include
     /// between PHP and Pascal content.
@@ -3076,6 +3078,8 @@ matrix! {
     typescript_gitignore_globstar_of_three_asterisks_arrives,
     typescript_nested_worktree_arrives,
     typescript_nested_worktree_leaves,
+    typescript_nested_worktree_pointer_goes,
+    typescript_nested_worktree_pointer_arrives,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

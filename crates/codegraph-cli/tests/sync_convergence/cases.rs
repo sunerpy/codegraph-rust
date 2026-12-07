@@ -31389,3 +31389,52 @@ pub fn typescript_nested_worktree_leaves() -> Case {
         .unindexed_before("wt/src/app.ts")
         .unindexed_before("wt/src/feature.ts")
 }
+
+/// Upstream #848: only the `.git` pointer of a nested linked worktree goes,
+/// its files staying as they were; the folder is no worktree any more, so
+/// a sync brings its files in, as a fresh index does.
+pub fn typescript_nested_worktree_pointer_goes() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("src/app.ts", WORKTREE_APP)
+        .file("src/feature.ts", WORKTREE_FEATURE)
+        .file("wt/.git", WORKTREE_POINTER)
+        .file("wt/src/app.ts", WORKTREE_APP)
+        .file("wt/src/feature.ts", WORKTREE_FEATURE)
+        .remove("wt/.git")
+        .edge_throughout(
+            "function run @src/app.ts",
+            "calls",
+            "function feature @src/feature.ts",
+        )
+        .edge_after(
+            "function run @wt/src/app.ts",
+            "calls",
+            "function feature @wt/src/feature.ts",
+        )
+        .unindexed_before("wt/src/app.ts")
+        .unindexed_before("wt/src/feature.ts")
+}
+
+/// Upstream #848: a `.git` pointer naming a worktree is written into an
+/// indexed folder whose files stay as they were; the folder is a linked
+/// worktree now, so a sync leaves its files out, as a fresh index does.
+pub fn typescript_nested_worktree_pointer_arrives() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("src/app.ts", WORKTREE_APP)
+        .file("src/feature.ts", WORKTREE_FEATURE)
+        .file("wt/src/app.ts", WORKTREE_APP)
+        .file("wt/src/feature.ts", WORKTREE_FEATURE)
+        .write("wt/.git", WORKTREE_POINTER)
+        .edge_throughout(
+            "function run @src/app.ts",
+            "calls",
+            "function feature @src/feature.ts",
+        )
+        .edge_before(
+            "function run @wt/src/app.ts",
+            "calls",
+            "function feature @wt/src/feature.ts",
+        )
+        .unindexed_after("wt/src/app.ts")
+        .unindexed_after("wt/src/feature.ts")
+}
