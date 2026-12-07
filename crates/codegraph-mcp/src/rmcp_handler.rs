@@ -1859,17 +1859,92 @@ mod handler_tests {
         let result = execute_owned(&project.path, "codegraph_search", &json!({}));
         assert_eq!(result.is_error, Some(true));
         let text: String = result.content.iter().map(|c| c.text.clone()).collect();
-        assert!(
-            text.contains("SQLITE_NOTADB: The file is not a SQLite database; "),
-            "SQLite's code and what to do, got: {text}"
-        );
-        assert!(
-            text.contains(
+        assert_says_what_to_check_and_to_retry_once(&text);
+    }
+
+    /// What the answer for a project whose database is not SQLite says, in
+    /// this order: SQLite's code and what to do, that removing the files is
+    /// the user's decision, and to retry once.
+    #[track_caller]
+    fn assert_says_what_to_check_and_to_retry_once(text: &str) {
+        let hint = text
+            .find("SQLITE_NOTADB: The file is not a SQLite database; ")
+            .unwrap_or_else(|| panic!("SQLite's code and what to do, got: {text}"));
+        let decision = text
+            .find("Removing those files is the user's decision: do not run that command yourself.")
+            .unwrap_or_else(|| panic!("removing the files is the user's decision, got: {text}"));
+        let retry = text
+            .find(
                 "Retry the call once; if it fails again, stop using CodeGraph for this and \
-                 tell the user the message above."
-            ),
-            "the retry-once note, got: {text}"
-        );
+                 tell the user the message above.",
+            )
+            .unwrap_or_else(|| panic!("the retry-once note, got: {text}"));
+        assert!(hint < decision && decision < retry, "in order, got: {text}");
+    }
+
+    /// A broker whose live services never start, as when the project's
+    /// daemon cannot come up.
+    fn failing_project_services() -> ProjectServiceBroker {
+        ProjectServiceBroker::new(Arc::new(|_: &Path| {
+            Err(anyhow::anyhow!("the daemon did not come up"))
+        }))
+    }
+
+    async fn call_text(handler: CodeGraphHandler, project: &Path) -> (Option<bool>, String) {
+        let (client, task) = connect(handler).await;
+        let result = client
+            .call_tool(call_params(
+                "codegraph_search",
+                json!({ "query": "add", "projectPath": project }),
+            ))
+            .await
+            .expect("an isError result, not a transport error");
+        let text: String = result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect();
+        let _ = client.cancel().await;
+        let _ = task.await;
+        (result.is_error, text)
+    }
+
+    #[test]
+    fn a_project_whose_live_sync_fails_and_whose_index_cannot_open_says_what_to_check() {
+        rt().block_on(async {
+            // The placeholder is not a SQLite database.
+            let project = placeholder_indexed("live-sync-open-hint");
+            let handler =
+                CodeGraphHandler::new_with_project_services(None, Some(failing_project_services()));
+            let (is_error, text) = call_text(handler, &project.path).await;
+            assert_eq!(is_error, Some(true), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "Failed to open project at {}: ",
+                    project.path.display()
+                )),
+                "the open failure, got: {text}"
+            );
+            assert_says_what_to_check_and_to_retry_once(&text);
+        });
+    }
+
+    #[test]
+    fn a_project_whose_live_sync_fails_but_whose_index_opens_keeps_the_live_sync_error() {
+        rt().block_on(async {
+            let project = real_indexed_project("live-sync-opens");
+            let handler =
+                CodeGraphHandler::new_with_project_services(None, Some(failing_project_services()));
+            let (is_error, text) = call_text(handler, &project.path).await;
+            assert_eq!(is_error, Some(true), "{text}");
+            assert!(
+                text.ends_with(&format!(
+                    "Failed to prepare live synchronization for {}: the daemon did not come up",
+                    project.path.display()
+                )),
+                "the live-sync failure as before, got: {text}"
+            );
+        });
     }
 
     #[test]

@@ -13,11 +13,15 @@
 //! - `codegraph index --force` and `uninit --force`, which refuse such a
 //!   database, print the same hint.
 //! - An MCP `tools/call` meeting the same database answers `isError` with the
-//!   same hint and asks the agent to retry once, then tell the user.
+//!   same hint and asks the agent to retry once, then tell the user. When the
+//!   hint names files to remove, the answer says that removing them is the
+//!   user's decision. In the default daemon mode, where the project's daemon
+//!   refuses to start on such a database, the call says the same.
 //! - The hint goes to stderr only: with `--json`, stdout stays empty.
 //!
-//! Every `codegraph` here runs with a private `HOME`, registries of its own,
-//! no daemon, no watcher and none of the switches a developer's shell may set.
+//! Every `codegraph` here runs with a private `HOME`, registries of its own
+//! and none of the switches a developer's shell may set; all but the daemon
+//! mode case run with no daemon and no watcher.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -45,6 +49,9 @@ const PERM_HINT: &str =
     "SQLITE_PERM: Check that you can read and write the database file and its folder.";
 /// What an MCP open failure SQLite reported asks the agent to do.
 const RETRY_ONCE: &str = "Retry the call once; if it fails again, stop using CodeGraph for this and tell the user the message above.";
+/// What an MCP answer whose hint names files to remove says about them.
+const USER_DECIDES: &str =
+    "Removing those files is the user's decision: do not run that command yourself.";
 
 /// A user's `config.toml` in the index directory.
 const USER_CONFIG: &str = "[indexing]\nexclude = [\"vendor/\"]\n";
@@ -307,14 +314,31 @@ struct McpSession {
 }
 
 impl McpSession {
+    /// `serve --mcp --no-watch` with no daemon.
     fn start(fixture: &Fixture) -> Self {
-        let mut command = fixture.command(&[
+        let command = fixture.command(&[
             "serve",
             "--mcp",
             "--no-watch",
             "--path",
             fixture.project_arg(),
         ]);
+        Self::start_command(command)
+    }
+
+    /// `serve --mcp` in the default mode: a daemon and a watcher per
+    /// project. Daemons it leaves idle exit after a few seconds.
+    fn start_in_daemon_mode(fixture: &Fixture) -> Self {
+        let mut command = fixture.command(&["serve", "--mcp", "--path", fixture.project_arg()]);
+        command
+            .env_remove("CODEGRAPH_NO_DAEMON")
+            .env_remove("CODEGRAPH_NO_WATCH")
+            .env("CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS", "3000")
+            .env("CODEGRAPH_DAEMON_MAX_IDLE_MS", "3000");
+        Self::start_command(command)
+    }
+
+    fn start_command(mut command: Command) -> Self {
         command.stdin(Stdio::piped()).stderr(Stdio::null());
         let mut child = command.spawn().expect("spawn codegraph serve --mcp");
         let stdin = child.stdin.take();
@@ -461,6 +485,10 @@ fn a_database_this_process_may_not_open_says_what_to_check() {
         "the MCP answer names {hint:?}:\n{text}"
     );
     assert!(text.contains(RETRY_ONCE), "{text}");
+    assert!(
+        !text.contains(USER_DECIDES),
+        "the hint names no file to remove:\n{text}"
+    );
 
     // What the hint says to check: the file's mode.
     set_mode(&db, mode);
@@ -485,8 +513,7 @@ fn a_text_file_in_place_of_the_database_names_the_recovery_that_works() {
         describe(&json)
     );
     let text = fixture.mcp_search_error();
-    assert!(text.contains(&hint), "{text}");
-    assert!(text.contains(RETRY_ONCE), "{text}");
+    assert_hint_decision_and_retry(&text, &hint);
 
     fixture.run_named_recovery(&search_stderr);
     assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
@@ -504,8 +531,7 @@ fn a_damaged_database_names_the_recovery_that_works() {
 
     let search_stderr = fixture.assert_search_fails_with(&[&hint]);
     let text = fixture.mcp_search_error();
-    assert!(text.contains(&hint), "{text}");
-    assert!(text.contains(RETRY_ONCE), "{text}");
+    assert_hint_decision_and_retry(&text, &hint);
 
     fixture.run_named_recovery(&search_stderr);
     assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
@@ -542,6 +568,82 @@ fn rebuilding_or_removing_an_index_sqlite_cannot_read_says_what_to_check() {
                 "{label} {args:?} prints the hint {hint:?}: {}",
                 describe(&output)
             );
+        }
+    }
+}
+
+#[test]
+fn in_the_default_daemon_mode_a_call_naming_the_project_says_what_to_check() {
+    let fixture = Fixture::indexed("notadb-daemon");
+    replace_with_text(&fixture);
+    let _daemon = DaemonReaper::new(&fixture);
+
+    let result = McpSession::start_in_daemon_mode(&fixture).search(fixture.project_arg());
+    assert_eq!(result["isError"], json!(true), "{result}");
+    let text = result["content"]
+        .as_array()
+        .expect("content")
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("SQLITE_NOTADB: The file is not a SQLite database; "),
+        "SQLite's code and what to do:\n{text}"
+    );
+    assert!(text.contains(RETRY_ONCE), "{text}");
+}
+
+/// The MCP answer names `hint`, then that removing the files is the user's
+/// decision, then asks to retry once.
+#[track_caller]
+fn assert_hint_decision_and_retry(text: &str, hint: &str) {
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("the MCP answer names {needle:?}:\n{text}"))
+    };
+    let (hint, decision, retry) = (at(hint), at(USER_DECIDES), at(RETRY_ONCE));
+    assert!(hint < decision && decision < retry, "in order:\n{text}");
+}
+
+/// Stops the project's daemon, if one is running, however the test ends:
+/// asks it to shut down, then kills what is still alive after a while.
+struct DaemonReaper {
+    project: PathBuf,
+}
+
+impl DaemonReaper {
+    fn new(fixture: &Fixture) -> Self {
+        Self {
+            project: fixture.project(),
+        }
+    }
+
+    fn live_pid(&self) -> Option<u32> {
+        let path = codegraph_daemon::daemon_pid_path(&self.project).ok()?;
+        let raw = fs::read_to_string(path).ok()?;
+        let pid = codegraph_daemon::decode_lock_info(&raw)?.pid;
+        codegraph_daemon::is_process_alive(pid).then_some(pid)
+    }
+}
+
+impl Drop for DaemonReaper {
+    fn drop(&mut self) {
+        if let Ok(paths) = IndexPaths::resolve(&self.project, None) {
+            let _ =
+                codegraph_daemon::request_daemon_shutdown(&self.project, paths.project_identity());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while let Some(pid) = self.live_pid() {
+            if std::time::Instant::now() >= deadline {
+                // SAFETY: `kill` takes no pointers; `pid` is the daemon this
+                // test's session started for its own scratch project.
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
