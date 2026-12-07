@@ -95,9 +95,7 @@ colby behaviors are intentionally NOT ported in v1:
   (`crates/codegraph-resolve/src/synthesis/`); the others draw no edge here
   yet. colby reads no Expo Router `<Link href>`, `<Redirect href>` or
   `Stack.Screen` name either (`frameworks/expo-router.ts`, "Not covered
-  yet"). The link passes keep `b635dd46`'s view of their inputs:
-  #2484's `unittests/` and `*_unittest(s)/` test directories are a PORT row
-  of the 2026-10-22 audit, left to the next round. Two colby readings are
+  yet"). Two colby readings are
   ported as they behave: a Next.js `href={{ pathname }}` names nothing, as
   colby's sticky key, started at an offset of the whole source in a slice
   that starts there, never matches; and an Expo helper is the one function

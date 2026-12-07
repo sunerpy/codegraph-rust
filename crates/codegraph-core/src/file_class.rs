@@ -32,7 +32,9 @@ const TEST_DIR_SEGMENTS: &[&str] = &["test", "tests", "__tests__", "spec", "e2e"
 /// Google's C++ one (`foo_unittest.cc`, upstream #2434).
 const TEST_FILE_MARKERS: &[&str] = &[".test.", ".spec.", "_test.", "_unittest."];
 
-/// Whether `path` names a test file, by directory segment or filename marker.
+/// Whether `path` names a test file, by directory segment or filename marker:
+/// a test tree's folder (`tests/`, `e2e/`, a `unittests/` or `foo_unittest/`
+/// tree) or a test file's name (`foo_test.go`, `foo.spec.ts`).
 ///
 /// The union of the two predicates this replaces. Callers that also honor an
 /// explicit user-supplied glob (the CLI's `affected --filter`) must apply that
@@ -42,6 +44,7 @@ pub fn is_test_file(path: &str) -> bool {
         || TEST_DIR_SEGMENTS
             .iter()
             .any(|seg| contains_path_segment(path, seg))
+        || directories(path).any(is_unit_test_directory)
 }
 
 /// Whether `path` names a test, the narrow reading of upstream's `isTestPath`
@@ -50,7 +53,7 @@ pub fn is_test_file(path: &str) -> bool {
 /// `foo_unittest.cc`, `FooTest.kt`, `BarTests.swift`) or one under a test or
 /// test-support directory (`tests/`, `__tests__/`, `spec/`, `e2e/`,
 /// `testing/`, `jvmTest/`, `testdata/`, `fakes/`, `mocks/`, a `*-test`
-/// module).
+/// module, a `unittests/` or `foo_unittest/` tree).
 pub fn is_test_path(path: &str) -> bool {
     let lower = path.to_lowercase();
     let file_name = path.rsplit('/').next().unwrap_or(path);
@@ -85,12 +88,16 @@ pub fn is_test_path(path: &str) -> bool {
         || ROOTS.iter().any(|root| lower.starts_with(root))
         || directories(path).any(is_camel_test_directory)
         || directories(&lower).any(is_test_support_directory)
+        || directories(path).any(is_unit_test_directory)
 }
 
 /// Whether `path` is a test suite, as opposed to test-support code a project
 /// ships (`testing/`, `fakes/`, a `*-test` module), which its own code may use
 /// (upstream #2209 `isTestSuitePath`). `…Spec.java` alone is no test (halo's
-/// `IndexSpecs`, okhttp's `ConnectionSpec`), nor is `useTests.ts`, a hook.
+/// `IndexSpecs`, okhttp's `ConnectionSpec`), nor is `useTests.ts`, a hook. A
+/// `unittests/` tree is a suite, as `tests/` is, and so is a `foo_unittest/`
+/// folder, as a `foo_unittest.cc` file is: glog builds each one as a test
+/// program of its own (upstream #2484).
 pub fn is_test_suite_path(path: &str) -> bool {
     if !is_test_path(path) {
         return false;
@@ -122,6 +129,32 @@ pub fn is_test_suite_path(path: &str) -> bool {
             "test" | "tests" | "__tests__" | "spec" | "specs" | "e2e"
         )
     }) || directories(path).any(is_camel_test_directory)
+        || directories(path).any(is_unit_test_directory)
+}
+
+/// A unit-test tree by its name, in any case (upstream #2484): LLVM's and
+/// Breakpad's `unittests/`, or glog's `dcheck_unittest/` and a
+/// `net-unittests/`, whose name before the `_` or `-` is made of letters,
+/// digits, `_` and `.`. Not a bare `unittest/`: CPython's `Lib/unittest/` is
+/// the framework itself, and LLVM vendors googletest under
+/// `third-party/unittest/`.
+fn is_unit_test_directory(dir: &str) -> bool {
+    if dir.eq_ignore_ascii_case("unittests") {
+        return true;
+    }
+    ["unittests", "unittest"].iter().any(|suffix| {
+        let Some(cut) = dir.len().checked_sub(suffix.len()) else {
+            return false;
+        };
+        dir.is_char_boundary(cut)
+            && dir[cut..].eq_ignore_ascii_case(suffix)
+            && dir[..cut].strip_suffix(['-', '_']).is_some_and(|prefix| {
+                !prefix.is_empty()
+                    && prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+            })
+    })
 }
 
 /// The directory segments of `path`: every `/`-delimited segment but the
