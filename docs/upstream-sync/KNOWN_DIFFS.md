@@ -1397,6 +1397,25 @@ to match.
   hotgo's `api/admin/addons/`. colby indexes them. A project re-includes them
   with a custom `ignore_dirs` list in `.codegraph/config.toml`
   ([`godot.md`](../godot.md); `codegraph-core/src/config.rs`).
+- **A `.gitignore` negation keeps no default directory (upstream #2858).**
+  colby merges its default ignores with the root `.gitignore` in one matcher,
+  so a `!packages/legacy/dist/` line re-includes a `dist/` folder its defaults
+  leave out. The port's `indexing.ignore_dirs` names are a structural prune
+  the scan and the watcher apply before any pattern, so no `.gitignore` line
+  re-includes such a folder; a project indexes one with its own
+  `ignore_dirs` list. A `build` folder below `src/`, which the default prune
+  walks for its hand-written source, is the one place a `!` line keeps the
+  other files (`engine.rs` `is_build_output_below_src`,
+  [CLI reference](../cli.md#live-file-watch)).
+- **No rule above the project root (upstream #2858).** A project in a
+  subfolder of its repository reads only its own root `.gitignore` and none
+  of the repository's: colby takes the paths git ignores from
+  `git ls-files -o -i --exclude-standard --directory`, which applies the
+  repository root's `.gitignore` (`/proj/#tmp/`, `/proj/!keep/`) to the
+  project's folders. The port reads no `.gitignore` above the project root,
+  so the scan, the watcher and a full sync judge the project by files inside
+  it alone; git's answer is used only to decide whether the git fast path
+  may run (`git_pending.rs`).
 
 ### Path order, not index order
 
