@@ -25,7 +25,7 @@ use crate::links::LinkWalk;
 use crate::lua_loaders::LuaLoaders;
 use crate::walker::TreeSitterWalker;
 use codegraph_core::source_file::{
-    CONFIG_READ_LIMIT, SourceText, read_regular_file, read_source_file,
+    CONFIG_READ_LIMIT, ReadFailure, SourceText, read_regular_file, read_source_file,
 };
 
 /// Stable diagnostic fragment used when a supported grammar reports parse
@@ -762,7 +762,7 @@ pub fn extraction_of(
             errors: Vec::new(),
             duration_ms: 0,
         },
-        SourceText::Unreadable(kind) => read_failure_result(*kind),
+        SourceText::Unreadable(failure) => read_failure_result(*failure),
     }
 }
 
@@ -772,14 +772,60 @@ const READ_FAILURE_PREFIX: &str = "read failed: ";
 
 /// What extraction makes of a file the index could not read
 /// ([`SourceText::Unreadable`]): no node, and the one error
-/// `read failed: <kind>`, the kind as Rust names it (`PermissionDenied`).
-pub fn read_failure_result(kind: std::io::ErrorKind) -> ExtractionResult {
+/// `read failed: <failure>`. The failure is named by the kind of its error as
+/// Rust names it (`PermissionDenied`); a kind Rust does not name keeps the
+/// operating system's code after that name (`Uncategorized (os error 5)`),
+/// and on Windows a sharing violation and a lock violation are
+/// `SharingViolation` and `LockViolation`.
+pub fn read_failure_result(failure: ReadFailure) -> ExtractionResult {
     ExtractionResult {
         nodes: Vec::new(),
         edges: Vec::new(),
         unresolved_references: Vec::new(),
-        errors: vec![format!("{READ_FAILURE_PREFIX}{kind:?}")],
+        errors: vec![format!(
+            "{READ_FAILURE_PREFIX}{}",
+            read_failure_label(failure.kind, failure.raw_os_error)
+        )],
         duration_ms: 0,
+    }
+}
+
+/// The `Debug` name of the kind Rust gives an error it does not categorize
+/// (`io::ErrorKind::Uncategorized`, which stable Rust cannot name in code).
+const UNNAMED_KIND: &str = "Uncategorized";
+
+/// How the row of a file the index could not read names the failure, from
+/// the error's `kind` and the code the operating system gave it: the kind as
+/// Rust names it (`PermissionDenied`), and for a kind Rust does not name,
+/// that name and the code, as the error's own message ends it
+/// (`Uncategorized (os error 5)`). On Windows a sharing violation and a lock
+/// violation are named by their code first (`windows_failure_name`), so
+/// their names do not change if a later Rust gives them a kind.
+fn read_failure_label(kind: std::io::ErrorKind, raw_os_error: Option<i32>) -> String {
+    #[cfg(windows)]
+    if let Some(name) = raw_os_error.and_then(windows_failure_name) {
+        return name.to_string();
+    }
+    let name = format!("{kind:?}");
+    match raw_os_error {
+        Some(code) if name == UNNAMED_KIND => format!("{name} (os error {code})"),
+        _ => name,
+    }
+}
+
+/// The index's own name for a Windows error a read can fail with that Rust
+/// gives no kind of its own (Rust 1.98 decodes both as `Uncategorized`): a
+/// sharing violation, when another handle holds the file open without
+/// sharing it, and a lock violation, when another handle has locked the
+/// part of the file the read asked for.
+#[cfg(windows)]
+fn windows_failure_name(code: i32) -> Option<&'static str> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    match code {
+        ERROR_SHARING_VIOLATION => Some("SharingViolation"),
+        ERROR_LOCK_VIOLATION => Some("LockViolation"),
+        _ => None,
     }
 }
 
@@ -795,18 +841,19 @@ pub fn is_read_failure_row(file: &codegraph_core::types::FileRecord) -> bool {
             .any(|error| error.starts_with(READ_FAILURE_PREFIX))
 }
 
-/// Whether `file` is the row a file whose read failed with `kind` gets, so
-/// that recording the failure again would change nothing: the stamp no file
-/// has, an empty content hash, and that failure's error.
+/// Whether `file` is the row a file whose read failed with `failure` gets,
+/// so that recording the failure again would change nothing: the stamp no
+/// file has, an empty content hash, and that failure's error, compared as
+/// [`read_failure_result`] writes it.
 pub fn records_read_failure(
     file: &codegraph_core::types::FileRecord,
-    kind: std::io::ErrorKind,
+    failure: ReadFailure,
 ) -> bool {
     file.size == codegraph_core::source_file::UNREADABLE_SIZE
         && file.modified_at == codegraph_core::source_file::UNREADABLE_MODIFIED_AT
         && file.content_hash.is_empty()
         && file.node_count == 0
-        && file.errors == read_failure_result(kind).errors
+        && file.errors == read_failure_result(failure).errors
 }
 
 pub fn extract_project(
@@ -1864,7 +1911,11 @@ mod tests {
             modified_at: UNREADABLE_MODIFIED_AT,
             indexed_at: 0,
             node_count: 0,
-            errors: read_failure_result(std::io::ErrorKind::PermissionDenied).errors,
+            errors: read_failure_result(ReadFailure {
+                kind: std::io::ErrorKind::PermissionDenied,
+                raw_os_error: None,
+            })
+            .errors,
             generated: false,
         };
         assert!(is_read_failure_row(&unreadable), "{unreadable:?}");
@@ -1897,7 +1948,11 @@ mod tests {
             modified_at: UNREADABLE_MODIFIED_AT,
             indexed_at: 0,
             node_count: 0,
-            errors: read_failure_result(std::io::ErrorKind::PermissionDenied).errors,
+            errors: read_failure_result(ReadFailure {
+                kind: std::io::ErrorKind::PermissionDenied,
+                raw_os_error: None,
+            })
+            .errors,
             generated: false,
         };
         for language in [
@@ -2002,6 +2057,73 @@ mod tests {
                 "os error {code}"
             );
         }
+    }
+
+    /// A read failure's name is a function of its kind and OS code alone:
+    /// the kind as Rust names it, with the code beside a kind Rust does not
+    /// name. Only on Windows do the codes of a sharing and a lock violation
+    /// name the failure, before whatever kind comes with them.
+    #[test]
+    fn a_read_failure_is_named_from_its_kind_and_os_code_alone() {
+        use std::io::ErrorKind;
+        let unnamed = std::io::Error::from_raw_os_error(i32::MAX).kind();
+        assert_eq!(format!("{unnamed:?}"), UNNAMED_KIND);
+        for (kind, code, name) in [
+            (ErrorKind::PermissionDenied, None, "PermissionDenied"),
+            (ErrorKind::PermissionDenied, Some(13), "PermissionDenied"),
+            (unnamed, None, "Uncategorized"),
+            (unnamed, Some(5), "Uncategorized (os error 5)"),
+        ] {
+            assert_eq!(read_failure_label(kind, code), name, "{kind:?} {code:?}");
+        }
+        let (sharing, lock, busy) = if cfg!(windows) {
+            ("SharingViolation", "LockViolation", "SharingViolation")
+        } else {
+            (
+                "Uncategorized (os error 32)",
+                "Uncategorized (os error 33)",
+                "ResourceBusy",
+            )
+        };
+        assert_eq!(read_failure_label(unnamed, Some(32)), sharing);
+        assert_eq!(read_failure_label(unnamed, Some(33)), lock);
+        assert_eq!(read_failure_label(ErrorKind::ResourceBusy, Some(32)), busy);
+    }
+
+    /// The row a read failure leaves records that failure, as the check
+    /// compares the text the row was written with: a failure Rust names no
+    /// kind for is told by its OS code, and one of a kind Rust names by that
+    /// name, whether or not an OS code came with it.
+    #[test]
+    fn a_read_failure_row_records_the_failure_it_was_written_for() {
+        use codegraph_core::source_file::{UNREADABLE_MODIFIED_AT, UNREADABLE_SIZE};
+        use codegraph_core::types::FileRecord;
+        let row = |failure: ReadFailure| FileRecord {
+            path: "src/a.ts".to_string(),
+            content_hash: String::new(),
+            language: Language::TypeScript,
+            size: UNREADABLE_SIZE,
+            modified_at: UNREADABLE_MODIFIED_AT,
+            indexed_at: 0,
+            node_count: 0,
+            errors: read_failure_result(failure).errors,
+            generated: false,
+        };
+        let failure = |code: i32| ReadFailure::of(&std::io::Error::from_raw_os_error(code));
+        // Codes Rust names no kind for: EIO and EDOM on Unix, an I/O device
+        // error and a CRC error on Windows.
+        let (one, other) = if cfg!(windows) { (1117, 23) } else { (5, 33) };
+        assert_eq!(failure(one).kind, failure(other).kind);
+        assert!(records_read_failure(&row(failure(one)), failure(one)));
+        assert!(!records_read_failure(&row(failure(one)), failure(other)));
+        let denied = ReadFailure {
+            kind: std::io::ErrorKind::PermissionDenied,
+            raw_os_error: None,
+        };
+        let denied_with_code = failure(if cfg!(windows) { 5 } else { 13 });
+        assert!(records_read_failure(&row(denied), denied_with_code));
+        assert!(records_read_failure(&row(denied_with_code), denied));
+        assert!(!records_read_failure(&row(denied), failure(one)));
     }
 
     use super::*;

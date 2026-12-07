@@ -449,8 +449,8 @@ pub(crate) fn tracked_change(
     reread: bool,
 ) -> Option<PendingChange> {
     let failed = |error: &std::io::Error| match SourceText::of_failed_read(error) {
-        Some(SourceText::Unreadable(kind))
-            if codegraph_extract::engine::records_read_failure(stored, kind) =>
+        Some(SourceText::Unreadable(failure))
+            if codegraph_extract::engine::records_read_failure(stored, failure) =>
         {
             None
         }
@@ -3114,8 +3114,8 @@ fn sync_one(
     // `upstream extraction/index.ts:1326-1337,1465-1483`. A file that still
     // cannot be read is unchanged while its row records the same failure.
     let unchanged = |file: &FileRecord| match &source {
-        SourceText::Unreadable(kind) => {
-            codegraph_extract::engine::records_read_failure(file, *kind)
+        SourceText::Unreadable(failure) => {
+            codegraph_extract::engine::records_read_failure(file, *failure)
         }
         _ => file.content_hash == content_hash,
     };
