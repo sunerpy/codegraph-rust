@@ -4010,9 +4010,9 @@ mod tests {
     /// member manifest's probe and pieces take, of the load's budget: 40
     /// members under `out/`, which the ohpm walk does not enter, each with a
     /// manifest of 256 KiB (63 pieces past the first, 13,878 steps), would
-    /// otherwise each be read whole. The load reads the entries of as many
-    /// as the budget holds whole, in name order, keeps every member, and
-    /// says it stopped.
+    /// otherwise each be read whole. The load keeps as many members, each
+    /// with its entry, as the budget holds whole, in name order; a member
+    /// whose probe or read it refuses is none; and it says it stopped.
     #[test]
     fn ohpm_main_reads_take_steps_of_the_loads_budget() {
         let root = temp_dir("ohpm-main-steps");
@@ -4038,8 +4038,13 @@ mod tests {
         let pieces = PIECES.with(Cell::get);
         std::fs::remove_dir_all(&root).ok();
         let ws = read.packages.expect("the ohpm members");
-        assert_eq!(ws.by_name.len(), 40, "{:?}", ws.by_name.keys().take(3));
         let whole = GLOB_STEP_BUDGET / (MANIFEST_PROBE_STEPS + 63 * MANIFEST_PIECE_STEPS);
+        let members: Vec<&String> = ws.by_name.keys().collect();
+        assert_eq!(
+            members,
+            names[..whole].iter().collect::<Vec<_>>(),
+            "members of 40"
+        );
         let entries: Vec<&String> = ws.entry_by_name.keys().collect();
         assert_eq!(entries, names[..whole].iter().collect::<Vec<_>>());
         // Each read the budget refuses takes in the piece it could not
@@ -4182,8 +4187,9 @@ mod tests {
     /// whichever file it names, so a load looks at a bounded number of
     /// paths: 17,576 names on `lX/lY/lZ/core`, through three levels of
     /// links to the root, read `core`'s manifest once and stop at the
-    /// budget's worth of probes, the first names in name order keeping
-    /// their entries, and the load says it stopped.
+    /// budget's worth of probes, the first names in name order members
+    /// with their entries, a name whose probe the budget refuses none, and
+    /// the load says it stopped.
     #[cfg(unix)]
     #[test]
     fn ohpm_main_probes_take_their_steps_whichever_file_they_name() {
@@ -4217,7 +4223,11 @@ mod tests {
         let reads = OHPM_READS.with(Cell::get);
         std::fs::remove_dir_all(&root).ok();
         let ws = read.packages.expect("the ohpm members");
-        assert_eq!(ws.by_name.len(), 17_576);
+        assert_eq!(
+            ws.by_name.len(),
+            GLOB_STEP_BUDGET / MANIFEST_PROBE_STEPS,
+            "members of 17,576 names"
+        );
         assert_eq!(
             ws.entry_by_name.len(),
             GLOB_STEP_BUDGET / MANIFEST_PROBE_STEPS,
@@ -4226,6 +4236,11 @@ mod tests {
         assert_eq!(
             ws.entry_by_name.get("lalala"),
             Some(&"la/la/la/core/Index.ets".to_string())
+        );
+        assert_eq!(
+            resolve_workspace_import("lzlzlz", &ws),
+            None,
+            "the last name, its probe refused"
         );
         assert!(reads <= 2 + 1, "{reads} ohpm manifests read");
         assert!(read.truncated, "the load says it stopped");
@@ -4262,5 +4277,87 @@ mod tests {
             Some("core/Index.ets".to_string())
         );
         assert!(!read.truncated, "one probe of `core` takes 18 steps");
+    }
+
+    /// The ohpm project of four members `data1` to `data4` under `core/`,
+    /// each with a manifest of 1,024,000 bytes naming `src/entry.ets`, and
+    /// an `Index.ets` in `data4`'s folder: one load reads the first three
+    /// whole (54,798 steps each) and refuses `data4`'s read part way.
+    fn refused_ohpm_main_project(tag: &str, extra: &[(&str, &str)]) -> PathBuf {
+        let root = temp_dir(tag);
+        let mut dependencies: Vec<String> = (1..=4)
+            .map(|index| format!("\"data{index}\": \"file:../../core/data{index}\""))
+            .collect();
+        dependencies.extend(
+            extra
+                .iter()
+                .map(|(name, target)| format!("\"{name}\": \"file:../../{target}\"")),
+        );
+        write(
+            &root,
+            "feature/goods/oh-package.json5",
+            &format!(
+                "{{ \"name\": \"goods\", \"dependencies\": {{ {} }} }}",
+                dependencies.join(", ")
+            ),
+        );
+        for index in 1..=4 {
+            write(
+                &root,
+                &format!("core/data{index}/oh-package.json5"),
+                &padded_ohpm_manifest("src/entry.ets", 1_024_000),
+            );
+        }
+        write(
+            &root,
+            "core/data4/Index.ets",
+            "export class CartRepository {}\n",
+        );
+        root
+    }
+
+    /// An ohpm member whose `main` read the budget refuses is no member, as
+    /// a member folder whose manifest read it refuses is none: a bare import
+    /// of `data4` names nothing, rather than its folder, where the resolver
+    /// would guess `Index.ets` though the manifest names `src/entry.ets`.
+    /// The members read whole keep their entries, and the load says it
+    /// stopped.
+    #[test]
+    fn an_ohpm_member_whose_main_read_the_budget_refuses_is_no_member() {
+        let root = refused_ohpm_main_project("ohpm-main-refused", &[]);
+        let read = read_workspace(&root.to_string_lossy());
+        std::fs::remove_dir_all(&root).ok();
+        let ws = read.packages.expect("the ohpm members");
+        assert_eq!(ws.by_name.get("data4"), None, "the refused member");
+        assert_eq!(resolve_workspace_import("data4", &ws), None);
+        let members: Vec<&String> = ws.by_name.keys().collect();
+        assert_eq!(members, ["data1", "data2", "data3"]);
+        assert_eq!(
+            resolve_workspace_import("data3", &ws),
+            Some("core/data3/src/entry.ets".to_string())
+        );
+        assert!(read.truncated, "the load says it stopped");
+    }
+
+    /// A refused `main` read leaves the file's other paths no member too:
+    /// `data5` names `data4`'s folder through the link `la` to `core`, its
+    /// probe fits in the steps left, and the file, read once a load by its
+    /// identity, was refused, so `data5` does not fall back to `la/data4`.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_ohpm_main_read_leaves_no_member_through_another_path() {
+        let root = refused_ohpm_main_project("ohpm-main-refused-link", &[("data5", "la/data4")]);
+        std::os::unix::fs::symlink("core", root.join("la")).unwrap();
+        let read = read_workspace(&root.to_string_lossy());
+        std::fs::remove_dir_all(&root).ok();
+        let ws = read.packages.expect("the ohpm members");
+        assert_eq!(
+            ws.by_name.get("data5"),
+            None,
+            "the refused file's other path"
+        );
+        assert_eq!(resolve_workspace_import("data5", &ws), None);
+        assert_eq!(ws.by_name.get("data4"), None, "the refused member");
+        assert!(read.truncated, "the load says it stopped");
     }
 }
