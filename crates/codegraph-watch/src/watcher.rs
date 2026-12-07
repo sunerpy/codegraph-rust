@@ -40,13 +40,13 @@ type DriftCheckFn = Arc<dyn Fn() -> Result<Option<String>> + Send + Sync>;
 /// backend's answer, or `None` to register it with the backend.
 #[cfg(test)]
 type WatchFaultFn = Arc<dyn Fn(&Path) -> Option<notify::Error> + Send + Sync>;
-/// Tests: told of each unwatch and watch a relink asks of the backend, with
-/// its path, in order, before it asks. An inert watcher's relink asks the
-/// backend nothing and is told of all the same.
+/// Tests: told of each unwatch and watch a relink, or the drift sentinel's
+/// re-watch, asks of the backend, with its path, in order, before it asks. An
+/// inert watcher asks the backend nothing and is told of all the same.
 #[cfg(test)]
 type WatchCallFn = Arc<dyn Fn(WatchCall, &Path) + Send + Sync>;
 
-/// What a relink asks of the backend, for [`WatchCallFn`].
+/// What a relink or a re-watch asks of the backend, for [`WatchCallFn`].
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchCall {
@@ -835,6 +835,7 @@ fn relink(
     on_degraded: &Option<NoticeCallback>,
     on_sync_error: &Option<NoticeCallback>,
     #[cfg(test)] watch_calls: Option<&WatchCallFn>,
+    #[cfg(test)] unwatch_fault: Option<&WatchFaultFn>,
 ) -> Option<(Vec<(String, PathBuf)>, bool)> {
     let registration = watch_registration(platform_watch_backend());
     let (new_supplemental, truncated) = match registration {
@@ -877,8 +878,17 @@ fn relink(
     };
     let (unwatch, watch) = relink_plan(&old_set, &new_set);
     for dir in unwatch {
+        let path = project_root.join(dir);
+        // A test may refuse the unwatch in place of the backend.
+        #[cfg(test)]
+        let unwatched = match unwatch_fault.and_then(|fault| fault(&path)) {
+            Some(err) => Err(err),
+            None => watcher.unwatch(&path),
+        };
+        #[cfg(not(test))]
+        let unwatched = watcher.unwatch(&path);
         // Best effort: a removed link's watch is often already gone.
-        let _ = watcher.unwatch(&project_root.join(dir));
+        let _ = unwatched;
     }
     for dir in watch {
         if let Err(err) = watcher.watch(&project_root.join(dir), mode) {
@@ -1116,9 +1126,14 @@ pub struct WatchOptions {
     /// OS limit.
     #[cfg(test)]
     watch_fault: Option<WatchFaultFn>,
-    /// Tests: told of what each relink unwatches and watches.
+    /// Tests: told of what each relink and each re-watch after drift
+    /// unwatches and watches.
     #[cfg(test)]
     watch_calls: Option<WatchCallFn>,
+    /// Tests: refuses a relink's unwatch of a path with the error it returns,
+    /// in place of the backend.
+    #[cfg(test)]
+    unwatch_fault: Option<WatchFaultFn>,
 }
 
 /// How often a watcher paused by lock contention retries its full reconcile,
@@ -1225,6 +1240,8 @@ impl Default for WatchOptions {
             watch_fault: None,
             #[cfg(test)]
             watch_calls: None,
+            #[cfg(test)]
+            unwatch_fault: None,
         }
     }
 }
@@ -1559,6 +1576,8 @@ impl ProjectWatcher {
         let loop_finished = Arc::clone(&finished);
         #[cfg(test)]
         let watch_calls = options.watch_calls.clone();
+        #[cfg(test)]
+        let unwatch_fault = options.unwatch_fault.clone();
         let thread = thread::spawn(move || {
             event_loop(EventLoopCtx {
                 rx,
@@ -1587,6 +1606,8 @@ impl ProjectWatcher {
                 quick_window,
                 #[cfg(test)]
                 watch_calls,
+                #[cfg(test)]
+                unwatch_fault,
             });
             loop_finished.store(true, Ordering::SeqCst);
         });
@@ -2004,6 +2025,9 @@ struct EventLoopCtx {
     /// [`WatchOptions::watch_calls`].
     #[cfg(test)]
     watch_calls: Option<WatchCallFn>,
+    /// [`WatchOptions::unwatch_fault`].
+    #[cfg(test)]
+    unwatch_fault: Option<WatchFaultFn>,
 }
 
 fn event_loop(ctx: EventLoopCtx) {
@@ -2034,6 +2058,8 @@ fn event_loop(ctx: EventLoopCtx) {
         quick_window,
         #[cfg(test)]
         watch_calls,
+        #[cfg(test)]
+        unwatch_fault,
     } = ctx;
     let mut pending = BTreeMap::<String, PendingInfo>::new();
     let mut deadline = None::<Instant>;
@@ -2402,6 +2428,8 @@ fn event_loop(ctx: EventLoopCtx) {
                             &on_sync_error,
                             #[cfg(test)]
                             watch_calls.as_ref(),
+                            #[cfg(test)]
+                            unwatch_fault.as_ref(),
                         ) else {
                             break;
                         };
@@ -2490,7 +2518,13 @@ fn event_loop(ctx: EventLoopCtx) {
                         // and then stops that watch, and the loop only logs the
                         // error. The sentinel stays the backstop: register the
                         // root again.
-                        rewatch_root(&watcher, &project_root, &on_sync_error);
+                        rewatch_root(
+                            &watcher,
+                            &project_root,
+                            &on_sync_error,
+                            #[cfg(test)]
+                            watch_calls.as_ref(),
+                        );
                         full_sync_pending = true;
                         begin_lost_event_recovery(
                             &degraded,
@@ -2671,9 +2705,15 @@ fn rewatch_root(
     watcher: &SharedWatcher,
     project_root: &Path,
     on_sync_error: &Option<NoticeCallback>,
+    #[cfg(test)] watch_calls: Option<&WatchCallFn>,
 ) {
     if watch_registration(platform_watch_backend()) != WatchRegistration::SingleRootRecursive {
         return;
+    }
+    #[cfg(test)]
+    if let Some(told) = watch_calls {
+        told(WatchCall::Unwatch, project_root);
+        told(WatchCall::Watch, project_root);
     }
     let Ok(mut guard) = watcher.lock() else {
         return;
@@ -8490,5 +8530,565 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- what postpones a pending sync, and coverage after a failed start, a
+    // failed read, a mount and a permission change -----------------------------
+
+    /// A stream of events the index keeps nothing of, here a log appended at
+    /// the project root and the index's own shared-memory file written, as a
+    /// reader of the index does, does not hold back the sync a source edit
+    /// owes: it runs while the stream goes on. The stream lasts until that
+    /// sync or for ten seconds.
+    #[test]
+    fn an_event_stream_outside_the_index_does_not_postpone_a_pending_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-foreign-stream");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/app.ts"),
+            "export function app() { return 1; }\n",
+        )
+        .unwrap();
+        let shm = w729_root(dir.path()).join(".codegraph/codegraph.db-shm");
+        let db = crate::sync::default_db_path(dir.path()).unwrap();
+        let (done_tx, done) = mpsc::channel();
+        let watcher = ProjectWatcher::start(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(100),
+                inert_for_tests: true,
+                db_path: Some(db),
+                drift_sentinel: None,
+                on_sync_complete: Some(Arc::new(move |outcome| {
+                    let _ = done_tx.send(outcome);
+                })),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        watcher.ingest_event_for_tests("src/app.ts");
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut foreign_events = 0;
+        let mut synced = None;
+        while synced.is_none() && Instant::now() < until {
+            watcher.ingest_event_for_tests("notes.log");
+            watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Access(
+                AccessKind::Close(AccessMode::Write),
+            ))
+            .add_path(shm.clone())));
+            foreign_events += 2;
+            synced = done.recv_timeout(Duration::from_millis(20)).ok();
+        }
+        watcher.stop();
+        let outcome = synced.unwrap_or_else(|| {
+            panic!("no sync ran while {foreign_events} events outside the index went on for 10 s")
+        });
+        assert_eq!(
+            outcome.files_reindexed, 1,
+            "the sync reindexes the edited file: {outcome:?}"
+        );
+        assert_eq!(outcome.trigger_paths, vec!["src/app.ts".to_string()]);
+    }
+
+    /// The error notify's FSEvents backend gives when it cannot create or
+    /// start its stream.
+    fn stream_start_failed() -> notify::Error {
+        notify::Error::new(notify::ErrorKind::WatchStartFailed)
+    }
+
+    /// FSEvents runs one stream for all of a watcher's paths, and a watch
+    /// whose stream fails to start leaves every path without events. A
+    /// followed link's watch refused that way twice is asked again until the
+    /// stream starts: the start is healthy and gives no partial warning.
+    #[test]
+    fn symlink_watch_stream_that_fails_to_start_is_retried() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-link-stream-retried");
+        let outside = LinkTarget::new("link-stream-retried");
+        fs::write(outside.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let link = w729_root(dir.path()).join("ext");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        let refused_link = link.clone();
+        let (started, _, notices) = refusing_watcher(dir.path(), move |target| {
+            (target == refused_link.as_path() && counter.fetch_add(1, AtomicOrdering::SeqCst) < 2)
+                .then(stream_start_failed)
+        });
+        let watcher = started
+            .expect("a link watch refused twice does not fail the start")
+            .expect("watching is on for this project");
+        let health = watcher.health();
+        watcher.stop();
+        let notices = notices.lock().unwrap().clone();
+        assert_eq!(
+            asked.load(AtomicOrdering::SeqCst),
+            3,
+            "the link's watch is asked until its stream starts; health {health:?}, \
+             notices {notices:?}"
+        );
+        assert_eq!(health, WatchHealth::Healthy, "notices {notices:?}");
+        assert!(
+            !notices.iter().any(|notice| notice.contains("partial")),
+            "a watch that started on a retry gives no partial warning: {notices:?}"
+        );
+    }
+
+    /// A watch whose stream never starts leaves the watcher without events,
+    /// so it reports DISABLED, as when it runs out of file descriptors,
+    /// rather than healthy.
+    #[test]
+    fn a_watch_stream_that_never_starts_is_not_healthy() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-link-stream-never");
+        let outside = LinkTarget::new("link-stream-never");
+        fs::write(outside.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let refused_link = w729_root(dir.path()).join("ext");
+        let (started, _, notices) = refusing_watcher(dir.path(), move |target| {
+            (target == refused_link.as_path()).then(stream_start_failed)
+        });
+        let watcher = started
+            .expect("a link watch whose stream never starts does not fail the start")
+            .expect("watching is on for this project");
+        let health = watcher.health();
+        watcher.stop();
+        match &health {
+            WatchHealth::Disabled { reason } => assert!(
+                reason.contains("Failed to start watching"),
+                "the reason says the stream did not start: {reason}"
+            ),
+            other => panic!(
+                "a watcher whose stream never started reports DISABLED, got {other:?}; \
+                 notices {:?}",
+                notices.lock().unwrap()
+            ),
+        }
+    }
+
+    /// FSEvents restarts its one stream on an unwatch as on a watch. A
+    /// relink whose unwatch fails because that stream did not start again
+    /// leaves every path without events, so it watches the project root
+    /// again, which starts the stream with all the paths still registered.
+    #[test]
+    fn symlink_relink_whose_unwatch_finds_the_stream_stopped_watches_the_root_again() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-relink-stream-stopped");
+        let first = LinkTarget::new("relink-stream-first");
+        let second = LinkTarget::new("relink-stream-second");
+        fs::write(first.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::write(second.0.join("y.ts"), "export const y = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        if !symlink_at(&first.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let root = w729_root(dir.path());
+        let link = root.join("ext");
+        let refused = link.clone();
+        let (heard, watch_calls) = heard_watch_calls();
+        let (watcher, _, full) = fenced_recording_watcher(
+            dir.path(),
+            WatchOptions {
+                watch_calls: Some(watch_calls),
+                unwatch_fault: Some(Arc::new(move |path| {
+                    (path == refused.as_path()).then(stream_start_failed)
+                })),
+                ..WatchOptions::default()
+            },
+        );
+        heard.lock().unwrap().clear();
+        // A second followed link changes the links: the relink unwatches
+        // the first one's watch, and that unwatch finds the stream stopped.
+        if !symlink_at(&second.0, &dir.path().join("lib"), true) {
+            watcher.stop();
+            return;
+        }
+        let relinked = wait_until(|| full.load(AtomicOrdering::SeqCst) > 0);
+        let health = watcher.health();
+        watcher.stop();
+        let calls = heard.lock().unwrap().clone();
+        assert!(
+            relinked,
+            "the new link is relinked and fully synced: {calls:?}"
+        );
+        assert!(
+            calls.contains(&(WatchCall::Unwatch, link.clone())),
+            "the relink unwatches the first link: {calls:?}"
+        );
+        assert!(
+            calls.contains(&(WatchCall::Watch, root.clone())),
+            "an unwatch that found the stream stopped watches the root again: {calls:?}"
+        );
+        assert_eq!(health, WatchHealth::Healthy, "calls {calls:?}");
+    }
+
+    /// notify's Windows backend reports a failed read of directory changes and
+    /// then ends that watch, a followed link's as the root's. The drift
+    /// sentinel that finds the missed changes registers the root watch again,
+    /// and each followed link's watch with it.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn symlink_watches_are_registered_again_when_the_sentinel_finds_drift() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-sentinel-relinks");
+        let outside = LinkTarget::new("sentinel-relinks");
+        fs::write(outside.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        if !symlink_at(&outside.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let root = w729_root(dir.path());
+        // Drift is found once, after the setup's events are handled.
+        let armed = Arc::new(AtomicBool::new(false));
+        let arm = Arc::clone(&armed);
+        let drift_check_fn: DriftCheckFn = Arc::new(move || {
+            Ok(arm
+                .swap(false, Ordering::SeqCst)
+                .then(|| "1 modified path the watcher never reported".to_string()))
+        });
+        let (heard, watch_calls) = heard_watch_calls();
+        let (watcher, _, full) = fenced_recording_watcher(
+            dir.path(),
+            WatchOptions {
+                watch_calls: Some(watch_calls),
+                drift_sentinel: Some(Duration::from_millis(30)),
+                drift_check_fn: Some(drift_check_fn),
+                ..WatchOptions::default()
+            },
+        );
+        heard.lock().unwrap().clear();
+        armed.store(true, Ordering::SeqCst);
+        let reconciled = wait_until(|| full.load(AtomicOrdering::SeqCst) > 0);
+        watcher.stop();
+        let calls = heard.lock().unwrap().clone();
+        assert!(reconciled, "the drift runs a full sync: {calls:?}");
+        for path in [root.clone(), root.join("ext")] {
+            for call in [WatchCall::Unwatch, WatchCall::Watch] {
+                assert!(
+                    calls.contains(&(call, path.clone())),
+                    "the re-watch after drift asks {call:?} of {}: {calls:?}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// A full sync the loop runs while the test holds it, so the health
+    /// while it runs is observable, and the channel that releases it.
+    type HeldFullSync = (mpsc::Sender<()>, Arc<AtomicUsize>);
+
+    /// [`logging_watcher`] over [`quiet_options`] whose first full sync waits
+    /// for the test to release it.
+    fn held_logging_watcher(root: &Path) -> (ProjectWatcher, SyncLog, HeldFullSync) {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let full_started = Arc::new(AtomicUsize::new(0));
+        let started = Arc::clone(&full_started);
+        let (watcher, log) = logging_watcher(root, quiet_options(), move || {
+            if started.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|_| anyhow::anyhow!("test never released the sync"))?;
+            }
+            Ok(())
+        });
+        (watcher, log, (release_tx, full_started))
+    }
+
+    /// Feed `event`, and check that one full sync runs, reported while it
+    /// runs as RECOVERING for a reason holding each of `cause`, and that its
+    /// commit ends the recovery.
+    fn expect_recovering_full_sync(root: &Path, event: Event, cause: &[&str]) {
+        let (watcher, log, (release, full_started)) = held_logging_watcher(root);
+        watcher.ingest_notify_event_for_tests(Ok(event));
+        watcher.flush_for_tests();
+        let ran = wait_until(|| full_started.load(AtomicOrdering::SeqCst) == 1);
+        let health = watcher.health();
+        let _ = release.send(());
+        assert!(
+            ran,
+            "the event runs a full sync; health {health:?}, incremental {:?}",
+            log.incremental.lock().unwrap()
+        );
+        match &health {
+            WatchHealth::Recovering { reason } => assert!(
+                reason.contains("events may have been lost")
+                    && cause.iter().all(|word| reason.contains(word)),
+                "the reason names {cause:?}: {reason}"
+            ),
+            other => panic!("RECOVERING while the full sync runs, got {other:?}"),
+        }
+        log.full
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the full sync commits");
+        let healthy = wait_until(|| watcher.health() == WatchHealth::Healthy);
+        watcher.flush_for_tests();
+        let second = log.full.recv_timeout(Duration::from_millis(300)).is_ok();
+        watcher.stop();
+        assert!(healthy, "the committed full sync ends the recovery");
+        assert!(!second, "the event runs one full sync, not two");
+        assert!(
+            log.incremental.lock().unwrap().is_empty(),
+            "the event takes no path-scoped sync"
+        );
+    }
+
+    /// notify's FSEvents backend reports an unmount as `Remove(Other)`
+    /// tagged `mount`, not `unmount` as inotify does. At a watched directory
+    /// it takes the files the mount held away without an event each, as
+    /// inotify's does: one full sync runs, RECOVERING until it commits.
+    #[test]
+    fn an_fsevents_unmount_of_a_watched_directory_runs_a_full_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-fsevents-unmount");
+        fs::create_dir_all(dir.path().join("mnt")).unwrap();
+        let root = w729_root(dir.path());
+        expect_recovering_full_sync(
+            dir.path(),
+            Event::new(EventKind::Remove(RemoveKind::Other))
+                .add_path(root.join("mnt"))
+                .set_info("mount"),
+            &["mnt", "was unmounted"],
+        );
+    }
+
+    /// A file system mounted at a watched directory brings files no event
+    /// names, each of them new to the index: FSEvents reports the mount as
+    /// `Create(Other)` tagged `mount`, and one full sync runs.
+    #[test]
+    fn a_volume_mounted_at_a_watched_directory_runs_a_full_sync() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-fsevents-mount");
+        fs::create_dir_all(dir.path().join("mnt")).unwrap();
+        let root = w729_root(dir.path());
+        expect_recovering_full_sync(
+            dir.path(),
+            Event::new(EventKind::Create(CreateKind::Other))
+                .add_path(root.join("mnt"))
+                .set_info("mount"),
+            &["was mounted at", "mnt"],
+        );
+    }
+
+    /// An unmount of the file system at the project root itself names the
+    /// root, which no relative path stands for; it takes every file away
+    /// without an event each all the same. Both backends' shapes run one
+    /// full sync.
+    #[test]
+    fn an_unmount_of_the_project_root_runs_a_full_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-root-unmount");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let root = w729_root(dir.path());
+        for info in ["unmount", "mount"] {
+            expect_recovering_full_sync(
+                dir.path(),
+                Event::new(EventKind::Remove(RemoveKind::Other))
+                    .add_path(root.clone())
+                    .set_info(info),
+                &["project root", "was unmounted"],
+            );
+        }
+    }
+
+    /// The kernel ends the watch of the project root when the file system
+    /// there is unmounted, so the root is watched again once the unmount
+    /// reaches the loop: a file written there afterwards syncs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unmounted_project_root_is_watched_again() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-root-unmount-rewatch");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, synced, full) = recording_watcher(dir.path());
+        // What the unmount does to the root's watch.
+        watcher
+            .watcher
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("a real backend")
+            .unwatch(&root)
+            .expect("the root was watched");
+        watcher.ingest_notify_event_for_tests(Ok(unmount_event(root.clone())));
+        // Answered only once the loop has handled the unmount before it.
+        watcher.flush_for_tests();
+        // A file written while the full sync is owed would go to that sync.
+        let reconciled = wait_until(|| {
+            full.load(AtomicOrdering::SeqCst) == 1 && watcher.health() == WatchHealth::Healthy
+        });
+        assert!(reconciled, "the unmount of the root runs a full sync");
+        fs::write(dir.path().join("b.ts"), "export const b = 1;\n").unwrap();
+        let written_synced = wait_until(|| saw_path(&synced, "b.ts"));
+        watcher.stop();
+        assert!(
+            written_synced,
+            "the project root is watched again: {:?}",
+            synced.lock().unwrap()
+        );
+    }
+
+    /// A watched directory whose permissions change may let the index read
+    /// the files in it, or stop it, with no event for any file: notify
+    /// reports a chmod of a directory as `Modify(Metadata)` naming the
+    /// directory alone. One full sync runs, and the watcher does not report
+    /// RECOVERING: no event was lost.
+    #[test]
+    fn a_permission_change_of_a_watched_directory_runs_a_full_sync() {
+        use notify::event::MetadataKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-dir-metadata");
+        fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+        fs::write(dir.path().join("src/sub/c.ts"), "export const c = 1;\n").unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log, (release, full_started)) = held_logging_watcher(dir.path());
+        // inotify reports it at the directory's own watch and its parent's.
+        for _ in 0..2 {
+            watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(
+                ModifyKind::Metadata(MetadataKind::Any),
+            ))
+            .add_path(root.join("src/sub"))));
+        }
+        watcher.flush_for_tests();
+        let ran = wait_until(|| full_started.load(AtomicOrdering::SeqCst) == 1);
+        let health = watcher.health();
+        let _ = release.send(());
+        assert!(
+            ran,
+            "a permission change of a watched directory runs a full sync; incremental {:?}",
+            log.incremental.lock().unwrap()
+        );
+        assert_eq!(
+            health,
+            WatchHealth::Healthy,
+            "a permission change loses no event"
+        );
+        log.full
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the full sync commits");
+        watcher.flush_for_tests();
+        let second = log.full.recv_timeout(Duration::from_millis(300)).is_ok();
+        watcher.stop();
+        assert!(!second, "one full sync, not two");
+        assert!(
+            log.incremental.lock().unwrap().is_empty(),
+            "the change takes no path-scoped sync: {:?}",
+            log.incremental.lock().unwrap()
+        );
+    }
+
+    /// Only a watched directory's own metadata change, or a mount, runs the
+    /// full sync: a file's metadata change syncs that file alone, and a
+    /// creation or a data change reported at a watched directory, or a
+    /// creation of no known kind there that is no mount, runs none.
+    #[test]
+    fn a_file_metadata_change_or_another_event_at_a_watched_directory_runs_no_full_sync() {
+        use notify::event::{CreateKind, DataChange, MetadataKind};
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-dir-metadata-guard");
+        fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+        fs::write(dir.path().join("src/sub/c.ts"), "export const c = 1;\n").unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                ..WatchOptions::default()
+            },
+            || Ok(()),
+        );
+        for (shape, event) in [
+            (
+                "a file's permission change",
+                Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
+                    .add_path(root.join("src/sub/c.ts")),
+            ),
+            (
+                "a creation reported at a watched directory",
+                Event::new(EventKind::Create(CreateKind::Folder)).add_path(root.join("src/sub")),
+            ),
+            (
+                "a data change reported at a watched directory",
+                Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                    .add_path(root.join("src/sub")),
+            ),
+            (
+                "a creation of no known kind at a watched directory",
+                Event::new(EventKind::Create(CreateKind::Other)).add_path(root.join("src/sub")),
+            ),
+        ] {
+            watcher.ingest_notify_event_for_tests(Ok(event));
+            watcher.flush_for_tests();
+            assert!(
+                log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+                "{shape} runs no full sync"
+            );
+        }
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert_eq!(
+            incremental,
+            vec![vec!["src/sub/c.ts".to_string()]],
+            "the file's permission change syncs that file alone"
+        );
+    }
+
+    /// Editing files in a watched directory changes the directory's own
+    /// modification time, yet no backend may report that as the directory's
+    /// metadata change, or every edit would run a full sync. Ten seconds of
+    /// creating, writing, replacing and removing files in one run none.
+    #[test]
+    fn editing_files_in_a_watched_directory_runs_no_full_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-edits-no-full-sync");
+        let sub = dir.path().join("src/sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("keep.ts"), "export const keep = 0;\n").unwrap();
+        let (watcher, synced, full) = fenced_recording_watcher(
+            dir.path(),
+            WatchOptions {
+                drift_sentinel: None,
+                ..WatchOptions::default()
+            },
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut round = 0;
+        while Instant::now() < until {
+            round += 1;
+            let made = sub.join(format!("made{}.ts", round % 4));
+            fs::write(&made, format!("export const made = {round};\n")).unwrap();
+            fs::write(
+                sub.join("keep.ts"),
+                format!("export const keep = {round};\n"),
+            )
+            .unwrap();
+            let staged = sub.join("saved.ts.tmp");
+            fs::write(&staged, format!("export const saved = {round};\n")).unwrap();
+            fs::rename(&staged, sub.join("saved.ts")).unwrap();
+            if round % 2 == 0 {
+                fs::remove_file(&made).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Every event the edits caused comes before this file's.
+        fs::write(sub.join("final.ts"), "export const last = 1;\n").unwrap();
+        let settled = wait_until(|| saw_path(&synced, "src/sub/final.ts"));
+        let full = full.load(AtomicOrdering::SeqCst);
+        watcher.stop();
+        assert!(settled, "the last edit syncs: {:?}", synced.lock().unwrap());
+        assert_eq!(full, 0, "{round} rounds of edits run no full sync");
     }
 }
