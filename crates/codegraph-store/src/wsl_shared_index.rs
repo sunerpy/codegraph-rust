@@ -106,4 +106,25 @@ mod tests {
         };
         assert_eq!(guidance_for(&not_io, |_| true), None, "SQLITE_BUSY");
     }
+
+    #[test]
+    fn an_io_error_from_a_rebuild_or_an_uninit_on_a_shared_default_index_explains_the_wsl_fix() {
+        // Both wrap a Store error transparently: their `source()` is the
+        // Store error's own source, so the Store error never shows up on the
+        // chain.
+        let db = "/mnt/c/repo/.codegraph/codegraph.db";
+        let rebuild = anyhow::Error::new(crate::RebuildError::Store(io_error(db)))
+            .context("rebuilding the index");
+        let uninit = anyhow::Error::new(crate::UninitError::Store(io_error(db)))
+            .context("removing the index");
+        for (label, error) in [("rebuild", &rebuild), ("uninit", &uninit)] {
+            let guidance = guidance_for(error.as_ref(), |_| true)
+                .unwrap_or_else(|| panic!("{label}: WSL guidance"));
+            assert!(
+                guidance.contains("CODEGRAPH_DIR=.codegraph-wsl"),
+                "{label}: {guidance}"
+            );
+            assert_eq!(guidance_for(error.as_ref(), |_| false), None, "{label}");
+        }
+    }
 }

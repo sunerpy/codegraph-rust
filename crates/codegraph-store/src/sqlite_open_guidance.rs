@@ -437,4 +437,17 @@ mod tests {
         let guidance = guidance_for(&shared, |_| false).expect("guidance");
         assert!(guidance.starts_with("SQLITE_IOERR: "), "{guidance}");
     }
+
+    #[test]
+    fn an_io_error_from_a_rebuild_or_an_uninit_on_a_shared_index_keeps_the_wsl_guidance() {
+        let shared = || open_error("/mnt/c/repo/.codegraph/codegraph.db", 10);
+        let rebuild = anyhow::Error::new(crate::RebuildError::Store(shared()));
+        let uninit = anyhow::Error::new(crate::UninitError::Store(shared()));
+        for (label, error) in [("rebuild", &rebuild), ("uninit", &uninit)] {
+            assert_eq!(guidance_for(error.as_ref(), |_| true), None, "{label}");
+            // Off the shared drive the same failure gets the I/O hint.
+            let guidance = guidance_for(error.as_ref(), |_| false).expect("guidance");
+            assert!(guidance.starts_with("SQLITE_IOERR: "), "{label}: {guidance}");
+        }
+    }
 }
