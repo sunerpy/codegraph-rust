@@ -1420,6 +1420,20 @@ to match.
   so the scan, the watcher and a full sync judge the project by files inside
   it alone; git's answer is used only to decide whether the git fast path
   may run (`git_pending.rs`).
+- **A linked worktree is read from the `.git` file of every directory
+  (upstream #848, #945).** colby lists a checked-out submodule's files with
+  `git ls-files --recurse-submodules` and asks `classifyGitDir` only of an
+  untracked nested repository and of a gitlink git did not expand, matching
+  the gitdir against
+  `/(^|[\\/])\.git[\\/](modules[\\/][^\\/]+[\\/])?worktrees[\\/]/`
+  anywhere in it. The port asks no git and reads the `.git` file of every
+  directory the scan and the watcher meet, so it also requires the gitdir to
+  end at the worktree's own entry, `worktrees/<name>`: a submodule checked
+  out in a project that is itself a linked worktree points at
+  `.git/worktrees/<wt>/modules/<module>`, which colby's pattern matches
+  though git lists the submodule, and the port indexes it as colby does
+  (`codegraph-core/src/config.rs` `is_linked_worktree_dir`,
+  [CLI reference](../cli.md#live-file-watch)).
 
 ### Path order, not index order
 

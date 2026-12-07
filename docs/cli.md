@@ -1851,12 +1851,17 @@ A linked worktree nested in the project (one `git worktree add` made inside
 it, such as an agent's `.claude/worktrees/<name>/`) is a second copy of a tree,
 so indexing and the watcher skip it whole, whatever the ignore settings: a
 directory whose `.git` is a regular file, not a link, of at most 4 KiB whose
-first line is `gitdir: <path>`, the path running through `.git/worktrees/` or a
-submodule's `.git/modules/<module>/worktrees/`, with `/` or `\` and a drive
-prefix such as `C:/`. Only the text is read, so a pointer into another
-repository's worktrees counts too. A submodule's checkout, an embedded clone
-(a `.git` directory), and a `.git` that is a link, larger, unreadable, or
-without such a first line stay indexed.
+first line is `gitdir: <path>`, the path ending at a worktree's own entry,
+`worktrees/<name>`, and running through `.git/worktrees/` or a submodule's
+`.git/modules/<module>/worktrees/`, with `/` or `\`, a drive prefix such as
+`C:/` and a trailing separator. Only the text is read, so a pointer into
+another repository's worktrees counts too. A submodule's checkout stays
+indexed, in a main checkout (`.git/modules/<module>`) and in a project that is
+itself a linked worktree (`.git/worktrees/<wt>/modules/<module>`), and so do an
+embedded clone (a `.git` directory) and a directory whose `.git` is a link,
+larger, unreadable, or without such a first line. In a main checkout, a
+worktree of a nested submodule or of a submodule whose name holds a `/` is
+indexed too, as upstream's pattern reads it.
 The root `.gitignore` prunes the index
 and the watcher alike, with git's own rules: a slash-less rule applies at any
 depth, a leading or inner `/` anchors it to the project root, `*` and `**` glob,

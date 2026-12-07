@@ -3,7 +3,8 @@
 //! (#2484), `src-build-folders` (#2681, #2687, #2695) and
 //! `cpp-declaration-only-headers` (#3401) tests at `461a5d87`; their scope
 //! halves are the scan-versus-watch tests of `codegraph-watch`
-//! (`tests/scan_watch_scope.rs`).
+//! (`tests/scope/scan_watch_scope.rs`, a module of the
+//! `include_scan_watch_parity` test binary).
 
 use crate::support::{Graph, Project, assert_edge, assert_no_edge};
 
