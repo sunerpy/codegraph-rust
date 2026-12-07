@@ -207,9 +207,6 @@ pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> 
     let mut by_name = members_of_globs(&mut walk, &patterns, |dir, charge| {
         within_root(project_root, dir).and_then(|dir_abs| read_package_name(&dir_abs, charge))
     });
-    if walk.truncated {
-        note_truncated();
-    }
 
     // HarmonyOS/OpenHarmony (ArkTS) modular projects: every module's
     // oh-package.json5 declares its local siblings as `"data": "file:../../
@@ -217,20 +214,24 @@ pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> 
     // member of the same name keeps its directory.
     let root = Path::new(project_root);
     let mut entry_by_name: BTreeMap<String, String> = BTreeMap::new();
-    // Each member folder's entry: its manifest is read once a load, however
-    // many names point at the folder.
+    // Each member folder's entry, once a load however many names point at
+    // the folder, and each manifest's `main`, once a load however many
+    // folder paths name the file.
     let mut entries: HashMap<String, Option<String>> = HashMap::new();
+    let mut mains: HashMap<Vec<u8>, Option<String>> = HashMap::new();
     for (name, dir) in collect_ohpm_file_deps(root) {
         if by_name.contains_key(&name) {
             continue;
         }
-        if let Some(entry) = entries
-            .entry(dir.clone())
-            .or_insert_with(|| read_ohpm_main(root, &dir))
-        {
+        if let Some(entry) = entries.entry(dir.clone()).or_insert_with(|| {
+            read_ohpm_main(root, &dir, &mut mains, &mut |steps| walk.charge(steps))
+        }) {
             entry_by_name.insert(name.clone(), entry.clone());
         }
         by_name.insert(name, dir);
+    }
+    if walk.truncated {
+        note_truncated();
     }
 
     if by_name.is_empty() {
@@ -489,19 +490,67 @@ fn read_ohpm_file_deps(manifest: &Path) -> Vec<(String, String)> {
 
 /// The entry file member directory `dir`'s manifest names in `main`,
 /// project-relative, or `None` when the manifest, the field or a target
-/// inside the project is missing (`readOhpmMain`, `b635dd46` 86-104).
-fn read_ohpm_main(project_root: &Path, dir: &str) -> Option<String> {
+/// inside the project is missing (`readOhpmMain`, `b635dd46` 86-104), or
+/// the load's budget refuses the read. Probing the manifest takes
+/// [`MANIFEST_PROBE_STEPS`] through `charge` first, and reading it each
+/// piece past its first [`MANIFEST_PIECE_STEPS`], as a member's
+/// `package.json` does ([`read_member_manifest`]).
+fn read_ohpm_main(
+    project_root: &Path,
+    dir: &str,
+    mains: &mut HashMap<Vec<u8>, Option<String>>,
+    charge: &mut dyn FnMut(usize) -> bool,
+) -> Option<String> {
     let manifest = if dir.is_empty() {
         project_root.join(OHPM_MANIFEST)
     } else {
         project_root.join(dir).join(OHPM_MANIFEST)
     };
-    let json = read_ohpm_manifest(&manifest)?;
-    let main = json.get("main")?.as_str()?.trim();
-    if main.is_empty() {
+    if !charge(MANIFEST_PROBE_STEPS) {
         return None;
     }
-    project_relative(dir, main).filter(|entry| !entry.is_empty())
+    let main = ohpm_main_of(&manifest, mains, charge)?;
+    project_relative(dir, &main).filter(|entry| !entry.is_empty())
+}
+
+/// The `main` the ohpm manifest at `path` names, trimmed, or `None`, read
+/// as [`read_ohpm_manifest`] reads one (a regular file, no link, within the
+/// default file-size limit), a piece at a time through `charge`. A file
+/// more than one path names, through links inside the project, is read
+/// once a load, by its identity ([`codegraph_core::index_paths::physical_identity_of`]),
+/// kept in `mains`, and recorded as an input for the first path only. One
+/// the loader does not read, a link or a file past the limit, is no input,
+/// as a sync digests each input: only a missing one is, whose digest reads
+/// nothing.
+fn ohpm_main_of(
+    path: &Path,
+    mains: &mut HashMap<Vec<u8>, Option<String>>,
+    charge: &mut dyn FnMut(usize) -> bool,
+) -> Option<String> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        note_read(WorkspaceInput::File(path.to_path_buf()));
+        return None;
+    };
+    if !meta.file_type().is_file() || meta.len() > codegraph_core::config::DEFAULT_MAX_FILE_SIZE {
+        return None;
+    }
+    let identity = codegraph_core::index_paths::physical_identity_of(path);
+    if let Some(main) = identity.as_ref().and_then(|identity| mains.get(identity)) {
+        return main.clone();
+    }
+    #[cfg(test)]
+    tests::note_ohpm_read();
+    note_read(WorkspaceInput::File(path.to_path_buf()));
+    let main = read_charged(path, codegraph_core::config::DEFAULT_MAX_FILE_SIZE, charge)
+        .and_then(|text| {
+            serde_json::from_str::<Value>(&crate::path_aliases::strip_jsonc(&text)).ok()
+        })
+        .and_then(|json| Some(json.get("main")?.as_str()?.trim().to_string()))
+        .filter(|main| !main.is_empty());
+    if let Some(identity) = identity {
+        mains.insert(identity, main.clone());
+    }
+    main
 }
 
 /// Rewrite a bare workspace import to a project-relative path WITHOUT extension
@@ -1217,14 +1266,21 @@ fn read_package_name(dir_abs: &Path, charge: &mut dyn FnMut(usize) -> bool) -> O
 
 /// The text of the member manifest at `path`, read as
 /// [`codegraph_core::source_file::read_regular_to_string`] reads it under
-/// [`codegraph_core::source_file::CONFIG_READ_LIMIT`], a piece at a time:
-/// the first [`MANIFEST_PIECE`] bytes come with the probe, and each further
-/// piece takes [`MANIFEST_PIECE_STEPS`] through `charge` as it is read,
-/// before the next is read or the text parsed. `None` for no regular file,
-/// one past the limit or not UTF-8, and once `charge` refuses a piece.
+/// [`codegraph_core::source_file::CONFIG_READ_LIMIT`], a piece at a time
+/// ([`read_charged`]).
 fn read_member_manifest(path: &Path, charge: &mut dyn FnMut(usize) -> bool) -> Option<String> {
+    read_charged(path, codegraph_core::source_file::CONFIG_READ_LIMIT, charge)
+}
+
+/// The text of the manifest at `path`, read as
+/// [`codegraph_core::source_file::read_regular_to_string`] reads it under
+/// `limit`, a piece at a time: the first [`MANIFEST_PIECE`] bytes come with
+/// the probe, and each further piece takes [`MANIFEST_PIECE_STEPS`] through
+/// `charge` as it is read, before the next is read or the text parsed.
+/// `None` for no regular file, one past the limit or not UTF-8, and once
+/// `charge` refuses a piece.
+fn read_charged(path: &Path, limit: u64, charge: &mut dyn FnMut(usize) -> bool) -> Option<String> {
     use std::io::Read as _;
-    let limit = codegraph_core::source_file::CONFIG_READ_LIMIT;
     let (file, metadata) = codegraph_core::source_file::open_regular_file(path).ok()?;
     if metadata.len() > limit {
         return None;
