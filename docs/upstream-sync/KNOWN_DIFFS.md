@@ -1102,17 +1102,25 @@ to match.
   typed call whose type lacks the method climbs only edges. When the
   value's declaring file, or else the call's own, declares the type, the
   walk is that declaration's own (`esInheritedMethod`) and nothing else.
-  Otherwise it starts from the one class the call can see: the only class
-  of the name, or among several the one the call's file imports, and none
-  when it sees none or more than one. From there it climbs each class's own
-  `extends` edge, and a class whose `extends` resolves to nothing ends the
-  walk. colby falls back to `esClassSupertypes`, which unions the
-  supertypes of every class of the name at every level: a value of an
-  imported `Widget` reached another module's `Widget` base, the first by
-  name, a class two levels up was any class of its base's name, and a known
-  class whose bases lack the method gave way to a namesake's. Only a
-  JavaScript or JSX walk does this; a TypeScript, TSX, Vue, Svelte or Astro
-  walk keeps colby's union (`name_matcher.rs`).
+  Otherwise it starts from the one class the file naming the type can see
+  (the call's own for a local or a field, the value's for a value imported
+  from another module). A file that imports the name sees only the class
+  the import binds, however many classes share the name, and none when the
+  import is a package's, resolves to nothing or binds a function or another
+  value; a file that declares the name itself as no class sees none; any
+  other file sees the only class of the name, and none among several. From
+  there it climbs each class's own `extends` edge, and a class whose
+  `extends` resolves to nothing ends the walk. colby falls back to
+  `esClassSupertypes`, which unions the supertypes of every class of the
+  name at every level: a value of an imported `Widget` reached another
+  module's `Widget` base, the first by name, a `Widget` imported as another
+  module's function or declared as the file's own reached the project class
+  `Widget`'s base, a class two levels up was any class of its base's name,
+  and a known class whose bases lack the method gave way to a namesake's. A
+  `Widget` imported from a package walks nothing in colby either
+  (`tsOutsideTypeDeclaration`). Only a JavaScript or JSX walk does this; a
+  TypeScript, TSX, Vue, Svelte or Astro walk keeps colby's union
+  (`name_matcher.rs`).
 
 ### Synthesis
 
