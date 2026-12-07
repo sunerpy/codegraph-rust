@@ -587,6 +587,47 @@ fn a_call_through_an_interface_reaches_no_namesakes_supertype() {
     );
 }
 
+/// Two JavaScript modules each declare a class `Widget` over a different
+/// base: the walk by a type's name takes the one the call's file imports,
+/// or the file's own `Widget`, which has no base, never the union of every
+/// `Widget`'s bases.
+#[test]
+fn a_javascript_call_walks_only_the_namesake_class_its_file_can_see() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file("src/zeta.js", "export class Zeta {\n  render() {\n    return 1;\n  }\n}\n")
+        .file("src/alpha.js", "export class Alpha {\n  render() {\n    return 2;\n  }\n}\n")
+        .file(
+            "src/a.js",
+            "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n",
+        )
+        .file(
+            "src/b.js",
+            "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n",
+        )
+        .file(
+            "src/c.js",
+            "import { Widget } from './a';\nexport function go() {\n  const w = new Widget();\n  w.render();\n}\n",
+        )
+        .file(
+            "src/d.js",
+            "class Widget {}\nexport function lone() {\n  const w = new Widget();\n  w.render();\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let report = graph.report();
+    assert_eq!(
+        callees(graph, "src/c.js", "go"),
+        ["src/zeta.js:Zeta::render"],
+        "{report}"
+    );
+    assert_eq!(
+        callees(graph, "src/d.js", "lone"),
+        Vec::<String>::new(),
+        "{report}"
+    );
+}
+
 /// The negatives an interface's `extends` keeps: two modules each declaring
 /// an interface of the name, the file's import picks; a name another module
 /// exports, unimported, links nothing; `implements ns.Other<number>` with no
