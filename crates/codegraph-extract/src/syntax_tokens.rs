@@ -372,7 +372,8 @@ pub fn syntax_regions_for(source: &str, language: Language) -> Option<Vec<Syntax
         regions.push(SyntaxRegion {
             start,
             end: start + body.len(),
-            // The grammar the extractor read this block with.
+            // The grammar the block's `lang` names: the extractor's for Vue
+            // and Svelte; Astro's extractor reads every script as TypeScript.
             language: crate::embedded::sfc_script_language(element.attrs, language),
         });
     }

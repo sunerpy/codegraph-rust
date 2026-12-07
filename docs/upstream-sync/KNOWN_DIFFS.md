@@ -647,7 +647,11 @@ to match.
   extractors read on their own since `61776927` and `de0a4eb3`, would be a
   plain, exportable script whose functions another file reaches by name,
   and a Svelte `<script module>` after a self-closing head script would be
-  private (`sfc_scripts.rs`).
+  private. The same element reading opens a block whose opening tag spans
+  several lines (`<script\n  lang="ts"\n>`) and a `<script>` that follows
+  `</script>` on the same line; colby's line reader opens neither, so it
+  judges their declarations private, while here a plain or module script
+  written that way stays exportable (`sfc_scripts.rs`).
 - **A capitalized call in a Svelte app (W7-12).** A component call binds the
   one component of its name in the calling file's directory or below, else
   the one of the project; several in the directory, or several in the

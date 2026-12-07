@@ -191,10 +191,13 @@ All answers are JSON; failures are `{error, code, hint?}` with `bad-request`
 
 `/api/source` classifies the lines with the extractor's own grammars. A Vue,
 Svelte or Astro file is classified through its `<script>` elements, found as
-the extractors find them but in any case, each with the grammar its symbols
-were indexed with: `lang="ts"` or `lang="typescript"` TypeScript, a Vue
+the extractors find them but in any case, each with the grammar its `lang`
+attribute names: `lang="ts"` or `lang="typescript"` TypeScript, a Vue
 `lang="tsx"` TSX, anything else JavaScript, the attribute read as written, so
-`LANG="TS"` is JavaScript. A self-closing `<script … />` has no body and
+`LANG="TS"` is JavaScript. For Vue and Svelte that is the grammar the
+extractor read the block with; an Astro `<script>` without `lang="ts"` is
+highlighted as JavaScript though the extractor reads it as TypeScript, as
+upstream's viewer does. A self-closing `<script … />` has no body and
 covers nothing, and a block also ends at `</script >`. Astro's frontmatter is
 TypeScript, and the markup stays unclassified.
 
