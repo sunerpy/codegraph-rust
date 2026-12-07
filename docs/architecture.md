@@ -220,7 +220,7 @@ An indexing pass sorts a failed source read with `SourceText::of_failed_read`.
 A path that names no regular file any more (`NotFound`, `NotADirectory`, a
 link that loops, or `InvalidInput`, the refusal of an entry that is no regular
 file) gets no row, as a deleted file gets none. Any other failure is
-`SourceText::Unreadable`: the file is recorded with the error's kind and no
+`SourceText::Unreadable`: the file is recorded with how its read failed and no
 content ([`data-model.md`](data-model.md#files)), and the rest of the project
 is indexed. The scan takes each entry's type from its directory's listing and
 admits a file only at a regular file reached through directories and links it

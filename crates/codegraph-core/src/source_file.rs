@@ -85,11 +85,11 @@ impl ReadFailure {
 impl SourceText {
     /// What an indexing pass records of a source file whose read failed with
     /// `error`: [`Self::Unreadable`], with the error's kind and OS code, when
-    /// the file is there but could not be read, and `None` when the path names no regular file the scan admits,
-    /// which then has no row, as a deleted file has none: the file is gone
-    /// (removed, or a directory on its path replaced by a file), the path is
-    /// a link that loops, or it is no regular file once opened (refused with
-    /// `InvalidInput` here).
+    /// the file is there but could not be read, and `None` when the path
+    /// names no regular file the scan admits, which then has no row, as a
+    /// deleted file has none: the file is gone (removed, or a directory on
+    /// its path replaced by a file), the path is a link that loops, or it
+    /// is no regular file once opened (refused with `InvalidInput` here).
     pub fn of_failed_read(error: &io::Error) -> Option<Self> {
         match error.kind() {
             io::ErrorKind::NotFound
