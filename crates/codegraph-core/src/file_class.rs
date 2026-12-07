@@ -386,6 +386,39 @@ mod tests {
         assert!(is_test_file("src/cpp/stack_unittest.cc"));
     }
 
+    /// Upstream #2484 (`is-test-file.test.ts` at `461a5d87`): LLVM's and
+    /// Breakpad's `unittests/` trees hold helpers with no test-like name, and
+    /// glog builds each `*_unittest/` directory as a test program, so every
+    /// file in one is a test, and a suite. A bare `unittest/` is CPython's
+    /// framework, as is the googletest LLVM vendors under
+    /// `third-party/unittest/`, and `unittest2` its backport.
+    #[test]
+    fn unittests_directories_are_test_suites_and_a_bare_unittest_is_not() {
+        for file in [
+            "llvm/unittests/ADT/CountCopyAndMove.h",
+            "unittests/ADT/FoldingSet.cpp",
+            "clang-tools-extra/clangd/unittests/Annotations.cpp",
+            "src/client/windows/unittests/dump_analysis.cc",
+            "src/dcheck_unittest/glog_dcheck.cc",
+            "src/includes_unittest/glog_includes_logging.cc",
+            "tools/net-unittests/fake_socket.py",
+        ] {
+            assert!(is_test_path(file), "{file}");
+            assert!(is_test_suite_path(file), "{file}");
+            assert!(is_test_file(file), "{file}");
+        }
+        for file in [
+            "Lib/unittest/mock.py",
+            "Lib/unittest/__init__.py",
+            "third-party/unittest/googletest/src/gtest.cc",
+            "unittest2/case.py",
+        ] {
+            assert!(!is_test_path(file), "{file}");
+            assert!(!is_test_suite_path(file), "{file}");
+            assert!(!is_test_file(file), "{file}");
+        }
+    }
+
     use super::*;
 
     #[test]

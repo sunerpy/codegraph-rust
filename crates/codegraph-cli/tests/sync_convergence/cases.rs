@@ -31219,3 +31219,97 @@ pub fn tsx_route_layout_namesake_added() -> Case {
             "function Shell @src/components/Shell.tsx",
         )
 }
+
+// ----- the scan's default readings (PR-SCAN) --------------------------------
+
+const SRC_BUILD_APP: &str = "import { feature } from './build/feature';\n\nexport function run(): number {\n  return feature();\n}\n";
+const SRC_BUILD_FEATURE: &str = "export function feature(): number {\n  return 1;\n}\n";
+
+/// Upstream #2681: a feature kept in `src/build/` arrives, is indexed and
+/// satisfies the import, and goes again.
+pub fn typescript_feature_in_src_build_comes_and_goes() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("src/app.ts", SRC_BUILD_APP)
+        .write("src/build/feature.ts", SRC_BUILD_FEATURE)
+        .edge_after(
+            "function run",
+            "calls",
+            "function feature @src/build/feature.ts",
+        )
+        .then()
+        .remove("src/build/feature.ts")
+        .no_edge_after("function run", "calls", "function feature")
+}
+
+/// Upstream #2681: the JavaScript a build writes into `src/build/` is never
+/// indexed, so its namesake never takes the call from the module the app
+/// imports.
+pub fn javascript_build_output_in_src_build_stays_out() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::TypeScript])
+        .file("src/app.ts", SRC_BUILD_APP)
+        .file("src/build/feature.ts", SRC_BUILD_FEATURE)
+        .write(
+            "src/build/out.js",
+            "export function feature() {\n  return 2;\n}\n",
+        )
+        .edge_throughout(
+            "function run",
+            "calls",
+            "function feature @src/build/feature.ts",
+        )
+}
+
+const GODOT_PROJECT: &str = "config_version=5\n\n[application]\n\nconfig/name=\"Game\"\n";
+const ADDON_HELPER: &str = "export function helper(): number {\n  return 1;\n}\n";
+const ADDON_CALLER: &str = "export function run(): number {\n  return helper();\n}\n";
+
+/// OD-B17: a `project.godot` arriving beside `addons/` makes it a Godot
+/// project's vendored plugins, which leave the index; when it goes, they
+/// come back.
+pub fn godot_project_file_comes_and_goes_beside_addons() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("addons/helper.ts", ADDON_HELPER)
+        .file("src/app.ts", ADDON_CALLER)
+        .write("project.godot", GODOT_PROJECT)
+        .edge_before("function run", "calls", "function helper @addons/helper.ts")
+        .no_edge_after("function run", "calls", "function helper")
+        .then()
+        .remove("project.godot")
+        .edge_after("function run", "calls", "function helper @addons/helper.ts")
+}
+
+/// The default directory globs: a CMake build tree written beside the source
+/// is never indexed, so its namesake never takes the call.
+pub fn c_cmake_build_tree_stays_out() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::C])
+        .file("src/util.c", "int helper(void) {\n    return 1;\n}\n")
+        .file(
+            "src/main.c",
+            "int helper(void);\n\nint main(void) {\n    return helper();\n}\n",
+        )
+        .write(
+            "cmake-build-debug/gen/helper.c",
+            "int helper(void) {\n    return 2;\n}\n",
+        )
+        .edge_throughout("function main", "calls", "function helper @src/util.c")
+}
+
+/// Upstream #3401: a `.h` that gains a declaration with a reference
+/// parameter and a default argument is read as C++.
+pub fn c_header_gains_cpp_declaration_syntax() -> Case {
+    Case::new(Change::HeaderFlip, &[Language::C, Language::Cpp])
+        .file(
+            "path.h",
+            "#pragma once\n\nint path_length(const char *path);\n",
+        )
+        .file(
+            "main.c",
+            "#include \"path.h\"\n\nint main(void) {\n    return path_length(\"a\");\n}\n",
+        )
+        .write(
+            "path.h",
+            "#pragma once\n\nint path_length(const char *path);\nbool read_path(bstr_t& path, int depth = 0);\n",
+        )
+        .edge_throughout("file:main.c", "imports", "file:path.h")
+        .file_language_after("path.h", "cpp")
+}

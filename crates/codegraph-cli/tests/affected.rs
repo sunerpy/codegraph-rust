@@ -288,3 +288,58 @@ fn affected_filter_glob_still_overrides_the_heuristic() {
         "a filtered-out test file must remain reachable, got: {affected_files:?}"
     );
 }
+
+/// Upstream #2484 (`cli-affected-test-conventions.test.ts` at `461a5d87`,
+/// the case that commit added): a file in LLVM's `unittests/` tree is a test
+/// whatever its name, so `affected` reports it for the header and the
+/// source it exercises.
+#[test]
+fn affected_reports_a_file_in_an_llvm_unittests_tree() {
+    let dir = TestDir::new("llvm-unittests");
+    let project = dir.path().join("llvm");
+    for (relative, text) in [
+        (
+            "include/llvm/ADT/FoldingSet.h",
+            "#pragma once\n\nint FoldingSetSize();\n",
+        ),
+        (
+            "lib/Support/FoldingSet.cpp",
+            "#include \"llvm/ADT/FoldingSet.h\"\n\nint FoldingSetSize() { return 0; }\n",
+        ),
+        (
+            "unittests/ADT/FoldingSet.cpp",
+            "#include \"llvm/ADT/FoldingSet.h\"\n\nvoid SizesTheSet() { FoldingSetSize(); }\n",
+        ),
+    ] {
+        let path = project.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let p = project.to_str().unwrap();
+    let (out, err, ok) = cli(&["init", p]);
+    assert!(ok, "init failed: stdout={out} stderr={err}");
+
+    let mut args = vec![
+        "affected",
+        "include/llvm/ADT/FoldingSet.h",
+        "lib/Support/FoldingSet.cpp",
+        "-p",
+        p,
+    ];
+    args.push("--depth");
+    args.push("5");
+    let (stdout, err, ok) = cli(&args);
+    assert!(ok, "affected failed: stdout={stdout} stderr={err}");
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout).expect("affected emits valid JSON on stdout");
+    let affected_files = string_array(&value, "affectedFiles");
+    assert!(
+        affected_files.contains(&"unittests/ADT/FoldingSet.cpp".to_string()),
+        "the unit test depends on what it tests: {affected_files:?}"
+    );
+    assert_eq!(
+        string_array(&value, "affectedTests"),
+        ["unittests/ADT/FoldingSet.cpp"],
+        "a file in a unittests/ tree is a test, whatever its name"
+    );
+}
