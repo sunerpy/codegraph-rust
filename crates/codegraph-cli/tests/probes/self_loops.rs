@@ -1,10 +1,13 @@
-//! A method guessed by its name alone is never the method making the call
-//! when the receiver is another object (upstream `0b194448`,
+//! A receiver-word guess never takes the method making the call when the
+//! receiver is another object (upstream `0b194448`,
 //! `isForeignReceiverSelfLoop` at `461a5d87`): a wrapper handing its call on,
-//! as `wrapped.unbind(value)` inside `unbind`, gets no edge back to itself.
-//! A call through `this` or `self`, a Go call, and a C# extension method
-//! calling itself on an element a lambda of its body receives (upstream
-//! `092e6cf8`) keep theirs.
+//! as `wrapped.unbind(value)` inside `unbind`, gets no edge back to itself
+//! from that guess. A call through `this` or `self`, a Go call, and a C#
+//! extension method calling itself on an element a lambda of its body
+//! receives (upstream `092e6cf8`) keep theirs. The ignored probes hold
+//! upstream's result for C# extension-method declarations read more narrowly
+//! here; the last probe pins a self loop the exact-name match makes, as
+//! upstream's does.
 
 use super::support::{Graph, Project};
 
@@ -199,4 +202,172 @@ fn a_method_value_taken_through_another_object_references_no_self() {
         "method WrappedEmitter::once",
         Some("function-ref"),
     );
+}
+
+/// The C# file of the declaration-reading probes below: the struct
+/// `PropValue`, whose `Elements` hold more of it, and the static class
+/// `ValueTrees` holding `methods`. The receiver `value` shares the word
+/// `Value` with `ValueTrees`, and no type is named `Value`, so each method's
+/// call on it reaches the one-candidate guess by name.
+fn value_trees(methods: &[String]) -> String {
+    format!(
+        "using System;\nusing System.Collections.Generic;\nusing System.Diagnostics.CodeAnalysis;\nusing System.Linq;\n\nnamespace App.Support\n{{\n    public struct PropValue\n    {{\n        public List<PropValue> Elements;\n    }}\n\n    public static class ValueTrees\n    {{\n{}    }}\n}}\n",
+        methods.concat()
+    )
+}
+
+/// One method of [`value_trees`]: `attributes`, whole lines, above `name`
+/// declared with the first parameter `this_param`, calling itself on each
+/// element of `@this.Elements` a lambda receives.
+fn element_recursion(attributes: &str, name: &str, this_param: &str) -> String {
+    format!(
+        "{attributes}        public static object {name}({this_param})\n        {{\n            return @this.Elements.Select(value => value.{name}()).ToArray();\n        }}\n\n"
+    )
+}
+
+/// Upstream's result for a `this` parameter with `ref` or `in` written
+/// before `this` (`ref this PropValue @this`), which upstream's
+/// `isCsharpExtensionMethod` reads as an extension method: the recursion on
+/// a lambda's element keeps its edge. The declaration reading this port
+/// shares with extension-method resolution takes a `this` written first
+/// only, so the rule drops those two edges; `this ref`, beside them, keeps
+/// its edge today.
+#[test]
+#[ignore = "B-CS2: an extension method's this parameter is read with ref or in written before this"]
+fn an_extension_method_with_ref_or_in_before_this_keeps_its_element_recursion() {
+    let source = value_trees(&[
+        element_recursion("", "RefWalk", "ref this PropValue @this"),
+        element_recursion("", "InWalk", "in this PropValue @this"),
+        element_recursion("", "ThisRefWalk", "this ref PropValue @this"),
+    ]);
+    let project = Project::new().file("src/ValueTrees.cs", &source).index();
+    let graph = project.graph();
+    assert_eq!(
+        self_loops(graph, "src/ValueTrees.cs"),
+        ["InWalk", "RefWalk", "ThisRefWalk"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream's result for an extension method under an attribute that writes
+/// the method's name and a parenthesis (`[Obsolete("Use Flatten(depth)
+/// instead")]`): upstream reads the declaration past its attributes, and the
+/// recursion on a lambda's element keeps its edge. This port reads the
+/// parameter list after the first `Flatten(` from the node's first line,
+/// takes `depth` for it and drops the edge; `Unwrap`, whose attribute writes
+/// its name with no parenthesis, keeps its edge today.
+#[test]
+#[ignore = "B-CS2: an extension method's declaration is read past an attribute that writes its name and a parenthesis"]
+fn an_extension_method_under_an_attribute_writing_its_name_keeps_its_element_recursion() {
+    let source = value_trees(&[
+        element_recursion(
+            "        [Obsolete(\"Use Flatten(depth) instead\")]\n",
+            "Flatten",
+            "this PropValue @this",
+        ),
+        element_recursion(
+            "        [Obsolete(\"Use Unwrap with a depth instead\")]\n",
+            "Unwrap",
+            "this PropValue @this",
+        ),
+    ]);
+    let project = Project::new().file("src/ValueTrees.cs", &source).index();
+    let graph = project.graph();
+    assert_eq!(
+        self_loops(graph, "src/ValueTrees.cs"),
+        ["Flatten", "Unwrap"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream's result for an extension method under twelve lines of
+/// attributes: upstream reads the declaration past all of them, and the
+/// recursion on a lambda's element keeps its edge. This port reads twelve
+/// lines from the node's first line, which holds the first attribute, finds
+/// no parameter list and drops the edge; `Shallow`, under eleven lines,
+/// keeps its edge today.
+#[test]
+#[ignore = "B-CS2: an extension method's declaration is read past any number of attribute lines"]
+fn an_extension_method_under_twelve_attribute_lines_keeps_its_element_recursion() {
+    let suppressions = |count: usize| -> String {
+        (1..=count)
+            .map(|n| format!("        [SuppressMessage(\"Usage\", \"CA22{n:02}\")]\n"))
+            .collect()
+    };
+    let source = value_trees(&[
+        element_recursion(&suppressions(12), "Stacked", "this PropValue @this"),
+        element_recursion(&suppressions(11), "Shallow", "this PropValue @this"),
+    ]);
+    let project = Project::new().file("src/ValueTrees.cs", &source).index();
+    let graph = project.graph();
+    assert_eq!(
+        self_loops(graph, "src/ValueTrees.cs"),
+        ["Shallow", "Stacked"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// Each `calls` edge from a method of `file` to itself, as `<name>
+/// <resolvedBy> <confidence>`, sorted.
+fn self_loop_edges(graph: &Graph, file: &str) -> Vec<String> {
+    let mut lines: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "calls" && edge.source == edge.target)
+        .filter_map(|edge| {
+            let node = graph.node(&edge.source)?;
+            (node.file_path == file && node.kind == "method").then(|| {
+                format!(
+                    "{} {} {}",
+                    node.name,
+                    edge.resolved_by().unwrap_or("-"),
+                    edge.confidence()
+                        .map_or_else(|| "-".to_string(), |confidence| confidence.to_string()),
+                )
+            })
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// Where the rule stops: a Scala or Swift wrapper handing its call down a
+/// receiver chain (`holder.wrapped.unbind(value)` inside `unbind`). The
+/// receiver-word guess is refused as above; the call then matches by its
+/// bare name `unbind`, as upstream records the call in both languages
+/// (KNOWN_DIFFS "Nested receivers"), and the exact-name match takes the one
+/// `unbind`, the caller itself, at 0.9. Upstream's exact-name match links a
+/// lone candidate at 0.9 too, so this self loop is upstream's as well; the
+/// probe pins today's edge and score. Each language has a tree of its own:
+/// beside the Scala `unbind`, the Swift call has two candidates, and its
+/// pick, being the caller itself, keeps the proximity score (0.4).
+#[test]
+fn a_wrapper_calling_down_a_receiver_chain_links_back_by_its_bare_name() {
+    let scala = Project::new()
+        .file(
+            "wrapper/Form.scala",
+            "package play.api.data\n\nclass WrappedMapping(holder: Holder) {\n  def unbind(value: String): String = holder.wrapped.unbind(value)\n}\n",
+        )
+        .index();
+    let swift = Project::new()
+        .file(
+            "wrapper/Mapping.swift",
+            "class WrappedMapping {\n  let holder: AnyObject\n\n  init(holder: AnyObject) {\n    self.holder = holder\n  }\n\n  func unbind(_ value: String) -> String {\n    return holder.wrapped.unbind(value)\n  }\n}\n",
+        )
+        .index();
+    for (project, file) in [
+        (&scala, "wrapper/Form.scala"),
+        (&swift, "wrapper/Mapping.swift"),
+    ] {
+        let graph = project.graph();
+        assert_eq!(
+            self_loop_edges(graph, file),
+            ["unbind exact-match 0.9"],
+            "{file}\n{}",
+            graph.report()
+        );
+    }
 }
