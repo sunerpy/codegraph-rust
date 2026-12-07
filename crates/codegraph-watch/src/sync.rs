@@ -1086,6 +1086,15 @@ fn sync_paths_with_store(
         &policy,
         requested.iter().map(String::as_str),
     )?);
+    // A nested `.git` file that came, went or changed may make the folder
+    // holding it a linked worktree, pruned whole, or no longer one (upstream
+    // #848, #945): its files join the paths the same way.
+    paths.extend(crate::godot_addons::files_below_changed_git_pointers(
+        store,
+        project_root,
+        &policy,
+        requested.iter().map(String::as_str),
+    )?);
     // The project's custom Lua loaders and module roots (#1617), compared
     // with the settings the index records before anything changes, once
     // every marker the first change withdraws is read: new settings

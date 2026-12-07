@@ -5,6 +5,11 @@
 //! such a `project.godot` hands the folder's files, indexed and on disk, to
 //! its per-path pass, which keeps or drops each as the scan would; the
 //! watcher watches the folder again when it is back in scope.
+//!
+//! A nested `.git` file moves its folder the same way: one that names a
+//! worktree makes the folder a linked worktree, pruned whole
+//! (`codegraph_core::config::is_linked_worktree_dir`), so a sync handed such
+//! a `.git` hands the folder's files to its per-path pass too.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -31,6 +36,34 @@ pub(crate) fn files_beside_changed_projects<'a>(
         .into_iter()
         .filter_map(|relative| policy.godot_addons_beside(relative))
         .collect::<BTreeSet<_>>();
+    files_of_folders(store, project_root, policy, &folders)
+}
+
+/// The files of every folder holding a `.git` among `requested` (project
+/// paths) whose parent the policy watches (`WatchPolicy::git_pointer_dir`),
+/// found as [`files_beside_changed_projects`] finds an `addons/` folder's.
+pub(crate) fn files_below_changed_git_pointers<'a>(
+    store: &Store,
+    project_root: &Path,
+    policy: &WatchPolicy,
+    requested: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<PathBuf>> {
+    let folders = requested
+        .into_iter()
+        .filter_map(|relative| policy.git_pointer_dir(relative))
+        .collect::<BTreeSet<_>>();
+    files_of_folders(store, project_root, policy, &folders)
+}
+
+/// The indexed files below each of `folders` (project paths), and the
+/// regular files on disk below them in the directories the policy watches,
+/// sorted.
+fn files_of_folders(
+    store: &Store,
+    project_root: &Path,
+    policy: &WatchPolicy,
+    folders: &BTreeSet<String>,
+) -> Result<Vec<PathBuf>> {
     if folders.is_empty() {
         return Ok(Vec::new());
     }
@@ -43,7 +76,7 @@ pub(crate) fn files_beside_changed_projects<'a>(
             files.insert(path);
         }
     }
-    for folder in &folders {
+    for folder in folders {
         walk(project_root, policy, folder, &mut files);
     }
     Ok(files

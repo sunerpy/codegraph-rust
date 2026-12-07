@@ -174,6 +174,32 @@ impl WatchPolicy {
             )
     }
 
+    /// Whether the directory `relative`, which this policy does not watch, is
+    /// still watched (not below it) for its `.git` file: a linked worktree
+    /// nested in the project (`codegraph_core::config::is_linked_worktree_dir`),
+    /// whose pointer's going brings it back into scope with no event of its
+    /// files.
+    pub fn watches_for_git_pointer(&self, relative: &str) -> bool {
+        !self.is_always_ignored(relative)
+            && codegraph_core::config::is_linked_worktree_dir(&self.root.join(relative))
+    }
+
+    /// The directory holding `relative` when it names a `.git` below the
+    /// project root, in a directory whose parent is watched: one that is in
+    /// scope unless its `.git` makes it a linked worktree
+    /// (`codegraph_core::config::is_linked_worktree_dir`). A `.git` file that
+    /// comes, goes or changes there moves the directory's files in or out of
+    /// scope, though none of them changed.
+    pub fn git_pointer_dir(&self, relative: &str) -> Option<String> {
+        let (dir, name) = relative.rsplit_once('/')?;
+        if name != ".git" || self.is_always_ignored(dir) {
+            return None;
+        }
+        dir.rsplit_once('/')
+            .is_none_or(|(parent, _)| self.should_watch_dir(parent))
+            .then(|| dir.to_string())
+    }
+
     pub fn should_watch_dir(&self, relative: &str) -> bool {
         !self.is_always_ignored(relative) && !self.is_ignored(relative, true)
     }
@@ -758,6 +784,35 @@ mod tests {
         assert!(!policy.should_handle_file("addons/vendor_plugin/plugin.gd"));
         assert!(policy.should_watch_dir("src/gameplay"));
         assert!(policy.should_handle_file("src/gameplay/player.gd"));
+    }
+
+    /// A `.git` below the root names the directory holding it, unless that
+    /// directory's parent is pruned or it is the index's own; a nested
+    /// linked worktree, pruned, is still watched for its `.git`.
+    #[test]
+    fn a_nested_git_pointer_names_its_directory() {
+        let dir = crate::sync::tests::TestDir::new("watch-policy-git-pointer");
+        std::fs::create_dir_all(dir.path().join("wt")).unwrap();
+        std::fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        let policy = WatchPolicy::new(dir.path());
+        assert_eq!(policy.git_pointer_dir("wt/.git").as_deref(), Some("wt"));
+        assert_eq!(policy.git_pointer_dir("a/b/.git").as_deref(), Some("a/b"));
+        for relative in [
+            ".git",
+            "wt/.gitignore",
+            "wt/src/.git",
+            "node_modules/pkg/.git",
+            ".codegraph/x/.git",
+        ] {
+            assert_eq!(policy.git_pointer_dir(relative), None, "{relative}");
+        }
+        assert!(!policy.should_watch_dir("wt"));
+        assert!(policy.watches_for_git_pointer("wt"));
+        assert!(!policy.watches_for_git_pointer("node_modules"));
     }
 
     #[test]

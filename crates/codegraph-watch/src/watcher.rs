@@ -412,9 +412,12 @@ fn collect_watch_tree(root: &Path, policy: &WatchPolicy) -> (Vec<PathBuf>, bool)
                 // what keeps us out of node_modules/.venv/__pycache__/.git/etc.
                 // An ignored `config/` or `layout/` is still watched, not below
                 // it, for a Shopify theme marker, which counts wherever it is
-                // (W4-LIQ-01).
+                // (W4-LIQ-01), and a nested linked worktree for its `.git`,
+                // whose going brings it back.
                 Some(relative) if !policy.should_watch_dir(&relative) => {
-                    if policy.watches_for_theme_markers(&relative) {
+                    if policy.watches_for_theme_markers(&relative)
+                        || policy.watches_for_git_pointer(&relative)
+                    {
                         dirs.push(path);
                     }
                     continue;
@@ -454,7 +457,8 @@ struct TreeWalk {
 /// directory created in it afterwards has an event of its own and one created
 /// earlier is listed (upstream's `watchTree(dir, markExisting)` before #2025).
 /// An ignored `config/` or `layout/` is read for its files, which may mark a
-/// Shopify theme (W4-LIQ-01), and nothing below it. Symlinks are only noted,
+/// Shopify theme (W4-LIQ-01), and nothing below it; a nested linked worktree
+/// is registered for its `.git` and nothing below it. Symlinks are only noted,
 /// as there. Once it has taken one file past `limit`, the walk takes no more
 /// and only lists the remaining directories. A directory that cannot be read
 /// is skipped.
@@ -491,7 +495,9 @@ fn collect_arrived_tree(
                 }
                 match policy.normalize_relative(&path) {
                     Some(relative) if !policy.should_watch_dir(&relative) => {
-                        if policy.watches_for_theme_markers(&relative) {
+                        if policy.watches_for_theme_markers(&relative)
+                            || policy.watches_for_git_pointer(&relative)
+                        {
                             stack.push((path, false));
                         }
                     }
@@ -739,7 +745,8 @@ fn register_new_dirs_with(
 /// per-directory backends, ignoring a failure as [`register_new_dirs`] does; a
 /// no-op on the recursive ones. `dir` is a directory the walk of an arriving
 /// tree is about to read ([`collect_arrived_tree`]), or a new ignored one
-/// watched for a Shopify theme marker (W4-LIQ-01).
+/// watched for a Shopify theme marker (W4-LIQ-01) or a new nested linked
+/// worktree watched for its `.git`.
 fn register_dir_alone(watcher: &SharedWatcher, dir: &Path) {
     if watch_registration(platform_watch_backend()) == WatchRegistration::SingleRootRecursive {
         return;
@@ -2143,28 +2150,47 @@ fn event_loop(ctx: EventLoopCtx) {
                     }
                 }
 
+                // A `.git` below the root that came, went or changed as a
+                // file may make the directory holding it a linked worktree,
+                // pruned whole, or no longer one (upstream #848, #945), though
+                // none of its files changed: the `.git` goes to the sync,
+                // which reclassifies the directory's files. A `.git`
+                // directory created or changed in place, an embedded clone at
+                // work, moves nothing.
+                let git_pointers = normalized
+                    .iter()
+                    .filter(|(path, _, is_control)| {
+                        !is_control && !(creates_or_modifies && path.is_dir())
+                    })
+                    .filter_map(|(_, relative, _)| {
+                        let dir = runtime_scope.policy.git_pointer_dir(relative)?;
+                        Some((relative.clone(), dir))
+                    })
+                    .collect::<BTreeMap<_, _>>();
                 // A `project.godot` that came or went moves the `addons/`
-                // beside it in or out of scope (OD-B17): the folder is met as
-                // if it had an event of its own, so a folder back in scope is
-                // watched again, and walked when the watcher does not know it;
-                // the sync handed the `project.godot` reclassifies its files.
-                // Met with no removal hint of the batch's: the folder is
-                // there or not whatever removed the `project.godot`.
-                let godot_addons = normalized
+                // beside it in or out of scope (OD-B17), and such a `.git` its
+                // directory: the folder is met as if it had an event of its
+                // own, so a folder back in scope is watched again, and walked
+                // when the watcher does not know it; the sync handed the
+                // `project.godot` or the `.git` reclassifies its files. Met
+                // with no removal hint of the batch's: the folder is there or
+                // not whatever removed the file.
+                let moved_folders = normalized
                     .iter()
                     .filter(|(_, _, is_control)| !is_control)
                     .filter_map(|(_, relative, _)| {
                         runtime_scope.policy.godot_addons_beside(relative)
                     })
-                    .filter(|addons| normalized.iter().all(|(_, relative, _)| relative != addons))
+                    .chain(git_pointers.values().cloned())
+                    .filter(|folder| normalized.iter().all(|(_, relative, _)| relative != folder))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
-                    .map(|addons| (project_root.join(&addons), addons, false, true))
+                    .map(|folder| (project_root.join(&folder), folder, false, true))
                     .collect::<Vec<_>>();
-                for (path, relative, is_control, godot_addons) in normalized
+                for (path, relative, is_control, moved_folder) in normalized
                     .into_iter()
                     .map(|(path, relative, is_control)| (path, relative, is_control, false))
-                    .chain(godot_addons)
+                    .chain(moved_folders)
                 {
                     if is_control || !runtime_scope.enabled {
                         continue;
@@ -2198,7 +2224,7 @@ fn event_loop(ctx: EventLoopCtx) {
                             ),
                         );
                     }
-                    let removal = if godot_addons {
+                    let removal = if moved_folder {
                         RemovalHint::None
                     } else {
                         effective_removal(removal, &relative, &known_dirs, path.is_dir())
@@ -2262,6 +2288,18 @@ fn event_loop(ctx: EventLoopCtx) {
                                     });
                             }
                         }
+                    }
+                    // A new nested linked worktree is watched for its `.git`
+                    // alone, whose going brings the worktree back into scope.
+                    if path.is_dir()
+                        && !runtime_scope.policy.should_watch_dir(&relative)
+                        && runtime_scope.policy.watches_for_git_pointer(&relative)
+                        && !known_dirs.contains(&relative)
+                        && !fs::symlink_metadata(&path)
+                            .is_ok_and(|meta| meta.file_type().is_symlink())
+                    {
+                        register_dir_alone(&watcher, &path);
+                        known_dirs.insert(relative.clone());
                     }
                     if path.is_dir() && runtime_scope.policy.should_watch_dir(&relative) {
                         // A new link is the scan's to follow (above); a new real
@@ -2385,7 +2423,8 @@ fn event_loop(ctx: EventLoopCtx) {
                         &control_paths,
                         &relative,
                         path.is_dir(),
-                    ) {
+                    ) || git_pointers.contains_key(&relative)
+                    {
                         queue_with_aliases(
                             &mut pending,
                             &link_state,
