@@ -1094,6 +1094,14 @@ to match.
   name like any other reference: on rebar3, 833 `?config(…)` uses (Common
   Test's macro, from a header outside the project) bound a vendored
   module's `-type config()` (`name_matcher.rs`).
+- **A JavaScript walk by a type's name (#2726).** When several JavaScript or
+  JSX classes share a type's name, the walk by name a typed call falls back
+  to takes the one the call's file declares or the one its import of the
+  name binds, and walks nothing when it sees none or more than one. colby's
+  `esClassSupertypes` unions the supertypes of every class of the name, so a
+  value of an imported `Widget` reached another module's `Widget` base, the
+  first by name. A TypeScript, Vue or Svelte walk keeps colby's union
+  (`name_matcher.rs`).
 
 ### Synthesis
 
