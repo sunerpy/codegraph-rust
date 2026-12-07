@@ -2756,11 +2756,13 @@ task completion, an `<agent-message …>` subagent hand-back, or a
 `<cross-session-message …>` message from another local session. A real prompt
 that mentions one of these tags, or adds a question after the envelope, is not
 suppressed. If no index is found or no query is provided, the hook exits cleanly
-and silently. A stdin payload whose `prompt` is empty, blank, `null` or missing
-provides no query; only stdin that is not such a JSON payload is read whole as
-the query. It is silent too when the folder it starts from, or the index it
-finds above it, is a [sensitive folder](mcp.md#sensitive-folders), and it does
-not look above such a folder.
+and silently. Stdin that is JSON is the payload, and only a string `prompt` and
+a string `cwd` are read from it: a `prompt` that is empty or blank, not a string
+or missing, or JSON that is not an object, provides no query, and a `cwd` that
+is not a string is not used. Only stdin that is not JSON is read whole as the
+query. It is silent too when the folder it starts from, or the index it finds
+above it, is a [sensitive folder](mcp.md#sensitive-folders), and it does not
+look above such a folder.
 
 While another process writes the index, a rebuild or an incremental sync that
 holds the index lock, the hook injects nothing: as `status` does, it stops

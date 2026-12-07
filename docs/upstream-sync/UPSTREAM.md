@@ -348,11 +348,15 @@ does not get it: a prompt submitted during a sync gets no context. The hook
 records no gate outcome (`noop-rebuild` is a telemetry counter, and telemetry is
 excluded), and it never writes: upstream's one hook write, filling an empty
 segment vocabulary, has no counterpart, since Rust derives the segments at
-query time. The reminders are stripped from a prompt given with `--query` or as
-raw stdin too, which upstream's hook, reading only the JSON payload, does not
-take. Whitespace, after a tag name and in the trim, is Unicode `White_Space`, as
-the subagent hand-back check already reads it, where upstream's `\s` and
-`trim` also take U+FEFF and not U+0085.
+query time. Upstream's hook reads only a JSON payload: it is silent for stdin
+that is not JSON and has no `--query`. Rust, as before this change, takes stdin
+that is not JSON whole as the query, as it takes `--query`, and strips the
+reminders from both too. From a payload Rust reads `prompt` and `cwd` only when
+they are strings, where upstream converts any value with `String()`, so a
+`prompt` or `cwd` that is a list of one string is read as that string there and
+not here. Whitespace, after a tag name and in the trim, is Unicode
+`White_Space`, as the subagent hand-back check already reads it, where
+upstream's `\s` and `trim` also take U+FEFF and not U+0085.
 
 ### 2026-12-06 — A deprioritize rule that globset cannot compile or build is ignored
 

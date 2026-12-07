@@ -1395,18 +1395,6 @@ fn cmd_self_update(check: bool, force: bool, tag: Option<String>) -> Result<()> 
     Ok(())
 }
 
-/// Claude Code `UserPromptSubmit` payload piped on stdin: `{"prompt", "cwd"}`
-/// (upstream `bin/codegraph.ts:1199-1201`). Permissive: extra fields are
-/// ignored and a non-JSON body is handled by the raw-string fallback in
-/// [`cmd_prompt_hook`], so this never fails the hook.
-#[derive(Debug, Default, serde::Deserialize)]
-struct PromptHookPayload {
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    cwd: Option<String>,
-}
-
 /// Claude Code's documented inline hook-output limit (#1694). Larger output is
 /// persisted to a file and the model sees only a short preview.
 const CLAUDE_CODE_INLINE_HOOK_OUTPUT_LIMIT: usize = 10_000;
@@ -1557,13 +1545,14 @@ fn system_reminder_tag_len(after_name: &str) -> Option<usize> {
 /// - silent — nothing verified → zero-cost no-op.
 ///
 /// Input: an explicit `--query`/positional arg (raw-string path) wins; else
-/// stdin is parsed as the `{prompt,cwd}` JSON payload, whose `prompt` alone is
-/// the query (none when it is empty, blank, null or missing), and only stdin
-/// that is no such payload is the literal query. Either way the desktop app's
-/// `<system-reminder>` blocks are removed first ([`strip_system_reminders`]),
-/// and a prompt that is then empty, or entirely a host envelope (a task
-/// notification, a subagent hand-back, another session's message), gets
-/// nothing. Project resolution: payload `.cwd` →
+/// stdin that is JSON is the `{prompt,cwd}` payload, of which only a string
+/// `prompt` is the query (none when it is empty or blank, of another type or
+/// missing, or when the JSON is not an object) and only a string `cwd` is
+/// read, and only stdin that is not JSON is the literal query. Either way the
+/// desktop app's `<system-reminder>` blocks are removed first
+/// ([`strip_system_reminders`]), and a prompt that is then empty, or entirely
+/// a host envelope (a task notification, a subagent hand-back, another
+/// session's message), gets nothing. Project resolution: payload `.cwd` →
 /// `--path` → cwd; a system or credential folder gets nothing
 /// ([`prompt_hook_project`]), and so does an index another process is writing
 /// once the hook has waited [`STATUS_LEASE_TIMEOUT`] for its lease. Honors the
@@ -1582,11 +1571,22 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         _ => {
             let mut buf = String::new();
             io::stdin().read_to_string(&mut buf).ok();
-            match serde_json::from_str::<PromptHookPayload>(&buf) {
-                // A payload's query is its prompt and nothing else: one whose
-                // prompt is empty, blank, null or missing has none, and the
-                // rest of the payload is never read as one.
-                Ok(payload) => (payload.prompt.unwrap_or_default(), payload.cwd),
+            match serde_json::from_str::<serde_json::Value>(&buf) {
+                // Stdin that is JSON is Claude Code's `UserPromptSubmit`
+                // payload, whatever its shape, and only its string `prompt`
+                // and string `cwd` are read: any other prompt, or JSON that is
+                // not an object, is no query, and the payload's text is never
+                // read as one. A key given twice counts with its last value.
+                Ok(payload) => {
+                    let text = |key: &str| {
+                        payload
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    };
+                    (text("prompt").unwrap_or_default(), text("cwd"))
+                }
+                // Only stdin that is not JSON is the query, whole.
                 Err(_) => (buf, None),
             }
         }
