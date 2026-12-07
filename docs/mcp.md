@@ -619,8 +619,11 @@ Three error channels:
   permission, read-only, I/O error, damaged, disk full, cannot open, not a
   database), the next line names the code and what to check, the line the CLI
   prints on stderr
-  ([`troubleshooting.md`](troubleshooting.md#sqlite-cannot-open-the-index)),
-  and the answer ends with
+  ([`troubleshooting.md`](troubleshooting.md#sqlite-cannot-open-the-index)).
+  When that line names files to remove (a damaged database, or a file that is
+  not a database), the answer goes on with
+  `Removing those files is the user's decision: do not run that command yourself.`,
+  which the CLI does not print. The answer ends with
   `Retry the call once; if it fails again, stop using CodeGraph for this and tell the user the message above.`
   An I/O error on an index Windows and WSL share gets the WSL guidance instead,
   without the retry sentence.

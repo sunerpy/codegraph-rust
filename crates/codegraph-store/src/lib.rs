@@ -49,7 +49,9 @@ pub use rebuild::{
     begin_full_rebuild, refuse_newer_schema_before_rebuild, refuse_tombstoned_before_rebuild,
     resume_full_rebuild,
 };
-pub use sqlite_open_guidance::{damaged_namespace_recovery, sqlite_open_guidance};
+pub use sqlite_open_guidance::{
+    damaged_namespace_recovery, sqlite_open_guidance, sqlite_open_guidance_removes_files,
+};
 pub use uninit::{UninitError, UninitOutcome, uninit_index, uninit_index_with_drain};
 pub use viewer::{FilePairEdgeRow, RoutingRow, TopCallingFile};
 pub use wsl_shared_index::wsl_shared_index_guidance;

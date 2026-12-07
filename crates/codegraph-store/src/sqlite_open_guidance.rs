@@ -29,6 +29,23 @@ pub fn sqlite_open_guidance(error: &(dyn Error + 'static)) -> Option<String> {
     guidance_for(error, codegraph_core::wsl::is_wsl_windows_drive)
 }
 
+/// Whether the guidance for `error` names files to remove: those of a
+/// database SQLite cannot read (`SQLITE_CORRUPT`, `SQLITE_NOTADB`). An agent
+/// that reads the guidance leaves that removal to the user.
+pub fn sqlite_open_guidance_removes_files(error: &(dyn Error + 'static)) -> bool {
+    removes_files(error, codegraph_core::wsl::is_wsl_windows_drive)
+}
+
+fn removes_files(
+    error: &(dyn Error + 'static),
+    on_wsl_windows_drive: impl Fn(&Path) -> bool,
+) -> bool {
+    matches!(
+        failure_of(error, on_wsl_windows_drive),
+        Some((_, ffi::SQLITE_CORRUPT | ffi::SQLITE_NOTADB))
+    )
+}
+
 /// The recovery of a namespace whose index state is current while its
 /// database is gone or unreadable: no CodeGraph command can rebuild it in
 /// place, so the user removes the database, its two SQLite sidecars and both
@@ -56,20 +73,30 @@ pub fn damaged_namespace_recovery(index_dir: &Path, project: &Path) -> String {
     )
 }
 
-fn guidance_for(
-    error: &(dyn Error + 'static),
+/// The database and SQLite's primary result code of the first SQLite
+/// failure on `error`'s source chain, unless the Windows and WSL guidance
+/// applies.
+fn failure_of<'a>(
+    error: &'a (dyn Error + 'static),
     on_wsl_windows_drive: impl Fn(&Path) -> bool,
-) -> Option<String> {
+) -> Option<(&'a Path, i32)> {
     if crate::wsl_shared_index::guidance_for(error, &on_wsl_windows_drive).is_some() {
         return None;
     }
     let mut cause = Some(error);
-    let (db, code) = std::iter::from_fn(|| {
+    std::iter::from_fn(|| {
         let current = cause?;
         cause = current.source();
         Some(current)
     })
-    .find_map(|error| sqlite_failure(store_error_of(error)?))?;
+    .find_map(|error| sqlite_failure(store_error_of(error)?))
+}
+
+fn guidance_for(
+    error: &(dyn Error + 'static),
+    on_wsl_windows_drive: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    let (db, code) = failure_of(error, on_wsl_windows_drive)?;
     let (name, hint) = match code {
         ffi::SQLITE_BUSY => (
             "SQLITE_BUSY",
