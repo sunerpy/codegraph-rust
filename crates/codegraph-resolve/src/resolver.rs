@@ -2233,6 +2233,31 @@ impl ReferenceResolver {
         resolved
     }
 
+    /// The nodes the stored `reference` would link to over `context` now:
+    /// the target [`Self::resolve_one`] finds and any other its resolution
+    /// names, none when it stays unresolved. Records no deferred intent: a
+    /// sync asks it what a changed file's reference will mean, to compare
+    /// with the edges the reference held before the change.
+    pub fn targets_of(
+        &self,
+        reference: &UnresolvedRef,
+        context: &dyn ResolutionContext,
+    ) -> Vec<String> {
+        let (resolved, _) = self.resolve_one_pure(&to_ref_view(reference), context);
+        resolved.map_or_else(Vec::new, |resolved| {
+            let mut targets = vec![resolved.target_node_id];
+            if let Some(shape) = resolved.edge {
+                targets.extend(
+                    shape
+                        .also_targets
+                        .into_iter()
+                        .map(|also| also.target_node_id),
+                );
+            }
+            targets
+        })
+    }
+
     /// Read-only twin of [`Self::resolve_one`] for the parallel resolve path.
     ///
     /// Identical resolution logic, but instead of pushing to the resolver's

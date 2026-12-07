@@ -1820,6 +1820,7 @@ fn sync_paths_with_store(
             &reindexed,
             &changed_names.removed_files,
             class_heads_bootstrap,
+            &resolver,
         )?;
         for file in &class_heads.files {
             dependent_sites.remove(file);
@@ -3641,7 +3642,9 @@ fn remove_tracked_file(
     changed_names.objc.note(store, relative, None)?;
     changed_names.go.note(store, relative, None)?;
     changed_names.php.note(store, relative, &old_nodes, None)?;
-    changed_names.class_heads.note(store, relative, None)?;
+    changed_names
+        .class_heads
+        .note(store, relative, &old_nodes, None)?;
     changed_names.terraform.note(store, relative, None)?;
     changed_names.lua.note(store, relative, None)?;
     changed_names.dart.note(store, relative, None)?;
@@ -4119,6 +4122,7 @@ fn reextract_into_store(
     changed_names.class_heads.note(
         store,
         relative,
+        &old_nodes,
         Some((file.language, source, &result.nodes)),
     )?;
     changed_names.terraform.note(
