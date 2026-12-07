@@ -1850,7 +1850,10 @@ CLion's CMake build trees and Bazel's output links. A custom
 The root `.gitignore` prunes the index
 and the watcher alike, with git's own rules: a slash-less rule applies at any
 depth, a leading or inner `/` anchors it to the project root, `*` and `**` glob,
-and `!` re-includes a path unless a directory above it is ignored. The
+and `!` re-includes a path unless a directory above it is ignored. A backslash
+escape, a POSIX class such as `[[:digit:]]`, a `]` or `!` first in a bracket,
+trailing spaces and a run of three or more asterisks read as git reads them,
+and a lone `!` line is no rule. The
 repository's own `.git/info/exclude` prunes them the same way. git ranks a
 `.gitignore` above it, so a `.gitignore` rule wins a conflict with an exclude
 rule. It is read only from a real `.git` directory at the project root, never
