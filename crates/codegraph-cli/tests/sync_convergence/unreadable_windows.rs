@@ -183,11 +183,22 @@ fn stat_of(tree: &Tree, relative: &str) -> (u64, SystemTime) {
 #[track_caller]
 fn hold_unshared(tree: &Tree, relative: &str) -> File {
     let path = tree.path(relative);
-    let held = OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(&path)
-        .unwrap_or_else(|err| panic!("[{}] open {relative} without sharing: {err}", tree.label));
+    // A virus scanner or an indexer may still have the file open for a
+    // moment after it was written or read, and an open that shares nothing
+    // is refused until it lets go; give it a few seconds.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let held = loop {
+        match OpenOptions::new().read(true).share_mode(0).open(&path) {
+            Ok(held) => break held,
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => panic!("[{}] open {relative} without sharing: {err}", tree.label),
+        }
+    };
     match File::open(&path) {
         Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {}
         other => panic!(
