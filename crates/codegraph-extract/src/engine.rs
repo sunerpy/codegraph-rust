@@ -1932,6 +1932,78 @@ mod tests {
         );
     }
 
+    /// The errors extraction records for a file whose read failed with
+    /// `error`: what every indexing pass writes in its row.
+    #[track_caller]
+    fn read_failure_errors(error: &std::io::Error) -> Vec<String> {
+        let source = SourceText::of_failed_read(error)
+            .unwrap_or_else(|| panic!("a read that failed with {error:?} leaves no row"));
+        extraction_of("src/a.ts", &source, &ExtractOptions::default(), |_| {}).errors
+    }
+
+    /// A read failure whose kind Rust does not name keeps the code the
+    /// operating system gave it after that name, as the error's own message
+    /// ends: an I/O error (EIO, 5 on Linux and macOS), and EDOM (33 there),
+    /// the code of a lock violation on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_failure_rust_names_no_kind_for_keeps_its_os_error_code() {
+        for (code, recorded) in [
+            (5, "read failed: Uncategorized (os error 5)"),
+            (33, "read failed: Uncategorized (os error 33)"),
+        ] {
+            assert_eq!(
+                read_failure_errors(&std::io::Error::from_raw_os_error(code)),
+                [recorded],
+                "os error {code}"
+            );
+        }
+    }
+
+    /// A read failure of a kind Rust names is recorded by that name alone,
+    /// whether or not the operating system gave it a code: a denied read
+    /// (EACCES on Unix, ERROR_ACCESS_DENIED on Windows), and on Linux and
+    /// macOS a broken pipe (EPIPE, 32 there), the code of a sharing
+    /// violation on Windows.
+    #[test]
+    fn a_read_failure_of_a_kind_rust_names_is_recorded_by_that_name() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            read_failure_errors(&denied),
+            ["read failed: PermissionDenied"]
+        );
+        let denied_code = if cfg!(windows) { 5 } else { 13 };
+        assert_eq!(
+            read_failure_errors(&std::io::Error::from_raw_os_error(denied_code)),
+            ["read failed: PermissionDenied"],
+            "os error {denied_code}"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            read_failure_errors(&std::io::Error::from_raw_os_error(32)),
+            ["read failed: BrokenPipe"]
+        );
+    }
+
+    /// On Windows a sharing violation and a lock violation, whose kind Rust
+    /// does not name, are recorded by names of their own; another failure
+    /// Rust names no kind for keeps its code there too (ERROR_IO_DEVICE).
+    #[cfg(windows)]
+    #[test]
+    fn a_sharing_or_lock_violation_is_recorded_by_its_own_name_on_windows() {
+        for (code, recorded) in [
+            (32, "read failed: SharingViolation"),
+            (33, "read failed: LockViolation"),
+            (1117, "read failed: Uncategorized (os error 1117)"),
+        ] {
+            assert_eq!(
+                read_failure_errors(&std::io::Error::from_raw_os_error(code)),
+                [recorded],
+                "os error {code}"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

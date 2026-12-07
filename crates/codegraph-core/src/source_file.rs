@@ -1383,6 +1383,41 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// Two failed reads whose kind Rust does not name are told apart by the
+    /// code the operating system gave each: a failure keeps it.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_failed_read_keeps_the_code_the_os_gave_it() {
+        // An I/O error and a missing device on Unix, a sharing and a lock
+        // violation on Windows: codes std decodes to no kind of its own.
+        #[cfg(unix)]
+        let (one, other) = (
+            rustix::io::Errno::IO.raw_os_error(),
+            rustix::io::Errno::NXIO.raw_os_error(),
+        );
+        #[cfg(windows)]
+        let (one, other) = (32, 33);
+        let error = io::Error::from_raw_os_error;
+        assert_eq!(
+            error(one).kind(),
+            error(other).kind(),
+            "{} and {} have one kind",
+            error(one),
+            error(other)
+        );
+        let failed = |code: i32| SourceText::of_failed_read(&error(code));
+        assert!(
+            matches!(failed(one), Some(SourceText::Unreadable(_))),
+            "{:?}",
+            failed(one)
+        );
+        assert_ne!(
+            failed(one),
+            failed(other),
+            "only the OS code tells them apart"
+        );
+    }
+
     /// An unreadable file records no hash input and an empty content hash,
     /// which no content hashes to; a text and a size stamp record their hash.
     #[test]

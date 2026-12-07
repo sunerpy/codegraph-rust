@@ -34,6 +34,8 @@ mod cases;
 mod literal;
 #[cfg(unix)]
 mod unreadable;
+#[cfg(windows)]
+mod unreadable_windows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -43,6 +45,46 @@ use codegraph_bench::oracle::{canonicalize_db, diff_canonical};
 use codegraph_core::types::Language;
 
 use support::{Graph, Indexed, Project};
+
+/// The metadata rows [`run_case`] compares beside the canonical rows, by key
+/// prefix: what the cases that build their trees themselves (`unreadable`,
+/// `unreadable_windows`) compare as well.
+#[cfg(any(unix, windows))]
+const METADATA_PREFIXES: &[&str] = &[
+    "js_module_surface",
+    "cpp_type_surface",
+    "cpp_namespace_surface",
+    "java_type_heads",
+    "kotlin_surface",
+    "scala_surface",
+    "csharp_surface",
+    "member_surface",
+    "ruby_heads",
+    "cfml_heads",
+    "solidity_heads",
+    "swift_heads",
+    "objc_heads",
+    "go_heads",
+    "php_heads",
+    "lua_module",
+    "dart_heads",
+    "dart_library",
+    "shopify_themes",
+    "class_heads",
+    "control_inputs",
+    "frameworks_",
+    "dart_pubspec",
+    "synthesis_unindexed_inputs",
+    "synthesis_pass",
+    "play_routes",
+    "laravel_routes",
+    "drupal_refs",
+    "vapor_routes",
+    "rust_crate_roots",
+    "rn_bridge",
+    "binding_facts",
+    "lua_loaders",
+];
 
 /// The kind of change a case applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

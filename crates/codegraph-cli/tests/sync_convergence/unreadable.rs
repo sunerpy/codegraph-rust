@@ -57,7 +57,7 @@ use codegraph_watch::{PendingChanges, PendingSource};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use super::{comparable_rows, readable_difference};
+use super::{METADATA_PREFIXES, comparable_rows, readable_difference};
 use crate::support::{self, Graph};
 
 /// A module whose function the other file calls.
@@ -76,44 +76,6 @@ const SMALL_TS: &str = "export function small(): number {\n  return 1;\n}\n";
 
 /// The `errors` of the row a denied read leaves.
 const DENIED: &str = "read failed: PermissionDenied";
-
-/// The metadata rows [`run_case`](super::run_case) compares beside the
-/// canonical rows, by key prefix.
-const METADATA_PREFIXES: &[&str] = &[
-    "js_module_surface",
-    "cpp_type_surface",
-    "cpp_namespace_surface",
-    "java_type_heads",
-    "kotlin_surface",
-    "scala_surface",
-    "csharp_surface",
-    "member_surface",
-    "ruby_heads",
-    "cfml_heads",
-    "solidity_heads",
-    "swift_heads",
-    "objc_heads",
-    "go_heads",
-    "php_heads",
-    "lua_module",
-    "dart_heads",
-    "dart_library",
-    "shopify_themes",
-    "class_heads",
-    "control_inputs",
-    "frameworks_",
-    "dart_pubspec",
-    "synthesis_unindexed_inputs",
-    "synthesis_pass",
-    "play_routes",
-    "laravel_routes",
-    "drupal_refs",
-    "vapor_routes",
-    "rust_crate_roots",
-    "rn_bridge",
-    "binding_facts",
-    "lua_loaders",
-];
 
 /// Repository-locating variables git exports to its hooks: a test repository
 /// must not inherit the one a pre-push hook runs in.
