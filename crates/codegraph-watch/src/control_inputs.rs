@@ -1922,6 +1922,62 @@ mod tests {
         assert_eq!(unnamed.get(WORKSPACE_MEMBERS_KEY), None, "no member");
     }
 
+    /// A manifest a glob's walk probes in an ohpm member's folder is the
+    /// member's own, with its digest, whether or not the step budget refused
+    /// the member's `main` read: the `file:` dependency names the folder
+    /// without the read. Four ohpm members under `core/`, which a `core/*`
+    /// glob also walks; `data4`'s folder holds a nameless `package.json`.
+    #[test]
+    fn a_refused_ohpm_members_folder_keeps_its_manifests_digest() {
+        let tree = WalkTree::new("walk-refused-ohpm");
+        let root = tree.root();
+        tree.write("pnpm-workspace.yaml", "packages:\n  - 'core/*'\n");
+        tree.write(
+            "feature/goods/oh-package.json5",
+            "{ \"name\": \"goods\", \"dependencies\": { \"data1\": \"file:../../core/data1\", \
+             \"data2\": \"file:../../core/data2\", \"data3\": \"file:../../core/data3\", \
+             \"data4\": \"file:../../core/data4\" } }\n",
+        );
+        let large = {
+            let head = "{ \"main\": \"src/entry.ets\", \"pad\": \"";
+            let tail = "\" }\n";
+            format!(
+                "{head}{}{tail}",
+                "x".repeat(1_024_000 - head.len() - tail.len())
+            )
+        };
+        for index in 1..=4 {
+            tree.write(&format!("core/data{index}/oh-package.json5"), &large);
+        }
+        let manifest = "core/data4/package.json";
+        tree.write(manifest, "{\"private\":true}\n");
+        let digest = Some(Some(hash_content("{\"private\":true}\n")));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (refused, refused_read) =
+            tracing::subscriber::with_default(LevelRecorder(events), || {
+                (
+                    digests_of(ControlKind::Js, &root, &[]),
+                    codegraph_resolve::workspace_packages::read_workspace(&root.to_string_lossy()),
+                )
+            });
+        tree.write(
+            "core/data4/oh-package.json5",
+            "{ \"name\": \"data4\", \"main\": \"src/entry.ets\" }\n",
+        );
+        let small = digests_of(ControlKind::Js, &root, &[]);
+        assert!(refused_read.truncated, "data4's read is refused");
+        assert_eq!(
+            refused_read
+                .packages
+                .as_ref()
+                .and_then(|packages| packages.by_name.get("data4")),
+            None,
+            "data4's imports resolve to nothing"
+        );
+        assert_eq!(small.get(manifest).cloned(), digest, "data4 read whole");
+        assert_eq!(refused.get(manifest).cloned(), digest, "data4 refused");
+    }
+
     /// Counts the WARN events of this module on the threads it is the
     /// default subscriber of.
     struct WarnCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
