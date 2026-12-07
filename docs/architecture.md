@@ -845,8 +845,9 @@ escalates like a dropped event. A watched directory that is removed or moved
 away, or whose permissions or owner change, escalates to the full reconcile as
 well, without RECOVERING, because the tracked files under it may send no events
 of their own. On Linux, where inotify reports every attribute change alike, a
-time or extended attribute change does too; on macOS a change of a directory's
-extended attributes or Finder information does not. On ReFS, a Dev Drive
+time or extended attribute change does too. On macOS a time change does, as a
+mode, owner or access control list change does; a change of a directory's
+extended attributes or Finder information alone does not. On ReFS, a Dev Drive
 included, a tree removed with `std::fs::remove_dir_all` reports only its files'
 removals and none of its directories', so a removal whose known directory is
 gone when the batch goes out counts as that directory's removal, and the batch
