@@ -841,12 +841,7 @@ fn execute_owned(project_path: &Path, tool_name: &str, args: &Value) -> ToolResu
     let engine = match CodeGraphEngine::open(project_path) {
         Ok(engine) => engine,
         Err(e) => {
-            return ToolResult::error(format!(
-                "Failed to open project at {}: {e}{}",
-                project_path.display(),
-                codegraph_store::wsl_shared_index_guidance(e.as_ref())
-                    .map_or(String::new(), |guidance| format!("\n{guidance}"))
-            ));
+            return ToolResult::error(crate::roots::open_failure_message(project_path, &e));
         }
     };
     engine.execute(tool_name, args)

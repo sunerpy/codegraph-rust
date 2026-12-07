@@ -614,7 +614,16 @@ Three error channels:
 - **A project whose index cannot be opened** — the same `isError` tool result,
   `Failed to open project at <path>: <reason>`. An index a newer CodeGraph wrote
   is one: the reason names both schema versions and nothing in the index changes
-  ([`cli.md`](cli.md#an-index-a-newer-codegraph-wrote)).
+  ([`cli.md`](cli.md#an-index-a-newer-codegraph-wrote)). When SQLite itself
+  failed with one of the result codes an open meets in practice (busy, no
+  permission, read-only, I/O error, damaged, disk full, cannot open, not a
+  database), the next line names the code and what to check, the line the CLI
+  prints on stderr
+  ([`troubleshooting.md`](troubleshooting.md#sqlite-cannot-open-the-index)),
+  and the answer ends with
+  `Retry the call once; if it fails again, stop using CodeGraph for this and tell the user the message above.`
+  An I/O error on an index Windows and WSL share gets the WSL guidance instead,
+  without the retry sentence.
 
 A `tools/call` passes its arguments as an object. A missing `arguments`, `null`
 and `{}` mean no arguments, and so does `""`, which some clients send for none:

@@ -1,0 +1,268 @@
+//! What to check when SQLite cannot open or read an index database (upstream
+//! #2796).
+//!
+//! The error itself already says what SQLite reported and for which file. A
+//! user then still has to work out what a bare "unable to open database file"
+//! or "file is not a database" asks of them, so the error is followed by
+//! SQLite's name for the code and one sentence for the usual cause. The
+//! recovery named for a database SQLite cannot read is the one that works on
+//! such a namespace: no CodeGraph command replaces a current database it
+//! cannot read, so it is removing the index directory and running
+//! `codegraph init`. An I/O failure on an index Windows and WSL share keeps
+//! its own guidance ([`crate::wsl_shared_index_guidance`]).
+
+use std::error::Error;
+use std::path::Path;
+
+use rusqlite::ffi;
+
+use crate::{SchemaVersionReadError, StoreError};
+
+/// Guidance for `error` when SQLite reported one of the result codes an index
+/// open meets in practice; `None` for any other error, and when the Windows
+/// and WSL guidance applies instead. The text ends with a newline.
+pub fn sqlite_open_guidance(error: &(dyn Error + 'static)) -> Option<String> {
+    guidance_for(error, codegraph_core::wsl::is_wsl_windows_drive)
+}
+
+/// The recovery of a namespace whose index state is current while its
+/// database is gone or unreadable: no CodeGraph command can rebuild it in
+/// place, so the user removes `index_dir` and initializes `project` again.
+pub fn damaged_namespace_recovery(index_dir: &Path, project: &Path) -> String {
+    format!(
+        "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -rf -- \"{}\" && codegraph init \"{}\"`.",
+        index_dir.display(),
+        project.display()
+    )
+}
+
+fn guidance_for(
+    error: &(dyn Error + 'static),
+    on_wsl_windows_drive: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    if crate::wsl_shared_index::guidance_for(error, &on_wsl_windows_drive).is_some() {
+        return None;
+    }
+    let mut cause = Some(error);
+    let (db, code) = std::iter::from_fn(|| {
+        let current = cause?;
+        cause = current.source();
+        Some(current)
+    })
+    .find_map(|error| sqlite_failure(error.downcast_ref::<StoreError>()?))?;
+    let (name, hint) = match code {
+        ffi::SQLITE_BUSY => (
+            "SQLITE_BUSY",
+            "Another process has the database locked; retry when it is done.".to_string(),
+        ),
+        ffi::SQLITE_PERM => (
+            "SQLITE_PERM",
+            "Check that you can read and write the database file and its folder.".to_string(),
+        ),
+        ffi::SQLITE_READONLY => (
+            "SQLITE_READONLY",
+            "The database or its folder is read-only, and CodeGraph has to write its index there."
+                .to_string(),
+        ),
+        ffi::SQLITE_IOERR => (
+            "SQLITE_IOERR",
+            "SQLite could not read or write the file. On a network share, or another filesystem \
+             without reliable file locking, keep the project and its index on a local disk."
+                .to_string(),
+        ),
+        ffi::SQLITE_CORRUPT => (
+            "SQLITE_CORRUPT",
+            format!("The database is damaged; {}", damaged_recovery(db)?),
+        ),
+        ffi::SQLITE_FULL => (
+            "SQLITE_FULL",
+            "The disk is full; free some space, then retry.".to_string(),
+        ),
+        ffi::SQLITE_CANTOPEN => (
+            "SQLITE_CANTOPEN",
+            "Check that the folder exists and that you can read and write it, and that no other \
+             program (a backup or antivirus scan, say) holds the file open."
+                .to_string(),
+        ),
+        ffi::SQLITE_NOTADB => (
+            "SQLITE_NOTADB",
+            format!(
+                "The file is not a SQLite database; {}",
+                damaged_recovery(db)?
+            ),
+        ),
+        _ => return None,
+    };
+    Some(format!("{name}: {hint}\n"))
+}
+
+/// [`damaged_namespace_recovery`] for the index database at `db`: an index
+/// directory is always one directory of its project (`IndexPaths`), and the
+/// database sits in it.
+fn damaged_recovery(db: &Path) -> Option<String> {
+    let index_dir = db.parent()?;
+    Some(damaged_namespace_recovery(index_dir, index_dir.parent()?))
+}
+
+/// The database and SQLite's primary result code of `error`, if SQLite
+/// reported a failure. An extended code keeps the primary one in its low
+/// byte.
+fn sqlite_failure(error: &StoreError) -> Option<(&Path, i32)> {
+    let (path, source) = match error {
+        StoreError::Open { path, source }
+        | StoreError::Configure { path, source }
+        | StoreError::Migrate { path, source }
+        | StoreError::ReadExtractionStamp { path, source }
+        | StoreError::ReadNamespaceBinding { path, source }
+        | StoreError::StampNamespaceBinding { path, source }
+        | StoreError::Close { path, source }
+        | StoreError::CheckpointWal { path, source }
+        | StoreError::StampExtractionVersion { path, source } => (path, source),
+        StoreError::ReadSchemaVersion {
+            path,
+            source: SchemaVersionReadError::Sqlite(source),
+        } => (path, source),
+        _ => return None,
+    };
+    match source {
+        rusqlite::Error::SqliteFailure(failure, _) => {
+            Some((path.as_path(), failure.extended_code & 0xff))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const DB: &str = "/home/user/repo/.codegraph/codegraph.db";
+
+    fn open_error(path: &str, extended_code: i32) -> StoreError {
+        StoreError::Open {
+            path: PathBuf::from(path),
+            source: rusqlite::Error::SqliteFailure(ffi::Error::new(extended_code), None),
+        }
+    }
+
+    fn off_wsl(error: &StoreError) -> Option<String> {
+        guidance_for(error, |_| false)
+    }
+
+    #[test]
+    fn each_code_an_open_meets_names_itself_and_what_to_check() {
+        let recovery = "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -rf -- \"/home/user/repo/.codegraph\" && codegraph init \"/home/user/repo\"`.";
+        let cases: [(i32, String); 8] = [
+            (
+                5,
+                "SQLITE_BUSY: Another process has the database locked; retry when it is done.\n"
+                    .to_string(),
+            ),
+            (
+                3,
+                "SQLITE_PERM: Check that you can read and write the database file and its folder.\n"
+                    .to_string(),
+            ),
+            (
+                8,
+                "SQLITE_READONLY: The database or its folder is read-only, and CodeGraph has to write its index there.\n"
+                    .to_string(),
+            ),
+            (
+                10,
+                "SQLITE_IOERR: SQLite could not read or write the file. On a network share, or another filesystem without reliable file locking, keep the project and its index on a local disk.\n"
+                    .to_string(),
+            ),
+            (
+                11,
+                format!("SQLITE_CORRUPT: The database is damaged; {recovery}\n"),
+            ),
+            (
+                13,
+                "SQLITE_FULL: The disk is full; free some space, then retry.\n".to_string(),
+            ),
+            (
+                14,
+                "SQLITE_CANTOPEN: Check that the folder exists and that you can read and write it, and that no other program (a backup or antivirus scan, say) holds the file open.\n"
+                    .to_string(),
+            ),
+            (
+                26,
+                format!("SQLITE_NOTADB: The file is not a SQLite database; {recovery}\n"),
+            ),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(
+                off_wsl(&open_error(DB, code)).as_deref(),
+                Some(expected.as_str()),
+                "code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_extended_code_is_named_by_its_primary_code() {
+        // SQLITE_BUSY_SNAPSHOT, SQLITE_CANTOPEN_ISDIR, SQLITE_IOERR_SHMMAP.
+        for (extended, name) in [
+            (517, "SQLITE_BUSY: "),
+            (526, "SQLITE_CANTOPEN: "),
+            (5130, "SQLITE_IOERR: "),
+        ] {
+            let guidance = off_wsl(&open_error(DB, extended)).expect("guidance");
+            assert!(guidance.starts_with(name), "{extended}: {guidance}");
+        }
+    }
+
+    #[test]
+    fn the_hint_follows_the_error_wherever_it_is_in_the_chain() {
+        let binding = StoreError::ReadNamespaceBinding {
+            path: PathBuf::from(DB),
+            source: rusqlite::Error::SqliteFailure(ffi::Error::new(26), None),
+        };
+        let wrapped = anyhow::Error::new(binding).context("opening the project");
+        let guidance = guidance_for(wrapped.as_ref(), |_| false).expect("guidance");
+        assert!(guidance.starts_with("SQLITE_NOTADB: "), "{guidance}");
+
+        let schema = StoreError::ReadSchemaVersion {
+            path: PathBuf::from(DB),
+            source: SchemaVersionReadError::Sqlite(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(11),
+                None,
+            )),
+        };
+        let guidance = off_wsl(&schema).expect("guidance");
+        assert!(guidance.starts_with("SQLITE_CORRUPT: "), "{guidance}");
+    }
+
+    #[test]
+    fn other_errors_get_no_hint() {
+        // SQLITE_ERROR and SQLITE_LOCKED have no hint.
+        assert_eq!(off_wsl(&open_error(DB, 1)), None);
+        assert_eq!(off_wsl(&open_error(DB, 6)), None);
+        // Not SQLite's failure, and not a Store error at all.
+        let no_rows = StoreError::ReadExtractionStamp {
+            path: PathBuf::from(DB),
+            source: rusqlite::Error::QueryReturnedNoRows,
+        };
+        assert_eq!(off_wsl(&no_rows), None);
+        let io = StoreError::ReadDatabase {
+            path: PathBuf::from(DB),
+            source: std::io::Error::other("short read"),
+        };
+        assert_eq!(off_wsl(&io), None);
+        let plain = std::io::Error::other("unrelated");
+        assert_eq!(guidance_for(&plain, |_| false), None);
+    }
+
+    #[test]
+    fn an_io_error_on_an_index_windows_and_wsl_share_keeps_the_wsl_guidance() {
+        let shared = open_error("/mnt/c/repo/.codegraph/codegraph.db", 10);
+        assert_eq!(guidance_for(&shared, |_| true), None);
+        let wsl = crate::wsl_shared_index::guidance_for(&shared, |_| true).expect("WSL guidance");
+        assert!(wsl.contains("CODEGRAPH_DIR=.codegraph-wsl"), "{wsl}");
+        // Off the shared drive the same failure gets the I/O hint.
+        let guidance = guidance_for(&shared, |_| false).expect("guidance");
+        assert!(guidance.starts_with("SQLITE_IOERR: "), "{guidance}");
+    }
+}

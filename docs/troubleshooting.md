@@ -55,3 +55,50 @@ codegraph --version
 
 and the generated JSONL file. The most useful records are `heartbeat`,
 `slow_file`, `file_complete`, `resolution_setup`, and the final `session_end`.
+
+## SQLite cannot open the index
+
+When SQLite cannot open or read a project's index database
+(`.codegraph/codegraph.db`), the command exits 1 and stderr has two parts: the
+error, which names the database and what SQLite reported, and a line that
+starts with SQLite's name for the result code and says what to check. The
+hint goes to stderr only, so `--json` output does not change. An MCP tool call
+that meets the same database answers with the same text as an `isError` result
+([`mcp.md`](mcp.md#error-channels)).
+
+```text
+Error: failed to open SQLite database /repo/.codegraph/codegraph.db: unable to open database file: …
+SQLITE_CANTOPEN: Check that the folder exists and that you can read and write it, and that no other program (a backup or antivirus scan, say) holds the file open.
+```
+
+| Code              | What to check                                                                                                                       |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `SQLITE_BUSY`     | Another process has the database locked; retry when it is done.                                                                     |
+| `SQLITE_PERM`     | That you can read and write the database file and its folder.                                                                       |
+| `SQLITE_READONLY` | The database or its folder is read-only, and CodeGraph has to write its index there.                                                |
+| `SQLITE_IOERR`    | SQLite could not read or write the file. On a network share, or another filesystem without reliable file locking, use a local disk. |
+| `SQLITE_CORRUPT`  | The database is damaged: see the recovery below.                                                                                    |
+| `SQLITE_FULL`     | The disk is full; free some space, then retry.                                                                                      |
+| `SQLITE_CANTOPEN` | That the folder exists, that you can read and write it, and that no other program (a backup or antivirus scan) holds the file open. |
+| `SQLITE_NOTADB`   | The file is not a SQLite database, for example another file was copied over it: see the recovery below.                             |
+
+Other result codes print the error alone. An I/O error on a project on a
+Windows drive that Windows and WSL share prints the WSL guidance instead of the
+`SQLITE_IOERR` line ([`cli.md`](cli.md#live-file-watch)).
+
+**Recovering a database SQLite cannot read.** For `SQLITE_CORRUPT` and
+`SQLITE_NOTADB` no CodeGraph command can recover the index: `codegraph index
+--force`, `init`, `sync` and `uninit --force` refuse a current index whose
+database SQLite cannot read, and change nothing. Remove the index directory and
+build a new index. Do this only once no CodeGraph process uses the index (the
+project's daemon, an MCP server, `codegraph ui`; `codegraph mcp list` shows the
+running stdio MCP servers). The message names both paths:
+
+```bash
+rm -rf -- "/repo/.codegraph" && codegraph init "/repo"
+```
+
+In PowerShell, remove the directory with
+`Remove-Item -Recurse -Force -LiteralPath "<index directory>"`, then run
+`codegraph init "<project>"`. The same recovery applies when the index state
+says current but the database file is missing.

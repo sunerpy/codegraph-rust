@@ -613,6 +613,29 @@ pub(crate) fn format_subproject_candidates(base: Option<&Path>, roots: &[PathBuf
 /// and never runs it on its own (sunerpy/codegraph-rust#269).
 const ASK_BEFORE_INIT: &str = "If the project has no CodeGraph index yet, tell the user so, offer to run `codegraph init .` in the project directory, and do not run it without the user's consent.";
 
+/// What an answer whose project SQLite could not open asks of the agent, after
+/// SQLite's code and what to check (upstream #2796).
+const RETRY_ONCE: &str = "Retry the call once; if it fails again, stop using CodeGraph for this and tell the user the message above.";
+
+/// The error text of a tool call whose project at `project_path` could not be
+/// opened: the failure, then the Windows and WSL guidance for an index the two
+/// share, or else SQLite's code, what to check and [`RETRY_ONCE`].
+pub(crate) fn open_failure_message(project_path: &Path, error: &anyhow::Error) -> String {
+    let mut message = format!(
+        "Failed to open project at {}: {error}",
+        project_path.display()
+    );
+    if let Some(guidance) = codegraph_store::wsl_shared_index_guidance(error.as_ref()) {
+        message.push('\n');
+        message.push_str(&guidance);
+    } else if let Some(guidance) = codegraph_store::sqlite_open_guidance(error.as_ref()) {
+        message.push('\n');
+        message.push_str(&guidance);
+        message.push_str(RETRY_ONCE);
+    }
+    message
+}
+
 pub(crate) fn not_indexed_message(
     raw_project: Option<&str>,
     search_from: Option<&Path>,

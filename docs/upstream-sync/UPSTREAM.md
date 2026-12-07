@@ -323,6 +323,35 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-07 — `63ca5681` (#2796) PORTED: an index SQLite cannot open names SQLite's code and what to check
+
+The 2026-10-22 audit recorded `63ca5681` (row 106) as `PARTIAL`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md): the port
+already reported SQLite's error with the database's path, and an MCP tool call
+already answered `isError`, but nothing said what to check, and nothing asked
+the agent to retry once. This change ports the per-code hint and the retry-once
+note; the audit row stays as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `63ca5681` per-code hint | **PORT** (the recovery for `SQLITE_CORRUPT` and `SQLITE_NOTADB` is KEEP-RUST, below) | `HINTS` and `DatabaseOpenError` (`src/db/open-error.ts`): SQLite's name for the low byte of the extended code and one sentence for BUSY, PERM, READONLY, IOERR, CORRUPT, FULL, CANTOPEN and NOTADB; the Windows/WSL shared-index guidance wins its case (`toDatabaseOpenError`); `__tests__/sqlite-open-error.test.ts` | `sqlite_open_guidance` and `damaged_namespace_recovery` (`crates/codegraph-store/src/sqlite_open_guidance.rs`), printed on stderr after the error by the CLI's top level (`crates/codegraph-cli/src/main.rs`); the missing-database message of `resolve_required_project` now takes its recovery from `damaged_namespace_recovery`, text unchanged | one stderr line; exit status, stdout and JSON unchanged; no graph or schema change ([`troubleshooting.md`](../troubleshooting.md#sqlite-cannot-open-the-index)) | `sqlite_open_guidance::tests` (codegraph-store); `crates/codegraph-cli/tests/c_late_cli/db_open_errors.rs` (`a_database_this_process_may_not_open_says_what_to_check`, `a_text_file_in_place_of_the_database_names_the_recovery_that_works`, `a_damaged_database_names_the_recovery_that_works`) |
+| `63ca5681` MCP retry-once note | **PORT** | `databaseOpenFailureText` (`src/mcp/tools.ts`): the open failure, then a retry-once note, for a `DatabaseOpenError` and not for the WSL guidance | `open_failure_message` (`crates/codegraph-mcp/src/roots.rs`), used by `execute_owned` (`rmcp_handler.rs`) and the stdio loop's `tools/call` (`server.rs`) | `isError` text only ([`mcp.md`](../mcp.md#error-channels)) | `execute_owned_open_failure_says_what_to_check_and_to_retry_once` (`rmcp_handler.rs`), `tools_call_open_failure_says_what_to_check_and_to_retry_once` (`server.rs`); `db_open_errors.rs` |
+| `63ca5681` path on the first statements' failures; the default project's failure reaching the tool call | **ALREADY-HAVE** | `DatabaseConnection.open`/`initialize` wrap the connection's first statements (`src/db/sqlite-adapter.ts`); `src/mcp/engine.ts` answers a default project's open failure instead of "no project loaded" | every `StoreError` SQLite variant (`Open`, `Configure`, `Migrate`, `ReadNamespaceBinding` and the rest) names the database (`crates/codegraph-store/src/connection.rs`); a default project's open failure answers `Failed to open project at <path>: <reason>` | — | `execute_owned_open_failure_returns_error_result`, `tools_call_open_failure_returns_engine_error_result` |
+| `63ca5681` Node runtime wording | **N/A** | `NodeSqliteUnavailableError` (`src/db/node-sqlite.ts`) | no Node runtime: SQLite is linked into the binary | — | — |
+
+Differences remain. colby's hint for `SQLITE_CORRUPT` says to run
+`codegraph index`, and for `SQLITE_NOTADB` to move the file aside and run
+`codegraph init`. Neither works in the port. On a current index whose database
+SQLite cannot read, `codegraph index --force`, `init`, `sync` and
+`uninit --force` all exit 1 and change nothing: the rebuild refuses a database
+whose schema version it cannot read (OD-19). A database moved aside leaves a
+current state without a database, which the same four commands refuse too. The
+port's hint for both codes names the recovery it already gave for a current
+state without a database: after confirming no CodeGraph process uses the index,
+remove the index directory and run `codegraph init`. colby appends the hint to
+the error message; the port prints it on its own line after the error, so the
+error text itself does not change.
+
 ### 2026-12-07 — the read commands' half of `475e56b2` (#2936) and `01873666` PORTED: read commands and `status` name the process writing the index
 
 The v1.6.4 audit recorded `475e56b2` (row 75) and `01873666` (row 67) as

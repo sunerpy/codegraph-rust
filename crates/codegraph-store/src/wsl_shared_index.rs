@@ -24,7 +24,7 @@ pub fn wsl_shared_index_guidance(error: &(dyn Error + 'static)) -> Option<String
     guidance_for(error, codegraph_core::wsl::is_wsl_windows_drive)
 }
 
-fn guidance_for(
+pub(crate) fn guidance_for(
     error: &(dyn Error + 'static),
     on_wsl_windows_drive: impl Fn(&Path) -> bool,
 ) -> Option<String> {
