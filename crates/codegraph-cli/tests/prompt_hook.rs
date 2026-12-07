@@ -365,6 +365,110 @@ fn prompt_hook_parses_userpromptsubmit_json() {
     );
 }
 
+/// Functions named after fields of Claude Code's `UserPromptSubmit` payload,
+/// so a payload read whole as the query names symbols of the project.
+const PAYLOAD_FIELD_NAMES_PY: &str = "def session_id(request):\n    return request.headers.get(\"x-session\")\n\n\ndef permission_mode(user):\n    return \"default\" if user else \"plan\"\n";
+
+/// An indexed project whose one file is [`PAYLOAD_FIELD_NAMES_PY`].
+fn index_payload_field_names(label: &str) -> (TestDir, PathBuf) {
+    let dir = TestDir::new(label);
+    let project = dir.path().join("sess");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("session.py"), PAYLOAD_FIELD_NAMES_PY).unwrap();
+    let (out, err, ok) = cli(&["init", project.to_str().unwrap()]);
+    assert!(ok, "init failed: stdout={out} stderr={err}");
+    (dir, project)
+}
+
+/// What `prompt-hook` prints for `stdin_text` when it runs the way Claude
+/// Code runs it: with no argument, in the project folder.
+fn hook_in_project(project: &Path, stdin_text: &str) -> String {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codegraph"))
+        .arg("prompt-hook")
+        .current_dir(project)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn codegraph binary");
+    child
+        .stdin
+        .take()
+        .expect("child stdin")
+        .write_all(stdin_text.as_bytes())
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait codegraph");
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "prompt-hook failed for {stdin_text:?}: stdout={out} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    out
+}
+
+/// A `UserPromptSubmit` payload from `project` whose `prompt` field is
+/// `prompt`, or that has no `prompt` field when it is `None`.
+fn payload_from(project: &Path, prompt: Option<serde_json::Value>) -> String {
+    let mut payload = serde_json::json!({
+        "session_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        "transcript_path": project.join("transcript.jsonl").to_str().unwrap(),
+        "cwd": project.to_str().unwrap(),
+        "permission_mode": "default",
+        "hook_event_name": "UserPromptSubmit",
+    });
+    if let Some(prompt) = prompt {
+        payload["prompt"] = prompt;
+    }
+    payload.to_string()
+}
+
+/// A payload's query is its `prompt`: one whose prompt is empty, blank,
+/// `null` or missing has none, so the hook is silent, and the rest of the
+/// payload, whose `session_id` and `permission_mode` name functions here, is
+/// never read as the query.
+#[test]
+fn a_payload_with_no_prompt_is_silent() {
+    let (_dir, project) = index_payload_field_names("payload-no-prompt");
+    let asked = hook_in_project(
+        &project,
+        &payload_from(&project, Some(serde_json::json!("what calls session_id()"))),
+    );
+    assert!(
+        asked.contains("<codegraph_context") && asked.contains("session_id"),
+        "a payload with a question is answered, got:\n{asked}"
+    );
+    let injected: Vec<String> = [
+        Some(serde_json::json!("")),
+        Some(serde_json::json!("  ")),
+        Some(serde_json::Value::Null),
+        None,
+    ]
+    .into_iter()
+    .filter_map(|prompt| {
+        let out = hook_in_project(&project, &payload_from(&project, prompt.clone()));
+        (!out.is_empty()).then(|| format!("prompt {prompt:?} injected:\n{out}"))
+    })
+    .collect();
+    assert!(
+        injected.is_empty(),
+        "a payload with no prompt carries no query and must be silent:\n{}",
+        injected.join("\n")
+    );
+}
+
+/// Stdin that is not JSON is no payload: it is taken whole as the query.
+#[test]
+fn stdin_that_is_not_json_is_still_the_query() {
+    let (_dir, project) = index_payload_field_names("raw-stdin");
+    let out = hook_in_project(&project, "what calls session_id()");
+    assert!(
+        out.contains("<codegraph_context") && out.contains("session_id"),
+        "raw stdin is the query, got:\n{out}"
+    );
+}
+
 // === MEDIUM tier ============================================================
 
 #[test]
