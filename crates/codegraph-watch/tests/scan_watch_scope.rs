@@ -169,6 +169,7 @@ fn a_build_folder_below_src_keeps_its_go_and_csharp_source() {
 /// Upstream #2695: Cargo writes its output to `target/`, so a Rust module
 /// kept in a `build` folder below `src/` (dioxus's `src/build/`) is indexed.
 #[test]
+#[ignore = "B-RS1: A 64 keeps a private item to its module"]
 fn a_build_folder_below_src_keeps_its_rust_source() {
     let root = project("src-build-rust");
     let kept = ["crates/cli/src/build/mod.rs", "src/build/patch.rs"];

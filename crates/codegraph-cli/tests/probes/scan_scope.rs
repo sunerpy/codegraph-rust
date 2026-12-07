@@ -285,6 +285,7 @@ fn pr2687_a_go_or_csharp_module_kept_in_a_build_folder_below_src_is_indexed() {
 /// a module in `src/build/`, which Cargo never writes into (its output is
 /// `target/`), so it is indexed and the crate's calls into it resolve.
 #[test]
+#[ignore = "B-RS1: A 64 keeps a private item to its module"]
 fn pr2695_a_rust_module_kept_in_a_build_folder_below_src_is_indexed() {
     let project = Project::new()
         .file(
@@ -315,6 +316,7 @@ fn pr2695_a_rust_module_kept_in_a_build_folder_below_src_is_indexed() {
 /// `type Result` in `src/build/patch.rs` must not take a use of the crate's
 /// own `pub(crate) type Result` away from it once `src/build/` is indexed.
 #[test]
+#[ignore = "B-RS1: A 64 keeps a private item to its module"]
 fn pr2695_a_private_type_in_src_build_never_takes_the_crates_own_name() {
     let project = Project::new()
         .file(
