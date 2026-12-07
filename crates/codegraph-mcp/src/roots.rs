@@ -794,6 +794,9 @@ impl ProjectArg {
 /// folders CodeGraph never opens as a project, and a refused one is never
 /// probed: the first refused candidate before an indexed one is
 /// [`ProjectArg::Refused`], a refused default [`ProjectArg::DefaultRefused`].
+/// Before any candidate is built, a raw path that starts with two separators
+/// and names no share is [`ProjectArg::Refused`] as given
+/// ([`root_guard::unparsed_share_refusal`]; Windows only).
 /// `default_refusal` is the session's own refused default (the folder it
 /// started in, a client root it did not adopt), explained to a call without
 /// `projectPath` when no indexed default is left.
@@ -848,6 +851,12 @@ fn resolve_project_arg_with(
         };
     };
 
+    // On Windows a spelling that starts with two separators and names no
+    // share is refused as given, before `cwd.join` could read it as a folder
+    // on the current drive (`\\server\` as `C:\server`).
+    if let Some(refused) = root_guard::unparsed_share_refusal(Path::new(raw)) {
+        return ProjectArg::Refused(refused);
+    }
     let raw_path = PathBuf::from(raw);
     let mut candidates: Vec<PathBuf> = Vec::new();
     if raw_path.is_absolute() {

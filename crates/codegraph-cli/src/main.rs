@@ -1629,10 +1629,15 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         return Ok(());
     }
 
-    // Project resolution: payload .cwd → --path → cwd.
-    let start = match payload_cwd {
-        Some(c) if !c.trim().is_empty() => absolute_path(PathBuf::from(c)),
-        _ => absolute_path(path.unwrap_or_else(|| PathBuf::from("."))),
+    // Project resolution: payload .cwd → --path → cwd. A spelling that names
+    // no share is refused as a network path, and the hook stays out of it as
+    // it stays out of every folder the guard refuses.
+    let given = match payload_cwd {
+        Some(c) if !c.trim().is_empty() => PathBuf::from(c),
+        _ => path.unwrap_or_else(|| PathBuf::from(".")),
+    };
+    let Ok(start) = given_path(given) else {
+        return Ok(());
     };
     let Some(project) = prompt_hook_project(&start) else {
         return Ok(());
@@ -1751,7 +1756,7 @@ fn cmd_init(
     _yes: bool,
     diagnostics: DiagnosticArgs,
 ) -> Result<()> {
-    let project = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let project = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     if auto_init::is_internal() {
         return auto_init::outcome(init_for_auto_init(&project, &diagnostics), &project);
     }
@@ -2288,9 +2293,9 @@ fn cmd_index(
     // The folder named (or the current one) is refused before any index is
     // looked for in or above it, as `init` refuses it; the project found is
     // checked again below.
-    guard_indexable_root(&absolute_path(
+    guard_indexable_root(&given_path(
         path.as_deref().unwrap_or_else(|| Path::new(".")),
-    ))?;
+    )?)?;
     let project = resolve_required_rebuild_project(path, allow_ancestor)?;
     guard_indexable_root(&project)?;
     let paths = index_paths(&project)?;
@@ -2345,9 +2350,9 @@ fn sync_project_with(
         Some(refused) => Err(anyhow!("{}", sync_refusal_message(root, &refused))),
         None => Ok(()),
     };
-    refuse(&absolute_path(
+    refuse(&given_path(
         path.as_deref().unwrap_or_else(|| Path::new(".")),
-    ))?;
+    )?)?;
     let project = resolve(path)?;
     refuse(&project)?;
     Ok(project)
@@ -2582,7 +2587,7 @@ fn paths_json(paths: &[PathBuf]) -> serde_json::Value {
 }
 
 fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
-    let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     let project = resolve_project_path_optional(&start);
     // Fail closed on an unsafe/aliased/overlapping configured root: status must
     // surface the stable diagnostic, NOT mask an invalid `CODEGRAPH_DIR` as a
@@ -3705,7 +3710,7 @@ fn cmd_serve(
         return cmd_serve_http(path, &http_addr, detach);
     }
     let explicit_path = path.is_some();
-    let search_from = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let search_from = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     let resolution = codegraph_mcp::resolve_server_root(&search_from, true);
     let project_root = serve_default_root(&search_from, &resolution, resolve_project_path_optional);
     if resolution.via_subproject_scan {
@@ -3878,18 +3883,16 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
     let addr = resolve_http_addr(http_addr)?;
     let addr_key = addr.to_string();
 
-    let (project, mode) = match path {
+    let (project, mode) = match path.map(given_path).transpose()? {
         // A folder the root guard refuses is pinned as given: the server says
         // so once at startup and refuses it on every call. Nothing walks up
         // from it or asks the file system about it first, so an index above
         // it is not served and a network path is not touched.
-        Some(raw)
-            if codegraph_core::root_guard::sensitive_refusal(&absolute_path(&raw)).is_some() =>
-        {
-            (Some(absolute_path(raw)), HttpMode::Pinned)
+        Some(start) if codegraph_core::root_guard::sensitive_refusal(&start).is_some() => {
+            (Some(start), HttpMode::Pinned)
         }
-        Some(raw) => {
-            let project = resolve_project_path_optional(&absolute_path(raw));
+        Some(start) => {
+            let project = resolve_project_path_optional(&start);
             let db = db_path(&project)?;
             if !db.is_file() {
                 anyhow::bail!(
@@ -6886,7 +6889,7 @@ fn unlock_daemon_record(project: &Path) -> Result<(bool, Option<String>)> {
 }
 
 fn cmd_unlock(path: Option<PathBuf>) -> Result<()> {
-    let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     index_paths(&start)?;
     let project = resolve_project_path_optional(&start);
     warn_ancestor_index_retarget(&start, &project);
@@ -10546,7 +10549,7 @@ fn uninit_tombstone_present(paths: &codegraph_core::IndexPaths) -> bool {
 /// another process is rebuilding now is refused at once with
 /// [`AnotherProcessRebuilding`], never called interrupted.
 fn resolve_required_project(path: Option<PathBuf>) -> Result<PathBuf> {
-    let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     index_paths(&start)?;
     let project = resolve_project_path_optional(&start);
     let paths = index_paths(&project)?;
@@ -10702,7 +10705,7 @@ fn resolve_required_rebuild_project(
     path: Option<PathBuf>,
     allow_ancestor: bool,
 ) -> Result<PathBuf> {
-    let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     index_paths(&start)?;
     if has_rebuild_namespace(&start) {
         return Ok(start);
@@ -10826,7 +10829,8 @@ fn cmd_ui(
             )),
         },
     };
-    let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))
+        .unwrap_or_else(|error| ui_refusal(error));
     // A folder the root guard refuses is refused as given, before anything
     // is probed or walked up from: an index above it is not shown for it,
     // and a network path is not touched.
@@ -10923,6 +10927,21 @@ fn resolve_project_path_optional(start: &Path) -> PathBuf {
         current = parent;
     }
     start.to_path_buf()
+}
+
+/// [`absolute_path`] for a project path the user gave a command (a positional
+/// path, `-p`/`--path`, the prompt hook's `cwd`). On Windows a path that
+/// starts with two separators and names no share, such as `\\server\` or
+/// `//server//share/x`, is refused first as a network path, with the words
+/// an MCP tool call gets for it: `Path` finds no prefix in it, so made
+/// absolute it would read as a folder on the current drive (`C:\server`),
+/// while Win32 opens it on the server it names. Nothing is read.
+fn given_path(path: impl AsRef<Path>) -> Result<PathBuf> {
+    let path = path.as_ref();
+    if let Some(refused) = root_guard::unparsed_share_refusal(path) {
+        bail!("{}", codegraph_mcp::refusal_message(&refused));
+    }
+    Ok(absolute_path(path))
 }
 
 fn absolute_path(path: impl AsRef<Path>) -> PathBuf {
@@ -12518,6 +12537,36 @@ mod pure_helper_tests {
         let out = absolute_path("some/rel");
         assert!(out.is_absolute());
         assert!(out.ends_with("some/rel"));
+    }
+
+    /// A given path that starts with two separators and names no share is
+    /// refused with the MCP network-path refusal on Windows, and made absolute
+    /// as before everywhere else; any other path is made absolute as before.
+    #[test]
+    fn given_path_refuses_only_a_two_separator_spelling_with_no_share_on_windows() {
+        for spelling in [r"\\server\", r"\\server", "//server//share/proj", r"\\"] {
+            let given = given_path(spelling);
+            if cfg!(windows) {
+                let error = given.expect_err(spelling).to_string();
+                assert_eq!(
+                    error,
+                    format!("Refusing to operate on a network or device path: {spelling}")
+                );
+            } else {
+                assert_eq!(given.unwrap(), absolute_path(spelling), "{spelling}");
+            }
+        }
+        let mut others = vec![".", "some/rel", "/proj"];
+        if cfg!(windows) {
+            others.extend([r"\\?\C:\proj", r"\\.\C:\proj", r"C:\proj", r"\proj"]);
+        }
+        for spelling in others {
+            assert_eq!(
+                given_path(spelling).unwrap(),
+                absolute_path(spelling),
+                "{spelling}"
+            );
+        }
     }
 
     #[test]
