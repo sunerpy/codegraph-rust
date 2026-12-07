@@ -1704,6 +1704,24 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   [MCP reference](../mcp.md#automatic-initialization-opt-in)). It is off by
   default, and while it is off no session builds an index.
 
+### Reads while the index is written
+
+- **Read commands and `status` read nothing under a writer (`475e56b2`,
+  `01873666`; v1.6.4 audit rows 75 and 67).** colby's read commands and
+  `status` open the index read-only while `codegraph index` rebuilds it, and
+  answer from the graph being built: the commands add
+  `An index rebuild ("codegraph index") is running in another process` on
+  stderr, and `status` reports `initialized: true`, the counts so far and
+  `rebuildInProgress: true` (`src/bin/codegraph.ts`). A sync does not block
+  colby's readers. The port keeps its read gate closed while any process holds
+  `index.lock` exclusively, a rebuild or an incremental sync: a read command
+  refuses a running rebuild at once and otherwise waits up to 30 s for the
+  lock, saying on stderr which writer it waits for; `status` reports no
+  statistics, `initialized: false` and `rebuilding: true`, and names the
+  writer on its `State:` line and in `writer` (`main.rs`:
+  `resolve_required_project`, `open_for_read_command`, `cmd_status`; the
+  [CLI reference](../cli.md#read-commands-and-status-while-another-process-writes-the-index)).
+
 ### Installer
 
 - **Files the installer can't read.** colby reads an instructions file
