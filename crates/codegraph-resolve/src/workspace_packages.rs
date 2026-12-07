@@ -625,9 +625,10 @@ const GLOBSTAR_MAX_DEPTH: usize = 8;
 pub const GLOB_DIR_BUDGET: usize = 10_000;
 /// How many matching steps one load takes at most, its walks, exact entries
 /// and negated globs together (KEEP-RUST: upstream has no such bound): a step
-/// is one glob matching one folder's name, a negated glob matching one folder
-/// of a member's path, or an exact entry naming its folder, and compiling a
-/// wildcard segment's expression, a negated glob's too, takes 500
+/// is one glob matching one folder's name, one place a negated glob may be
+/// at matching one folder of a member's path, or an exact entry, or a `**`
+/// that matches no folder, naming its folder, and compiling a wildcard
+/// segment's expression, a negated glob's too, takes 500
 /// (`GLOB_COMPILE_STEPS`). Each glob walks the folders it reaches whatever
 /// another glob walked, so distinct entries over the same folders cost
 /// entries times folders; the bound leaves room for twenty globs that each
@@ -828,7 +829,8 @@ fn glob_closure(glob: &[GlobSegment], mut states: BTreeSet<usize>) -> BTreeSet<u
 
 /// Whether a negated workspace glob (`**/example`, `examples/with-*`)
 /// matches the member folder `dir` (upstream `workspaceGlobMatches`):
-/// matching each folder of `dir` takes a step of `walk`'s budget, and an
+/// matching each folder of `dir` takes a step of `walk`'s budget for each
+/// place the glob may be at, as the work grows with them, and an
 /// expression it compiles [`GLOB_COMPILE_STEPS`]; `None` when the budget
 /// refuses one.
 fn glob_matches<L: FnMut(&str) -> Vec<String>>(
@@ -841,7 +843,7 @@ fn glob_matches<L: FnMut(&str) -> Vec<String>>(
         .split('/')
         .filter(|name| !name.is_empty() && *name != ".")
     {
-        if !walk.step() {
+        if !walk.take(states.len()) {
             return None;
         }
         states = glob_step(glob, &states, name, false, &mut || walk.compile())?;
@@ -931,6 +933,12 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
         self.take(GLOB_COMPILE_STEPS)
     }
 
+    /// Whether the load has a step left, taking none: once the budget is
+    /// spent, a walk lists and copies no more names.
+    fn has_step(&mut self) -> bool {
+        self.take(0)
+    }
+
     /// Whether the budget has a step left, `steps` of which are then taken.
     fn take(&mut self, steps: usize) -> bool {
         if self.steps < GLOB_STEP_BUDGET {
@@ -972,7 +980,8 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
 /// (`expandWorkspaceGlob`, upstream `8ed02020`, #2638, with `d2facd72`'s
 /// guard): `packages/*`, `packages/plugin-*`, `apps/*/web`, `{apps,libs}/*`,
 /// and the nested members of pnpm's `packages/**/*` or npm's `libs/**/*`.
-/// An exact entry is the folder it names, for a step of `walk`'s budget.
+/// An exact entry is the folder it names, for a step of `walk`'s budget,
+/// as is the folder before a `**` that matches no folder (`tools/**`).
 ///
 /// The walk lists the glob's literal prefix and goes breadth-first, each
 /// folder's names in name order, so a member nearer the root comes before
@@ -983,7 +992,7 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
 /// level matches is a member or nothing, and takes no place in the budget.
 /// It stops where it is once the load has taken [`GLOB_STEP_BUDGET`]
 /// steps, an expression it compiles counting as [`GLOB_COMPILE_STEPS`],
-/// keeping the members it found.
+/// keeping the members it found, and lists no folder after that.
 fn expand_in<L: FnMut(&str) -> Vec<String>>(
     walk: &mut GlobWalk<L>,
     normalized: &str,
@@ -1005,8 +1014,12 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
         .join("/");
     let start = glob_closure(&glob, BTreeSet::from([first]));
     let mut out = Vec::new();
-    // `tools/**` is `tools` too, as npm and pnpm match `tools/**/package.json`.
+    // `tools/**` is `tools` too, as npm and pnpm match `tools/**/package.json`;
+    // naming it takes a step, as an exact entry's folder does.
     if start.contains(&glob.len()) {
+        if !walk.step() {
+            return out;
+        }
         out.push(if base.is_empty() {
             ".".to_string()
         } else {
@@ -1026,6 +1039,11 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
         let last = depth == GLOBSTAR_MAX_DEPTH;
         let mut next = Vec::new();
         for (relative, states) in level {
+            // A folder is listed and its names copied only while the
+            // load has a step left for them.
+            if !walk.has_step() {
+                return out;
+            }
             #[cfg(test)]
             tests::note_names_copied(walk.names(&relative).len());
             for name in walk.names(&relative).to_vec() {
