@@ -1811,7 +1811,22 @@ fn sync_paths_with_store(
         // What a call through a class name reads of the heads its walk climbs
         // (upstream #2180, W5-07): the edges to the methods the walk through a
         // changed head can reach re-resolve at their sites, in either file, and
-        // the calls parked through a receiver below it are retried.
+        // the calls parked through a receiver below it are retried. So do
+        // those a TS/JS type's moved `extends` edge reaches, in a dependent
+        // the sync re-resolves whole by now (the importers of a barrel that
+        // moved), its references read as `refresh_dependent_refs` reads them.
+        let dependent_refs =
+            |path: &str| -> Result<Option<Vec<codegraph_core::types::UnresolvedRef>>> {
+                if !is_stored_form(path) {
+                    return Ok(None);
+                }
+                if stored_refs_marker.is_some()
+                    && !resolver.framework_extraction_reads_other_files(path)
+                {
+                    return Ok(Some(store.stored_refs_of_file(path)?));
+                }
+                Ok(extract_dependent_refs(project_root, path, scope, &resolver))
+            };
         let class_heads = crate::class_heads::class_head_refresh(
             store,
             project_root,
@@ -1821,6 +1836,8 @@ fn sync_paths_with_store(
             &changed_names.removed_files,
             class_heads_bootstrap,
             &resolver,
+            &dependent_fallbacks,
+            &dependent_refs,
         )?;
         for file in &class_heads.files {
             dependent_sites.remove(file);
