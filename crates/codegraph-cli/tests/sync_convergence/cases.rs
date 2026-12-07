@@ -6992,6 +6992,158 @@ pub fn typescript_abstract_method_added() -> Case {
         .edge_after("method Api::send", "calls", "method Impl::send")
 }
 
+// A middle type's head reads the same, but its import binds the supertype it
+// names to another module: the edge moves, and a typed call in an unchanged
+// file that climbs it moves with it.
+
+const TS_SHAPE_IFACE: &str = "export interface Shape {\n  area(): number;\n}\n";
+const TS_SHAPE_IFACE_NO_AREA: &str = "export interface Shape {\n  side: number;\n}\n";
+const TS_MID_IFACE_A: &str =
+    "import { Shape } from './shape-a';\nexport interface Mid extends Shape {}\n";
+const TS_MID_IFACE_B: &str =
+    "import { Shape } from './shape-b';\nexport interface Mid extends Shape {}\n";
+const TS_USE_SQUARE_IFACE: &str = "import { Mid } from './square';\ninterface Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n";
+
+/// The middle interface's import moves from `./shape-a` to `./shape-b`.
+pub fn typescript_middle_interface_import_moves_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/square.ts", TS_MID_IFACE_A)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .write("src/square.ts", TS_MID_IFACE_B)
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// The same through classes: the middle class's base moves to the other
+/// module's `Shape`.
+pub fn typescript_middle_class_import_moves_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/shape-a.ts",
+            "export class Shape {\n  area(): number {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/shape-b.ts",
+            "export class Shape {\n  area(): number {\n    return 2;\n  }\n}\n",
+        )
+        .file(
+            "src/square.ts",
+            "import { Shape } from './shape-a';\nexport class Mid extends Shape {}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n",
+        )
+        .write(
+            "src/square.ts",
+            "import { Shape } from './shape-b';\nexport class Mid extends Shape {}\n",
+        )
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.ts")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.ts")
+        .no_edge_after("function use", "calls", "method Shape::area @src/shape-a.ts")
+}
+
+/// The same with an interface between the call's type and the middle one,
+/// in a third unchanged file.
+pub fn typescript_middle_interface_import_moves_a_typed_call_two_levels_down() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/square.ts", TS_MID_IFACE_A)
+        .file(
+            "src/top.ts",
+            "import { Mid } from './square';\nexport interface Top extends Mid {}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Top } from './top';\ninterface Square extends Top {}\nexport function use(s: Square): number {\n  return s.area();\n}\n",
+        )
+        .write("src/square.ts", TS_MID_IFACE_B)
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.ts")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.ts")
+}
+
+/// The middle interface's import goes: the bare `Shape` its module doesn't
+/// import names nothing, and the call loses its target.
+pub fn typescript_middle_interface_import_removed_drops_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/square.ts", TS_MID_IFACE_A)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .write("src/square.ts", "export interface Mid extends Shape {}\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// A class's `implements` moves to the other module's interface: its head
+/// writes no `extends`, so only the edge says where the call climbs.
+pub fn typescript_middle_class_implements_import_moves_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file(
+            "src/square.ts",
+            "import { Shape } from './shape-a';\nexport class Mid implements Shape {}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n",
+        )
+        .write(
+            "src/square.ts",
+            "import { Shape } from './shape-b';\nexport class Mid implements Shape {}\n",
+        )
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.ts")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.ts")
+}
+
+/// The middle interface's import moves to the module whose `Shape` declares
+/// `area`: the parked `s.area()` links it, however many parked calls share
+/// the `area` tail.
+pub fn typescript_middle_interface_import_moves_a_typed_call_past_the_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE_NO_AREA)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/square.ts", TS_MID_IFACE_A)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .file("noise/noise.ts", AREA_CALLS.as_str())
+        .write("src/square.ts", TS_MID_IFACE_B)
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+}
+
 const PY_BASE: &str = "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n";
 const PY_OTHER: &str =
     "class Other:\n    @classmethod\n    def create(cls):\n        return cls()\n";
