@@ -635,6 +635,48 @@ fn an_interface_extends_takes_only_what_the_file_can_name() {
     );
 }
 
+/// A class another module declares is no guess either: a module's bare
+/// supertype it doesn't import is its own declaration or a global one in
+/// the name-insensitive fallback too (upstream `matchFuzzy`, #2726). An
+/// interface over that class, a JavaScript module's class, a TypeScript
+/// class over a project `HTMLElement` link none, and a call through the
+/// interface reaches no method of the class.
+#[test]
+fn an_unimported_supertype_reaches_no_class_of_another_module() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file("src/b.ts", "export class Shape {\n  area(): number {\n    return 1;\n  }\n}\n")
+        .file(
+            "src/game.ts",
+            "export class Renderer {\n  paint(): void {}\n}\nexport class HTMLElement {}\n",
+        )
+        .file(
+            "src/c.ts",
+            "export interface Named extends Shape {}\nexport interface Ctx extends Renderer {}\nexport class Panel extends HTMLElement {}\nexport function use(c: Ctx): void {\n  c.paint();\n}\n",
+        )
+        .file("js/w.js", "export class Widget extends Renderer {}\n")
+        .index();
+    let graph = project.graph();
+    let report = graph.report();
+    for (file, name) in [
+        ("src/c.ts", "Named"),
+        ("src/c.ts", "Ctx"),
+        ("src/c.ts", "Panel"),
+        ("js/w.js", "Widget"),
+    ] {
+        assert_eq!(
+            supertypes(graph, file, name),
+            Vec::<String>::new(),
+            "{file} {name}\n{report}"
+        );
+    }
+    assert_eq!(
+        callees(graph, "src/c.ts", "use"),
+        Vec::<String>::new(),
+        "{report}"
+    );
+}
+
 /// Upstream `generic-supertypes.test.ts`, its TypeScript case (`8f8f04b7`):
 /// `implements Store<string>` names `Store`, beside a plain interface.
 #[test]
