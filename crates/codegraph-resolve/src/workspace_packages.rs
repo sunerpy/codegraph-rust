@@ -3009,4 +3009,71 @@ mod tests {
             "{run} globstars stepped over for a run of 10,000, {one} for one"
         );
     }
+
+    /// A run of `**` matches the folders one `**` does, as a walk and as a
+    /// negated glob, and two `**` a name stands between stay two: each pair
+    /// finds the same folders written either way, and `a/**/**/b` and
+    /// `a/**/b/**/c` find what one `**` in each place allows.
+    #[test]
+    fn a_run_of_globstars_matches_the_folders_one_globstar_does() {
+        let tree: BTreeMap<String, Vec<String>> = [
+            ("", vec!["a", "b", "x"]),
+            ("a", vec!["b", "c", "x"]),
+            ("a/b", vec!["c", "z"]),
+            ("a/b/z", vec!["c"]),
+            ("a/x", vec!["b", "y"]),
+            ("a/x/y", vec!["b"]),
+            ("b", vec!["x"]),
+        ]
+        .into_iter()
+        .map(|(dir, names)| {
+            (
+                dir.to_string(),
+                names.into_iter().map(str::to_string).collect(),
+            )
+        })
+        .collect();
+        let mut folders: Vec<String> = vec![".".to_string()];
+        for (dir, names) in &tree {
+            for name in names {
+                folders.push(if dir.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{dir}/{name}")
+                });
+            }
+        }
+        let expand = |pattern: &str| {
+            let mut walk = GlobWalk::new(tree_lister(&tree, false));
+            expand_in(&mut walk, pattern)
+        };
+        let negated = |pattern: &str| {
+            let glob = compile_glob(pattern);
+            let mut walk = GlobWalk::new(tree_lister(&tree, false));
+            folders
+                .iter()
+                .filter(|dir| glob_matches(&glob, dir, &mut walk) == Some(true))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for (one, run) in [
+            ("a/**/b", "a/**/**/b"),
+            ("**/x", "**/**/**/x"),
+            ("a/**", "a/**/**"),
+            ("**", "**/**/**"),
+            ("a/**/b/**/c", "a/**/**/b/**/**/c"),
+            ("**/b/**", "**/**/b/**/**/**"),
+        ] {
+            assert_eq!(expand(run), expand(one), "walked: {run} against {one}");
+            assert_eq!(negated(run), negated(one), "negated: {run} against {one}");
+        }
+        assert_eq!(expand("a/**/**/b"), ["a/b", "a/x/b", "a/x/y/b"]);
+        assert_eq!(expand("a/**/b/**/c"), ["a/b/c", "a/b/z/c"]);
+        assert_eq!(
+            negated("**/**/b/**/**/**"),
+            [
+                "b", "a/b", "a/b/c", "a/b/z", "a/b/z/c", "a/x/b", "a/x/y/b", "b/x"
+            ]
+        );
+    }
 }
