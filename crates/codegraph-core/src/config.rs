@@ -272,10 +272,11 @@ pub const GIT_POINTER_READ_LIMIT: u64 = 4 * 1024;
 /// (`names_a_worktree`), either separator, a drive prefix and a trailing
 /// separator included. Only the text is read: the path is never opened, so
 /// a pointer to another repository's worktrees counts too, and a UNC target
-/// is never reached. A submodule is not: git names it by its path and keeps
-/// its git directory at `.git/modules/<path>`, or
-/// `.git/worktrees/<wt>/modules/<path>` in a project that is itself a
-/// linked worktree, so a `<path>` ending at `modules/` and then a tail of
+/// is never reached. A submodule is not: git keeps its git directory at
+/// `.git/modules/<name>`, or `.git/worktrees/<wt>/modules/<name>` in a
+/// project that is itself a linked worktree, and its name is its path unless
+/// `git submodule add --name` or a later `git mv` made them differ, so a
+/// `<path>` ending at `modules/` and then a tail of
 /// `relative`, one segment or more compared whole, is a submodule, even
 /// where its path ends in `worktrees/<name>` as a worktree's gitdir does
 /// (`names_its_own_submodule`). That reading is wrong only for a worktree
@@ -285,7 +286,8 @@ pub const GIT_POINTER_READ_LIMIT: u64 = 4 * 1024;
 /// `deps/worktrees/three`, which is indexed. It does not reach a submodule
 /// in a project below its repository's root, which git names by its path
 /// from that root: one there whose path ends in `worktrees/<name>` can
-/// still read as a worktree and be skipped. Nor are an embedded clone (a
+/// still read as a worktree and be skipped, as can one whose name differs
+/// from its path and ends in `worktrees/<name>`. Nor are an embedded clone (a
 /// `.git` directory) and a `.git` that is a link, unreadable, too large or
 /// without a `gitdir:` first line. The scan and the watcher ask this of
 /// every directory, where upstream asks it only of an untracked nested

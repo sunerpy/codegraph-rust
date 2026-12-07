@@ -1432,13 +1432,14 @@ to match.
   out in a project that is itself a linked worktree points at
   `.git/worktrees/<wt>/modules/<module>`, which colby's pattern matches
   though git lists the submodule, and the port indexes it as colby does.
-  git names a submodule by its path, so a submodule at `worktrees/two` or
+  git names a submodule's git directory by its name, by default its path,
+  so a submodule at `worktrees/two` or
   `deps/worktrees/three` points at `.git/modules/<path>` (or
   `.git/worktrees/<wt>/modules/<path>`), which also ends at a worktree's
   entry. The port reads a gitdir that ends at `modules/` and then the last
   one or more segments of the directory's project path, each compared whole,
   as the submodule checked out there and indexes it, as colby does from
-  `ls-files`. The reading differs from colby's in two cases. A worktree
+  `ls-files`. The reading differs from colby's in three cases. A worktree
   checked out at a path whose last segments repeat its gitdir after
   `modules/` (the worktree `three` of the submodule `deps` checked out at
   `deps/worktrees/three`) is indexed, where colby leaves it out. In a
@@ -1447,7 +1448,10 @@ to match.
   the directory's project path, so a submodule whose path ends in
   `worktrees/<name>` is skipped in a linked worktree, and in a main checkout
   when the project sits directly below the repository's root and the
-  submodule at `worktrees/<name>`, where colby indexes it from `ls-files`
+  submodule at `worktrees/<name>`, where colby indexes it from `ls-files`.
+  A submodule whose name differs from its path (`git submodule add --name`,
+  or moved with `git mv`) and ends in `worktrees/<name>` is skipped too,
+  where colby indexes it
   (`codegraph-core/src/config.rs` `is_linked_worktree_dir`,
   [CLI reference](../cli.md#live-file-watch)).
 

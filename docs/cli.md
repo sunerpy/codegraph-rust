@@ -1858,7 +1858,9 @@ first line is `gitdir: <path>`, the path ending at a worktree's own entry,
 another repository's worktrees counts too. A submodule's checkout stays
 indexed, in a main checkout (`.git/modules/<path>`) and in a project that is
 itself a linked worktree (`.git/worktrees/<wt>/modules/<path>`): git names a
-submodule by its path, so a gitdir that ends at `modules/` and then the last
+submodule's git directory by the submodule's name, which is its path unless
+`git submodule add --name` or a later `git mv` made them differ, so a gitdir
+that ends at `modules/` and then the last
 one or more segments of the directory's own path, each compared whole, is read
 as the submodule checked out there, even at a path such as
 `deps/worktrees/three` that ends like a worktree's entry. A worktree checked
@@ -1869,7 +1871,9 @@ folder below its repository's root, git names a submodule by its path from the
 repository's root, which holds more than the directory's path in the project,
 so a submodule there whose path ends in `worktrees/<name>` is skipped in a
 linked worktree, and in a main checkout when the project folder sits directly
-below the repository's root and the submodule at `worktrees/<name>`. An
+below the repository's root and the submodule at `worktrees/<name>`. A
+submodule whose name differs from its path and ends in `worktrees/<name>` is
+skipped as well. An
 embedded clone (a `.git` directory) and a directory whose `.git` is a link,
 larger, unreadable, or without such a first line stay indexed too. In a main
 checkout, a worktree of a nested submodule or of a submodule whose name holds a
