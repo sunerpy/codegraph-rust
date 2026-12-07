@@ -649,16 +649,24 @@ pub(crate) fn open_failure_message(project_path: &Path, error: &anyhow::Error) -
 /// The error text of a tool call whose live synchronization for the explicit
 /// project at `project_path` could not be prepared. A daemon refuses to start
 /// on an index it cannot open, so the failure may only be the daemon not
-/// coming up: the project's index is then opened read-only once, and if that
-/// fails too the call answers with [`open_failure_message`], which says what
-/// to check. An index that opens keeps the live synchronization error.
+/// coming up: the project's index is then opened read-only once, without
+/// waiting for a process that writes it. If that open fails with an error
+/// that has SQLite's hint or the Windows and WSL guidance, the call answers
+/// with [`open_failure_message`], which says what to check. Any other outcome
+/// (the index opens, a writer holds it, some other open failure) keeps the
+/// live synchronization error.
 pub(crate) fn live_sync_failure_message(project_path: &Path, error: &anyhow::Error) -> String {
-    match crate::engine::CodeGraphEngine::open(project_path) {
-        Ok(_) => format!(
+    match crate::engine::CodeGraphEngine::open_within(project_path, std::time::Duration::ZERO) {
+        Err(open_error)
+            if codegraph_store::wsl_shared_index_guidance(open_error.as_ref()).is_some()
+                || codegraph_store::sqlite_open_guidance(open_error.as_ref()).is_some() =>
+        {
+            open_failure_message(project_path, &open_error)
+        }
+        _ => format!(
             "Failed to prepare live synchronization for {}: {error:#}",
             project_path.display()
         ),
-        Err(open_error) => open_failure_message(project_path, &open_error),
     }
 }
 

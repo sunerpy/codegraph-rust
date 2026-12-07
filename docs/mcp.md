@@ -629,8 +629,11 @@ Three error channels:
   without the retry sentence. A call with `projectPath` first prepares the
   project's live synchronization ([Daemon & live watch](#daemon--live-watch)),
   and a daemon refuses to start on an index it cannot open. When that
-  preparation fails, the index is opened read-only once: if it does not open,
-  the call gets this same answer; if it opens, the call keeps
+  preparation fails, the index is opened read-only once, without waiting for a
+  process that is writing it. If that open fails with one of the SQLite codes
+  above, or with the I/O error of an index Windows and WSL share, the call gets
+  this same answer. Otherwise (the index opens, a writer holds it, or the open
+  fails some other way) the call keeps
   `Failed to prepare live synchronization for <project>: <reason>`.
 
 A `tools/call` passes its arguments as an object. A missing `arguments`, `null`
