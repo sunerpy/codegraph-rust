@@ -4,6 +4,10 @@
 //! clones only that `Arc`; the file is unlocked and closed when the final owner
 //! drops. Acquisition always uses the nonblocking standard-library `try_lock*`
 //! calls in a bounded loop with a monotonic deadline and cancellation checks.
+//! The deadline bounds only the wait for another holder: every acquisition
+//! tries the lock at least once, so [`IndexLeaseError::TimedOut`] means that a
+//! `try_lock*` found the lock held and the deadline had passed, never that
+//! checking or opening the lock file took the whole bound.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -109,7 +113,8 @@ pub enum IndexLeaseError {
         source: std::io::Error,
     },
     /// The bounded acquisition deadline elapsed while another process held an
-    /// incompatible lock.
+    /// incompatible lock: the last `try_lock*` found it held. A deadline that
+    /// passed before the first attempt still gets that attempt.
     #[error("timed out acquiring permanent index lock {path}")]
     TimedOut { path: PathBuf },
     /// The caller cancelled bounded acquisition.
@@ -209,9 +214,6 @@ impl IndexLease {
         if cancelled() {
             return Err(IndexLeaseError::Cancelled { path: lock_path });
         }
-        if Instant::now() >= deadline {
-            return Err(IndexLeaseError::TimedOut { path: lock_path });
-        }
         let metadata =
             std::fs::symlink_metadata(root).map_err(|source| IndexLeaseError::CreateRoot {
                 path: root.to_path_buf(),
@@ -262,9 +264,6 @@ impl IndexLease {
         let lock_path = paths.permanent_lock();
         if cancelled() {
             return Err(IndexLeaseError::Cancelled { path: lock_path });
-        }
-        if Instant::now() >= deadline {
-            return Err(IndexLeaseError::TimedOut { path: lock_path });
         }
         let project =
             cap_std::fs::Dir::from_std_file(open_directory_no_follow(paths.project()).map_err(
@@ -401,9 +400,6 @@ impl IndexLease {
         if cancelled() {
             return Err(IndexLeaseError::Cancelled { path: lock_path });
         }
-        if Instant::now() >= deadline {
-            return Err(IndexLeaseError::TimedOut { path: lock_path });
-        }
         let initial = validated_path_metadata(&lock_path)?;
         let initial_identity =
             identity_for_validated_path(&lock_path, &initial).map_err(|_| changed(&lock_path))?;
@@ -460,12 +456,11 @@ impl IndexLease {
             deadline,
             opened_identity,
         } = pending;
+        // The deadline is checked only after a busy attempt: however long the
+        // lock file took to check and open, the lock is tried at least once.
         loop {
             if cancelled() {
                 return Err(IndexLeaseError::Cancelled { path: lock_path });
-            }
-            if Instant::now() >= deadline {
-                return Err(IndexLeaseError::TimedOut { path: lock_path });
             }
 
             let attempt = match mode {
