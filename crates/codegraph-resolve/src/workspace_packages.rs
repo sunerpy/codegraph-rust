@@ -3731,4 +3731,25 @@ mod tests {
         assert_eq!(members, ["@acme/p1", "@acme/p2", "@acme/p3"]);
         assert!(read.truncated, "the load says it stopped");
     }
+
+    /// The folder a `**` names by matching none takes a step beside its
+    /// manifest probe, as an exact entry's folder does: `q/**` over a `q`
+    /// that holds no folder takes the step that names `q` and the probe's
+    /// 18, and the exact entry `q` the same.
+    #[test]
+    fn a_globstar_base_folder_takes_a_step_beside_its_probe() {
+        let tree = BTreeMap::from([
+            (String::new(), vec!["q".to_string()]),
+            ("q".to_string(), Vec::new()),
+        ]);
+        let walked = |pattern: &str| {
+            let mut walk = GlobWalk::new(tree_lister(&tree, false));
+            let members = members_of_globs(&mut walk, &[pattern.to_string()], |dir, _| {
+                Some(format!("@acme/{dir}"))
+            });
+            (members.len(), walk.steps)
+        };
+        assert_eq!(walked("q/**"), (1, 1 + 18), "members, steps");
+        assert_eq!(walked("q"), (1, 1 + 18), "members, steps");
+    }
 }
