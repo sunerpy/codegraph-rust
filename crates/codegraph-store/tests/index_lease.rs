@@ -452,7 +452,7 @@ fn an_already_expired_deadline_is_nonmutating_even_when_the_lock_is_free() {
     let exclusive = IndexLease::acquire_exclusive_existing(&paths, expired(), || false)
         .expect("an expired deadline still tries a free lock once");
     assert!(exclusive.is_exclusive());
-    assert_eq!(lock_bytes(&paths), LOCK_BYTES);
+    assert_lock_bytes_preserved(&paths, LOCK_BYTES);
 
     for err in [
         IndexLease::acquire_shared_existing(&paths, expired(), || false)
