@@ -1159,6 +1159,8 @@ fn read_package_name(dir_abs: &Path) -> Option<String> {
         codegraph_core::source_file::CONFIG_READ_LIMIT,
     )
     .ok()?;
+    #[cfg(test)]
+    tests::note_manifest_pieces(text.len().saturating_sub(4_096).div_ceil(4_096));
     let pkg: Value = serde_json::from_str(&text).ok()?;
     pkg.get("name")
         .and_then(Value::as_str)
@@ -1177,7 +1179,8 @@ mod tests {
         /// expressions, the places of a glob matched against a name, the
         /// `**` a closure stepped over, the names a walk copied out of its
         /// listings, the ohpm manifests read, the byte pairs wildcard
-        /// matches took and the bytes of segment compiled on this thread.
+        /// matches took, the bytes of segment compiled and the 4 KiB pieces
+        /// member manifest reads took in past their first on this thread.
         static LISTINGS: Cell<usize> = const { Cell::new(0) };
         static MANIFESTS: Cell<usize> = const { Cell::new(0) };
         static RECORDED: Cell<usize> = const { Cell::new(0) };
@@ -1188,6 +1191,7 @@ mod tests {
         static OHPM_READS: Cell<usize> = const { Cell::new(0) };
         static PAIRS: Cell<usize> = const { Cell::new(0) };
         static COMPILED_BYTES: Cell<usize> = const { Cell::new(0) };
+        static PIECES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The loader lists a folder.
@@ -1198,6 +1202,12 @@ mod tests {
     /// The loader reads a member folder's `package.json`.
     pub(super) fn note_manifest_read() {
         MANIFESTS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// A member manifest read takes in `pieces` pieces of 4 KiB past its
+    /// first.
+    pub(super) fn note_manifest_pieces(pieces: usize) {
+        PIECES.with(|count| count.set(count.get() + pieces));
     }
 
     /// The recorder of [`workspace_inputs`] keeps an input.
@@ -3534,5 +3544,123 @@ mod tests {
         );
         assert!(loads[0].1, "the load says it stopped");
         assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// A member manifest of `size` bytes declaring `name`, its padding a
+    /// string.
+    fn padded_manifest(name: &str, size: usize) -> String {
+        let head = format!("{{\"name\":\"{name}\",\"pad\":\"");
+        let tail = "\"}";
+        let text = format!("{head}{}{tail}", "x".repeat(size - head.len() - tail.len()));
+        assert_eq!(text.len(), size);
+        text
+    }
+
+    /// The members the entry `entry` names in `root`, their manifests read
+    /// from disk, and the steps the load took.
+    fn disk_load(root: &Path, entry: &str) -> (BTreeMap<String, String>, usize) {
+        let root = root.to_string_lossy().to_string();
+        let mut walk = GlobWalk::new(|relative: &str| list_folder(&root, relative));
+        let members = members_of_globs(&mut walk, &[entry.to_string()], |dir| {
+            within_root(&root, dir).and_then(|dir_abs| read_package_name(&dir_abs))
+        });
+        (members, walk.steps)
+    }
+
+    /// Probing a member folder's manifest takes 18 steps, its first 4 KiB
+    /// included, and each further 4 KiB it reads 220 more: an exact entry
+    /// whose folder holds a manifest of 4,096 bytes takes its own step and
+    /// 18, one of 4,097 bytes 220 more, and one whose folder holds none 18.
+    #[test]
+    fn a_member_manifest_probe_takes_18_steps_and_each_4_kib_past_the_first_220() {
+        let root = temp_dir("manifest-steps");
+        write(
+            &root,
+            "p4096/package.json",
+            &padded_manifest("@acme/p4096", 4_096),
+        );
+        write(
+            &root,
+            "p4097/package.json",
+            &padded_manifest("@acme/p4097", 4_097),
+        );
+        std::fs::create_dir_all(root.join("bare")).unwrap();
+        let got: Vec<(usize, usize)> = ["p4096", "p4097", "bare"]
+            .into_iter()
+            .map(|entry| {
+                let (members, steps) = disk_load(&root, entry);
+                (members.len(), steps)
+            })
+            .collect();
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            got,
+            [(1, 1 + 18), (1, 1 + 18 + 220), (0, 1 + 18)],
+            "members and steps: 4,096 bytes, 4,097 bytes, no manifest"
+        );
+    }
+
+    /// Probing a member folder's manifest takes its share of the load's
+    /// budget, 18 steps, about what a probe of a small manifest costs:
+    /// 380,000 exact entries would otherwise probe 200,000 manifests a load
+    /// for a step each. The load probes at most the budget's worth at that
+    /// share, keeps the members the first entries name, says it stopped, and
+    /// finds the same whatever order the listings give.
+    #[test]
+    fn member_manifest_probes_take_their_share_of_the_matching_budget() {
+        let patterns: Vec<String> = (0..380_000).map(|index| format!("p{index}")).collect();
+        let loads = budget_loads(&one_member_root(), &patterns, acme_any);
+        for load in &loads {
+            assert!(
+                load.reads * (1 + 18) <= GLOB_STEP_BUDGET,
+                "{} manifests probed for 380,000 exact entries",
+                load.reads
+            );
+        }
+        assert!(
+            loads[0].members.contains_key("@acme/p0"),
+            "{} members",
+            loads[0].members.len()
+        );
+        assert!(loads[0].truncated, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// The bytes of member manifests one load reads take their steps, 220
+    /// for each 4 KiB past a manifest's first, so it reads at most the
+    /// budget's worth: of four members whose manifests are 1 MiB each (255
+    /// pieces past the first, 56,100 steps), three are read whole, and the
+    /// fourth read stops at the piece the budget cannot hold, which leaves
+    /// that folder no member. The load says it stopped.
+    #[test]
+    fn member_manifest_reads_take_steps_for_each_4_kib_past_the_first() {
+        let root = temp_dir("manifest-pieces");
+        let names = ["p1", "p2", "p3", "p4"];
+        for name in names {
+            write(
+                &root,
+                &format!("{name}/package.json"),
+                &padded_manifest(&format!("@acme/{name}"), 1 << 20),
+            );
+        }
+        write(
+            &root,
+            "package.json",
+            &serde_json::json!({ "workspaces": names }).to_string(),
+        );
+        PIECES.with(|count| count.set(0));
+        let read = read_workspace(&root.to_string_lossy());
+        let pieces = PIECES.with(Cell::get);
+        std::fs::remove_dir_all(&root).ok();
+        assert!(
+            pieces * 220 <= GLOB_STEP_BUDGET + 220,
+            "{pieces} pieces of 4 KiB read past the first of four manifests of 1 MiB"
+        );
+        let members: Vec<String> = read
+            .packages
+            .map(|ws| ws.by_name.into_keys().collect())
+            .unwrap_or_default();
+        assert_eq!(members, ["@acme/p1", "@acme/p2", "@acme/p3"]);
+        assert!(read.truncated, "the load says it stopped");
     }
 }
