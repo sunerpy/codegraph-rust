@@ -383,14 +383,19 @@ one also declares. A wildcard never matches a dot folder, `node_modules` or
 writes out is entered whatever its name. One load reads each entry once, by its
 normalized text, lists each folder once, however many globs reach it, and reads
 each folder's manifest once; its globs together list at most 10,000 folders,
-none more than eight levels below its glob's literal prefix, and match folder
-names at most 200,000 times, each expression a wildcard compiles, a negated
-glob's too, counting as 500 of them, so one load compiles at most 400. When an
-index's or a sync's control-input read of the workspace stops at either budget,
-the process logs a warning, once for each project, and each later read that
-stops logs it at debug level (a daemon reads the workspace again on every sync).
-What a negated glob (`!**/example`) matches is no member, and neither is a
-folder the budget leaves a negated glob unmatched against. An entry is read with `\` as `/` and
+none more than eight levels below its glob's literal prefix, and the load takes
+at most 200,000 matching steps: a glob matching a folder's name, each place a
+negated glob may be at matching a folder of a member's path, and an exact
+entry, or a `**` that matches no folder, naming its folder each take one, and
+each expression a wildcard compiles, a negated glob's too, takes 500, so one
+load compiles at most 400 expressions and decides at most 200,000 folders. A
+walk lists no folder once the steps are spent, and a run of `**` is read as
+one. When an index's or a sync's control-input read of the workspace stops at
+either budget, the process logs a warning, once for each project, and each
+later read that stops logs it at debug level (a daemon reads the workspace
+again on every sync). A load that stops finds no member after the point it
+stopped. What a negated glob (`!**/example`) matches is no member, and neither
+is a folder whose negation check the budget refuses. An entry is read with `\` as `/` and
 normalized lexically (`lexical_relative`): one that could leave the root
 (`../x`, `../*`, `packages/../../x`, an absolute, drive or UNC path) names no
 member, and nothing outside the project is read or listed for it. Every folder
@@ -403,8 +408,10 @@ never step into a link, as upstream's walk does not. An ArkTS import resolves as
 one, with ArkTS's own extensions and ohpm's `Index.ets` entry, and a bare name an
 `oh-package.json5` `file:` dependency declares is the workspace member it
 names, which resolves to the member's `main`: a bounded walk reads every
-`oh-package.json5` of the project, and a name two manifests point at different
-directories, or a target or entry outside the project, is no member. Nix has
+`oh-package.json5` of the project, a member folder's manifest is read once a
+load however many names point at it, and a name two manifests point at
+different directories, or a target or entry outside the project, is no
+member. Nix has
 no ambient cross-file namespace: a static relative path import (`import
 ./x.nix`, `callPackage ./pkgs/hello`, a module's `imports = [ ./a.nix ]`)
 resolves by import alone, to the indexed file its path names or a directory's

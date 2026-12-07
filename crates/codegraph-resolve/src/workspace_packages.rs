@@ -17,9 +17,15 @@
 //! member. One load reads each entry once, lists each folder once and reads
 //! each folder's manifest once, its globs together at most 10,000 folders
 //! (KEEP-RUST: upstream gives each glob 10,000), none more than eight levels
-//! below its glob's literal prefix, and matching folder names at most
-//! 200,000 times, each expression a wildcard compiles counting as 500, so
-//! at most 400 compiles (KEEP-RUST: upstream has no such bound).
+//! below its glob's literal prefix, and takes at most 200,000 matching steps
+//! (KEEP-RUST: upstream has no such bound): a glob matching a folder's name,
+//! each place a negated glob may be at matching a folder of a member's path,
+//! and an exact entry, or a `**` that matches no folder, naming its folder
+//! each take one, and each expression a wildcard compiles takes 500, so a
+//! load compiles at most 400 expressions and decides at most 200,000
+//! folders. A load that stops at either budget finds no member after the
+//! point it stopped, and a folder whose negation check the budget refuses
+//! is no member. A run of `**` is read as one.
 //!
 //! A member is a folder of the project (upstream `d2facd72`, #3351): an entry
 //! is read with `\` as `/` and normalized lexically (`./packages/*` is
@@ -63,7 +69,9 @@ thread_local! {
 }
 
 /// What one load read and listed, each once, in the order it first did, and
-/// whether its globs' walks stopped at the folder budget.
+/// whether it stopped at the folder budget or the step budget (a compile
+/// counting as 500 steps): a member after the point it stopped is not found,
+/// and a folder whose negation check the budget refused is no member.
 #[derive(Default)]
 struct Reads {
     inputs: Vec<WorkspaceInput>,
@@ -84,7 +92,10 @@ fn note_read(input: WorkspaceInput) {
     });
 }
 
-/// Record that the globs' walks left a folder unlisted for the budget.
+/// Record that the load stopped at the folder budget or the step budget (a
+/// compile counting as 500 steps): a member after the point it stopped is
+/// not found, and a folder whose negation check the budget refused is no
+/// member.
 fn note_truncated() {
     READS.with(|reads| {
         if let Some(reads) = reads.borrow_mut().as_mut() {
@@ -112,9 +123,10 @@ pub struct WorkspaceRead {
     pub inputs: Vec<WorkspaceInput>,
     /// The members it found.
     pub packages: Option<WorkspacePackages>,
-    /// Whether its globs' walks reached the folder budget
-    /// ([`GLOB_DIR_BUDGET`]) and left a folder unlisted: a member below it
-    /// is not found.
+    /// Whether it stopped at the folder budget ([`GLOB_DIR_BUDGET`]) or the
+    /// step budget ([`GLOB_STEP_BUDGET`], a compile counting as 500 steps):
+    /// a member after the point it stopped is not found, and a folder whose
+    /// negation check the budget refused is no member.
     pub truncated: bool,
 }
 
@@ -643,9 +655,9 @@ pub const GLOB_DIR_BUDGET: usize = 10_000;
 /// match every one of the [`GLOB_DIR_BUDGET`] folders a load may list.
 pub const GLOB_STEP_BUDGET: usize = 200_000;
 /// How many of [`GLOB_STEP_BUDGET`]'s steps compiling one wildcard segment's
-/// expression takes (KEEP-RUST): a compile costs about as much as this many
-/// steps, so one load compiles at most 400 expressions, however few names
-/// each glob matches.
+/// expression takes (KEEP-RUST): compiling a segment as short as workspace
+/// globs write them costs about as much as this many steps, so one load
+/// compiles at most 400 expressions, however few names each glob matches.
 const GLOB_COMPILE_STEPS: usize = 500;
 
 /// Whether a wildcard skips the folder `name` while a glob walks: a dot
