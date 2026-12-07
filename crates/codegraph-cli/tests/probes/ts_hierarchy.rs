@@ -589,8 +589,8 @@ fn a_call_through_an_interface_reaches_no_namesakes_supertype() {
 
 /// Two JavaScript modules each declare a class `Widget` over a different
 /// base: the walk by a type's name takes the one the call's file imports,
-/// or the file's own `Widget`, which has no base, never the union of every
-/// `Widget`'s bases.
+/// or the file's own `Widget` (one with no base, and one an imported class
+/// extends), never the union of every `Widget`'s bases.
 #[test]
 fn a_javascript_call_walks_only_the_namesake_class_its_file_can_see() {
     let project = Project::new()
@@ -613,6 +613,14 @@ fn a_javascript_call_walks_only_the_namesake_class_its_file_can_see() {
             "src/d.js",
             "class Widget {}\nexport function lone() {\n  const w = new Widget();\n  w.render();\n}\n",
         )
+        .file(
+            "src/e.js",
+            "import { Zeta } from './zeta';\nimport { Gadget } from './g';\nexport class Widget extends Zeta {}\nexport function own() {\n  const g = new Gadget();\n  g.render();\n}\n",
+        )
+        .file(
+            "src/g.js",
+            "import { Widget } from './e';\nexport class Gadget extends Widget {}\n",
+        )
         .index();
     let graph = project.graph();
     let report = graph.report();
@@ -624,6 +632,11 @@ fn a_javascript_call_walks_only_the_namesake_class_its_file_can_see() {
     assert_eq!(
         callees(graph, "src/d.js", "lone"),
         Vec::<String>::new(),
+        "{report}"
+    );
+    assert_eq!(
+        callees(graph, "src/e.js", "own"),
+        ["src/zeta.js:Zeta::render"],
         "{report}"
     );
 }
