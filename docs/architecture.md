@@ -1425,9 +1425,14 @@ reads the same is a seed as well when its `extends` or `implements` references,
 resolved again over the store the sync has written, lead to other nodes than its
 edges did (an import naming another module, or one removed), with the types
 those edges led to and lead to among its supertypes: a type of a changed file,
-or of an unchanged file the sync re-resolves whole by then, such as an importer
-of a barrel whose re-exports moved. The edges into a changed file's types, gone
-with its old nodes, count among what such an importer's edges led to; while it resolves, a sync whose rows were current
+or of an unchanged file the sync re-resolves whole, such as an importer of a
+barrel whose re-exports moved, of a file that now answers its parked import, or
+of a module that now comes ahead of its import's answer. The unchanged files are
+compared once every lane has sent its files whole, before their edges are
+refreshed, and again for the files the moved types' sites send whole, until none
+joins; no file goes whole after that point. The edges into a changed file's
+types, gone with its old nodes, count among what such an importer's edges led
+to; while it resolves, a sync whose rows were current
 as it started reads the heads of a file it neither rebuilds nor removes from
 that file's row rather than its source; the `class_heads_version` marker is
 withdrawn and restored with the others. Resolution also reads control files, which are no
