@@ -8078,6 +8078,9 @@ pub fn match_fuzzy(reference: &RefView, context: &dyn ResolutionContext) -> Opti
         && is_out_of_repo_binding(&reference.reference_name, reference, context);
     if bare_js_rejects
         || out_of_repo
+        // A bare supertype its ES module doesn't import is the module's own
+        // or a global one, here as in exact matching (upstream #2726).
+        || crate::ts_global_scope::is_out_of_scope_bare_supertype(candidate, reference, context)
         || (candidate.kind == NodeKind::Method
             && (is_bare_go_call(reference, context) || rust_shape == Some(RustCallShape::Bare)))
         // A bare PHP call is a function call (case-insensitive, so fuzzy may

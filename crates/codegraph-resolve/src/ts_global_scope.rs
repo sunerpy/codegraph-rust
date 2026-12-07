@@ -124,6 +124,21 @@ pub(crate) fn ts_global_type_candidates(
         .collect()
 }
 
+/// Whether `candidate`, in another file, is out of reach of a supertype
+/// `reference` writes as a bare name its ES module doesn't import: neither
+/// the module's own declaration nor a global one. The fallback that guesses
+/// one candidate by its name in any case rejects it (upstream `matchFuzzy`,
+/// #2726), as [`ts_global_type_candidates`] keeps exact matching from it.
+pub(crate) fn is_out_of_scope_bare_supertype(
+    candidate: &Node,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    candidate.file_path != reference.file_path
+        && is_bare_supertype(reference, context)
+        && !is_in_scope(candidate, reference, context)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Word,
