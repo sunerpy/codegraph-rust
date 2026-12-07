@@ -69,7 +69,11 @@ pub struct IndexingConfig {
     /// holding a `/`, a `\` or a `*` is no path or glob (loading one warns; see
     /// [`Config::load_for_paths`]). A file whose own name equals an entry is
     /// skipped too. Paths and patterns go in `exclude` or
-    /// [`ignore_paths`](Self::ignore_paths).
+    /// [`ignore_paths`](Self::ignore_paths). The default list also reads three
+    /// directory globs and skips `addons` only in a Godot project
+    /// ([`is_default_ignore_dirs`]); its `build` entry walks a `build` folder
+    /// below `src/` for its hand-written source ([`is_build_dir_below_src`]).
+    /// A list a project writes replaces all of it.
     #[serde(default = "default_ignore_dirs")]
     pub ignore_dirs: Vec<String>,
     /// Root-relative path patterns excluded by default, expressed in the

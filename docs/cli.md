@@ -1831,7 +1831,23 @@ pruning `node_modules`, `.venv`, `__pycache__`, `target`, `dist`, `.godot`,
 any nesting depth, so a `node_modules` buried several levels deep is never walked.
 A `build` directory that is a Java, Kotlin or Scala package under a source root
 (`src/<sourceSet>/{java,kotlin,scala}/…/build`) is source rather than build
-output, so it stays indexed and watched. The root `.gitignore` prunes the index
+output, so it stays indexed and watched. A `build` directory below a `src`
+directory (`src/build/`, `packages/app/src/core/build/`; `src` in any case,
+`build` as written) is walked too, for the source a project keeps there: only
+its TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.ets`, not a `.d.ts`), JSX, Vue,
+Svelte, Astro, Go and C# files are indexed, and what a build writes there
+(JavaScript, declarations, CSS, source maps) stays out. A root `.gitignore`
+line that re-includes such a file, or its folder from the `build` folder down
+(`!src/build/`), keeps every type, and `indexing.include` still forces a file
+in. The default `addons` skips a folder only where the directory holding it has
+a `project.godot` (a Godot project's vendored plugins, see
+[`godot.md`](godot.md)); an `addons/` anywhere else is indexed, and one moves in
+or out of the index as its `project.godot` goes or comes. The defaults also
+skip, at any depth, a directory named `*.egg-info`, `cmake-build-*` or
+`bazel-*` (a `*` standing for any run of characters): setuptools' metadata,
+CLion's CMake build trees and Bazel's output links. A custom
+`indexing.ignore_dirs` list replaces the defaults, these readings with them.
+The root `.gitignore` prunes the index
 and the watcher alike, with git's own rules: a slash-less rule applies at any
 depth, a leading or inner `/` anchors it to the project root, `*` and `**` glob,
 and `!` re-includes a path unless a directory above it is ignored. The

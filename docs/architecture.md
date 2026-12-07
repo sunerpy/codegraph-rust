@@ -1085,6 +1085,12 @@ ignored, so the watcher hands its events to the sync whether or not it is
 source or in scope, watches an ignored `config/` or `layout/` itself for one,
 and counts a marker folder removed or moved away as its marker gone; the
 `shopify_themes_version` marker is withdrawn and restored with the others; a
+`project.godot` a sync is handed, while the default `ignore_dirs` reads
+`addons` only beside one, hands the files of the `addons/` beside it, indexed
+and on disk, to the per-path pass, which keeps or drops each as a scan would,
+and the watcher meets that folder as if it had an event of its own, so a
+folder back in scope is watched and walked again; the git fast path for
+pending status declines such a file among its candidates; a
 Swift file whose head row moved (a type
 declaration came or went, became or stopped being an extension, moved to
 another qualified name, names other supertypes, writes another nested path, or
