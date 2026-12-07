@@ -3975,8 +3975,12 @@ mod tests {
         let whole = GLOB_STEP_BUDGET / (MANIFEST_PROBE_STEPS + 63 * MANIFEST_PIECE_STEPS);
         let entries: Vec<&String> = ws.entry_by_name.keys().collect();
         assert_eq!(entries, names[..whole].iter().collect::<Vec<_>>());
+        // Each read the budget refuses takes in the piece it could not
+        // charge, and after the first only probes fit in the steps left:
+        // at most 1 + 220 / 18 such reads.
+        let refused = 1 + MANIFEST_PIECE_STEPS / MANIFEST_PROBE_STEPS;
         assert!(
-            pieces * MANIFEST_PIECE_STEPS <= GLOB_STEP_BUDGET + MANIFEST_PIECE_STEPS,
+            pieces * MANIFEST_PIECE_STEPS <= GLOB_STEP_BUDGET + refused * MANIFEST_PIECE_STEPS,
             "{pieces} pieces of 4 KiB read past the first"
         );
         assert!(read.truncated, "the load says it stopped");
