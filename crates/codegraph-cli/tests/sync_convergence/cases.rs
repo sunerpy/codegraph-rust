@@ -799,6 +799,53 @@ pub fn typescript_local_receiver_declared_above_repeated_calls() -> Case {
         .no_edge_after("function first", "calls", "method Other::run")
 }
 
+/// Upstream `0b194448`: a wrapper handing its call to a parameter, beside a
+/// method making the same call.
+const WRAPPER_TS: &str = "export class WrappedMapping {\n  unbind(wrapped, value: string): string {\n    return wrapped.unbind(value);\n  }\n\n  rebind(wrapped, value: string): string {\n    return wrapped.unbind(value);\n  }\n}\n";
+
+/// [`WRAPPER_TS`] with the wrapper's call made on `this`: recursion.
+const WRAPPER_THIS_TS: &str = "export class WrappedMapping {\n  unbind(wrapped, value: string): string {\n    return this.unbind(value);\n  }\n\n  rebind(wrapped, value: string): string {\n    return wrapped.unbind(value);\n  }\n}\n";
+
+/// Upstream `0b194448`: the wrapper's receiver changes from the parameter
+/// it hands its call to, which links no edge back to the wrapper, to
+/// `this`, which recurses, and the synced index is what a fresh index of
+/// that tree holds.
+pub fn wrapper_receiver_becomes_this() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/wrapped.ts", WRAPPER_TS)
+        .write("src/wrapped.ts", WRAPPER_THIS_TS)
+        .edge_throughout(
+            "method WrappedMapping::rebind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+        .edge_after(
+            "method WrappedMapping::unbind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+}
+
+/// The same edit, synced, then undone and synced again: the call on the
+/// parameter links no edge back to the wrapper, as on a fresh index.
+pub fn wrapper_receiver_becomes_this_and_back() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/wrapped.ts", WRAPPER_TS)
+        .write("src/wrapped.ts", WRAPPER_THIS_TS)
+        .then()
+        .write("src/wrapped.ts", WRAPPER_TS)
+        .edge_throughout(
+            "method WrappedMapping::rebind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+        .no_edge_after(
+            "method WrappedMapping::unbind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+}
+
 /// `util.js` with `u` on its first line and, below it, a data array: on one
 /// line of 5,000 characters of code (a minified script), or split over many.
 fn util_script(minified: bool) -> String {

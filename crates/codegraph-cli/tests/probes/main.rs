@@ -10,6 +10,7 @@
 
 mod exact_name_confidence;
 mod grammar_upgrades;
+mod self_loops;
 mod support;
 
 use support::{Project, assert_edge, assert_no_edge, assert_unresolved};
