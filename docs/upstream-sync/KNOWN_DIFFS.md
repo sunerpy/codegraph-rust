@@ -106,11 +106,12 @@ colby behaviors are intentionally NOT ported in v1:
   is a PORT row of the 2026-10-22 audit, left with the rest of that row to
   the next round. The C++ override pass is `b635dd46`'s too: #2609's skip of
   a member template's explicit specialization, which shares the template's
-  name, is a PORT row of the same audit, left with its extraction half. A
-  TypeScript abstract method and an ArkTS interface's method
-  signature are no nodes here (#2653, a PORT row of the same audit, and the
-  ArkTS spec's missing `method_signature`), so a call through either reaches
-  no implementation.
+  name, is a PORT row of the same audit, left with its extraction half. An
+  ArkTS interface's method signature is no node here (the ArkTS spec's
+  missing `method_signature`), so a call through it reaches no
+  implementation, and an ArkTS interface's `extends` clause yields no
+  supertype: #2726 reads the clause here for TypeScript and TSX only, where
+  upstream reads it in every grammar that has it, the ArkTS one included.
 - **Razor `@using` cascade resolution** — `resolveRazorUsing` / `getRazorUsings`
   (`index.ts:1116-1158`), tied to the Razor framework layer.
 
