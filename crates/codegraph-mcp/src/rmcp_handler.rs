@@ -1858,6 +1858,26 @@ mod handler_tests {
     }
 
     #[test]
+    fn execute_owned_open_failure_says_what_to_check_and_to_retry_once() {
+        // The placeholder is not a SQLite database.
+        let project = placeholder_indexed("exec-open-hint");
+        let result = execute_owned(&project.path, "codegraph_search", &json!({}));
+        assert_eq!(result.is_error, Some(true));
+        let text: String = result.content.iter().map(|c| c.text.clone()).collect();
+        assert!(
+            text.contains("SQLITE_NOTADB: The file is not a SQLite database; "),
+            "SQLite's code and what to do, got: {text}"
+        );
+        assert!(
+            text.contains(
+                "Retry the call once; if it fails again, stop using CodeGraph for this and \
+                 tell the user the message above."
+            ),
+            "the retry-once note, got: {text}"
+        );
+    }
+
+    #[test]
     fn new_sets_no_roots_and_snapshots_default() {
         let project = placeholder_indexed("new-default");
         let handler = CodeGraphHandler::new(Some(project.path.clone()));

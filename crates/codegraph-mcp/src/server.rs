@@ -1600,6 +1600,39 @@ mod tests {
     }
 
     #[test]
+    fn tools_call_open_failure_says_what_to_check_and_to_retry_once() {
+        // The placeholder is not a SQLite database.
+        let project = indexed_project("open-hint");
+        let raw = project.path().display().to_string();
+        let mut server = McpServer::new(None);
+        let out = one_line(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "codegraph_search",
+                    "arguments": { "query": "x", "projectPath": raw }
+                }
+            }),
+        );
+        assert_eq!(out[0]["result"]["isError"], json!(true));
+        let text = out[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("SQLITE_NOTADB: The file is not a SQLite database; "),
+            "SQLite's code and what to do, got: {text}"
+        );
+        assert!(
+            text.contains(
+                "Retry the call once; if it fails again, stop using CodeGraph for this and \
+                 tell the user the message above."
+            ),
+            "the retry-once note, got: {text}"
+        );
+    }
+
+    #[test]
     fn tools_list_no_default_marks_project_path_required() {
         let mut server = McpServer::new(None);
         assert!(!server.has_default_codegraph());
