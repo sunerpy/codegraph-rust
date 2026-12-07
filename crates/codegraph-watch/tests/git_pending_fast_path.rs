@@ -122,6 +122,36 @@ fn git_available() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
+/// Run git in `dir` as a test repository's author, without the ambient
+/// repository selection; its stdout. Panics when git fails.
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let mut command = Command::new("git");
+    command.current_dir(dir);
+    for var in GIT_ENV {
+        command.env_remove(var);
+    }
+    let output = command
+        .args([
+            "-c",
+            "user.name=cg",
+            "-c",
+            "user.email=cg@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "protocol.file.allow=always",
+        ])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 struct Repo {
     /// The project root (a subdirectory of the work tree for `in_subdir`).
     root: PathBuf,
@@ -173,31 +203,7 @@ impl Repo {
     }
 
     fn git_at(&self, dir: &Path, args: &[&str]) -> String {
-        let mut command = Command::new("git");
-        command.current_dir(dir);
-        for var in GIT_ENV {
-            command.env_remove(var);
-        }
-        let output = command
-            .args([
-                "-c",
-                "user.name=cg",
-                "-c",
-                "user.email=cg@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "protocol.file.allow=always",
-            ])
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        git_in(dir, args)
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -2041,8 +2047,8 @@ fn assert_fast_removes(repo: &Repo, removed: &[&str], context: &str) {
 
 /// A file under a nested `.gitignore` the scan keeps, deleted after it was
 /// indexed: git lists an ignored path only while it exists, so only the
-/// stored row git does not track names it. An edit to it, while it exists,
-/// reads as modified.
+/// record the last full sync wrote names it, as a file git did not track.
+/// An edit to it, while it exists, reads as modified.
 #[test]
 fn a_deleted_file_a_nested_gitignore_ignores_reads_as_removed() {
     let _hooks = hooks_guard();
@@ -2168,4 +2174,170 @@ fn a_project_of_tracked_files_gains_no_candidates() {
                 .is_empty()
         );
     }
+}
+
+/// A project with a file a nested `.gitignore` ignores and the scan keeps,
+/// beside a tracked one, indexed.
+fn indexed_with_an_ignored_file(tag: &str) -> Option<Repo> {
+    if !git_available() {
+        skip("git is not installed");
+        return None;
+    }
+    let repo = Repo::new(tag);
+    repo.write("sub/.gitignore", "*.gen.ts\n");
+    repo.write("sub/tracked.ts", "export const t = 1;\n");
+    repo.write("sub/x.gen.ts", "export const x = 1;\n");
+    repo.commit("init");
+    repo.sync();
+    Some(repo)
+}
+
+/// A record an older codegraph wrote (version 2) leaves out the stored rows
+/// git did not track, so it cannot name a deleted file git ignores: status
+/// takes the full inventory, an incremental sync forgets the record, and the
+/// next full sync writes one the fast path takes again.
+#[test]
+fn a_record_from_before_untracked_rows_were_recorded_declines_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed_with_an_ignored_file("record-v2") else {
+        return;
+    };
+    let mut record = raw_record(&repo.root).expect("a record");
+    let fields = record.as_object_mut().unwrap();
+    fields.insert("v".to_string(), serde_json::json!(2));
+    fields
+        .get_mut("dirty")
+        .and_then(serde_json::Value::as_array_mut)
+        .unwrap()
+        .retain(|path| path.as_str() != Some("sub/x.gen.ts"));
+    write_raw_record(&repo.root, &record);
+
+    fs::remove_file(repo.root.join("sub/x.gen.ts")).unwrap();
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        (source, pending.removed.clone()),
+        (PendingSource::FullInventory, paths(&["sub/x.gen.ts"])),
+        "a version 2 record: the full inventory reports the deletion"
+    );
+    assert_eq!(pending, repo.full(), "a version 2 record");
+
+    repo.write("sub/tracked.ts", "export const t = 2;\n");
+    repo.sync_paths(&["sub/tracked.ts"]);
+    assert_eq!(
+        repo.record(),
+        None,
+        "an incremental sync forgets a version 2 record"
+    );
+    assert_eq!(
+        repo.assert_declines("after an incremental sync").removed,
+        paths(&["sub/x.gen.ts"])
+    );
+    repo.sync();
+    assert!(repo.assert_fast("after a full sync").is_empty());
+}
+
+/// A stored file git stops tracking after the record was made, here one a
+/// nested `.gitignore` ignores that was force-added: the commit that drops it
+/// names it, so its deletion reads as removed although git no longer lists
+/// the path.
+#[test]
+fn a_file_git_stops_tracking_after_the_record_reads_as_removed_once_deleted() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("untracked-after-record");
+    repo.write("sub/.gitignore", "*.gen.ts\n");
+    repo.write("sub/tracked.ts", "export const t = 1;\n");
+    repo.write("sub/y.gen.ts", "export const y = 1;\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["add", "-f", "sub/y.gen.ts"]);
+    repo.git(&["commit", "-q", "-m", "init"]);
+    repo.sync();
+    assert!(repo.assert_fast("an ignored file git tracks").is_empty());
+
+    repo.git(&["rm", "-q", "--cached", "sub/y.gen.ts"]);
+    repo.git(&["commit", "-q", "-m", "stop tracking y"]);
+    assert!(
+        repo.assert_declines("an ignored file git stopped tracking")
+            .is_empty()
+    );
+
+    fs::remove_file(repo.root.join("sub/y.gen.ts")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["sub/y.gen.ts"],
+        "a file git stopped tracking after the record, deleted",
+    );
+    assert_sync_matches_a_fresh_index(&repo, "a file git stopped tracking, deleted");
+}
+
+/// A file git ignores and the scan keeps, added by an incremental sync after
+/// the record was made: the sync records the path it handles, so the file's
+/// deletion reads as removed.
+#[test]
+fn an_ignored_file_an_incremental_sync_added_reads_as_removed_once_deleted() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed_with_an_ignored_file("ignored-added-incrementally") else {
+        return;
+    };
+    fs::remove_file(repo.root.join("sub/x.gen.ts")).unwrap();
+    repo.sync();
+    assert!(repo.assert_fast("no ignored file left").is_empty());
+
+    repo.write("sub/new.gen.ts", "export const n = 1;\n");
+    assert_eq!(
+        repo.assert_declines("a new file git ignores").added,
+        paths(&["sub/new.gen.ts"])
+    );
+    repo.sync_paths(&["sub/new.gen.ts"]);
+    assert!(repo.full().is_empty(), "the incremental sync stored it");
+
+    fs::remove_file(repo.root.join("sub/new.gen.ts")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["sub/new.gen.ts"],
+        "an ignored file an incremental sync added, deleted",
+    );
+    assert_sync_matches_a_fresh_index(&repo, "an ignored file added incrementally, deleted");
+}
+
+/// A file git ignores, force-added and committed while a full sync ran, then
+/// dropped from git again and deleted: git did not track it when the build
+/// started, at the commit the record names, so the record names it, and its
+/// deletion reads as removed. Neither the commit the record names nor HEAD
+/// holds the file, so no diff names it.
+#[test]
+fn an_ignored_file_git_tracked_only_while_the_build_ran_reads_as_removed_once_deleted() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("ignored-tracked-during-build");
+    repo.write("sub/.gitignore", "*.gen.ts\n");
+    repo.write("sub/tracked.ts", "export const t = 1;\n");
+    repo.write("sub/x.gen.ts", "export const x = 1;\n");
+    repo.commit("init");
+    git_pending_hooks::set_after_git_begin(Some(Box::new(|root| {
+        git_in(root, &["add", "-f", "sub/x.gen.ts"]);
+        git_in(root, &["commit", "-q", "-m", "track x"]);
+    })));
+    repo.sync();
+    git_pending_hooks::set_after_git_begin(None);
+    assert!(
+        repo.git(&["ls-files", "sub/x.gen.ts"]).contains("x.gen.ts"),
+        "git tracked the file once the build ended"
+    );
+
+    repo.git(&["rm", "-q", "--cached", "sub/x.gen.ts"]);
+    repo.git(&["commit", "-q", "-m", "stop tracking x"]);
+    fs::remove_file(repo.root.join("sub/x.gen.ts")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["sub/x.gen.ts"],
+        "an ignored file git tracked only while the build ran, deleted",
+    );
+    assert_sync_matches_a_fresh_index(&repo, "an ignored file tracked during the build, deleted");
 }
