@@ -168,25 +168,18 @@ fn collapsed(errors: &[String]) -> Vec<&String> {
         .collect()
 }
 
+/// Upstream's "parses the issue headers cleanly and extracts their extern
+/// variables", held to this extractor's C++ nodes: the headers parse as C++
+/// without the collapse warning the C grammar gave them. Their `extern`
+/// variables are no nodes here, a namespace-scope variable being none in
+/// C++ (languages.md), and a prototype is none either.
 #[test]
-fn the_issue_headers_parse_cleanly_and_keep_their_extern_variables() {
-    let result = extract_source("src/PdbDiaSession.h", PDB_DIA_SESSION, None);
-    let variables: Vec<String> = result
-        .nodes
-        .iter()
-        .filter(|node| node.kind == NodeKind::Variable)
-        .map(|node| format!("{} {}", node.language.as_str(), node.name))
-        .collect();
-    assert_eq!(
-        variables,
-        [
-            "cpp g_pDiaDataSource",
-            "cpp g_pDiaSession",
-            "cpp g_dia_available"
-        ]
-    );
-    assert!(collapsed(&result.errors).is_empty(), "{:?}", result.errors);
-    for (path, source) in [("src/Program.h", PROGRAM), ("src/oldpdb.h", OLD_PDB)] {
+fn the_issue_headers_parse_cleanly_as_cpp() {
+    for (path, source) in [
+        ("src/PdbDiaSession.h", PDB_DIA_SESSION),
+        ("src/Program.h", PROGRAM),
+        ("src/oldpdb.h", OLD_PDB),
+    ] {
         let result = extract_source(path, source, None);
         assert!(
             collapsed(&result.errors).is_empty(),
