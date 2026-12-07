@@ -16268,6 +16268,54 @@ pub fn typescript_workspace_walk_member_manifest_gains_exports() -> Case {
         .whole_stage()
 }
 
+/// A manifest of `size` bytes holding `fields`, then a string of padding,
+/// left for the rest of the run: the cases' texts are static.
+fn padded_manifest(fields: &str, size: usize) -> &'static str {
+    let head = format!("{{{fields},\"pad\":\"");
+    let tail = "\"}\n";
+    let text = format!("{head}{}{tail}", "x".repeat(size - head.len() - tail.len()));
+    assert_eq!(text.len(), size);
+    Box::leak(text.into_boxed_str())
+}
+
+/// The step budget one workspace load reads member manifests under reads
+/// three manifests of 1 MiB whole and refuses the fourth's read part way,
+/// so `@acme/p4` is no member and the import of it names nothing. The
+/// manifest shrinks, its read fits, and the import comes to name the
+/// member, as a fresh index finds it.
+pub fn typescript_workspace_member_manifest_the_budget_refused_shrinks() -> Case {
+    let mib = 1 << 20;
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file(
+            "package.json",
+            "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}\n",
+        )
+        .file(
+            "packages/p1/package.json",
+            padded_manifest("\"name\":\"@acme/p1\"", mib),
+        )
+        .file(
+            "packages/p2/package.json",
+            padded_manifest("\"name\":\"@acme/p2\"", mib),
+        )
+        .file(
+            "packages/p3/package.json",
+            padded_manifest("\"name\":\"@acme/p3\"", mib),
+        )
+        .file(
+            "packages/p4/package.json",
+            padded_manifest("\"name\":\"@acme/p4\"", mib),
+        )
+        .file("packages/p4/index.ts", "export class Button {}\n")
+        .file(
+            "src/app.ts",
+            "import { Button } from '@acme/p4';\n\nexport const b = new Button();\n",
+        )
+        .write("packages/p4/package.json", "{\"name\":\"@acme/p4\"}\n")
+        .no_edge_before("file:src/app.ts", "imports", "class Button")
+        .edge_after("file:src/app.ts", "imports", "class Button")
+}
+
 /// W5-06: a Tauri config appearing makes the project a Tauri one: the
 /// command reference an `invoke` call site gains at extraction, parked here
 /// with no command to bind, and the detected frameworks match a fresh index.
@@ -28541,6 +28589,62 @@ pub fn arkts_ohpm_manifest_appears() -> Case {
     ohpm_case(None)
         .write("feature/goods/oh-package.json5", OHPM_GOODS_WITH_DATA)
         .edge_after(OHPM_CONSUMER_NODE, "imports", OHPM_DATA_CLASS)
+}
+
+/// The step budget one workspace load reads ohpm members' `main` under
+/// reads three manifests of 1,024,000 bytes whole and refuses the fourth's
+/// read part way, so `data4` has no entry; its folder holds no
+/// `Index.ets`, and `data1` holds a class of the same name, so the import
+/// of it names nothing. The manifest shrinks, its read fits, and the
+/// import comes to name the class its entry re-exports, as a fresh index
+/// finds it.
+pub fn arkts_ohpm_main_manifest_the_budget_refused_shrinks() -> Case {
+    let size = 1_024_000;
+    let consumer = "feature/goods/src/main/ets/GoodsViewModel.ets";
+    let mut case = Case::new(Change::ControlFile, &[Language::ArkTs])
+        .file(
+            "feature/goods/oh-package.json5",
+            "{\n  \"name\": \"goods\",\n  \"dependencies\": {\n    \"data1\": \"file:../../core/data1\",\n    \"data2\": \"file:../../core/data2\",\n    \"data3\": \"file:../../core/data3\",\n    \"data4\": \"file:../../core/data4\",\n  },\n}\n",
+        )
+        .file(
+            consumer,
+            "import { CartRepository } from \"data4\";\n\nexport function make(): CartRepository {\n  return new CartRepository();\n}\n",
+        )
+        .file("core/data1/src/main/ets/CartRepository.ets", OHPM_CART)
+        .file("core/data4/src/main/ets/CartRepository.ets", OHPM_CART)
+        .file(
+            "core/data4/src/entry.ets",
+            "export { CartRepository } from './main/ets/CartRepository';\n",
+        );
+    for (path, name) in [
+        ("core/data1/oh-package.json5", "data1"),
+        ("core/data2/oh-package.json5", "data2"),
+        ("core/data3/oh-package.json5", "data3"),
+        ("core/data4/oh-package.json5", "data4"),
+    ] {
+        case = case.file(
+            path,
+            padded_manifest(
+                &format!("\"name\":\"{name}\",\"main\":\"src/entry.ets\""),
+                size,
+            ),
+        );
+    }
+    let class = "class CartRepository @core/data4/src/main/ets/CartRepository.ets:1";
+    case.write(
+        "core/data4/oh-package.json5",
+        "{\n  \"name\": \"data4\",\n  \"main\": \"src/entry.ets\",\n}\n",
+    )
+    .no_edge_before(
+        "file:feature/goods/src/main/ets/GoodsViewModel.ets",
+        "imports",
+        class,
+    )
+    .edge_after(
+        "file:feature/goods/src/main/ets/GoodsViewModel.ets",
+        "imports",
+        class,
+    )
 }
 
 /// W7-24a1: the module an ArkTS relative import names appears; the import
