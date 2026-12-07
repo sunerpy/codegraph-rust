@@ -7144,6 +7144,115 @@ pub fn typescript_middle_interface_import_moves_a_typed_call_past_the_tail_ceili
         )
 }
 
+// A middle type's import names a barrel, and the barrel's re-export moves:
+// the middle type's file is unchanged, its `extends` edge moves with the
+// barrel, and a typed call in another unchanged file that climbs it moves
+// with it.
+
+const TS_SHAPE_CLASS_A: &str = "export class Shape {\n  area(): number {\n    return 1;\n  }\n}\n";
+const TS_SHAPE_CLASS_B: &str = "export class Shape {\n  area(): number {\n    return 2;\n  }\n}\n";
+const TS_MID_IFACE_VIA_INDEX: &str =
+    "import { Shape } from './index';\nexport interface Mid extends Shape {}\n";
+
+/// The barrel `./index` re-exports `Shape` from `./shape-b` instead of
+/// `./shape-a`; the middle class extends what it imports from the barrel.
+pub fn typescript_middle_class_barrel_moves_a_typed_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_CLASS_A)
+        .file("src/shape-b.ts", TS_SHAPE_CLASS_B)
+        .file("src/index.ts", "export { Shape } from './shape-a';\n")
+        .file(
+            "src/square.ts",
+            "import { Shape } from './index';\nexport class Mid extends Shape {}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n",
+        )
+        .write("src/index.ts", "export { Shape } from './shape-b';\n")
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.ts")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.ts")
+        .no_edge_after("function use", "calls", "method Shape::area @src/shape-a.ts")
+}
+
+/// The same through interfaces.
+pub fn typescript_middle_interface_barrel_moves_a_typed_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/index.ts", "export { Shape } from './shape-a';\n")
+        .file("src/square.ts", TS_MID_IFACE_VIA_INDEX)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .write("src/index.ts", "export { Shape } from './shape-b';\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// The same through an `export *` barrel.
+pub fn typescript_middle_interface_star_barrel_moves_a_typed_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/index.ts", "export * from './shape-a';\n")
+        .file("src/square.ts", TS_MID_IFACE_VIA_INDEX)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .write("src/index.ts", "export * from './shape-b';\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// The same two barrels up: `./index` forwards `./inner`, whose re-export
+/// moves; neither the middle type's file nor `./index` changes.
+pub fn typescript_middle_class_barrel_two_levels_up_moves_a_typed_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_CLASS_A)
+        .file("src/shape-b.ts", TS_SHAPE_CLASS_B)
+        .file("src/inner.ts", "export { Shape } from './shape-a';\n")
+        .file("src/index.ts", "export * from './inner';\n")
+        .file(
+            "src/square.ts",
+            "import { Shape } from './index';\nexport class Mid extends Shape {}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n",
+        )
+        .write("src/inner.ts", "export { Shape } from './shape-b';\n")
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.ts")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.ts")
+        .no_edge_after("function use", "calls", "method Shape::area @src/shape-a.ts")
+}
+
 const PY_BASE: &str = "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n";
 const PY_OTHER: &str =
     "class Other:\n    @classmethod\n    def create(cls):\n        return cls()\n";
