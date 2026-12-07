@@ -559,6 +559,34 @@ fn a_call_through_an_interface_takes_the_imported_supertype_in_either_folder_ord
     }
 }
 
+/// The walk by a type's name follows classes' supertypes only: a value
+/// typed by the interface its file imports reaches none of the supertypes
+/// a same-named interface elsewhere extends (upstream #2726's
+/// `esClassSupertypes`).
+#[test]
+fn a_call_through_an_interface_reaches_no_namesakes_supertype() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file(
+            "src/a/stream.ts",
+            "export interface Events {\n  on(event: string): void;\n}\nexport interface Stream extends Events {\n  pause(): void;\n}\n",
+        )
+        .file("src/b/stream.ts", "export interface Stream {\n  pause(): void;\n}\n")
+        .file(
+            "src/b/run.ts",
+            "import { Stream } from './stream';\nexport function listen(s: Stream): void {\n  s.on('data');\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let report = graph.report();
+    assert_edge!(graph, "interface Stream @src/a/stream.ts" => extends => "interface Events");
+    assert_eq!(
+        callees(graph, "src/b/run.ts", "listen"),
+        Vec::<String>::new(),
+        "{report}"
+    );
+}
+
 /// The negatives an interface's `extends` keeps: two modules each declaring
 /// an interface of the name, the file's import picks; a name another module
 /// exports, unimported, links nothing; `implements ns.Other<number>` with no
