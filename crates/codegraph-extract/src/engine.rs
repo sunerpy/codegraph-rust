@@ -1551,7 +1551,7 @@ impl RootGitignore {
         {
             for line in text.lines() {
                 // An invalid glob drops only its own line; the rest still apply.
-                let _ = builder.add_line(None, line);
+                let _ = builder.add_line(None, &git_asterisk_runs(line));
             }
         }
         let matcher = builder.build().ok().filter(|matcher| !matcher.is_empty());
@@ -1596,6 +1596,41 @@ impl RootGitignore {
             ignore::Match::Whitelist(_) => Some(false),
         }
     }
+}
+
+/// `line` with every run of three or more unescaped `*` written `**`, the
+/// one rewrite the `ignore` crate needs to read a pattern as git does
+/// (upstream #3050). git's wildmatch reads a run of two or more asterisks
+/// that fills a path segment as a globstar, crossing any number of folders,
+/// none included, and any other run as one `*`; the crate reads only `**`
+/// that way and a longer run as that many `*`, so `a/***/z` skipped `a/z`.
+/// A run beside other characters reads as one `*` either way. A `\`
+/// escapes the character after it, which is kept as written.
+fn git_asterisk_runs(line: &str) -> Cow<'_, str> {
+    if !line.contains("***") {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                out.push(ch);
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            }
+            '*' => {
+                let mut run = 1;
+                while chars.next_if_eq(&'*').is_some() {
+                    run += 1;
+                }
+                out.push_str(if run >= 2 { "**" } else { "*" });
+            }
+            _ => out.push(ch),
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// What the root `.gitignore` decided for the directories above a path.
@@ -2311,6 +2346,27 @@ mod tests {
         );
 
         fs::remove_dir_all(&project).ok();
+    }
+
+    /// Upstream #3050: a run of three or more asterisks is written `**`, an
+    /// escaped character is kept with its backslash, and a line with no such
+    /// run is the line itself.
+    #[test]
+    fn a_gitignore_line_keeps_git_asterisk_runs() {
+        for (line, read) in [
+            ("stars/***/z.ts", "stars/**/z.ts"),
+            ("a/****/z", "a/**/z"),
+            ("***/z.ts", "**/z.ts"),
+            ("d/***", "d/**"),
+            ("a***b.ts", "a**b.ts"),
+            ("a/**/z", "a/**/z"),
+            ("\\***x", "\\***x"),
+            ("\\*\\*\\*", "\\*\\*\\*"),
+            ("*.log", "*.log"),
+        ] {
+            assert_eq!(git_asterisk_runs(line), read, "{line}");
+        }
+        assert!(matches!(git_asterisk_runs("a/**/z"), Cow::Borrowed(_)));
     }
 
     /// A real directory scan of a Godot project (a `project.godot` beside
