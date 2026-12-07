@@ -6666,6 +6666,22 @@ mod prompt_hook_output_tests {
         ))));
     }
 
+    /// A block ends at the first closing tag after it, so what the user wrote
+    /// between two reminders stays.
+    #[test]
+    fn text_between_two_reminders_stays() {
+        assert_eq!(
+            strip_system_reminders(&format!("{REMINDER}\nkeep this\n{REMINDER}\nyes")),
+            "keep this\n\n\nyes"
+        );
+        assert_eq!(
+            strip_system_reminders(&format!(
+                "<system-reminder>a</system-reminder> b <system-reminder>c</system-reminder>"
+            )),
+            "b"
+        );
+    }
+
     #[test]
     fn a_prompt_that_only_mentions_the_tag_is_left_alone() {
         for prompt in [
