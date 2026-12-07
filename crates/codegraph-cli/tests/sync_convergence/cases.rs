@@ -16268,15 +16268,35 @@ pub fn typescript_workspace_walk_member_manifest_gains_exports() -> Case {
         .whole_stage()
 }
 
-/// A manifest of `size` bytes holding `fields`, then a string of padding,
-/// left for the rest of the run: the cases' texts are static.
-fn padded_manifest(fields: &str, size: usize) -> &'static str {
+/// A manifest of `size` bytes holding `fields`, then a string of padding.
+fn padded_manifest(fields: &str, size: usize) -> String {
     let head = format!("{{{fields},\"pad\":\"");
     let tail = "\"}\n";
     let text = format!("{head}{}{tail}", "x".repeat(size - head.len() - tail.len()));
     assert_eq!(text.len(), size);
-    Box::leak(text.into_boxed_str())
+    text
 }
+
+/// The member manifests of 1 MiB the budget case writes, `@acme/p1` to
+/// `@acme/p4`.
+static BUDGET_MEMBER_MANIFESTS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    (1..=4)
+        .map(|index| padded_manifest(&format!("\"name\":\"@acme/p{index}\""), 1 << 20))
+        .collect()
+});
+
+/// The ohpm member manifests of 1,024,000 bytes the budget case writes,
+/// `data1` to `data4`, each naming the entry `src/entry.ets`.
+static BUDGET_OHPM_MANIFESTS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    (1..=4)
+        .map(|index| {
+            padded_manifest(
+                &format!("\"name\":\"data{index}\",\"main\":\"src/entry.ets\""),
+                1_024_000,
+            )
+        })
+        .collect()
+});
 
 /// The step budget one workspace load reads member manifests under reads
 /// three manifests of 1 MiB whole and refuses the fourth's read part way,
@@ -16284,28 +16304,16 @@ fn padded_manifest(fields: &str, size: usize) -> &'static str {
 /// manifest shrinks, its read fits, and the import comes to name the
 /// member, as a fresh index finds it.
 pub fn typescript_workspace_member_manifest_the_budget_refused_shrinks() -> Case {
-    let mib = 1 << 20;
+    let manifests = &*BUDGET_MEMBER_MANIFESTS;
     Case::new(Change::ControlFile, &[Language::TypeScript])
         .file(
             "package.json",
             "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}\n",
         )
-        .file(
-            "packages/p1/package.json",
-            padded_manifest("\"name\":\"@acme/p1\"", mib),
-        )
-        .file(
-            "packages/p2/package.json",
-            padded_manifest("\"name\":\"@acme/p2\"", mib),
-        )
-        .file(
-            "packages/p3/package.json",
-            padded_manifest("\"name\":\"@acme/p3\"", mib),
-        )
-        .file(
-            "packages/p4/package.json",
-            padded_manifest("\"name\":\"@acme/p4\"", mib),
-        )
+        .file("packages/p1/package.json", &manifests[0])
+        .file("packages/p2/package.json", &manifests[1])
+        .file("packages/p3/package.json", &manifests[2])
+        .file("packages/p4/package.json", &manifests[3])
         .file("packages/p4/index.ts", "export class Button {}\n")
         .file(
             "src/app.ts",
@@ -28599,7 +28607,6 @@ pub fn arkts_ohpm_manifest_appears() -> Case {
 /// import comes to name the class its entry re-exports, as a fresh index
 /// finds it.
 pub fn arkts_ohpm_main_manifest_the_budget_refused_shrinks() -> Case {
-    let size = 1_024_000;
     let consumer = "feature/goods/src/main/ets/GoodsViewModel.ets";
     let mut case = Case::new(Change::ControlFile, &[Language::ArkTs])
         .file(
@@ -28616,19 +28623,16 @@ pub fn arkts_ohpm_main_manifest_the_budget_refused_shrinks() -> Case {
             "core/data4/src/entry.ets",
             "export { CartRepository } from './main/ets/CartRepository';\n",
         );
-    for (path, name) in [
-        ("core/data1/oh-package.json5", "data1"),
-        ("core/data2/oh-package.json5", "data2"),
-        ("core/data3/oh-package.json5", "data3"),
-        ("core/data4/oh-package.json5", "data4"),
-    ] {
-        case = case.file(
-            path,
-            padded_manifest(
-                &format!("\"name\":\"{name}\",\"main\":\"src/entry.ets\""),
-                size,
-            ),
-        );
+    for (path, manifest) in [
+        "core/data1/oh-package.json5",
+        "core/data2/oh-package.json5",
+        "core/data3/oh-package.json5",
+        "core/data4/oh-package.json5",
+    ]
+    .into_iter()
+    .zip(BUDGET_OHPM_MANIFESTS.iter())
+    {
+        case = case.file(path, manifest);
     }
     let class = "class CartRepository @core/data4/src/main/ets/CartRepository.ets:1";
     case.write(
