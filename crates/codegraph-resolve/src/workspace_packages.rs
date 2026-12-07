@@ -659,6 +659,11 @@ pub const GLOB_STEP_BUDGET: usize = 200_000;
 /// globs write them costs about as much as this many steps, so one load
 /// compiles at most 400 expressions, however few names each glob matches.
 const GLOB_COMPILE_STEPS: usize = 500;
+/// How many byte pairs of one wildcard match, its segment's bytes times the
+/// name's, each of [`GLOB_STEP_BUDGET`]'s steps pays for (KEEP-RUST): at
+/// the worst rate measured, matching about this many costs a step, so a
+/// match takes [`match_steps`].
+const GLOB_MATCH_PAIRS: usize = 32;
 
 /// Whether a wildcard skips the folder `name` while a glob walks: a dot
 /// folder or one of [`GLOB_SKIP_DIRS`].
@@ -781,14 +786,16 @@ fn segment_regex(text: &str) -> Option<regex::Regex> {
 /// `globStep`). While a glob `walking` lists folders, a wildcard skips what
 /// [`hidden_from_wildcards`] names and a `**` also [`GLOBSTAR_SKIP_DIRS`]; a
 /// segment written out matches its folder whatever the name. A wildcard
-/// segment matched for the first time compiles its expression only when
-/// `compile` allows it: `None` when it does not.
+/// segment matched for the first time compiles its expression for
+/// [`GLOB_COMPILE_STEPS`], and each match takes [`match_steps`], the first
+/// of them the step the caller took for the name or the place: `charge` is
+/// asked for each before the work is done, and `None` when it refuses one.
 fn glob_step(
     glob: &[GlobSegment],
     states: &BTreeSet<usize>,
     name: &str,
     walking: bool,
-    compile: &mut impl FnMut() -> bool,
+    charge: &mut impl FnMut(usize) -> bool,
 ) -> Option<BTreeSet<usize>> {
     #[cfg(test)]
     tests::note_places(states.len());
@@ -808,18 +815,19 @@ fn glob_step(
                 if hidden {
                     continue;
                 }
-                if regex.get().is_none() && !compile() {
+                if regex.get().is_none() && !charge(GLOB_COMPILE_STEPS) {
                     return None;
                 }
-                if regex
-                    .get_or_init(|| segment_regex(&segment.text))
-                    .as_ref()
-                    .is_some_and(|regex| {
-                        #[cfg(test)]
-                        tests::note_match(segment.text.len(), name.len());
-                        regex.is_match(name)
-                    })
-                {
+                let Some(expression) = regex.get_or_init(|| segment_regex(&segment.text)) else {
+                    continue;
+                };
+                let more = match_steps(&segment.text, name) - 1;
+                if more > 0 && !charge(more) {
+                    return None;
+                }
+                #[cfg(test)]
+                tests::note_match(segment.text.len(), name.len());
+                if expression.is_match(name) {
                     next.insert(state + 1);
                 }
             }
@@ -831,6 +839,15 @@ fn glob_step(
         }
     }
     Some(glob_closure(glob, next))
+}
+
+/// The steps matching the wildcard segment `text` against `name` takes:
+/// one for each [`GLOB_MATCH_PAIRS`] of their byte pairs, at least one.
+fn match_steps(text: &str, name: &str) -> usize {
+    text.len()
+        .saturating_mul(name.len())
+        .div_ceil(GLOB_MATCH_PAIRS)
+        .max(1)
 }
 
 /// `states` with each `**` that can match no folder at all stepped over
@@ -854,9 +871,9 @@ fn glob_closure(glob: &[GlobSegment], mut states: BTreeSet<usize>) -> BTreeSet<u
 /// Whether a negated workspace glob (`**/example`, `examples/with-*`)
 /// matches the member folder `dir` (upstream `workspaceGlobMatches`):
 /// matching each folder of `dir` takes a step of `walk`'s budget for each
-/// place the glob may be at, as the work grows with them, and an
-/// expression it compiles [`GLOB_COMPILE_STEPS`]; `None` when the budget
-/// refuses one.
+/// place the glob may be at, as the work grows with them, and a wildcard
+/// match and an expression it compiles their steps ([`glob_step`]); `None`
+/// when the budget refuses one.
 fn glob_matches<L: FnMut(&str) -> Vec<String>>(
     glob: &[GlobSegment],
     dir: &str,
@@ -870,7 +887,7 @@ fn glob_matches<L: FnMut(&str) -> Vec<String>>(
         if !walk.take(states.len()) {
             return None;
         }
-        states = glob_step(glob, &states, name, false, &mut || walk.compile())?;
+        states = glob_step(glob, &states, name, false, &mut |steps| walk.charge(steps))?;
         if states.is_empty() {
             return Some(false);
         }
@@ -950,11 +967,17 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
         self.take(1)
     }
 
-    /// Whether the load may compile one more wildcard segment's expression,
-    /// which then takes [`GLOB_COMPILE_STEPS`] steps: once the budget is
-    /// spent, a walk or a negated glob that needs one stops where it is.
-    fn compile(&mut self) -> bool {
-        self.take(GLOB_COMPILE_STEPS)
+    /// Whether the budget holds `steps` whole, which are then taken: the
+    /// steps of a wildcard match past its first, or of a compile. A charge
+    /// the budget cannot hold takes none, the work it pays for is not done,
+    /// and the load says it stopped.
+    fn charge(&mut self, steps: usize) -> bool {
+        if self.steps.saturating_add(steps) <= GLOB_STEP_BUDGET {
+            self.steps += steps;
+            return true;
+        }
+        self.truncated = true;
+        false
     }
 
     /// Whether the load has a step left, taking none: once the budget is
@@ -1074,7 +1097,8 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
                 if !walk.step() {
                     return out;
                 }
-                let Some(advanced) = glob_step(&glob, &states, &name, true, &mut || walk.compile())
+                let Some(advanced) =
+                    glob_step(&glob, &states, &name, true, &mut |steps| walk.charge(steps))
                 else {
                     return out;
                 };
