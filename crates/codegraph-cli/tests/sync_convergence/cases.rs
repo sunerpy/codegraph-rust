@@ -28601,7 +28601,7 @@ pub fn arkts_ohpm_manifest_appears() -> Case {
 
 /// The step budget one workspace load reads ohpm members' `main` under
 /// reads three manifests of 1,024,000 bytes whole and refuses the fourth's
-/// read part way, so `data4` has no entry; its folder holds no
+/// read part way, so `data4` is no member; its folder holds no
 /// `Index.ets`, and `data1` holds a class of the same name, so the import
 /// of it names nothing. The manifest shrinks, its read fits, and the
 /// import comes to name the class its entry re-exports, as a fresh index
@@ -28648,6 +28648,68 @@ pub fn arkts_ohpm_main_manifest_the_budget_refused_shrinks() -> Case {
         "file:feature/goods/src/main/ets/GoodsViewModel.ets",
         "imports",
         class,
+    )
+}
+
+/// As the case above, but `data4`'s folder also holds an `Index.ets` whose
+/// class has the same name, and no other member holds one. The member
+/// whose read the budget refused is no member, so the import of it names
+/// nothing, not the class of that `Index.ets`, which a guess in the folder
+/// would find though the manifest's `main` names `src/entry.ets`. The
+/// manifest shrinks, its read fits, and the import comes to name the class
+/// its entry re-exports, never the `Index.ets` one, as a fresh index finds
+/// it.
+pub fn arkts_ohpm_main_manifest_the_budget_refused_beside_an_index_shrinks() -> Case {
+    let consumer = "feature/goods/src/main/ets/GoodsViewModel.ets";
+    let mut case = Case::new(Change::ControlFile, &[Language::ArkTs])
+        .file(
+            "feature/goods/oh-package.json5",
+            "{\n  \"name\": \"goods\",\n  \"dependencies\": {\n    \"data1\": \"file:../../core/data1\",\n    \"data2\": \"file:../../core/data2\",\n    \"data3\": \"file:../../core/data3\",\n    \"data4\": \"file:../../core/data4\",\n  },\n}\n",
+        )
+        .file(
+            consumer,
+            "import { CartRepository } from \"data4\";\n\nexport function make(): CartRepository {\n  return new CartRepository();\n}\n",
+        )
+        .file("core/data4/src/main/ets/CartRepository.ets", OHPM_CART)
+        .file(
+            "core/data4/src/entry.ets",
+            "export { CartRepository } from './main/ets/CartRepository';\n",
+        )
+        .file(
+            "core/data4/Index.ets",
+            "export class CartRepository {\n  legacy(): void {}\n}\n",
+        );
+    for (path, manifest) in [
+        "core/data1/oh-package.json5",
+        "core/data2/oh-package.json5",
+        "core/data3/oh-package.json5",
+        "core/data4/oh-package.json5",
+    ]
+    .into_iter()
+    .zip(BUDGET_OHPM_MANIFESTS.iter())
+    {
+        case = case.file(path, manifest);
+    }
+    let entry_class = "class CartRepository @core/data4/src/main/ets/CartRepository.ets:1";
+    let index_class = "class CartRepository @core/data4/Index.ets:1";
+    case.write(
+        "core/data4/oh-package.json5",
+        "{\n  \"name\": \"data4\",\n  \"main\": \"src/entry.ets\",\n}\n",
+    )
+    .no_edge_before(
+        "file:feature/goods/src/main/ets/GoodsViewModel.ets",
+        "imports",
+        index_class,
+    )
+    .edge_after(
+        "file:feature/goods/src/main/ets/GoodsViewModel.ets",
+        "imports",
+        entry_class,
+    )
+    .no_edge_after(
+        "file:feature/goods/src/main/ets/GoodsViewModel.ets",
+        "imports",
+        index_class,
     )
 }
 
