@@ -9542,6 +9542,148 @@ mod tests {
         );
     }
 
+    /// Each metadata change notify may report at a watched directory that can
+    /// change what the index reads below it runs the one full sync: inotify
+    /// reports a chmod, chown or utime as `Metadata(Any)`, FSEvents a mode
+    /// change as `Metadata(Any)` and an owner change as `Metadata(Ownership)`,
+    /// and `Metadata(Permissions)` names a mode change outright.
+    #[test]
+    fn a_mode_or_owner_change_of_a_watched_directory_runs_a_full_sync_as_each_kind() {
+        use notify::event::MetadataKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-dir-mode-kinds");
+        fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+        fs::write(dir.path().join("src/sub/c.ts"), "export const c = 1;\n").unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log) = logging_watcher(dir.path(), quiet_options(), || Ok(()));
+        for (shape, kind) in [
+            ("a directory's metadata change", MetadataKind::Any),
+            ("a directory's permission change", MetadataKind::Permissions),
+            ("a directory's owner change", MetadataKind::Ownership),
+        ] {
+            watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(
+                ModifyKind::Metadata(kind),
+            ))
+            .add_path(root.join("src/sub"))));
+            expect_one_full_sync(&watcher, &log, shape);
+        }
+        watcher.stop();
+        assert!(
+            log.incremental.lock().unwrap().is_empty(),
+            "the changes take no path-scoped sync: {:?}",
+            log.incremental.lock().unwrap()
+        );
+    }
+
+    /// The metadata changes FSEvents reports at a directory that change no
+    /// one's access to it: its extended attributes (`Metadata(Extended)`) and
+    /// its Finder information (`Metadata(Other)`), or a time only
+    /// (`Metadata(AccessTime)`, `Metadata(WriteTime)`).
+    fn directory_metadata_changes_that_keep_access(at: &Path) -> Vec<(&'static str, Event)> {
+        use notify::event::MetadataKind;
+        let change = |kind| {
+            Event::new(EventKind::Modify(ModifyKind::Metadata(kind))).add_path(at.to_path_buf())
+        };
+        vec![
+            (
+                "a directory's extended attribute change",
+                change(MetadataKind::Extended),
+            ),
+            (
+                "a directory's Finder information change",
+                change(MetadataKind::Other).set_info("meta: finder info"),
+            ),
+            (
+                "a directory's access time change",
+                change(MetadataKind::AccessTime),
+            ),
+            (
+                "a directory's write time change",
+                change(MetadataKind::WriteTime),
+            ),
+        ]
+    }
+
+    /// A metadata change at a watched directory that changes no one's access
+    /// to it, such as an extended attribute or Finder information a sync
+    /// client writes, queues nothing and runs no full sync.
+    #[test]
+    fn an_attribute_change_of_a_watched_directory_that_keeps_its_access_runs_no_full_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-dir-xattr");
+        fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+        fs::write(dir.path().join("src/sub/c.ts"), "export const c = 1;\n").unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log) = logging_watcher(dir.path(), quiet_options(), || Ok(()));
+        for (shape, event) in directory_metadata_changes_that_keep_access(&root.join("src/sub")) {
+            watcher.ingest_notify_event_for_tests(Ok(event));
+            let pending = watcher.pending_files();
+            assert!(pending.is_empty(), "{shape} queues nothing: {pending:?}");
+            watcher.flush_for_tests();
+            assert!(
+                log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+                "{shape} runs no full sync"
+            );
+        }
+        watcher.stop();
+        assert!(
+            log.incremental.lock().unwrap().is_empty(),
+            "nor a path-scoped sync: {:?}",
+            log.incremental.lock().unwrap()
+        );
+    }
+
+    /// A stream of such attribute changes at a watched directory, as a sync
+    /// client gives, does not hold back the sync a source edit owes: it runs
+    /// while the stream goes on, as the edit's own sync. The stream lasts
+    /// until that sync or for ten seconds.
+    #[test]
+    fn an_attribute_change_stream_at_a_watched_directory_does_not_postpone_a_pending_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-dir-xattr-stream");
+        fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+        fs::write(dir.path().join("src/sub/c.ts"), "export const c = 1;\n").unwrap();
+        fs::write(
+            dir.path().join("src/app.ts"),
+            "export function app() { return 1; }\n",
+        )
+        .unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(100),
+                ..WatchOptions::default()
+            },
+            || Ok(()),
+        );
+        watcher.ingest_event_for_tests("src/app.ts");
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut changes = 0;
+        while log.incremental.lock().unwrap().is_empty() && Instant::now() < until {
+            for (_, event) in directory_metadata_changes_that_keep_access(&root.join("src/sub")) {
+                watcher.ingest_notify_event_for_tests(Ok(event));
+                changes += 1;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            !incremental.is_empty(),
+            "no sync ran while {changes} attribute changes went on for 10 s"
+        );
+        assert_eq!(
+            incremental,
+            vec![vec!["src/app.ts".to_string()]],
+            "the edit's own sync runs"
+        );
+        assert!(
+            log.full.try_recv().is_err(),
+            "the attribute changes run no full sync"
+        );
+    }
+
     /// Editing files in a watched directory changes the directory's own
     /// modification time, yet no backend may report that as the directory's
     /// metadata change, or every edit would run a full sync. Ten seconds of
