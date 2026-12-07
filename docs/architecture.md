@@ -431,7 +431,9 @@ the module does not export (the `export` keyword, an `export { … }` list,
 `export default x` and `export default { … }` export it; classic scripts,
 CommonJS and `.d.ts` files keep their globals), nor a declaration in a Svelte
 instance `<script>` or a Vue `<script setup>` (a `<script module>`, a plain
-Vue `<script>` and a type a `<script setup>` exports stay importable). A name
+Vue `<script>` and a type a `<script setup>` exports stay importable); the
+blocks are the `<script>` elements the extractors read, so a self-closing
+`<script … />` opens none. A name
 match from another file never reaches into a minified script (`*.min.js`, `*-min.js`, a script
 whose text is mostly code on lines of a thousand characters, or a webpack
 build), though what an import names still binds and calls inside the script

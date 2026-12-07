@@ -637,6 +637,17 @@ to match.
   else; colby takes the first variable or constant of the name anywhere in
   node order, so `$page` from `$app/stores` reached any project `page`
   (`svelte.rs`).
+- **A component's own blocks after a self-closing `<script />` (#2989,
+  #3070, OD-C74).** What a Svelte instance `<script>` or a Vue `<script setup>`
+  declares is the component's own, and the blocks are the `<script>`
+  elements the extractors read, in any case: a self-closing
+  `<script src=… />` opens none. colby's `isSfcPrivate` reads lines, and
+  opens a block at such a tag that runs to the next `</script>`, so the
+  `<script setup>` after a `<script src="./legacy.js" />`, which the
+  extractors read on their own since `61776927` and `de0a4eb3`, would be a
+  plain, exportable script whose functions another file reaches by name,
+  and a Svelte `<script module>` after a self-closing head script would be
+  private (`sfc_scripts.rs`).
 - **A capitalized call in a Svelte app (W7-12).** A component call binds the
   one component of its name in the calling file's directory or below, else
   the one of the project; several in the directory, or several in the
@@ -1131,8 +1142,9 @@ to match.
   name (`jsxChild`, `declaredComponent` and its local-binding and export
   lookups). The tags are the ones the syntax tree gives in tsx, jsx and
   JavaScript files (`extract_jsx_component_ref`, `walker.rs`, W7-28); a
-  Vue or Svelte `<script>` block's are none, as in colby, which folds a
-  block into its component's language and reads no tag of it. In a
+  Vue or Svelte `<script>` block's are none, a Vue `lang="tsx"` block's
+  included, as in colby, which folds a block into its component's
+  language and reads no tag of it. In a
   JavaScript file only a tag takes React's component rules (the file's
   own value, the module a project import names, a local's tag), as
   colby's Pattern 1 reads tsx and jsx references alone
