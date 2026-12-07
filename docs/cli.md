@@ -1861,7 +1861,11 @@ itself a linked worktree (`.git/worktrees/<wt>/modules/<module>`), and so do an
 embedded clone (a `.git` directory) and a directory whose `.git` is a link,
 larger, unreadable, or without such a first line. In a main checkout, a
 worktree of a nested submodule or of a submodule whose name holds a `/` is
-indexed too, as upstream's pattern reads it.
+indexed too, as upstream's pattern reads it. A folder moves out of or into the
+index when only its `.git` comes, goes or changes: the watcher watches a
+skipped worktree's folder itself, not below it, for its `.git`, and hands a
+changed `.git` to the next sync, which keeps or drops the folder's files as
+indexing would, and watches the folder again once it is back.
 The root `.gitignore` prunes the index
 and the watcher alike, with git's own rules: a slash-less rule applies at any
 depth, a leading or inner `/` anchors it to the project root, `*` and `**` glob,

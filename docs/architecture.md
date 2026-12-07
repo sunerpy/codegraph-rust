@@ -921,7 +921,9 @@ socket location recorded in the rendezvous metadata.
 
 The watcher maintains per-directory watches outside ignored trees (the scan's
 own reading, a linked worktree nested in the project among them, read from
-its `.git` file when the watch policy is asked), debounces
+its `.git` file when the watch policy is asked; such a worktree's folder is
+watched itself for that file, whose coming or going moves the folder's files
+in or out of scope), debounces
 bursts, reloads project control files, and reconciles additions, modifications,
 deletions, and scope changes through `codegraph-watch`. A burst past 500 paths,
 a backend's sign of dropped events, or (on Windows) drift found by an idle
