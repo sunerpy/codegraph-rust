@@ -3928,4 +3928,133 @@ mod tests {
         assert!(loads[0].1, "the load says it stopped");
         assert_eq!(loads[0], loads[1], "listings in name order and reversed");
     }
+
+    /// An ohpm manifest of `size` bytes naming the entry `main`, its
+    /// padding a string.
+    fn padded_ohpm_manifest(main: &str, size: usize) -> String {
+        let head = format!("{{\"main\":\"{main}\",\"pad\":\"");
+        let tail = "\"}";
+        let text = format!("{head}{}{tail}", "x".repeat(size - head.len() - tail.len()));
+        assert_eq!(text.len(), size);
+        text
+    }
+
+    /// Reading an ohpm member's manifest for its `main` takes the steps a
+    /// member manifest's probe and pieces take, of the load's budget: 40
+    /// members under `out/`, which the ohpm walk does not enter, each with a
+    /// manifest of 256 KiB (63 pieces past the first, 13,878 steps), would
+    /// otherwise each be read whole. The load reads the entries of as many
+    /// as the budget holds whole, in name order, keeps every member, and
+    /// says it stopped.
+    #[test]
+    fn ohpm_main_reads_take_steps_of_the_loads_budget() {
+        let root = temp_dir("ohpm-main-steps");
+        let names: Vec<String> = (0..40).map(|index| format!("m{index:02}")).collect();
+        let dependencies: Vec<String> = names
+            .iter()
+            .map(|name| format!("\"{name}\": \"file:./out/{name}\""))
+            .collect();
+        write(
+            &root,
+            "oh-package.json5",
+            &format!("{{ \"dependencies\": {{ {} }} }}", dependencies.join(", ")),
+        );
+        for name in &names {
+            write(
+                &root,
+                &format!("out/{name}/oh-package.json5"),
+                &padded_ohpm_manifest("Index.ets", 256 * 1024),
+            );
+        }
+        PIECES.with(|count| count.set(0));
+        let read = read_workspace(&root.to_string_lossy());
+        let pieces = PIECES.with(Cell::get);
+        std::fs::remove_dir_all(&root).ok();
+        let ws = read.packages.expect("the ohpm members");
+        assert_eq!(ws.by_name.len(), 40, "{:?}", ws.by_name.keys().take(3));
+        let whole = GLOB_STEP_BUDGET / (MANIFEST_PROBE_STEPS + 63 * MANIFEST_PIECE_STEPS);
+        let entries: Vec<&String> = ws.entry_by_name.keys().collect();
+        assert_eq!(entries, names[..whole].iter().collect::<Vec<_>>());
+        assert!(
+            pieces * MANIFEST_PIECE_STEPS <= GLOB_STEP_BUDGET + MANIFEST_PIECE_STEPS,
+            "{pieces} pieces of 4 KiB read past the first"
+        );
+        assert!(read.truncated, "the load says it stopped");
+    }
+
+    /// An ohpm member's manifest that paths through links inside the
+    /// project name more than once is read once a load, and recorded once,
+    /// whichever path names it; one the loader does not read, over the
+    /// file-size limit, is neither read nor recorded for any path. 676
+    /// names on `lX/lY/core` and 676 on `lX/lY/big`, each `lX` a link to
+    /// the root, would otherwise read `core`'s manifest 676 times and
+    /// record 1,352 inputs, each of which a sync digests again. Every name
+    /// on `core` resolves to its own path's entry.
+    #[cfg(unix)]
+    #[test]
+    fn ohpm_main_manifests_that_many_paths_name_are_read_once_a_file() {
+        let root = temp_dir("ohpm-main-links");
+        let links: Vec<String> = ('a'..='z').map(|letter| format!("l{letter}")).collect();
+        for link in &links {
+            std::os::unix::fs::symlink(".", root.join(link)).unwrap();
+        }
+        let mut dependencies = Vec::new();
+        for (first_index, first) in links.iter().enumerate() {
+            for (second_index, second) in links.iter().enumerate() {
+                for target in ["core", "big"] {
+                    dependencies.push(format!(
+                        "\"{target}{first_index}_{second_index}\": \"file:{first}/{second}/{target}\""
+                    ));
+                }
+            }
+        }
+        write(
+            &root,
+            "oh-package.json5",
+            &format!("{{ \"dependencies\": {{ {} }} }}", dependencies.join(", ")),
+        );
+        write(
+            &root,
+            "core/oh-package.json5",
+            "{ \"name\": \"core\", \"main\": \"Index.ets\" }",
+        );
+        let over = codegraph_core::config::DEFAULT_MAX_FILE_SIZE as usize + 1_024;
+        write(
+            &root,
+            "big/oh-package.json5",
+            &padded_ohpm_manifest("Index.ets", over),
+        );
+        OHPM_READS.with(|count| count.set(0));
+        let read = read_workspace(&root.to_string_lossy());
+        let reads = OHPM_READS.with(Cell::get);
+        std::fs::remove_dir_all(&root).ok();
+        let manifests = read
+            .inputs
+            .iter()
+            .filter(|input| {
+                matches!(input, WorkspaceInput::File(path) if path.ends_with(OHPM_MANIFEST))
+            })
+            .count();
+        // The walk's three: the root's, `core`'s and `big`'s, unread.
+        assert!(
+            reads <= 3 + 1,
+            "{reads} ohpm manifests read for 1,352 names through links"
+        );
+        assert!(
+            manifests <= 3 + 1,
+            "{manifests} ohpm manifests recorded for 1,352 names through links"
+        );
+        let ws = read.packages.expect("the ohpm members");
+        assert_eq!(ws.by_name.len(), 1_352);
+        assert_eq!(
+            resolve_workspace_import("core25_24", &ws),
+            Some("lz/ly/core/Index.ets".to_string())
+        );
+        assert_eq!(
+            ws.entry_by_name.len(),
+            676,
+            "only `core`'s names have entries"
+        );
+        assert!(!read.truncated, "1,352 probes take 24,336 steps");
+    }
 }
