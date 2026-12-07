@@ -3752,4 +3752,160 @@ mod tests {
         assert_eq!(walked("q/**"), (1, 1 + 18), "members, steps");
         assert_eq!(walked("q"), (1, 1 + 18), "members, steps");
     }
+
+    /// One load's members, whether it said it stopped, the names its walks
+    /// copied out of the listings, and how many folders and names it listed.
+    type ListingLoad = (BTreeMap<String, String>, bool, usize, usize, usize);
+
+    /// The [`ListingLoad`] of `patterns`, `names_in` giving the names of the
+    /// folders in a folder by project path, as given, then reversed.
+    fn listing_loads(
+        names_in: impl Fn(&str) -> Vec<String>,
+        patterns: &[String],
+        name_of: impl Fn(&str) -> Option<String>,
+    ) -> Vec<ListingLoad> {
+        [false, true]
+            .into_iter()
+            .map(|reversed| {
+                COPIED.with(|count| count.set(0));
+                let listings = Cell::new(0);
+                let listed = Cell::new(0);
+                let mut walk = GlobWalk::new(|relative: &str| {
+                    let mut names = names_in(relative);
+                    if reversed {
+                        names.reverse();
+                    }
+                    listings.set(listings.get() + 1);
+                    listed.set(listed.get() + names.len());
+                    names
+                });
+                let members = members_of_globs(&mut walk, patterns, |dir, _| name_of(dir));
+                let truncated = walk.truncated;
+                (
+                    members,
+                    truncated,
+                    COPIED.with(Cell::get),
+                    listings.get(),
+                    listed.get(),
+                )
+            })
+            .collect()
+    }
+
+    /// The root of the refused-walk tests: 10,000 folders `dNNNNN` beside
+    /// the member `a` and `src`.
+    fn wide_root() -> Vec<String> {
+        let mut root: Vec<String> = (0..10_000).map(|index| format!("d{index:05}")).collect();
+        root.extend(["a", "src"].map(str::to_string));
+        root
+    }
+
+    /// A wildcard segment of 708 bytes, `{a…aN,zz}`: compiling it takes
+    /// 11,500 steps.
+    fn refused_segment(index: usize) -> String {
+        format!("{{{}{index},zz}}", "a".repeat(700))
+    }
+
+    /// A walk a charge the budget cannot hold stops ends the load's
+    /// listings: `*` over a root of 10,002 folders leaves about 9,500 steps,
+    /// so each of the 5,600 entries after it, whose compile takes 11,500,
+    /// stops at its first name, and would otherwise copy the root's names
+    /// out of its listing for that one step, 56 million copies a load. The
+    /// load copies at most the budget's worth of names and one folder's,
+    /// keeps the member `*` finds, says it stopped, and finds the same
+    /// whatever order the listings give.
+    #[test]
+    fn a_walk_a_refused_charge_stops_ends_the_loads_copies() {
+        let root = wide_root();
+        let mut patterns = vec!["*".to_string()];
+        patterns.extend((0..5_600).map(refused_segment));
+        let loads = listing_loads(
+            |relative| {
+                if relative.is_empty() {
+                    root.clone()
+                } else {
+                    Vec::new()
+                }
+            },
+            &patterns,
+            acme_a,
+        );
+        for (_, _, copied, _, listed) in &loads {
+            assert!(
+                *copied <= GLOB_STEP_BUDGET + 10_002,
+                "{copied} names copied for `*` then 5,600 refused entries over 10,002 folders"
+            );
+            assert!(
+                *listed <= GLOB_STEP_BUDGET + 10_002,
+                "{listed} names listed"
+            );
+        }
+        assert_eq!(
+            loads[0].0,
+            BTreeMap::from([("@acme/a".to_string(), "a".to_string())])
+        );
+        assert!(loads[0].1, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// Entries under distinct literal prefixes, as links inside the project
+    /// can give one folder (`la/lb/lc` the root again), each list their own
+    /// prefix: after `*` over the root's 10,002 folders, 2,000 such entries
+    /// whose compiles the budget refuses at their first name would otherwise
+    /// list 2,000 folders of 10,002 names each, 20 million names a load.
+    /// The load lists and copies at most the budget's worth of names and one
+    /// folder's, so at most 20 of these folders, keeps the member `*` finds,
+    /// says it stopped, and finds the same whatever order the listings give.
+    #[test]
+    fn a_walk_a_refused_charge_stops_ends_the_loads_listings() {
+        let root = wide_root();
+        let letters: Vec<char> = ('a'..='z').collect();
+        let mut prefixes: Vec<String> = Vec::new();
+        for x in &letters {
+            for y in &letters {
+                for z in &letters {
+                    prefixes.push(format!("l{x}/l{y}/l{z}"));
+                }
+            }
+        }
+        prefixes.truncate(2_000);
+        let mut patterns = vec!["*".to_string()];
+        patterns.extend(
+            prefixes
+                .iter()
+                .enumerate()
+                .map(|(index, prefix)| format!("{prefix}/{}", refused_segment(index))),
+        );
+        let loads = listing_loads(
+            |relative| {
+                if relative.is_empty() || relative.starts_with('l') {
+                    root.clone()
+                } else {
+                    Vec::new()
+                }
+            },
+            &patterns,
+            acme_a,
+        );
+        for (_, _, copied, listings, listed) in &loads {
+            assert!(
+                *listed <= GLOB_STEP_BUDGET + 10_002,
+                "{listed} names listed in {listings} folders for `*` then 2,000 refused entries"
+            );
+            assert!(
+                *listings <= (GLOB_STEP_BUDGET + 10_002) / 10_002,
+                "{listings} folders of 10,002 names listed"
+            );
+            assert!(
+                *copied <= GLOB_STEP_BUDGET + 10_002,
+                "{copied} names copied"
+            );
+        }
+        assert_eq!(
+            loads[0].0,
+            BTreeMap::from([("@acme/a".to_string(), "a".to_string())])
+        );
+        assert!(loads[0].1, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
 }
