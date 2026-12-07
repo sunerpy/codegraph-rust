@@ -1209,7 +1209,10 @@ impl ScanRules<'_> {
     /// default list's `addons` outside a Godot project
     /// ([`codegraph_core::config::is_godot_addons_dir`]); with the default
     /// list, also a directory a default glob matches
-    /// ([`codegraph_core::config::is_default_ignore_dir_glob`]).
+    /// ([`codegraph_core::config::is_default_ignore_dir_glob`]); and any
+    /// directory that is a linked worktree nested in the project
+    /// ([`codegraph_core::config::is_linked_worktree_dir`]), a second copy of
+    /// a tree (upstream #848, #945).
     fn prunes_by_name(
         &self,
         dir: &Path,
@@ -1231,23 +1234,30 @@ impl ScanRules<'_> {
         if is_reserved_root_here {
             return true;
         }
-        if !self.ignored_dirs.contains(name) {
+        // Whether the entry is a directory, read once and only when asked.
+        let mut resolves_to_dir = Some(resolves_to_dir);
+        let mut known = None;
+        let mut is_dir = || {
+            *known.get_or_insert_with(|| resolves_to_dir.take().is_some_and(|resolve| resolve()))
+        };
+        let by_name = if !self.ignored_dirs.contains(name) {
             // The default globs upstream ignores name directories only.
-            return self.default_readings
+            self.default_readings
                 && codegraph_core::config::is_default_ignore_dir_glob(name)
-                && resolves_to_dir();
-        }
-        if name == "build"
+                && is_dir()
+        } else if name == "build"
             && (codegraph_core::config::is_jvm_source_build_dir(relative)
                 || codegraph_core::config::is_build_dir_below_src(relative))
         {
-            return !resolves_to_dir();
-        }
-        // The default `addons` is a Godot project's vendored plugins, and
-        // first-party code anywhere else (OD-B17).
-        !(self.default_readings
-            && name == codegraph_core::config::GODOT_ADDONS_DIR
-            && !codegraph_core::config::is_godot_addons_dir(dir))
+            !is_dir()
+        } else {
+            // The default `addons` is a Godot project's vendored plugins, and
+            // first-party code anywhere else (OD-B17).
+            !(self.default_readings
+                && name == codegraph_core::config::GODOT_ADDONS_DIR
+                && !codegraph_core::config::is_godot_addons_dir(dir))
+        };
+        by_name || (is_dir() && codegraph_core::config::is_linked_worktree_dir(path))
     }
 
     fn decide(&self, relative: &str, is_dir: bool, above: GitignoreAncestry) -> EntryDecision {

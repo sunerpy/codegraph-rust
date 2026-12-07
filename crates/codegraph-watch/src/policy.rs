@@ -237,7 +237,9 @@ impl WatchPolicy {
     /// (`codegraph_core::config::is_godot_addons_dir`), and the default list
     /// prunes the directories its globs match
     /// (`codegraph_core::config::is_default_ignore_dir_glob`), as the scan
-    /// reads them.
+    /// reads them. A linked worktree nested in the project is pruned whole
+    /// (`codegraph_core::config::is_linked_worktree_dir`), its `.git` read
+    /// from the disk when asked, as the scan reads it.
     fn matches_structural(&self, relative: &str, is_dir: bool) -> bool {
         let segments = relative
             .split('/')
@@ -261,6 +263,9 @@ impl WatchPolicy {
             named
                 || (self.default_readings
                     && codegraph_core::config::is_default_ignore_dir_glob(name))
+                || codegraph_core::config::is_linked_worktree_dir(
+                    &self.root.join(segments[..=index].join("/")),
+                )
         });
         directory_pruned
             || (!is_dir

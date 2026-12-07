@@ -257,6 +257,50 @@ pub fn is_godot_addons_dir(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(GODOT_PROJECT_FILE)).is_ok_and(|metadata| !metadata.is_dir())
 }
 
+/// The most of a nested `.git` file [`is_linked_worktree_dir`] reads: a
+/// `gitdir:` pointer is one line.
+pub const GIT_POINTER_READ_LIMIT: u64 = 4 * 1024;
+
+/// Whether the directory `dir`, inside a project, is a linked worktree
+/// (upstream #848, #945 `classifyGitDir`): a second working view of a repository, whose
+/// files would index a second copy of a tree the project already holds.
+/// Its `.git` is a regular file, not a link, of at most
+/// [`GIT_POINTER_READ_LIMIT`] bytes, whose first line is `gitdir: <path>`
+/// with `<path>` running through `.git/worktrees/<name>` or
+/// `.git/modules/<module>/worktrees/<name>`, either separator, a drive
+/// prefix included. Only the text is read: the path is never opened, so a
+/// pointer to another repository's worktrees counts too, and a UNC target
+/// is never reached. A submodule (`.git/modules/<module>`), an embedded
+/// clone (a `.git` directory), and a `.git` that is a link, unreadable, too
+/// large or without a `gitdir:` first line are not.
+pub fn is_linked_worktree_dir(dir: &Path) -> bool {
+    let Ok(bytes) =
+        crate::source_file::read_regular_file_nofollow(&dir.join(".git"), GIT_POINTER_READ_LIMIT)
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .is_some_and(|gitdir| names_a_worktree(gitdir.trim()))
+}
+
+/// Whether `gitdir` runs through `.git/worktrees/` or
+/// `.git/modules/<module>/worktrees/` (upstream's
+/// `/(^|[\\/])\.git[\\/](modules[\\/][^\\/]+[\\/])?worktrees[\\/]/`).
+fn names_a_worktree(gitdir: &str) -> bool {
+    let parts = gitdir.split(['/', '\\']).collect::<Vec<_>>();
+    (0..parts.len()).any(|at| {
+        parts[at] == ".git"
+            && (parts.get(at + 1) == Some(&"worktrees") && at + 2 < parts.len()
+                || parts.get(at + 1) == Some(&"modules")
+                    && parts.get(at + 2).is_some_and(|module| !module.is_empty())
+                    && parts.get(at + 3) == Some(&"worktrees")
+                    && at + 4 < parts.len())
+    })
+}
+
 fn default_ignore_dirs() -> Vec<String> {
     // upstream extraction/index.ts:117-145
     // Directory names that are dependency, build, cache, or tooling output across the
