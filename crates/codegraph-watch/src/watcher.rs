@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind, RemoveKind};
+use notify::event::{AccessKind, AccessMode, CreateKind, EventKind, ModifyKind, RemoveKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use codegraph_core::IndexPaths;
@@ -1893,8 +1893,14 @@ struct WatchEventBatch {
     rescan: bool,
     /// The file system mounted at the event's directory was unmounted:
     /// notify's inotify backend reports `IN_UNMOUNT` as `Remove(Other)`
-    /// tagged `unmount`. The files it held went without an event each.
+    /// tagged `unmount`, its FSEvents backend reports an unmount as
+    /// `Remove(Other)` tagged `mount`. The files it held went without an
+    /// event each.
     unmount: bool,
+    /// A file system was mounted at the event's directory: notify's FSEvents
+    /// backend reports it as `Create(Other)` tagged `mount`. The files it
+    /// brings come without an event each.
+    mount: bool,
     /// The event only created its paths or changed them in place. A removal,
     /// a rename or a changed watched root may each take a link away or put
     /// another in its place, and an event of no known kind may be any of
@@ -1918,6 +1924,7 @@ impl WatchEventBatch {
             removal: RemovalHint::None,
             rescan: false,
             unmount: false,
+            mount: false,
             creates_or_modifies: false,
         }
     }
@@ -1939,6 +1946,7 @@ impl WatchEventBatch {
             removal,
             rescan: false,
             unmount: false,
+            mount: false,
             creates_or_modifies,
         }
     }
@@ -1947,7 +1955,9 @@ impl WatchEventBatch {
     fn from_notify(event: Event) -> Self {
         let rescan = event.need_rescan() || event.paths.is_empty();
         let unmount = matches!(event.kind, EventKind::Remove(RemoveKind::Other))
-            && event.info() == Some("unmount");
+            && matches!(event.info(), Some("unmount" | "mount"));
+        let mount = matches!(event.kind, EventKind::Create(CreateKind::Other))
+            && event.info() == Some("mount");
         // FSEvents reports a watched root that changed as a removal or a
         // rename tagged `root changed`; the tag alone counts as well.
         let root_changed = event.info() == Some("root changed");
@@ -1955,6 +1965,7 @@ impl WatchEventBatch {
         Self {
             rescan,
             unmount,
+            mount,
             creates_or_modifies: batch.creates_or_modifies && !root_changed,
             ..batch
         }
@@ -2227,6 +2238,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     removal,
                     rescan,
                     unmount,
+                    mount,
                     creates_or_modifies,
                 } = batch;
                 let mut control_changes = ControlChanges::default();
@@ -2244,12 +2256,17 @@ fn event_loop(ctx: EventLoopCtx) {
                 // The paths that may have changed the links: they join the
                 // pending ones only when the links did change.
                 let mut topology_paths = Vec::new();
+                // Set when the file system mounted at the project root itself
+                // was unmounted: the root has no relative path of its own.
+                let mut root_unmounted = false;
                 for path in paths {
                     let path = logical_event_path(&path, &project_root, &supplemental);
                     if let Some(relative) = runtime_scope.policy.normalize_relative(&path) {
                         let is_control = control_files.classify(&relative, &mut control_changes);
                         normalized.push((path, relative, is_control));
-                    } else if path.starts_with(&project_root) && path != project_root {
+                    } else if path == project_root {
+                        root_unmounted |= unmount;
+                    } else if path.starts_with(&project_root) {
                         tracing::debug!(
                             path = ?path,
                             "watcher skipped a path whose name the index cannot store exactly"
@@ -2332,6 +2349,18 @@ fn event_loop(ctx: EventLoopCtx) {
                                 "the file system mounted at {} was unmounted",
                                 escape_name(&relative)
                             ),
+                        );
+                    }
+                    // A file system mounted at a watched directory brings the
+                    // files it holds without an event each, and covers what
+                    // was there: only a full scan finds either change.
+                    if mount && known_dirs.contains(&relative) {
+                        full_sync_pending = true;
+                        begin_lost_event_recovery(
+                            &degraded,
+                            &mut deadline,
+                            runtime_scope.debounce,
+                            &format!("a file system was mounted at {}", escape_name(&relative)),
                         );
                     }
                     let removal = effective_removal(removal, &relative, &known_dirs, path.is_dir());
@@ -2507,6 +2536,22 @@ fn event_loop(ctx: EventLoopCtx) {
                             &mut scheduled,
                         );
                     }
+                }
+                // An unmount at the project root takes every file away without
+                // an event each, as one at a watched directory does, and the
+                // kernel ends the root's watches with it: one full scan finds
+                // the change, and per-directory backends watch the root's
+                // directories again (a no-op where the root watch is
+                // recursive).
+                if root_unmounted && runtime_scope.enabled {
+                    full_sync_pending = true;
+                    begin_lost_event_recovery(
+                        &degraded,
+                        &mut deadline,
+                        runtime_scope.debounce,
+                        "the file system mounted at the project root was unmounted",
+                    );
+                    register_new_dirs(&watcher, &runtime_scope.policy, &project_root);
                 }
                 if link_topology_changed && runtime_scope.enabled {
                     // Re-read the links from the scan. When the report was a
