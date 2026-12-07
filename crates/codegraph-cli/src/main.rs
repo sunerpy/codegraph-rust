@@ -1592,7 +1592,10 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         }
     };
     // The desktop app's `<system-reminder>` blocks are host status, not what
-    // the user typed: gate, pick the project and explore on the rest (#2798).
+    // the user typed: each complete block gives way to a line break, leading
+    // and trailing whitespace is then trimmed, and the gate and explore see
+    // only what is left (#2798). The project comes from the payload's cwd,
+    // `--path` or the working directory, never from the prompt.
     let stripped = strip_system_reminders(&query);
     let query = stripped.as_ref();
     // Nothing is no prompt, and neither are system-injected task

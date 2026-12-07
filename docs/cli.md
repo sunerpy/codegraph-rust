@@ -2744,20 +2744,23 @@ Before anything else, the hook removes the `<system-reminder>` blocks Claude
 Code's desktop app puts in front of a prompt, host status such as which local
 sessions are linked, whether the prompt comes as an argument, in the stdin
 payload or as raw stdin. Each complete block, an opening tag (bare or with
-attributes) through the next `</system-reminder>`, is dropped and the rest is
-trimmed, so the gate, the project choice and explore see only what the user
-typed: a question behind reminders gets what it gets alone, and a reply such
-as `yes` behind them gets nothing. A `<system-reminder>` the user only
-mentions, with no closing tag after it, stays. A prompt that is then empty, or
-entirely a host envelope past leading and trailing whitespace, is skipped before
-index work: a `<task-notification>` task completion, an `<agent-message …>`
-subagent hand-back, or a `<cross-session-message …>` message from another local
-session. A real prompt that mentions one of these tags, or adds a question after
-the envelope, is not suppressed. If no index is found or no query is provided,
-the hook exits cleanly and silently. It is silent too when the folder it starts
-from, or the index it finds above it, is a
-[sensitive folder](mcp.md#sensitive-folders), and it does not look above such a
-folder.
+attributes) through the next `</system-reminder>`, is replaced by a line break,
+and then leading and trailing whitespace is trimmed, so the gate and explore see
+only what the user typed: a question behind reminders gets what it gets alone,
+and a reply such as `yes` behind them gets nothing. The project is chosen from
+the payload's `cwd`, `--path` or the process's working directory, never from the
+prompt. A `<system-reminder>` the user only mentions, with no closing tag after
+it, stays. A prompt that is then empty, or entirely a host envelope past leading
+and trailing whitespace, is skipped before index work: a `<task-notification>`
+task completion, an `<agent-message …>` subagent hand-back, or a
+`<cross-session-message …>` message from another local session. A real prompt
+that mentions one of these tags, or adds a question after the envelope, is not
+suppressed. If no index is found or no query is provided, the hook exits cleanly
+and silently. A stdin payload whose `prompt` is empty, blank, `null` or missing
+provides no query; only stdin that is not such a JSON payload is read whole as
+the query. It is silent too when the folder it starts from, or the index it
+finds above it, is a [sensitive folder](mcp.md#sensitive-folders), and it does
+not look above such a folder.
 
 While another process writes the index, a rebuild or an incremental sync that
 holds the index lock, the hook injects nothing: as `status` does, it stops

@@ -752,8 +752,8 @@ fn a_prompt_of_only_reminders_is_silent() {
     }
 }
 
-/// The gate, the project and explore see only what the user typed: a question
-/// behind reminders injects exactly what the question alone does.
+/// The gate and explore see only what the user typed: a question behind
+/// reminders injects exactly what the question alone does.
 #[test]
 fn a_question_after_reminders_is_explored_as_if_asked_alone() {
     let (_dir, project) = index_mini("reminder-question");
