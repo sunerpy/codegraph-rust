@@ -1901,6 +1901,11 @@ struct WatchEventBatch {
     /// backend reports it as `Create(Other)` tagged `mount`. The files it
     /// brings come without an event each.
     mount: bool,
+    /// The event changed its paths' metadata: permissions, owner, times or
+    /// extended attributes (notify's `Modify(Metadata)`). For a directory it
+    /// may let the index read the files in it, or stop it, and names none of
+    /// them.
+    metadata: bool,
     /// The event only created its paths or changed them in place. A removal,
     /// a rename or a changed watched root may each take a link away or put
     /// another in its place, and an event of no known kind may be any of
@@ -1925,6 +1930,7 @@ impl WatchEventBatch {
             rescan: false,
             unmount: false,
             mount: false,
+            metadata: false,
             creates_or_modifies: false,
         }
     }
@@ -1947,6 +1953,7 @@ impl WatchEventBatch {
             rescan: false,
             unmount: false,
             mount: false,
+            metadata: matches!(kind, EventKind::Modify(ModifyKind::Metadata(_))),
             creates_or_modifies,
         }
     }
@@ -2239,6 +2246,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     rescan,
                     unmount,
                     mount,
+                    metadata,
                     creates_or_modifies,
                 } = batch;
                 let mut control_changes = ControlChanges::default();
@@ -2382,6 +2390,23 @@ fn event_loop(ctx: EventLoopCtx) {
                             }
                         }
                         continue;
+                    }
+                    // A watched directory whose permissions, owner or times
+                    // changed may let the index read the files in it, or stop
+                    // it, and inotify and FSEvents name the directory alone: as
+                    // for a removed directory, only the full scan finds what
+                    // changed. No event was lost, so this is no recovery.
+                    if metadata
+                        && known_dirs.contains(&relative)
+                        && runtime_scope.policy.should_watch_dir(&relative)
+                    {
+                        full_sync_pending = true;
+                        queue_path(
+                            &mut pending,
+                            relative.clone(),
+                            epoch_millis(),
+                            &mut scheduled,
+                        );
                     }
                     // A new ignored `config/` or `layout/` is watched for a theme
                     // marker alone; a marker written before the watch counts as
@@ -8045,10 +8070,13 @@ mod tests {
 
     /// Whether a report at an unchanged followed link relinks depends on its
     /// kind. A creation or a change in place is a late or repeated report:
-    /// the watcher keeps the link's watches and syncs nothing. A removal, a
-    /// rename, a changed watched root, or a report of no known kind may have
-    /// taken the link away or put another in its place, so the watcher
-    /// watches it again and runs one full sync, whatever the links read.
+    /// the watcher keeps the link's watches and syncs nothing. A metadata
+    /// change keeps them too, but runs the one full sync a metadata change of
+    /// any watched directory runs, since it may change what the index can
+    /// read below it. A removal, a rename, a changed watched root, or a report
+    /// of no known kind may have taken the link away or put another in its
+    /// place, so the watcher watches it again and runs one full sync, whatever
+    /// the links read.
     #[test]
     fn symlink_report_at_an_unchanged_link_relinks_only_when_it_may_have_moved_it() {
         use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RenameMode};
@@ -8075,7 +8103,6 @@ mod tests {
             at(EventKind::Create(CreateKind::Folder)),
             at(EventKind::Create(CreateKind::Other)).set_info("is: symlink"),
             at(EventKind::Create(CreateKind::Any)),
-            at(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))),
             at(EventKind::Modify(ModifyKind::Data(DataChange::Content))),
             at(EventKind::Modify(ModifyKind::Any)),
             at(EventKind::Access(AccessKind::Close(AccessMode::Write))),
@@ -8098,6 +8125,14 @@ mod tests {
             incremental.is_empty(),
             "nor a sync path by path: {incremental:?}"
         );
+
+        let shape = "a metadata change at an unchanged link";
+        watcher.ingest_notify_event_for_tests(Ok(at(EventKind::Modify(ModifyKind::Metadata(
+            MetadataKind::Any,
+        )))));
+        expect_one_full_sync(&watcher, &log, shape);
+        let calls = std::mem::take(&mut *heard.lock().unwrap());
+        assert!(calls.is_empty(), "{shape} keeps its watches: {calls:?}");
 
         for event in [
             at(EventKind::Modify(ModifyKind::Name(RenameMode::Any))),

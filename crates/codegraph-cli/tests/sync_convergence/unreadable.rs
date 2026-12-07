@@ -1750,11 +1750,12 @@ fn wait_for_a_sync_of(case: &str, synced: &std::sync::Mutex<Vec<String>>, relati
 /// A live watcher (`codegraph_watch::ProjectWatcher` on inotify) sees the
 /// indexed regular file [`REPLACED`] give way to a file link and `src` lose
 /// its search bit in one burst. Reading the links again finds them as they
-/// were, since the scan cannot follow the new link, so the watcher hands the
-/// path to its incremental sync rather than running a full one. That sync
-/// must remove the path's row: `src` lists the path as a link, and a fresh
-/// index of the same disk state has no row for it. No other file is in
-/// `src`, as a watcher hands no file to a sync for a directory's mode change.
+/// were, since the scan cannot follow the new link, so no relink is owed; but
+/// `src`'s mode change runs the full reconcile a watched directory's mode
+/// change runs. That sync must remove the path's row: `src` lists the path as
+/// a link, and a fresh index of the same disk state has no row for it. The
+/// sync handed the path alone is the `Handed` case of
+/// [`replaced_in_a_directory_without_its_search_bit`].
 #[cfg(target_os = "linux")]
 #[test]
 #[allow(clippy::field_reassign_with_default)] // WatchOptions has private test hooks.
