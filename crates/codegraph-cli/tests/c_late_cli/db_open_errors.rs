@@ -6,8 +6,12 @@
 //!   check; once the mode is back, the same command answers.
 //! - A database SQLite cannot read (a text file in its place, `SQLITE_NOTADB`;
 //!   damaged pages, `SQLITE_CORRUPT`) names the only recovery that works on
-//!   such a namespace: remove the index directory, then `codegraph init`.
-//!   The test runs that step, and a read command then answers.
+//!   such a namespace: remove the database files and both index-state slots,
+//!   then `codegraph init`. The test runs the command the hint prints; a read
+//!   command then answers, and the user's `config.toml` and `codegraph.json`
+//!   in the index directory are still there, unchanged.
+//! - `codegraph index --force` and `uninit --force`, which refuse such a
+//!   database, print the same hint.
 //! - An MCP `tools/call` meeting the same database answers `isError` with the
 //!   same hint and asks the agent to retry once, then tell the user.
 //! - The hint goes to stderr only: with `--json`, stdout stays empty.
@@ -15,6 +19,7 @@
 //! Every `codegraph` here runs with a private `HOME`, registries of its own,
 //! no daemon, no watcher and none of the switches a developer's shell may set.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -41,14 +46,31 @@ const PERM_HINT: &str =
 /// What an MCP open failure SQLite reported asks the agent to do.
 const RETRY_ONCE: &str = "Retry the call once; if it fails again, stop using CodeGraph for this and tell the user the message above.";
 
+/// A user's `config.toml` in the index directory.
+const USER_CONFIG: &str = "[indexing]\nexclude = [\"vendor/\"]\n";
+/// A user's `codegraph.json` in the index directory.
+const USER_EXTENSIONS: &str = "{\"extensions\":{}}\n";
+
 /// The recovery of a namespace whose database SQLite cannot read: the
-/// sentence CodeGraph gives for a current namespace whose database is gone,
-/// naming the database's folder and the project.
+/// sentence CodeGraph gives for a current namespace whose database is gone.
+/// It removes the database, its two SQLite sidecars and both index-state
+/// slots, and keeps the index directory and everything else in it.
 fn damaged_recovery(paths: &IndexPaths) -> String {
     let db = paths.current_db();
+    let [slot0, slot1] = paths.state_slots();
+    let files = [
+        db.clone(),
+        PathBuf::from(format!("{}-wal", db.display())),
+        PathBuf::from(format!("{}-shm", db.display())),
+        slot0,
+        slot1,
+    ]
+    .iter()
+    .map(|file| format!("\"{}\"", file.display()))
+    .collect::<Vec<_>>()
+    .join(" ");
     format!(
-        "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -rf -- \"{}\" && codegraph init \"{}\"`.",
-        db.parent().expect("the index directory").display(),
+        "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -f -- {files} && codegraph init \"{}\"`.",
         paths.project().display()
     )
 }
@@ -127,7 +149,12 @@ impl Fixture {
     /// `codegraph <args>` with the private home, registries of its own, no
     /// daemon and no watcher.
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_codegraph"));
+        self.command_of(OsStr::new(env!("CARGO_BIN_EXE_codegraph")), args)
+    }
+
+    /// `program <args>` in the environment of [`Self::command`].
+    fn command_of(&self, program: &OsStr, args: &[&str]) -> Command {
+        let mut command = Command::new(program);
         command
             .args(args)
             .current_dir(&self.base)
@@ -208,9 +235,56 @@ impl Fixture {
             .join("\n")
     }
 
-    /// Remove the index directory, as the hint says.
-    fn remove_index_directory(&self) {
-        fs::remove_dir_all(self.paths().current_root()).expect("remove the index directory");
+    /// A `config.toml` and a `codegraph.json` of the user's in the index
+    /// directory.
+    fn write_user_config(&self) {
+        let paths = self.paths();
+        fs::write(paths.config_toml(), USER_CONFIG).unwrap();
+        fs::write(paths.extension_config(), USER_EXTENSIONS).unwrap();
+    }
+
+    /// The user's files are still in the index directory, unchanged.
+    #[track_caller]
+    fn assert_user_config_kept(&self) {
+        let paths = self.paths();
+        assert_eq!(
+            fs::read_to_string(paths.config_toml()).ok().as_deref(),
+            Some(USER_CONFIG),
+            "config.toml after the recovery"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.extension_config()).ok().as_deref(),
+            Some(USER_EXTENSIONS),
+            "codegraph.json after the recovery"
+        );
+    }
+
+    /// Run the command `stderr`'s hint names, with this build's `codegraph`
+    /// first on `PATH`; it must succeed.
+    #[track_caller]
+    fn run_named_recovery(&self, stderr: &str) {
+        let command = stderr
+            .split_once("run `")
+            .and_then(|(_, rest)| rest.split_once("`."))
+            .map(|(command, _)| command)
+            .unwrap_or_else(|| panic!("no command in:\n{stderr}"));
+        let bin_dir = Path::new(env!("CARGO_BIN_EXE_codegraph"))
+            .parent()
+            .expect("the binary's folder");
+        let path = std::env::join_paths(std::iter::once(bin_dir.to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .expect("a PATH");
+        let output = self
+            .command_of(OsStr::new("sh"), &["-c", command])
+            .env("PATH", path)
+            .output()
+            .expect("run sh");
+        assert!(
+            output.status.success(),
+            "the named recovery `{command}`: {}",
+            describe(&output)
+        );
     }
 }
 
@@ -397,12 +471,11 @@ fn a_database_this_process_may_not_open_says_what_to_check() {
 fn a_text_file_in_place_of_the_database_names_the_recovery_that_works() {
     let fixture = Fixture::indexed("notadb");
     let paths = fixture.paths();
-    let text_file = fixture.base.join("not-a-database.txt");
-    fs::write(&text_file, "this is not a database\n").unwrap();
-    fs::rename(&text_file, fixture.db()).unwrap();
+    fixture.write_user_config();
+    replace_with_text(&fixture);
     let hint = notadb_hint(&paths);
 
-    fixture.assert_search_fails_with(&[&hint]);
+    let search_stderr = fixture.assert_search_fails_with(&[&hint]);
     let json = fixture.run(&["search", "add", "-p", fixture.project_arg(), "--json"]);
     assert_eq!(json.status.code(), Some(1), "{}", describe(&json));
     assert!(stderr(&json).contains(&hint), "{}", describe(&json));
@@ -415,29 +488,77 @@ fn a_text_file_in_place_of_the_database_names_the_recovery_that_works() {
     assert!(text.contains(&hint), "{text}");
     assert!(text.contains(RETRY_ONCE), "{text}");
 
-    fixture.remove_index_directory();
-    fixture.init(paths.project().to_str().expect("a UTF-8 project path"));
-    fixture.assert_search_answers("removing the index directory and running init");
+    fixture.run_named_recovery(&search_stderr);
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+    fixture.assert_search_answers("the named recovery");
+    fixture.assert_user_config_kept();
 }
 
 #[test]
 fn a_damaged_database_names_the_recovery_that_works() {
     let fixture = Fixture::indexed("corrupt");
     let paths = fixture.paths();
-    // Keep SQLite's 100-byte header and overwrite everything after it, so the
-    // file is still recognized as a database whose pages are damaged.
-    let mut bytes = fs::read(fixture.db()).unwrap();
-    assert!(bytes.len() > 100, "an indexed database has pages");
-    bytes[100..].fill(0xA5);
-    fs::write(fixture.db(), &bytes).unwrap();
+    fixture.write_user_config();
+    damage_pages(&fixture);
     let hint = corrupt_hint(&paths);
 
-    fixture.assert_search_fails_with(&[&hint]);
+    let search_stderr = fixture.assert_search_fails_with(&[&hint]);
     let text = fixture.mcp_search_error();
     assert!(text.contains(&hint), "{text}");
     assert!(text.contains(RETRY_ONCE), "{text}");
 
-    fixture.remove_index_directory();
-    fixture.init(paths.project().to_str().expect("a UTF-8 project path"));
-    fixture.assert_search_answers("removing the index directory and running init");
+    fixture.run_named_recovery(&search_stderr);
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+    fixture.assert_search_answers("the named recovery");
+    fixture.assert_user_config_kept();
+}
+
+#[test]
+fn rebuilding_or_removing_an_index_sqlite_cannot_read_says_what_to_check() {
+    for (label, damage) in [
+        ("notadb", replace_with_text as fn(&Fixture)),
+        ("corrupt", damage_pages),
+    ] {
+        let fixture = Fixture::indexed(&format!("{label}-writes"));
+        damage(&fixture);
+        let search = fixture.assert_search_fails_with(&["SQLITE_"]);
+        let hint = search
+            .lines()
+            .find(|line| line.starts_with("SQLITE_"))
+            .expect("the hint line");
+        for args in [
+            ["index", "--force", fixture.project_arg()],
+            ["uninit", "--force", fixture.project_arg()],
+        ] {
+            let output = fixture.run(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{label} {args:?}: {}",
+                describe(&output)
+            );
+            assert!(
+                stderr(&output).lines().any(|line| line == hint),
+                "{label} {args:?} prints the hint {hint:?}: {}",
+                describe(&output)
+            );
+        }
+    }
+}
+
+/// A text file in place of the database (`SQLITE_NOTADB`).
+fn replace_with_text(fixture: &Fixture) {
+    let text_file = fixture.base.join("not-a-database.txt");
+    fs::write(&text_file, "this is not a database\n").unwrap();
+    fs::rename(&text_file, fixture.db()).unwrap();
+}
+
+/// Keep SQLite's 100-byte header and overwrite everything after it, so the
+/// file is still recognized as a database whose pages are damaged
+/// (`SQLITE_CORRUPT`).
+fn damage_pages(fixture: &Fixture) {
+    let mut bytes = fs::read(fixture.db()).unwrap();
+    assert!(bytes.len() > 100, "an indexed database has pages");
+    bytes[100..].fill(0xA5);
+    fs::write(fixture.db(), &bytes).unwrap();
 }

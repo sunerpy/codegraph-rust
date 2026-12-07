@@ -138,6 +138,28 @@ mod tests {
     use std::path::PathBuf;
 
     const DB: &str = "/home/user/repo/.codegraph/codegraph.db";
+    const INDEX_DIR: &str = "/home/user/repo/.codegraph";
+
+    /// The recovery the hint names for [`DB`]: remove the database, its two
+    /// SQLite sidecars and both index-state slots, keep the index directory
+    /// and everything else in it, then initialize the project again.
+    fn db_recovery() -> String {
+        let dir = Path::new(INDEX_DIR);
+        let files = [
+            dir.join("codegraph.db"),
+            dir.join("codegraph.db-wal"),
+            dir.join("codegraph.db-shm"),
+            dir.join("index-state.0.json"),
+            dir.join("index-state.1.json"),
+        ]
+        .iter()
+        .map(|file| format!("\"{}\"", file.display()))
+        .collect::<Vec<_>>()
+        .join(" ");
+        format!(
+            "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -f -- {files} && codegraph init \"/home/user/repo\"`."
+        )
+    }
 
     fn open_error(path: &str, extended_code: i32) -> StoreError {
         StoreError::Open {
@@ -152,7 +174,7 @@ mod tests {
 
     #[test]
     fn each_code_an_open_meets_names_itself_and_what_to_check() {
-        let recovery = "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -rf -- \"/home/user/repo/.codegraph\" && codegraph init \"/home/user/repo\"`.";
+        let recovery = db_recovery();
         let cases: [(i32, String); 8] = [
             (
                 5,
@@ -253,6 +275,92 @@ mod tests {
         assert_eq!(off_wsl(&io), None);
         let plain = std::io::Error::other("unrelated");
         assert_eq!(guidance_for(&plain, |_| false), None);
+    }
+
+    #[test]
+    fn the_hint_sees_through_the_rebuild_and_uninit_errors_that_wrap_a_store_error() {
+        // Both wrap a Store error transparently: their `source()` is the
+        // Store error's own source, so the Store error never shows up on the
+        // chain.
+        let damaged = || StoreError::ReadNamespaceBinding {
+            path: PathBuf::from(DB),
+            source: rusqlite::Error::SqliteFailure(ffi::Error::new(11), None),
+        };
+        let rebuild = anyhow::Error::new(crate::RebuildError::Store(damaged()));
+        let guidance = guidance_for(rebuild.as_ref(), |_| false).expect("rebuild guidance");
+        assert!(guidance.starts_with("SQLITE_CORRUPT: "), "{guidance}");
+        let rebuild =
+            anyhow::Error::new(crate::RebuildError::Store(StoreError::ReadSchemaVersion {
+                path: PathBuf::from(DB),
+                source: SchemaVersionReadError::Sqlite(rusqlite::Error::SqliteFailure(
+                    ffi::Error::new(11),
+                    None,
+                )),
+            }))
+            .context("rebuilding the index");
+        let guidance = guidance_for(rebuild.as_ref(), |_| false).expect("rebuild guidance");
+        assert!(guidance.starts_with("SQLITE_CORRUPT: "), "{guidance}");
+
+        let uninit = anyhow::Error::new(crate::UninitError::Store(damaged()));
+        let guidance = guidance_for(uninit.as_ref(), |_| false).expect("uninit guidance");
+        assert!(guidance.starts_with("SQLITE_CORRUPT: "), "{guidance}");
+        let uninit = anyhow::Error::new(crate::UninitError::Store(open_error(DB, 26)))
+            .context("removing the index");
+        let guidance = guidance_for(uninit.as_ref(), |_| false).expect("uninit guidance");
+        assert!(guidance.starts_with("SQLITE_NOTADB: "), "{guidance}");
+
+        // Their other variants carry no Store error.
+        let refused = anyhow::Error::new(crate::UninitError::StateRejected {
+            status: crate::ExtractionStatus::Missing,
+        });
+        assert_eq!(guidance_for(refused.as_ref(), |_| false), None);
+    }
+
+    #[test]
+    fn the_recovery_removes_the_files_index_paths_names_and_keeps_the_rest() {
+        let project = std::env::temp_dir().join(format!(
+            "cg-sqlite-open-guidance-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = codegraph_core::IndexPaths::resolve(&project, None).expect("index paths");
+        let recovery = damaged_namespace_recovery(paths.current_root(), paths.project());
+        let _ = std::fs::remove_dir_all(&project);
+
+        let db = paths.current_db();
+        let [slot0, slot1] = paths.state_slots();
+        let files = [
+            db.clone(),
+            PathBuf::from(format!("{}-wal", db.display())),
+            PathBuf::from(format!("{}-shm", db.display())),
+            slot0,
+            slot1,
+        ]
+        .iter()
+        .map(|file| format!("\"{}\"", file.display()))
+        .collect::<Vec<_>>()
+        .join(" ");
+        let command = format!(
+            "rm -f -- {files} && codegraph init \"{}\"",
+            paths.project().display()
+        );
+        assert!(
+            recovery.contains(&format!("run `{command}`.")),
+            "{recovery}\nexpected the command {command}"
+        );
+        // Not the index directory itself: its configuration stays.
+        assert!(!recovery.contains("rm -rf"), "{recovery}");
+        for kept in [paths.config_toml(), paths.extension_config()] {
+            assert!(
+                !recovery.contains(&kept.display().to_string()),
+                "{recovery} names {}",
+                kept.display()
+            );
+        }
     }
 
     #[test]

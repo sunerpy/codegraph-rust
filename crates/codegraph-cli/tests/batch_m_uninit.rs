@@ -1027,17 +1027,37 @@ fn building_state_recovery_current_without_database_names_the_working_manual_rem
     stage_lifecycle_state(&paths, "current-no-db");
     let diagnostic_paths =
         IndexPaths::resolve(&project, None).expect("re-resolve published index root");
+    // The remedy removes the database, its two SQLite sidecars and both
+    // index-state slots, and keeps the index directory with everything else.
+    let db = diagnostic_paths.current_db();
+    let [slot0, slot1] = diagnostic_paths.state_slots();
+    let removed = [
+        db.clone(),
+        db_sidecar(&db, "-wal"),
+        db_sidecar(&db, "-shm"),
+        slot0,
+        slot1,
+    ];
     let expected = format!(
-        "CodeGraph index state is current in {}, but {} is missing; no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -rf -- \"{}\" && codegraph init \"{}\"`.",
+        "CodeGraph index state is current in {}, but {} is missing; no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -f -- {} && codegraph init \"{}\"`.",
         project.display(),
-        diagnostic_paths.current_db().display(),
-        diagnostic_paths.current_root().display(),
+        db.display(),
+        removed
+            .iter()
+            .map(|file| format!("\"{}\"", file.display()))
+            .collect::<Vec<_>>()
+            .join(" "),
         project.display()
     );
     assert_query_error(&dir, &project, &expected);
 
-    std::fs::remove_dir_all(diagnostic_paths.current_root())
-        .expect("remove externally damaged index root");
+    for file in &removed {
+        match std::fs::remove_file(file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove {}: {error}", file.display()),
+        }
+    }
     let recovery = run_in(
         dir.path(),
         &["init", project.to_str().expect("UTF-8 test project path")],
