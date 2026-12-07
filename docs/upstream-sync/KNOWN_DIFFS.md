@@ -96,8 +96,7 @@ colby behaviors are intentionally NOT ported in v1:
   yet. colby reads no Expo Router `<Link href>`, `<Redirect href>` or
   `Stack.Screen` name either (`frameworks/expo-router.ts`, "Not covered
   yet"). The link passes keep `b635dd46`'s view of their inputs:
-  #2769's escaping of a wrapper's name in the React Router prefilter, and
-  #2484's `unittests/` and `*_unittest(s)/` test directories, are PORT rows
+  #2484's `unittests/` and `*_unittest(s)/` test directories are a PORT row
   of the 2026-10-22 audit, left to the next round. Two colby readings are
   ported as they behave: a Next.js `href={{ pathname }}` names nothing, as
   colby's sticky key, started at an offset of the whole source in a slice
@@ -652,12 +651,15 @@ to match.
   `</script>` on the same line; colby's line reader opens neither, so it
   judges their declarations private, while here a plain or module script
   written that way stays exportable (`sfc_scripts.rs`).
-- **A capitalized call in a Svelte app (W7-12).** A component call binds the
-  one component of its name in the calling file's directory or below, else
-  the one of the project; several in the directory, or several in the
-  project and none there, is none. colby takes the first component under the
-  directory's path prefix, so `src/ui/List.svelte` reached a `Card` in
-  `src/ui-kit/` (`svelte.rs`).
+- **A component name with several definitions in one folder (W7-12,
+  #3020).** The React, Vue, Astro and Svelte component resolvers bind the
+  one definition of the name in the referencing file's folder or a folder
+  below it, the folder compared whole, else (React) the one in a component
+  folder, else the one of the project. Several in one of these tiers link
+  none, whichever the index lists first, and the name goes on to name
+  matching; colby takes the first of the folder's, and of React's component
+  folders (`component_folder.rs`, `react.rs`, `vue.rs`, `astro.rs`,
+  `svelte.rs`).
 - **A tag imported from a module that exports no component under its name
   (W7-09e).** A JSX tag imported from a module of the project renders what
   the module exports under the name, as colby's (#2563); when the module
@@ -669,11 +671,11 @@ to match.
   middleware, controller and service patterns and Astro's component names
   resolve only through their one candidate: two declarations of a middleware
   name in the reference's file, two methods whose paths name the controller or
-  the service, or two components of the name whose paths start with the
-  file's directory answer nothing, and the reference goes on to import and
-  name resolution as if the framework were not detected. colby takes the first
-  in its store's order, so its edge follows the order the files were indexed
-  in (`express.rs`, `astro.rs`).
+  the service, or two components of the name in the file's folder answer
+  nothing, and the reference goes on to import and name resolution as if the
+  framework were not detected. colby takes the first in its store's order, so
+  its edge follows the order the files were indexed in (`express.rs`,
+  `astro.rs`).
 - **Express middleware without its suffix (W7-19a).** colby's middleware
   resolution falls back to the name without a `Middleware` suffix when no
   declaration carries the whole name. The port does not: a whole name passes
@@ -1230,12 +1232,7 @@ to match.
   (`synthesis/jsx.rs`). colby's default-import fallback (#2137) takes the
   imported file's component only when that file declares exactly one; a
   default import here binds the first component the file exports
-  (`import_resolver.rs`). React's Pattern 1 takes the first component of
-  a tag's name in the file's directory (`resolve_component`,
-  `frameworks/react.rs`), so a file that declares the component itself
-  can render a namesake from another file there; colby's `jsxChild`
-  takes the file's own declaration first. This holds for tsx, jsx and
-  JavaScript tags alike and is left for the next round (OD-B67).
+  (`import_resolver.rs`).
 - **A file that drifted since it was indexed (W7-14).** The stage reads a
   file only while its size and modification time, or its content hash, are
   the ones its file row records, the MCP engine's freshness probe; a drifted
