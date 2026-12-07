@@ -1013,27 +1013,37 @@ to match.
   reads each workspace entry once, by its normalized text, lists each folder
   once however many globs reach it, and reads each folder's manifest once. Its
   globs share one budget of 10,000 distinct folders, queued in the order the
-  globs walk them, only the folders a walk lists counted, and the load counts
-  its work against one budget of 200,000 steps: a glob matching one folder's
+  globs walk them, a folder counted when a walk queues it to list (a walk that
+  stops leaves what it queued unlisted, and no walk lists a folder after one
+  stops), and the load counts its work against one budget of 200,000 steps: a
+  glob matching one folder's
   name, each place a negated glob may be at matching one folder of a member's
   path, and an exact entry, or a `**` that matches no folder, naming its
   folder each take one; a wildcard match takes one for each 32 of its byte
   pairs (its segment's bytes times the name's), the first of them that step;
   compiling a wildcard segment's expression, a positive or a negated glob's,
   takes 500 for each 32 bytes of the segment; and probing a member folder's
-  manifest takes 18, its first 4 KiB included, and each further 4 KiB it
-  reads 220. The rates follow the costs measured: the worst for a match, a
+  manifest, or an ohpm member's for its `main`, takes 18, its first 4 KiB
+  included, and each further 4 KiB it reads 220. The rates follow the costs measured: the worst for a match, a
   compile and a piece, and a small manifest's for a probe. So one load
   compiles at most 12,800 bytes of segment and 400 expressions, matches at
   most 6.4 million byte pairs beyond the first 32 of each match, probes at
   most about 10,500 manifests and reads at most about 3.6 MiB of them past
-  their first 4 KiB, however many entries it reads. A charge past those first
-  steps is taken only when the budget holds it whole; otherwise its work is
-  not done: the walk stops there, a folder whose negation check, probe or
-  read the budget refuses is no member, and later entries go on with the
-  steps left. Once a budget is spent, the walks stop where they are, as a
-  single glob's does at its folder budget, and list no more folders, and the
-  process warns once for each project. colby gives each glob its own budget
+  their first 4 KiB, however many entries it reads, and a monorepo whose
+  members' manifests each pass 4 KiB stops at the budget after about 840
+  members (each takes 1 + 18 + 220 steps or more). A probe's first 4 KiB is
+  counted at a small manifest's rate, while 4 KiB of dense JSON, an object
+  of short keys or an array of numbers, costs a probe many times that to
+  parse, so a load that probes one such manifest through the many paths
+  links inside the project can give it does more work than its steps count.
+  A charge past those first steps is taken only when the budget holds it
+  whole; otherwise its work is not done: a walk stops there and no later
+  walk lists a folder, a folder whose negation check, probe or read the
+  budget refuses is no member, an ohpm member whose `main` read it refuses
+  has no entry, and later entries go on with the steps left. Once a budget
+  is spent, the walks stop where they are, as a single glob's does at its
+  folder budget, and list no more folders. A load that stops at either
+  budget makes the process warn once for each project. colby gives each glob its own budget
   of 10,000 folders, lists a folder for each glob that reaches it and bounds
   neither a glob's matching, a negated glob's or an exact entry's, nor its
   compiles or manifest reads, so a root manifest that repeats `**`, lists
@@ -1047,7 +1057,11 @@ to match.
   or a manifest; a manifest over the file-size limit is not read; and a
   manifest that does not parse once its comments and trailing commas are
   stripped reads as none, where colby's `jsonc-parser` recovers a partial
-  value (`workspace_packages.rs`).
+  value. A member's manifest is read for its `main` under the workspace
+  load's step budget, once a load for each file however many names, or paths
+  through links inside the project, point at it, and one the budget refuses
+  leaves the member without its entry, where colby reads it for each name
+  (`workspace_packages.rs`).
 - **Erlang macro uses (W7-24d, OD-B58).** A `?X` or `?X(…)` use binds only a
   `-define` of its name: the file's own, else that of the one header
   (`.hrl`) defining it. A same-named type, record or function never answers

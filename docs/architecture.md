@@ -391,18 +391,23 @@ one; a wildcard match takes one for each 32 of its byte pairs (the segment's
 bytes times the name's), the first of them that step, so `*` on a name of up to
 32 bytes still takes one; compiling a wildcard segment's expression, a negated
 glob's too, takes 500 for each 32 bytes of the segment; and probing a member
-folder's manifest takes 18, its first 4 KiB included, and each further 4 KiB
-it reads 220. These rates follow the costs measured: the worst for a match, a
-compile and a piece, and a small manifest's for a probe. So one load compiles
-at most 12,800 bytes of segment (and at most 400 expressions),
-matches at most 6.4 million byte pairs beyond the first 32 of each match,
-probes at most about 10,500 manifests and reads at most about 3.6 MiB of them
-past their first 4 KiB. A charge past those first steps is taken only when the
-budget holds it whole, and otherwise its work is not done: the walk stops
-there, keeping the members it found, a folder whose negation check, probe or
-read the budget refuses is no member, and later entries go on with the steps
-left. A walk lists no folder once the steps are spent, and a run of `**` is
-read as one. When an index's or a sync's control-input read of the workspace
+folder's manifest, or an ohpm member's for its `main`, takes 18, its first
+4 KiB included, and each further 4 KiB it reads 220. These rates follow the
+costs measured: the worst for a match, a compile and a piece, and a small
+manifest's for a probe. So one load compiles at most 12,800 bytes of segment
+(and at most 400 expressions), matches at most 6.4 million byte pairs beyond
+the first 32 of each match, probes at most about 10,500 manifests and reads at
+most about 3.6 MiB of them past their first 4 KiB. A monorepo whose members'
+manifests each pass 4 KiB therefore stops at the step budget after about 840
+members (each takes 1 + 18 + 220 steps or more), with the warning below. A
+charge past those first steps is taken only when the budget holds it whole,
+and otherwise its work is not done: a walk stops there, keeping the members it
+found, and no later walk lists a folder, as none does once the steps are
+spent; a folder whose negation check, probe or read the budget refuses is no
+member, an ohpm member whose `main` read it refuses has no entry, and later
+entries go on with the steps left. Folders a walk queued before it stopped
+stay counted among the 10,000 though unlisted; since no later walk lists, none
+loses a folder to them. A run of `**` is read as one. When an index's or a sync's control-input read of the workspace
 stops at either budget, the process logs a warning, once for each project, and
 each later read that stops logs it at debug level (a daemon reads the
 workspace again on every sync). A load whose budget is spent finds no member
@@ -420,8 +425,9 @@ never step into a link, as upstream's walk does not. An ArkTS import resolves as
 one, with ArkTS's own extensions and ohpm's `Index.ets` entry, and a bare name an
 `oh-package.json5` `file:` dependency declares is the workspace member it
 names, which resolves to the member's `main`: a bounded walk reads every
-`oh-package.json5` of the project, a member folder's manifest is read once a
-load however many names point at it, and a name two manifests point at
+`oh-package.json5` of the project, a member's manifest is read for its `main`
+under the same step budget, once a load however many names, or paths through
+links inside the project, point at the file, and a name two manifests point at
 different directories, or a target or entry outside the project, is no
 member. Nix has
 no ambient cross-file namespace: a static relative path import (`import
@@ -1373,7 +1379,8 @@ withdrawn and restored with the others. Resolution also reads control files, whi
 source files: the JS/TS path-alias configs along their `extends` chains (the
 root's, and those in each directory above a JavaScript-family file), the
 workspace manifests and each folder a workspace glob's walk lists, the
-`oh-package.json5` manifests the ohpm walk reads, the `package.json`
+`oh-package.json5` manifests the ohpm walk reads and those a member's `main`
+is read from (once for each file, a missing one included), the `package.json`
 and Deno manifests above each JavaScript-family file and the `package.json`
 files framework detection reads, the `angular.json` and `nx.json` in each
 directory above a JavaScript-family file (an Angular app's root is the

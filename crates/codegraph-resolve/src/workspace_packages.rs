@@ -24,12 +24,14 @@
 //! naming its folder each take one; a wildcard match takes one for each 32
 //! of its byte pairs, the segment's bytes times the name's, the first of
 //! them that step; compiling a wildcard segment takes 500 for each 32 of its
-//! bytes; and probing a member folder's manifest takes 18, its first 4 KiB
-//! included, and each further 4 KiB it reads 220. A charge past those first
-//! steps is taken only when the budget holds it whole, and the work it
-//! would pay for is not done: the walk stops there, keeping the members it
-//! found, a folder whose negation check, probe or read the budget refuses is
-//! no member, and later entries go on with the steps left. Once a budget is
+//! bytes; and probing a member folder's manifest, or an ohpm member's for
+//! its `main`, takes 18, its first 4 KiB included, and each further 4 KiB
+//! it reads 220. A charge past those first steps is taken only when the
+//! budget holds it whole, and the work it would pay for is not done: a walk
+//! stops there, keeping the members it found, and no later walk of the load
+//! lists a folder; a folder whose negation check, probe or read the budget
+//! refuses is no member, an ohpm member whose `main` read it refuses has no
+//! entry, and later entries go on with the steps left. Once a budget is
 //! spent, the load finds no member past the point it stopped. A run of `**`
 //! is read as one.
 //!
@@ -50,11 +52,12 @@
 //! HarmonyOS / OpenHarmony (ArkTS) modules are members too (W7-24a1, upstream
 //! #1186, `b635dd46` `workspace-packages.ts:67-198`): a bounded walk finds
 //! every `oh-package.json5`, and each `file:` dependency it declares names a
-//! member directory; the member's own manifest's `main` is its entry. The
-//! walk is breadth-first in name order (KEEP-RUST: upstream walks in
-//! `readdir` order, which decides what the directory budget cuts), reads no
-//! link, directory or manifest, and keeps every target and entry inside the
-//! project lexically.
+//! member directory; the member's own manifest's `main` is its entry, read
+//! under the load's step budget and once a load for each file, however many
+//! paths links inside the project give it. The walk is breadth-first in
+//! name order (KEEP-RUST: upstream walks in `readdir` order, which decides
+//! what the directory budget cuts), reads no link, directory or manifest,
+//! and keeps every target and entry inside the project lexically.
 
 use serde_json::Value;
 use std::cell::{OnceCell, RefCell};
@@ -77,8 +80,9 @@ thread_local! {
 /// What one load read and listed, each once, in the order it first did, and
 /// whether a budget stopped it: the folder budget, or the step budget, which
 /// also refuses a charge it cannot hold whole. A member past the point a walk
-/// stopped is not found, and a folder whose negation check, manifest probe or
-/// read the budget refused is no member.
+/// stopped is not found, a folder whose negation check, manifest probe or
+/// read the budget refused is no member, and an ohpm member whose `main`
+/// read it refused has no entry.
 #[derive(Default)]
 struct Reads {
     inputs: Vec<WorkspaceInput>,
@@ -101,8 +105,9 @@ fn note_read(input: WorkspaceInput) {
 
 /// Record that a budget stopped the load: the folder budget, or the step
 /// budget, which also refuses a charge it cannot hold whole. A member past
-/// the point a walk stopped is not found, and a folder whose negation check,
-/// manifest probe or read the budget refused is no member.
+/// the point a walk stopped is not found, a folder whose negation check,
+/// manifest probe or read the budget refused is no member, and an ohpm
+/// member whose `main` read it refused has no entry.
 fn note_truncated() {
     READS.with(|reads| {
         if let Some(reads) = reads.borrow_mut().as_mut() {
@@ -114,11 +119,12 @@ fn note_truncated() {
 /// Every file [`load_workspace_packages`] reads for `project_root` and every
 /// directory it lists for a glob's members, once each, in the order it first
 /// does: the root `package.json` and `pnpm-workspace.yaml`, each member's
-/// `package.json`, a missing one included, and every `oh-package.json5` the
-/// ohpm walk reads (W7-24a1). Each is inside the project lexically: an entry
-/// that leaves it is read for nothing. What a sync reads again to know when
-/// the workspace may have moved (W5-06); [`read_workspace`] also gives the
-/// members that load found.
+/// `package.json`, a missing one included, every `oh-package.json5` the
+/// ohpm walk reads (W7-24a1), and each one an ohpm member's `main` is read
+/// from, once for each file however many paths name it, or missing. Each is
+/// inside the project lexically: an entry that leaves it is read for
+/// nothing. What a sync reads again to know when the workspace may have
+/// moved (W5-06); [`read_workspace`] also gives the members that load found.
 pub fn workspace_inputs(project_root: &str) -> Vec<WorkspaceInput> {
     read_workspace(project_root).inputs
 }
@@ -133,8 +139,9 @@ pub struct WorkspaceRead {
     /// Whether a budget stopped it: the folder budget ([`GLOB_DIR_BUDGET`]),
     /// or the step budget ([`GLOB_STEP_BUDGET`]), which also refuses a charge
     /// it cannot hold whole. A member past the point a walk stopped is not
-    /// found, and a folder whose negation check, manifest probe or read the
-    /// budget refused is no member.
+    /// found, a folder whose negation check, manifest probe or read the
+    /// budget refused is no member, and an ohpm member whose `main` read it
+    /// refused has no entry.
     pub truncated: bool,
 }
 
@@ -706,19 +713,19 @@ const GLOBSTAR_MAX_DEPTH: usize = 8;
 /// (upstream `GLOB_DIR_BUDGET`, which is each glob's).
 pub const GLOB_DIR_BUDGET: usize = 10_000;
 /// How many steps one load's work takes at most, its walks, exact entries,
-/// negated globs and member manifests together (KEEP-RUST: upstream has no
-/// such bound): a step is one glob matching one folder's name, one place a
-/// negated glob may be at matching one folder of a member's path, or an
-/// exact entry, or a `**` that matches no folder, naming its folder. A
-/// wildcard match takes `match_steps`, the first of them that step;
-/// compiling a wildcard segment's expression, a negated glob's too,
-/// `compile_steps`; and probing a member folder's manifest
-/// `MANIFEST_PROBE_STEPS`, each piece it reads past the first
-/// `MANIFEST_PIECE_STEPS` more. Each glob walks the folders it reaches
-/// whatever another glob walked, so distinct entries over the same folders
-/// cost entries times folders; the bound leaves room for a glob that
-/// matches every one of the [`GLOB_DIR_BUDGET`] folders a load may list and
-/// probes each one's small manifest (190,000 steps).
+/// negated globs, member manifests and ohpm members' `main` reads together
+/// (KEEP-RUST: upstream has no such bound): a step is one glob matching one
+/// folder's name, one place a negated glob may be at matching one folder of
+/// a member's path, or an exact entry, or a `**` that matches no folder,
+/// naming its folder. A wildcard match takes `match_steps`, the first of
+/// them that step; compiling a wildcard segment's expression, a negated
+/// glob's too, `compile_steps`; and probing a member folder's manifest, or
+/// an ohpm member's for its `main`, `MANIFEST_PROBE_STEPS`, each piece it
+/// reads past the first `MANIFEST_PIECE_STEPS` more. Each glob walks the
+/// folders it reaches whatever another glob walked, so distinct entries
+/// over the same folders cost entries times folders; the bound leaves room
+/// for a glob that matches every one of the [`GLOB_DIR_BUDGET`] folders a
+/// load may list and probes each one's small manifest (190,000 steps).
 pub const GLOB_STEP_BUDGET: usize = 200_000;
 /// How many of [`GLOB_STEP_BUDGET`]'s steps compiling each
 /// [`GLOB_COMPILE_BYTES`] bytes of a wildcard segment's expression takes
@@ -1020,11 +1027,14 @@ fn list_folder(project_root: &str, relative: &str) -> Vec<String> {
 /// a budget of its own and lists a folder for each glob that reaches it):
 /// each folder is listed once, its names put in name order, and at most
 /// [`GLOB_DIR_BUDGET`] distinct folders are queued for listing across the
-/// load's globs, the first in the order the globs walk them. Only a folder
-/// a walk goes on to list is queued, as upstream counts only the folders
-/// it reads. The load's walks, exact entries, negated globs and member
-/// manifests together take at most [`GLOB_STEP_BUDGET`] steps, charged as
-/// that constant says.
+/// load's globs, the first in the order the globs walk them. A folder is
+/// queued when a walk is to list it, as upstream counts only the folders it
+/// reads; a walk that stops, at the step budget or at a charge the budget
+/// refuses, leaves the folders it queued unlisted, and after it no walk of
+/// the load lists a folder, so those places take none from a later glob.
+/// The load's walks, exact entries, negated globs, member manifests and
+/// ohpm members' `main` reads together take at most [`GLOB_STEP_BUDGET`]
+/// steps, charged as that constant says.
 struct GlobWalk<L> {
     /// The names of the folders in a folder, by project path (`""` the
     /// root), in any order.
@@ -1148,8 +1158,9 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
 /// budget; each folder it lists is a workspace input. A folder the last
 /// level matches is a member or nothing, and takes no place in the budget.
 /// It stops where it is, keeping the members it found, at a match or a
-/// compile the budget cannot hold whole, or once the load has taken
-/// [`GLOB_STEP_BUDGET`] steps, after which it lists no folder.
+/// compile the budget cannot hold whole, after which no walk of the load
+/// lists a folder, or once the load has taken [`GLOB_STEP_BUDGET`] steps,
+/// after which none lists one either.
 fn expand_in<L: FnMut(&str) -> Vec<String>>(
     walk: &mut GlobWalk<L>,
     normalized: &str,
