@@ -4230,4 +4230,37 @@ mod tests {
         assert!(reads <= 2 + 1, "{reads} ohpm manifests read");
         assert!(read.truncated, "the load says it stopped");
     }
+
+    /// Names on one ohpm member folder take one probe of it, as its entry is
+    /// read once a load for the folder: 12,000 `file:` dependencies on
+    /// `core` would otherwise probe its manifest 12,000 times at 18 steps,
+    /// more than the budget holds, though the file is read once. Every name
+    /// resolves to the folder's entry, and the load does not stop.
+    #[test]
+    fn ohpm_names_on_one_folder_take_one_probe_of_it() {
+        let root = temp_dir("ohpm-one-probe");
+        let dependencies: Vec<String> = (0..12_000)
+            .map(|index| format!("\"d{index}\": \"file:./core\""))
+            .collect();
+        write(
+            &root,
+            "oh-package.json5",
+            &format!("{{ \"dependencies\": {{ {} }} }}", dependencies.join(", ")),
+        );
+        write(
+            &root,
+            "core/oh-package.json5",
+            "{ \"name\": \"core\", \"main\": \"Index.ets\" }",
+        );
+        let read = read_workspace(&root.to_string_lossy());
+        std::fs::remove_dir_all(&root).ok();
+        let ws = read.packages.expect("the ohpm members");
+        assert_eq!(ws.by_name.len(), 12_000);
+        assert_eq!(ws.entry_by_name.len(), 12_000, "names with an entry");
+        assert_eq!(
+            resolve_workspace_import("d11999", &ws),
+            Some("core/Index.ets".to_string())
+        );
+        assert!(!read.truncated, "one probe of `core` takes 18 steps");
+    }
 }
