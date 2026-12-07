@@ -1625,6 +1625,16 @@ leaves the bound slot as the only one. An index that then loses that slot has
 none left: `status` reports it as `missing`, reads and `sync` refuse it, and
 each names `codegraph init`, which rebuilds the index.
 
+## `codegraph status` — paths that are not UTF-8
+
+`status --json` gives each path it reports (`projectPath`, `indexPath`,
+`dbPath`, `legacyIndexPaths`, `daemonPidPath`, `daemonSocketPath` and
+`daemonLogPath`) as a JSON string. A path that is not valid Unicode, such as a
+Linux folder name holding a byte that is not UTF-8, is given lossily: each
+such byte reads as U+FFFD (`�`), as in the text output. Such a string does
+not name the folder, so it cannot be used to open the project again. A UTF-8
+path is given as it is.
+
 ---
 
 ## Daemon, watch & environment variables
@@ -2522,6 +2532,54 @@ process holds the index lock:
 
 An index left `building` without its permanent lock cannot be checked this
 way: `init` refuses it with a message that says to run `codegraph status`.
+
+### Read commands and `status` while another process writes the index
+
+A rebuild (`init`, `index`, or a `sync` that rebuilds) and an incremental sync
+(`codegraph sync`, a watcher's or a daemon's sync, a catch-up) hold the index
+lock exclusively while they write. The index state is `building` during a
+rebuild and stays `current` during an incremental sync. Nothing reads the
+index while a writer holds the lock:
+
+- A read command (`search`, `callers`, `explore`, `node`, `context` and the
+  others that read the index) checks a `building` index as `init` does. If
+  another process holds the lock and the index is still `building` after
+  100 ms, the command exits 1 at once with
+  `another process is rebuilding the CodeGraph index in <project>; wait for it to finish or try again later`.
+  A `building` index that no process holds is an
+  [interrupted build](#an-index-whose-last-build-did-not-finish), and the read
+  says so.
+- Otherwise a read command tries the lock for 100 ms. If another process holds
+  it, the command prints one line on stderr that names the writer by the index
+  state, `syncing` for `current` and `rebuilding` for `building`:
+  `Another process is syncing the CodeGraph index in <project>; waiting up to 30 s for it to finish`.
+  It then waits until 30 s have passed since it first tried, and answers once
+  the lock is free. Stdout is unchanged, so `--json` output is still JSON
+  alone. If the lock is still held after 30 s, the error says
+  `another process is still syncing the CodeGraph index in <project> after 30 s; try again once it finishes`,
+  followed by the lock timeout. When the state is neither `current` nor
+  `building`, the command prints no line and fails with the lock timeout
+  alone.
+- `status` tries the lock for 100 ms. If another process holds it, `status`
+  reads only the state slots and reports no statistics. The text output prints
+  `State:   syncing` for a `current` index and `State:   rebuilding` otherwise.
+  `status --json` reports `initialized: false`, `rebuilding: true`,
+  `extractionStatus: null` and `extractionStatusDetail: "rebuilding"`, as it
+  always has while the index is busy, and adds `writer`: `"rebuild"` for a
+  `building` index, `"sync"` for a `current` one and `null` for any other
+  state. `rebuilding` means that some process holds the lock, whichever it is.
+  `writer` appears only while the lock is held.
+- The prompt hook injects nothing while the lock is held
+  ([`--prompt-hook` detail](#--prompt-hook-detail)).
+
+A rebuild that has not yet published `building` holds the lock while the
+state is still `current`, so for that moment it reads as a sync.
+
+The 100 ms bound covers only the wait for another holder. However long
+opening the lock file takes, as on a slow network disk, the command tries the
+lock once, so a free lock is never taken for another process: a read names no
+writer, an interrupted build keeps its `codegraph index --force` hint, and
+`status` reports the index as it is.
 
 ### After `uninit --force`
 

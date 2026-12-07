@@ -323,6 +323,34 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-07 — the read commands' half of `475e56b2` (#2936) and `01873666` PORTED: read commands and `status` name the process writing the index
+
+The v1.6.4 audit recorded `475e56b2` (row 75) and `01873666` (row 67) as
+`PARTIAL`, in [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). The
+prompt hook's half of `475e56b2` was ported in the next entry down; this
+change ports the read commands' half and `01873666`. The audit rows stay as
+recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `475e56b2` read commands | **PORT** (for any process writing the index, an incremental sync included; the reader waits or refuses instead of reading a graph being built, KEEP-RUST) | the read commands' stderr line `An index rebuild ("codegraph index") is running in another process` while a live process holds `rebuild.pid` (`src/bin/codegraph.ts`; `__tests__/read-commands-during-rebuild.test.ts`) | `resolve_required_project` asks `probe_building_index` and refuses a running rebuild with `AnotherProcessRebuilding`; `open_for_read_command`, which `open_store` and `open_engine` (explore, node, context) use, tries the lease for `STATUS_LEASE_TIMEOUT`, names the writer on stderr (`IndexWriter`, `read_wait_note`) and waits the rest of `READ_LEASE_TIMEOUT` (`crates/codegraph-cli/src/main.rs`) | exit status and stderr only; no graph or schema change ([`cli.md`](../cli.md#read-commands-and-status-while-another-process-writes-the-index)) | `crates/codegraph-cli/tests/c_late_cli/reads_during_writes.rs` (`a_read_command_says_at_once_that_another_process_is_rebuilding_the_index`, `a_read_command_says_that_it_waits_for_another_processs_sync_then_answers`); `read_wait_tests` in the `codegraph` binary |
+| `01873666` status during a rebuild | **PORT** (was `PARTIAL`; statistics are not read under a writer, KEEP-RUST) | `codegraph status` opens the index read-only and says a rebuild is running (`rebuildInProgress`), without the advice meant for an index at rest (`src/bin/codegraph.ts`; `__tests__/status-during-rebuild.test.ts`) | `cmd_status` reads the state slots once the 100 ms lease times out: `State: syncing` for `current`, `State: rebuilding` otherwise, and `writer` beside `rebuilding: true` (`IndexWriter`, `busy_status_fields`) | `status --json` adds `writer` while another process holds the lock; every other field keeps its value; no graph or schema change ([`cli.md`](../cli.md#read-commands-and-status-while-another-process-writes-the-index)) | `reads_during_writes.rs` (`status_names_the_sync_or_the_rebuild_that_holds_the_index`); `status_contract_tests::a_busy_status_keeps_rebuilding_true_and_names_the_writer` |
+
+Differences remain, recorded in
+[`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#reads-while-the-index-is-written). colby's
+readers answer from the graph a rebuild is writing and are not blocked by a
+sync; the port's readers read nothing while any process holds the index lock
+exclusively, so during a rebuild a read command exits 1 at once, during a sync
+it waits up to 30 s, and `status` reports `initialized: false` with no
+statistics where colby reports `initialized: true` and the counts so far.
+Rust's JSON key stays `rebuilding`, where colby's is `rebuildInProgress`.
+colby's read fallbacks for an index an older schema wrote remain N/A: the
+port's state gate refuses an older index instead of reading it.
+
+The same change makes `status --json` give a path that is not valid Unicode,
+such as a Linux folder name with a byte that is not UTF-8, lossily instead of
+ending in a panic. That fix is Rust-only and has no upstream counterpart.
+
 ### 2026-12-07 — `c1744e7e` (#2798) and the prompt hook's half of `475e56b2` (#2936) PORTED: the prompt hook reads past system reminders and stays out while the index is written
 
 The 2026-10-22 audit recorded `c1744e7e` (row 107) as `PORT`, in

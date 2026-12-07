@@ -2565,6 +2565,19 @@ fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> 
     Ok(())
 }
 
+/// A path as `status --json` gives it: the path itself when it is UTF-8, and
+/// otherwise its lossy reading, each byte that is not UTF-8 shown as U+FFFD,
+/// as the text output shows it. A JSON string cannot hold such a path, and
+/// serializing the `Path` itself fails.
+fn path_json(path: &Path) -> serde_json::Value {
+    serde_json::Value::String(path.to_string_lossy().into_owned())
+}
+
+/// [`path_json`] for each path of `paths`.
+fn paths_json(paths: &[PathBuf]) -> serde_json::Value {
+    paths.iter().map(|path| path_json(path)).collect()
+}
+
 fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
     let project = resolve_project_path_optional(&start);
@@ -2602,20 +2615,20 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "missing",
                     "extractionStatusDetail": detail,
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2642,20 +2655,20 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "current",
                     "extractionStatusDetail": error.to_string(),
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2685,21 +2698,21 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "current",
                     "extractionStatusDetail": error.to_string(),
                     "recoveryCommand": recovery,
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2738,21 +2751,21 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "current",
                     "extractionStatusDetail": error.to_string(),
                     "recoveryCommand": null,
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2789,32 +2802,37 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     if status_open.rebuilding {
+        // Another process holds the lease exclusively, so nothing of the
+        // index is read, only the state slots that name the writer.
+        let writer = IndexWriter::observe(&resolved);
         if json_output {
-            print_json(&json!({
-                // The exclusive owner may be between lifecycle publications.
-                // DB presence alone cannot corroborate a readable Current index.
-                "initialized": false,
+            let mut status = json!({
                 "version": VERSION,
-                "projectPath": project,
-                "indexPath": index_root,
-                "lastIndexed": null,
-                "rebuilding": true,
-                "dbPath": db,
+                "projectPath": path_json(&project),
+                "indexPath": path_json(&index_root),
+                "dbPath": path_json(&db),
                 "dbExists": db_exists,
-                "extractionStatus": null,
-                "extractionStatusDetail": "rebuilding",
                 "legacyIndexPresent": legacy_index_present,
-                "legacyIndexPaths": legacy_index_paths,
+                "legacyIndexPaths": paths_json(&legacy_index_paths),
                 "daemonRunning": daemon_running,
-                "daemonPidPath": daemon_pid_path,
-                "daemonSocketPath": daemon_socket_path,
-                "daemonLogPath": daemon_log_path,
-            }))?;
+                "daemonPidPath": path_json(&daemon_pid_path),
+                "daemonSocketPath": path_json(&daemon_socket_path),
+                "daemonLogPath": path_json(&daemon_log_path),
+            });
+            if let (Some(status), serde_json::Value::Object(busy)) =
+                (status.as_object_mut(), busy_status_fields(writer))
+            {
+                status.extend(busy);
+            }
+            print_json(&status)?;
         } else {
             println!("\nCodeGraph Status\n");
             println!("Project: {}", project.display());
             println!("DB Path: {}", db.display());
-            println!("State:   rebuilding");
+            println!(
+                "State:   {}",
+                writer.map_or("rebuilding", IndexWriter::doing)
+            );
         }
         return Ok(());
     }
@@ -2836,19 +2854,19 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             let mut status = json!({
                 "initialized": false,
                 "version": VERSION,
-                "projectPath": project,
-                "indexPath": index_root,
+                "projectPath": path_json(&project),
+                "indexPath": path_json(&index_root),
                 "lastIndexed": null,
-                "dbPath": db,
+                "dbPath": path_json(&db),
                 "dbExists": db_exists,
                 "extractionStatus": extraction_status_name(&extraction_status),
                 "extractionStatusDetail": extraction_status_detail,
                 "legacyIndexPresent": legacy_index_present,
-                "legacyIndexPaths": legacy_index_paths,
+                "legacyIndexPaths": paths_json(&legacy_index_paths),
                 "daemonRunning": daemon_running,
-                "daemonPidPath": daemon_pid_path,
-                "daemonSocketPath": daemon_socket_path,
-                "daemonLogPath": daemon_log_path,
+                "daemonPidPath": path_json(&daemon_pid_path),
+                "daemonSocketPath": path_json(&daemon_socket_path),
+                "daemonLogPath": path_json(&daemon_log_path),
             });
             if matches!(&extraction_status, ExtractionStatus::Building { .. }) {
                 status["recoveryCommand"] = json!(if uninit_tombstone_present(&resolved) {
@@ -2981,8 +2999,8 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         let mut status = json!({
             "initialized": true,
             "version": VERSION,
-            "projectPath": project,
-            "indexPath": index_root,
+            "projectPath": path_json(&project),
+            "indexPath": path_json(&index_root),
             "lastIndexed": last_indexed.map(iso_like_millis),
             "fileCount": counts.file_count,
             "nodeCount": counts.node_count,
@@ -3002,16 +3020,16 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             },
             "worktreeMismatch": null,
             "index": index_obj,
-                "dbPath": db,
+                "dbPath": path_json(&db),
                 "dbExists": db_exists,
                 "extractionStatus": extraction_status_name(&extraction_status),
                 "extractionStatusDetail": extraction_status.to_string(),
                 "legacyIndexPresent": legacy_index_present,
-                "legacyIndexPaths": legacy_index_paths,
+                "legacyIndexPaths": paths_json(&legacy_index_paths),
                 "daemonRunning": daemon_running,
-            "daemonPidPath": daemon_pid_path,
-            "daemonSocketPath": daemon_socket_path,
-            "daemonLogPath": daemon_log_path,
+            "daemonPidPath": path_json(&daemon_pid_path),
+            "daemonSocketPath": path_json(&daemon_socket_path),
+            "daemonLogPath": path_json(&daemon_log_path),
         });
         if wal_size > 0 {
             status["walSizeBytes"] = json!(wal_size);
@@ -3268,9 +3286,13 @@ mod status_contract_tests {
     //! `status --json` names each `extractionStatus` for the scripts and agents
     //! that match on it: a new state adds a name and renames none, and each
     //! detail keeps its text.
-    use super::{extraction_status_name, status_extraction_detail};
+    use super::{
+        IndexWriter, busy_status_fields, extraction_status_name, path_json, paths_json,
+        status_extraction_detail,
+    };
     use codegraph_store::{CorruptReason, ExtractionStatus, ReplacedReason};
-    use std::path::Path;
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
 
     const REPLACED_REASONS: [ReplacedReason; 3] = [
         ReplacedReason::BindingMissing,
@@ -3347,6 +3369,75 @@ mod status_contract_tests {
         ] {
             assert_eq!(status_extraction_detail(&status, false, project), detail);
         }
+    }
+
+    /// While another process holds the lease, `rebuilding` stays `true`
+    /// whichever process it is, the other fields keep the values they had
+    /// before `writer` was added, and `writer` names a rebuild for
+    /// `building`, a sync for `current`, and nothing for any other state.
+    #[test]
+    fn a_busy_status_keeps_rebuilding_true_and_names_the_writer() {
+        let mut cases = vec![
+            (ExtractionStatus::Building { built: 24 }, json!("rebuild")),
+            (ExtractionStatus::Current, json!("sync")),
+            (ExtractionStatus::Uninitialized, Value::Null),
+            (ExtractionStatus::Missing, Value::Null),
+            (ExtractionStatus::Outdated { built: 23 }, Value::Null),
+            (ExtractionStatus::Future { built: 25 }, Value::Null),
+            (corrupt(), Value::Null),
+        ];
+        cases.extend(
+            REPLACED_REASONS.map(|reason| (ExtractionStatus::Replaced { reason }, Value::Null)),
+        );
+        for (status, writer) in cases {
+            assert_eq!(
+                busy_status_fields(IndexWriter::of(&status)),
+                json!({
+                    "initialized": false,
+                    "lastIndexed": null,
+                    "rebuilding": true,
+                    "writer": writer,
+                    "extractionStatus": null,
+                    "extractionStatusDetail": "rebuilding",
+                }),
+                "{status}"
+            );
+        }
+        assert_eq!(IndexWriter::Rebuild.doing(), "rebuilding");
+        assert_eq!(IndexWriter::Sync.doing(), "syncing");
+    }
+
+    /// A UTF-8 path is given as serializing the path itself gives it, so the
+    /// JSON of a UTF-8 project is what it was.
+    #[test]
+    fn a_utf8_path_reads_as_the_path_itself_serializes() {
+        let paths = [
+            PathBuf::from("/work/app"),
+            PathBuf::from("/work/app/.codegraph/codegraph.db"),
+            PathBuf::from("/work/café/日本"),
+            PathBuf::from("C:\\work\\app"),
+            PathBuf::from(""),
+        ];
+        for path in &paths {
+            assert_eq!(
+                path_json(path),
+                serde_json::to_value(path).unwrap(),
+                "{path:?}"
+            );
+        }
+        assert_eq!(paths_json(&paths), serde_json::to_value(paths).unwrap());
+        assert_eq!(paths_json(&[]), json!([]));
+    }
+
+    /// A path that is not UTF-8 reads lossily, each such byte as U+FFFD,
+    /// where serializing the path itself fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_reads_lossily() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/work/app\xFF"));
+        assert!(serde_json::to_value(path).is_err());
+        assert_eq!(path_json(path), json!("/work/app\u{FFFD}"));
     }
 }
 
@@ -7167,7 +7258,7 @@ fn cmd_explore(
     json_output: bool,
 ) -> Result<()> {
     let project = resolve_required_project(path)?;
-    let engine = codegraph_mcp::CodeGraphEngine::open(&project)?;
+    let engine = open_engine(&project)?;
     let mut args = json!({ "query": query });
     if let Some(max_files) = max_files {
         args["maxFiles"] = json!(max_files);
@@ -7185,7 +7276,7 @@ fn cmd_node(
     strict: bool,
 ) -> Result<()> {
     let project = resolve_required_project(path)?;
-    let engine = codegraph_mcp::CodeGraphEngine::open(&project)?;
+    let engine = open_engine(&project)?;
     // #1314: `-f/--file` PINS an overloaded symbol to one file and must still
     // carry `includeCode`, exactly like the bare-symbol branch below — the
     // pinned definition's source body is the whole point of the pin.
@@ -7229,7 +7320,7 @@ fn cmd_context(
             parse_max_nodes(raw).ok_or_else(|| anyhow!("{}", max_nodes_message(raw)))?;
     }
     let project = resolve_required_project(path)?;
-    let built = codegraph_mcp::CodeGraphEngine::open(&project)
+    let built = open_engine(&project)
         .and_then(|engine| engine.build_context(&task.join(" "), &options))
         .context("Context build failed")?;
     for notice in &built.notices {
@@ -9958,12 +10049,150 @@ fn lookup_symbol_not_found_message(symbol: &str) -> String {
 
 fn open_store(project: &Path) -> Result<Store> {
     let paths = index_paths(project)?;
-    Store::open_for_read(
-        &paths,
-        std::time::Instant::now() + READ_LEASE_TIMEOUT,
-        || false,
+    open_for_read_command(project, |deadline| {
+        Store::open_for_read(&paths, deadline, || false).map_err(Into::into)
+    })
+}
+
+/// [`codegraph_mcp::CodeGraphEngine::open`] for a read command, with the wait
+/// [`open_for_read_command`] gives it.
+fn open_engine(project: &Path) -> Result<codegraph_mcp::CodeGraphEngine> {
+    open_for_read_command(project, |deadline| {
+        codegraph_mcp::CodeGraphEngine::open_within(
+            project,
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        )
+    })
+}
+
+/// Open `project`'s index for a read command with `open`, which waits for the
+/// index's shared lease until the deadline it is given. A process writing the
+/// index, a rebuild or an incremental sync, holds that lease exclusively. Once
+/// the read has waited as long as `status` does ([`STATUS_LEASE_TIMEOUT`]) it
+/// says on stderr which process it waits for, as the state slots name it
+/// ([`IndexWriter`]), and waits for the rest of [`READ_LEASE_TIMEOUT`]; past
+/// that its error names the process too. Stdout is left to the command, so
+/// `--json` output stays JSON alone.
+fn open_for_read_command<T>(
+    project: &Path,
+    open: impl Fn(std::time::Instant) -> Result<T>,
+) -> Result<T> {
+    let started = std::time::Instant::now();
+    match open(started + STATUS_LEASE_TIMEOUT) {
+        Err(error) if is_lease_timeout(&error) => {}
+        opened => return opened,
+    }
+    let paths = index_paths(project)?;
+    if let Some(writer) = IndexWriter::observe(&paths) {
+        eprintln!("{}", read_wait_note(writer, project));
+    }
+    open(started + READ_LEASE_TIMEOUT).map_err(|error| {
+        if is_lease_timeout(&error) {
+            read_wait_error(error, IndexWriter::observe(&paths), project)
+        } else {
+            error
+        }
+    })
+}
+
+/// The stderr line of a read command that waits for `writer`.
+fn read_wait_note(writer: IndexWriter, project: &Path) -> String {
+    format!(
+        "Another process is {} the CodeGraph index in {}; waiting up to {} s for it to finish",
+        writer.doing(),
+        project.display(),
+        READ_LEASE_TIMEOUT.as_secs()
     )
-    .map_err(Into::into)
+}
+
+/// The lease timeout `error` of a read command that waited the whole
+/// [`READ_LEASE_TIMEOUT`], naming the process it waited for when the state
+/// slots name one.
+fn read_wait_error(
+    error: anyhow::Error,
+    writer: Option<IndexWriter>,
+    project: &Path,
+) -> anyhow::Error {
+    match writer {
+        Some(writer) => error.context(format!(
+            "another process is still {} the CodeGraph index in {} after {} s; try again once it \
+             finishes",
+            writer.doing(),
+            project.display(),
+            READ_LEASE_TIMEOUT.as_secs()
+        )),
+        None => error,
+    }
+}
+
+/// Whether `error` is the timeout of a wait for the index lease.
+fn is_lease_timeout(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<codegraph_store::StoreError>(),
+        Some(codegraph_store::StoreError::Lease(
+            codegraph_store::IndexLeaseError::TimedOut { .. }
+        ))
+    )
+}
+
+/// The kind of process that holds an index's lease exclusively, as the state
+/// slots name it when they are read without the lease: a rebuild publishes
+/// `building`, and an incremental sync leaves the state `current`, as does a
+/// rebuild that has not published `building` yet. Any other state names no
+/// writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexWriter {
+    Rebuild,
+    Sync,
+}
+
+impl IndexWriter {
+    fn of(status: &ExtractionStatus) -> Option<Self> {
+        match status {
+            ExtractionStatus::Building { .. } => Some(Self::Rebuild),
+            ExtractionStatus::Current => Some(Self::Sync),
+            _ => None,
+        }
+    }
+
+    /// The writer the state slots name now. Only a reader that could not get
+    /// the lease asks, and it reads nothing else.
+    fn observe(paths: &codegraph_core::IndexPaths) -> Option<Self> {
+        Self::of(&Store::extraction_status(paths))
+    }
+
+    /// `writer` in `status --json`.
+    fn json_name(self) -> &'static str {
+        match self {
+            Self::Rebuild => "rebuild",
+            Self::Sync => "sync",
+        }
+    }
+
+    /// What the writer is doing to the index, as `status` prints its state.
+    fn doing(self) -> &'static str {
+        match self {
+            Self::Rebuild => "rebuilding",
+            Self::Sync => "syncing",
+        }
+    }
+}
+
+/// The fields of `status --json` while another process holds the index's
+/// lease exclusively. `rebuilding` says the index is busy, whichever process
+/// holds it, as it always has; `writer` names the process when the state
+/// slots say which ([`IndexWriter`]), and is `null` otherwise.
+fn busy_status_fields(writer: Option<IndexWriter>) -> serde_json::Value {
+    json!({
+        // The exclusive owner may be between lifecycle publications.
+        // DB presence alone cannot corroborate a readable Current index.
+        "initialized": false,
+        "lastIndexed": null,
+        "rebuilding": true,
+        "writer": writer.map(IndexWriter::json_name),
+        "extractionStatus": null,
+        "extractionStatusDetail": "rebuilding",
+    })
 }
 
 /// Whether `project` has a current-namespace index DB. An unsafe/aliased
@@ -10013,7 +10242,8 @@ fn init_observes_readable_current(
 
 /// Another process is rebuilding the index of `project` now: it holds the
 /// lease and the index state is `building` ([`BuildingProbe::Running`]). An
-/// explicit init exits 1 with it; an automatic one steps aside.
+/// explicit init and a read command exit 1 with it; an automatic init steps
+/// aside.
 #[derive(Debug)]
 struct AnotherProcessRebuilding {
     project: PathBuf,
@@ -10202,6 +10432,76 @@ mod building_probe_tests {
     }
 }
 
+#[cfg(test)]
+mod read_wait_tests {
+    //! What a read command says while another process holds the index lease.
+    use super::{IndexWriter, is_lease_timeout, read_wait_error, read_wait_note};
+    use codegraph_store::{IndexLeaseError, StoreError};
+    use std::path::{Path, PathBuf};
+
+    fn lease_timeout() -> anyhow::Error {
+        StoreError::Lease(IndexLeaseError::TimedOut {
+            path: PathBuf::from("/work/app/.codegraph/index.lock"),
+        })
+        .into()
+    }
+
+    #[test]
+    fn the_note_names_the_writer_the_project_and_the_wait() {
+        let project = Path::new("/work/app");
+        assert_eq!(
+            read_wait_note(IndexWriter::Sync, project),
+            "Another process is syncing the CodeGraph index in /work/app; waiting up to 30 s for \
+             it to finish"
+        );
+        assert_eq!(
+            read_wait_note(IndexWriter::Rebuild, project),
+            "Another process is rebuilding the CodeGraph index in /work/app; waiting up to 30 s \
+             for it to finish"
+        );
+    }
+
+    #[test]
+    fn the_final_timeout_names_the_writer_and_keeps_the_lease_error() {
+        let project = Path::new("/work/app");
+        for (writer, doing) in [
+            (IndexWriter::Sync, "syncing"),
+            (IndexWriter::Rebuild, "rebuilding"),
+        ] {
+            let error = read_wait_error(lease_timeout(), Some(writer), project);
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "another process is still {doing} the CodeGraph index in /work/app after 30 s; \
+                     try again once it finishes: timed out acquiring permanent index lock \
+                     /work/app/.codegraph/index.lock"
+                )
+            );
+            assert!(is_lease_timeout(&error), "{error:#}");
+        }
+        // A state that names no writer keeps the lease error as it was.
+        let error = read_wait_error(lease_timeout(), None, project);
+        assert_eq!(
+            format!("{error:#}"),
+            "timed out acquiring permanent index lock /work/app/.codegraph/index.lock"
+        );
+    }
+
+    #[test]
+    fn only_a_lease_timeout_is_waited_out() {
+        assert!(is_lease_timeout(&lease_timeout()));
+        assert!(is_lease_timeout(&lease_timeout().context("opening")));
+        let cancelled: anyhow::Error = StoreError::Lease(IndexLeaseError::Cancelled {
+            path: PathBuf::from("/work/app/.codegraph/index.lock"),
+        })
+        .into();
+        assert!(!is_lease_timeout(&cancelled));
+        assert!(!is_lease_timeout(&anyhow::anyhow!(
+            "timed out acquiring permanent index lock /work/app/.codegraph/index.lock"
+        )));
+    }
+}
+
 /// Discovery predicate for the destructive `index` command. A durable state
 /// slot keeps an interrupted Building namespace discoverable even if the DB was
 /// already deleted. A raw DB remains discoverable only so the under-lease Store
@@ -10239,13 +10539,29 @@ fn uninit_tombstone_present(paths: &codegraph_core::IndexPaths) -> bool {
 /// Resolve a readable project and report lifecycle-specific recovery without
 /// authorizing mutation. Only an all-present-slot OwnerMismatch or a Missing
 /// existing root with no permanent lock names explicit init; mixed or other
-/// corruption continues to require manual recovery.
+/// corruption continues to require manual recovery. A `building` index that
+/// another process is rebuilding now is refused at once with
+/// [`AnotherProcessRebuilding`], never called interrupted.
 fn resolve_required_project(path: Option<PathBuf>) -> Result<PathBuf> {
     let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
     index_paths(&start)?;
     let project = resolve_project_path_optional(&start);
     let paths = index_paths(&project)?;
-    match Store::extraction_status(&paths) {
+    let mut status = Store::extraction_status(&paths);
+    // A `building` index is either being rebuilt by another process now, which
+    // a read would only wait 30 s for and then fail, or what a build that did
+    // not finish left behind. Only the second is an interrupted build.
+    if matches!(status, ExtractionStatus::Building { .. }) {
+        match probe_building_index(&paths) {
+            Ok(BuildingProbe::Running) => return Err(AnotherProcessRebuilding { project }.into()),
+            // The build ended, or the state moved on, between the two reads.
+            Ok(BuildingProbe::NotBuilding) => status = Store::extraction_status(&paths),
+            // A lease error other than the timeout, such as an index without
+            // its permanent lock, keeps the interrupted-build recovery.
+            Ok(BuildingProbe::Unfinished) | Err(_) => {}
+        }
+    }
+    match status {
         ExtractionStatus::Current if paths.current_db().is_file() => Ok(project),
         ExtractionStatus::Current => bail!(
             "CodeGraph index state is current in {}, but {} is missing; no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -rf -- \"{}\" && codegraph init \"{}\"`.",

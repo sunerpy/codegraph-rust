@@ -1360,9 +1360,21 @@ resolution moved into `resolved_refs` and the ones still in `unresolved_refs`),
 only at the sites it refreshes unless the file goes whole, and otherwise, and
 always for `project.godot`, whose extraction reads other files, an in-memory
 extraction, run in parallel across the dependents. Every dependent's new
-resolution state is then written in one transaction. Each mutation acquires the
-store's short-lived `index.lock` writer authority; readers use corroborated state
-and shared leases. A separate persistent `writer.pid` file carries an OS kernel
+resolution state is then written in one transaction. Each mutation holds the
+store's `index.lock` writer authority, an exclusive lease, for as long as it
+writes: briefly for a sync of a few files, and up to minutes for a sync of a
+whole project or a rebuild. Readers use corroborated state and shared leases,
+and a read command or `status` that cannot get its lease within 100 ms names
+the writer from the state slots, a rebuild for `building` and a sync for
+`current`
+([CLI reference](cli.md#read-commands-and-status-while-another-process-writes-the-index)).
+A lease's deadline bounds only the wait for another holder: every acquisition
+checks and opens `index.lock`, then tries its kernel lock at least once, and
+times out only when a try found the lock held and the deadline had passed. A
+lock file that is slow to open, as on a slow network disk,
+therefore never reads as another process writing the index, and a deadline
+that passed before the call still gets its one try.
+A separate persistent `writer.pid` file carries an OS kernel
 exclusive lock for the lifetime of the ONE process allowed to run watcher/catch-up
 services for that project. Its JSON (`pid`, mode, start time) is diagnostic only;
 the kernel lock is authority and is released automatically on process exit.

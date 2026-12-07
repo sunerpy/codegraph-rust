@@ -437,12 +437,32 @@ fn an_already_expired_deadline_is_nonmutating_even_when_the_lock_is_free() {
     let paths = project.paths();
     stage_existing_lock(&paths, LOCK_BYTES);
 
-    let expired = Instant::now()
-        .checked_sub(Duration::from_millis(1))
-        .expect("expired deadline is representable");
-    let err = IndexLease::acquire_exclusive_existing(&paths, expired, || false)
-        .expect_err("an expired deadline cannot acquire a free lock");
-    assert!(matches!(err, IndexLeaseError::TimedOut { .. }));
+    // An expired deadline still gets one attempt: the lease times out only
+    // once it saw another holder, so a free lock is acquired and a held one
+    // times out, and neither changes the lock's bytes.
+    let expired = || {
+        Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("expired deadline is representable")
+    };
+    let shared = IndexLease::acquire_shared_existing(&paths, expired(), || false)
+        .expect("an expired deadline still tries a free lock once");
+    assert!(shared.is_shared());
+    drop(shared);
+    let exclusive = IndexLease::acquire_exclusive_existing(&paths, expired(), || false)
+        .expect("an expired deadline still tries a free lock once");
+    assert!(exclusive.is_exclusive());
+    assert_lock_bytes_preserved(&paths, LOCK_BYTES);
+
+    for err in [
+        IndexLease::acquire_shared_existing(&paths, expired(), || false)
+            .expect_err("an expired deadline does not wait for a held lock"),
+        IndexLease::acquire_exclusive_existing(&paths, expired(), || false)
+            .expect_err("an expired deadline does not wait for a held lock"),
+    ] {
+        assert!(matches!(err, IndexLeaseError::TimedOut { .. }), "{err}");
+    }
+    drop(exclusive);
     assert_eq!(lock_bytes(&paths), LOCK_BYTES);
 }
 
