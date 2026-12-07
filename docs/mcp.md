@@ -1304,10 +1304,20 @@ It is silent the same way when the folder it starts from (the payload's `cwd`,
 else `--path`, else the process cwd), or the index it finds above that folder,
 is a [sensitive folder](#sensitive-folders); it does not look above such a
 folder.
-Host-generated task completions and subagent hand-backs are also discarded
-before classification when the whole prompt is a `<task-notification>` or an
-`<agent-message …>` envelope; the same text inside a real user discussion does
-not match that anchored gate.
+The `<system-reminder>` blocks Claude Code's desktop app puts in front of the
+prompt, host status such as which local sessions are linked, are removed before
+classification, so only what the user typed is gated and explored: a reply such
+as `yes` behind them injects nothing, and a question behind them gets what it
+gets alone. A `<system-reminder>` mentioned without a closing tag stays.
+Host-generated task completions, subagent hand-backs and messages from other
+local sessions are also discarded before classification when the whole prompt,
+past the reminders, is a `<task-notification>`, an `<agent-message …>` or a
+`<cross-session-message …>` envelope; the same text inside a real user
+discussion does not match that anchored gate. While another process writes the
+index (a rebuild, or an incremental sync), the hook injects nothing: it stops
+waiting for the index lock after 100 ms, as `status` does, instead of holding
+the prompt for the 30 seconds a read command waits
+([`--prompt-hook` detail](cli.md#--prompt-hook-detail)).
 
 ---
 

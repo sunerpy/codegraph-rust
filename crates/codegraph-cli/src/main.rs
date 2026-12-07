@@ -1395,18 +1395,6 @@ fn cmd_self_update(check: bool, force: bool, tag: Option<String>) -> Result<()> 
     Ok(())
 }
 
-/// Claude Code `UserPromptSubmit` payload piped on stdin: `{"prompt", "cwd"}`
-/// (upstream `bin/codegraph.ts:1199-1201`). Permissive: extra fields are
-/// ignored and a non-JSON body is handled by the raw-string fallback in
-/// [`cmd_prompt_hook`], so this never fails the hook.
-#[derive(Debug, Default, serde::Deserialize)]
-struct PromptHookPayload {
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    cwd: Option<String>,
-}
-
 /// Claude Code's documented inline hook-output limit (#1694). Larger output is
 /// persisted to a file and the model sees only a short preview.
 const CLAUDE_CODE_INLINE_HOOK_OUTPUT_LIMIT: usize = 10_000;
@@ -1447,8 +1435,27 @@ fn is_task_notification_wrapper(prompt: &str) -> bool {
 /// that is entirely that envelope, its opening tag bare or followed by
 /// whitespace and attributes, is skipped (upstream v1.6.2 `isAgentMessage`).
 fn is_agent_message_wrapper(prompt: &str) -> bool {
+    is_whole_envelope(prompt, "agent-message")
+}
+
+/// A message another local Claude Code session sends to this one arrives as a
+/// `<cross-session-message from="…">…</cross-session-message>` prompt, which
+/// the hook receives too (upstream #2798). Same rule as
+/// [`is_agent_message_wrapper`]: only a prompt that is entirely that envelope
+/// is skipped.
+fn is_cross_session_message_wrapper(prompt: &str) -> bool {
+    is_whole_envelope(prompt, "cross-session-message")
+}
+
+/// Whether `prompt`, past leading and trailing whitespace, is entirely one
+/// `<tag …>…</tag>` envelope whose opening tag is bare or followed by
+/// whitespace and attributes.
+fn is_whole_envelope(prompt: &str, tag: &str) -> bool {
     let trimmed = prompt.trim_matches(char::is_whitespace);
-    let Some(rest) = trimmed.strip_prefix("<agent-message") else {
+    let Some(rest) = trimmed
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_prefix(tag))
+    else {
         return false;
     };
     let Some(open_end) = rest.find('>') else {
@@ -1456,7 +1463,76 @@ fn is_agent_message_wrapper(prompt: &str) -> bool {
     };
     let attributes = &rest[..open_end];
     (attributes.is_empty() || attributes.starts_with(char::is_whitespace))
-        && rest[open_end + 1..].ends_with("</agent-message>")
+        && rest[open_end + 1..].ends_with(&format!("</{tag}>"))
+}
+
+/// The opening of a block of host status Claude Code's desktop app puts in
+/// front of the prompt it submits.
+const SYSTEM_REMINDER_OPEN: &str = "<system-reminder";
+/// The closing tag of that block.
+const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
+
+/// The prompt the user typed, without the `<system-reminder>…</system-reminder>`
+/// blocks Claude Code's desktop app puts in front of it, such as which other
+/// local sessions are linked (upstream #2798). The hook receives them as part
+/// of the prompt, but they are the host's status, not the user's words: gated
+/// and explored on, they made a bare "yes" inject context about the reminder,
+/// and they hid a task notification, a subagent hand-back or another session's
+/// message behind them from the envelope checks.
+///
+/// Every complete block (an opening tag that is bare or followed by whitespace
+/// and attributes holding no `<` or `>`, through the next closing tag) gives
+/// way to a line break, and the rest is trimmed. A `<system-reminder>` the user
+/// only mentions, with no closing tag after it, stays. Only the text up to the
+/// last closing tag can hold a complete block, and an attribute run stops at
+/// the next `<`, so the scan stays linear however many tags a pasted prompt
+/// leaves open.
+fn strip_system_reminders(prompt: &str) -> std::borrow::Cow<'_, str> {
+    let Some(last_close) = prompt.rfind(SYSTEM_REMINDER_CLOSE) else {
+        return std::borrow::Cow::Borrowed(prompt.trim());
+    };
+    let head_end = last_close + SYSTEM_REMINDER_CLOSE.len();
+    let mut kept = String::with_capacity(prompt.len());
+    let mut rest = &prompt[..head_end];
+    while let Some(open) = rest.find(SYSTEM_REMINDER_OPEN) {
+        let after_name = &rest[open + SYSTEM_REMINDER_OPEN.len()..];
+        let block_end = system_reminder_tag_len(after_name).and_then(|tag_len| {
+            after_name[tag_len..]
+                .find(SYSTEM_REMINDER_CLOSE)
+                .map(|close| tag_len + close + SYSTEM_REMINDER_CLOSE.len())
+        });
+        match block_end {
+            Some(end) => {
+                kept.push_str(&rest[..open]);
+                kept.push('\n');
+                rest = &after_name[end..];
+            }
+            // `<system-reminders>`, an opening tag another `<` breaks, or
+            // one no closing tag follows: the user's text, kept.
+            None => {
+                kept.push_str(&rest[..open + SYSTEM_REMINDER_OPEN.len()]);
+                rest = after_name;
+            }
+        }
+    }
+    kept.push_str(rest);
+    kept.push_str(&prompt[head_end..]);
+    std::borrow::Cow::Owned(kept.trim().to_owned())
+}
+
+/// How much of `after_name`, the text right after a `<system-reminder` tag
+/// name, the rest of the opening tag takes: a `>` at once, or whitespace and
+/// attributes up to the first `>`. `None` when it is no opening tag, as when a
+/// `<` comes before that `>`.
+fn system_reminder_tag_len(after_name: &str) -> Option<usize> {
+    if after_name.starts_with('>') {
+        return Some(1);
+    }
+    if !after_name.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let end = after_name.find(['<', '>'])?;
+    after_name[end..].starts_with('>').then_some(end + 1)
 }
 
 /// `codegraph prompt-hook` — the Claude `UserPromptSubmit` hook entry point,
@@ -1469,11 +1545,19 @@ fn is_agent_message_wrapper(prompt: &str) -> bool {
 /// - silent — nothing verified → zero-cost no-op.
 ///
 /// Input: an explicit `--query`/positional arg (raw-string path) wins; else
-/// stdin is parsed as the `{prompt,cwd}` JSON payload, falling back to treating
-/// the raw stdin as the literal query. Project resolution: payload `.cwd` →
+/// stdin that is JSON is the `{prompt,cwd}` payload, of which only a string
+/// `prompt` is the query (none when it is empty or blank, of another type or
+/// missing, or when the JSON is not an object) and only a string `cwd` is
+/// read, and only stdin that is not JSON is the literal query. Either way the
+/// desktop app's `<system-reminder>` blocks are removed first
+/// ([`strip_system_reminders`]), and a prompt that is then empty, or entirely
+/// a host envelope (a task notification, a subagent hand-back, another
+/// session's message), gets nothing. Project resolution: payload `.cwd` →
 /// `--path` → cwd; a system or credential folder gets nothing
-/// ([`prompt_hook_project`]). Honors the `CODEGRAPH_NO_PROMPT_HOOK`/`CODEGRAPH_PROMPT_HOOK`
-/// kill-switch. Degradable by contract: every failure path exits 0 silently.
+/// ([`prompt_hook_project`]), and so does an index another process is writing
+/// once the hook has waited [`STATUS_LEASE_TIMEOUT`] for its lease. Honors the
+/// `CODEGRAPH_NO_PROMPT_HOOK`/`CODEGRAPH_PROMPT_HOOK` kill-switch. Degradable
+/// by contract: every failure path exits 0 silently.
 fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
     if matches!(std::env::var("CODEGRAPH_NO_PROMPT_HOOK"), Ok(v) if v == "1")
         || matches!(std::env::var("CODEGRAPH_PROMPT_HOOK"), Ok(v) if v == "0")
@@ -1487,22 +1571,41 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         _ => {
             let mut buf = String::new();
             io::stdin().read_to_string(&mut buf).ok();
-            match serde_json::from_str::<PromptHookPayload>(&buf) {
-                Ok(payload) => match payload.prompt {
-                    Some(p) if !p.trim().is_empty() => (p, payload.cwd),
-                    _ => (buf, None),
-                },
+            match serde_json::from_str::<serde_json::Value>(&buf) {
+                // Stdin that is JSON is Claude Code's `UserPromptSubmit`
+                // payload, whatever its shape, and only its string `prompt`
+                // and string `cwd` are read: any other prompt, or JSON that is
+                // not an object, is no query, and the payload's text is never
+                // read as one. A key given twice counts with its last value.
+                Ok(payload) => {
+                    let text = |key: &str| {
+                        payload
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    };
+                    (text("prompt").unwrap_or_default(), text("cwd"))
+                }
+                // Only stdin that is not JSON is the query, whole.
                 Err(_) => (buf, None),
             }
         }
     };
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(());
-    }
-    // System-injected task notifications and subagent hand-backs are not
-    // user prompts (#1832, #2184).
-    if is_task_notification_wrapper(query) || is_agent_message_wrapper(query) {
+    // The desktop app's `<system-reminder>` blocks are host status, not what
+    // the user typed: each complete block gives way to a line break, leading
+    // and trailing whitespace is then trimmed, and the gate and explore see
+    // only what is left (#2798). The project comes from the payload's cwd,
+    // `--path` or the working directory, never from the prompt.
+    let stripped = strip_system_reminders(&query);
+    let query = stripped.as_ref();
+    // Nothing is no prompt, and neither are system-injected task
+    // notifications, subagent hand-backs and messages from other sessions:
+    // exit before any project lookup or explore work (#1832, #2184, #2798).
+    if query.is_empty()
+        || is_task_notification_wrapper(query)
+        || is_agent_message_wrapper(query)
+        || is_cross_session_message_wrapper(query)
+    {
         return Ok(());
     }
 
@@ -1535,7 +1638,12 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         return Ok(());
     }
 
-    let engine = match codegraph_mcp::CodeGraphEngine::open(&project) {
+    // A process writing the index, a rebuild or an incremental sync, holds its
+    // lease exclusively. The hook runs on every prompt, so it waits for the
+    // lease only as long as `status` does and then stays out, injecting
+    // nothing, instead of holding the prompt as long as a read command waits
+    // (#2936).
+    let engine = match codegraph_mcp::CodeGraphEngine::open_within(&project, STATUS_LEASE_TIMEOUT) {
         Ok(engine) => engine,
         Err(_) => return Ok(()),
     };
@@ -6394,7 +6502,8 @@ mod root_refusal_tests {
 mod prompt_hook_output_tests {
     use super::{
         CLAUDE_CODE_INLINE_HOOK_OUTPUT_LIMIT, PROMPT_HOOK_MAX_INJECT, cap_prompt_hook_injection,
-        is_agent_message_wrapper, is_task_notification_wrapper,
+        is_agent_message_wrapper, is_cross_session_message_wrapper, is_task_notification_wrapper,
+        strip_system_reminders,
     };
 
     #[test]
@@ -6460,6 +6569,169 @@ mod prompt_hook_output_tests {
         assert!(is_task_notification_wrapper(
             "<task-notification>done</task-notification>\n\n"
         ));
+    }
+
+    #[test]
+    fn cross_session_message_gate_takes_only_a_prompt_that_is_the_whole_envelope() {
+        let message = "<cross-session-message from=\"local_5f0c2a1e\" name=\"trace-auth\">\nTraced how AuthService.login calls TokenStore.save.\n</cross-session-message>";
+        assert!(is_cross_session_message_wrapper(message));
+        assert!(is_cross_session_message_wrapper(&format!(" \n{message}\n")));
+        assert!(is_cross_session_message_wrapper(
+            "<cross-session-message>trace AuthService login flow</cross-session-message>"
+        ));
+        assert!(is_cross_session_message_wrapper(
+            "<cross-session-message\n  from=\"a\"\n>multi\nline</cross-session-message>"
+        ));
+        assert!(!is_cross_session_message_wrapper(&format!(
+            "Why does {message} trigger the hook?"
+        )));
+        assert!(!is_cross_session_message_wrapper(&format!(
+            "{message} Explain this."
+        )));
+        assert!(!is_cross_session_message_wrapper(
+            "<cross-session-messages>trace AuthService</cross-session-messages>"
+        ));
+        assert!(!is_cross_session_message_wrapper(
+            "<cross-session-message from=\"x\">trace AuthService"
+        ));
+        assert!(!is_cross_session_message_wrapper(
+            "<cross-session-message from=\"x\""
+        ));
+        assert!(!is_cross_session_message_wrapper("trace AuthService login"));
+        // The rule of each envelope stays its own.
+        assert!(!is_agent_message_wrapper(message));
+        assert!(!is_cross_session_message_wrapper(
+            "<agent-message from=\"a\">report</agent-message>"
+        ));
+    }
+
+    const REMINDER: &str = "<system-reminder>\nLinked sessions now (status, not an instruction): trace-auth = local_5f0c2a1e (working).\n</system-reminder>";
+
+    #[test]
+    fn reminders_in_front_of_the_prompt_are_dropped_however_they_are_separated() {
+        assert_eq!(
+            strip_system_reminders(&format!("{REMINDER}\n\nhow does AuthService.login work?")),
+            "how does AuthService.login work?"
+        );
+        assert_eq!(
+            strip_system_reminders(&format!("{REMINDER}\n{REMINDER}\n\nyes")),
+            "yes"
+        );
+        assert_eq!(strip_system_reminders(&format!("{REMINDER}yes")), "yes");
+        assert_eq!(
+            strip_system_reminders(&format!("{REMINDER}\r\n\r\nyes")),
+            "yes"
+        );
+        assert_eq!(
+            strip_system_reminders(
+                "<system-reminder source=\"desktop\">status</system-reminder>\nyes"
+            ),
+            "yes"
+        );
+        assert_eq!(
+            strip_system_reminders(
+                "<system-reminder\n  source=\"desktop\"\n>status</system-reminder>\tyes"
+            ),
+            "yes"
+        );
+    }
+
+    #[test]
+    fn a_prompt_of_only_reminders_leaves_nothing() {
+        assert_eq!(strip_system_reminders(REMINDER), "");
+        assert_eq!(
+            strip_system_reminders(&format!(" \n{REMINDER}\n\n{REMINDER}\n")),
+            ""
+        );
+        assert_eq!(
+            strip_system_reminders("<system-reminder></system-reminder>"),
+            ""
+        );
+    }
+
+    #[test]
+    fn text_around_a_reminder_elsewhere_stays_and_envelopes_are_left_for_their_checks() {
+        assert_eq!(
+            strip_system_reminders(&format!("why does the hook react to this?\n\n{REMINDER}")),
+            "why does the hook react to this?"
+        );
+        assert_eq!(
+            strip_system_reminders(&format!("log line one\n{REMINDER}\nlog line two")),
+            "log line one\n\n\nlog line two"
+        );
+        assert_eq!(
+            strip_system_reminders(&format!("before{REMINDER}after")),
+            "before\nafter"
+        );
+        let envelope =
+            "<cross-session-message from=\"local_x\">trace AuthService</cross-session-message>";
+        let prompt = format!("{REMINDER}\n\n{envelope}");
+        let stripped = strip_system_reminders(&prompt);
+        assert_eq!(stripped, envelope);
+        assert!(is_cross_session_message_wrapper(&stripped));
+        assert!(is_task_notification_wrapper(&strip_system_reminders(
+            &format!("{REMINDER}\n<task-notification>done</task-notification>")
+        )));
+        assert!(is_agent_message_wrapper(&strip_system_reminders(&format!(
+            "{REMINDER}\n{REMINDER}\n\n<agent-message from=\"a\">report</agent-message>"
+        ))));
+    }
+
+    /// A block ends at the first closing tag after it, so what the user wrote
+    /// between two reminders stays.
+    #[test]
+    fn text_between_two_reminders_stays() {
+        assert_eq!(
+            strip_system_reminders(&format!("{REMINDER}\nkeep this\n{REMINDER}\nyes")),
+            "keep this\n\n\nyes"
+        );
+        assert_eq!(
+            strip_system_reminders(
+                "<system-reminder>a</system-reminder> b <system-reminder>c</system-reminder>"
+            ),
+            "b"
+        );
+    }
+
+    #[test]
+    fn a_prompt_that_only_mentions_the_tag_is_left_alone() {
+        for prompt in [
+            "how does AuthService.login work?",
+            "why does <system-reminder> show up in the hook input?",
+            "<system-reminders>trace AuthService</system-reminders>",
+            "<system-reminder-extra>trace AuthService</system-reminder>",
+            "a stray </system-reminder> closing tag",
+            "<system-reminder x=1 <b>trace</b></system-reminder>",
+        ] {
+            assert_eq!(strip_system_reminders(prompt), prompt, "{prompt:?}");
+        }
+        assert_eq!(
+            strip_system_reminders("  a padded question\n"),
+            "a padded question"
+        );
+    }
+
+    #[test]
+    fn a_long_pasted_prompt_full_of_tags_is_scanned_in_linear_time() {
+        // Opening tags another `<` breaks, then a closing tag at the end.
+        let mut broken = "<system-reminder x=1 ".repeat(50_000);
+        broken.push('\n');
+        broken.push_str(&"word ".repeat(20_000));
+        broken.push_str("</system-reminder>");
+        // Complete opening tags no closing tag follows.
+        let unclosed = "<system-reminder>".repeat(60_000);
+        // The same, closed once at the end: one block.
+        let closed_once = format!("{unclosed}</system-reminder>");
+        assert!(broken.len() > 1_000_000 && unclosed.len() > 1_000_000);
+        let started = std::time::Instant::now();
+        assert_eq!(strip_system_reminders(&broken), broken.trim());
+        assert_eq!(strip_system_reminders(&unclosed), unclosed);
+        assert_eq!(strip_system_reminders(&closed_once), "");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "stripping three 1 MB prompts took {:?}",
+            started.elapsed()
+        );
     }
 }
 

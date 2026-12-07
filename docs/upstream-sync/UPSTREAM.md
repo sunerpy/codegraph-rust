@@ -323,6 +323,41 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-07 — `c1744e7e` (#2798) and the prompt hook's half of `475e56b2` (#2936) PORTED: the prompt hook reads past system reminders and stays out while the index is written
+
+The 2026-10-22 audit recorded `c1744e7e` (row 107) as `PORT`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md); the v1.6.4
+audit recorded `475e56b2` (row 75) as `PARTIAL`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+`c1744e7e` and the prompt hook's half of `475e56b2`; the audit rows stay as
+recorded. The read commands' half of `475e56b2`, a line on stderr while another
+process writes the index, is not in this change. It is on the branch and
+unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `c1744e7e` system reminders and other sessions' messages | **PORT** | `stripSystemReminders`, `SYSTEM_REMINDER_BLOCK` and `isCrossSessionMessage` (`src/directory.ts`); the hook's order in `src/bin/codegraph.ts`: strip the reminders, then skip an empty prompt and the three envelopes, before the gate | `strip_system_reminders`, `system_reminder_tag_len`, `is_cross_session_message_wrapper` and `is_whole_envelope`, which `is_agent_message_wrapper` now uses too (`crates/codegraph-cli/src/main.rs`); `cmd_prompt_hook` strips before the envelope checks, the gate, project resolution and explore | what the hook injects for a prompt with reminders in it or another session's message; no graph or schema change ([`cli.md`](../cli.md#--prompt-hook-detail), [`mcp.md`](../mcp.md#claude-prompt-hook-confidence-tiered-gate)) | `crates/codegraph-cli/tests/prompt_hook.rs` (`a_short_reply_after_desktop_reminders_is_silent`, `a_prompt_of_only_reminders_is_silent`, `a_question_after_reminders_is_explored_as_if_asked_alone`, `prose_after_a_reminder_gets_the_symbol_hint_not_an_explore`, `a_message_from_another_session_is_silent_alone_and_behind_reminders`, `a_question_that_mentions_the_cross_session_tag_is_answered`); `main.rs` unit tests (`cross_session_message_gate_takes_only_a_prompt_that_is_the_whole_envelope`, `reminders_in_front_of_the_prompt_are_dropped_however_they_are_separated`, `a_prompt_of_only_reminders_leaves_nothing`, `text_around_a_reminder_elsewhere_stays_and_envelopes_are_left_for_their_checks`, `text_between_two_reminders_stays`, `a_prompt_that_only_mentions_the_tag_is_left_alone`, `a_long_pasted_prompt_full_of_tags_is_scanned_in_linear_time`) |
+| `475e56b2` prompt hook | **PORT** (for any process writing the index, an incremental sync included, not only a rebuild) | the hook's `isRebuildInProgress` check before `openIndexToRead` (`src/bin/codegraph.ts`) | `CodeGraphEngine::open_within` (`crates/codegraph-mcp/src/engine.rs`), which `CodeGraphEngine::open` now calls with the read commands' 30 s; `cmd_prompt_hook` opens with `STATUS_LEASE_TIMEOUT` (`crates/codegraph-cli/src/main.rs`) | the hook injects nothing while another process holds the index lock; no graph or schema change ([`cli.md`](../cli.md#--prompt-hook-detail), [`mcp.md`](../mcp.md#claude-prompt-hook-confidence-tiered-gate)) | `crates/codegraph-cli/tests/prompt_hook.rs` (`the_hook_stays_out_at_once_while_another_process_writes_the_index`) |
+
+Differences remain. Upstream's hook stays out only while a live process holds
+`rebuild.pid`, so it reads the index during a sync, which does not block
+upstream's readers. In Rust a rebuild and an incremental sync both hold the
+index lock exclusively while they write, and a reader waits for it, so the hook
+tries the lock once for as long as `status` does, 100 ms, and stays out when it
+does not get it: a prompt submitted during a sync gets no context. The hook
+records no gate outcome (`noop-rebuild` is a telemetry counter, and telemetry is
+excluded), and it never writes: upstream's one hook write, filling an empty
+segment vocabulary, has no counterpart, since Rust derives the segments at
+query time. Upstream's hook reads only a JSON payload: it is silent for stdin
+that is not JSON and has no `--query`. Rust, as before this change, takes stdin
+that is not JSON whole as the query, as it takes `--query`, and strips the
+reminders from both too. From a payload Rust reads `prompt` and `cwd` only when
+they are strings, where upstream converts any value with `String()`, so a
+`prompt` or `cwd` that is a list of one string is read as that string there and
+not here. Whitespace, after a tag name and in the trim, is Unicode
+`White_Space`, as the subagent hand-back check already reads it, where
+upstream's `\s` and `trim` also take U+FEFF and not U+0085.
+
 ### 2026-12-06 — A deprioritize rule that globset cannot compile or build is ignored
 
 Not an upstream port: a Rust-side fix. A deprioritize rule, from
