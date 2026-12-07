@@ -30,8 +30,9 @@
 //! budget holds it whole, and the work it would pay for is not done: a walk
 //! stops there, keeping the members it found, and no later walk of the load
 //! lists a folder; a folder whose negation check, probe or read the budget
-//! refuses is no member, nor is an ohpm member whose `main` probe or read it
-//! refuses, and later entries go on with the steps left. Once a budget is
+//! refuses is no member, no import of an ohpm name whose `main` probe or
+//! read it refuses resolves, though the folder its `file:` dependency names
+//! is still a member's, and later entries go on with the steps left. Once a budget is
 //! spent, the load finds no member past the point it stopped. A run of `**`
 //! is read as one.
 //!
@@ -81,8 +82,8 @@ thread_local! {
 /// whether a budget stopped it: the folder budget, or the step budget, which
 /// also refuses a charge it cannot hold whole. A member past the point a walk
 /// stopped is not found, a folder whose negation check, manifest probe or
-/// read the budget refused is no member, nor is an ohpm member whose `main`
-/// probe or read it refused.
+/// read the budget refused is no member, and no import of an ohpm name whose
+/// `main` probe or read it refused resolves.
 #[derive(Default)]
 struct Reads {
     inputs: Vec<WorkspaceInput>,
@@ -106,8 +107,8 @@ fn note_read(input: WorkspaceInput) {
 /// Record that a budget stopped the load: the folder budget, or the step
 /// budget, which also refuses a charge it cannot hold whole. A member past
 /// the point a walk stopped is not found, a folder whose negation check,
-/// manifest probe or read the budget refused is no member, nor is an ohpm
-/// member whose `main` probe or read it refused.
+/// manifest probe or read the budget refused is no member, and no import of
+/// an ohpm name whose `main` probe or read it refused resolves.
 fn note_truncated() {
     READS.with(|reads| {
         if let Some(reads) = reads.borrow_mut().as_mut() {
@@ -140,8 +141,9 @@ pub struct WorkspaceRead {
     /// or the step budget ([`GLOB_STEP_BUDGET`]), which also refuses a charge
     /// it cannot hold whole. A member past the point a walk stopped is not
     /// found, a folder whose negation check, manifest probe or read the
-    /// budget refused is no member, nor is an ohpm member whose `main` probe
-    /// or read it refused.
+    /// budget refused is no member, and no import of an ohpm name whose
+    /// `main` probe or read it refused resolves
+    /// ([`WorkspacePackages::refused_by_name`]).
     pub truncated: bool,
 }
 
@@ -188,17 +190,39 @@ pub struct WorkspacePackages {
     /// resolves straight to it, whatever the importer's language
     /// (`entryByName`, upstream `b635dd46` `workspace-packages.ts:36-43`).
     pub entry_by_name: BTreeMap<String, String>,
+    /// Each ohpm name whose manifest's `main` probe or read the load's
+    /// step budget refused → the member folder its `file:` dependency
+    /// names, which is known without the read: no import of the name
+    /// resolves, bare or into the folder ([`resolve_workspace_import`]),
+    /// and the folder is a member's as it is when the read fits
+    /// ([`Self::member_dirs`]). No name of [`Self::by_name`] is one.
+    pub refused_by_name: BTreeMap<String, String>,
 }
 
 impl WorkspacePackages {
     /// The member map as one digest (upstream `workspaceFingerprint`,
     /// `461a5d87` `workspace-packages.ts:820-838`): each member's name and
-    /// folder, then each entry an ohpm manifest names, in name order. Two
-    /// loads that agree on it resolve every workspace import alike.
+    /// folder, then each entry an ohpm manifest names, in name order, and
+    /// after them each refused ohpm name and its folder when the budget
+    /// refused one (a load that refused none digests what it did before
+    /// refusals were kept). Two loads that agree on it resolve every
+    /// workspace import alike and have the same member folders.
     pub fn fingerprint(&self) -> String {
-        let canonical =
-            serde_json::to_string(&(&self.by_name, &self.entry_by_name)).unwrap_or_default();
+        let canonical = if self.refused_by_name.is_empty() {
+            serde_json::to_string(&(&self.by_name, &self.entry_by_name))
+        } else {
+            serde_json::to_string(&(&self.by_name, &self.entry_by_name, &self.refused_by_name))
+        }
+        .unwrap_or_default();
         codegraph_core::node_id::hash_content(&canonical)
+    }
+
+    /// Every member folder: each member's, then each refused ohpm name's,
+    /// in name order (a folder two names share comes twice). What scopes
+    /// files by the module they are in reads these, so a refused name's
+    /// folder is a module as it is when the read fits.
+    pub fn member_dirs(&self) -> impl Iterator<Item = &String> {
+        self.by_name.values().chain(self.refused_by_name.values())
     }
 }
 
@@ -221,6 +245,7 @@ pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> 
     // member of the same name keeps its directory.
     let root = Path::new(project_root);
     let mut entry_by_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut refused_by_name: BTreeMap<String, String> = BTreeMap::new();
     // Each member folder's entry, once a load however many names point at
     // the folder, and each manifest's `main`, once a load however many
     // folder paths name the file; a refusal is kept as a read is.
@@ -233,10 +258,13 @@ pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> 
         let main = entries.entry(dir.clone()).or_insert_with(|| {
             read_ohpm_main(root, &dir, &mut mains, &mut |steps| walk.charge(steps))
         });
-        // A member whose `main` probe or read the budget refused is no
-        // member, as a folder whose manifest probe or read it refused is
-        // none: its bare import names nothing rather than its folder.
+        // No import of a name whose `main` probe or read the budget
+        // refused resolves, as a folder whose manifest probe or read it
+        // refused is no member: its bare import names nothing rather than a
+        // guess in its folder. The folder, which the `file:` dependency
+        // names without the read, is still a member's.
         let Ok(entry) = main else {
+            refused_by_name.insert(name, dir);
             continue;
         };
         if let Some(entry) = entry {
@@ -248,12 +276,13 @@ pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> 
         note_truncated();
     }
 
-    if by_name.is_empty() {
+    if by_name.is_empty() && refused_by_name.is_empty() {
         return None;
     }
     Some(WorkspacePackages {
         by_name,
         entry_by_name,
+        refused_by_name,
     })
 }
 
@@ -508,7 +537,8 @@ struct Refused;
 
 /// What reading an ohpm member's manifest for its `main` gave: the entry,
 /// or none, or [`Refused`] when the budget refused its probe or a piece of
-/// its read, which leaves the name no member.
+/// its read, which leaves no import of the name resolving
+/// ([`WorkspacePackages::refused_by_name`]).
 type OhpmMain = Result<Option<String>, Refused>;
 
 /// The entry file member directory `dir`'s manifest names in `main`,
@@ -597,10 +627,13 @@ fn ohpm_main_of(
 /// Rewrite a bare workspace import to a project-relative path WITHOUT extension
 /// (`resolveWorkspaceImport`, `workspace-packages.ts:70-86`).
 ///
-/// Longest matching package name wins. Returns `None` when no member matches.
+/// Longest matching package name wins, a refused ohpm name too
+/// ([`WorkspacePackages::refused_by_name`]), which resolves to nothing, so a
+/// shorter member's folder never takes its imports. Returns `None` when no
+/// member matches.
 pub fn resolve_workspace_import(import_path: &str, ws: &WorkspacePackages) -> Option<String> {
     let mut best_name: Option<&str> = None;
-    for name in ws.by_name.keys() {
+    for name in ws.by_name.keys().chain(ws.refused_by_name.keys()) {
         if import_path == name || import_path.starts_with(&format!("{name}/")) {
             if best_name.is_none_or(|b| name.len() > b.len()) {
                 best_name = Some(name);
@@ -608,6 +641,7 @@ pub fn resolve_workspace_import(import_path: &str, ws: &WorkspacePackages) -> Op
         }
     }
     let best_name = best_name?;
+    // A refused name is no key of `by_name`: none of its imports resolves.
     let dir = ws.by_name.get(best_name)?;
     let subpath = &import_path[best_name.len()..]; // '' or '/widgets'
     // A bare member import resolves straight to the entry its manifest
@@ -1740,6 +1774,7 @@ mod tests {
         WorkspacePackages {
             by_name,
             entry_by_name: BTreeMap::new(),
+            refused_by_name: BTreeMap::new(),
         }
     }
 

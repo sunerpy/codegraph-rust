@@ -5344,6 +5344,7 @@ export default defaultTarget;
             workspace_packages: Some(WorkspacePackages {
                 by_name,
                 entry_by_name: BTreeMap::new(),
+                refused_by_name: BTreeMap::new(),
             }),
             ..Default::default()
         };
@@ -5802,6 +5803,7 @@ export default defaultTarget;
             workspace_packages: Some(WorkspacePackages {
                 by_name,
                 entry_by_name: BTreeMap::new(),
+                refused_by_name: BTreeMap::new(),
             }),
             ..Default::default()
         };

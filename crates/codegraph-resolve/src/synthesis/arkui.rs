@@ -158,6 +158,8 @@ fn innermost_callable(nodes: &[Node], line: i64) -> Option<&Node> {
 
 /// The member directories of the project's workspace, longest first
 /// (upstream's `moduleDirs`), whose first one holding `file` is its module.
+/// A refused ohpm name's folder is one, as it is when the read fits
+/// ([`crate::workspace_packages::WorkspacePackages::member_dirs`]).
 struct ModuleScopes(Vec<String>);
 
 impl ModuleScopes {
@@ -165,7 +167,7 @@ impl ModuleScopes {
         let context = view.context();
         let mut dirs: Vec<String> =
             crate::types::ResolutionContext::get_workspace_packages(&context)
-                .map(|packages| packages.by_name.into_values().collect())
+                .map(|packages| packages.member_dirs().cloned().collect())
                 .unwrap_or_default();
         dirs.sort();
         dirs.dedup();
