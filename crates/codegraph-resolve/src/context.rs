@@ -2200,7 +2200,14 @@ mod tests {
                 node("widget", "IWidget", NodeKind::Interface, "a.ts", 1, 0),
                 node("middle", "IMiddle", NodeKind::Interface, "a.ts", 2, 0),
                 node("sized", "ISized", NodeKind::Interface, "a.ts", 3, 0),
-                node("renderable", "IRenderable", NodeKind::Interface, "a.ts", 4, 0),
+                node(
+                    "renderable",
+                    "IRenderable",
+                    NodeKind::Interface,
+                    "a.ts",
+                    4,
+                    0,
+                ),
             ])
             .unwrap();
         let edge = |target: &str, line: i64, col: i64| Edge {
@@ -2224,7 +2231,8 @@ mod tests {
         let written = ["IMiddle", "ISized", "IRenderable"];
         let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
         assert!(ctx.reads_supertype_nodes());
-        let names = |nodes: Vec<Arc<Node>>| nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+        let names =
+            |nodes: Vec<Arc<Node>>| nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(ctx.get_supertype_nodes("widget")), written);
         assert!(ctx.get_supertype_nodes("middle").is_empty());
         let snapshot = crate::snapshot_context::SnapshotResolutionContext::from_store(
