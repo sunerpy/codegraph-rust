@@ -6,11 +6,10 @@
 //! also records, under [`GIT_PENDING_KEY`], the commit it started at and every
 //! path that may differ from that commit: the paths git reported dirty around
 //! the build, rows whose stat moved while it ran, paths a fresh scan and the
-//! database disagree on, and rows git did not track when it started. Git lists
-//! an ignored path only while it exists, so a file git ignores but the scan
-//! keeps (one under a nested `.gitignore`, say), deleted after it was indexed,
-//! is named by the record alone. Incremental syncs add the paths they are
-//! handed.
+//! database disagree on, and rows that commit does not hold. Git lists an
+//! ignored path only while it exists, so a file git ignores but the scan keeps
+//! (one under a nested `.gitignore`, say), deleted after it was indexed, is
+//! named by the record alone. Incremental syncs add the paths they are handed.
 //!
 //! The fast path then asks git for the candidates — what changed between the
 //! recorded commit and HEAD, plus what `git status` reports now — and
@@ -78,9 +77,9 @@ use crate::sync::{
 /// never be read half-written).
 pub const GIT_PENDING_KEY: &str = "git_pending_state";
 
-/// 2 adds the sparse checkout and the hidden entries, 3 the stored rows git
-/// did not track to `dirty`; a record of another version, or one missing a
-/// field, proves nothing.
+/// 2 adds the sparse checkout and the hidden entries, 3 the stored rows the
+/// recorded commit does not hold to `dirty`; a record of another version, or
+/// one missing a field, proves nothing.
 const RECORD_VERSION: u32 = 3;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_MAX_STDOUT: u64 = 64 * 1024 * 1024;
@@ -393,8 +392,8 @@ fn effective_config(root: &Path) -> Option<BTreeMap<String, String>> {
 /// git then lists nothing inside it, so no change there is a candidate. A
 /// folder that holds a tracked file is not ignored; git lists each ignored
 /// path beside it that exists, which [`ignores_scanned_path`] judges, and a
-/// deleted one nowhere, so the record names its row, which git did not track
-/// when the build started. Asked only below the work-tree root, which no rule
+/// deleted one nowhere, so the record names its row, which the recorded
+/// commit does not hold. Asked only below the work-tree root, which no rule
 /// ignores. `None` when git fails.
 fn project_folder_ignored(root: &Path) -> Option<bool> {
     let run = run_git(root, &["check-ignore", "-q", "--", "."])?;
@@ -518,14 +517,7 @@ struct IndexFlags {
     hidden_changes: bool,
 }
 
-/// [`IndexFlags`] from the entries under the project. With `tracked`, the
-/// project-relative path of each entry goes into it too: only a build asks,
-/// so status never collects a path per tracked file.
-fn index_flags(
-    root: &Path,
-    repo: &Repo,
-    mut tracked: Option<&mut BTreeSet<String>>,
-) -> Option<IndexFlags> {
+fn index_flags(root: &Path, repo: &Repo) -> Option<IndexFlags> {
     let out = git(
         root,
         &["ls-files", "-s", "-v", "-z", "--full-name", "--", "."],
@@ -535,21 +527,39 @@ fn index_flags(
         hidden_changes: false,
     };
     for entry in nul_fields(&out) {
-        // `<tag> <mode> <object> <stage>\t<path>`, the path from the work-tree
-        // root: no field before it holds a tab.
+        // `<tag> <mode> <object> <stage>\t<path>`.
         let mut fields = entry.split(' ');
         let tag = fields.next()?;
         let mode = fields.next()?;
         flags.submodules |= mode == "160000";
         flags.hidden_changes |= tag == "S" || tag.chars().all(|c| c.is_ascii_lowercase());
-        if let Some(tracked) = tracked.as_deref_mut() {
-            let (_, path) = entry.split_once('\t')?;
-            if let Some(relative) = repo.rebase(path) {
-                tracked.insert(relative);
-            }
-        }
     }
     Some(flags)
+}
+
+/// The project-relative paths of the files under the project in the commit
+/// [`Repo::read`] found at HEAD, the one a record names. A commit never
+/// changes, so this holds however HEAD and git's index move while a build
+/// reads the rest of git's state. `None` when git fails.
+fn head_tree_paths(root: &Path, repo: &Repo) -> Option<BTreeSet<String>> {
+    let out = git(
+        root,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-name",
+            "--name-only",
+            &repo.head,
+            "--",
+            ".",
+        ],
+    )?;
+    Some(
+        nul_fields(&out)
+            .filter_map(|path| repo.rebase(&path))
+            .collect(),
+    )
 }
 
 /// Whether git ignores a path the scan would keep, or one that may hold a
@@ -598,8 +608,7 @@ fn ignores_scanned_path(root: &Path, repo: &Repo, options: &ExtractOptions) -> O
 pub struct GitIndexCapture {
     repo: Repo,
     status: BTreeSet<String>,
-    /// The project-relative paths git tracked when the build started, at the
-    /// commit the record names.
+    /// The project-relative paths of the files in the commit the record names.
     tracked: BTreeSet<String>,
     submodules: bool,
     scope: String,
@@ -618,8 +627,8 @@ impl GitIndexCapture {
         // build runs leaves a record the fast path declines.
         let sparse = sparse_checkout_stamp(&repo, &effective_config(root)?)?;
         let status = status_paths(root, &repo)?;
-        let mut tracked = BTreeSet::new();
-        let flags = index_flags(root, &repo, Some(&mut tracked))?;
+        let flags = index_flags(root, &repo)?;
+        let tracked = head_tree_paths(root, &repo)?;
         let capture = Self {
             repo,
             status,
@@ -653,9 +662,9 @@ impl GitIndexCapture {
         let mut dirty = self.status;
         dirty.extend(after);
         // A row whose file changed after it was read (and possibly back), a
-        // row git did not track when the build started, and any path a fresh
-        // scan and the database disagree on (a file the first scan missed
-        // while it was briefly gone or excluded).
+        // row the recorded commit does not hold, and any path a fresh scan and
+        // the database disagree on (a file the first scan missed while it was
+        // briefly gone or excluded).
         let stored = store.all_files()?;
         let mut stored_paths = BTreeSet::new();
         for file in stored {
@@ -666,10 +675,11 @@ impl GitIndexCapture {
                     file.size == metadata.len() as i64
                         && file.modified_at == modified_millis(&metadata)
                 });
-            // Git lists an ignored path only while it exists, so once such a
-            // file is deleted only the record names it. A row git tracked then
-            // and stops tracking later is named by the commit or the status
-            // line that drops it.
+            // Once deleted, a file is named by the diff from the recorded
+            // commit when that commit or HEAD holds it, and by a status line
+            // when the index does. A row the recorded commit does not hold may
+            // end up in neither HEAD nor the index (an ignored file the scan
+            // keeps, say), so only the record can name it.
             if !unchanged || !self.tracked.contains(&file.path) {
                 dirty.insert(file.path.clone());
             }
@@ -758,7 +768,7 @@ pub(crate) fn git_fast_pending(
     if git(root, &["cat-file", "-e", &exists]).is_none() {
         return Ok(None);
     }
-    let Some(flags) = index_flags(root, &repo, None) else {
+    let Some(flags) = index_flags(root, &repo) else {
         return Ok(None);
     };
     if flags.submodules || flags.hidden_changes {
