@@ -1194,7 +1194,7 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
             base.clone()
         });
     }
-    if !walk.may_list() || !walk.admit(&base) {
+    if !walk.admit(&base) {
         return out;
     }
     let mut level = vec![(base, start)];
