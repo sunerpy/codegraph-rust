@@ -765,6 +765,94 @@ fn a_javascript_value_of_a_known_class_walks_only_that_class() {
     );
 }
 
+/// A JavaScript value's class is walked only when the file naming it can
+/// see that class: a `Widget` the file imports from a package, or from a
+/// module whose `Widget` is a function, or declares itself as a function,
+/// reaches no project class's base, whether the project declares one class
+/// `Widget` or two. The file is the call's own for a local or a field, and
+/// the value's for a value imported from another module, which keeps its
+/// import then.
+#[test]
+fn a_javascript_call_walks_only_the_class_the_naming_file_binds() {
+    const ZETA: &str = "export class Zeta {\n  render() {\n    return 1;\n  }\n}\n";
+    const WIDGET_A: &str = "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n";
+    const PACKAGE: &str = "{\"name\":\"app\",\"dependencies\":{\"some-pkg\":\"1.0.0\"}}\n";
+    const CALL_PACKAGE: &str = "import { Widget } from 'some-pkg';\nexport function go() {\n  const w = new Widget();\n  w.render();\n}\n";
+    const CALL_VALUE: &str = "import { w } from './m';\nexport function go() {\n  w.render();\n}\n";
+    let with = |files: &[(&'static str, &'static str)]| {
+        let mut project = Project::new()
+            .file("src/zeta.js", ZETA)
+            .file("src/a.js", WIDGET_A);
+        for (path, text) in files {
+            project = project.file(path, text);
+        }
+        project.index()
+    };
+    let projects = [
+        with(&[("package.json", PACKAGE), ("src/c.js", CALL_PACKAGE)]),
+        with(&[
+            ("package.json", APP),
+            ("src/b.js", "export class Widget {}\n"),
+            ("src/c.js", CALL_PACKAGE),
+        ]),
+        with(&[
+            ("package.json", APP),
+            (
+                "src/x.js",
+                "export function Widget() {}\nWidget.prototype.paint = function () {};\n",
+            ),
+            (
+                "src/c.js",
+                "import { Widget } from './x';\nexport function go() {\n  const w = new Widget();\n  w.render();\n}\n",
+            ),
+        ]),
+        with(&[
+            ("package.json", APP),
+            (
+                "src/c.js",
+                "function Widget() {}\nexport class Holder {\n  constructor() {\n    this.w = new Widget();\n  }\n  go() {\n    this.w.render();\n  }\n}\n",
+            ),
+        ]),
+        with(&[
+            ("package.json", PACKAGE),
+            (
+                "src/m.js",
+                "import { Widget } from 'some-pkg';\nexport const w = new Widget();\n",
+            ),
+            ("src/c.js", CALL_VALUE),
+        ]),
+        with(&[
+            ("package.json", APP),
+            (
+                "src/m.js",
+                "function Widget() {}\nexport const w = new Widget();\n",
+            ),
+            ("src/c.js", CALL_VALUE),
+        ]),
+    ];
+    let got: Vec<Vec<String>> = projects
+        .iter()
+        .map(|project| callees(project.graph(), "src/c.js", "go"))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            Vec::<String>::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec!["src/m.js:w".to_string()],
+            vec!["src/m.js:w".to_string()],
+        ],
+        "{}",
+        projects
+            .iter()
+            .map(|project| project.graph().report())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
 /// The negatives an interface's `extends` keeps: two modules each declaring
 /// an interface of the name, the file's import picks; a name another module
 /// exports, unimported, links nothing; `implements ns.Other<number>` with no
