@@ -4,11 +4,16 @@ use codegraph_core::types::{
 };
 use regex::Regex;
 use std::path::Path;
+use std::sync::LazyLock;
 
+/// A `<script>` element's body, as an extractor hands it to the script
+/// extractor.
 #[derive(Debug, Clone)]
 pub struct ScriptBlock {
     pub content: String,
+    /// Lines before the body: the body's line 1 is `line_offset + 1`.
     pub line_offset: i64,
+    /// The opening tag's attributes.
     pub attrs: String,
     pub is_typescript: bool,
 }
@@ -141,43 +146,115 @@ pub fn unresolved_ref(
     }
 }
 
-pub fn extract_script_blocks(source: &str) -> Vec<ScriptBlock> {
-    let mut blocks = Vec::new();
-    let script_regex = Regex::new(r"(?s)<script(\s[^>]*)?>(.*?)</script>").unwrap();
-    let lang_ts_regex = Regex::new(r#"lang\s*=\s*["'](ts|typescript)["']"#).unwrap();
-
-    for cap in script_regex.captures_iter(source) {
-        let attrs = cap.get(1).map_or("", |m| m.as_str()).to_string();
-        let content = cap.get(2).map_or("", |m| m.as_str()).to_string();
-        let full_match = cap.get(0).unwrap();
-        let before_script = &source[..full_match.start()];
-        let script_tag_line = before_script.matches('\n').count();
-        let opening_tag = &full_match.as_str()[..full_match.as_str().find('>').unwrap() + 1];
-        let opening_tag_lines = opening_tag.matches('\n').count();
-
-        blocks.push(ScriptBlock {
-            content,
-            line_offset: (script_tag_line + opening_tag_lines) as i64,
-            is_typescript: lang_ts_regex.is_match(&attrs),
-            attrs,
-        });
-    }
-
-    blocks
+/// The shape of a single-file component's `<tag>` element (upstream
+/// `SFC_SCRIPT_ELEMENT` and `SFC_SCRIPT_OR_STYLE_ELEMENT`, `sfc-script.ts`):
+/// group 1 the opening tag's attributes, which hold no `>`, group 2 the body.
+/// A self-closing tag (Astro's `<script is:inline set:html={code} />`, a
+/// third-party `<script src="/analytics.js" />`) is matched on its own, with
+/// no body: read as an opening tag it ran on to the next element's closing
+/// tag (upstream #2989). A body ends at the first closing tag of its own
+/// kind, written `</tag>` or with whitespace before the `>`.
+fn element_pattern(tag: &str) -> String {
+    format!(r"<{tag}(\s[^>]*?)?(?:/>|>(?s:(.*?))</{tag}\s*>)")
 }
 
-pub fn block_line_ranges(source: &str, tag_names: &[&str]) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    for tag_name in tag_names {
-        let pattern = format!(r"(?is)<{}(\s[^>]*)?>.*?</{}>", tag_name, tag_name);
-        let regex = Regex::new(&pattern).unwrap();
-        for mat in regex.find_iter(source) {
-            let start_line = source[..mat.start()].matches('\n').count();
-            let end_line = start_line + mat.as_str().matches('\n').count();
-            ranges.push((start_line, end_line));
+/// A `<script>` element as the extractors read it, in the case it is
+/// written.
+static SCRIPT_ELEMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&element_pattern("script")).expect("script element"));
+
+/// A `<script>` or `<style>` element, which a template scan skips. The
+/// regex crate has no backreference, so each tag is its own branch where
+/// upstream's pattern closes on `</\1>`.
+static SCRIPT_OR_STYLE_ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        "{}|{}",
+        element_pattern("script"),
+        element_pattern("style")
+    ))
+    .expect("script or style element")
+});
+
+/// A block's `lang` naming TypeScript.
+static TS_LANG_ATTR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"lang\s*=\s*["'](ts|typescript)["']"#).expect("ts lang"));
+
+/// One `<script>` element of a Vue, Svelte or Astro file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SfcScriptElement<'s> {
+    /// Byte offset of the element's `<`.
+    pub start: usize,
+    /// Byte offset just past the element.
+    pub end: usize,
+    /// The opening tag's attributes, from the whitespace after the tag name;
+    /// empty for none.
+    pub attrs: &'s str,
+    /// The body and the byte offset it starts at, right after the opening
+    /// tag's `>`; `None` for a self-closing tag.
+    pub body: Option<(usize, &'s str)>,
+}
+
+fn script_elements<'s>(
+    regex: &'static Regex,
+    source: &'s str,
+) -> impl Iterator<Item = SfcScriptElement<'s>> {
+    regex.captures_iter(source).map(|found| {
+        let whole = found.get(0).expect("match");
+        SfcScriptElement {
+            start: whole.start(),
+            end: whole.end(),
+            attrs: found.get(1).map_or("", |attrs| attrs.as_str()),
+            body: found.get(2).map(|body| (body.start(), body.as_str())),
         }
-    }
-    ranges
+    })
+}
+
+/// The `<script>` elements of a component file, in source order, as the
+/// extractors read them.
+pub fn sfc_script_elements(source: &str) -> impl Iterator<Item = SfcScriptElement<'_>> {
+    script_elements(&SCRIPT_ELEMENT, source)
+}
+
+/// The byte ranges of the `<script>` and `<style>` elements with a body
+/// (upstream `sfcElementHasBody`): a self-closing tag has none, and its
+/// attributes, like `set:html={serializeJsonLd(schema)}`, are template
+/// expressions like any other's.
+pub(crate) fn sfc_script_or_style_bodies(source: &str) -> impl Iterator<Item = (usize, usize)> {
+    SCRIPT_OR_STYLE_ELEMENT
+        .find_iter(source)
+        .filter(|element| !element.as_str().ends_with("/>"))
+        .map(|element| (element.start(), element.end()))
+}
+
+/// The lines (0-indexed, inclusive) of each `<script>` and `<style>`
+/// element with a body, which a template scan skips (upstream
+/// `sfcBlockLineRanges`). A self-closing tag covers nothing.
+pub fn sfc_block_line_ranges(source: &str) -> Vec<(usize, usize)> {
+    sfc_script_or_style_bodies(source)
+        .map(|(start, end)| {
+            let start_line = source[..start].matches('\n').count();
+            (
+                start_line,
+                start_line + source[start..end].matches('\n').count(),
+            )
+        })
+        .collect()
+}
+
+/// The bodies of a component file's `<script>` elements; a self-closing
+/// element has none.
+pub fn extract_script_blocks(source: &str) -> Vec<ScriptBlock> {
+    sfc_script_elements(source)
+        .filter_map(|element| {
+            let (body_start, content) = element.body?;
+            Some(ScriptBlock {
+                content: content.to_string(),
+                line_offset: source[..body_start].matches('\n').count() as i64,
+                attrs: element.attrs.to_string(),
+                is_typescript: TS_LANG_ATTR.is_match(element.attrs),
+            })
+        })
+        .collect()
 }
 
 pub fn line_starts(source: &str) -> Vec<usize> {

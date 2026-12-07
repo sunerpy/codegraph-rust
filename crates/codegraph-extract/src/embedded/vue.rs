@@ -4,10 +4,19 @@ use codegraph_core::types::{
 };
 use regex::Regex;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use crate::embedded::shared::{
-    ScriptFold, contains_edge, empty_result, fold_script_result, sfc_file_node,
+    ScriptBlock, ScriptFold, contains_edge, empty_result, extract_script_blocks,
+    fold_script_result, sfc_block_line_ranges, sfc_file_node,
 };
+
+/// `<script setup>`.
+static SETUP_ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bsetup\b").expect("setup"));
+
+/// An opening or self-closing tag; a closing `</Foo>` starts with `</`.
+static TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<([A-Za-z][A-Za-z0-9_-]*)\b").expect("tag"));
 
 // Vue built-in components to skip
 fn is_vue_builtin(name: &str) -> bool {
@@ -37,13 +46,6 @@ fn kebab_to_pascal(name: &str) -> String {
             }
         })
         .collect()
-}
-
-struct ScriptBlock {
-    content: String,
-    line_offset: i64, // 0-indexed original .vue line containing content byte 0
-    is_setup: bool,
-    is_typescript: bool,
 }
 
 pub struct VueExtractor<'a> {
@@ -78,9 +80,7 @@ impl<'a> VueExtractor<'a> {
         self.nodes.push(file_node);
         self.nodes.push(component_node);
 
-        let script_blocks = self.extract_script_blocks();
-
-        for block in script_blocks {
+        for block in extract_script_blocks(self.source) {
             self.process_script_block(&block, &component_id);
         }
 
@@ -138,44 +138,12 @@ impl<'a> VueExtractor<'a> {
         }
     }
 
-    fn extract_script_blocks(&self) -> Vec<ScriptBlock> {
-        let mut blocks = Vec::new();
-        let script_regex = Regex::new(r"(?s)<script(\s[^>]*)?>(.*?)</script>").unwrap();
-        let lang_ts_regex = Regex::new(r#"lang\s*=\s*["'](ts|typescript)["']"#).unwrap();
-        let setup_regex = Regex::new(r"\bsetup\b").unwrap();
-
-        for cap in script_regex.captures_iter(self.source) {
-            let attrs = cap.get(1).map_or("", |m| m.as_str());
-            let content = cap.get(2).map_or("", |m| m.as_str());
-
-            let is_typescript = lang_ts_regex.is_match(attrs);
-            let is_setup = setup_regex.is_match(attrs);
-
-            let full_match = cap.get(0).unwrap();
-            let before_script = &self.source[..full_match.start()];
-            let script_tag_line = before_script.matches('\n').count();
-
-            let opening_tag = &full_match.as_str()[..full_match.as_str().find('>').unwrap() + 1];
-            let opening_tag_lines = opening_tag.matches('\n').count();
-
-            let content_line_offset = script_tag_line + opening_tag_lines;
-
-            blocks.push(ScriptBlock {
-                content: content.to_string(),
-                line_offset: content_line_offset as i64,
-                is_setup,
-                is_typescript,
-            });
-        }
-
-        blocks
-    }
-
     /// A script block is extracted by the TypeScript (or JavaScript)
     /// extractor, as upstream's Vue extractor delegates it (G8), and folded
     /// into the component at the block's file lines; `<script setup>` runs
     /// per component instance.
     fn process_script_block(&mut self, block: &ScriptBlock, component_id: &str) {
+        let is_setup = SETUP_ATTR.is_match(&block.attrs);
         let language = if block.is_typescript {
             Language::TypeScript
         } else {
@@ -187,7 +155,7 @@ impl<'a> VueExtractor<'a> {
         // `watch`, lifecycle hooks) are object-literal members the script
         // extractor leaves to the file: name each one, and hand it the calls
         // written inside it (upstream #2140).
-        if !block.is_setup {
+        if !is_setup {
             self.add_options_members(block, &mut delegated, component_id);
         }
         let mut merged = empty_result(0);
@@ -199,7 +167,7 @@ impl<'a> VueExtractor<'a> {
                 component_id,
                 line_offset: block.line_offset,
                 language: Language::Vue,
-                per_instance: block.is_setup,
+                per_instance: is_setup,
             },
         );
         self.nodes.append(&mut merged.nodes);
@@ -377,18 +345,11 @@ impl<'a> VueExtractor<'a> {
     }
 
     fn extract_template_components(&mut self, component_id: &str) {
-        let mut covered_ranges = Vec::new();
-        let block_regex =
-            Regex::new(r"(?s)<script(\s[^>]*)?>.*?</script>|<style(\s[^>]*)?>.*?</style>").unwrap();
-
-        for mat in block_regex.find_iter(self.source) {
-            let start_line = self.source[..mat.start()].matches('\n').count();
-            let end_line = start_line + mat.as_str().matches('\n').count();
-            covered_ranges.push((start_line, end_line));
-        }
+        // `<script>` / `<style>` bodies are no markup; a self-closing
+        // `<script … />` covers nothing.
+        let covered_ranges = sfc_block_line_ranges(self.source);
 
         let lines: Vec<&str> = self.source.split('\n').collect();
-        let tag_regex = Regex::new(r"<([A-Za-z][A-Za-z0-9_-]*)\b").unwrap();
 
         for (line_idx, line) in lines.iter().enumerate() {
             if covered_ranges
@@ -398,7 +359,7 @@ impl<'a> VueExtractor<'a> {
                 continue;
             }
 
-            for cap in tag_regex.captures_iter(line) {
+            for cap in TAG.captures_iter(line) {
                 let raw = cap.get(1).unwrap().as_str();
                 let component_name = if raw.chars().next().unwrap().is_uppercase() {
                     raw.to_string()

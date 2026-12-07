@@ -15,8 +15,8 @@ use codegraph_core::types::{EdgeKind, ExtractionResult, Language};
 use regex::Regex;
 
 use crate::embedded::shared::{
-    ScriptFold, component_node, contains_edge, empty_result, fold_script_result, sfc_file_node,
-    unresolved_ref,
+    ScriptFold, component_node, contains_edge, empty_result, extract_script_blocks,
+    fold_script_result, sfc_block_line_ranges, sfc_file_node, unresolved_ref,
 };
 
 /// Compiler-provided (`<Fragment>`) or `astro:components`-shipped components,
@@ -47,14 +47,16 @@ impl<'a> AstroExtractor<'a> {
         result.nodes.push(component);
 
         let frontmatter = self.extract_frontmatter();
-        let scripts = self.extract_script_blocks();
+        // A self-closing `<script … />` (`is:inline set:html={…}`) has no
+        // body, and is no block.
+        let scripts = extract_script_blocks(self.source);
         let blocks = frontmatter
             .iter()
             .map(|fm| (fm.content.as_str(), fm.start_line))
             .chain(
                 scripts
                     .iter()
-                    .map(|block| (block.content.as_str(), block.start_line)),
+                    .map(|block| (block.content.as_str(), block.line_offset)),
             )
             .collect::<Vec<_>>();
         for (content, line_offset) in blocks {
@@ -112,29 +114,6 @@ impl<'a> AstroExtractor<'a> {
         })
     }
 
-    /// `<script>` block contents + their 0-indexed content start line. Ports
-    /// `extractScriptBlocks` (astro-extractor.ts:157-180).
-    fn extract_script_blocks(&self) -> Vec<ScriptBlock> {
-        static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-        let re = RE.get_or_init(|| {
-            Regex::new(r"(?s)<script(\s[^>]*)?>(.*?)</script>").expect("astro script regex")
-        });
-        let mut blocks = Vec::new();
-        for m in re.captures_iter(self.source) {
-            let whole = m.get(0).unwrap();
-            let content = m.get(2).map(|c| c.as_str().to_string()).unwrap_or_default();
-            let before = &self.source[..whole.start()];
-            let script_tag_line = before.matches('\n').count();
-            let opening_tag = &whole.as_str()[..whole.as_str().find('>').map_or(0, |i| i + 1)];
-            let opening_tag_lines = opening_tag.matches('\n').count();
-            blocks.push(ScriptBlock {
-                content,
-                start_line: (script_tag_line + opening_tag_lines) as i64,
-            });
-        }
-        blocks
-    }
-
     /// 0-indexed inclusive line ranges the template scan skips: frontmatter +
     /// `<script>`/`<style>` blocks. Ports `getCoveredRanges` (astro-extractor.ts:255-265).
     fn covered_ranges(&self, frontmatter: Option<&Frontmatter>) -> Vec<(usize, usize)> {
@@ -142,17 +121,9 @@ impl<'a> AstroExtractor<'a> {
         if let Some(fm) = frontmatter {
             covered.push((fm.open_idx, fm.close_idx));
         }
-        static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-        let re = RE.get_or_init(|| {
-            Regex::new(r"(?s)<(script|style)(\s[^>]*)?>.*?</(script|style)>")
-                .expect("astro tag regex")
-        });
-        for m in re.captures_iter(self.source) {
-            let whole = m.get(0).unwrap();
-            let start_line = self.source[..whole.start()].matches('\n').count();
-            let end_line = start_line + whole.as_str().matches('\n').count();
-            covered.push((start_line, end_line));
-        }
+        // A self-closing tag covers nothing: its attributes
+        // (`set:html={serializeJsonLd(schema)}`) are template expressions.
+        covered.extend(sfc_block_line_ranges(self.source));
         covered
     }
 
@@ -247,11 +218,6 @@ struct Frontmatter {
     start_line: i64,
     open_idx: usize,
     close_idx: usize,
-}
-
-struct ScriptBlock {
-    content: String,
-    start_line: i64,
 }
 
 #[cfg(test)]

@@ -1,9 +1,11 @@
+use std::sync::LazyLock;
+
 use codegraph_core::types::{EdgeKind, ExtractionResult, Language, NodeKind};
 use regex::Regex;
 
 use crate::embedded::shared::{
-    ScriptFold, block_line_ranges, component_node, contains_edge, empty_result,
-    extract_script_blocks, fold_script_result, sfc_file_node, unresolved_ref,
+    ScriptFold, component_node, contains_edge, empty_result, extract_script_blocks,
+    fold_script_result, sfc_block_line_ranges, sfc_file_node, unresolved_ref,
 };
 
 const SVELTE_RUNES: &[&str] = &[
@@ -16,6 +18,24 @@ const SVELTE_RUNES: &[&str] = &[
     "$host",
     "$snippet",
 ];
+
+/// Svelte 4's `context="module"`, Svelte 5's bare `module` attribute.
+static MODULE_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"context\s*=\s*["']module["']|(?:^|\s)module(?:[\s=]|$)"#).expect("module attr")
+});
+
+/// A template expression, `{…}`, but not Svelte's block syntax (`{#if}`,
+/// `{:else}`, `{/if}`, `{@html}`).
+static TEMPLATE_EXPR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{([^}#/:@][^}]*)\}").expect("template expression"));
+
+/// A call's callee in a template expression.
+static CALL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b([a-zA-Z_$][\w$.]*)\s*\(").expect("call"));
+
+/// A PascalCase opening or self-closing tag.
+static COMPONENT_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<([A-Z][a-zA-Z0-9_$]*)\b").expect("component tag"));
 
 pub struct SvelteExtractor<'a> {
     file_path: &'a str,
@@ -40,11 +60,8 @@ impl<'a> SvelteExtractor<'a> {
         result.nodes.push(file_node);
         result.nodes.push(component);
 
-        // Svelte 4's `context="module"`, Svelte 5's bare `module` attribute.
-        let module_regex =
-            Regex::new(r#"context\s*=\s*["']module["']|(?:^|\s)module(?:[\s=]|$)"#).unwrap();
         for block in extract_script_blocks(self.source) {
-            let is_module = module_regex.is_match(&block.attrs);
+            let is_module = MODULE_ATTR.is_match(&block.attrs);
             let language = if block.is_typescript {
                 Language::TypeScript
             } else {
@@ -77,9 +94,9 @@ impl<'a> SvelteExtractor<'a> {
     }
 
     fn extract_template_calls(&self, result: &mut ExtractionResult, component_id: &str) {
-        let covered = block_line_ranges(self.source, &["script", "style"]);
-        let expr_regex = Regex::new(r"\{([^}#/:@][^}]*)\}").unwrap();
-        let call_regex = Regex::new(r"\b([a-zA-Z_$][\w$.]*)\s*\(").unwrap();
+        // A self-closing `<script … />` covers nothing: its attributes
+        // (`src={assetUrl('/analytics.js')}`) are template expressions.
+        let covered = sfc_block_line_ranges(self.source);
 
         for (line_idx, line) in self.source.split('\n').enumerate() {
             if covered
@@ -88,11 +105,11 @@ impl<'a> SvelteExtractor<'a> {
             {
                 continue;
             }
-            for expr in expr_regex.captures_iter(line) {
+            for expr in TEMPLATE_EXPR.captures_iter(line) {
                 let Some(expr_match) = expr.get(1) else {
                     continue;
                 };
-                for call in call_regex.captures_iter(expr_match.as_str()) {
+                for call in CALL.captures_iter(expr_match.as_str()) {
                     let Some(name) = call.get(1).map(|m| m.as_str()) else {
                         continue;
                     };
@@ -116,8 +133,7 @@ impl<'a> SvelteExtractor<'a> {
     }
 
     fn extract_template_components(&self, result: &mut ExtractionResult, component_id: &str) {
-        let covered = block_line_ranges(self.source, &["script", "style"]);
-        let tag_regex = Regex::new(r"<([A-Z][a-zA-Z0-9_$]*)\b").unwrap();
+        let covered = sfc_block_line_ranges(self.source);
         for (line_idx, line) in self.source.split('\n').enumerate() {
             if covered
                 .iter()
@@ -125,7 +141,7 @@ impl<'a> SvelteExtractor<'a> {
             {
                 continue;
             }
-            for cap in tag_regex.captures_iter(line) {
+            for cap in COMPONENT_TAG.captures_iter(line) {
                 let name = cap.get(1).unwrap().as_str().to_string();
                 result.unresolved_references.push(unresolved_ref(
                     component_id,
