@@ -676,25 +676,34 @@ impl GlobSegment {
 
 /// A glob's folder segments, `.` and empty ones dropped (upstream
 /// `compileGlob`): `**` alone across folders, and a segment holding `*`,
-/// `?` or `{` a wildcard within one name.
+/// `?` or `{` a wildcard within one name. A run of `**` is one segment, as
+/// it matches what one does (`a/**/**/b` is `a/**/b`): each step of a walk
+/// would otherwise step over every `**` of the run after every place in it.
 fn compile_glob(pattern: &str) -> Vec<GlobSegment> {
-    pattern
+    let mut glob: Vec<GlobSegment> = Vec::new();
+    for text in pattern
         .split('/')
         .filter(|text| !text.is_empty() && *text != ".")
-        .map(|text| {
-            let kind = if text == "**" {
-                SegmentKind::Globstar
-            } else if text.contains(['*', '?', '{']) {
-                SegmentKind::Wildcard(OnceCell::new())
-            } else {
-                SegmentKind::Literal
-            };
-            GlobSegment {
-                text: text.to_string(),
-                kind,
+    {
+        let kind = if text == "**" {
+            if glob
+                .last()
+                .is_some_and(|segment| matches!(segment.kind, SegmentKind::Globstar))
+            {
+                continue;
             }
-        })
-        .collect()
+            SegmentKind::Globstar
+        } else if text.contains(['*', '?', '{']) {
+            SegmentKind::Wildcard(OnceCell::new())
+        } else {
+            SegmentKind::Literal
+        };
+        glob.push(GlobSegment {
+            text: text.to_string(),
+            kind,
+        });
+    }
+    glob
 }
 
 /// The expression a wildcard segment matches a whole folder name with, as
