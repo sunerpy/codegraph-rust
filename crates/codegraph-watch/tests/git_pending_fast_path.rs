@@ -1763,9 +1763,10 @@ fn a_sparse_checkout_changed_around_a_project_inside_the_cone_declines_until_a_f
 /// The rows that make up an index's graph, each table's rows sorted: nodes,
 /// edges, unresolved references and files, without timestamps or row ids.
 fn canonical_rows(db: &Path) -> Vec<String> {
-    let conn =
-        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
+    // Read-write, so closing it removes the `-wal` and `-shm` files it opened:
+    // a read-only connection leaves them behind, and the index then refuses
+    // its next reader.
+    let conn = rusqlite::Connection::open(db).unwrap();
     let mut rows = Vec::new();
     for (table, query) in [
         (
