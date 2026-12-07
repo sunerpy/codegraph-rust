@@ -3716,15 +3716,11 @@ pub(crate) fn resolve_method_on_type(
             // is asked; the walk by name then follows classes' supertypes
             // only (upstream #2726).
             let es = is_js_family(reference.language);
+            let declared_in = preferred_fqn.unwrap_or(&reference.file_path);
             if depth == 0
                 && es
-                && let Some(inherited) = es_inherited_method(
-                    type_name,
-                    method_name,
-                    preferred_fqn.unwrap_or(&reference.file_path),
-                    reference,
-                    context,
-                )
+                && let Some(inherited) =
+                    es_inherited_method(type_name, method_name, declared_in, reference, context)
             {
                 return Some(ResolvedRef::new(
                     reference.clone(),
@@ -3733,8 +3729,25 @@ pub(crate) fn resolve_method_on_type(
                     resolved_by,
                 ));
             }
+            // A JavaScript or JSX walk climbs edges only, from the one class
+            // the call can see: never the other classes of a name it reached.
+            if depth == 0
+                && matches!(reference.language, Language::JavaScript | Language::Jsx)
+                && context.reads_supertype_nodes()
+            {
+                return es_class_walk(type_name, method_name, declared_in, reference, context).map(
+                    |inherited| {
+                        ResolvedRef::new(
+                            reference.clone(),
+                            inherited.id.clone(),
+                            confidence,
+                            resolved_by,
+                        )
+                    },
+                );
+            }
             let supertypes = if es {
-                es_class_supertypes(type_name, reference, context)
+                es_class_supertypes(type_name, reference.language, context)
             } else {
                 context.get_supertypes(type_name, reference.language)
             };
@@ -3831,18 +3844,51 @@ pub(crate) fn resolve_method_on_type(
 /// The method `method_name` a TS/JS class or interface `type_name` declared
 /// in `file` gets from its supertypes, through that declaration's own
 /// `extends` and `implements` edges (upstream `esInheritedMethod`, #2726):
-/// the member a supertype's own declaration has, each supertype and then its
-/// own supertypes, in the order the clauses write them, three levels up.
-/// The walk by name ([`es_class_supertypes`]) unions the supertypes of every
-/// type of the name and looks the method up by its name again, so a
-/// supertype declared in many files (vscode's `IDisposable`, in eleven) gave
-/// whichever came first, another app's included. `None` when `file` declares
-/// no such type, none of its supertypes has the member, or the context reads
-/// no edges.
+/// [`es_method_above`] from the declarations `file` holds. The walk by name
+/// ([`es_class_supertypes`]) unions the supertypes of every type of the
+/// name and looks the method up by its name again, so a supertype declared
+/// in many files (vscode's `IDisposable`, in eleven) gave whichever came
+/// first, another app's included. `None` when `file` declares no such type,
+/// none of its supertypes has the member, or the context reads no edges.
 fn es_inherited_method(
     type_name: &str,
     method_name: &str,
     file: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    if !context.reads_supertype_nodes() {
+        return None;
+    }
+    es_method_above(
+        &es_declarations_in(type_name, file, context),
+        method_name,
+        reference,
+        context,
+    )
+}
+
+/// The TS/JS classes and interfaces named `type_name` that `file` declares.
+fn es_declarations_in(
+    type_name: &str,
+    file: &str,
+    context: &dyn ResolutionContext,
+) -> Vec<Arc<Node>> {
+    nodes_named(context, type_name)
+        .into_iter()
+        .filter(|n| n.file_path == file && matches!(n.kind, NodeKind::Class | NodeKind::Interface))
+        .collect()
+}
+
+/// The method `method_name` the supertypes of the declarations `starts`
+/// declare, through each declaration's own `extends` and `implements`
+/// edges: the member a supertype's own declaration has, each supertype and
+/// then its own supertypes, in the order the clauses write them, four
+/// levels up. A supertype whose edges lead nowhere ends its branch; no
+/// other type of its name is asked.
+fn es_method_above(
+    starts: &[Arc<Node>],
+    method_name: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<Arc<Node>> {
@@ -3880,22 +3926,15 @@ fn es_inherited_method(
         }
         None
     }
-    if !context.reads_supertype_nodes() {
-        return None;
-    }
-    let decls: Vec<Arc<Node>> = nodes_named(context, type_name)
-        .into_iter()
-        .filter(|n| n.file_path == file && matches!(n.kind, NodeKind::Class | NodeKind::Interface))
-        .collect();
-    if decls.is_empty() {
+    if starts.is_empty() {
         return None;
     }
     let methods: Vec<Arc<Node>> = nodes_named(context, method_name)
         .into_iter()
         .filter(|m| m.kind == NodeKind::Method)
         .collect();
-    let mut seen: HashSet<String> = decls.iter().map(|decl| decl.id.clone()).collect();
-    decls.iter().find_map(|decl| {
+    let mut seen: HashSet<String> = starts.iter().map(|decl| decl.id.clone()).collect();
+    starts.iter().find_map(|decl| {
         inherited(
             decl,
             0,
@@ -3908,36 +3947,32 @@ fn es_inherited_method(
     })
 }
 
-/// The supertypes, by name, of the TS/JS classes named `type_name` (upstream
-/// `esClassSupertypes`, #2726): the walk by name without an interface's
-/// supertypes, which only [`es_inherited_method`] reads, from the
-/// interface's own declaration. Through any interface of the name, a type
-/// from a package or a global namespace (`NodeJS.ReadableStream`) reached
-/// the supertypes of the project's own `ReadableStream`, and a type whose
-/// import doesn't resolve those of whichever app declares one. A context
-/// that reads no edges walks by name as before.
-///
-/// In a JavaScript or JSX file, several classes of the name are one class
-/// the file can see, or none: its own declaration or the one its import of
-/// the name binds. Upstream unions them all, as the TypeScript walk here
-/// still does: a value of an imported `Widget` took the bases of every
-/// `Widget` in the project, another module's first by name. None visible,
-/// or more than one, walks nothing.
-fn es_class_supertypes(
+/// The method `method_name` a JavaScript or JSX value of the class
+/// `type_name` gets from a base, when the value's class is not declared in
+/// `declared_in` (the file declaring the value's class, or else the call's
+/// own, which [`es_inherited_method`] walked already): the one class of the
+/// name, or among several the one the call's file imports, climbing each
+/// class's own `extends` edge ([`es_method_above`]). Upstream unions the
+/// bases of every class of the name at each level (`esClassSupertypes`),
+/// so a value of one `Widget` took another module's `Widget`'s base. A
+/// class `declared_in` holds, none visible, or more than one walks nothing.
+fn es_class_walk(
     type_name: &str,
+    method_name: &str,
+    declared_in: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
-) -> Vec<String> {
-    let language = reference.language;
-    if !context.reads_supertype_nodes() {
-        return context.get_supertypes(type_name, language);
+) -> Option<Arc<Node>> {
+    if !es_declarations_in(type_name, declared_in, context).is_empty() {
+        return None;
     }
+    let language = reference.language;
     let mut classes: Vec<Arc<Node>> = context
         .get_nodes_by_name_shared(type_name)
         .into_iter()
         .filter(|class| class.language == language && class.kind == NodeKind::Class)
         .collect();
-    if classes.len() > 1 && matches!(language, Language::JavaScript | Language::Jsx) {
+    if classes.len() > 1 {
         let imported = ts_imported_type_file(
             type_name,
             &reference.file_path,
@@ -3945,16 +3980,36 @@ fn es_class_supertypes(
             reference,
             context,
         );
-        classes.retain(|class| {
-            class.file_path == reference.file_path
-                || imported.as_deref() == Some(class.file_path.as_str())
-        });
+        classes.retain(|class| imported.as_deref() == Some(class.file_path.as_str()));
         if classes.len() != 1 {
-            return Vec::new();
+            return None;
         }
     }
+    es_method_above(&classes, method_name, reference, context)
+}
+
+/// The supertypes, by name, of the TS/JS classes named `type_name` (upstream
+/// `esClassSupertypes`, #2726): the walk by name without an interface's
+/// supertypes, which only [`es_inherited_method`] reads, from the
+/// interface's own declaration. Through any interface of the name, a type
+/// from a package or a global namespace (`NodeJS.ReadableStream`) reached
+/// the supertypes of the project's own `ReadableStream`, and a type whose
+/// import doesn't resolve those of whichever app declares one. A context
+/// that reads no edges walks by name as before. A JavaScript or JSX walk
+/// reads none of this: it climbs edges ([`es_class_walk`]).
+fn es_class_supertypes(
+    type_name: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+) -> Vec<String> {
+    if !context.reads_supertype_nodes() {
+        return context.get_supertypes(type_name, language);
+    }
     let mut names = std::collections::BTreeSet::new();
-    for class in classes {
+    for class in context.get_nodes_by_name_shared(type_name) {
+        if class.language != language || class.kind != NodeKind::Class {
+            continue;
+        }
         for supertype in context.get_supertype_nodes(&class.id) {
             if !supertype.name.is_empty() && supertype.name != type_name {
                 names.insert(supertype.name.clone());
