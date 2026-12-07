@@ -396,16 +396,19 @@ folder's manifest, or an ohpm member's for its `main`, takes 18, its first
 costs measured: the worst for a match, a compile and a piece, and a small
 manifest's for a probe. So one load compiles at most 12,800 bytes of segment
 (and at most 400 expressions), matches at most 6.4 million byte pairs beyond
-the first 32 of each match, probes at most about 10,500 manifests and reads at
-most about 3.6 MiB of them past their first 4 KiB. A monorepo whose members'
+the first 32 of each match, probes at most about 10,500 member manifests (each
+after the step that names its folder) and, with ohpm members' probes, which
+take no such step, at most 11,111 manifests (200,000 / 18), and reads at most
+about 3.6 MiB of them past their first 4 KiB. A monorepo whose members'
 manifests each pass 4 KiB therefore stops at the step budget after about 840
 members (each takes 1 + 18 + 220 steps or more), with the warning below. A
 charge past those first steps is taken only when the budget holds it whole,
 and otherwise its work is not done: a walk stops there, keeping the members it
 found, and no later walk lists a folder, as none does once the steps are
 spent; a folder whose negation check, probe or read the budget refuses is no
-member, an ohpm member whose `main` read it refuses has no entry, and later
-entries go on with the steps left. Folders a walk queued before it stopped
+member, nor is an ohpm member whose `main` probe or read it refuses, so its
+bare import is not guessed in its folder, and later entries go on with the
+steps left. Folders a walk queued before it stopped
 stay counted among the 10,000 though unlisted; since no later walk lists, none
 loses a folder to them. A run of `**` is read as one. When an index's or a sync's control-input read of the workspace
 stops at either budget, the process logs a warning, once for each project, and
@@ -427,9 +430,9 @@ one, with ArkTS's own extensions and ohpm's `Index.ets` entry, and a bare name a
 names, which resolves to the member's `main`: a bounded walk reads every
 `oh-package.json5` of the project, a member's manifest is read for its `main`
 under the same step budget, once a load however many names, or paths through
-links inside the project, point at the file, and a name two manifests point at
-different directories, or a target or entry outside the project, is no
-member. Nix has
+links inside the project, point at the file, and a name whose manifest probe
+or read the budget refuses, a name two manifests point at different
+directories, or a target or entry outside the project, is no member. Nix has
 no ambient cross-file namespace: a static relative path import (`import
 ./x.nix`, `callPackage ./pkgs/hello`, a module's `imports = [ ./a.nix ]`)
 resolves by import alone, to the indexed file its path names or a directory's

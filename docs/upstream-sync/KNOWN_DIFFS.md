@@ -1028,19 +1028,24 @@ to match.
   compile and a piece, and a small manifest's for a probe. So one load
   compiles at most 12,800 bytes of segment and 400 expressions, matches at
   most 6.4 million byte pairs beyond the first 32 of each match, probes at
-  most about 10,500 manifests and reads at most about 3.6 MiB of them past
-  their first 4 KiB, however many entries it reads, and a monorepo whose
+  most about 10,500 member manifests (each after the step that names its
+  folder) and, with ohpm members' probes, which take no such step, at most
+  11,111 manifests (200,000 / 18), and reads at most about 3.6 MiB of them
+  past their first 4 KiB, however many entries it reads, and a monorepo whose
   members' manifests each pass 4 KiB stops at the budget after about 840
   members (each takes 1 + 18 + 220 steps or more). A probe's first 4 KiB is
   counted at a small manifest's rate, while 4 KiB of dense JSON, an object
   of short keys or an array of numbers, costs a probe many times that to
-  parse, so a load that probes one such manifest through the many paths
-  links inside the project can give it does more work than its steps count.
+  parse, and 4 KiB of an ohpm manifest more still, its comments and
+  trailing commas stripped first. So a load that probes one such member
+  manifest through the many paths links inside the project can give it, or
+  many such ohpm manifests, each its own file (an ohpm manifest is read once
+  a load however many paths name it), does more work than its steps count.
   A charge past those first steps is taken only when the budget holds it
   whole; otherwise its work is not done: a walk stops there and no later
   walk lists a folder, a folder whose negation check, probe or read the
-  budget refuses is no member, an ohpm member whose `main` read it refuses
-  has no entry, and later entries go on with the steps left. Once a budget
+  budget refuses is no member, nor is an ohpm member whose `main` probe or
+  read it refuses, and later entries go on with the steps left. Once a budget
   is spent, the walks stop where they are, as a single glob's does at its
   folder budget, and list no more folders. A load that stops at either
   budget makes the process warn once for each project. colby gives each glob its own budget
@@ -1059,9 +1064,10 @@ to match.
   stripped reads as none, where colby's `jsonc-parser` recovers a partial
   value. A member's manifest is read for its `main` under the workspace
   load's step budget, once a load for each file however many names, or paths
-  through links inside the project, point at it, and one the budget refuses
-  leaves the member without its entry, where colby reads it for each name
-  (`workspace_packages.rs`).
+  through links inside the project, point at it, where colby reads it whole
+  for each name; a member whose manifest probe or read the budget refuses is
+  no member, so its bare import names nothing rather than a file guessed in
+  its folder (`workspace_packages.rs`).
 - **Erlang macro uses (W7-24d, OD-B58).** A `?X` or `?X(…)` use binds only a
   `-define` of its name: the file's own, else that of the one header
   (`.hrl`) defining it. A same-named type, record or function never answers

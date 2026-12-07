@@ -779,7 +779,9 @@ const GLOB_MATCH_PAIRS: usize = 32;
 /// The steps probing a member folder's manifest takes (KEEP-RUST), its
 /// first [`MANIFEST_PIECE`] bytes read and parsed included: at the rate
 /// measured, a probe of a small manifest costs about this many, so a load
-/// probes at most about 10,500 manifests.
+/// probes at most about 10,500 member manifests (each after the step that
+/// names its folder) and, with ohpm members', which take no such step, at
+/// most 11,111 (200,000 / 18).
 const MANIFEST_PROBE_STEPS: usize = 18;
 /// The bytes of a member manifest one piece holds: a probe reads the first
 /// for [`MANIFEST_PROBE_STEPS`].
