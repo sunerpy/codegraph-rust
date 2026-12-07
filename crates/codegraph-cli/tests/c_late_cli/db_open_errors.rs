@@ -9,7 +9,9 @@
 //!   such a namespace: remove the database files and both index-state slots,
 //!   then `codegraph init`. The test runs the command the hint prints; a read
 //!   command then answers, and the user's `config.toml` and `codegraph.json`
-//!   in the index directory are still there, unchanged.
+//!   in the index directory are still there, unchanged. An index directory
+//!   `CODEGRAPH_DIR` names is named in that command too, so it works where
+//!   `CODEGRAPH_DIR` is not set.
 //! - `codegraph index --force` and `uninit --force`, which refuse such a
 //!   database, print the same hint.
 //! - An MCP `tools/call` meeting the same database answers `isError` with the
@@ -76,8 +78,20 @@ fn damaged_recovery(paths: &IndexPaths) -> String {
     .map(|file| format!("\"{}\"", file.display()))
     .collect::<Vec<_>>()
     .join(" ");
+    // `codegraph init` builds the index in a directory other than the
+    // default only when it is told the directory's name.
+    let name = paths
+        .current_root()
+        .file_name()
+        .and_then(OsStr::to_str)
+        .expect("a UTF-8 index directory name");
+    let init_env = if name == ".codegraph" {
+        String::new()
+    } else {
+        format!("CODEGRAPH_DIR=\"{name}\" ")
+    };
     format!(
-        "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -f -- {files} && codegraph init \"{}\"`.",
+        "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -f -- {files} && {init_env}codegraph init \"{}\"`.",
         paths.project().display()
     )
 }
@@ -101,10 +115,17 @@ struct Fixture {
     base: PathBuf,
     /// `<base>/project`, as an argument.
     project: String,
+    /// The `CODEGRAPH_DIR` every `codegraph` here runs with, if any.
+    codegraph_dir: Option<&'static str>,
 }
 
 impl Fixture {
     fn indexed(label: &str) -> Self {
+        Self::indexed_in(label, None)
+    }
+
+    /// [`Self::indexed`], with `CODEGRAPH_DIR` set to `codegraph_dir`.
+    fn indexed_in(label: &str, codegraph_dir: Option<&'static str>) -> Self {
         let base = std::env::temp_dir().join(format!(
             "cg-db-open-errors-{label}-{}-{}-{}",
             std::process::id(),
@@ -119,7 +140,11 @@ impl Fixture {
             .to_str()
             .expect("a UTF-8 temp path")
             .to_string();
-        let fixture = Self { base, project };
+        let fixture = Self {
+            base,
+            project,
+            codegraph_dir,
+        };
         fs::create_dir_all(fixture.base.join("home")).unwrap();
         copy_tree(&mini_fixture(), &fixture.project());
         fixture.init(fixture.project_arg());
@@ -135,7 +160,7 @@ impl Fixture {
     }
 
     fn paths(&self) -> IndexPaths {
-        IndexPaths::resolve(&self.project(), None).expect("the project's index paths")
+        IndexPaths::resolve(&self.project(), self.codegraph_dir).expect("the project's index paths")
     }
 
     fn db(&self) -> PathBuf {
@@ -159,7 +184,8 @@ impl Fixture {
         self.command_of(OsStr::new(env!("CARGO_BIN_EXE_codegraph")), args)
     }
 
-    /// `program <args>` in the environment of [`Self::command`].
+    /// `program <args>` in the environment of [`Self::command`], with the
+    /// fixture's `CODEGRAPH_DIR`, if any.
     fn command_of(&self, program: &OsStr, args: &[&str]) -> Command {
         let mut command = Command::new(program);
         command
@@ -188,6 +214,9 @@ impl Fixture {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(codegraph_dir) = self.codegraph_dir {
+            command.env("CODEGRAPH_DIR", codegraph_dir);
+        }
         command
     }
 
@@ -267,7 +296,8 @@ impl Fixture {
     }
 
     /// Run the command `stderr`'s hint names, with this build's `codegraph`
-    /// first on `PATH`; it must succeed.
+    /// first on `PATH` and no `CODEGRAPH_DIR`, so the command has to name a
+    /// directory other than the default itself; it must succeed.
     #[track_caller]
     fn run_named_recovery(&self, stderr: &str) {
         let command = stderr
@@ -284,6 +314,7 @@ impl Fixture {
         .expect("a PATH");
         let output = self
             .command_of(OsStr::new("sh"), &["-c", command])
+            .env_remove("CODEGRAPH_DIR")
             .env("PATH", path)
             .output()
             .expect("run sh");
@@ -537,6 +568,31 @@ fn a_damaged_database_names_the_recovery_that_works() {
     assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
     fixture.assert_search_answers("the named recovery");
     fixture.assert_user_config_kept();
+}
+
+#[test]
+fn an_index_directory_codegraph_dir_names_is_named_in_the_recovery_that_works() {
+    let fixture = Fixture::indexed_in("notadb-cgx", Some(".cgx"));
+    let paths = fixture.paths();
+    assert_eq!(paths.current_root().file_name(), Some(OsStr::new(".cgx")));
+    fixture.write_user_config();
+    replace_with_text(&fixture);
+
+    let search_stderr = fixture.assert_search_fails_with(&["SQLITE_NOTADB: "]);
+    // The command the hint prints, run where CODEGRAPH_DIR is not set.
+    fixture.run_named_recovery(&search_stderr);
+    assert_eq!(Store::extraction_status(&paths), ExtractionStatus::Current);
+    fixture.assert_search_answers("the named recovery");
+    fixture.assert_user_config_kept();
+    assert!(
+        !fixture.project().join(".codegraph").exists(),
+        "the recovery builds no index in the default directory"
+    );
+    assert!(
+        search_stderr.contains(&notadb_hint(&paths)),
+        "stderr names {:?}:\n{search_stderr}",
+        notadb_hint(&paths)
+    );
 }
 
 #[test]

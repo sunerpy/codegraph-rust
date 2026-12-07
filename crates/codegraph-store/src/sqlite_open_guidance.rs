@@ -428,6 +428,32 @@ mod tests {
     }
 
     #[test]
+    fn the_recovery_names_an_index_directory_that_is_not_the_default_for_init() {
+        // A directory `CODEGRAPH_DIR` names, and WSL's own on a Windows
+        // drive: `codegraph init` builds the index there only with the name.
+        for name in [".cgx", ".codegraph-wsl"] {
+            let index_dir = Path::new("/home/user/repo").join(name);
+            let recovery = damaged_namespace_recovery(&index_dir, Path::new("/home/user/repo"));
+            let db = index_dir.join("codegraph.db");
+            assert!(
+                recovery.contains(&format!("rm -f -- \"{}\" ", db.display())),
+                "{name}: {recovery}"
+            );
+            assert!(
+                recovery.ends_with(&format!(
+                    " && CODEGRAPH_DIR=\"{name}\" codegraph init \"/home/user/repo\"`."
+                )),
+                "{name}: {recovery}"
+            );
+        }
+        // The default directory needs no name.
+        let recovery =
+            damaged_namespace_recovery(Path::new(INDEX_DIR), Path::new("/home/user/repo"));
+        assert_eq!(recovery, db_recovery());
+        assert!(!recovery.contains("CODEGRAPH_DIR"), "{recovery}");
+    }
+
+    #[test]
     fn an_io_error_on_an_index_windows_and_wsl_share_keeps_the_wsl_guidance() {
         let shared = open_error("/mnt/c/repo/.codegraph/codegraph.db", 10);
         assert_eq!(guidance_for(&shared, |_| true), None);
