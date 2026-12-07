@@ -10013,7 +10013,8 @@ fn init_observes_readable_current(
 
 /// Another process is rebuilding the index of `project` now: it holds the
 /// lease and the index state is `building` ([`BuildingProbe::Running`]). An
-/// explicit init exits 1 with it; an automatic one steps aside.
+/// explicit init and a read command exit 1 with it; an automatic init steps
+/// aside.
 #[derive(Debug)]
 struct AnotherProcessRebuilding {
     project: PathBuf,
@@ -10239,13 +10240,29 @@ fn uninit_tombstone_present(paths: &codegraph_core::IndexPaths) -> bool {
 /// Resolve a readable project and report lifecycle-specific recovery without
 /// authorizing mutation. Only an all-present-slot OwnerMismatch or a Missing
 /// existing root with no permanent lock names explicit init; mixed or other
-/// corruption continues to require manual recovery.
+/// corruption continues to require manual recovery. A `building` index that
+/// another process is rebuilding now is refused at once with
+/// [`AnotherProcessRebuilding`], never called interrupted.
 fn resolve_required_project(path: Option<PathBuf>) -> Result<PathBuf> {
     let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
     index_paths(&start)?;
     let project = resolve_project_path_optional(&start);
     let paths = index_paths(&project)?;
-    match Store::extraction_status(&paths) {
+    let mut status = Store::extraction_status(&paths);
+    // A `building` index is either being rebuilt by another process now, which
+    // a read would only wait 30 s for and then fail, or what a build that did
+    // not finish left behind. Only the second is an interrupted build.
+    if matches!(status, ExtractionStatus::Building { .. }) {
+        match probe_building_index(&paths) {
+            Ok(BuildingProbe::Running) => return Err(AnotherProcessRebuilding { project }.into()),
+            // The build ended, or the state moved on, between the two reads.
+            Ok(BuildingProbe::NotBuilding) => status = Store::extraction_status(&paths),
+            // A lease error other than the timeout, such as an index without
+            // its permanent lock, keeps the interrupted-build recovery.
+            Ok(BuildingProbe::Unfinished) | Err(_) => {}
+        }
+    }
+    match status {
         ExtractionStatus::Current if paths.current_db().is_file() => Ok(project),
         ExtractionStatus::Current => bail!(
             "CodeGraph index state is current in {}, but {} is missing; no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -rf -- \"{}\" && codegraph init \"{}\"`.",
