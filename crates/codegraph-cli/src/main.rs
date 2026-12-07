@@ -1564,8 +1564,10 @@ fn system_reminder_tag_len(after_name: &str) -> Option<usize> {
 /// notification, a subagent hand-back, another session's message), gets
 /// nothing. Project resolution: payload `.cwd` →
 /// `--path` → cwd; a system or credential folder gets nothing
-/// ([`prompt_hook_project`]). Honors the `CODEGRAPH_NO_PROMPT_HOOK`/`CODEGRAPH_PROMPT_HOOK`
-/// kill-switch. Degradable by contract: every failure path exits 0 silently.
+/// ([`prompt_hook_project`]), and so does an index another process is writing
+/// once the hook has waited [`STATUS_LEASE_TIMEOUT`] for its lease. Honors the
+/// `CODEGRAPH_NO_PROMPT_HOOK`/`CODEGRAPH_PROMPT_HOOK` kill-switch. Degradable
+/// by contract: every failure path exits 0 silently.
 fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
     if matches!(std::env::var("CODEGRAPH_NO_PROMPT_HOOK"), Ok(v) if v == "1")
         || matches!(std::env::var("CODEGRAPH_PROMPT_HOOK"), Ok(v) if v == "0")
@@ -1632,7 +1634,12 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         return Ok(());
     }
 
-    let engine = match codegraph_mcp::CodeGraphEngine::open(&project) {
+    // A process writing the index, a rebuild or an incremental sync, holds its
+    // lease exclusively. The hook runs on every prompt, so it waits for the
+    // lease only as long as `status` does and then stays out, injecting
+    // nothing, instead of holding the prompt as long as a read command waits
+    // (#2936).
+    let engine = match codegraph_mcp::CodeGraphEngine::open_within(&project, STATUS_LEASE_TIMEOUT) {
         Ok(engine) => engine,
         Err(_) => return Ok(()),
     };

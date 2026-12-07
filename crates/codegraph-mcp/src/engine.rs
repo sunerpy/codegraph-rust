@@ -184,14 +184,23 @@ impl CodeGraphEngine {
     /// directory). An unsafe or aliased
     /// configured root errors here rather than opening a reconstructed path.
     pub fn open(project_root: &Path) -> anyhow::Result<Self> {
+        Self::open_within(project_root, Self::READ_LEASE_TIMEOUT)
+    }
+
+    /// [`Self::open`], waiting at most `lease_timeout` for the index's shared
+    /// lease. A process writing the index, a rebuild or an incremental sync,
+    /// holds that lease exclusively; once `lease_timeout` has passed, the open
+    /// fails with the lease timeout and never opens the database. The wait
+    /// starts when the lease is first tried, after the project's configuration
+    /// is read.
+    pub fn open_within(project_root: &Path, lease_timeout: Duration) -> anyhow::Result<Self> {
         let paths = codegraph_core::IndexPaths::resolve(
             project_root,
             std::env::var("CODEGRAPH_DIR").ok().as_deref(),
         )?;
         let config = Config::load_for_paths(None, &paths)?;
         let deprioritize = Arc::new(DeprioritizeMatcher::load_for_paths(&paths, &config));
-        let store =
-            Store::open_for_read(&paths, Instant::now() + Self::READ_LEASE_TIMEOUT, || false)?;
+        let store = Store::open_for_read(&paths, Instant::now() + lease_timeout, || false)?;
         Ok(Self {
             store,
             project_root: project_root.to_path_buf(),
