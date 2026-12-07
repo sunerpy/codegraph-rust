@@ -6,7 +6,21 @@
 //! (`tests/scope/scan_watch_scope.rs`, a module of the
 //! `include_scan_watch_parity` test binary).
 
+use std::fs;
+use std::path::Path;
+
 use crate::support::{Graph, Project, assert_edge, assert_no_edge};
+
+/// Whether the file system holding `root` tells apart two names that differ
+/// only in case. NTFS and APFS do not by default: there a fixture path that
+/// differs from another only in case lands in the other's folder.
+fn tells_case_apart(root: &Path) -> bool {
+    let probe = root.join("case-probe");
+    fs::write(&probe, "").unwrap();
+    let apart = !root.join("CASE-PROBE").exists();
+    fs::remove_file(&probe).unwrap();
+    apart
+}
 
 /// Every edge but `contains` leaving the nodes of `file`, as
 /// `kind name@file`, sorted (upstream's `edgesFrom`).
@@ -253,12 +267,23 @@ fn pr2687_a_go_or_csharp_module_kept_in_a_build_folder_below_src_is_indexed() {
         .file(
             "tools/src/build/BuildManager.cs",
             "namespace Tools.Build\n{\n    public class BuildManager\n    {\n        public void Run() { }\n    }\n}\n",
-        )
-        .file(
+        );
+    // `tools/src/Build/` is a folder beside `tools/src/build/` only where the
+    // file system tells names apart by case; elsewhere the file lands in
+    // `tools/src/build/`.
+    let apart = tells_case_apart(project.root());
+    let project = if apart {
+        project.file(
             "tools/src/Build/Upper.cs",
             "namespace Tools.Upper\n{\n    public class Upper\n    {\n        public void Go() { }\n    }\n}\n",
         )
-        .index();
+    } else {
+        println!(
+            "the file system ignores case: tools/src/Build/Upper.cs, which would land in tools/src/build/, is not written or checked"
+        );
+        project
+    };
+    let project = project.index();
     let graph = project.graph();
     assert!(
         names_in(graph, "src/go/build/build.go").contains(&"Import".to_string()),
@@ -275,11 +300,13 @@ fn pr2687_a_go_or_csharp_module_kept_in_a_build_folder_below_src_is_indexed() {
     }
     // A folder named `Build` was never one the default `build` entry names,
     // so it was indexed before too.
-    assert!(
-        names_in(graph, "tools/src/Build/Upper.cs").contains(&"Upper".to_string()),
-        "{}",
-        graph.report()
-    );
+    if apart {
+        assert!(
+            names_in(graph, "tools/src/Build/Upper.cs").contains(&"Upper".to_string()),
+            "{}",
+            graph.report()
+        );
+    }
 }
 
 /// Upstream #2695 (`src-build-folders.test.ts`, the Rust half): dioxus keeps

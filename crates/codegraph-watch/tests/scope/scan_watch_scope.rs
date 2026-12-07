@@ -53,6 +53,17 @@ fn policy(root: &Path, options: &ExtractOptions) -> WatchPolicy {
     )
 }
 
+/// Whether the file system holding `root` tells apart two names that differ
+/// only in case. NTFS and APFS do not by default: there a fixture path that
+/// differs from another only in case lands in the other's folder.
+fn tells_case_apart(root: &Path) -> bool {
+    let probe = root.join("case-probe");
+    fs::write(&probe, "").unwrap();
+    let apart = !root.join("CASE-PROBE").exists();
+    fs::remove_file(&probe).unwrap();
+    apart
+}
+
 /// The folders above `relative`, root-relative: `a`, `a/b` for `a/b/c.ts`.
 fn folders_above(relative: &str) -> Vec<String> {
     let parts: Vec<&str> = relative.split('/').collect();
@@ -101,7 +112,7 @@ fn assert_scope(root: &Path, options: &ExtractOptions, kept: &[&str], dropped: &
 #[test]
 fn a_build_folder_below_src_keeps_its_hand_written_web_source() {
     let root = project("src-build-web");
-    let kept = [
+    let mut kept = vec![
         "src/build/constants.ts",
         "src/build/legacy/build_page/build_page.tsx",
         "src/build/nested/build/deep.ts",
@@ -139,6 +150,14 @@ fn a_build_folder_below_src_keeps_its_hand_written_web_source() {
         "packages/app/build/index.ts",
         "tools/build/release.ts",
     ];
+    // `Src/` is a folder beside `src/` only where the file system tells
+    // names apart by case; elsewhere the file lands in `src/build/`.
+    if !tells_case_apart(&root) {
+        kept.retain(|file| *file != "Src/build/capital_src.ts");
+        println!(
+            "the file system ignores case: Src/build/capital_src.ts, which would land in src/build/, is not written or checked"
+        );
+    }
     touch_all(&root, &kept);
     touch_all(&root, &dropped);
     write(&root, "src/client/package.json", "{\"name\":\"client\"}");
