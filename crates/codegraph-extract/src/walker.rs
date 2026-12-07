@@ -10743,6 +10743,275 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {kind:?} {name}"))
     }
 
+    // ---- Value signatures: cut in UTF-16 code units, as upstream counts ----
+
+    /// The three initializers a value signature is checked on, each written
+    /// `open`, a body, then `close` (both ASCII), with the signature upstream
+    /// writes for it, `= ${text.slice(0, 100)}` and `...` when the text's
+    /// `length` is 100 or more, in UTF-16 code units:
+    /// - 50 CJK characters, 150 bytes but fewer than 100 units: no `...`;
+    /// - an emoji whose pair the 100th unit splits: the cut writes U+FFFD
+    ///   (upstream keeps the high half, which its SQLite binding stores as
+    ///   U+FFFD), then `...`;
+    /// - exactly 100 ASCII units: `...`.
+    fn signature_cut_values(open: &str, close: &str) -> [(String, String); 3] {
+        let cjk = format!("{open}{}{close}", "中".repeat(50));
+        let pad = "a".repeat(99 - open.len());
+        let split = format!("{open}{pad}\u{1F600}{close}");
+        let ascii = format!(
+            "{open}{}{close}",
+            "x".repeat(100 - open.len() - close.len())
+        );
+        [
+            (cjk.clone(), format!("= {cjk}")),
+            (split, format!("= {open}{pad}\u{FFFD}...")),
+            (ascii.clone(), format!("= {ascii}...")),
+        ]
+    }
+
+    /// Extracts the source `declare` writes for the three [`signature_cut_values`]
+    /// bound to `CJK`, `SPLIT` and `ASCII`, and checks that each name has one
+    /// signed node, with the signature upstream writes.
+    #[track_caller]
+    fn assert_signature_cuts(
+        file: &str,
+        lang: Language,
+        (open, close): (&str, &str),
+        declare: impl Fn(&[(&str, &str)]) -> String,
+    ) {
+        let values = signature_cut_values(open, close);
+        let names = ["CJK", "SPLIT", "ASCII"];
+        let bindings = names
+            .iter()
+            .zip(&values)
+            .map(|(name, (text, _))| (*name, text.as_str()))
+            .collect::<Vec<_>>();
+        let source = declare(&bindings);
+        let (nodes, _) = run(file, &source, lang);
+        let signatures = names
+            .iter()
+            .map(|name| {
+                let signatures = nodes
+                    .iter()
+                    .filter(|node| node.name == *name)
+                    .filter_map(|node| node.signature.as_deref())
+                    .collect::<Vec<_>>();
+                (*name, signatures)
+            })
+            .collect::<Vec<_>>();
+        let expected = names
+            .iter()
+            .zip(&values)
+            .map(|(name, (_, expected))| (*name, vec![expected.as_str()]))
+            .collect::<Vec<_>>();
+        assert_eq!(signatures, expected, "{lang:?}\n{source}");
+    }
+
+    #[test]
+    fn typescript_variable_signature_counts_utf16_units() {
+        assert_signature_cuts(
+            "src/values.ts",
+            Language::TypeScript,
+            ("\"", "\""),
+            |bindings| {
+                bindings
+                    .iter()
+                    .map(|(name, value)| format!("export const {name} = {value};\n"))
+                    .collect()
+            },
+        );
+    }
+
+    #[test]
+    fn javascript_local_object_owner_signature_counts_utf16_units() {
+        assert_signature_cuts(
+            "src/owners.js",
+            Language::JavaScript,
+            ("{f() {}, k: \"", "\"}"),
+            |bindings| {
+                let locals = bindings
+                    .iter()
+                    .map(|(name, value)| format!("  const {name} = {value};\n"))
+                    .collect::<String>();
+                format!("function outer() {{\n{locals}}}\n")
+            },
+        );
+    }
+
+    #[test]
+    fn javascript_assigned_object_owner_signature_counts_utf16_units() {
+        assert_signature_cuts(
+            "src/globals.js",
+            Language::JavaScript,
+            ("{f() {}, k: \"", "\"}"),
+            |bindings| {
+                bindings
+                    .iter()
+                    .map(|(name, value)| format!("window.{name} = {value};\n"))
+                    .collect()
+            },
+        );
+    }
+
+    #[test]
+    fn rust_value_item_signature_counts_utf16_units() {
+        assert_signature_cuts("src/values.rs", Language::Rust, ("\"", "\""), |bindings| {
+            bindings
+                .iter()
+                .map(|(name, value)| format!("pub const {name}: &str = {value};\n"))
+                .collect()
+        });
+    }
+
+    #[test]
+    fn ruby_constant_signature_counts_utf16_units() {
+        assert_signature_cuts("lib/values.rb", Language::Ruby, ("\"", "\""), |bindings| {
+            bindings
+                .iter()
+                .map(|(name, value)| format!("{name} = {value}\n"))
+                .collect()
+        });
+    }
+
+    #[test]
+    fn c_global_signature_counts_utf16_units() {
+        assert_signature_cuts("src/values.c", Language::C, ("\"", "\""), |bindings| {
+            bindings
+                .iter()
+                .map(|(name, value)| format!("const char *{name} = {value};\n"))
+                .collect()
+        });
+    }
+
+    #[test]
+    fn dart_constant_signature_counts_utf16_units() {
+        assert_signature_cuts("lib/values.dart", Language::Dart, ("'", "'"), |bindings| {
+            bindings
+                .iter()
+                .map(|(name, value)| format!("const {name} = {value};\n"))
+                .collect()
+        });
+    }
+
+    #[test]
+    fn go_variable_signature_counts_utf16_units() {
+        assert_signature_cuts("values.go", Language::Go, ("\"", "\""), |bindings| {
+            let vars = bindings
+                .iter()
+                .map(|(name, value)| format!("var {name} = {value}\n"))
+                .collect::<String>();
+            format!("package values\n\n{vars}")
+        });
+    }
+
+    #[test]
+    fn python_assignment_signature_counts_utf16_units() {
+        assert_signature_cuts(
+            "pkg/values.py",
+            Language::Python,
+            ("\"", "\""),
+            |bindings| {
+                bindings
+                    .iter()
+                    .map(|(name, value)| format!("{name} = {value}\n"))
+                    .collect()
+            },
+        );
+    }
+
+    #[test]
+    fn lua_variable_signature_counts_utf16_units() {
+        assert_signature_cuts("values.lua", Language::Lua, ("\"", "\""), |bindings| {
+            bindings
+                .iter()
+                .map(|(name, value)| format!("local {name} = {value}\n"))
+                .collect()
+        });
+    }
+
+    #[test]
+    fn nix_binding_signature_counts_utf16_units() {
+        assert_signature_cuts("values.nix", Language::Nix, ("\"", "\""), |bindings| {
+            let attrs = bindings
+                .iter()
+                .map(|(name, value)| format!("  {name} = {value};\n"))
+                .collect::<String>();
+            format!("{{\n{attrs}}}\n")
+        });
+    }
+
+    /// A zero-width initializer, as error recovery reads `var broken = ;`.
+    fn with_empty_initializer(
+        source: &str,
+        lang: Language,
+        test: impl FnOnce(super::SyntaxNode<'_>, &str),
+    ) {
+        let spec = crate::lang::spec_for_language(lang).expect("grammar");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&spec.tree_sitter_language_for_source(source))
+            .expect("grammar");
+        let tree = parser.parse(source, None).expect("tree");
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.is_named() && node.start_byte() == node.end_byte() {
+                return test(node, source);
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.children(&mut cursor));
+        }
+        panic!("no zero-width node in {source:?}");
+    }
+
+    /// An empty initializer keeps the form `value_signature` gives it, `= `.
+    #[test]
+    fn value_signature_of_an_empty_initializer_is_bare() {
+        with_empty_initializer(
+            "package p\n\nvar broken = ;\n",
+            Language::Go,
+            |value, source| {
+                assert_eq!(super::node_text(value, source), "");
+                assert_eq!(
+                    super::value_signature(Some(value), source).as_deref(),
+                    Some("= ")
+                );
+            },
+        );
+        // A C global, one of its callers, reads `int broken = ;` the same way.
+        let (nodes, _) = run("src/broken.c", "int broken = ;\n", Language::C);
+        assert_eq!(
+            node(&nodes, NodeKind::Variable, "broken")
+                .signature
+                .as_deref(),
+            Some("= ")
+        );
+    }
+
+    /// An empty initializer keeps the form `utf16_value_signature` gives
+    /// it, none, as do Go's and Nix's declarations.
+    #[test]
+    fn utf16_value_signature_of_an_empty_initializer_is_none() {
+        with_empty_initializer(
+            "package p\n\nvar broken = ;\n",
+            Language::Go,
+            |value, source| {
+                assert_eq!(super::node_text(value, source), "");
+                assert_eq!(super::utf16_value_signature(Some(value), source), None);
+            },
+        );
+        for (file, source, lang) in [
+            ("broken.go", "package p\n\nvar broken = ;\n", Language::Go),
+            ("broken.nix", "{\n  broken = ;\n}\n", Language::Nix),
+        ] {
+            let (nodes, _) = run(file, source, lang);
+            assert_eq!(
+                node(&nodes, NodeKind::Variable, "broken").signature,
+                None,
+                "{lang:?}"
+            );
+        }
+    }
+
     // ---- R language (hook-driven; no R node types in the generic walker) ----
 
     #[test]

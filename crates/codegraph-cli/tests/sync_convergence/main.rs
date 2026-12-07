@@ -1565,6 +1565,7 @@ matrix! {
     tsx_tag_becomes_a_parameter_body_edit,
     tsx_route_element_body_edit,
     tsx_wrapper_value_body_edit,
+    non_ascii_constant_value_edited,
     tsx_framework_edge_keeps_its_resolvers_name,
     typescript_interface_moves_into_a_declare_module_body,
     vue_options_api_this_call_body_edit,

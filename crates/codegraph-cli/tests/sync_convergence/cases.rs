@@ -1285,6 +1285,50 @@ pub fn tsx_wrapper_value_body_edit() -> Case {
         .no_edge_after("function App", "references", "function Table @src/other/Table.tsx")
 }
 
+/// A constant's non-ASCII value is edited in place. Its signature is cut at
+/// 100 UTF-16 code units, as upstream counts them: 50 CJK characters (150
+/// bytes) keep no `...`, and an emoji the cut splits is written U+FFFD. The
+/// edited file's signatures after a sync are a fresh index's.
+pub fn non_ascii_constant_value_edited() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript, Language::Go])
+        .file(
+            "src/greeting.ts",
+            "export const GREETING = \"欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱\";\n\nexport function greet() {\n  return GREETING;\n}\n",
+        )
+        .file(
+            "greeting/greeting.go",
+            "package greeting\n\nconst Greeting = \"欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱\"\n\nfunc Greet() string {\n\treturn Greeting\n}\n",
+        )
+        .write(
+            "src/greeting.ts",
+            concat!(
+                "export const GREETING = \"",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\";\n\nexport function greet() {\n  return GREETING;\n}\n",
+            ),
+        )
+        .write(
+            "greeting/greeting.go",
+            concat!(
+                "package greeting\n\nconst Greeting = \"",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\"\n\nfunc Greet() string {\n\treturn Greeting\n}\n",
+            ),
+        )
+        .named_before("constant", "GREETING")
+        .named_after("constant", "GREETING")
+        .named_before("constant", "Greeting")
+        .named_after("constant", "Greeting")
+}
+
 /// W7-04b (upstream #2159): the edge the React resolver makes names it in
 /// `metadata.framework`, and the file's re-extraction draws it again with the
 /// name, as a fresh index does.
