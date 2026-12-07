@@ -4396,4 +4396,45 @@ mod tests {
         assert_eq!(ws.by_name.get("data4"), None, "the refused member");
         assert!(read.truncated, "the load says it stopped");
     }
+
+    /// A folder's entry is read once a load and a refusal is kept as a read
+    /// is, so every name on a folder whose `main` read the budget refused
+    /// is refused with it: `data4b`, which names `data4`'s folder after
+    /// `data4` does, finds no entry there and no folder to fall back to.
+    #[test]
+    fn every_name_on_a_refused_ohpm_folder_resolves_to_nothing() {
+        let root =
+            refused_ohpm_main_project("ohpm-main-refused-names", &[("data4b", "core/data4")]);
+        let read = read_workspace(&root.to_string_lossy());
+        std::fs::remove_dir_all(&root).ok();
+        let ws = read.packages.expect("the ohpm members");
+        for name in ["data4", "data4b"] {
+            assert_eq!(ws.by_name.get(name), None, "{name}");
+            assert_eq!(resolve_workspace_import(name, &ws), None, "{name}");
+        }
+        assert_eq!(
+            ws.by_name.keys().collect::<Vec<_>>(),
+            ["data1", "data2", "data3"]
+        );
+        assert!(read.truncated, "the load says it stopped");
+    }
+
+    /// No import of a name whose `main` read the budget refused resolves:
+    /// neither the bare name nor a path into its folder, which a member read
+    /// whole resolves to the path in its folder.
+    #[test]
+    fn no_import_into_a_refused_ohpm_folder_resolves() {
+        let root = refused_ohpm_main_project("ohpm-main-refused-paths", &[]);
+        let read = read_workspace(&root.to_string_lossy());
+        std::fs::remove_dir_all(&root).ok();
+        let ws = read.packages.expect("the ohpm members");
+        for import in ["data4", "data4/Index", "data4/src/main/ets/CartRepository"] {
+            assert_eq!(resolve_workspace_import(import, &ws), None, "{import}");
+        }
+        assert_eq!(
+            resolve_workspace_import("data3/src/main/ets/CartRepository", &ws),
+            Some("core/data3/src/main/ets/CartRepository".to_string())
+        );
+        assert!(read.truncated, "the load says it stopped");
+    }
 }
