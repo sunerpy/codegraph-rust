@@ -383,19 +383,31 @@ one also declares. A wildcard never matches a dot folder, `node_modules` or
 writes out is entered whatever its name. One load reads each entry once, by its
 normalized text, lists each folder once, however many globs reach it, and reads
 each folder's manifest once; its globs together list at most 10,000 folders,
-none more than eight levels below its glob's literal prefix, and the load takes
-at most 200,000 matching steps: a glob matching a folder's name, each place a
-negated glob may be at matching a folder of a member's path, and an exact
-entry, or a `**` that matches no folder, naming its folder each take one, and
-each expression a wildcard compiles, a negated glob's too, takes 500, so one
-load compiles at most 400 expressions and decides at most 200,000 folders. A
-walk lists no folder once the steps are spent, and a run of `**` is read as
-one. When an index's or a sync's control-input read of the workspace stops at
-either budget, the process logs a warning, once for each project, and each
-later read that stops logs it at debug level (a daemon reads the workspace
-again on every sync). A load that stops finds no member after the point it
-stopped. What a negated glob (`!**/example`) matches is no member, and neither
-is a folder whose negation check the budget refuses. An entry is read with `\` as `/` and
+none more than eight levels below its glob's literal prefix, and the load counts
+its work against one budget of 200,000 steps: a glob matching a folder's name,
+each place a negated glob may be at matching a folder of a member's path, and
+an exact entry, or a `**` that matches no folder, naming its folder each take
+one; a wildcard match takes one for each 32 of its byte pairs (the segment's
+bytes times the name's), the first of them that step, so `*` on a name of up to
+32 bytes still takes one; compiling a wildcard segment's expression, a negated
+glob's too, takes 500 for each 32 bytes of the segment; and probing a member
+folder's manifest takes 18, its first 4 KiB included, and each further 4 KiB
+it reads 220. These rates follow the costs measured: the worst for a match, a
+compile and a piece, and a small manifest's for a probe. So one load compiles
+at most 12,800 bytes of segment (and at most 400 expressions),
+matches at most 6.4 million byte pairs beyond the first 32 of each match,
+probes at most about 10,500 manifests and reads at most about 3.6 MiB of them
+past their first 4 KiB. A charge past those first steps is taken only when the
+budget holds it whole, and otherwise its work is not done: the walk stops
+there, keeping the members it found, a folder whose negation check, probe or
+read the budget refuses is no member, and later entries go on with the steps
+left. A walk lists no folder once the steps are spent, and a run of `**` is
+read as one. When an index's or a sync's control-input read of the workspace
+stops at either budget, the process logs a warning, once for each project, and
+each later read that stops logs it at debug level (a daemon reads the
+workspace again on every sync). A load whose budget is spent finds no member
+past the point it stopped. What a negated glob (`!**/example`) matches is no
+member. An entry is read with `\` as `/` and
 normalized lexically (`lexical_relative`): one that could leave the root
 (`../x`, `../*`, `packages/../../x`, an absolute, drive or UNC path) names no
 member, and nothing outside the project is read or listed for it. Every folder

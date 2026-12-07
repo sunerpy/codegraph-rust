@@ -1013,23 +1013,34 @@ to match.
   reads each workspace entry once, by its normalized text, lists each folder
   once however many globs reach it, and reads each folder's manifest once. Its
   globs share one budget of 10,000 distinct folders, queued in the order the
-  globs walk them, only the folders a walk lists counted, and one budget of
-  200,000 matching steps: a glob matching one folder's name, each place a
-  negated glob may be at matching one folder of a member's path, and an
-  exact entry, or a `**` that matches no folder, naming its folder each take
-  one. Compiling a wildcard segment's expression, a positive or a negated
-  glob's, takes 500 of those steps, so one load compiles at most 400
-  expressions however few names each glob matches, and decides at most
-  200,000 folders however many entries it reads. Past either budget, the
-  walks stop where they are, as a single glob's does at its folder budget,
-  and list no more folders, a folder whose negation check the budget refuses
-  is no member, and the process warns once for each project. colby gives
-  each glob its own budget of 10,000 folders, lists a folder for each glob
-  that reaches it and bounds neither a glob's matching, a negated glob's or
-  an exact entry's, nor its compiles, so a root manifest that repeats `**`,
-  or lists many globs, exact entries or negated globs over the same folders,
-  multiplies what one load lists and matches, and entries that together pass
-  either budget find members a Rust load does not (`workspace_packages.rs`).
+  globs walk them, only the folders a walk lists counted, and the load counts
+  its work against one budget of 200,000 steps: a glob matching one folder's
+  name, each place a negated glob may be at matching one folder of a member's
+  path, and an exact entry, or a `**` that matches no folder, naming its
+  folder each take one; a wildcard match takes one for each 32 of its byte
+  pairs (its segment's bytes times the name's), the first of them that step;
+  compiling a wildcard segment's expression, a positive or a negated glob's,
+  takes 500 for each 32 bytes of the segment; and probing a member folder's
+  manifest takes 18, its first 4 KiB included, and each further 4 KiB it
+  reads 220. The rates follow the costs measured: the worst for a match, a
+  compile and a piece, and a small manifest's for a probe. So one load
+  compiles at most 12,800 bytes of segment and 400 expressions, matches at
+  most 6.4 million byte pairs beyond the first 32 of each match, probes at
+  most about 10,500 manifests and reads at most about 3.6 MiB of them past
+  their first 4 KiB, however many entries it reads. A charge past those first
+  steps is taken only when the budget holds it whole; otherwise its work is
+  not done: the walk stops there, a folder whose negation check, probe or
+  read the budget refuses is no member, and later entries go on with the
+  steps left. Once a budget is spent, the walks stop where they are, as a
+  single glob's does at its folder budget, and list no more folders, and the
+  process warns once for each project. colby gives each glob its own budget
+  of 10,000 folders, lists a folder for each glob that reaches it and bounds
+  neither a glob's matching, a negated glob's or an exact entry's, nor its
+  compiles or manifest reads, so a root manifest that repeats `**`, lists
+  many globs, exact entries or negated globs over the same folders, or writes
+  long wildcard segments, multiplies what one load lists, matches, compiles
+  and reads, and entries that together pass either budget find members a
+  Rust load does not (`workspace_packages.rs`).
 - **ohpm workspace members (W7-24a1).** The walk for `oh-package.json5` lists
   each directory in name order, where colby reads `readdir` order, which
   decides what its directory budget cuts; it follows no link to a directory

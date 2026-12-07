@@ -17,15 +17,21 @@
 //! member. One load reads each entry once, lists each folder once and reads
 //! each folder's manifest once, its globs together at most 10,000 folders
 //! (KEEP-RUST: upstream gives each glob 10,000), none more than eight levels
-//! below its glob's literal prefix, and takes at most 200,000 matching steps
-//! (KEEP-RUST: upstream has no such bound): a glob matching a folder's name,
-//! each place a negated glob may be at matching a folder of a member's path,
-//! and an exact entry, or a `**` that matches no folder, naming its folder
-//! each take one, and each expression a wildcard compiles takes 500, so a
-//! load compiles at most 400 expressions and decides at most 200,000
-//! folders. A load that stops at either budget finds no member after the
-//! point it stopped, and a folder whose negation check the budget refuses
-//! is no member. A run of `**` is read as one.
+//! below its glob's literal prefix, and counts its work against one budget
+//! of 200,000 steps (KEEP-RUST: upstream has no such bound): a glob matching
+//! a folder's name, each place a negated glob may be at matching a folder of
+//! a member's path, and an exact entry, or a `**` that matches no folder,
+//! naming its folder each take one; a wildcard match takes one for each 32
+//! of its byte pairs, the segment's bytes times the name's, the first of
+//! them that step; compiling a wildcard segment takes 500 for each 32 of its
+//! bytes; and probing a member folder's manifest takes 18, its first 4 KiB
+//! included, and each further 4 KiB it reads 220. A charge past those first
+//! steps is taken only when the budget holds it whole, and the work it
+//! would pay for is not done: the walk stops there, keeping the members it
+//! found, a folder whose negation check, probe or read the budget refuses is
+//! no member, and later entries go on with the steps left. Once a budget is
+//! spent, the load finds no member past the point it stopped. A run of `**`
+//! is read as one.
 //!
 //! A member is a folder of the project (upstream `d2facd72`, #3351): an entry
 //! is read with `\` as `/` and normalized lexically (`./packages/*` is
@@ -69,9 +75,10 @@ thread_local! {
 }
 
 /// What one load read and listed, each once, in the order it first did, and
-/// whether it stopped at the folder budget or the step budget (a compile
-/// counting as 500 steps): a member after the point it stopped is not found,
-/// and a folder whose negation check the budget refused is no member.
+/// whether a budget stopped it: the folder budget, or the step budget, which
+/// also refuses a charge it cannot hold whole. A member past the point a walk
+/// stopped is not found, and a folder whose negation check, manifest probe or
+/// read the budget refused is no member.
 #[derive(Default)]
 struct Reads {
     inputs: Vec<WorkspaceInput>,
@@ -92,10 +99,10 @@ fn note_read(input: WorkspaceInput) {
     });
 }
 
-/// Record that the load stopped at the folder budget or the step budget (a
-/// compile counting as 500 steps): a member after the point it stopped is
-/// not found, and a folder whose negation check the budget refused is no
-/// member.
+/// Record that a budget stopped the load: the folder budget, or the step
+/// budget, which also refuses a charge it cannot hold whole. A member past
+/// the point a walk stopped is not found, and a folder whose negation check,
+/// manifest probe or read the budget refused is no member.
 fn note_truncated() {
     READS.with(|reads| {
         if let Some(reads) = reads.borrow_mut().as_mut() {
@@ -123,10 +130,11 @@ pub struct WorkspaceRead {
     pub inputs: Vec<WorkspaceInput>,
     /// The members it found.
     pub packages: Option<WorkspacePackages>,
-    /// Whether it stopped at the folder budget ([`GLOB_DIR_BUDGET`]) or the
-    /// step budget ([`GLOB_STEP_BUDGET`], a compile counting as 500 steps):
-    /// a member after the point it stopped is not found, and a folder whose
-    /// negation check the budget refused is no member.
+    /// Whether a budget stopped it: the folder budget ([`GLOB_DIR_BUDGET`]),
+    /// or the step budget ([`GLOB_STEP_BUDGET`]), which also refuses a charge
+    /// it cannot hold whole. A member past the point a walk stopped is not
+    /// found, and a folder whose negation check, manifest probe or read the
+    /// budget refused is no member.
     pub truncated: bool,
 }
 
@@ -648,16 +656,20 @@ const GLOBSTAR_MAX_DEPTH: usize = 8;
 /// How many distinct folders one load's glob walks list at most, together
 /// (upstream `GLOB_DIR_BUDGET`, which is each glob's).
 pub const GLOB_DIR_BUDGET: usize = 10_000;
-/// How many matching steps one load takes at most, its walks, exact entries
-/// and negated globs together (KEEP-RUST: upstream has no such bound): a step
-/// is one glob matching one folder's name, one place a negated glob may be
-/// at matching one folder of a member's path, or an exact entry, or a `**`
-/// that matches no folder, naming its folder, and compiling a wildcard
-/// segment's expression, a negated glob's too, takes 500
-/// (`GLOB_COMPILE_STEPS`). Each glob walks the folders it reaches whatever
-/// another glob walked, so distinct entries over the same folders cost
-/// entries times folders; the bound leaves room for twenty globs that each
-/// match every one of the [`GLOB_DIR_BUDGET`] folders a load may list.
+/// How many steps one load's work takes at most, its walks, exact entries,
+/// negated globs and member manifests together (KEEP-RUST: upstream has no
+/// such bound): a step is one glob matching one folder's name, one place a
+/// negated glob may be at matching one folder of a member's path, or an
+/// exact entry, or a `**` that matches no folder, naming its folder. A
+/// wildcard match takes `match_steps`, the first of them that step;
+/// compiling a wildcard segment's expression, a negated glob's too,
+/// `compile_steps`; and probing a member folder's manifest
+/// `MANIFEST_PROBE_STEPS`, each piece it reads past the first
+/// `MANIFEST_PIECE_STEPS` more. Each glob walks the folders it reaches
+/// whatever another glob walked, so distinct entries over the same folders
+/// cost entries times folders; the bound leaves room for a glob that
+/// matches every one of the [`GLOB_DIR_BUDGET`] folders a load may list and
+/// probes each one's small manifest (190,000 steps).
 pub const GLOB_STEP_BUDGET: usize = 200_000;
 /// How many of [`GLOB_STEP_BUDGET`]'s steps compiling each
 /// [`GLOB_COMPILE_BYTES`] bytes of a wildcard segment's expression takes
@@ -705,7 +717,7 @@ enum SegmentKind {
     /// none when it does not compile. The expression is compiled the first
     /// time a name is matched against the segment, so a glob that matches
     /// no name compiles none, and the compile takes its steps of the load's
-    /// budget ([`GLOB_COMPILE_STEPS`]).
+    /// budget ([`compile_steps`]).
     Wildcard(OnceCell<Option<regex::Regex>>),
 }
 
@@ -961,9 +973,9 @@ fn list_folder(project_root: &str, relative: &str) -> Vec<String> {
 /// [`GLOB_DIR_BUDGET`] distinct folders are queued for listing across the
 /// load's globs, the first in the order the globs walk them. Only a folder
 /// a walk goes on to list is queued, as upstream counts only the folders
-/// it reads. The load's walks, exact entries and negated globs together
-/// take at most [`GLOB_STEP_BUDGET`] matching steps, an expression they
-/// compile counting as [`GLOB_COMPILE_STEPS`].
+/// it reads. The load's walks, exact entries, negated globs and member
+/// manifests together take at most [`GLOB_STEP_BUDGET`] steps, charged as
+/// that constant says.
 struct GlobWalk<L> {
     /// The names of the folders in a folder, by project path (`""` the
     /// root), in any order.
@@ -972,10 +984,11 @@ struct GlobWalk<L> {
     listed: HashMap<String, Vec<String>>,
     /// Each folder queued for listing so far.
     admitted: HashSet<String>,
-    /// The matching steps the load took ([`GLOB_STEP_BUDGET`]), its compiles
-    /// included.
+    /// The steps the load took ([`GLOB_STEP_BUDGET`]), its matches,
+    /// compiles and manifest reads included.
     steps: usize,
-    /// Whether a budget left a folder unqueued or a name unmatched.
+    /// Whether a budget left a folder unqueued, or a name unmatched, an
+    /// expression uncompiled or a manifest unread.
     truncated: bool,
 }
 
@@ -1067,9 +1080,9 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
 /// [`GLOBSTAR_MAX_DEPTH`] levels below the prefix, and none past `walk`'s
 /// budget; each folder it lists is a workspace input. A folder the last
 /// level matches is a member or nothing, and takes no place in the budget.
-/// It stops where it is once the load has taken [`GLOB_STEP_BUDGET`]
-/// steps, an expression it compiles counting as [`GLOB_COMPILE_STEPS`],
-/// keeping the members it found, and lists no folder after that.
+/// It stops where it is, keeping the members it found, at a match or a
+/// compile the budget cannot hold whole, or once the load has taken
+/// [`GLOB_STEP_BUDGET`] steps, after which it lists no folder.
 fn expand_in<L: FnMut(&str) -> Vec<String>>(
     walk: &mut GlobWalk<L>,
     normalized: &str,
