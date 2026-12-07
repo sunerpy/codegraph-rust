@@ -154,8 +154,8 @@ fn damaged_recovery(db: &Path) -> Option<String> {
 /// The Store error `error` is or wraps. [`RebuildError::Store`] and
 /// [`UninitError::Store`] wrap one transparently: their `source()` is the
 /// Store error's own source, so a walk down the source chain never meets the
-/// Store error itself.
-fn store_error_of<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a StoreError> {
+/// Store error itself. The Windows and WSL guidance reads errors the same way.
+pub(crate) fn store_error_of<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a StoreError> {
     if let Some(store) = error.downcast_ref::<StoreError>() {
         return Some(store);
     }

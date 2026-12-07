@@ -87,7 +87,8 @@ SQLITE_CANTOPEN: Check that the folder exists and that you can read and write it
 
 Other result codes print the error alone. An I/O error on a project on a
 Windows drive that Windows and WSL share prints the WSL guidance instead of the
-`SQLITE_IOERR` line ([`cli.md`](cli.md#live-file-watch)).
+`SQLITE_IOERR` line, from `index --force` and `uninit --force` too
+([`cli.md`](cli.md#live-file-watch)).
 
 **Recovering a database SQLite cannot read.** For `SQLITE_CORRUPT` and
 `SQLITE_NOTADB` no CodeGraph command can recover the index: `codegraph index

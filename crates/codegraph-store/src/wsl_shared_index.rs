@@ -34,7 +34,7 @@ pub(crate) fn guidance_for(
         cause = current.source();
         Some(current)
     })
-    .find_map(|error| io_failure_database(error.downcast_ref::<StoreError>()?))?;
+    .find_map(|error| io_failure_database(crate::sqlite_open_guidance::store_error_of(error)?))?;
     let data_dir = db.parent()?;
     if data_dir.file_name()? != DEFAULT_CURRENT_DIR || !on_wsl_windows_drive(db) {
         return None;
