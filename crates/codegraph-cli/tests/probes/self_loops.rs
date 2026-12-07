@@ -50,7 +50,7 @@ fn self_loops_by_file<'g, 'f>(graph: &'g Graph, files: &[&'f str]) -> Vec<(&'f s
 /// word with `Node`, so nothing links the call (KEEP-RUST, KNOWN_DIFFS
 /// "Receiver words"), before the change as after it.
 #[test]
-fn n63_a_delegating_call_never_links_back_to_its_caller() {
+fn a_delegating_call_never_links_back_to_its_caller() {
     let project = Project::new()
         .file(
             "wrapper/Form.scala",
@@ -115,7 +115,7 @@ fn n63_a_delegating_call_never_links_back_to_its_caller() {
 /// not type, here a range variable over the type's own children. The same
 /// guess made from another method (`rebind`) is no self loop and stays.
 #[test]
-fn n63_recursion_the_receiver_allows_keeps_its_edge() {
+fn recursion_the_receiver_allows_keeps_its_edge() {
     let project = Project::new()
         .file(
             "src/Events/Values.cs",
@@ -180,7 +180,7 @@ fn n63_recursion_the_receiver_allows_keeps_its_edge() {
 /// no method of its own, while the same value taken in `relay` references
 /// `once`.
 #[test]
-fn n63_a_method_value_taken_through_another_object_references_no_self() {
+fn a_method_value_taken_through_another_object_references_no_self() {
     let project = Project::new()
         .file(
             "js/emitter.js",
