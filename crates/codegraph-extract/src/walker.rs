@@ -2625,18 +2625,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 self.node_stack.pop();
             }
         } else {
-            let init_value = node_text(value, self.source);
-            let init_slice: String = init_value.chars().take(100).collect();
-            let signature = if init_slice.is_empty() {
-                None
-            } else {
-                let ellipsis = if init_value.chars().count() >= 100 {
-                    "..."
-                } else {
-                    ""
-                };
-                Some(format!("= {init_slice}{ellipsis}"))
-            };
+            let signature = utf16_value_signature(Some(value), self.source);
             self.create_node(
                 NodeKind::Variable,
                 &name,
@@ -4767,13 +4756,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 }
             }
             let name = node_text(name_node, self.source);
-            let signature = value_node.map(|value| {
-                let init = node_text(value, self.source)
-                    .chars()
-                    .take(100)
-                    .collect::<String>();
-                format!("= {}{}", init, if init.len() >= 100 { "..." } else { "" })
-            });
+            let signature = value_signature(value_node, self.source);
             // A React component declared through a wrapper whose result is a
             // component (`forwardRef`/`memo`/`styled`, upstream #841 and
             // #2429). The initializer is a call or a tagged template, not a
@@ -5869,13 +5852,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             return;
         }
         let name = node_text(left, self.source);
-        let signature = child_by_field(node, "right").map(|value| {
-            let init = node_text(value, self.source)
-                .chars()
-                .take(100)
-                .collect::<String>();
-            format!("= {}{}", init, if init.len() >= 100 { "..." } else { "" })
-        });
+        let signature = value_signature(child_by_field(node, "right"), self.source);
         self.create_node(
             NodeKind::Variable,
             &name,
@@ -6021,13 +5998,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 continue;
             }
 
-            let signature = value.map(|value| {
-                let init = node_text(value, self.source)
-                    .chars()
-                    .take(100)
-                    .collect::<String>();
-                format!("= {}{}", init, if init.len() >= 100 { "..." } else { "" })
-            });
+            let signature = value_signature(value, self.source);
             self.create_node(
                 NodeKind::Variable,
                 &name,
@@ -9846,46 +9817,36 @@ fn is_r_constant_name(name: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '.' || c == '_')
 }
 
-/// `= <initializer>`, cut at 100 characters, as a value's signature.
-fn value_signature(value: Option<SyntaxNode<'_>>, source: &str) -> Option<String> {
-    value.map(|value| {
-        let init = node_text(value, source)
-            .chars()
-            .take(100)
-            .collect::<String>();
-        format!("= {}{}", init, if init.len() >= 100 { "..." } else { "" })
-    })
-}
+/// The UTF-16 code units of an initializer a value's signature keeps,
+/// upstream's `slice(0, 100)`.
+const VALUE_SIGNATURE_UNITS: usize = 100;
 
-/// A Go spec's signature as upstream writes it, `= ${text.slice(0, 100)}`
+/// A value's signature as upstream writes it, `= ${text.slice(0, 100)}`
 /// with `...` when the text's `length` is 100 or more, both in UTF-16 code
-/// units as JavaScript counts a string; none for an empty text. A pair the
-/// cut splits leaves upstream a lone high surrogate, which its SQLite
-/// binding stores as U+FFFD, so this writes U+FFFD. [`value_signature`]'s
-/// callers still count characters and bytes.
-fn utf16_value_signature(value: Option<SyntaxNode<'_>>, source: &str) -> Option<String> {
-    let text = node_text(value?, source);
-    if text.is_empty() {
-        return None;
-    }
-    let mut units = 0;
-    let mut init = String::new();
-    for c in text.chars() {
-        if units + c.len_utf16() > 100 {
-            if units < 100 {
-                init.push(char::REPLACEMENT_CHARACTER);
-            }
-            break;
-        }
-        units += c.len_utf16();
-        init.push(c);
-    }
-    let ellipsis = if text.encode_utf16().nth(99).is_some() {
+/// units as JavaScript counts a string: 50 CJK characters keep no `...`,
+/// and a pair the cut splits is written U+FFFD ([`utf16_prefix`]).
+fn utf16_signature(text: &str) -> String {
+    let init = utf16_prefix(text, VALUE_SIGNATURE_UNITS);
+    let ellipsis = if text.encode_utf16().nth(VALUE_SIGNATURE_UNITS - 1).is_some() {
         "..."
     } else {
         ""
     };
-    Some(format!("= {init}{ellipsis}"))
+    format!("= {init}{ellipsis}")
+}
+
+/// A value's signature, [`utf16_signature`] of its initializer: `= ` for an
+/// empty one.
+fn value_signature(value: Option<SyntaxNode<'_>>, source: &str) -> Option<String> {
+    value.map(|value| utf16_signature(&node_text(value, source)))
+}
+
+/// A Go spec's or a Nix binding's signature, [`utf16_signature`] of its
+/// initializer: none for an empty one, as upstream writes none for an empty
+/// `initValue`.
+fn utf16_value_signature(value: Option<SyntaxNode<'_>>, source: &str) -> Option<String> {
+    let text = node_text(value?, source);
+    (!text.is_empty()).then(|| utf16_signature(&text))
 }
 
 /// A Ruby assignment whose left side is a `constant` (`MAX = 3`).
