@@ -98,18 +98,23 @@ impl DeprioritizeMatcher {
         Self::from_patterns(patterns)
     }
 
-    /// Compile an ordered rule stream. Blank or invalid rules are ignored, and
-    /// so is every rule from the first that would take the rules kept past
-    /// [`MAX_RULES`] rules or [`MAX_RULES_LEN`] bytes in total, each with a
-    /// warning that says why.
+    /// Compile an ordered rule stream. Blank rules are ignored, with no
+    /// warning. A rule longer than [`MAX_RULE_LEN`] bytes or with braces nested
+    /// deeper than [`MAX_BRACE_DEPTH`] is skipped, and so is each glob that
+    /// globset cannot build; each gets a warning of its own that says why. The
+    /// first rule that would take the rules kept past [`MAX_RULES`] rules or
+    /// [`MAX_RULES_LEN`] bytes in total stops the load: it and every rule after
+    /// it are skipped, with one warning for them all.
     #[must_use]
     pub fn from_patterns(patterns: impl IntoIterator<Item = String>) -> Self {
         Self::compile(patterns, |skipped| skipped.log())
     }
 
-    /// Compile an ordered rule stream as [`Self::from_patterns`] does, handing
-    /// `report` what the load leaves out, in order, instead of logging it:
-    /// each rule skipped on its own, then the rules a limit cuts off.
+    /// Compile an ordered rule stream as [`Self::from_patterns`] does, but
+    /// hand `report` what `from_patterns` warns about, in order, instead of
+    /// logging it: each rule or glob skipped on its own, then the rules a
+    /// limit cuts off, in one report for them all. Blank rules get no report,
+    /// as they get no warning.
     fn compile(
         patterns: impl IntoIterator<Item = String>,
         mut report: impl FnMut(Skipped),

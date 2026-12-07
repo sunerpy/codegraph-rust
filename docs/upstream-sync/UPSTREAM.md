@@ -127,6 +127,15 @@
     (OD-B92);
   - running the synthesis passes in parallel, W9-00's row 9, `DEFER` with its
     prefilter result (OD-B93);
+  - the memory that ranking with the deprioritize rules takes, which the
+    three limits on the rules' length and number do not bound, as they bound
+    only compiling the rules: each glob that globset matches with a regex
+    fills a lazy DFA cache of its own, of up to 10 MiB (globset 0.4.20,
+    `hybrid_cache_capacity`), so 1,024 rules of 26 bytes (about 30 KB of
+    config) took 1,487 MiB for one `codegraph search` on a project of 1,000
+    files with paths of about 100 bytes, and `v0.56.0`, which has no limits,
+    took 1,522 MiB; the next round merges the globs a load keeps into one
+    `GlobSet` (OD-C86);
   - Django's ORM dispatch (`_iterable_class`), which waits for a sync lane that
     reads it (KNOWN_DIFFS.md, W7-19b).
 - **Upstream repository:** <https://github.com/colbymchenry/codegraph>.
@@ -358,8 +367,8 @@ KNOWN_DIFFS records them as KEEP-RUST, with their reason. The rule syntax
 itself differs: Rust has read the rules as globset globs since #255
 (`036330cf`), where braces and classes are syntax, so the same text can be a
 literal line upstream and an alternation here. That difference is older than
-this fix and stays open between recording it as KEEP-RUST and porting the
-gitignore syntax; KNOWN_DIFFS does not list it.
+this fix, and the owner keeps it (OD-C87): KNOWN_DIFFS records it as
+KEEP-RUST, with its reason.
 
 The graph is unchanged, so there is no extraction-version bump and no golden
 change; rules that compiled before match the same paths, but for those the
