@@ -714,6 +714,57 @@ fn a_javascript_walk_past_the_first_class_climbs_each_class_s_own_base() {
     );
 }
 
+/// A JavaScript value whose class another module declares (`w`, a `new
+/// Widget()` of `./a`) walks that class's bases only: when they lack the
+/// method, a `Widget` the call's file declares, or one it imports from
+/// elsewhere, never answers for it, and the call keeps the import of `w`
+/// it has when no class of the name has another base.
+#[test]
+fn a_javascript_value_of_a_known_class_walks_only_that_class() {
+    const ALPHA: &str = "export class Alpha {\n  draw() {\n    return 1;\n  }\n}\n";
+    const ZETA: &str = "export class Zeta {\n  render() {\n    return 2;\n  }\n}\n";
+    const WIDGET_A: &str =
+        "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n";
+    const VALUE: &str = "import { Widget } from './a';\nexport const w = new Widget();\n";
+    let own_namesake = Project::new()
+        .file("package.json", APP)
+        .file("src/alpha.js", ALPHA)
+        .file("src/zeta.js", ZETA)
+        .file("src/a.js", WIDGET_A)
+        .file("src/m.js", VALUE)
+        .file(
+            "src/c.js",
+            "import { Zeta } from './zeta';\nimport { w } from './m';\nclass Widget extends Zeta {}\nexport function go() {\n  w.render();\n}\nexport { Widget };\n",
+        )
+        .index();
+    let imported_namesake = Project::new()
+        .file("package.json", APP)
+        .file("src/alpha.js", ALPHA)
+        .file("src/zeta.js", ZETA)
+        .file("src/a.js", WIDGET_A)
+        .file(
+            "src/b.js",
+            "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n",
+        )
+        .file("src/m.js", VALUE)
+        .file(
+            "src/c.js",
+            "import { Widget } from './b';\nimport { w } from './m';\nexport function go() {\n  w.render();\n  return new Widget();\n}\n",
+        )
+        .index();
+    let got: Vec<Vec<String>> = [&own_namesake, &imported_namesake]
+        .into_iter()
+        .map(|project| callees(project.graph(), "src/c.js", "go"))
+        .collect();
+    assert_eq!(
+        got,
+        [["src/m.js:w"], ["src/m.js:w"]],
+        "{}\n{}",
+        own_namesake.graph().report(),
+        imported_namesake.graph().report()
+    );
+}
+
 /// The negatives an interface's `extends` keeps: two modules each declaring
 /// an interface of the name, the file's import picks; a name another module
 /// exports, unimported, links nothing; `implements ns.Other<number>` with no
