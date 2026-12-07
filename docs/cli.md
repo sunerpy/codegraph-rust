@@ -67,12 +67,15 @@ In a git work tree, a full `index` or `sync` also records the commit it started 
 the sparse checkout it started under, and whether an index entry under the project
 was `skip-worktree` or `assume-unchanged` then.
 It records every path that may differ from that commit as well: paths git reported
-dirty during the build, files whose size or mtime moved while it ran, and paths a
-fresh scan and the database disagree on. Incremental syncs add the paths they
-handle. `status` then classifies only git's candidates and those recorded paths,
-by the same rules: what changed between the recorded commit and `HEAD`, plus what
-`git status` reports now. The full inventory still answers whenever git might not
-see a change:
+dirty during the build, files whose size or mtime moved while it ran, paths a
+fresh scan and the database disagree on, and every indexed file that commit does
+not hold. Git lists an ignored path only while it exists, so a file
+git ignores but the scan keeps, such as one under a nested `.gitignore`, deleted
+after it was indexed, is named by the record alone. Incremental syncs add the
+paths they handle. `status` then classifies only git's candidates and those
+recorded paths, by the same rules: what changed between the recorded commit and
+`HEAD`, plus what `git status` reports now. The full inventory still answers
+whenever git might not see a change:
 
 - there is no record, the commit no longer exists, or the repository has no commit;
 - the scope changed: config, root `.gitignore`, `.git/info/exclude`, extension
@@ -96,6 +99,11 @@ see a change:
   names `app/` ignores a project in `app/`: git lists nothing inside it;
 - git ignores a path the scan keeps, such as one under a nested `.gitignore` or an
   `include` override;
+- git writes anything on stderr while it walks the work tree (`git status`, or the
+  listing of ignored paths), such as a warning that it cannot read a file in a
+  directory that lost its search bit: git still exits 0 and leaves the file out. A
+  full `index` or `sync` that meets such a warning records nothing, so the full
+  inventory answers until one where git stays quiet;
 - git might call changed bytes or names clean: `core.autocrlf`, any gitattributes
   source (`.gitattributes`, `info/attributes`, and the global and system attributes
   files git resolves, including `core.attributesFile`), or a
@@ -107,14 +115,16 @@ see a change:
   `config/` or `layout/` directory beside a `templates/` or `sections/` folder),
   or a theme the index records has lost every marker: a marker's coming or
   going makes the theme's unchanged JSON templates source or not;
-- git is missing or does not answer within 10 seconds.
+- git is missing, or has not exited with its output closed within 10 seconds. A
+  process git leaves running that holds its output open, such as a background job
+  a `core.fsmonitor` hook or a `git` wrapper script starts, counts as git still
+  running. Only `git status` and the listing of ignored paths are read on stderr;
+  every other git command's stderr goes to the null device, so a process holding
+  it open delays nothing.
 
-The fast path misses a change the full inventory reports: a file git ignores but
-the scan keeps, such as one under a nested `.gitignore`, deleted after it was
-indexed. Git lists an ignored path only while it exists, so `status` does not
-report the deletion; the next `sync` still removes the file from the index. It
-also misses a file that can no longer be read while its size and modification
-time stay the same, when git does not list the file (see
+The fast path misses one change the full inventory reports: a file that can no
+longer be read while its size and modification time stay the same, when git does
+not list the file (see
 [Source files the index cannot read](#source-files-the-index-cannot-read)); the
 next `sync` still finds it.
 
@@ -2514,7 +2524,9 @@ version built (every file, see
 path of `status` sees the change only when git lists the file: git can miss a
 mode change made within the second of the change time it recorded for the file,
 and misses every one under `core.trustctime=false`. The next `sync` still
-finds it.
+finds it. When a directory on the file's path lost its search bit, `git status`
+warns on stderr that it cannot read the file, so the full inventory answers
+instead.
 
 A path that names no regular file is not a read failure and gets no row, as a
 deleted file gets none: a file removed after the scan, a path under a directory
@@ -2537,6 +2549,13 @@ directory refuses the lookup needed to open it. So the source files of a
 directory that lost only its search bit get the error row as long as it holds
 no subdirectory that indexing descends into. A link to a directory that cannot
 be listed does not stop the run: indexing skips the link, as described above.
+
+`status` and `status --json` stop on such a directory too: they exit 1 with the
+same error, and the MCP `codegraph_status` tool answers with an `isError` result,
+`Error: Tool execution failed: read dir <directory>`, because their full
+inventory scans the tree the same way. A git repository is no exception:
+`git status` warns on stderr that it cannot open or read the directory, so the
+fast path declines and the full inventory answers.
 
 ### An index whose last build did not finish
 

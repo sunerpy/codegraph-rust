@@ -5,8 +5,11 @@
 //! mismatch. That costs a walk of the whole tree, so a full build or full sync
 //! also records, under [`GIT_PENDING_KEY`], the commit it started at and every
 //! path that may differ from that commit: the paths git reported dirty around
-//! the build, rows whose stat moved while it ran, and paths a fresh scan and
-//! the database disagree on. Incremental syncs add the paths they are handed.
+//! the build, rows whose stat moved while it ran, paths a fresh scan and the
+//! database disagree on, and rows that commit does not hold. Git lists an
+//! ignored path only while it exists, so a file git ignores but the scan keeps
+//! (one under a nested `.gitignore`, say), deleted after it was indexed, is
+//! named by the record alone. Incremental syncs add the paths they are handed.
 //!
 //! The fast path then asks git for the candidates — what changed between the
 //! recorded commit and HEAD, plus what `git status` reports now — and
@@ -16,7 +19,13 @@
 //!
 //! - there is no record, or its scope fingerprint differs from now;
 //! - the index was built through symlinks, or the repository has submodules;
-//! - git is missing, slow (10 s), loud (64 MiB), or has no HEAD;
+//! - git is missing, slow (10 s, until it exits and its output ends), loud
+//!   (64 MiB), or has no HEAD;
+//! - git writes anything on stderr while it walks the work tree (`git status`,
+//!   the listing of ignored paths): it says there what it could not read, such
+//!   as the files of a folder that lost its search bit, exits 0 and leaves them
+//!   out. Only these two read stderr; every other git command sends it to the
+//!   null device;
 //! - the recorded commit is no longer in the repository;
 //! - the repository ignores the project's own folder (upstream #2932): git
 //!   lists nothing inside it;
@@ -39,20 +48,18 @@
 //!   a marker's coming or going makes the theme's unchanged JSON templates
 //!   source or not (W4-LIQ-01).
 //!
-//! Two changes get past it. Git lists an ignored path only while it exists,
-//! so a file git ignores but the scan keeps (one under a nested `.gitignore`,
-//! say), deleted after it was indexed, is no candidate, and the fast path does
-//! not report it removed. The next sync still removes it. And a file that
-//! became unreadable with its size and modification time unchanged is a
-//! candidate only when git lists its mode change, which git misses under
-//! `core.trustctime=false` and can miss within the second of the change time
-//! it recorded for the file. The next sync still records it.
+//! One change gets past it. A file that became unreadable with its size and
+//! modification time unchanged is a candidate only when git lists its mode
+//! change, which git misses under `core.trustctime=false` and can miss within
+//! the second of the change time it recorded for the file. The next sync
+//! still records it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -73,11 +80,15 @@ use crate::sync::{
 /// never be read half-written).
 pub const GIT_PENDING_KEY: &str = "git_pending_state";
 
-/// 2 adds the sparse checkout and the hidden entries; a record of another
-/// version, or one missing a field, proves nothing.
-const RECORD_VERSION: u32 = 2;
+/// 2 adds the sparse checkout and the hidden entries, 3 the stored rows the
+/// recorded commit does not hold to `dirty`; a record of another version, or
+/// one missing a field, proves nothing.
+const RECORD_VERSION: u32 = 3;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_MAX_STDOUT: u64 = 64 * 1024 * 1024;
+/// How much of git's stderr is kept for the log; the rest is read and dropped,
+/// so git never waits on a full pipe.
+const GIT_STDERR_KEPT: u64 = 64 * 1024;
 
 /// Which computation answered a pending-changes query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,14 +153,57 @@ pub fn scope_fingerprint(root: &Path, options: &ExtractOptions) -> String {
 /// repository-selection environment stripped. `None` on any failure, a
 /// timeout, or output over the cap.
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let (status, out) = run_git(root, args)?;
-    status.success().then_some(out)
+    let run = run_git(root, args, Warnings::Discard)?;
+    run.status.success().then_some(run.stdout)
 }
 
-/// [`git`] with the exit status, for a command whose failing status is an
-/// answer. `None` when git cannot start, runs past the timeout, or writes
-/// more than the cap.
-fn run_git(root: &Path, args: &[&str]) -> Option<(ExitStatus, Vec<u8>)> {
+/// [`git`] for a command that walks the work tree. Git reports a path it
+/// cannot read there (a file in a folder that lost its search bit, say) on
+/// stderr, exits 0 and leaves the path out, so anything on stderr fails the
+/// command too. The text is not read for meaning: git translates it and words
+/// it differently from one version to the next.
+fn git_walk(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let run = run_git(root, args, Warnings::Read)?;
+    if let Some(first_line) = run.stderr {
+        tracing::debug!(
+            command = args.first().copied().unwrap_or_default(),
+            first_line = ?first_line,
+            "git wrote on stderr while walking the work tree; the full inventory answers"
+        );
+        return None;
+    }
+    run.status.success().then_some(run.stdout)
+}
+
+/// What [`run_git`] does with git's stderr.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Warnings {
+    /// Read it to the end within git's deadline and keep its first line: a
+    /// command that walks the work tree reports there what it could not read.
+    Read,
+    /// Send it to the null device, as nothing reads it: a process git leaves
+    /// behind holding it open then delays nothing.
+    Discard,
+}
+
+/// What a git run that finished in time left.
+struct GitRun {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    /// The first line git wrote on stderr, when it wrote anything there and
+    /// [`Warnings::Read`] asked for it; `None` otherwise.
+    stderr: Option<String>,
+}
+
+/// [`git`] with the exit status and, under [`Warnings::Read`], stderr, for a
+/// command whose failing status is an answer. `None` when git cannot start,
+/// has not exited with the output it is read for ended by the timeout, or
+/// writes more than the cap on stdout.
+fn run_git(root: &Path, args: &[&str], on_stderr: Warnings) -> Option<GitRun> {
+    let stderr_to = match on_stderr {
+        Warnings::Read => Stdio::piped(),
+        Warnings::Discard => Stdio::null(),
+    };
     let mut command = std::process::Command::new(test_hooks::git_program());
     command.current_dir(root);
     for var in crate::git::GIT_REPO_SELECTION_ENV {
@@ -160,18 +214,31 @@ fn run_git(root: &Path, args: &[&str]) -> Option<(ExitStatus, Vec<u8>)> {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(stderr_to);
     crate::git::hide_console_window(&mut command);
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let stderr = child.stderr.take();
+    let (output_sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut out = Vec::new();
-        stdout
+        let read = stdout
             .take(GIT_MAX_STDOUT + 1)
             .read_to_end(&mut out)
             .ok()
-            .map(|_| out)
+            .map(|_| out);
+        let _ = output_sender.send(read);
     });
+    // Read alongside stdout: a git that fills the stderr pipe stops until
+    // someone reads it.
+    let (warnings_sender, warnings) = mpsc::channel();
+    if let Some(stderr) = stderr {
+        std::thread::spawn(move || {
+            let _ = warnings_sender.send(drain_stderr(stderr));
+        });
+    } else {
+        let _ = warnings_sender.send(None);
+    }
     let deadline = Instant::now() + test_hooks::git_timeout(GIT_TIMEOUT);
     let status = loop {
         match child.try_wait() {
@@ -184,8 +251,46 @@ fn run_git(root: &Path, args: &[&str]) -> Option<(ExitStatus, Vec<u8>)> {
             }
         }
     };
-    let out = reader.join().ok()??;
-    (out.len() as u64 <= GIT_MAX_STDOUT).then_some((status, out))
+    // A pipe ends once every process holding it closes it, and one git leaves
+    // behind (a hook, a wrapper's background job) may hold it for good: the
+    // wait shares git's deadline, and a reader still blocked then is left to
+    // finish on its own.
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let out = output.recv_timeout(left()).ok()??;
+    let stderr = match warnings.recv_timeout(left()) {
+        Ok(stderr) => stderr,
+        // A reader that panicked counts as a warning, as an unread one would.
+        Err(RecvTimeoutError::Disconnected) => Some(String::new()),
+        Err(RecvTimeoutError::Timeout) => return None,
+    };
+    (out.len() as u64 <= GIT_MAX_STDOUT).then_some(GitRun {
+        status,
+        stdout: out,
+        stderr,
+    })
+}
+
+/// Read git's stderr to the end, keeping [`GIT_STDERR_KEPT`] bytes: the first
+/// line when git wrote anything, `None` when it wrote nothing. A read that
+/// fails counts as something written.
+fn drain_stderr(mut stderr: impl std::io::Read) -> Option<String> {
+    let mut kept = Vec::new();
+    let read = (&mut stderr)
+        .take(GIT_STDERR_KEPT)
+        .read_to_end(&mut kept)
+        .and_then(|_| std::io::copy(&mut stderr, &mut std::io::sink()));
+    match read {
+        Ok(0) if kept.is_empty() => None,
+        Ok(_) => {
+            let line = kept.split(|byte| *byte == b'\n').next().unwrap_or_default();
+            Some(
+                String::from_utf8_lossy(line)
+                    .trim_end_matches('\r')
+                    .to_string(),
+            )
+        }
+        Err(_) => Some(String::new()),
+    }
 }
 
 /// HEAD and the project's prefix inside its work tree.
@@ -251,8 +356,9 @@ fn nul_fields(out: &[u8]) -> impl Iterator<Item = String> + '_ {
 
 /// Project-relative paths `git status` reports. An untracked directory entry
 /// (an embedded repository `-uall` cannot expand) keeps its trailing `/`.
+/// `None` when git fails or writes on stderr ([`git_walk`]).
 fn status_paths(root: &Path, repo: &Repo) -> Option<BTreeSet<String>> {
-    let out = git(
+    let out = git_walk(
         root,
         &[
             "status",
@@ -324,11 +430,12 @@ fn effective_config(root: &Path) -> Option<BTreeMap<String, String>> {
 /// git then lists nothing inside it, so no change there is a candidate. A
 /// folder that holds a tracked file is not ignored; git lists each ignored
 /// path beside it that exists, which [`ignores_scanned_path`] judges, and a
-/// deleted one nowhere (the gap the module docs name). Asked only below the
-/// work-tree root, which no rule ignores. `None` when git fails.
+/// deleted one nowhere, so the record names its row, which the recorded
+/// commit does not hold. Asked only below the work-tree root, which no rule
+/// ignores. `None` when git fails.
 fn project_folder_ignored(root: &Path) -> Option<bool> {
-    let (status, _) = run_git(root, &["check-ignore", "-q", "--", "."])?;
-    match status.code() {
+    let run = run_git(root, &["check-ignore", "-q", "--", "."], Warnings::Discard)?;
+    match run.status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),
         _ => None,
@@ -468,11 +575,37 @@ fn index_flags(root: &Path, repo: &Repo) -> Option<IndexFlags> {
     Some(flags)
 }
 
+/// The project-relative paths of the files under the project in the commit
+/// [`Repo::read`] found at HEAD, the one a record names. A commit never
+/// changes, so this holds however HEAD and git's index move while a build
+/// reads the rest of git's state. `None` when git fails.
+fn head_tree_paths(root: &Path, repo: &Repo) -> Option<BTreeSet<String>> {
+    let out = git(
+        root,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-name",
+            "--name-only",
+            &repo.head,
+            "--",
+            ".",
+        ],
+    )?;
+    Some(
+        nul_fields(&out)
+            .filter_map(|path| repo.rebase(&path))
+            .collect(),
+    )
+}
+
 /// Whether git ignores a path the scan would keep, or one that may hold a
 /// Shopify theme marker (which counts though ignored): a working-tree change
-/// there is invisible to `git status`. `None` when git fails.
+/// there is invisible to `git status`. `None` when git fails or writes on
+/// stderr ([`git_walk`]).
 fn ignores_scanned_path(root: &Path, repo: &Repo, options: &ExtractOptions) -> Option<bool> {
-    let out = git(
+    let out = git_walk(
         root,
         &[
             "ls-files",
@@ -513,6 +646,8 @@ fn ignores_scanned_path(root: &Path, repo: &Repo, options: &ExtractOptions) -> O
 pub struct GitIndexCapture {
     repo: Repo,
     status: BTreeSet<String>,
+    /// The project-relative paths of the files in the commit the record names.
+    tracked: BTreeSet<String>,
     submodules: bool,
     scope: String,
     sparse: String,
@@ -531,9 +666,11 @@ impl GitIndexCapture {
         let sparse = sparse_checkout_stamp(&repo, &effective_config(root)?)?;
         let status = status_paths(root, &repo)?;
         let flags = index_flags(root, &repo)?;
+        let tracked = head_tree_paths(root, &repo)?;
         let capture = Self {
             repo,
             status,
+            tracked,
             submodules: flags.submodules,
             scope,
             sparse,
@@ -562,9 +699,10 @@ impl GitIndexCapture {
         };
         let mut dirty = self.status;
         dirty.extend(after);
-        // A row whose file changed after it was read (and possibly back), and
-        // any path a fresh scan and the database disagree on (a file the first
-        // scan missed while it was briefly gone or excluded).
+        // A row whose file changed after it was read (and possibly back), a
+        // row the recorded commit does not hold, and any path a fresh scan and
+        // the database disagree on (a file the first scan missed while it was
+        // briefly gone or excluded).
         let stored = store.all_files()?;
         let mut stored_paths = BTreeSet::new();
         for file in stored {
@@ -575,7 +713,12 @@ impl GitIndexCapture {
                     file.size == metadata.len() as i64
                         && file.modified_at == modified_millis(&metadata)
                 });
-            if !unchanged {
+            // Once deleted, a file is named by the diff from the recorded
+            // commit when that commit or HEAD holds it, and by a status line
+            // when the index does. A row the recorded commit does not hold may
+            // end up in neither HEAD nor the index (an ignored file the scan
+            // keeps, say), so only the record can name it.
+            if !unchanged || !self.tracked.contains(&file.path) {
                 dirty.insert(file.path.clone());
             }
             stored_paths.insert(file.path);
