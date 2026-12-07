@@ -382,24 +382,41 @@ fn full_inventory(
     let on_disk_set = on_disk.iter().cloned().collect::<BTreeSet<_>>();
 
     let max_file_size = scope.options.max_file_size;
-    let mut pending = PendingChanges::default();
-    for relative in on_disk {
-        // The scan yields stored forms only (S1b-1).
-        debug_assert!(
-            codegraph_core::project_path::is_stored_form(&relative),
-            "scan produced {relative:?}"
-        );
-        let full = project_root.join(&relative);
-        let Some(stored) = tracked.get(&relative) else {
-            if untracked_is_added(&full, &relative, max_file_size) {
-                pending.added.push(relative);
+    // A file's verdict reads the filesystem, its stored row and the scope,
+    // never the store, so the files are judged in parallel: an unchanged one
+    // costs a stat and an open, and this inventory answers `status` wherever
+    // git's fast path declines, as `core.ignorecase` makes it by default on
+    // Windows and macOS. Collecting keeps the scan's order.
+    let changes = on_disk
+        .par_iter()
+        .map(|relative| {
+            // The scan yields stored forms only (S1b-1).
+            debug_assert!(
+                codegraph_core::project_path::is_stored_form(relative),
+                "scan produced {relative:?}"
+            );
+            let full = project_root.join(relative);
+            match tracked.get(relative) {
+                None => untracked_is_added(&full, relative, max_file_size)
+                    .then_some(ScannedChange::Added),
+                Some(stored) => {
+                    let reread = rehash.covers(relative);
+                    tracked_change(&full, relative, stored, max_file_size, reread)
+                        .map(ScannedChange::Tracked)
+                }
             }
-            continue;
-        };
-        let reread = rehash.covers(&relative);
-        match tracked_change(&full, &relative, stored, max_file_size, reread) {
-            Some(PendingChange::Modified) => pending.modified.push(relative),
-            Some(PendingChange::Removed) => pending.removed.push(relative),
+        })
+        .collect::<Vec<_>>();
+    let mut pending = PendingChanges::default();
+    for (relative, change) in on_disk.into_iter().zip(changes) {
+        match change {
+            Some(ScannedChange::Added) => pending.added.push(relative),
+            Some(ScannedChange::Tracked(PendingChange::Modified)) => {
+                pending.modified.push(relative);
+            }
+            Some(ScannedChange::Tracked(PendingChange::Removed)) => {
+                pending.removed.push(relative);
+            }
             None => {}
         }
     }
@@ -420,6 +437,15 @@ fn full_inventory(
 pub(crate) enum PendingChange {
     Modified,
     Removed,
+}
+
+/// Where the full inventory lists a file the scan found, when the next sync
+/// does not keep it as it is: a file the index does not hold that it records,
+/// or an indexed one it changes or drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScannedChange {
+    Added,
+    Tracked(PendingChange),
 }
 
 /// Whether the next sync records the file at `full` (`relative` in the
@@ -4965,6 +4991,240 @@ pub(crate) mod tests {
         let db = default_db_path(dir.path()).unwrap();
         sync_changed_paths(dir.path(), &db, files.iter().map(|(path, _)| *path)).unwrap();
         edge_projection(&db)
+    }
+
+    /// Directories outside a test project, removed on drop.
+    struct OutsideDirs(Vec<PathBuf>);
+
+    impl Drop for OutsideDirs {
+        fn drop(&mut self) {
+            for dir in &self.0 {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// Link `at` to the directory `target`. Without the privilege (Windows)
+    /// a local run goes without the link, but CI must exercise it, so there
+    /// a refusal fails loudly.
+    fn link_dir(target: &Path, at: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, at);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(target, at);
+        match made {
+            Ok(()) => true,
+            Err(error) if std::env::var_os("CI").is_some() => {
+                panic!("CI must be able to create symlinks: {error}")
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn unlink_dir(at: &Path) {
+        #[cfg(unix)]
+        fs::remove_file(at).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(at).unwrap();
+    }
+
+    fn set_modified(path: &Path, at: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    /// Sixteen MPEG transport stream packets: video named `.ts`, not source.
+    fn transport_stream() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 188 * 16];
+        for packet in bytes.chunks_mut(188) {
+            packet[0] = 0x47;
+        }
+        bytes
+    }
+
+    /// Whether a file's mode can keep this process from reading it: not when
+    /// its effective user, the owner of a file it creates, is root.
+    #[cfg(unix)]
+    fn modes_apply(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let probe = dir.join("owner-probe");
+        fs::write(&probe, "").unwrap();
+        let root = fs::metadata(&probe).unwrap().uid() == 0;
+        fs::remove_file(&probe).unwrap();
+        if root {
+            eprintln!("running as root, whom no file mode keeps out: no file is made unreadable");
+        }
+        !root
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The full inventory judges the scanned files in parallel, so whatever
+    /// order the probes finish in, it must report what the next sync does
+    /// with each file, every list sorted, and the same on every run. Here is
+    /// a file of each kind: ninety-six unchanged, new, edited and deleted
+    /// ones, one edited under its old stamp (which still stands for its
+    /// content), one turned into video, files over `max_file_size`, files
+    /// reached through a link that now points elsewhere, and on Unix files
+    /// no read can open.
+    #[test]
+    fn a_full_inventory_reports_every_change_sorted_and_alike_on_every_run() {
+        const MAX: usize = 4096;
+        let dir = TestDir::new("full-inventory-parallel");
+        let root = dir.path();
+        write_project_config(
+            root,
+            &format!("[app]\nname = \"inventory\"\n\n[indexing]\nmax_file_size = {MAX}\n"),
+        );
+        for n in 0..96 {
+            let text = format!("export const k{n:03} = {n};\n");
+            write_files(root, &[(&format!("src/keep/k{n:03}.ts"), &text)]);
+        }
+        let over = "x".repeat(MAX + 1);
+        write_files(
+            root,
+            &[
+                ("src/edited.ts", "export const edited = 1;\n"),
+                ("src/restamped.ts", "export const restamped = 1;\n"),
+                ("src/a_gone.ts", "export const gone = 1;\n"),
+                ("src/z_clip.ts", "export const clip = 1;\n"),
+                ("big/kept.ts", &over),
+                ("big/grown.ts", "export const grown = 1;\n"),
+            ],
+        );
+        // `linked` reaches `a` while the index is built, then `b`, where
+        // `swapped.ts` has another text under the same size and stamp.
+        let outside = OutsideDirs(vec![
+            root.with_extension("outside-a"),
+            root.with_extension("outside-b"),
+        ]);
+        let (a, b) = (&outside.0[0], &outside.0[1]);
+        let same = "export const same = 1;\n";
+        write_files(
+            a,
+            &[
+                ("same.ts", same),
+                ("swapped.ts", "export const swapped = \"a\";\n"),
+                ("only_a.ts", "export const onlyA = 1;\n"),
+            ],
+        );
+        write_files(
+            b,
+            &[
+                ("same.ts", same),
+                ("swapped.ts", "export const swapped = \"b\";\n"),
+                ("fresh.ts", "export const fresh = 1;\n"),
+            ],
+        );
+        let stamp = fs::metadata(a.join("swapped.ts"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        set_modified(&b.join("swapped.ts"), stamp);
+        let linked = link_dir(a, &root.join("linked"));
+        #[cfg(unix)]
+        let modes = modes_apply(root);
+        #[cfg(unix)]
+        if modes {
+            write_files(
+                root,
+                &[
+                    ("locked/tracked.ts", "export const tracked = 1;\n"),
+                    ("locked/recorded.ts", "export const recorded = 1;\n"),
+                    ("big/locked.ts", &over),
+                ],
+            );
+            // The index records this one as a file it could not read.
+            set_mode(&root.join("locked/recorded.ts"), 0o000);
+        }
+        sync_project_once(root).unwrap();
+        let paths = index_paths(root).unwrap();
+        let open = || {
+            Store::open_for_read(&paths, Instant::now() + Duration::from_secs(30), || false)
+                .unwrap()
+        };
+        assert_eq!(
+            pending_full_inventory(root, &open()).unwrap(),
+            PendingChanges::default(),
+            "nothing is pending once the index is built"
+        );
+
+        let restamped = root.join("src/restamped.ts");
+        let stamp = fs::metadata(&restamped).unwrap().modified().unwrap();
+        fs::write(&restamped, "export const restamped = 2;\n").unwrap();
+        set_modified(&restamped, stamp);
+        fs::write(root.join("src/edited.ts"), "export const edited = 22;\n").unwrap();
+        fs::remove_file(root.join("src/a_gone.ts")).unwrap();
+        fs::write(root.join("src/z_clip.ts"), transport_stream()).unwrap();
+        fs::write(root.join("src/new_clip.ts"), transport_stream()).unwrap();
+        fs::write(root.join("big/grown.ts"), &over).unwrap();
+        write_files(
+            root,
+            &[
+                ("src/new.ts", "export const added = 1;\n"),
+                ("big/new.ts", &over),
+            ],
+        );
+        let mut expected = PendingChanges {
+            added: vec!["big/new.ts".to_string(), "src/new.ts".to_string()],
+            modified: vec!["big/grown.ts".to_string(), "src/edited.ts".to_string()],
+            removed: vec!["src/a_gone.ts".to_string(), "src/z_clip.ts".to_string()],
+        };
+        if linked {
+            unlink_dir(&root.join("linked"));
+            assert!(link_dir(b, &root.join("linked")), "retarget the link");
+            expected.added.push("linked/fresh.ts".to_string());
+            expected.modified.push("linked/swapped.ts".to_string());
+            expected.removed.push("linked/only_a.ts".to_string());
+        }
+        #[cfg(unix)]
+        if modes {
+            write_files(root, &[("locked/new.ts", "export const lockedNew = 1;\n")]);
+            // An unchanged stamp: only the open finds `tracked.ts` changed.
+            // `big/locked.ts` is over the limit, which a read stamps unopened.
+            for path in ["locked/tracked.ts", "locked/new.ts", "big/locked.ts"] {
+                set_mode(&root.join(path), 0o000);
+                assert_eq!(
+                    fs::File::open(root.join(path)).unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{path} refuses a read"
+                );
+            }
+            expected.added.push("locked/new.ts".to_string());
+            expected.modified.push("locked/tracked.ts".to_string());
+        }
+        for list in [
+            &mut expected.added,
+            &mut expected.modified,
+            &mut expected.removed,
+        ] {
+            list.sort();
+        }
+
+        let store = open();
+        let runs = (0..20)
+            .map(|_| pending_full_inventory(root, &store).unwrap())
+            .collect::<Vec<_>>();
+        for (run, pending) in runs.iter().enumerate().skip(1) {
+            assert_eq!(pending, &runs[0], "run {run} differs from the first");
+        }
+        let pending = &runs[0];
+        for (list, paths) in [
+            ("added", &pending.added),
+            ("modified", &pending.modified),
+            ("removed", &pending.removed),
+        ] {
+            assert!(paths.is_sorted(), "{list} is sorted: {paths:?}");
+        }
+        assert_eq!(pending, &expected);
     }
 
     const SYNTH_SCENE: (&str, &str) = (
