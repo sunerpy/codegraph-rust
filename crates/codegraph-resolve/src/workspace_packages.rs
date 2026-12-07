@@ -4492,4 +4492,56 @@ mod tests {
         }
         assert!(read.truncated, "the load says it stopped");
     }
+
+    /// A load whose every ohpm name the budget refused still finds their
+    /// folders: four nameless member manifests of 1 MiB under `packages/*`
+    /// take the steps a small ohpm manifest's probe still fits in, so
+    /// `data1` is a member when its manifest is small, and when it is
+    /// 1,024,000 bytes its read is refused, which leaves the load no member
+    /// whose imports resolve but `data1`'s folder.
+    #[test]
+    fn a_load_whose_every_ohpm_name_is_refused_keeps_their_folders() {
+        let root = temp_dir("ohpm-main-refused-only");
+        write(
+            &root,
+            "package.json",
+            "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}",
+        );
+        for index in 1..=4 {
+            write(
+                &root,
+                &format!("packages/p{index}/package.json"),
+                &padded_ohpm_manifest("index.js", 1 << 20),
+            );
+        }
+        write(
+            &root,
+            "feature/goods/oh-package.json5",
+            "{ \"name\": \"goods\", \"dependencies\": { \"data1\": \"file:../../core/data1\" } }",
+        );
+        write(
+            &root,
+            "core/data1/oh-package.json5",
+            "{ \"name\": \"data1\", \"main\": \"src/entry.ets\" }",
+        );
+        let small = read_workspace(&root.to_string_lossy());
+        write(
+            &root,
+            "core/data1/oh-package.json5",
+            &padded_ohpm_manifest("src/entry.ets", 1_024_000),
+        );
+        let large = read_workspace(&root.to_string_lossy());
+        std::fs::remove_dir_all(&root).ok();
+        let members = small.packages.expect("the small manifest's member");
+        assert_eq!(
+            members.by_name.keys().collect::<Vec<_>>(),
+            ["data1"],
+            "the nameless manifests name no member"
+        );
+        assert!(small.truncated, "the fourth manifest's read is refused");
+        let ws = large.packages.expect("the refused name's folder");
+        assert!(ws.by_name.is_empty(), "{ws:?}");
+        assert_eq!(resolve_workspace_import("data1", &ws), None);
+        assert!(large.truncated, "the load says it stopped");
+    }
 }
