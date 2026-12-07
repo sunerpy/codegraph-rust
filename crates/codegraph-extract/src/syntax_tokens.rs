@@ -633,7 +633,7 @@ mod tests {
     /// A Kotlin slice whose last node runs onto the newline the parser reads
     /// after it (see `crate::engine::parser_input`) is classified within its
     /// own bytes: a string or a block comment left open at its end, and an
-    /// empty slice, whose root node is that newline alone.
+    /// empty slice, whose root is a zero-width node after that newline.
     #[test]
     fn a_kotlin_slice_whose_last_node_runs_onto_the_appended_newline_stays_within_it() {
         let spans = |source: &str| -> Vec<(usize, usize, &'static str)> {

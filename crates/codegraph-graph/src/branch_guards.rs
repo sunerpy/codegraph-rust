@@ -2757,20 +2757,25 @@ int main(int argc, char **argv) {
 
     /// A Kotlin file that ends in an annotation after a property, with no
     /// newline after it, still labels its call sites: tree-sitter-kotlin-ng
-    /// 1.1.0's scanner never returns on one. The walk runs on a thread of its
-    /// own, under a key no other test uses, so a parse that does not return
-    /// fails the test instead of hanging the test binary.
+    /// 1.1.0's scanner never returns on one. The text is walked first with
+    /// `guards_in_source` on a thread of its own, which takes neither the
+    /// tree cache nor its lock, so a parse that does not return fails this
+    /// test after 10 s without holding up the tests that read through the
+    /// cache. Only after that walk has returned does the test ask through the
+    /// cache (`guards_at`), under a key no other test uses.
     #[test]
     fn a_kotlin_file_ending_in_an_annotation_without_a_newline_keeps_its_guards() {
         let src = "fun f(x: Int) {\n    if (x > 0) {\n        g()\n    }\n}\nfun g() {}\nval y = 1\n@Suppress";
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let key = "/branch-guards-test/ends-in-an-annotation.kt";
-            let _ = sender.send(guards_at(key, src, Language::Kotlin, 3, None));
+            let _ = sender.send(guards_in_source(src, Language::Kotlin, 3, None));
         });
-        let guards = receiver
+        let fresh = receiver
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the walk returns within 10 s");
+        let key = "/branch-guards-test/ends-in-an-annotation.kt";
+        let guards = guards_at(key, src, Language::Kotlin, 3, None);
+        assert_eq!(guards, fresh);
         assert_eq!(guard_label(&guards), "x > 0");
         assert_eq!(guards.len(), 1, "{guards:?}");
         let guard = &guards[0];
