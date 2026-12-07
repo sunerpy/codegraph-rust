@@ -1557,8 +1557,9 @@ fn system_reminder_tag_len(after_name: &str) -> Option<usize> {
 /// - silent — nothing verified → zero-cost no-op.
 ///
 /// Input: an explicit `--query`/positional arg (raw-string path) wins; else
-/// stdin is parsed as the `{prompt,cwd}` JSON payload, falling back to treating
-/// the raw stdin as the literal query. Either way the desktop app's
+/// stdin is parsed as the `{prompt,cwd}` JSON payload, whose `prompt` alone is
+/// the query (none when it is empty, blank, null or missing), and only stdin
+/// that is no such payload is the literal query. Either way the desktop app's
 /// `<system-reminder>` blocks are removed first ([`strip_system_reminders`]),
 /// and a prompt that is then empty, or entirely a host envelope (a task
 /// notification, a subagent hand-back, another session's message), gets
@@ -1582,10 +1583,10 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
             let mut buf = String::new();
             io::stdin().read_to_string(&mut buf).ok();
             match serde_json::from_str::<PromptHookPayload>(&buf) {
-                Ok(payload) => match payload.prompt {
-                    Some(p) if !p.trim().is_empty() => (p, payload.cwd),
-                    _ => (buf, None),
-                },
+                // A payload's query is its prompt and nothing else: one whose
+                // prompt is empty, blank, null or missing has none, and the
+                // rest of the payload is never read as one.
+                Ok(payload) => (payload.prompt.unwrap_or_default(), payload.cwd),
                 Err(_) => (buf, None),
             }
         }
