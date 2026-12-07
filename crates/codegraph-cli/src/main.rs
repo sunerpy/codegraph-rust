@@ -2565,6 +2565,19 @@ fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> 
     Ok(())
 }
 
+/// A path as `status --json` gives it: the path itself when it is UTF-8, and
+/// otherwise its lossy reading, each byte that is not UTF-8 shown as U+FFFD,
+/// as the text output shows it. A JSON string cannot hold such a path, and
+/// serializing the `Path` itself fails.
+fn path_json(path: &Path) -> serde_json::Value {
+    serde_json::Value::String(path.to_string_lossy().into_owned())
+}
+
+/// [`path_json`] for each path of `paths`.
+fn paths_json(paths: &[PathBuf]) -> serde_json::Value {
+    paths.iter().map(|path| path_json(path)).collect()
+}
+
 fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
     let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
     let project = resolve_project_path_optional(&start);
@@ -2602,20 +2615,20 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "missing",
                     "extractionStatusDetail": detail,
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2642,20 +2655,20 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "current",
                     "extractionStatusDetail": error.to_string(),
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2685,21 +2698,21 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "current",
                     "extractionStatusDetail": error.to_string(),
                     "recoveryCommand": recovery,
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2738,21 +2751,21 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "current",
                     "extractionStatusDetail": error.to_string(),
                     "recoveryCommand": null,
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2795,16 +2808,16 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         if json_output {
             let mut status = json!({
                 "version": VERSION,
-                "projectPath": project,
-                "indexPath": index_root,
-                "dbPath": db,
+                "projectPath": path_json(&project),
+                "indexPath": path_json(&index_root),
+                "dbPath": path_json(&db),
                 "dbExists": db_exists,
                 "legacyIndexPresent": legacy_index_present,
-                "legacyIndexPaths": legacy_index_paths,
+                "legacyIndexPaths": paths_json(&legacy_index_paths),
                 "daemonRunning": daemon_running,
-                "daemonPidPath": daemon_pid_path,
-                "daemonSocketPath": daemon_socket_path,
-                "daemonLogPath": daemon_log_path,
+                "daemonPidPath": path_json(&daemon_pid_path),
+                "daemonSocketPath": path_json(&daemon_socket_path),
+                "daemonLogPath": path_json(&daemon_log_path),
             });
             if let (Some(status), serde_json::Value::Object(busy)) =
                 (status.as_object_mut(), busy_status_fields(writer))
@@ -2841,19 +2854,19 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             let mut status = json!({
                 "initialized": false,
                 "version": VERSION,
-                "projectPath": project,
-                "indexPath": index_root,
+                "projectPath": path_json(&project),
+                "indexPath": path_json(&index_root),
                 "lastIndexed": null,
-                "dbPath": db,
+                "dbPath": path_json(&db),
                 "dbExists": db_exists,
                 "extractionStatus": extraction_status_name(&extraction_status),
                 "extractionStatusDetail": extraction_status_detail,
                 "legacyIndexPresent": legacy_index_present,
-                "legacyIndexPaths": legacy_index_paths,
+                "legacyIndexPaths": paths_json(&legacy_index_paths),
                 "daemonRunning": daemon_running,
-                "daemonPidPath": daemon_pid_path,
-                "daemonSocketPath": daemon_socket_path,
-                "daemonLogPath": daemon_log_path,
+                "daemonPidPath": path_json(&daemon_pid_path),
+                "daemonSocketPath": path_json(&daemon_socket_path),
+                "daemonLogPath": path_json(&daemon_log_path),
             });
             if matches!(&extraction_status, ExtractionStatus::Building { .. }) {
                 status["recoveryCommand"] = json!(if uninit_tombstone_present(&resolved) {
@@ -2986,8 +2999,8 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         let mut status = json!({
             "initialized": true,
             "version": VERSION,
-            "projectPath": project,
-            "indexPath": index_root,
+            "projectPath": path_json(&project),
+            "indexPath": path_json(&index_root),
             "lastIndexed": last_indexed.map(iso_like_millis),
             "fileCount": counts.file_count,
             "nodeCount": counts.node_count,
@@ -3007,16 +3020,16 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             },
             "worktreeMismatch": null,
             "index": index_obj,
-                "dbPath": db,
+                "dbPath": path_json(&db),
                 "dbExists": db_exists,
                 "extractionStatus": extraction_status_name(&extraction_status),
                 "extractionStatusDetail": extraction_status.to_string(),
                 "legacyIndexPresent": legacy_index_present,
-                "legacyIndexPaths": legacy_index_paths,
+                "legacyIndexPaths": paths_json(&legacy_index_paths),
                 "daemonRunning": daemon_running,
-            "daemonPidPath": daemon_pid_path,
-            "daemonSocketPath": daemon_socket_path,
-            "daemonLogPath": daemon_log_path,
+            "daemonPidPath": path_json(&daemon_pid_path),
+            "daemonSocketPath": path_json(&daemon_socket_path),
+            "daemonLogPath": path_json(&daemon_log_path),
         });
         if wal_size > 0 {
             status["walSizeBytes"] = json!(wal_size);
@@ -3274,11 +3287,12 @@ mod status_contract_tests {
     //! that match on it: a new state adds a name and renames none, and each
     //! detail keeps its text.
     use super::{
-        IndexWriter, busy_status_fields, extraction_status_name, status_extraction_detail,
+        IndexWriter, busy_status_fields, extraction_status_name, path_json, paths_json,
+        status_extraction_detail,
     };
     use codegraph_store::{CorruptReason, ExtractionStatus, ReplacedReason};
     use serde_json::{Value, json};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     const REPLACED_REASONS: [ReplacedReason; 3] = [
         ReplacedReason::BindingMissing,
@@ -3391,6 +3405,39 @@ mod status_contract_tests {
         }
         assert_eq!(IndexWriter::Rebuild.doing(), "rebuilding");
         assert_eq!(IndexWriter::Sync.doing(), "syncing");
+    }
+
+    /// A UTF-8 path is given as serializing the path itself gives it, so the
+    /// JSON of a UTF-8 project is what it was.
+    #[test]
+    fn a_utf8_path_reads_as_the_path_itself_serializes() {
+        let paths = [
+            PathBuf::from("/work/app"),
+            PathBuf::from("/work/app/.codegraph/codegraph.db"),
+            PathBuf::from("/work/café/日本"),
+            PathBuf::from("C:\\work\\app"),
+            PathBuf::from(""),
+        ];
+        for path in &paths {
+            assert_eq!(
+                path_json(path),
+                serde_json::to_value(path).unwrap(),
+                "{path:?}"
+            );
+        }
+        assert_eq!(paths_json(&paths), serde_json::to_value(paths).unwrap());
+        assert_eq!(paths_json(&[]), json!([]));
+    }
+
+    /// A path that is not UTF-8 reads lossily, each such byte as U+FFFD,
+    /// where serializing the path itself fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_reads_lossily() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/work/app\xFF"));
+        assert!(serde_json::to_value(path).is_err());
+        assert_eq!(path_json(path), json!("/work/app\u{FFFD}"));
     }
 }
 
