@@ -9183,20 +9183,17 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     }
 
     /// Whether this file's capitalized JSX tags are component references:
-    /// a tsx or jsx file's, and a JavaScript file's own (W7-28, OD-B46;
-    /// colby's jsx-render pass reads the tags of every language that can
-    /// write JSX). A Vue or Svelte `<script>` block is extracted as
-    /// JavaScript under its component's path, and colby folds the block
-    /// into the component's language, whose tags it does not read: a file
-    /// an embedded extractor reads records none.
+    /// a tsx, jsx or JavaScript file's own (W7-28, OD-B46; colby's
+    /// jsx-render pass reads the tags of every language that can write
+    /// JSX). A Vue or Svelte `<script>` block is extracted as JavaScript, or
+    /// a Vue `lang="tsx"` block as TSX, under its component's path, and
+    /// colby folds the block into the component's language, whose tags it
+    /// does not read: a file an embedded extractor reads records none.
     fn reads_jsx_tags(&self) -> bool {
-        match self.spec.language() {
-            Language::Tsx | Language::Jsx => true,
-            Language::JavaScript => {
-                crate::embedded::detect_embedded_language(self.file_path).is_none()
-            }
-            _ => false,
-        }
+        matches!(
+            self.spec.language(),
+            Language::Tsx | Language::Jsx | Language::JavaScript
+        ) && crate::embedded::detect_embedded_language(self.file_path).is_none()
     }
 
     fn extract_jsx_component_ref(&mut self, node: SyntaxNode<'tree>) {
