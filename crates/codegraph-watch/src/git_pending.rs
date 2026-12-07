@@ -19,7 +19,8 @@
 //!
 //! - there is no record, or its scope fingerprint differs from now;
 //! - the index was built through symlinks, or the repository has submodules;
-//! - git is missing, slow (10 s), loud (64 MiB), or has no HEAD;
+//! - git is missing, slow (10 s, until it exits and its output ends), loud
+//!   (64 MiB), or has no HEAD;
 //! - git writes anything on stderr while it walks the work tree (`git status`,
 //!   the listing of ignored paths): it says there what it could not read, such
 //!   as the files of a folder that lost its search bit, exits 0 and leaves them
@@ -57,6 +58,7 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -181,8 +183,8 @@ struct GitRun {
 }
 
 /// [`git`] with the exit status and stderr, for a command whose failing status
-/// is an answer. `None` when git cannot start, runs past the timeout, or
-/// writes more than the cap on stdout.
+/// is an answer. `None` when git cannot start, has not exited with its output
+/// ended by the timeout, or writes more than the cap on stdout.
 fn run_git(root: &Path, args: &[&str]) -> Option<GitRun> {
     let mut command = std::process::Command::new(test_hooks::git_program());
     command.current_dir(root);
@@ -199,17 +201,22 @@ fn run_git(root: &Path, args: &[&str]) -> Option<GitRun> {
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
-    let reader = std::thread::spawn(move || {
+    let (output_sender, output) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut out = Vec::new();
-        stdout
+        let read = stdout
             .take(GIT_MAX_STDOUT + 1)
             .read_to_end(&mut out)
             .ok()
-            .map(|_| out)
+            .map(|_| out);
+        let _ = output_sender.send(read);
     });
     // Read alongside stdout: a git that fills the stderr pipe stops until
     // someone reads it.
-    let warnings = std::thread::spawn(move || drain_stderr(stderr));
+    let (warnings_sender, warnings) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = warnings_sender.send(drain_stderr(stderr));
+    });
     let deadline = Instant::now() + test_hooks::git_timeout(GIT_TIMEOUT);
     let status = loop {
         match child.try_wait() {
@@ -222,9 +229,18 @@ fn run_git(root: &Path, args: &[&str]) -> Option<GitRun> {
             }
         }
     };
-    let out = reader.join().ok()??;
-    // A reader that cannot finish counts as a warning, as an unread one would.
-    let stderr = warnings.join().unwrap_or_else(|_| Some(String::new()));
+    // A pipe ends once every process holding it closes it, and one git leaves
+    // behind (a hook, a wrapper's background job) may hold it for good: the
+    // wait shares git's deadline, and a reader still blocked then is left to
+    // finish on its own.
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let out = output.recv_timeout(left()).ok()??;
+    let stderr = match warnings.recv_timeout(left()) {
+        Ok(stderr) => stderr,
+        // A reader that panicked counts as a warning, as an unread one would.
+        Err(RecvTimeoutError::Disconnected) => Some(String::new()),
+        Err(RecvTimeoutError::Timeout) => return None,
+    };
     (out.len() as u64 <= GIT_MAX_STDOUT).then_some(GitRun {
         status,
         stdout: out,
