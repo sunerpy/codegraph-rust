@@ -261,8 +261,9 @@ pub fn is_godot_addons_dir(dir: &Path) -> bool {
 /// `gitdir:` pointer is one line.
 pub const GIT_POINTER_READ_LIMIT: u64 = 4 * 1024;
 
-/// Whether the directory `dir`, inside a project, is a linked worktree
-/// (upstream #848, #945 `classifyGitDir`): a second working view of a repository, whose
+/// Whether the directory `dir`, inside a project at the project-relative
+/// path `relative` (`/`-separated), is a linked worktree (upstream #848,
+/// #945 `classifyGitDir`): a second working view of a repository, whose
 /// files would index a second copy of a tree the project already holds.
 /// Its `.git` is a regular file, not a link, of at most
 /// [`GIT_POINTER_READ_LIMIT`] bytes, whose first line is `gitdir: <path>`
@@ -271,14 +272,23 @@ pub const GIT_POINTER_READ_LIMIT: u64 = 4 * 1024;
 /// (`names_a_worktree`), either separator, a drive prefix and a trailing
 /// separator included. Only the text is read: the path is never opened, so
 /// a pointer to another repository's worktrees counts too, and a UNC target
-/// is never reached. A submodule (`.git/modules/<module>`, or
-/// `.git/worktrees/<wt>/modules/<module>` in a project that is itself a
-/// linked worktree), an embedded clone (a `.git` directory), and a `.git`
-/// that is a link, unreadable, too large or without a `gitdir:` first line
-/// are not. The scan and the watcher ask this of every directory, where
-/// upstream asks it only of an untracked nested repository and of a gitlink
-/// git did not expand, and lists a checked-out submodule's files from git.
-pub fn is_linked_worktree_dir(dir: &Path) -> bool {
+/// is never reached. A submodule is not: git names it by its path and keeps
+/// its git directory at `.git/modules/<path>`, or
+/// `.git/worktrees/<wt>/modules/<path>` in a project that is itself a
+/// linked worktree, so a `<path>` ending at `modules/` and then a tail of
+/// `relative`, one segment or more compared whole, is a submodule, even
+/// where its path ends in `worktrees/<name>` as a worktree's gitdir does
+/// (`names_its_own_submodule`). That reading is wrong only for a worktree
+/// checked out at a path whose last segments repeat what its gitdir names
+/// after a `modules` entry, such as a worktree `three` of the submodule
+/// `deps` (`.git/modules/deps/worktrees/three`) checked out at
+/// `deps/worktrees/three`, which is indexed. Nor are an embedded clone (a
+/// `.git` directory) and a `.git` that is a link, unreadable, too large or
+/// without a `gitdir:` first line. The scan and the watcher ask this of
+/// every directory, where upstream asks it only of an untracked nested
+/// repository and of a gitlink git did not expand, and lists a checked-out
+/// submodule's files from git.
+pub fn is_linked_worktree_dir(dir: &Path, relative: &str) -> bool {
     let Ok(bytes) =
         crate::source_file::read_regular_file_nofollow(&dir.join(".git"), GIT_POINTER_READ_LIMIT)
     else {
@@ -288,7 +298,19 @@ pub fn is_linked_worktree_dir(dir: &Path) -> bool {
     text.lines()
         .next()
         .and_then(|line| line.strip_prefix("gitdir:"))
-        .is_some_and(|gitdir| names_a_worktree(gitdir.trim()))
+        .is_some_and(|gitdir| {
+            let gitdir = gitdir.trim();
+            !names_its_own_submodule(gitdir, relative) && names_a_worktree(gitdir)
+        })
+}
+
+/// The entries of a `gitdir:` path, split at either separator, trailing
+/// separators aside.
+fn gitdir_entries(gitdir: &str) -> Vec<&str> {
+    gitdir
+        .trim_end_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .collect()
 }
 
 /// Whether `gitdir` names a worktree's own entry: its last two entries,
@@ -299,10 +321,7 @@ pub fn is_linked_worktree_dir(dir: &Path) -> bool {
 /// `.git/worktrees/<wt>/modules/<module>`, is no worktree, while a worktree
 /// of it, `.git/worktrees/<wt>/modules/<module>/worktrees/<name>`, is one.
 fn names_a_worktree(gitdir: &str) -> bool {
-    let parts = gitdir
-        .trim_end_matches(['/', '\\'])
-        .split(['/', '\\'])
-        .collect::<Vec<_>>();
+    let parts = gitdir_entries(gitdir);
     let ends_at_an_entry = parts.len() >= 2 && parts[parts.len() - 2] == "worktrees";
     ends_at_an_entry
         && (0..parts.len()).any(|at| {
@@ -313,6 +332,24 @@ fn names_a_worktree(gitdir: &str) -> bool {
                         && parts.get(at + 3) == Some(&"worktrees")
                         && at + 4 < parts.len())
         })
+}
+
+/// Whether `gitdir` ends, trailing separators aside, at a `modules` entry
+/// and then the last `n` segments of `relative`, for some `n` of one or
+/// more, each compared whole: the git directory of the submodule checked
+/// out at `relative`, which git names by its path below the repository
+/// holding it.
+fn names_its_own_submodule(gitdir: &str, relative: &str) -> bool {
+    let entries = gitdir_entries(gitdir);
+    let own = relative
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    (1..=own.len()).any(|n| {
+        entries.len() > n
+            && entries[entries.len() - n - 1] == "modules"
+            && entries[entries.len() - n..] == own[own.len() - n..]
+    })
 }
 
 fn default_ignore_dirs() -> Vec<String> {
@@ -1556,7 +1593,7 @@ ignore_paths = ["custom/gen*"]
         let dir = root.join(relative);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
-        is_linked_worktree_dir(&dir)
+        is_linked_worktree_dir(&dir, relative)
     }
 
     /// git names a submodule by its path, so one whose path ends in

@@ -1257,7 +1257,7 @@ impl ScanRules<'_> {
                 && name == codegraph_core::config::GODOT_ADDONS_DIR
                 && !codegraph_core::config::is_godot_addons_dir(dir))
         };
-        by_name || (is_dir() && codegraph_core::config::is_linked_worktree_dir(path))
+        by_name || (is_dir() && codegraph_core::config::is_linked_worktree_dir(path, relative))
     }
 
     fn decide(&self, relative: &str, is_dir: bool, above: GitignoreAncestry) -> EntryDecision {

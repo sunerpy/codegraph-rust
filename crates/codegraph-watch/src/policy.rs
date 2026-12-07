@@ -181,7 +181,7 @@ impl WatchPolicy {
     /// files.
     pub fn watches_for_git_pointer(&self, relative: &str) -> bool {
         !self.is_always_ignored(relative)
-            && codegraph_core::config::is_linked_worktree_dir(&self.root.join(relative))
+            && codegraph_core::config::is_linked_worktree_dir(&self.root.join(relative), relative)
     }
 
     /// The directory holding `relative` when it names a `.git` below the
@@ -289,9 +289,10 @@ impl WatchPolicy {
             named
                 || (self.default_readings
                     && codegraph_core::config::is_default_ignore_dir_glob(name))
-                || codegraph_core::config::is_linked_worktree_dir(
-                    &self.root.join(segments[..=index].join("/")),
-                )
+                || {
+                    let dir = segments[..=index].join("/");
+                    codegraph_core::config::is_linked_worktree_dir(&self.root.join(&dir), &dir)
+                }
         });
         directory_pruned
             || (!is_dir
