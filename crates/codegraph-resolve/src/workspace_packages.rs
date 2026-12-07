@@ -4117,4 +4117,106 @@ mod tests {
         );
         assert!(!read.truncated, "1,352 probes take 24,336 steps");
     }
+
+    /// Reading an ohpm member's `main` takes 18 steps for the probe, its
+    /// first 4 KiB included, and 220 for each further 4 KiB, as a member's
+    /// `package.json` does: a manifest of 4,096 bytes takes 18, one of 4,097
+    /// bytes 220 more, a folder without one 18, and one over the file-size
+    /// limit, which is not read, 18.
+    #[test]
+    fn an_ohpm_main_read_takes_18_steps_and_each_4_kib_past_the_first_220() {
+        let root = temp_dir("ohpm-main-read-steps");
+        write(
+            &root,
+            "p4096/oh-package.json5",
+            &padded_ohpm_manifest("Index.ets", 4_096),
+        );
+        write(
+            &root,
+            "p4097/oh-package.json5",
+            &padded_ohpm_manifest("Index.ets", 4_097),
+        );
+        std::fs::create_dir_all(root.join("bare")).unwrap();
+        let over = codegraph_core::config::DEFAULT_MAX_FILE_SIZE as usize + 1;
+        write(
+            &root,
+            "over/oh-package.json5",
+            &padded_ohpm_manifest("Index.ets", over),
+        );
+        let got: Vec<(Option<String>, usize)> = ["p4096", "p4097", "bare", "over"]
+            .into_iter()
+            .map(|dir| {
+                let mut steps = 0;
+                let entry = read_ohpm_main(&root, dir, &mut HashMap::new(), &mut |charged| {
+                    steps += charged;
+                    true
+                });
+                (entry, steps)
+            })
+            .collect();
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            got,
+            [
+                (Some("p4096/Index.ets".to_string()), 18),
+                (Some("p4097/Index.ets".to_string()), 18 + 220),
+                (None, 18),
+                (None, 18),
+            ],
+            "entries and steps: 4,096 bytes, 4,097 bytes, no manifest, over the limit"
+        );
+    }
+
+    /// Each path to an ohpm member's manifest takes its probe's steps,
+    /// whichever file it names, so a load looks at a bounded number of
+    /// paths: 17,576 names on `lX/lY/lZ/core`, through three levels of
+    /// links to the root, read `core`'s manifest once and stop at the
+    /// budget's worth of probes, the first names in name order keeping
+    /// their entries, and the load says it stopped.
+    #[cfg(unix)]
+    #[test]
+    fn ohpm_main_probes_take_their_steps_whichever_file_they_name() {
+        let root = temp_dir("ohpm-main-probes");
+        let links: Vec<String> = ('a'..='z').map(|letter| format!("l{letter}")).collect();
+        for link in &links {
+            std::os::unix::fs::symlink(".", root.join(link)).unwrap();
+        }
+        let mut dependencies = Vec::new();
+        for first in &links {
+            for second in &links {
+                for third in &links {
+                    dependencies.push(format!(
+                        "\"{first}{second}{third}\": \"file:{first}/{second}/{third}/core\""
+                    ));
+                }
+            }
+        }
+        write(
+            &root,
+            "oh-package.json5",
+            &format!("{{ \"dependencies\": {{ {} }} }}", dependencies.join(", ")),
+        );
+        write(
+            &root,
+            "core/oh-package.json5",
+            "{ \"name\": \"core\", \"main\": \"Index.ets\" }",
+        );
+        OHPM_READS.with(|count| count.set(0));
+        let read = read_workspace(&root.to_string_lossy());
+        let reads = OHPM_READS.with(Cell::get);
+        std::fs::remove_dir_all(&root).ok();
+        let ws = read.packages.expect("the ohpm members");
+        assert_eq!(ws.by_name.len(), 17_576);
+        assert_eq!(
+            ws.entry_by_name.len(),
+            GLOB_STEP_BUDGET / MANIFEST_PROBE_STEPS,
+            "names with an entry"
+        );
+        assert_eq!(
+            ws.entry_by_name.get("lalala"),
+            Some(&"la/la/la/core/Index.ets".to_string())
+        );
+        assert!(reads <= 2 + 1, "{reads} ohpm manifests read");
+        assert!(read.truncated, "the load says it stopped");
+    }
 }
