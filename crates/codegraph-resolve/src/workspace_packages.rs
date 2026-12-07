@@ -30,8 +30,8 @@
 //! budget holds it whole, and the work it would pay for is not done: a walk
 //! stops there, keeping the members it found, and no later walk of the load
 //! lists a folder; a folder whose negation check, probe or read the budget
-//! refuses is no member, an ohpm member whose `main` read it refuses has no
-//! entry, and later entries go on with the steps left. Once a budget is
+//! refuses is no member, nor is an ohpm member whose `main` probe or read it
+//! refuses, and later entries go on with the steps left. Once a budget is
 //! spent, the load finds no member past the point it stopped. A run of `**`
 //! is read as one.
 //!
@@ -81,8 +81,8 @@ thread_local! {
 /// whether a budget stopped it: the folder budget, or the step budget, which
 /// also refuses a charge it cannot hold whole. A member past the point a walk
 /// stopped is not found, a folder whose negation check, manifest probe or
-/// read the budget refused is no member, and an ohpm member whose `main`
-/// read it refused has no entry.
+/// read the budget refused is no member, nor is an ohpm member whose `main`
+/// probe or read it refused.
 #[derive(Default)]
 struct Reads {
     inputs: Vec<WorkspaceInput>,
@@ -106,8 +106,8 @@ fn note_read(input: WorkspaceInput) {
 /// Record that a budget stopped the load: the folder budget, or the step
 /// budget, which also refuses a charge it cannot hold whole. A member past
 /// the point a walk stopped is not found, a folder whose negation check,
-/// manifest probe or read the budget refused is no member, and an ohpm
-/// member whose `main` read it refused has no entry.
+/// manifest probe or read the budget refused is no member, nor is an ohpm
+/// member whose `main` probe or read it refused.
 fn note_truncated() {
     READS.with(|reads| {
         if let Some(reads) = reads.borrow_mut().as_mut() {
@@ -140,8 +140,8 @@ pub struct WorkspaceRead {
     /// or the step budget ([`GLOB_STEP_BUDGET`]), which also refuses a charge
     /// it cannot hold whole. A member past the point a walk stopped is not
     /// found, a folder whose negation check, manifest probe or read the
-    /// budget refused is no member, and an ohpm member whose `main` read it
-    /// refused has no entry.
+    /// budget refused is no member, nor is an ohpm member whose `main` probe
+    /// or read it refused.
     pub truncated: bool,
 }
 
@@ -223,16 +223,23 @@ pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> 
     let mut entry_by_name: BTreeMap<String, String> = BTreeMap::new();
     // Each member folder's entry, once a load however many names point at
     // the folder, and each manifest's `main`, once a load however many
-    // folder paths name the file.
-    let mut entries: HashMap<String, Option<String>> = HashMap::new();
-    let mut mains: HashMap<Vec<u8>, Option<String>> = HashMap::new();
+    // folder paths name the file; a refusal is kept as a read is.
+    let mut entries: HashMap<String, OhpmMain> = HashMap::new();
+    let mut mains: HashMap<Vec<u8>, OhpmMain> = HashMap::new();
     for (name, dir) in collect_ohpm_file_deps(root) {
         if by_name.contains_key(&name) {
             continue;
         }
-        if let Some(entry) = entries.entry(dir.clone()).or_insert_with(|| {
+        let main = entries.entry(dir.clone()).or_insert_with(|| {
             read_ohpm_main(root, &dir, &mut mains, &mut |steps| walk.charge(steps))
-        }) {
+        });
+        // A member whose `main` probe or read the budget refused is no
+        // member, as a folder whose manifest probe or read it refused is
+        // none: its bare import names nothing rather than its folder.
+        let Ok(entry) = main else {
+            continue;
+        };
+        if let Some(entry) = entry {
             entry_by_name.insert(name.clone(), entry.clone());
         }
         by_name.insert(name, dir);
@@ -495,51 +502,64 @@ fn read_ohpm_file_deps(manifest: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The load's step budget refused a charge it could not hold whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refused;
+
+/// What reading an ohpm member's manifest for its `main` gave: the entry,
+/// or none, or [`Refused`] when the budget refused its probe or a piece of
+/// its read, which leaves the name no member.
+type OhpmMain = Result<Option<String>, Refused>;
+
 /// The entry file member directory `dir`'s manifest names in `main`,
-/// project-relative, or `None` when the manifest, the field or a target
-/// inside the project is missing (`readOhpmMain`, `b635dd46` 86-104), or
-/// the load's budget refuses the read. Probing the manifest takes
-/// [`MANIFEST_PROBE_STEPS`] through `charge` first, and reading it each
-/// piece past its first [`MANIFEST_PIECE_STEPS`], as a member's
-/// `package.json` does ([`read_member_manifest`]).
+/// project-relative, or `Ok(None)` when the manifest, the field or a target
+/// inside the project is missing (`readOhpmMain`, `b635dd46` 86-104), and
+/// [`Refused`] when the load's budget refuses the probe or a piece of the
+/// read. Probing the manifest takes [`MANIFEST_PROBE_STEPS`] through
+/// `charge` first, and reading it each piece past its first
+/// [`MANIFEST_PIECE_STEPS`], as a member's `package.json` does
+/// ([`read_member_manifest`]).
 fn read_ohpm_main(
     project_root: &Path,
     dir: &str,
-    mains: &mut HashMap<Vec<u8>, Option<String>>,
+    mains: &mut HashMap<Vec<u8>, OhpmMain>,
     charge: &mut dyn FnMut(usize) -> bool,
-) -> Option<String> {
+) -> OhpmMain {
     let manifest = if dir.is_empty() {
         project_root.join(OHPM_MANIFEST)
     } else {
         project_root.join(dir).join(OHPM_MANIFEST)
     };
     if !charge(MANIFEST_PROBE_STEPS) {
-        return None;
+        return Err(Refused);
     }
     let main = ohpm_main_of(&manifest, mains, charge)?;
-    project_relative(dir, &main).filter(|entry| !entry.is_empty())
+    Ok(main
+        .and_then(|main| project_relative(dir, &main))
+        .filter(|entry| !entry.is_empty()))
 }
 
-/// The `main` the ohpm manifest at `path` names, trimmed, or `None`, read
-/// as [`read_ohpm_manifest`] reads one (a regular file, no link, within the
-/// default file-size limit), a piece at a time through `charge`. A file
-/// more than one path names, through links inside the project, is read
-/// once a load, by its identity ([`codegraph_core::index_paths::physical_identity_of`]),
-/// kept in `mains`, and recorded as an input for the first path only. One
-/// the loader does not read, a link or a file past the limit, is no input,
-/// as a sync digests each input: only a missing one is, whose digest reads
-/// nothing.
+/// The `main` the ohpm manifest at `path` names, trimmed, or `Ok(None)`,
+/// read as [`read_ohpm_manifest`] reads one (a regular file, no link,
+/// within the default file-size limit), a piece at a time through
+/// `charge`, and [`Refused`] once `charge` refuses a piece. A file more
+/// than one path names, through links inside the project, is read once a
+/// load, by its identity ([`codegraph_core::index_paths::physical_identity_of`]),
+/// kept in `mains`, a refusal too, and recorded as an input for the first
+/// path only. One the loader does not read, a link or a file past the
+/// limit, is no input, as a sync digests each input: only a missing one
+/// is, whose digest reads nothing.
 fn ohpm_main_of(
     path: &Path,
-    mains: &mut HashMap<Vec<u8>, Option<String>>,
+    mains: &mut HashMap<Vec<u8>, OhpmMain>,
     charge: &mut dyn FnMut(usize) -> bool,
-) -> Option<String> {
+) -> OhpmMain {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         note_read(WorkspaceInput::File(path.to_path_buf()));
-        return None;
+        return Ok(None);
     };
     if !meta.file_type().is_file() || meta.len() > codegraph_core::config::DEFAULT_MAX_FILE_SIZE {
-        return None;
+        return Ok(None);
     }
     let identity = codegraph_core::index_paths::physical_identity_of(path);
     if let Some(main) = identity.as_ref().and_then(|identity| mains.get(identity)) {
@@ -548,12 +568,26 @@ fn ohpm_main_of(
     #[cfg(test)]
     tests::note_ohpm_read();
     note_read(WorkspaceInput::File(path.to_path_buf()));
-    let main = read_charged(path, codegraph_core::config::DEFAULT_MAX_FILE_SIZE, charge)
-        .and_then(|text| {
-            serde_json::from_str::<Value>(&crate::path_aliases::strip_jsonc(&text)).ok()
-        })
-        .and_then(|json| Some(json.get("main")?.as_str()?.trim().to_string()))
-        .filter(|main| !main.is_empty());
+    let mut refused = false;
+    let text = read_charged(
+        path,
+        codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
+        &mut |steps| {
+            let held = charge(steps);
+            refused |= !held;
+            held
+        },
+    );
+    let main = if refused {
+        Err(Refused)
+    } else {
+        Ok(text
+            .and_then(|text| {
+                serde_json::from_str::<Value>(&crate::path_aliases::strip_jsonc(&text)).ok()
+            })
+            .and_then(|json| Some(json.get("main")?.as_str()?.trim().to_string()))
+            .filter(|main| !main.is_empty()))
+    };
     if let Some(identity) = identity {
         mains.insert(identity, main.clone());
     }
@@ -4159,7 +4193,7 @@ mod tests {
             "over/oh-package.json5",
             &padded_ohpm_manifest("Index.ets", over),
         );
-        let got: Vec<(Option<String>, usize)> = ["p4096", "p4097", "bare", "over"]
+        let got: Vec<(OhpmMain, usize)> = ["p4096", "p4097", "bare", "over"]
             .into_iter()
             .map(|dir| {
                 let mut steps = 0;
@@ -4174,10 +4208,10 @@ mod tests {
         assert_eq!(
             got,
             [
-                (Some("p4096/Index.ets".to_string()), 18),
-                (Some("p4097/Index.ets".to_string()), 18 + 220),
-                (None, 18),
-                (None, 18),
+                (Ok(Some("p4096/Index.ets".to_string())), 18),
+                (Ok(Some("p4097/Index.ets".to_string())), 18 + 220),
+                (Ok(None), 18),
+                (Ok(None), 18),
             ],
             "entries and steps: 4,096 bytes, 4,097 bytes, no manifest, over the limit"
         );
