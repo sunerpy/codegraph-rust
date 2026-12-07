@@ -138,14 +138,35 @@ impl FrameworkResolver for ReactResolver {
 
         // Pattern 1: component references (PascalCase).
         if component {
-            // A name the file declares itself as a value is that declaration,
-            // whatever refers to it (upstream #2420): the function the value
-            // wraps, or else the declaration, which name matching binds —
-            // never a same-named component in another app of the repository.
+            // A name the file declares itself is that declaration, whatever
+            // refers to it (upstream #2420, and `jsxChild`): never a
+            // same-named component beside it or in another app of the
+            // repository. A value is what it renders: the function it wraps,
+            // or else the declaration, which name matching binds.
             if let Some(own) = declared_component(name, &reference.file_path, context) {
                 return own
                     .component
                     .map(|component| framework_resolved(reference, component, 0.9));
+            }
+            // A function, class or component, the first by position. A name
+            // the file declares only as something else (a type alias, an
+            // enum) is not another file's component.
+            let own = own_declarations(name, &reference.file_path, context);
+            if let Some(component) = own
+                .iter()
+                .filter(|node| is_component_kind(node.kind))
+                .min_by(|a, b| {
+                    (a.start_line, a.start_column, &a.id).cmp(&(
+                        b.start_line,
+                        b.start_column,
+                        &b.id,
+                    ))
+                })
+            {
+                return Some(framework_resolved(reference, component.id.clone(), 0.8));
+            }
+            if !own.is_empty() {
+                return None;
             }
             if let Some(target) = resolve_component(name, &reference.file_path, context) {
                 return Some(framework_resolved(reference, target, 0.8));
@@ -408,6 +429,30 @@ fn value_loader(
         Some(init) => lazy_loader::value_loader(&code[init..]),
         None => Ok(None),
     }
+}
+
+/// What `file_path` declares at its top level as `name` (upstream
+/// `ownDeclarations`): a type alias, an interface, a class, an enum, a
+/// function, a component or a value. A declaration nested in another carries
+/// its owner in its qualified name; an import, an export or the file is no
+/// declaration.
+fn own_declarations(
+    name: &str,
+    file_path: &str,
+    context: &dyn ResolutionContext,
+) -> Vec<Arc<Node>> {
+    context
+        .get_nodes_by_name_shared(name)
+        .into_iter()
+        .filter(|node| {
+            node.file_path == file_path
+                && node.qualified_name == name
+                && !matches!(
+                    node.kind,
+                    NodeKind::Import | NodeKind::Export | NodeKind::File
+                )
+        })
+        .collect()
 }
 
 /// The module-level `const`, `let` or `var` `file_path` declares as `name`
