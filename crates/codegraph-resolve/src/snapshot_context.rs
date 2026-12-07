@@ -45,9 +45,31 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::sync::atomic::AtomicUsize;
 
 /// Edge-adjacency for [`SnapshotResolutionContext::get_supertypes`]: source
-/// node id → its `implements`/`extends` `(target_id, kind)` pairs, in the
-/// store's row order within each kind (Implements queried before Extends).
-pub type EdgeAdjacency = Arc<HashMap<String, Vec<(String, EdgeKind)>>>;
+/// node id → its `implements`/`extends` edges, in the store's row order
+/// within each kind (Implements queried before Extends).
+pub type EdgeAdjacency = Arc<HashMap<String, Vec<AdjacentEdge>>>;
+
+/// One `implements`/`extends` edge of an [`EdgeAdjacency`]: its target, its
+/// kind, and the line and column its clause writes it at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdjacentEdge {
+    pub target: String,
+    pub kind: EdgeKind,
+    pub line: Option<i64>,
+    pub col: Option<i64>,
+}
+
+impl AdjacentEdge {
+    /// The adjacency entry of `edge`.
+    pub fn of(edge: &codegraph_core::types::Edge) -> Self {
+        Self {
+            target: edge.target.clone(),
+            kind: edge.kind,
+            line: edge.line,
+            col: edge.col,
+        }
+    }
+}
 
 /// One single-flight value plus the access bit used by the bounded clock cache.
 struct MemoEntry<V> {
@@ -738,11 +760,11 @@ impl ResolutionContext for SnapshotResolutionContext {
             let Some(adjacency) = self.edges.get(&tn.id) else {
                 continue;
             };
-            for (target_id, edge_kind) in adjacency {
-                if !matches!(edge_kind, EdgeKind::Implements | EdgeKind::Extends) {
+            for edge in adjacency {
+                if !matches!(edge.kind, EdgeKind::Implements | EdgeKind::Extends) {
                     continue;
                 }
-                if let Some(target) = self.snapshot.by_id.get(target_id) {
+                if let Some(target) = self.snapshot.by_id.get(&edge.target) {
                     if !target.name.is_empty() && target.name != type_name {
                         supertypes.insert(target.name.clone());
                     }
@@ -750,6 +772,33 @@ impl ResolutionContext for SnapshotResolutionContext {
             }
         }
         supertypes.into_iter().collect()
+    }
+
+    fn reads_supertype_nodes(&self) -> bool {
+        true
+    }
+
+    fn get_supertype_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+        let Some(adjacency) = self.edges.get(id) else {
+            return Vec::new();
+        };
+        let mut edges: Vec<&AdjacentEdge> = adjacency
+            .iter()
+            .filter(|edge| matches!(edge.kind, EdgeKind::Implements | EdgeKind::Extends))
+            .collect();
+        // In the order the clauses write them (the store context's order).
+        edges.sort_by(|a, b| {
+            (a.line, a.col, &a.target, a.kind.as_str()).cmp(&(
+                b.line,
+                b.col,
+                &b.target,
+                b.kind.as_str(),
+            ))
+        });
+        edges
+            .iter()
+            .filter_map(|edge| self.snapshot.by_id.get(&edge.target).cloned())
+            .collect()
     }
 
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping> {
@@ -1044,15 +1093,13 @@ impl ResolutionContext for SnapshotResolutionContext {
 /// before each chunk's parallel resolve so [`SnapshotResolutionContext::get_supertypes`]
 /// sees the same edges the store context would.
 pub fn build_edge_adjacency(store: &Store) -> anyhow::Result<EdgeAdjacency> {
-    let mut adjacency: HashMap<String, Vec<(String, EdgeKind)>> = HashMap::new();
+    let mut adjacency: HashMap<String, Vec<AdjacentEdge>> = HashMap::new();
     // Two graph-wide indexed queries replace two queries PER NODE. Query kinds
     // in this order to preserve the old adjacency ordering exactly.
     for edge_kind in [EdgeKind::Implements, EdgeKind::Extends] {
         for edge in store.edges_by_kind(edge_kind)? {
-            adjacency
-                .entry(edge.source)
-                .or_default()
-                .push((edge.target, edge.kind));
+            let entry = AdjacentEdge::of(&edge);
+            adjacency.entry(edge.source).or_default().push(entry);
         }
     }
     Ok(Arc::new(adjacency))
@@ -1638,8 +1685,13 @@ mod tests {
 
         let adjacency = build_edge_adjacency(&store).unwrap();
         assert_eq!(
-            adjacency.get("child").unwrap(),
-            &vec![
+            adjacency
+                .get("child")
+                .unwrap()
+                .iter()
+                .map(|edge| (edge.target.clone(), edge.kind))
+                .collect::<Vec<_>>(),
+            vec![
                 ("implemented".to_string(), EdgeKind::Implements),
                 ("extended".to_string(), EdgeKind::Extends),
             ]

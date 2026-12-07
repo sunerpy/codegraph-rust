@@ -6863,12 +6863,14 @@ pub fn typescript_static_call_through_an_imported_subclass_reads_no_head() -> Ca
 
 const TS_SHAPES: &str = "export interface Shape {\n  area(): number;\n}\n";
 const TS_SQUARE_PLAIN: &str =
-    "import { Shape } from './shapes';\nexport interface Square {\n  side: number;\n}\n";
-const TS_SQUARE_EXTENDS: &str = "import { Shape } from './shapes';\nexport interface Square extends Shape {\n  side: number;\n}\n";
-const TS_SQUARE_USE: &str = "import { Square } from './square';\nexport function measure(s: Square): number {\n  return s.area();\n}\n";
+    "import { Shape } from './shapes';\nexport interface Mid {\n  side: number;\n}\n";
+const TS_SQUARE_EXTENDS: &str =
+    "import { Shape } from './shapes';\nexport interface Mid extends Shape {\n  side: number;\n}\n";
+const TS_SQUARE_USE: &str = "import { Mid } from './square';\ninterface Square extends Mid {}\nexport function measure(s: Square): number {\n  return s.area();\n}\n";
 
 /// An interface in another file gains `extends Shape`: `s.area()` on a value
-/// of it, in an unchanged file, links the method `Shape` declares.
+/// of an interface over it, in an unchanged file, links the method `Shape`
+/// declares.
 pub fn typescript_interface_gains_an_extends_moves_a_typed_call() -> Case {
     Case::new(Change::EditHeritage, &[Language::TypeScript])
         .file("package.json", "{\"name\":\"app\"}\n")

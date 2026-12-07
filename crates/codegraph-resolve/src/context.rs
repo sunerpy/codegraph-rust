@@ -761,6 +761,35 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         supertypes.into_iter().collect()
     }
 
+    fn reads_supertype_nodes(&self) -> bool {
+        true
+    }
+
+    fn get_supertype_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+        let mut edges = Vec::new();
+        for edge_kind in [EdgeKind::Implements, EdgeKind::Extends] {
+            edges.extend(
+                self.store
+                    .edges_by_source_kind(id, Some(edge_kind))
+                    .unwrap_or_default(),
+            );
+        }
+        // In the order the clauses write them, whatever order the rows were
+        // inserted in: a sync re-creates only some of a node's edges.
+        edges.sort_by(|a, b| {
+            (a.line, a.col, &a.target, a.kind.as_str()).cmp(&(
+                b.line,
+                b.col,
+                &b.target,
+                b.kind.as_str(),
+            ))
+        });
+        edges
+            .iter()
+            .filter_map(|edge| self.get_node_by_id_shared(&edge.target))
+            .collect()
+    }
+
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping> {
         let mut c = self.caches.borrow_mut();
         if let Some(cached) = c.import_mapping_cache.get(file_path) {
@@ -2155,6 +2184,58 @@ mod tests {
         assert_eq!(supers, vec!["Base".to_string()]);
         // Unknown type yields empty.
         assert!(ctx.get_supertypes("Nope", Language::TypeScript).is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Upstream #2726: a node's supertype nodes come in the order its
+    /// clauses write them, whatever order the rows were inserted in (a sync
+    /// re-creates only some of them), in the store and the snapshot alike.
+    #[test]
+    fn supertype_nodes_come_in_the_order_the_clauses_write_them() {
+        let root = temp_root("supertype-nodes");
+        let mut store = open_store(&root);
+        store.upsert_file(&file_record("a.ts", 4)).unwrap();
+        store
+            .upsert_nodes(&[
+                node("widget", "IWidget", NodeKind::Interface, "a.ts", 1, 0),
+                node("middle", "IMiddle", NodeKind::Interface, "a.ts", 2, 0),
+                node("sized", "ISized", NodeKind::Interface, "a.ts", 3, 0),
+                node("renderable", "IRenderable", NodeKind::Interface, "a.ts", 4, 0),
+            ])
+            .unwrap();
+        let edge = |target: &str, line: i64, col: i64| Edge {
+            id: None,
+            source: "widget".to_string(),
+            target: target.to_string(),
+            kind: EdgeKind::Extends,
+            metadata: None,
+            line: Some(line),
+            col: Some(col),
+            provenance: None,
+        };
+        // Inserted last-written first.
+        store
+            .insert_edges(&[
+                edge("renderable", 6, 4),
+                edge("middle", 2, 4),
+                edge("sized", 3, 4),
+            ])
+            .unwrap();
+        let written = ["IMiddle", "ISized", "IRenderable"];
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        assert!(ctx.reads_supertype_nodes());
+        let names = |nodes: Vec<Arc<Node>>| nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(ctx.get_supertype_nodes("widget")), written);
+        assert!(ctx.get_supertype_nodes("middle").is_empty());
+        let snapshot = crate::snapshot_context::SnapshotResolutionContext::from_store(
+            &store,
+            root.to_str().unwrap(),
+        )
+        .unwrap()
+        .with_edge_adjacency(crate::snapshot_context::build_edge_adjacency(&store).unwrap());
+        assert!(snapshot.reads_supertype_nodes());
+        assert_eq!(names(snapshot.get_supertype_nodes("widget")), written);
+        assert!(snapshot.get_supertype_nodes("middle").is_empty());
         std::fs::remove_dir_all(&root).ok();
     }
 

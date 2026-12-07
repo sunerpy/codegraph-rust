@@ -597,6 +597,21 @@ pub trait ResolutionContext {
         Vec::new()
     }
 
+    /// Whether [`Self::get_supertype_nodes`] reads the edges (upstream's
+    /// `getSupertypeNodes?` being present): a context without edge access
+    /// walks supertypes by name ([`Self::get_supertypes`]) alone.
+    fn reads_supertype_nodes(&self) -> bool {
+        false
+    }
+
+    /// The nodes the `implements`/`extends` edges of the node `id` point to,
+    /// in the order its clauses write them (`getSupertypeNodes`, upstream
+    /// `e97012eb`). Like [`Self::get_supertypes`], empty before the edges
+    /// are persisted.
+    fn get_supertype_nodes(&self, _id: &str) -> Vec<Arc<Node>> {
+        Vec::new()
+    }
+
     /// Cached import mappings for a file (`getImportMappings`).
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping>;
 

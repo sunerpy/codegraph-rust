@@ -199,6 +199,7 @@ pub struct SourceFacts {
     dart_code: OnceLock<Arc<crate::dart_chains::DartCode>>,
     dart_local_scopes: OnceLock<Arc<crate::dart_local_scope::DartLocalScopes>>,
     erlang_imports: OnceLock<Arc<Vec<crate::erlang_imports::ErlangImport>>>,
+    ts_global_scope: OnceLock<Arc<crate::ts_global_scope::GlobalScopeScan>>,
 }
 
 impl SourceFacts {
@@ -255,6 +256,7 @@ impl SourceFacts {
             dart_code: OnceLock::new(),
             dart_local_scopes: OnceLock::new(),
             erlang_imports: OnceLock::new(),
+            ts_global_scope: OnceLock::new(),
         }
     }
 
@@ -288,6 +290,16 @@ impl SourceFacts {
         Arc::clone(
             self.erlang_imports
                 .get_or_init(|| Arc::new(crate::erlang_imports::erlang_imports_of(&self.source))),
+        )
+    }
+
+    /// Where the TS/JS file declares into the global scope (upstream
+    /// `scanGlobalScope`, #2726), read once.
+    pub(crate) fn ts_global_scope(&self) -> Arc<crate::ts_global_scope::GlobalScopeScan> {
+        Arc::clone(
+            self.ts_global_scope.get_or_init(|| {
+                Arc::new(crate::ts_global_scope::GlobalScopeScan::of(&self.source))
+            }),
         )
     }
 

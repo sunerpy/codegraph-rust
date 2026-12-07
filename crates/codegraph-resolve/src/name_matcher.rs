@@ -3267,6 +3267,12 @@ pub fn match_by_exact_name(
         })
         .cloned()
         .collect();
+    // A supertype a TS/JS module names bare without importing it is its own
+    // declaration or a global one, never another module's or a namespace's,
+    // ahead of the ranking, so a global `interface Window` in a `declare
+    // global` still wins (upstream #2726).
+    let candidates =
+        crate::ts_global_scope::ts_global_type_candidates(reference, candidates, context);
     let candidates = if kotlin_bare {
         kotlin_site.lexical(candidates, context)
     } else if dart_bare {
@@ -3704,7 +3710,35 @@ pub(crate) fn resolve_method_on_type(
     if matches.is_empty() {
         // Conformance fallback via supertypes (name-matcher.ts:289-305).
         if depth < 4 {
-            for supertype in context.get_supertypes(type_name, reference.language) {
+            // A TS/JS type whose declaration is known (the file `preferred_fqn`
+            // names, or else the call's own) takes the member its own
+            // supertypes declare before any type of the same name elsewhere
+            // is asked; the walk by name then follows classes' supertypes
+            // only (upstream #2726).
+            let es = is_js_family(reference.language);
+            if depth == 0
+                && es
+                && let Some(inherited) = es_inherited_method(
+                    type_name,
+                    method_name,
+                    preferred_fqn.unwrap_or(&reference.file_path),
+                    reference,
+                    context,
+                )
+            {
+                return Some(ResolvedRef::new(
+                    reference.clone(),
+                    inherited.id.clone(),
+                    confidence,
+                    resolved_by,
+                ));
+            }
+            let supertypes = if es {
+                es_class_supertypes(type_name, reference.language, context)
+            } else {
+                context.get_supertypes(type_name, reference.language)
+            };
+            for supertype in supertypes {
                 if let Some(via) = resolve_method_on_type(
                     &supertype,
                     method_name,
@@ -3792,6 +3826,116 @@ pub(crate) fn resolve_method_on_type(
         confidence,
         resolved_by,
     ))
+}
+
+/// The method `method_name` a TS/JS class or interface `type_name` declared
+/// in `file` gets from its supertypes, through that declaration's own
+/// `extends` and `implements` edges (upstream `esInheritedMethod`, #2726):
+/// the member a supertype's own declaration has, each supertype and then its
+/// own supertypes, in the order the clauses write them, three levels up.
+/// The walk by name ([`es_class_supertypes`]) unions the supertypes of every
+/// type of the name and looks the method up by its name again, so a
+/// supertype declared in many files (vscode's `IDisposable`, in eleven) gave
+/// whichever came first, another app's included. `None` when `file` declares
+/// no such type, none of its supertypes has the member, or the context reads
+/// no edges.
+fn es_inherited_method(
+    type_name: &str,
+    method_name: &str,
+    file: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    fn inherited(
+        decl: &Node,
+        depth: u32,
+        want: &str,
+        reference: &RefView,
+        seen: &mut HashSet<String>,
+        methods: &[Arc<Node>],
+        context: &dyn ResolutionContext,
+    ) -> Option<Arc<Node>> {
+        for base in context.get_supertype_nodes(&decl.id) {
+            if !seen.insert(base.id.clone()) {
+                continue;
+            }
+            let qualified = format!("{}::{want}", base.name);
+            let own = methods.iter().find(|m| {
+                same_language_family(m.language, reference.language)
+                    && (m.qualified_name == qualified
+                        || m.qualified_name.ends_with(&format!("::{qualified}")))
+                    && m.file_path == base.file_path
+                    && m.start_line >= base.start_line
+                    && m.end_line <= base.end_line
+            });
+            if let Some(own) = own {
+                return Some(Arc::clone(own));
+            }
+            if depth < 3
+                && let Some(above) =
+                    inherited(&base, depth + 1, want, reference, seen, methods, context)
+            {
+                return Some(above);
+            }
+        }
+        None
+    }
+    if !context.reads_supertype_nodes() {
+        return None;
+    }
+    let decls: Vec<Arc<Node>> = nodes_named(context, type_name)
+        .into_iter()
+        .filter(|n| n.file_path == file && matches!(n.kind, NodeKind::Class | NodeKind::Interface))
+        .collect();
+    if decls.is_empty() {
+        return None;
+    }
+    let methods: Vec<Arc<Node>> = nodes_named(context, method_name)
+        .into_iter()
+        .filter(|m| m.kind == NodeKind::Method)
+        .collect();
+    let mut seen: HashSet<String> = decls.iter().map(|decl| decl.id.clone()).collect();
+    decls.iter().find_map(|decl| {
+        inherited(
+            decl,
+            0,
+            method_name,
+            reference,
+            &mut seen,
+            &methods,
+            context,
+        )
+    })
+}
+
+/// The supertypes, by name, of the TS/JS classes named `type_name` (upstream
+/// `esClassSupertypes`, #2726): the walk by name without an interface's
+/// supertypes, which only [`es_inherited_method`] reads, from the
+/// interface's own declaration. Through any interface of the name, a type
+/// from a package or a global namespace (`NodeJS.ReadableStream`) reached
+/// the supertypes of the project's own `ReadableStream`, and a type whose
+/// import doesn't resolve those of whichever app declares one. A context
+/// that reads no edges walks by name as before.
+fn es_class_supertypes(
+    type_name: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+) -> Vec<String> {
+    if !context.reads_supertype_nodes() {
+        return context.get_supertypes(type_name, language);
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for class in context.get_nodes_by_name_shared(type_name) {
+        if class.language != language || class.kind != NodeKind::Class {
+            continue;
+        }
+        for supertype in context.get_supertype_nodes(&class.id) {
+            if !supertype.name.is_empty() && supertype.name != type_name {
+                names.insert(supertype.name.clone());
+            }
+        }
+    }
+    names.into_iter().collect()
 }
 
 /// The file declaring the type `file_path` imports under the name `written`

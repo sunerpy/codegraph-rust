@@ -3711,7 +3711,8 @@ impl ReferenceResolver {
         // 0..N-1 here is byte-identical to a fresh per-chunk store rebuild — but
         // without that rebuild's per-chunk query storm. Holds only Implements/
         // Extends, so it stays small (inheritance edges, not Calls/References).
-        let mut base_adjacency: HashMap<String, Vec<(String, EdgeKind)>> = HashMap::new();
+        let mut base_adjacency: HashMap<String, Vec<crate::snapshot_context::AdjacentEdge>> =
+            HashMap::new();
 
         let mut aggregate = ResolutionResult {
             stats: ResolutionStats {
@@ -3811,7 +3812,7 @@ impl ReferenceResolver {
                         base_adjacency
                             .entry(edge.source.clone())
                             .or_default()
-                            .push((edge.target.clone(), edge.kind));
+                            .push(crate::snapshot_context::AdjacentEdge::of(edge));
                     }
                 }
                 timings.create_edges += started.elapsed();
@@ -3889,7 +3890,7 @@ impl ReferenceResolver {
         &self,
         store: &Store,
         node_snapshot: &mut Option<SnapshotResolutionContext>,
-        base_adjacency: &mut HashMap<String, Vec<(String, EdgeKind)>>,
+        base_adjacency: &mut HashMap<String, Vec<crate::snapshot_context::AdjacentEdge>>,
         timings: &mut ResolutionTimings,
     ) -> anyhow::Result<SnapshotResolutionContext> {
         let started = Instant::now();

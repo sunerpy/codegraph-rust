@@ -7983,6 +7983,27 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             return;
         }
         for child in node.named_children(&mut node.walk()) {
+            // G25 (upstream `e97012eb`, #2726) — a TypeScript interface's
+            // `extends A, ns.B, Repo<T>` is an `extends_type_clause`: each of
+            // its `type`s is a supertype, a parameterized one named by its
+            // `name` (`Repo`, never `Repo<T>`), a qualified one as written.
+            if child.kind() == "extends_type_clause"
+                && matches!(self.spec.language(), Language::TypeScript | Language::Tsx)
+            {
+                for target in child.children_by_field_name("type", &mut child.walk()) {
+                    let named = if target.kind() == "generic_type" {
+                        child_by_field(target, "name").unwrap_or(target)
+                    } else {
+                        target
+                    };
+                    self.push_ref(
+                        class_id,
+                        &node_text(named, self.source),
+                        EdgeKind::Extends,
+                        target,
+                    );
+                }
+            }
             if matches!(
                 child.kind(),
                 "extends_clause" | "superclass" | "extends_interfaces"

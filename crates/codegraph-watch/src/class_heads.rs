@@ -21,7 +21,11 @@
 //!   cross-file and same-file;
 //! - the unresolved references written through a receiver (`X.m`, `X::m`)
 //!   are retried at their sites, however many there are (the shared tail
-//!   lookup caps them).
+//!   lookup caps them);
+//! - the parked calls through any receiver named like a TS/JS target's
+//!   method (`s.area` for `Shape::area`) are retried at their sites, however
+//!   many there are: a typed call climbs its type's own `extends` and
+//!   `implements` edges (upstream #2726), from a declaration below the seed.
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every file such a walk reads once and
@@ -71,6 +75,21 @@ fn may_declare(language: Language) -> bool {
             | Language::Ruby
             | Language::Php
             | Language::TypeScript
+            | Language::Tsx
+            | Language::JavaScript
+            | Language::Jsx
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro
+    )
+}
+
+/// Whether a declaration of `language` is a TS/JS one, whose typed calls
+/// also climb its own `extends`/`implements` edges.
+fn is_es_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::TypeScript
             | Language::Tsx
             | Language::JavaScript
             | Language::Jsx
@@ -427,6 +446,9 @@ pub(crate) fn class_head_refresh(
             })
             .map(|(path, _)| path)
             .collect();
+    // The TS/JS ones among them, which a typed call reaches through its
+    // type's own supertypes as well.
+    let mut es_names: BTreeSet<String> = BTreeSet::new();
     for path in declaring {
         for node in store.nodes_by_file_path(path)? {
             if node.kind == NodeKind::Method
@@ -435,8 +457,22 @@ pub(crate) fn class_head_refresh(
                     member_owner_name(&node.qualified_name).to_string(),
                 ))
             {
+                if is_es_language(node.language) {
+                    es_names.insert(node.name.clone());
+                }
                 refresh.names.insert(node.name);
             }
+        }
+    }
+    // A TS/JS call on a value whose type is declared below a seed (`s.area()`
+    // on an interface over one that now extends `Shape`) reaches a target's
+    // method through that declaration's own supertypes (upstream #2726).
+    // Parked under the method's name, whatever its receiver, it is retried at
+    // its site, however many calls share the name.
+    let es_names: Vec<String> = es_names.into_iter().collect();
+    for call in store.unresolved_calls_by_tails(&es_names, None)? {
+        if call.reference_name.contains('.') && unchanged(&call.site.file_path) {
+            refresh.sites.push(call.site);
         }
     }
     // A call written through a receiver waits for its method's name, which
