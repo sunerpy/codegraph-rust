@@ -152,7 +152,7 @@ pub fn scope_fingerprint(root: &Path, options: &ExtractOptions) -> String {
 /// repository-selection environment stripped. `None` on any failure, a
 /// timeout, or output over the cap.
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let run = run_git(root, args)?;
+    let run = run_git(root, args, Warnings::Discard)?;
     run.status.success().then_some(run.stdout)
 }
 
@@ -162,7 +162,7 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 /// command too. The text is not read for meaning: git translates it and words
 /// it differently from one version to the next.
 fn git_walk(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let run = run_git(root, args)?;
+    let run = run_git(root, args, Warnings::Read)?;
     if let Some(first_line) = run.stderr {
         tracing::debug!(
             command = args.first().copied().unwrap_or_default(),
@@ -174,18 +174,31 @@ fn git_walk(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     run.status.success().then_some(run.stdout)
 }
 
+/// What [`run_git`] does with git's stderr.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Warnings {
+    /// Read it to the end within git's deadline and keep its first line: a
+    /// command that walks the work tree reports there what it could not read.
+    Read,
+    /// Send it to the null device, as nothing reads it: a process git leaves
+    /// behind holding it open then delays nothing.
+    Discard,
+}
+
 /// What a git run that finished in time left.
 struct GitRun {
     status: ExitStatus,
     stdout: Vec<u8>,
-    /// The first line git wrote on stderr, when it wrote anything there.
+    /// The first line git wrote on stderr, when it wrote anything there and
+    /// [`Warnings::Read`] asked for it; `None` otherwise.
     stderr: Option<String>,
 }
 
-/// [`git`] with the exit status and stderr, for a command whose failing status
-/// is an answer. `None` when git cannot start, has not exited with its output
-/// ended by the timeout, or writes more than the cap on stdout.
-fn run_git(root: &Path, args: &[&str]) -> Option<GitRun> {
+/// [`git`] with the exit status and, under [`Warnings::Read`], stderr, for a
+/// command whose failing status is an answer. `None` when git cannot start,
+/// has not exited with the output it is read for ended by the timeout, or
+/// writes more than the cap on stdout.
+fn run_git(root: &Path, args: &[&str], on_stderr: Warnings) -> Option<GitRun> {
     let mut command = std::process::Command::new(test_hooks::git_program());
     command.current_dir(root);
     for var in crate::git::GIT_REPO_SELECTION_ENV {
@@ -196,11 +209,14 @@ fn run_git(root: &Path, args: &[&str]) -> Option<GitRun> {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(match on_stderr {
+            Warnings::Read => Stdio::piped(),
+            Warnings::Discard => Stdio::null(),
+        });
     crate::git::hide_console_window(&mut command);
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
+    let stderr = child.stderr.take();
     let (output_sender, output) = mpsc::channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -214,9 +230,13 @@ fn run_git(root: &Path, args: &[&str]) -> Option<GitRun> {
     // Read alongside stdout: a git that fills the stderr pipe stops until
     // someone reads it.
     let (warnings_sender, warnings) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = warnings_sender.send(drain_stderr(stderr));
-    });
+    if let Some(stderr) = stderr {
+        std::thread::spawn(move || {
+            let _ = warnings_sender.send(drain_stderr(stderr));
+        });
+    } else {
+        let _ = warnings_sender.send(None);
+    }
     let deadline = Instant::now() + test_hooks::git_timeout(GIT_TIMEOUT);
     let status = loop {
         match child.try_wait() {
@@ -412,7 +432,7 @@ fn effective_config(root: &Path) -> Option<BTreeMap<String, String>> {
 /// commit does not hold. Asked only below the work-tree root, which no rule
 /// ignores. `None` when git fails.
 fn project_folder_ignored(root: &Path) -> Option<bool> {
-    let run = run_git(root, &["check-ignore", "-q", "--", "."])?;
+    let run = run_git(root, &["check-ignore", "-q", "--", "."], Warnings::Discard)?;
     match run.status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),
