@@ -7,15 +7,19 @@
 //! SQLite's name for the code and one sentence for the usual cause. The
 //! recovery named for a database SQLite cannot read is the one that works on
 //! such a namespace: no CodeGraph command replaces a current database it
-//! cannot read, so it is removing the index directory and running
-//! `codegraph init`. An I/O failure on an index Windows and WSL share keeps
-//! its own guidance ([`crate::wsl_shared_index_guidance`]).
+//! cannot read, so it is removing the database files and both index-state
+//! slots and running `codegraph init`. The index directory stays, and with it
+//! the user's `config.toml` and `codegraph.json`. An I/O failure on an index
+//! Windows and WSL share keeps its own guidance
+//! ([`crate::wsl_shared_index_guidance`]).
 
 use std::error::Error;
 use std::path::Path;
 
+use codegraph_core::IndexPaths;
 use rusqlite::ffi;
 
+use crate::connection::database_sidecar_path;
 use crate::{RebuildError, SchemaVersionReadError, StoreError, UninitError};
 
 /// Guidance for `error` when SQLite reported one of the result codes an index
@@ -27,11 +31,27 @@ pub fn sqlite_open_guidance(error: &(dyn Error + 'static)) -> Option<String> {
 
 /// The recovery of a namespace whose index state is current while its
 /// database is gone or unreadable: no CodeGraph command can rebuild it in
-/// place, so the user removes `index_dir` and initializes `project` again.
+/// place, so the user removes the database, its two SQLite sidecars and both
+/// index-state slots under `index_dir`, and initializes `project` again. The
+/// index directory and everything else in it stay, such as the user's
+/// `config.toml` and `codegraph.json`, and on a WSL Windows drive the
+/// `.codegraph-wsl` directory that keeps the index apart from Windows'.
 pub fn damaged_namespace_recovery(index_dir: &Path, project: &Path) -> String {
+    let db = IndexPaths::database_in(index_dir);
+    let [slot0, slot1] = IndexPaths::state_slots_in(index_dir);
+    let files = [
+        database_sidecar_path(&db, "-wal"),
+        database_sidecar_path(&db, "-shm"),
+        slot0,
+        slot1,
+    ];
+    let files = std::iter::once(&db)
+        .chain(&files)
+        .map(|file| format!("\"{}\"", file.display()))
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
-        "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -rf -- \"{}\" && codegraph init \"{}\"`.",
-        index_dir.display(),
+        "no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -f -- {files} && codegraph init \"{}\"`.",
         project.display()
     )
 }

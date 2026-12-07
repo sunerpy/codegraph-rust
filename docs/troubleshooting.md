@@ -89,16 +89,29 @@ Windows drive that Windows and WSL share prints the WSL guidance instead of the
 **Recovering a database SQLite cannot read.** For `SQLITE_CORRUPT` and
 `SQLITE_NOTADB` no CodeGraph command can recover the index: `codegraph index
 --force`, `init`, `sync` and `uninit --force` refuse a current index whose
-database SQLite cannot read, and change nothing. Remove the index directory and
-build a new index. Do this only once no CodeGraph process uses the index (the
-project's daemon, an MCP server, `codegraph ui`; `codegraph mcp list` shows the
-running stdio MCP servers). The message names both paths:
+database SQLite cannot read, change nothing, and print the same hint. Remove
+the database, its two SQLite sidecar files and both index-state slots, then
+build a new index. The index directory stays, with everything else in it: your
+`config.toml` and `codegraph.json`, and on a Windows drive under WSL the
+`.codegraph-wsl` directory, so the new index is built there again. Do this only
+once no CodeGraph process uses the index (the project's daemon, an MCP server,
+`codegraph ui`; `codegraph mcp list` shows the running stdio MCP servers). The
+message names each file and the project:
 
 ```bash
-rm -rf -- "/repo/.codegraph" && codegraph init "/repo"
+rm -f -- "/repo/.codegraph/codegraph.db" "/repo/.codegraph/codegraph.db-wal" "/repo/.codegraph/codegraph.db-shm" "/repo/.codegraph/index-state.0.json" "/repo/.codegraph/index-state.1.json" && codegraph init "/repo"
 ```
 
-In PowerShell, remove the directory with
-`Remove-Item -Recurse -Force -LiteralPath "<index directory>"`, then run
-`codegraph init "<project>"`. The same recovery applies when the index state
-says current but the database file is missing.
+In PowerShell, with the index directory and the project the message names:
+
+```powershell
+$index = "C:\repo\.codegraph"
+"codegraph.db", "codegraph.db-wal", "codegraph.db-shm", "index-state.0.json", "index-state.1.json" |
+  ForEach-Object { Join-Path $index $_ } |
+  Where-Object { Test-Path -LiteralPath $_ } |
+  ForEach-Object { Remove-Item -Force -LiteralPath $_ }
+codegraph init "C:\repo"
+```
+
+The same recovery applies when the index state says current but the database
+file is missing.

@@ -195,7 +195,13 @@ impl IndexPaths {
 
     /// `<current_root>/codegraph.db`.
     pub fn current_db(&self) -> PathBuf {
-        self.current_root.join("codegraph.db")
+        Self::database_in(&self.current_root)
+    }
+
+    /// `<root>/codegraph.db`: the database of the index root `root`
+    /// ([`Self::current_db`] for the current one).
+    pub fn database_in(root: &Path) -> PathBuf {
+        root.join("codegraph.db")
     }
 
     /// `<current_root>/.gitignore`.
@@ -211,9 +217,15 @@ impl IndexPaths {
 
     /// The two fixed state-slot files `index-state.{0,1}.json`, in slot order.
     pub fn state_slots(&self) -> [PathBuf; 2] {
+        Self::state_slots_in(&self.current_root)
+    }
+
+    /// The two state-slot files of the index root `root`, in slot order
+    /// ([`Self::state_slots`] for the current one).
+    pub fn state_slots_in(root: &Path) -> [PathBuf; 2] {
         [
-            self.current_root.join("index-state.0.json"),
-            self.current_root.join("index-state.1.json"),
+            root.join("index-state.0.json"),
+            root.join("index-state.1.json"),
         ]
     }
 
