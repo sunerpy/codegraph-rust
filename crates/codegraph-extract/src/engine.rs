@@ -299,7 +299,10 @@ pub fn detect_language_of(
 }
 
 /// `language` refined by `source` when `file_path` is a `.h` header of it:
-/// C++ or Objective-C content makes the header that language.
+/// C++ or Objective-C content makes the header that language, and so does a
+/// declaration only C++ writes, asked after Objective-C, whose generics and
+/// block parameters share its shapes (upstream #3401,
+/// [`crate::cpp_declaration_header::find_cpp_declaration_syntax`]).
 fn sniff_header_language(file_path: &str, language: Language, source: &str) -> Language {
     let header = Path::new(file_path)
         .extension()
@@ -311,6 +314,8 @@ fn sniff_header_language(file_path: &str, language: Language, source: &str) -> L
         Language::Cpp
     } else if looks_like_objc(source) {
         Language::ObjC
+    } else if crate::cpp_declaration_header::find_cpp_declaration_syntax(source).is_some() {
+        Language::Cpp
     } else {
         language
     }
