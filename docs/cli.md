@@ -2002,9 +2002,11 @@ one stream for all of a watcher's watches, so a stream that fails to start
 leaves every watch without events. The watcher asks again a few times, waiting
 longer each time, with the retries counted for the whole start or link change
 rather than per watch, and watches the project root again when removing a
-link's watch found the stream stopped. A stream that still does not start disables
-watching (`Auto-sync: DISABLED`, `file watcher could not start watching`),
-except at the root's own watch, where the watcher does not start as above.
+link's watch found the stream stopped. A later watch that succeeds starts the
+stream again with every watch, the failed one's included, so only a stream
+still stopped once the start or link change has asked for every watch disables
+watching (`Auto-sync: DISABLED`, `file watcher could not start watching`). A
+stream that does not start at the root's own watch fails the start as above.
 
 A file or directory whose name the index cannot store exactly is skipped: a
 name with a backslash, a name that is not valid UTF-8, or on Windows a name with
@@ -2056,10 +2058,13 @@ reconcile commits; a reconcile that fails is retried like any other failed sync.
 
 A watched directory that is removed or moved away also makes the burst run the
 full reconcile, without RECOVERING, since the tracked files under it may send no
-events of their own. So does a change of a watched directory's permissions,
-owner or times on Linux and macOS, a followed link's target directory included:
-it can let the index read the files in it, or stop it, and the backend names
-the directory alone. Creating, writing or removing files in a directory is no
+events of their own. So does a change of a watched directory's permissions or
+owner on Linux and macOS, a followed link's target directory included: it can
+let the index read the files in it, or stop it, and the backend names the
+directory alone. inotify reports every attribute change of a directory the same
+way, so on Linux a change of its times or extended attributes runs the
+reconcile too; on macOS a change of a directory's extended attributes or Finder
+information does not. Creating, writing or removing files in a directory is no
 such change. On ReFS, a Dev Drive included, a tree removed with Rust's
 `std::fs::remove_dir_all` reports only its files' removals, so a removal whose
 known directory is gone when the burst settles counts as that directory's

@@ -837,14 +837,20 @@ root (Linux and macOS) or mounted at a watched directory (macOS), or (on
 Windows) drift found by an idle sentinel, which also registers the root's and
 the followed links' watches again, escalates to one full reconcile, reported as
 RECOVERING until it commits. On macOS a watch whose FSEvents stream fails to
-start is asked again a few times, and one that never starts reports DISABLED. A directory that arrives whole is walked and its files join the batch;
-one holding more than 500 escalates like a dropped event. A watched directory
-that is removed or moved away, or whose permissions, owner or times change,
-escalates to the full reconcile as well, without RECOVERING, because the
-tracked files under it may send no events of their own. On ReFS, a Dev Drive included, a tree removed with `std::fs::remove_dir_all`
-reports only its files' removals and none of its directories', so a removal
-whose known directory is gone when the batch goes out counts as that
-directory's removal, and the batch waits the whole debounce like any other
+start is asked again a few times, and a later watch that succeeds starts it
+again with every watch; only a stream still stopped once a start or a link
+change has asked for every watch reports DISABLED. A directory that arrives
+whole is walked and its files join the batch; one holding more than 500
+escalates like a dropped event. A watched directory that is removed or moved
+away, or whose permissions or owner change, escalates to the full reconcile as
+well, without RECOVERING, because the tracked files under it may send no events
+of their own. On Linux, where inotify reports every attribute change alike, a
+time or extended attribute change does too; on macOS a change of a directory's
+extended attributes or Finder information does not. On ReFS, a Dev Drive
+included, a tree removed with `std::fs::remove_dir_all` reports only its files'
+removals and none of its directories', so a removal whose known directory is
+gone when the batch goes out counts as that directory's removal, and the batch
+waits the whole debounce like any other
 that owes the full reconcile. A directory removed that way and replaced by
 another tree at the same path before the batch goes out is not seen as
 removed; on Windows the syncing watcher's idle drift sentinel finds the files

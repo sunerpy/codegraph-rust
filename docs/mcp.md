@@ -1402,7 +1402,8 @@ per-file banner above:
   Watching continues and changes are still collected; until the reconcile
   commits each response starts with `⚠️ CodeGraph auto-sync is RECOVERING …`.
 - **DISABLED** — watching stopped (watch resources exhausted, a macOS watch
-  stream that still did not start after its retries, or syncs failing
+  stream still stopped after its retries once a start or link change asked for
+  every watch, or syncs failing
   persistently). Responses start with `⚠️ CodeGraph auto-sync is DISABLED …` and
   the reason; run `codegraph sync` and restart the server.
 
