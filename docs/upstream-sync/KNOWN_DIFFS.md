@@ -112,6 +112,10 @@ colby behaviors are intentionally NOT ported in v1:
   implementation, and an ArkTS interface's `extends` clause yields no
   supertype: #2726 reads the clause here for TypeScript and TSX only, where
   upstream reads it in every grammar that has it, the ArkTS one included.
+  An ArkTS typed call takes neither #2726's method from its type's own
+  supertypes nor its walk by name along classes only, both of which
+  upstream applies to ArkTS: an ArkTS `struct` component would lose the walk
+  by name it has today.
 - **Razor `@using` cascade resolution** — `resolveRazorUsing` / `getRazorUsings`
   (`index.ts:1116-1158`), tied to the Razor framework layer.
 
