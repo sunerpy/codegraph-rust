@@ -248,7 +248,7 @@ fn es_declarations<'n>(row: &HeadsRow, nodes: &'n [Node]) -> HashMap<&'n str, Ty
         .filter(|node| is_es_language(node.language) && is_owner_kind(node))
         .filter_map(|node| {
             let key = (node.language.as_str(), node.name.clone());
-            types.contains(&key).then(|| (node.id.as_str(), key))
+            types.contains(&key).then_some((node.id.as_str(), key))
         })
         .collect()
 }
