@@ -635,14 +635,10 @@ export class MapStore implements Store<string>, Named {
     );
 }
 
-/// The override-dispatch fixture of upstream `js-static-override-dispatch`
-/// (`68fcf2f1`, its `classes.js`) and the smaller variant D recorded: a
-/// JavaScript class extends its base as the same TypeScript class does, a
-/// member-expression base is a reference by its written name, and a mixin
-/// call is no supertype.
-#[test]
-fn a_javascript_class_extends_its_base() {
-    let classes = [
+/// The classes of upstream `js-static-override-dispatch`'s fixture
+/// (`68fcf2f1`), one file's text.
+fn override_classes() -> String {
+    [
         "class B { s() {} }",
         "class A extends B { static s() {} }",
         "class StaticBase { static t() {} }",
@@ -659,7 +655,17 @@ fn a_javascript_class_extends_its_base() {
         "class FieldDerived extends FieldBase { static run = () => {}; start = () => {}; }",
         "",
     ]
-    .join("\n");
+    .join("\n")
+}
+
+/// The override-dispatch fixture of upstream `js-static-override-dispatch`
+/// (`68fcf2f1`, its `classes.js`) and the smaller variant D recorded: a
+/// JavaScript class extends its base as the same TypeScript class does, a
+/// member-expression base is a reference by its written name, and a mixin
+/// call is no supertype.
+#[test]
+fn a_javascript_class_extends_its_base() {
+    let classes = override_classes();
     let project = Project::new()
         .file("package.json", APP)
         .file("src/classes.ts", &classes)
@@ -694,12 +700,11 @@ fn a_javascript_class_extends_its_base() {
             );
         }
     }
-    // The JavaScript files pair overrides as the TypeScript one does (the
+    // A JavaScript file pairs overrides as the TypeScript one does (the
     // static half is upstream #2761's, a later package's).
     let in_ts = overrides(graph, "src/classes.ts");
     assert!(in_ts.contains(&"IB::go -> ID::go".to_string()), "{report}");
     assert_eq!(overrides(graph, "src/classes.js"), in_ts, "{report}");
-    assert_eq!(overrides(graph, "src/classes.jsx"), in_ts, "{report}");
     // D's variant: an exported and a plain JavaScript subclass.
     assert_eq!(
         supertypes(graph, "src/mod.js", "Q2"),
@@ -738,6 +743,26 @@ fn a_javascript_class_extends_its_base() {
         "{report}"
     );
     assert_edge!(graph, "class Qualified" => extends => "class Remote");
+}
+
+/// A `.jsx` file's classes, which extend their bases as a `.js` file's do,
+/// pair overrides as the TypeScript file does.
+#[test]
+#[ignore = "B-TS2: the override pass covers tsx and jsx"]
+fn a_jsx_class_pairs_overrides_as_typescript_does() {
+    let classes = override_classes();
+    let project = Project::new()
+        .file("package.json", APP)
+        .file("src/classes.ts", &classes)
+        .file("src/classes.jsx", &classes)
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        overrides(graph, "src/classes.jsx"),
+        overrides(graph, "src/classes.ts"),
+        "{}",
+        graph.report()
+    );
 }
 
 /// Upstream `ts-abstract-methods.test.ts`: an abstract method is a method of

@@ -8127,6 +8127,22 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 }
             }
             if child.kind() == "class_heritage" {
+                // G26 — tree-sitter-javascript's heritage is `extends` and one
+                // expression, no clause: a name or a member expression
+                // (`React.Component`) is the supertype as written; a call
+                // (`extends mixin(Base)`) builds a class and names none.
+                if matches!(self.spec.language(), Language::JavaScript | Language::Jsx) {
+                    for target in child.named_children(&mut child.walk()) {
+                        if matches!(target.kind(), "identifier" | "member_expression") {
+                            self.push_ref(
+                                class_id,
+                                &node_text(target, self.source),
+                                EdgeKind::Extends,
+                                target,
+                            );
+                        }
+                    }
+                }
                 self.extract_inheritance(child, class_id);
             }
             // G10 (upstream `1244c621`, #2397) — Go embedding: a struct's
