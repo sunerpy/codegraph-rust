@@ -2221,7 +2221,22 @@ overrides:
 Rules are project-root-relative, evaluated in order, and use last-match-wins;
 prefix a rule with `!` to clear an earlier match. JSON rules are evaluated
 first, then TOML rules, so TOML has final authority. Blank, invalid, or
-non-string JSON rules are ignored.
+non-string JSON rules are ignored. A rule without a `/` matches a file or folder
+name at any depth, with everything under such a folder, and a literal path also
+covers everything under it; globset compiles each of these forms as a glob of
+its own. A glob that globset cannot compile, such as one whose braces nest too
+deeply for its regex, is skipped with a warning of its own, and the rule's other
+globs and the other rules still apply. A rule whose braces nest more than 200
+deep is not handed to globset at all: it is skipped whole, with one warning. A
+rule longer than 4,096 bytes once normalized (with surrounding whitespace and a
+leading `!`, `./` or `/` removed, backslashes read as `/`, doubled slashes
+merged and a trailing `/` read as `/**`) is skipped whole the same way, before
+its braces are counted. At most 1,024 rules are kept, and the rules kept may
+take 65,536 bytes in total once normalized: the rule that would take them past
+either limit and every rule after it are skipped, with one warning for them
+all. These limits bound the memory compiling the rules takes, not what ranking
+with them takes: each glob that globset matches with a regex has a lazy DFA
+cache of its own, of up to 10 MiB, that fills as it matches the paths ranked.
 
 This policy affects only `search`/`explore` ranking: path relevance loses 15
 points and the exact-name bonus is multiplied by `0.75`. A file that is both

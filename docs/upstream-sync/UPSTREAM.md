@@ -127,6 +127,15 @@
     (OD-B92);
   - running the synthesis passes in parallel, W9-00's row 9, `DEFER` with its
     prefilter result (OD-B93);
+  - the memory that ranking with the deprioritize rules takes, which the
+    three limits on the rules' length and number do not bound, as they bound
+    only compiling the rules: each glob that globset matches with a regex
+    fills a lazy DFA cache of its own, of up to 10 MiB (globset 0.4.20,
+    `hybrid_cache_capacity`), so 1,024 rules of 26 bytes (about 30 KB of
+    config) took 1,487 MiB for one `codegraph search` on a project of 1,000
+    files with paths of about 100 bytes, and `v0.56.0`, which has no limits,
+    took 1,522 MiB; the next round merges the globs a load keeps into one
+    `GlobSet` (OD-C86);
   - Django's ORM dispatch (`_iterable_class`), which waits for a sync lane that
     reads it (KNOWN_DIFFS.md, W7-19b).
 - **Upstream repository:** <https://github.com/colbymchenry/codegraph>.
@@ -313,6 +322,61 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-06 — A deprioritize rule that globset cannot compile or build is ignored
+
+Not an upstream port: a Rust-side fix. A deprioritize rule, from
+`[indexing].deprioritize` or `.codegraph/codegraph.json`, is compiled with
+globset as up to three globs, and the rules are loaded for every
+`codegraph search` and for every MCP tool call. Each glob that parsed became a
+matcher through `Glob::compile_matcher`, which in globset 0.4.20 panics when the
+glob's regex does not compile: braces nested too deeply for the regex parser
+(from 84 levels when each holds two elements and a comma, 125 with a comma
+alone, 250 with one element), or a regex over the size limit. One such rule
+made `codegraph search` exit 101 and every MCP tool call for the project fail,
+`codegraph_status` included: rmcp answered that the tool handler panicked, and
+the hand-written server let the panic out of the session. Braces nested
+thousands of levels deeper overflowed the stack of the thread loading the rules
+while globset built the regex, which ends the process.
+
+Each glob now compiles into a set that holds only it. A set reports a regex
+that does not compile as an error, so that glob is skipped with the warning a
+glob that does not parse already got (`ignoring invalid deprioritize glob`), and
+the rule's other globs and the other rules still apply. Before any glob reaches
+globset, a rule whose braces nest more than 200 deep is skipped whole with the
+same warning; the depth is counted the way globset reads classes, and 200 is
+the depth `affected --filter` already stops at. Braces with one element on
+every level, nested 201 to 249 deep, compiled before and are skipped now. For
+the options these rules use and the stored paths they are asked about, a
+one-glob set matches what the glob's matcher matched, so a rule that compiled
+before ranks the same, unless a limit skips it now: a rule longer than 4,096
+bytes once normalized is skipped whole, and the rule that would take the rules
+kept past 1,024 rules or 65,536 bytes in total is skipped with every rule after
+it. It is on the branch and unreleased.
+
+Upstream cannot fail this way (`461a5d87`; read, not run).
+`extractPatternList` (`src/project-config.ts:284-300`) keeps the non-blank
+strings; `currentMatcher` (`src/index.ts:263-271`) compiles them with
+node-ignore 7.0.14 (`package-lock.json:2159-2160`) as gitignore lines, where `{`
+is a literal character (node-ignore `index.js:461-462`); and compiling and
+matching sit in a try/catch (`src/index.ts:280-299`, "Ranking must never take
+the search down with it.") that ranks every path as usual for that request.
+Upstream limits neither the length nor the number of the rules, so the three
+limits are Rust's own: a rule past them is skipped here and applied upstream.
+KNOWN_DIFFS records them as KEEP-RUST, with their reason. The rule syntax
+itself differs: Rust has read the rules as globset globs since #255
+(`036330cf`), where braces and classes are syntax, so the same text can be a
+literal line upstream and an alternation here. That difference is older than
+this fix, and the owner keeps it (OD-C87): KNOWN_DIFFS records it as
+KEEP-RUST, with its reason.
+
+The graph is unchanged, so there is no extraction-version bump and no golden
+change; rules that compiled before match the same paths, but for those the
+length, count or total limit skips now. Unit tests pin a rule that does not
+compile, the 200-level limit and how the count reads classes;
+`codegraph search` and `codegraph_status`, over rmcp and over the hand-written
+server, answer for a project whose `config.toml` holds such a rule, and
+`search` for one whose braces nest 30,000 deep.
 
 ### 2026-12-06 — A read-only open scans the node table for a name infix once
 

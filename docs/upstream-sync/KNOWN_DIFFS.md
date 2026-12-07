@@ -1302,6 +1302,44 @@ to match.
   with a custom `ignore_dirs` list in `.codegraph/config.toml`
   ([`godot.md`](../godot.md); `codegraph-core/src/config.rs`).
 
+### Ranking
+
+- **Deprioritize rule limits (OD-C82).** colby keeps every non-blank
+  `deprioritize` string in `codegraph.json` and compiles them all with
+  node-ignore (`extractPatternList`, `src/project-config.ts:284-300`;
+  `currentMatcher`, `src/index.ts:263-271`; at `461a5d87`). The port skips a
+  rule longer than 4,096 bytes once normalized, and keeps at most 1,024 rules
+  and 65,536 bytes of rules in one load, `codegraph.json` and `config.toml`
+  together: the rule that would pass either limit is skipped with every rule
+  after it, under one warning (`MAX_RULE_LEN`, `MAX_RULES` and
+  `MAX_RULES_LEN`, `deprioritize.rs`; the
+  [CLI reference](../cli.md#ranking-only-path-de-prioritization)). The port
+  compiles each rule with globset as up to three globs, each a set of its own,
+  for every `codegraph search` and MCP tool call, and without the limits the
+  memory of one load grew with the rules: a rule a few MiB long took GBs,
+  65,536 rules of `*` nearly 2 GB, and under a memory limit the process
+  aborted. The limits bound only the memory compiling the rules takes: each
+  glob that globset matches with a regex also fills a lazy DFA cache of its
+  own while ranking, of up to 10 MiB, which no limit bounds.
+- **Deprioritize rule syntax (#255, OD-C87).** colby compiles each
+  `deprioritize` rule as a gitignore line with node-ignore 7.0.14
+  (`currentMatcher`, `src/index.ts:263-271`; `package-lock.json:2159-2160`;
+  at `461a5d87`), where `{` is an ordinary character (node-ignore
+  `index.js:461-462`). The port has read each rule as globset globs
+  since #255 (`036330cf`), where braces and classes are syntax
+  (`compile_rule`, `deprioritize.rs`; the
+  [CLI reference](../cli.md#ranking-only-path-de-prioritization)). The same
+  text can therefore match different paths on the two sides: `{a,b}/**`
+  matches the files under the folders `a` and `b` here, and those under one
+  folder named `{a,b}` in colby. Anchoring differs too: a leading `/` ties a
+  gitignore line to the root, while the port drops it, so `/foo` matches
+  `foo` at any depth here and only at the root in colby; and a line whose
+  only `/` is a trailing one matches at any depth as a gitignore line, while
+  the port reads `vendor/` as `vendor/**`, which matches only the top-level
+  `vendor`. The port keeps globset's syntax, because reading the rules as
+  gitignore lines would change what the rules users have already written
+  mean.
+
 ### Path order, not index order
 
 Where a walk is capped or the first declaration wins, colby reads same-named
