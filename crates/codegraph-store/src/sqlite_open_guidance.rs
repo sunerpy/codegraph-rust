@@ -447,7 +447,10 @@ mod tests {
             assert_eq!(guidance_for(error.as_ref(), |_| true), None, "{label}");
             // Off the shared drive the same failure gets the I/O hint.
             let guidance = guidance_for(error.as_ref(), |_| false).expect("guidance");
-            assert!(guidance.starts_with("SQLITE_IOERR: "), "{label}: {guidance}");
+            assert!(
+                guidance.starts_with("SQLITE_IOERR: "),
+                "{label}: {guidance}"
+            );
         }
     }
 }
