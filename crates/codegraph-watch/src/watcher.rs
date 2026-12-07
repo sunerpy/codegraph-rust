@@ -996,8 +996,11 @@ fn relink(
         // Best effort: a removed link's watch is often already gone. But an
         // unwatch builds FSEvents' one stream again too, and one that did not
         // start leaves every path without events.
-        if let Err(err) = unwatched {
-            stream_stopped |= stream_failed_to_start(&err);
+        if let Err(err) = unwatched
+            && stream_failed_to_start(&err)
+        {
+            stream_stopped = true;
+            stream.stopped(err);
         }
     }
     if stream_stopped {
