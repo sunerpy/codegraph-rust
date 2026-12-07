@@ -650,3 +650,101 @@ fn a_nested_linked_worktree_is_pruned_by_the_scan_and_the_watcher() {
     assert!(!watch.should_watch_dir("wt/src"), "nor below it");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Runs git in `dir` with the identity, branch name and local-file transport
+/// the cases need, and no repository named by the environment: whether it
+/// succeeded.
+fn git_in(dir: &Path, args: &[&str]) -> bool {
+    let mut command = std::process::Command::new("git");
+    command.current_dir(dir);
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_CEILING_DIRECTORIES",
+    ] {
+        command.env_remove(var);
+    }
+    command
+        .args([
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Upstream #848 and #945 in a project that is itself a linked worktree: a
+/// submodule initialized there keeps its git directory below the worktree's
+/// own (`.git/worktrees/<wt>/modules/<module>`), and is indexed and watched
+/// as a main checkout's submodule is, while a worktree of that submodule
+/// (`…/modules/<module>/worktrees/<name>`) is still left out.
+#[test]
+fn a_submodule_in_a_linked_worktree_project_is_kept() {
+    let base = project("worktree-submodule");
+    let (sub, main, root) = (base.join("sub"), base.join("main"), base.join("wt"));
+    touch_all(&sub, &["s.ts"]);
+    touch_all(&main, &["a.ts"]);
+    if !git_in(&sub, &["init", "-q"])
+        || !git_in(&sub, &["add", "-A"])
+        || !git_in(&sub, &["commit", "-qm", "sub"])
+        || !git_in(&main, &["init", "-q"])
+    {
+        eprintln!("git unavailable; skipped");
+        let _ = fs::remove_dir_all(&base);
+        return;
+    }
+    let sub_path = sub.to_string_lossy().into_owned();
+    let root_path = root.to_string_lossy().into_owned();
+    assert!(git_in(
+        &main,
+        &["submodule", "add", "-q", &sub_path, "lib/sub"]
+    ));
+    assert!(git_in(&main, &["add", "-A"]));
+    assert!(git_in(&main, &["commit", "-qm", "main"]));
+    assert!(git_in(
+        &main,
+        &["worktree", "add", "-q", "-b", "feature", &root_path]
+    ));
+    assert!(git_in(&root, &["submodule", "update", "--init", "-q"]));
+    assert!(git_in(
+        &root.join("lib/sub"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "sub-feature",
+            "../../.worktrees/sub-feature"
+        ]
+    ));
+    let pointer = fs::read_to_string(root.join("lib/sub/.git")).unwrap_or_default();
+    let options = ExtractOptions::default();
+    let kept = ["a.ts", "lib/sub/s.ts"];
+    let dropped = [".worktrees/sub-feature/s.ts"];
+    let scanned = scan_project(&root, &options).expect("scan");
+    assert!(
+        scanned.iter().any(|file| file == "lib/sub/s.ts"),
+        "the submodule (`.git`: {pointer:?}) is scanned: {scanned:#?}"
+    );
+    assert_scope(&root, &options, &kept, &dropped);
+    let watch = policy(&root, &options);
+    assert!(
+        watch.should_watch_dir("lib/sub"),
+        "the submodule is watched"
+    );
+    assert!(
+        !watch.should_watch_dir(".worktrees/sub-feature"),
+        "the submodule's worktree is not"
+    );
+    let _ = fs::remove_dir_all(&base);
+}

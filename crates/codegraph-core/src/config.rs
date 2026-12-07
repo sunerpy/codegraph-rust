@@ -1476,4 +1476,62 @@ ignore_paths = ["custom/gen*"]
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+
+    /// A linked worktree's `gitdir:` pointer ends at its own entry,
+    /// `.git/worktrees/<name>` or a submodule's
+    /// `.git/modules/<module>/worktrees/<name>`, where git writes it; a
+    /// submodule checked out in a linked worktree points at
+    /// `.git/worktrees/<wt>/modules/<module>`, which is no worktree. Either
+    /// separator, a drive prefix and a trailing separator read alike.
+    #[test]
+    fn a_worktree_pointer_is_read_at_its_end() {
+        for (gitdir, worktree) in [
+            (".git/worktrees/wt", true),
+            ("/repo/.git/worktrees/wt", true),
+            ("../.git/worktrees/wt/", true),
+            ("..\\.git\\worktrees\\wt\\", true),
+            ("C:\\work\\repo\\.git\\worktrees\\back", true),
+            ("C:/work/repo/.git/worktrees/drive", true),
+            ("/elsewhere/repo/.git/worktrees/other", true),
+            ("../.git/modules/common/worktrees/feature", true),
+            (
+                "C:\\repo\\.git\\modules\\common\\worktrees\\feature\\",
+                true,
+            ),
+            // A worktree of a submodule of a linked worktree, the module's
+            // name of one segment or more.
+            ("/main/.git/worktrees/wt/modules/common/worktrees/x", true),
+            (
+                "/main/.git/worktrees/wt/modules/lib/sub/worktrees/sub-feature",
+                true,
+            ),
+            // A submodule checked out in a linked worktree.
+            ("../../../main/.git/worktrees/wt/modules/lib/sub", false),
+            (
+                "..\\..\\..\\main\\.git\\worktrees\\wt\\modules\\lib\\sub",
+                false,
+            ),
+            ("../../main/.git/worktrees/wt/modules/common", false),
+            ("C:/main/.git/worktrees/wt/modules/common/", false),
+            ("../.git/worktrees/wt/modules/a/modules/b", false),
+            // Past a worktree's own entry.
+            ("../.git/worktrees/wt/extra", false),
+            ("../.git/worktrees/wt/extra/", false),
+            // A submodule's checkout, and what names no worktree.
+            ("../.git/modules/common", false),
+            ("../.git/modules/a/modules/b", false),
+            ("../.git/worktrees", false),
+            ("../.git/worktrees/", false),
+            ("worktrees/x", false),
+            ("../store/main.git/worktrees/nested", false),
+            ("", false),
+            // As upstream's pattern reads them: a worktree of a nested
+            // submodule, or of one whose name holds a separator, in a main
+            // checkout.
+            ("../.git/modules/a/modules/b/worktrees/x", false),
+            ("../.git/modules/lib/sub/worktrees/x", false),
+        ] {
+            assert_eq!(names_a_worktree(gitdir), worktree, "{gitdir:?}");
+        }
+    }
 }
