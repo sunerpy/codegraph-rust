@@ -2409,3 +2409,103 @@ fn an_ignored_file_committed_while_the_build_reads_git_reads_as_removed_once_del
         "an ignored file committed while the build read git, deleted",
     );
 }
+
+/// Run `pending` under git's `timeout` with a stand-in git that, on `status`,
+/// first leaves a background process behind holding one of git's pipes open
+/// (`held`: 1 stdout, 2 stderr; the other goes to `/dev/null`), as a hook or
+/// a wrapper's `cmd >/dev/null &` does, then runs the real git. The answer and
+/// how long it took, or `None` when `pending` had not returned after `bound`;
+/// then how many background processes the stand-in started. Each one ends by
+/// itself after a minute and is killed before this returns, so a `pending`
+/// still waiting on its pipe returns too.
+#[cfg(unix)]
+fn pending_with_a_git_that_leaves_a_pipe_open(
+    repo: &Repo,
+    held: u8,
+    timeout: Duration,
+    bound: Duration,
+) -> (Option<(PendingChanges, PendingSource, Duration)>, usize) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake = repo.top.with_extension("lingering-git");
+    let pids = repo.top.with_extension("lingering-pids");
+    let closed = if held == 1 { 2 } else { 1 };
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = status ]; then\n    ( exec sleep 60 ) {closed}>/dev/null </dev/null &\n    echo $! >> '{pids}'\n    break\n  fi\ndone\nexec git \"$@\"\n",
+            pids = pids.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&fake);
+    git_pending_hooks::set_git_program(Some(fake.clone()));
+    git_pending_hooks::set_git_timeout(Some(timeout));
+    let answer = std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let started = Instant::now();
+            let (pending, source) = repo.pending();
+            let _ = sender.send((pending, source, started.elapsed()));
+        });
+        let answer = receiver.recv_timeout(bound).ok();
+        for pid in fs::read_to_string(&pids).unwrap_or_default().lines() {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+        answer
+    });
+    git_pending_hooks::set_git_program(None);
+    git_pending_hooks::set_git_timeout(None);
+    let started = fs::read_to_string(&pids)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    fs::remove_file(&fake).ok();
+    fs::remove_file(&pids).ok();
+    (answer, started)
+}
+
+/// Git has exited but a process it left behind holds the pipe `held` open, so
+/// that pipe never ends: the wait for git's output shares git's deadline, and
+/// the full inventory answers once it passes.
+#[cfg(unix)]
+fn assert_a_pipe_left_open_declines_at_the_deadline(held: u8, tag: &str, context: &str) {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed(tag) else {
+        skip("git is not installed");
+        return;
+    };
+    repo.write("src/a.ts", "export const a = 2;\n");
+    let timeout = Duration::from_secs(2);
+    let bound = Duration::from_secs(20);
+    let (answer, started) = pending_with_a_git_that_leaves_a_pipe_open(&repo, held, timeout, bound);
+    assert_eq!(
+        started, 1,
+        "{context}: the stand-in git left one process behind"
+    );
+    let Some((pending, source, took)) = answer else {
+        panic!(
+            "{context}: pending had not returned after {bound:?}, with git's deadline at {timeout:?}"
+        );
+    };
+    assert_eq!(source, PendingSource::FullInventory, "{context}: declined");
+    assert!(
+        took >= timeout,
+        "{context}: the output was waited on until git's deadline, took {took:?}"
+    );
+    assert_eq!(pending, repo.full(), "{context}");
+    assert_eq!(pending.modified, paths(&["src/a.ts"]), "{context}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_that_leaves_its_stderr_open_declines_at_its_deadline() {
+    assert_a_pipe_left_open_declines_at_the_deadline(2, "stderr-left-open", "stderr held open");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_that_leaves_its_stdout_open_declines_at_its_deadline() {
+    assert_a_pipe_left_open_declines_at_the_deadline(1, "stdout-left-open", "stdout held open");
+}
