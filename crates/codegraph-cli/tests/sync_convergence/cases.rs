@@ -6953,6 +6953,24 @@ pub fn javascript_subclass_base_renamed() -> Case {
         .no_edge_after("method P2::go", "calls", "method Q::go")
 }
 
+/// `implements Store<string>` names `Store` (upstream `8f8f04b7`): the
+/// interface's module appearing links the unchanged class to it, and the
+/// override pairing to its method.
+pub fn typescript_parameterized_implements_of_an_added_file() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/map.ts",
+            "import { Store } from './store';\nexport class MapStore implements Store<string> {\n  save(entity: string): void {}\n}\n",
+        )
+        .write(
+            "src/store.ts",
+            "export interface Store<T> {\n  save(entity: T): void;\n}\n",
+        )
+        .edge_after("class MapStore", "implements", "interface Store")
+        .edge_after("method Store::save", "calls", "method MapStore::save")
+}
+
 /// An abstract class gains an abstract method: the override pairing reaches
 /// the subclass's implementation in an unchanged file.
 pub fn typescript_abstract_method_added() -> Case {

@@ -2034,6 +2034,7 @@ matrix! {
     typescript_interface_gains_an_extends_moves_a_typed_call_past_the_tail_ceiling,
     typescript_generic_class_head_changes_its_base,
     javascript_subclass_base_renamed,
+    typescript_parameterized_implements_of_an_added_file,
     typescript_abstract_method_added,
     python_inherited_classmethod_leaves_a_deleted_base,
     python_inherited_classmethod_follows_a_middle_class_base_change,
