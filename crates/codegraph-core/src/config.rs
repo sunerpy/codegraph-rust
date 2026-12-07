@@ -207,6 +207,42 @@ pub fn is_hand_written_build_source(name: &str) -> bool {
     SOURCE.iter().any(ends_with) && !DECLARATION.iter().any(ends_with)
 }
 
+/// The file that makes a directory a Godot project: its `addons/` holds the
+/// project's vendored editor plugins.
+pub const GODOT_PROJECT_FILE: &str = "project.godot";
+
+/// The default `ignore_dirs` entry that names a Godot project's vendored
+/// plugin folder ([`is_godot_addons_dir`]).
+pub const GODOT_ADDONS_DIR: &str = "addons";
+
+/// Whether `ignore_dirs` is the default list ([`IndexingConfig::default`]),
+/// in any order: only then are its readings the defaults' own, `addons`
+/// skipped only in a Godot project ([`is_godot_addons_dir`]). A list a
+/// project writes replaces the defaults, these readings with them, and each
+/// of its entries is a plain name.
+pub fn is_default_ignore_dirs(ignore_dirs: &[String]) -> bool {
+    let defaults = default_ignore_dirs();
+    let defaults = defaults
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    let listed = ignore_dirs
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    listed == defaults
+}
+
+/// Whether the entry `addons` in the directory `dir` is a Godot project's
+/// vendored plugin folder, which the default `ignore_dirs` skips: `dir` holds
+/// a [`GODOT_PROJECT_FILE`] (a file, or a link of that name, which is not
+/// followed). Any other `addons` is first-party code. The scan and the
+/// watcher both ask this, so a `project.godot` that comes or goes moves the
+/// folder in or out of both at once.
+pub fn is_godot_addons_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(GODOT_PROJECT_FILE)).is_ok_and(|metadata| !metadata.is_dir())
+}
+
 fn default_ignore_dirs() -> Vec<String> {
     // upstream extraction/index.ts:117-145
     // Directory names that are dependency, build, cache, or tooling output across the
@@ -276,10 +312,12 @@ fn default_ignore_dirs() -> Vec<String> {
         ".dart_tool".to_string(),
         ".pub-cache".to_string(),
         // Godot — .godot is the regenerated engine import/cache dir (never source);
-        // addons holds vendored third-party editor plugins / GDScript. Re-include
-        // either one by dropping it from a custom indexing.ignore_dirs; a
-        // .gitignore negation cannot, because scan_dir prunes every ignore_dirs
-        // entry before it evaluates any pattern set.
+        // addons holds a Godot project's vendored third-party editor plugins /
+        // GDScript, so this default skips it only beside a project.godot
+        // (is_godot_addons_dir). Re-include either one by dropping it from a
+        // custom indexing.ignore_dirs; a .gitignore negation cannot, because
+        // scan_dir prunes every ignore_dirs entry before it evaluates any
+        // pattern set.
         ".godot".to_string(),
         "addons".to_string(),
     ]

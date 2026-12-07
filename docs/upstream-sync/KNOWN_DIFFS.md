@@ -1387,16 +1387,20 @@ to match.
 
 ### Scan scope
 
-- **`addons` skipped by default (Godot; W7-16c, OD-B17).** The default
-  `indexing.ignore_dirs` adds `addons`, a Godot project's vendored editor
-  plugins, to colby's default directories (with `.godot`, the engine's
-  regenerated cache). Like every entry it is a directory name skipped at any
-  depth in any project, so first-party code under a directory of that name is
-  not indexed either: a GoFrame app's addon modules (`addons/<name>/`, which
-  the GoFrame pass's addon tier tells apart) and a core directory such as
-  hotgo's `api/admin/addons/`. colby indexes them. A project re-includes them
-  with a custom `ignore_dirs` list in `.codegraph/config.toml`
-  ([`godot.md`](../godot.md); `codegraph-core/src/config.rs`).
+- **`addons` skipped by default in a Godot project (Godot; W7-16c, OD-B17).**
+  The default `indexing.ignore_dirs` adds `addons`, a Godot project's vendored
+  editor plugins, to colby's default directories (with `.godot`, the engine's
+  regenerated cache). It skips an `addons` directory only when the directory
+  holding it has a `project.godot`, at the root or in a Godot project in a
+  subfolder; any other `addons` is first-party code and is indexed, as colby
+  indexes every one: a GoFrame app's addon modules (`addons/<name>/`, which the
+  GoFrame pass's addon tier tells apart) and a core directory such as hotgo's
+  `api/admin/addons/`. A `project.godot` that arrives or goes moves the folder
+  out of or into the index on the next sync, and the watcher watches it again
+  once it is back. A custom `ignore_dirs` list in `.codegraph/config.toml`
+  replaces the defaults, this reading with them: its `addons` entry, if any, is
+  a plain name skipped everywhere ([`godot.md`](../godot.md);
+  `codegraph-core/src/config.rs` `is_godot_addons_dir`).
 - **A `.gitignore` negation keeps no default directory (upstream #2858).**
   colby merges its default ignores with the root `.gitignore` in one matcher,
   so a `!packages/legacy/dist/` line re-includes a `dist/` folder its defaults

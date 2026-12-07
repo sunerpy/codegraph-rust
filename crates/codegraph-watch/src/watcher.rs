@@ -2143,7 +2143,29 @@ fn event_loop(ctx: EventLoopCtx) {
                     }
                 }
 
-                for (path, relative, is_control) in normalized {
+                // A `project.godot` that came or went moves the `addons/`
+                // beside it in or out of scope (OD-B17): the folder is met as
+                // if it had an event of its own, so a folder back in scope is
+                // watched again, and walked when the watcher does not know it;
+                // the sync handed the `project.godot` reclassifies its files.
+                // Met with no removal hint of the batch's: the folder is
+                // there or not whatever removed the `project.godot`.
+                let godot_addons = normalized
+                    .iter()
+                    .filter(|(_, _, is_control)| !is_control)
+                    .filter_map(|(_, relative, _)| {
+                        runtime_scope.policy.godot_addons_beside(relative)
+                    })
+                    .filter(|addons| normalized.iter().all(|(_, relative, _)| relative != addons))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|addons| (project_root.join(&addons), addons, false, true))
+                    .collect::<Vec<_>>();
+                for (path, relative, is_control, godot_addons) in normalized
+                    .into_iter()
+                    .map(|(path, relative, is_control)| (path, relative, is_control, false))
+                    .chain(godot_addons)
+                {
                     if is_control || !runtime_scope.enabled {
                         continue;
                     }
@@ -2176,7 +2198,11 @@ fn event_loop(ctx: EventLoopCtx) {
                             ),
                         );
                     }
-                    let removal = effective_removal(removal, &relative, &known_dirs, path.is_dir());
+                    let removal = if godot_addons {
+                        RemovalHint::None
+                    } else {
+                        effective_removal(removal, &relative, &known_dirs, path.is_dir())
+                    };
                     if classify_removed_directory(removal, &relative, &mut known_dirs) {
                         if runtime_scope.policy.should_watch_dir(&relative) {
                             full_sync_pending = true;

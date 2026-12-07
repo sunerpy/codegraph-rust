@@ -1023,6 +1023,7 @@ impl ScanScope {
         let rules = ScanRules {
             root: &self.root,
             build_output: ignored_dirs.contains("build"),
+            default_readings: codegraph_core::config::is_default_ignore_dirs(&self.ignore_dirs),
             ignored_dirs: &ignored_dirs,
             reserved_roots: &self.reserved_roots,
             pattern_sets: &pattern_sets,
@@ -1131,6 +1132,7 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
         rules: ScanRules {
             root,
             build_output: ignored_dirs.contains("build"),
+            default_readings: codegraph_core::config::is_default_ignore_dirs(&options.ignore_dirs),
             ignored_dirs: &ignored_dirs,
             reserved_roots: &reserved_roots,
             pattern_sets: &pattern_sets,
@@ -1173,6 +1175,10 @@ struct ScanRules<'a> {
     /// `src/` it walks keeps only hand-written source
     /// ([`is_build_output_below_src`]).
     build_output: bool,
+    /// Whether `ignore_dirs` is the default list, whose `addons` is skipped
+    /// only in a Godot project
+    /// ([`codegraph_core::config::is_default_ignore_dirs`]).
+    default_readings: bool,
     ignored_dirs: &'a HashSet<&'a str>,
     reserved_roots: &'a std::collections::BTreeSet<PathBuf>,
     pattern_sets: &'a [&'a [String]],
@@ -1199,7 +1205,9 @@ impl ScanRules<'_> {
     /// root at any depth, or an `ignore_dirs` name — except a `build`
     /// directory that is a JVM package segment under a conventional source
     /// root (#1642) or one below `src/` (upstream #2681), whose files
-    /// [`Self::decide`] holds to [`is_build_output_below_src`].
+    /// [`Self::decide`] holds to [`is_build_output_below_src`], and the
+    /// default list's `addons` outside a Godot project
+    /// ([`codegraph_core::config::is_godot_addons_dir`]).
     fn prunes_by_name(
         &self,
         dir: &Path,
@@ -1218,11 +1226,20 @@ impl ScanRules<'_> {
         // conventional source root while still pruning build output (#1642).
         // Below `src/` it is walked too, for the source a project keeps there
         // (upstream #2681).
-        let walked_build = name == "build"
+        if is_reserved_root_here || !self.ignored_dirs.contains(name) {
+            return is_reserved_root_here;
+        }
+        if name == "build"
             && (codegraph_core::config::is_jvm_source_build_dir(relative)
                 || codegraph_core::config::is_build_dir_below_src(relative))
-            && resolves_to_dir();
-        is_reserved_root_here || (self.ignored_dirs.contains(name) && !walked_build)
+        {
+            return !resolves_to_dir();
+        }
+        // The default `addons` is a Godot project's vendored plugins, and
+        // first-party code anywhere else (OD-B17).
+        !(self.default_readings
+            && name == codegraph_core::config::GODOT_ADDONS_DIR
+            && !codegraph_core::config::is_godot_addons_dir(dir))
     }
 
     fn decide(&self, relative: &str, is_dir: bool, above: GitignoreAncestry) -> EntryDecision {

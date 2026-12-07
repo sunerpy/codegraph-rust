@@ -468,6 +468,16 @@ fn index_flags(root: &Path, repo: &Repo) -> Option<IndexFlags> {
     Some(flags)
 }
 
+/// Whether a candidate is a `project.godot` while the default `ignore_dirs`
+/// reads `addons` by it: its coming or going moves the unchanged files of
+/// the `addons/` beside it in or out of scope (OD-B17).
+fn moves_godot_addons(options: &ExtractOptions, candidates: &BTreeSet<String>) -> bool {
+    codegraph_core::config::is_default_ignore_dirs(&options.ignore_dirs)
+        && candidates
+            .iter()
+            .any(|path| path.rsplit('/').next() == Some(codegraph_core::config::GODOT_PROJECT_FILE))
+}
+
 /// Whether git ignores a path the scan would keep, or one that may hold a
 /// Shopify theme marker (which counts though ignored): a working-tree change
 /// there is invisible to `git status`. `None` when git fails.
@@ -697,6 +707,7 @@ pub(crate) fn git_fast_pending(
         .iter()
         .any(|path| codegraph_extract::embedded::shopify::is_shopify_theme_marker(path))
         || crate::shopify_themes::a_recorded_theme_lost_its_marker(store, root)?
+        || moves_godot_addons(options, &candidates)
     {
         return Ok(None);
     }

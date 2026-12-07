@@ -41,6 +41,10 @@ pub struct WatchPolicy {
     /// `src/` it walks keeps only hand-written source, as the scan reads it
     /// (`codegraph_extract::engine::is_build_output_below_src`).
     build_output: bool,
+    /// Whether `ignore_dirs` is the default list, whose `addons` is skipped
+    /// only in a Godot project, as the scan reads it
+    /// (`codegraph_core::config::is_default_ignore_dirs`).
+    default_readings: bool,
     /// The project's configured `ignore_paths` — the FIRST set of the NEGOTIABLE
     /// last-match-wins stream, ahead of `exclude` and `.gitignore`, mirroring the
     /// scan's `pattern_sets`. Matched with the SHARED whole-path matcher the scan
@@ -92,11 +96,13 @@ impl WatchPolicy {
         // two tiers: the structural prune nothing can undo, then the negotiable
         // `.gitignore` stream whose negations can opt an excluded path back in.
         let root = root.as_ref().to_path_buf();
+        let default_readings = codegraph_core::config::is_default_ignore_dirs(ignore_dirs);
         let ignore_dirs = ignore_dirs.iter().cloned().collect::<BTreeSet<_>>();
         let gitignore = RootGitignore::load(&root);
         Self {
             root,
             build_output: ignore_dirs.contains("build"),
+            default_readings,
             ignore_dirs,
             ignore_paths: ignore_paths.to_vec(),
             gitignore,
@@ -226,7 +232,9 @@ impl WatchPolicy {
     /// root is source, not output, so it is kept (#1642, mirroring
     /// `scan_dir`), and so is one below `src/` (upstream #2681), whose files
     /// the negotiable stream holds to hand-written source; a file named
-    /// `build` is not, as in the scan.
+    /// `build` is not, as in the scan. The default list's `addons` is
+    /// skipped only beside a `project.godot`, read from the disk when asked
+    /// (`codegraph_core::config::is_godot_addons_dir`), as the scan reads it.
     fn matches_structural(&self, relative: &str, is_dir: bool) -> bool {
         let segments = relative
             .split('/')
@@ -245,12 +253,45 @@ impl WatchPolicy {
                     codegraph_core::config::is_jvm_source_build_dir(&dir)
                         || codegraph_core::config::is_build_dir_below_src(&dir)
                 })
+                && !self.is_first_party_addons(&segments, index)
         });
         directory_pruned
             || (!is_dir
-                && segments
-                    .last()
-                    .is_some_and(|name| self.ignore_dirs.contains(*name)))
+                && segments.last().is_some_and(|name| {
+                    self.ignore_dirs.contains(*name)
+                        && !self.is_first_party_addons(&segments, segments.len() - 1)
+                }))
+    }
+
+    /// Whether `segments[index]` is the default list's `addons` outside a
+    /// Godot project: no `project.godot` in the directory holding it.
+    fn is_first_party_addons(&self, segments: &[&str], index: usize) -> bool {
+        self.default_readings
+            && segments[index] == codegraph_core::config::GODOT_ADDONS_DIR
+            && !codegraph_core::config::is_godot_addons_dir(
+                &self.root.join(segments[..index].join("/")),
+            )
+    }
+
+    /// The `addons` folder beside `relative` when it names a
+    /// `project.godot` and the default list reads `addons` by it: the folder
+    /// whose files move in or out of scope as the file comes or goes.
+    pub fn godot_addons_beside(&self, relative: &str) -> Option<String> {
+        if !self.default_readings
+            || !self
+                .ignore_dirs
+                .contains(codegraph_core::config::GODOT_ADDONS_DIR)
+        {
+            return None;
+        }
+        let (dir, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+        (name == codegraph_core::config::GODOT_PROJECT_FILE).then(|| {
+            if dir.is_empty() {
+                codegraph_core::config::GODOT_ADDONS_DIR.to_string()
+            } else {
+                format!("{dir}/{}", codegraph_core::config::GODOT_ADDONS_DIR)
+            }
+        })
     }
 
     /// The watcher's port of the scan's `is_path_ignored` fold over its ordered

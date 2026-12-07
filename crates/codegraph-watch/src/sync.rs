@@ -1077,6 +1077,15 @@ fn sync_paths_with_store(
     if tests::FAIL_AFTER_SHOPIFY_REFRESH.with(std::cell::Cell::get) {
         bail!("injected sync failure after the theme lane's refresh");
     }
+    // A `project.godot` that came or went moves the `addons/` beside it in
+    // or out of scope (OD-B17): its files join the paths, which the pass
+    // below keeps or drops as the scan would.
+    paths.extend(crate::godot_addons::files_beside_changed_projects(
+        store,
+        project_root,
+        &policy,
+        requested.iter().map(String::as_str),
+    )?);
     // The project's custom Lua loaders and module roots (#1617), compared
     // with the settings the index records before anything changes, once
     // every marker the first change withdraws is read: new settings

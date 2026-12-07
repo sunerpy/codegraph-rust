@@ -374,6 +374,21 @@ fn addons_is_skipped_only_beside_a_project_godot() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// OD-B17: only the default list reads `addons` by a `project.godot`. A
+/// list a project writes replaces the defaults, and its `addons` entry is a
+/// plain name, skipped at any depth in any project, as every entry is.
+#[test]
+fn a_projects_own_addons_entry_is_a_plain_name() {
+    let root = project("own-addons");
+    let dropped = ["addons/admin/module.go", "api/admin/addons/hook.go"];
+    touch_all(&root, &dropped);
+    touch_all(&root, &["main.go"]);
+    let mut own = ExtractOptions::default();
+    own.ignore_dirs.retain(|entry| entry != "vendor");
+    assert_scope(&root, &own, &["main.go"], &dropped);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// The default directory globs upstream ignores (`*.egg-info/`,
 /// `cmake-build-*/`, `bazel-*/`), at any depth, by the scan and the watcher
 /// alike. They are part of the default `ignore_dirs`: a project's own list
