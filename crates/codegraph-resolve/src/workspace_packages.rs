@@ -654,11 +654,16 @@ pub const GLOB_DIR_BUDGET: usize = 10_000;
 /// entries times folders; the bound leaves room for twenty globs that each
 /// match every one of the [`GLOB_DIR_BUDGET`] folders a load may list.
 pub const GLOB_STEP_BUDGET: usize = 200_000;
-/// How many of [`GLOB_STEP_BUDGET`]'s steps compiling one wildcard segment's
-/// expression takes (KEEP-RUST): compiling a segment as short as workspace
-/// globs write them costs about as much as this many steps, so one load
-/// compiles at most 400 expressions, however few names each glob matches.
+/// How many of [`GLOB_STEP_BUDGET`]'s steps compiling each
+/// [`GLOB_COMPILE_BYTES`] bytes of a wildcard segment's expression takes
+/// (KEEP-RUST): at the worst rate measured, compiling that many bytes costs
+/// about this many steps, so one load compiles at most 400 expressions,
+/// however few names each glob matches, and at most 12,800 bytes of
+/// segment.
 const GLOB_COMPILE_STEPS: usize = 500;
+/// How many bytes of a wildcard segment each [`GLOB_COMPILE_STEPS`] pays
+/// for: a compile takes [`compile_steps`].
+const GLOB_COMPILE_BYTES: usize = 32;
 /// How many byte pairs of one wildcard match, its segment's bytes times the
 /// name's, each of [`GLOB_STEP_BUDGET`]'s steps pays for (KEEP-RUST): at
 /// the worst rate measured, matching about this many costs a step, so a
@@ -787,7 +792,7 @@ fn segment_regex(text: &str) -> Option<regex::Regex> {
 /// [`hidden_from_wildcards`] names and a `**` also [`GLOBSTAR_SKIP_DIRS`]; a
 /// segment written out matches its folder whatever the name. A wildcard
 /// segment matched for the first time compiles its expression for
-/// [`GLOB_COMPILE_STEPS`], and each match takes [`match_steps`], the first
+/// [`compile_steps`], and each match takes [`match_steps`], the first
 /// of them the step the caller took for the name or the place: `charge` is
 /// asked for each before the work is done, and `None` when it refuses one.
 fn glob_step(
@@ -815,7 +820,7 @@ fn glob_step(
                 if hidden {
                     continue;
                 }
-                if regex.get().is_none() && !charge(GLOB_COMPILE_STEPS) {
+                if regex.get().is_none() && !charge(compile_steps(&segment.text)) {
                     return None;
                 }
                 let Some(expression) = regex.get_or_init(|| segment_regex(&segment.text)) else {
@@ -839,6 +844,13 @@ fn glob_step(
         }
     }
     Some(glob_closure(glob, next))
+}
+
+/// The steps compiling the expression of the wildcard segment `text`
+/// takes: [`GLOB_COMPILE_STEPS`] for each [`GLOB_COMPILE_BYTES`] of its
+/// bytes.
+fn compile_steps(text: &str) -> usize {
+    GLOB_COMPILE_STEPS.saturating_mul(text.len().div_ceil(GLOB_COMPILE_BYTES))
 }
 
 /// The steps matching the wildcard segment `text` against `name` takes:
