@@ -187,12 +187,16 @@ pub fn src_build_folder_of(relative: &str) -> Option<&str> {
 /// Whether the file `name` is source no compiler or bundler writes into a
 /// build folder (upstream #2681 `HAND_WRITTEN_SOURCE`): TypeScript with its
 /// module and ArkTS variants, JSX, and Vue, Svelte and Astro components, whose
-/// builds emit JavaScript, declarations, CSS, HTML and source maps instead.
+/// builds emit JavaScript, declarations, CSS, HTML and source maps instead;
+/// and Go and C#, whose toolchains write their output elsewhere (Go's
+/// binaries, .NET's `bin/` and `obj/`; upstream #2687). Python, C and C++,
+/// PHP and Java are left out: setuptools and frozen apps copy `.py` into a
+/// `build/`, CMake generates C and C++ there, WordPress builds `build/*.php`.
 /// A TypeScript declaration (`.d.ts`, `.d.mts`, `.d.cts`, `.d.ets`), which
 /// `tsc` writes beside its JavaScript, is not. Compared in any case.
 pub fn is_hand_written_build_source(name: &str) -> bool {
     const SOURCE: &[&str] = &[
-        ".ts", ".mts", ".cts", ".tsx", ".ets", ".jsx", ".vue", ".svelte", ".astro",
+        ".ts", ".mts", ".cts", ".tsx", ".ets", ".jsx", ".vue", ".svelte", ".astro", ".go", ".cs",
     ];
     const DECLARATION: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".d.ets"];
     let ends_with = |suffix: &&str| {
@@ -626,6 +630,8 @@ mod tests {
             "a.astro",
             "A.TS",
             "+page.svelte",
+            "build.go",
+            "BuildManager.cs",
         ] {
             assert!(is_hand_written_build_source(source), "{source}");
         }
