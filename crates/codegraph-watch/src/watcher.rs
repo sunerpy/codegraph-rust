@@ -5782,26 +5782,8 @@ mod tests {
         fs::write(dir.path().join("wt/src/a.ts"), "export const a = 1;\n").unwrap();
         fs::create_dir_all(dir.path().join("src")).unwrap();
         fs::write(dir.path().join("src/a.ts"), "export const a = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
 
-        let synced = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
-        let recorder = Arc::clone(&synced);
-        let sync_fn: SyncFn = Arc::new(move |paths| {
-            recorder.lock().unwrap().push(paths.clone());
-            Ok(SyncOutcome {
-                files_checked: paths.len(),
-                ..Default::default()
-            })
-        });
-        let watcher = ProjectWatcher::start(
-            dir.path(),
-            WatchOptions {
-                debounce: Duration::from_millis(50),
-                sync_fn: Some(sync_fn),
-                ..WatchOptions::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
         std::thread::sleep(Duration::from_millis(150));
         fs::write(dir.path().join("wt/src/a.ts"), "export const a = 2;\n").unwrap();
         fs::write(dir.path().join("wt/src/b.ts"), "export const b = 2;\n").unwrap();
@@ -5836,8 +5818,11 @@ mod tests {
     }
 
     /// Starts a watcher on `root` whose sync records the paths it is handed,
-    /// with a wait for a path to reach one.
+    /// with a wait for a path to reach one. It has handled its setup's events
+    /// ([`fence_setup_events`]), with what it recorded until then cleared:
+    /// FSEvents can report a file the setup wrote after the start.
     fn pointer_watcher(root: &Path) -> (ProjectWatcher, Arc<Mutex<Vec<Vec<String>>>>) {
+        let (completed, on_sync_complete) = sync_completions();
         let synced = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let recorder = Arc::clone(&synced);
         let sync_fn: SyncFn = Arc::new(move |paths| {
@@ -5852,11 +5837,14 @@ mod tests {
             WatchOptions {
                 debounce: Duration::from_millis(50),
                 sync_fn: Some(sync_fn),
+                on_sync_complete: Some(on_sync_complete),
                 ..WatchOptions::default()
             },
         )
         .unwrap()
         .unwrap();
+        fence_setup_events(root, &completed);
+        synced.lock().unwrap().clear();
         (watcher, synced)
     }
 
