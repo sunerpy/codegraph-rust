@@ -1176,7 +1176,7 @@ struct ScanRules<'a> {
     /// ([`is_build_output_below_src`]).
     build_output: bool,
     /// Whether `ignore_dirs` is the default list, whose `addons` is skipped
-    /// only in a Godot project
+    /// only in a Godot project and whose directory globs apply
     /// ([`codegraph_core::config::is_default_ignore_dirs`]).
     default_readings: bool,
     ignored_dirs: &'a HashSet<&'a str>,
@@ -1207,7 +1207,9 @@ impl ScanRules<'_> {
     /// root (#1642) or one below `src/` (upstream #2681), whose files
     /// [`Self::decide`] holds to [`is_build_output_below_src`], and the
     /// default list's `addons` outside a Godot project
-    /// ([`codegraph_core::config::is_godot_addons_dir`]).
+    /// ([`codegraph_core::config::is_godot_addons_dir`]); with the default
+    /// list, also a directory a default glob matches
+    /// ([`codegraph_core::config::is_default_ignore_dir_glob`]).
     fn prunes_by_name(
         &self,
         dir: &Path,
@@ -1226,8 +1228,14 @@ impl ScanRules<'_> {
         // conventional source root while still pruning build output (#1642).
         // Below `src/` it is walked too, for the source a project keeps there
         // (upstream #2681).
-        if is_reserved_root_here || !self.ignored_dirs.contains(name) {
-            return is_reserved_root_here;
+        if is_reserved_root_here {
+            return true;
+        }
+        if !self.ignored_dirs.contains(name) {
+            // The default globs upstream ignores name directories only.
+            return self.default_readings
+                && codegraph_core::config::is_default_ignore_dir_glob(name)
+                && resolves_to_dir();
         }
         if name == "build"
             && (codegraph_core::config::is_jvm_source_build_dir(relative)

@@ -42,8 +42,8 @@ pub struct WatchPolicy {
     /// (`codegraph_extract::engine::is_build_output_below_src`).
     build_output: bool,
     /// Whether `ignore_dirs` is the default list, whose `addons` is skipped
-    /// only in a Godot project, as the scan reads it
-    /// (`codegraph_core::config::is_default_ignore_dirs`).
+    /// only in a Godot project and whose directory globs apply, as the scan
+    /// reads them (`codegraph_core::config::is_default_ignore_dirs`).
     default_readings: bool,
     /// The project's configured `ignore_paths` — the FIRST set of the NEGOTIABLE
     /// last-match-wins stream, ahead of `exclude` and `.gitignore`, mirroring the
@@ -234,7 +234,10 @@ impl WatchPolicy {
     /// the negotiable stream holds to hand-written source; a file named
     /// `build` is not, as in the scan. The default list's `addons` is
     /// skipped only beside a `project.godot`, read from the disk when asked
-    /// (`codegraph_core::config::is_godot_addons_dir`), as the scan reads it.
+    /// (`codegraph_core::config::is_godot_addons_dir`), and the default list
+    /// prunes the directories its globs match
+    /// (`codegraph_core::config::is_default_ignore_dir_glob`), as the scan
+    /// reads them.
     fn matches_structural(&self, relative: &str, is_dir: bool) -> bool {
         let segments = relative
             .split('/')
@@ -247,13 +250,17 @@ impl WatchPolicy {
         };
         let directory_pruned = (0..directories).any(|index| {
             let name = segments[index];
-            (self.ignore_dirs.contains(name) || WATCH_ONLY_DEFAULT_IGNORE_DIRS.contains(&name))
+            let named = (self.ignore_dirs.contains(name)
+                || WATCH_ONLY_DEFAULT_IGNORE_DIRS.contains(&name))
                 && !(name == "build" && {
                     let dir = segments[..=index].join("/");
                     codegraph_core::config::is_jvm_source_build_dir(&dir)
                         || codegraph_core::config::is_build_dir_below_src(&dir)
                 })
-                && !self.is_first_party_addons(&segments, index)
+                && !self.is_first_party_addons(&segments, index);
+            named
+                || (self.default_readings
+                    && codegraph_core::config::is_default_ignore_dir_glob(name))
         });
         directory_pruned
             || (!is_dir

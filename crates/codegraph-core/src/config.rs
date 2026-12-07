@@ -217,7 +217,8 @@ pub const GODOT_ADDONS_DIR: &str = "addons";
 
 /// Whether `ignore_dirs` is the default list ([`IndexingConfig::default`]),
 /// in any order: only then are its readings the defaults' own, `addons`
-/// skipped only in a Godot project ([`is_godot_addons_dir`]). A list a
+/// skipped only in a Godot project ([`is_godot_addons_dir`]) and the default
+/// directory globs applied ([`is_default_ignore_dir_glob`]). A list a
 /// project writes replaces the defaults, these readings with them, and each
 /// of its entries is a plain name.
 pub fn is_default_ignore_dirs(ignore_dirs: &[String]) -> bool {
@@ -231,6 +232,15 @@ pub fn is_default_ignore_dirs(ignore_dirs: &[String]) -> bool {
         .map(String::as_str)
         .collect::<std::collections::BTreeSet<_>>();
     listed == defaults
+}
+
+/// Whether the directory `name` matches one of the default directory globs
+/// upstream ignores: `*.egg-info` (setuptools' package metadata),
+/// `cmake-build-*` (CLion's CMake build trees) and `bazel-*` (Bazel's output
+/// links), each `*` standing for any run of characters, none included, and
+/// the rest compared as written, as the default names are.
+pub fn is_default_ignore_dir_glob(name: &str) -> bool {
+    name.ends_with(".egg-info") || name.starts_with("cmake-build-") || name.starts_with("bazel-")
 }
 
 /// Whether the entry `addons` in the directory `dir` is a Godot project's

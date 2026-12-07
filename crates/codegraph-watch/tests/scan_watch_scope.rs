@@ -427,6 +427,31 @@ fn the_default_directory_globs_prune_packaging_and_build_trees() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// The default directory globs name directories (upstream's `*.egg-info/`,
+/// `cmake-build-*/`, `bazel-*/`): a file whose name one matches is kept, a
+/// `.egg-info` setuptools writes as a single file included.
+#[test]
+fn a_file_named_like_a_default_directory_glob_is_kept() {
+    let root = project("default-globs-files");
+    let kept = ["pkg/foo.egg-info", "bazel-rules", "cmake-build-x"];
+    touch_all(&root, &kept);
+    let options = ExtractOptions::default();
+    let scope = codegraph_extract::engine::ScanScope::new(&root, &options);
+    let watch = policy(&root, &options);
+    for file in kept {
+        assert_eq!(
+            scope.admits_file(file),
+            Membership::Admitted,
+            "{file}: the scan prunes it by name"
+        );
+        assert!(
+            watch.allows_file_path(file),
+            "{file}: the watcher prunes it by name"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// On a file system that ignores case, the folder the scan meets keeps the
 /// name it was created with: `src/Build/` is none the default `build` entry
 /// names and keeps every file, `src/build/` its hand-written source alone.
