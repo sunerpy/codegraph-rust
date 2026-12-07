@@ -2335,9 +2335,12 @@ content, index the rest of the project and exit 0, unless they come to a
 directory they cannot list (see below). The file has no symbols and the one
 error `read failed: <kind>`, the error's kind as Rust names it, such as
 `PermissionDenied`; [`data-model.md`](data-model.md#files) describes its row.
-Rust names no kind for some failures, such as an I/O error (`EIO`) on Linux or
-a sharing or lock violation on Windows, and they are recorded as
-`read failed: Uncategorized`.
+Rust names no kind for some failures, such as an I/O error (`EIO`) on Linux.
+Such a failure is recorded with the operating system's error code after
+`Uncategorized`, as in `read failed: Uncategorized (os error 5)`. On Windows a
+sharing violation (another program holds the file open without sharing it) and
+a lock violation (another program has locked it) are recorded as
+`read failed: SharingViolation` and `read failed: LockViolation`.
 `init` and `index` count it among the skipped files of their summary, which
 opens with `No files could be indexed` when every source file was skipped. Each
 of the three commands prints one line on stderr that counts such files and
