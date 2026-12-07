@@ -748,3 +748,79 @@ fn a_submodule_in_a_linked_worktree_project_is_kept() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+/// git names a submodule by its path, and a path may end in `worktrees/<x>`
+/// as a worktree's gitdir does: `worktrees/two` points at
+/// `.git/modules/worktrees/two`, `deps/worktrees/three` at
+/// `.git/modules/deps/worktrees/three`, and each at
+/// `.git/worktrees/<wt>/modules/<path>` once initialized in a linked
+/// worktree. All three submodules are indexed and watched in the main
+/// checkout and in the linked worktree, as git lists them, while a worktree
+/// of one checked out at another path is still left out.
+#[test]
+fn a_submodule_whose_path_ends_like_a_worktree_is_kept() {
+    let base = project("worktree-named-submodule");
+    let (main, root) = (base.join("main"), base.join("wt"));
+    let modules = [
+        ("s1", "lib/sub"),
+        ("s2", "worktrees/two"),
+        ("s3", "deps/worktrees/three"),
+    ];
+    touch_all(&main, &["a.ts"]);
+    for (name, _) in modules {
+        let repo = base.join(name);
+        touch_all(&repo, &[&format!("{name}.ts")]);
+        if !git_in(&repo, &["init", "-q"])
+            || !git_in(&repo, &["add", "-A"])
+            || !git_in(&repo, &["commit", "-qm", name])
+        {
+            eprintln!("git unavailable; skipped");
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+    }
+    assert!(git_in(&main, &["init", "-q"]));
+    for (name, path) in modules {
+        let url = base.join(name).to_string_lossy().into_owned();
+        assert!(git_in(&main, &["submodule", "add", "-q", &url, path]));
+    }
+    assert!(git_in(&main, &["add", "-A"]));
+    assert!(git_in(&main, &["commit", "-qm", "main"]));
+    let root_path = root.to_string_lossy().into_owned();
+    assert!(git_in(
+        &main,
+        &["worktree", "add", "-q", "-b", "feature", &root_path]
+    ));
+    assert!(git_in(&root, &["submodule", "update", "--init", "-q"]));
+    assert!(git_in(
+        &root.join("worktrees/two"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "two-feature",
+            "../../elsewhere/two"
+        ]
+    ));
+    let options = ExtractOptions::default();
+    let kept = [
+        "a.ts",
+        "lib/sub/s1.ts",
+        "worktrees/two/s2.ts",
+        "deps/worktrees/three/s3.ts",
+    ];
+    for (checkout, dropped) in [(&main, &[][..]), (&root, &["elsewhere/two/s2.ts"][..])] {
+        let pointers = modules.map(|(_, path)| {
+            fs::read_to_string(checkout.join(path).join(".git")).unwrap_or_default()
+        });
+        let scanned = scan_project(checkout, &options).expect("scan");
+        assert!(
+            kept.iter().all(|file| scanned.iter().any(|f| f == file)),
+            "{} scans every submodule (`.git`: {pointers:#?}): {scanned:#?}",
+            checkout.display()
+        );
+        assert_scope(checkout, &options, &kept, dropped);
+    }
+    let _ = fs::remove_dir_all(&base);
+}

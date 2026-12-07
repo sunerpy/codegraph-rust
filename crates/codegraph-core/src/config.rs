@@ -1548,4 +1548,91 @@ ignore_paths = ["custom/gen*"]
             assert_eq!(names_a_worktree(gitdir), worktree, "{gitdir:?}");
         }
     }
+
+    /// Whether [`is_linked_worktree_dir`] reads the directory `relative`
+    /// below `root`, its `.git` a file holding `gitdir: <gitdir>`, as a
+    /// linked worktree.
+    fn reads_as_a_worktree(root: &Path, relative: &str, gitdir: &str) -> bool {
+        let dir = root.join(relative);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+        is_linked_worktree_dir(&dir)
+    }
+
+    /// git names a submodule by its path, so one whose path ends in
+    /// `worktrees/<x>` points at `.git/modules/<path>`, or at
+    /// `.git/worktrees/<wt>/modules/<path>` in a project that is a linked
+    /// worktree, which ends at `worktrees/<x>` as a worktree's gitdir does.
+    /// A gitdir ending at `modules/` and then a tail of the directory's own
+    /// path, one segment or more compared whole, is that submodule; a
+    /// worktree checked out at any other path is still a worktree.
+    #[test]
+    fn a_gitdir_ending_at_the_directorys_own_path_is_a_submodule() {
+        let root = temp_dir("worktree-or-submodule");
+        let mut wrong = Vec::new();
+        for (relative, gitdir, worktree) in [
+            // A submodule whose path ends in `worktrees/<x>`, in a main
+            // checkout and in a project that is a linked worktree.
+            (
+                "deps/worktrees/three",
+                "../../../.git/modules/deps/worktrees/three",
+                false,
+            ),
+            ("worktrees/two", "../../.git/modules/worktrees/two", false),
+            (
+                "deps/worktrees/three",
+                "../../../../main/.git/worktrees/wt/modules/deps/worktrees/three",
+                false,
+            ),
+            (
+                "worktrees/two",
+                "../../../main/.git/worktrees/wt/modules/worktrees/two",
+                false,
+            ),
+            (
+                "deps/worktrees/three",
+                "C:\\main\\.git\\worktrees\\wt\\modules\\deps\\worktrees\\three\\",
+                false,
+            ),
+            // A nested submodule's, its gitdir ending at the path below the
+            // submodule that holds it.
+            (
+                "lib/inner/worktrees/x",
+                "../../../../.git/modules/lib/modules/inner/worktrees/x",
+                false,
+            ),
+            (
+                "lib/inner/worktrees/x",
+                "/main/.git/worktrees/wt/modules/lib/modules/inner/worktrees/x",
+                false,
+            ),
+            // A worktree checked out at a path other than its module's.
+            (
+                "elsewhere/three",
+                "../../.git/modules/deps/worktrees/three",
+                true,
+            ),
+            ("three", "../.git/modules/deps/worktrees/three", true),
+            (
+                "xdeps/worktrees/three",
+                "../../../.git/modules/deps/worktrees/three",
+                true,
+            ),
+            (
+                "elsewhere/two",
+                "/main/.git/worktrees/wt/modules/worktrees/two/worktrees/two",
+                true,
+            ),
+            ("wt", "/repo/.git/worktrees/wt", true),
+            ("wt", "../.git/worktrees/wt/", true),
+        ] {
+            if reads_as_a_worktree(&root, relative, gitdir) != worktree {
+                wrong.push(format!(
+                    "{relative} -> {gitdir:?}: want worktree={worktree}"
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
