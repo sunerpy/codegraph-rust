@@ -1159,8 +1159,9 @@ const QUICK_SYNC_QUIET: Duration = Duration::from_millis(300);
 /// most [`QUICK_SYNC_MAX_PENDING`] files waits `quick` or the debounce,
 /// whichever is shorter; a larger burst, a burst that owes a full
 /// reconcile, or a watcher without a quick window waits the whole debounce.
-/// Every event restarts the wait either way, so the sync still follows the
-/// burst's last event. KEEP-RUST: upstream's 100 ms floor is not applied,
+/// Every event that queues a change restarts the wait either way, so the sync
+/// still follows the burst's last change; an event the index keeps nothing of
+/// restarts nothing. KEEP-RUST: upstream's 100 ms floor is not applied,
 /// so the wait never exceeds a debounce configured below it (the env and
 /// config values are clamped to at least 100 ms already).
 fn quiet_window(
@@ -1965,6 +1966,26 @@ fn hands_to_sync(
         || control_paths.may_move(relative, is_dir)
 }
 
+/// Queue `relative` for the next sync, or note that it changed again, and
+/// set `scheduled`: the batch recorded a change the index keeps, so the sync
+/// waits for the burst to end (upstream's `handleChange`, which filters an
+/// event before `scheduleSync` restarts the timer).
+fn queue_path(
+    pending: &mut BTreeMap<String, PendingInfo>,
+    relative: String,
+    now: u128,
+    scheduled: &mut bool,
+) {
+    pending
+        .entry(relative)
+        .and_modify(|info| info.last_seen_ms = now)
+        .or_insert(PendingInfo {
+            first_seen_ms: now,
+            last_seen_ms: now,
+        });
+    *scheduled = true;
+}
+
 /// Queue `relative` for the next sync, with every file link aliasing it: the
 /// same content under another indexed path, so it is re-indexed too.
 fn queue_with_aliases(
@@ -1973,6 +1994,7 @@ fn queue_with_aliases(
     policy: &WatchPolicy,
     relative: String,
     now: u128,
+    scheduled: &mut bool,
 ) {
     let aliases = link_state
         .aliases
@@ -1983,13 +2005,7 @@ fn queue_with_aliases(
         .cloned()
         .collect::<Vec<_>>();
     for path in std::iter::once(relative).chain(aliases) {
-        pending
-            .entry(path)
-            .and_modify(|info| info.last_seen_ms = now)
-            .or_insert(PendingInfo {
-                first_seen_ms: now,
-                last_seen_ms: now,
-            });
+        queue_path(pending, path, now, scheduled);
     }
 }
 
@@ -2098,6 +2114,11 @@ fn event_loop(ctx: EventLoopCtx) {
                 } = batch;
                 let mut control_changes = ControlChanges::default();
                 let mut normalized = Vec::new();
+                // Set when this batch queued a change the index keeps: only
+                // such a batch restarts the wait before the sync. An event the
+                // index keeps nothing of, a log written at the root or the
+                // index's own files, leaves the sync when it was due.
+                let mut scheduled = false;
                 // Set when this batch may change which links the index follows.
                 let mut link_topology_changed = false;
                 // Set when the links must be watched again and fully synced
@@ -2157,13 +2178,7 @@ fn event_loop(ctx: EventLoopCtx) {
                         let now = epoch_millis();
                         for (_, relative, is_control) in &normalized {
                             if *is_control {
-                                pending
-                                    .entry(relative.clone())
-                                    .and_modify(|info| info.last_seen_ms = now)
-                                    .or_insert(PendingInfo {
-                                        first_seen_ms: now,
-                                        last_seen_ms: now,
-                                    });
+                                queue_path(&mut pending, relative.clone(), now, &mut scheduled);
                             }
                         }
                     }
@@ -2206,14 +2221,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     if classify_removed_directory(removal, &relative, &mut known_dirs) {
                         if runtime_scope.policy.should_watch_dir(&relative) {
                             full_sync_pending = true;
-                            let now = epoch_millis();
-                            pending
-                                .entry(relative)
-                                .and_modify(|info| info.last_seen_ms = now)
-                                .or_insert(PendingInfo {
-                                    first_seen_ms: now,
-                                    last_seen_ms: now,
-                                });
+                            queue_path(&mut pending, relative, epoch_millis(), &mut scheduled);
                         } else if runtime_scope.policy.watches_for_theme_markers(&relative) {
                             // An ignored `config/` or `layout/` removed or moved
                             // away takes its theme marker with it, though no
@@ -2224,13 +2232,7 @@ fn event_loop(ctx: EventLoopCtx) {
                                     &relative,
                                 )
                             {
-                                pending
-                                    .entry(marker)
-                                    .and_modify(|info| info.last_seen_ms = now)
-                                    .or_insert(PendingInfo {
-                                        first_seen_ms: now,
-                                        last_seen_ms: now,
-                                    });
+                                queue_path(&mut pending, marker, now, &mut scheduled);
                             }
                         }
                         continue;
@@ -2253,13 +2255,7 @@ fn event_loop(ctx: EventLoopCtx) {
                             };
                             let marker = format!("{relative}/{name}");
                             if runtime_scope.policy.may_mark_a_theme(&marker) {
-                                pending
-                                    .entry(marker)
-                                    .and_modify(|info| info.last_seen_ms = now)
-                                    .or_insert(PendingInfo {
-                                        first_seen_ms: now,
-                                        last_seen_ms: now,
-                                    });
+                                queue_path(&mut pending, marker, now, &mut scheduled);
                             }
                         }
                     }
@@ -2342,14 +2338,12 @@ fn event_loop(ctx: EventLoopCtx) {
                                     // full sync must still run on the deadline.
                                     link_topology_changed = true;
                                     relink_owed = true;
-                                    let now = epoch_millis();
-                                    pending
-                                        .entry(relative.clone())
-                                        .and_modify(|info| info.last_seen_ms = now)
-                                        .or_insert(PendingInfo {
-                                            first_seen_ms: now,
-                                            last_seen_ms: now,
-                                        });
+                                    queue_path(
+                                        &mut pending,
+                                        relative.clone(),
+                                        epoch_millis(),
+                                        &mut scheduled,
+                                    );
                                 } else if walk.overflowed {
                                     // Too many to hand on path by path: one full
                                     // reconcile instead, reported as RECOVERING
@@ -2374,6 +2368,7 @@ fn event_loop(ctx: EventLoopCtx) {
                                             &runtime_scope.policy,
                                             file,
                                             now,
+                                            &mut scheduled,
                                         );
                                     }
                                 }
@@ -2392,6 +2387,7 @@ fn event_loop(ctx: EventLoopCtx) {
                             &runtime_scope.policy,
                             relative,
                             epoch_millis(),
+                            &mut scheduled,
                         );
                     }
                 }
@@ -2447,13 +2443,7 @@ fn event_loop(ctx: EventLoopCtx) {
                         full_sync_pending = true;
                         let now = epoch_millis();
                         for relative in topology_paths {
-                            pending
-                                .entry(relative)
-                                .and_modify(|info| info.last_seen_ms = now)
-                                .or_insert(PendingInfo {
-                                    first_seen_ms: now,
-                                    last_seen_ms: now,
-                                });
+                            queue_path(&mut pending, relative, now, &mut scheduled);
                         }
                     }
                 }
@@ -2472,10 +2462,14 @@ fn event_loop(ctx: EventLoopCtx) {
                 }
                 // While lock contention paused auto-sync, the recovery retry keeps
                 // its own cadence; a burst of edits must not poll the other writer.
-                if !pending.is_empty() && !degraded.is_recovering() {
-                    // Resetting the timer on every event ports the upstream exactly-once
-                    // burst semantics (`upstream sync/watcher.ts:529-540`); a save of
-                    // one or two files waits only the quick window (#1397).
+                if scheduled && !pending.is_empty() && !degraded.is_recovering() {
+                    // Resetting the timer on every event that queued a change ports
+                    // the upstream exactly-once burst semantics (`upstream
+                    // sync/watcher.ts:529-540`, where `handleChange` filters an event
+                    // before `scheduleSync`); a save of one or two files waits only
+                    // the quick window (#1397). Every change the batch made is queued
+                    // through `queue_path`, so a full sync or relink it now owes, or a
+                    // control file it reloaded, restarts the wait too.
                     deadline = Some(
                         Instant::now()
                             + quiet_window(
