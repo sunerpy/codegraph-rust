@@ -2738,14 +2738,32 @@ a query as an argument or reads one from stdin, runs `codegraph_explore` against
 the nearest index, and prints structured context. HIGH-tier Explore text is
 capped at 9,000 UTF-8 bytes so the complete wrapper stays below Claude Code's
 10,000-byte inline hook-output limit; truncation never splits a multi-byte
-character. A prompt that is entirely a host envelope, past leading and trailing
-whitespace, is skipped before index work: a `<task-notification>` task completion
-or an `<agent-message …>` subagent hand-back. A real prompt that mentions either
-tag, or adds a question after the envelope, is not suppressed. If no index is
-found or no query is provided, the hook exits cleanly and silently. It is
-silent too when the folder it starts from, or the index it finds above it, is a
+character.
+
+Before anything else, the hook removes the `<system-reminder>` blocks Claude
+Code's desktop app puts in front of a prompt, host status such as which local
+sessions are linked, whether the prompt comes as an argument, in the stdin
+payload or as raw stdin. Each complete block, an opening tag (bare or with
+attributes) through the next `</system-reminder>`, is dropped and the rest is
+trimmed, so the gate, the project choice and explore see only what the user
+typed: a question behind reminders gets what it gets alone, and a reply such
+as `yes` behind them gets nothing. A `<system-reminder>` the user only
+mentions, with no closing tag after it, stays. A prompt that is then empty, or
+entirely a host envelope past leading and trailing whitespace, is skipped before
+index work: a `<task-notification>` task completion, an `<agent-message …>`
+subagent hand-back, or a `<cross-session-message …>` message from another local
+session. A real prompt that mentions one of these tags, or adds a question after
+the envelope, is not suppressed. If no index is found or no query is provided,
+the hook exits cleanly and silently. It is silent too when the folder it starts
+from, or the index it finds above it, is a
 [sensitive folder](mcp.md#sensitive-folders), and it does not look above such a
 folder.
+
+While another process writes the index, a rebuild or an incremental sync that
+holds the index lock, the hook injects nothing: as `status` does, it stops
+waiting for the lock after 100 ms and exits 0 without opening the database,
+where a read command would wait up to 30 seconds. A prompt submitted during a
+sync therefore gets no context.
 
 `codegraph install --prompt-hook` writes a `UserPromptSubmit` hook into Claude
 Code's config that calls `codegraph prompt-hook` before each prompt. This is
