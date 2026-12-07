@@ -73,6 +73,7 @@ pub mod ruby_scope;
 mod rust_lexical;
 pub mod rust_scope;
 pub mod scala_scope;
+mod self_loops;
 pub mod sfc_scripts;
 mod shopify_themes;
 pub mod snapshot_context;

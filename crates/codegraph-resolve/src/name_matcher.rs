@@ -6800,6 +6800,18 @@ pub fn match_method_call(
             && !crate::ruby_scope::is_self_receiver(&object_or_class)
             && !names_owner(&target_methods[0]))
     {
+        // A wrapper handing its call on to another object
+        // (`wrapped.unbind(value)` inside `unbind`) names its own method by
+        // a shared word: that guess is the caller itself, and no answer, as
+        // in the scorer below (upstream `0b194448`).
+        if crate::self_loops::is_foreign_receiver_self_loop(
+            &target_methods[0],
+            &object_or_class,
+            reference,
+            context,
+        ) {
+            return None;
+        }
         return Some(ResolvedRef::new(
             reference.clone(),
             target_methods[0].id.clone(),

@@ -10,10 +10,15 @@
 //! in scope at the call (its namespace is the caller's, an enclosing one, or
 //! named by a `using` in scope there; see [`crate::csharp_scopes`]), and
 //! takes the call's arguments. No candidate, or several, keeps the stop.
+//!
+//! The same reading of a declaration tells an extension method that calls
+//! itself on an element a lambda of its body receives, which a guess by
+//! name keeps as recursion ([`crate::self_loops`]).
 
 use std::sync::Arc;
 
 use codegraph_core::types::{Language, Node, NodeKind};
+use regex::Regex;
 
 use crate::overloads::{is_pack, paren_list_after, split_top_level};
 use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
@@ -165,6 +170,83 @@ pub(crate) fn is_this_parameter(param: &str) -> bool {
     after_this(param).is_some()
 }
 
+/// Whether `method` is a C# extension method: the first parameter of its
+/// declaration is a `this` one, read as [`crate::overloads`] reads a
+/// declaration's parameters.
+pub(crate) fn is_extension_method(method: &Node, context: &dyn ResolutionContext) -> bool {
+    method.language == Language::CSharp
+        && paren_list_after(
+            &method.file_path,
+            method.start_line,
+            0,
+            &method.name,
+            context,
+        )
+        .is_some_and(|list| {
+            split_top_level(&list)
+                .first()
+                .is_some_and(|first| is_this_parameter(first))
+        })
+}
+
+/// Whether `method`, a C# extension method, calls itself in `reference` on
+/// an element a lambda of its body receives: serilog's
+/// `sequence.Elements.Select(e => e.LiteralValue())` inside
+/// `LiteralValue(this LogEventPropertyValue @this)` walks a value's
+/// children (upstream `isCsharpExtensionElementCall`). The receiver is such
+/// an element when it is written as a lambda's parameter between the first
+/// line of the method and the call.
+pub(crate) fn is_extension_element_call(
+    method: &Node,
+    receiver: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    if !is_extension_method(method, context) {
+        return false;
+    }
+    let Some(facts) = context.source_facts(&reference.file_path) else {
+        return false;
+    };
+    let lines = facts.lines();
+    let line_start = |line: i64| {
+        usize::try_from(line)
+            .ok()?
+            .checked_sub(1)
+            .and_then(|index| lines.raw_line_start(index))
+    };
+    let (Some(start), Some(call_line)) =
+        (line_start(method.start_line), line_start(reference.line))
+    else {
+        return false;
+    };
+    let source = facts.source();
+    let call_line_end = source[call_line..]
+        .find('\n')
+        .map_or(source.len(), |at| call_line + at);
+    let mut end = call_line
+        .saturating_add(usize::try_from(reference.column).unwrap_or(0))
+        .min(call_line_end);
+    while !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    start <= end && is_lambda_parameter(&source[start..end], receiver)
+}
+
+/// Whether `text` writes `receiver` as a lambda's parameter, `receiver =>`
+/// or `(receiver) =>`, after no word character or `.` (upstream's
+/// `(?:^|[^\w.])\(?receiver\)?\s*=>`).
+fn is_lambda_parameter(text: &str, receiver: &str) -> bool {
+    if receiver.is_empty() || !text.contains("=>") || !text.contains(receiver) {
+        return false;
+    }
+    Regex::new(&format!(
+        r"(?:^|[^0-9A-Za-z_.])\(?{}\)?\s*=>",
+        regex::escape(receiver)
+    ))
+    .is_ok_and(|lambda| lambda.is_match(text))
+}
+
 /// What follows the `this` modifier of a parameter, past its attributes.
 fn after_this(param: &str) -> Option<&str> {
     let mut rest = param.trim();
@@ -245,7 +327,25 @@ fn offset_of(facts: &crate::source_facts::SourceFacts, line: i64, column: i64) -
 
 #[cfg(test)]
 mod tests {
-    use super::{simple_type_name, this_parameter_type};
+    use super::{is_lambda_parameter, simple_type_name, this_parameter_type};
+
+    #[test]
+    fn a_receiver_written_as_a_lambda_parameter_is_an_element() {
+        let before = "public static object LiteralValue(this LogEventPropertyValue @this)\n{\n    return sequence.Elements.Select(e => ";
+        assert!(is_lambda_parameter(before, "e"));
+        assert!(is_lambda_parameter("Select((e) => ", "e"));
+        assert!(is_lambda_parameter("Select(e=>", "e"));
+        assert!(is_lambda_parameter("e =>\n", "e"));
+        assert!(is_lambda_parameter("Select(\n        e\n        =>\n", "e"));
+        // A longer name ending in it, a member of something, no lambda.
+        assert!(!is_lambda_parameter("Select(ve => ", "e"));
+        assert!(!is_lambda_parameter("Select(x.e => ", "e"));
+        assert!(!is_lambda_parameter("foreach (var e in values) ", "e"));
+        assert!(!is_lambda_parameter("Select(x => x.e", "e"));
+        // A lambda whose parameter list holds more than the receiver.
+        assert!(!is_lambda_parameter("Select((e, i) => ", "e"));
+        assert!(!is_lambda_parameter("Select(e => ", ""));
+    }
 
     #[test]
     fn a_this_parameter_names_its_type() {
