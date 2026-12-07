@@ -6854,6 +6854,124 @@ pub fn typescript_static_call_through_an_imported_subclass_reads_no_head() -> Ca
         .edge_throughout("function make", "instantiates", "class User")
 }
 
+// ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
+//
+// An interface's `extends` is an edge, a JavaScript class's `extends` too, and
+// a TS/JS class head is read past its type parameters. A head changed in one
+// file moves a call in an unchanged file: through the `extends` edges, and
+// through the `class_heads` lane's rows for a call through a class name.
+
+const TS_SHAPES: &str = "export interface Shape {\n  area(): number;\n}\n";
+const TS_SQUARE_PLAIN: &str =
+    "import { Shape } from './shapes';\nexport interface Square {\n  side: number;\n}\n";
+const TS_SQUARE_EXTENDS: &str = "import { Shape } from './shapes';\nexport interface Square extends Shape {\n  side: number;\n}\n";
+const TS_SQUARE_USE: &str = "import { Square } from './square';\nexport function measure(s: Square): number {\n  return s.area();\n}\n";
+
+/// An interface in another file gains `extends Shape`: `s.area()` on a value
+/// of it, in an unchanged file, links the method `Shape` declares.
+pub fn typescript_interface_gains_an_extends_moves_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shapes.ts", TS_SHAPES)
+        .file("src/square.ts", TS_SQUARE_PLAIN)
+        .file("src/use.ts", TS_SQUARE_USE)
+        .write("src/square.ts", TS_SQUARE_EXTENDS)
+        .no_edge_before("function measure", "calls", "method Shape::area")
+        .edge_after("function measure", "calls", "method Shape::area")
+}
+
+/// The reverse: the interface loses its `extends`, and the call its target.
+pub fn typescript_interface_loses_its_extends_drops_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shapes.ts", TS_SHAPES)
+        .file("src/square.ts", TS_SQUARE_EXTENDS)
+        .file("src/use.ts", TS_SQUARE_USE)
+        .write("src/square.ts", TS_SQUARE_PLAIN)
+        .edge_before("function measure", "calls", "method Shape::area")
+        .no_edge_after("function measure", "calls", "method Shape::area")
+}
+
+/// 501 parked calls of `area` through receivers named after nothing, so the
+/// shared tail retry skips that tail.
+static AREA_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("export function noise(): void {\n");
+    for index in 0..501 {
+        text.push_str(&format!("  missing{index}.area();\n"));
+    }
+    text.push_str("}\n");
+    text
+});
+
+/// The same past the tail ceiling: the interface gaining its `extends`
+/// brings `s.area()` to `Shape`'s method, however many parked calls share
+/// the `area` tail.
+pub fn typescript_interface_gains_an_extends_moves_a_typed_call_past_the_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shapes.ts", TS_SHAPES)
+        .file("src/square.ts", TS_SQUARE_PLAIN)
+        .file("src/use.ts", TS_SQUARE_USE)
+        .file("noise/noise.ts", AREA_CALLS.as_str())
+        .write("src/square.ts", TS_SQUARE_EXTENDS)
+        .edge_after("function measure", "calls", "method Shape::area")
+}
+
+/// A script's class head whose type parameters run over lines changes its
+/// base: `User.create()` in an unchanged file walks to the new base's static
+/// method, never the constraint's.
+pub fn typescript_generic_class_head_changes_its_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file(
+            "src/base.ts",
+            "class Base {\n  static create(): number {\n    return 1;\n  }\n}\nclass Real {\n  static create(): number {\n    return 2;\n  }\n}\nclass Other {\n  static create(): number {\n    return 3;\n  }\n}\n",
+        )
+        .file("src/user.ts", "class User<\n  T extends Base\n>\n  extends Real {}\n")
+        .file(
+            "src/service.ts",
+            "function make(): number {\n  return User.create();\n}\n",
+        )
+        .write("src/user.ts", "class User<\n  T extends Base\n>\n  extends Other {}\n")
+        .edge_before("function make", "calls", "method Real::create")
+        .edge_after("function make", "calls", "method Other::create")
+}
+
+/// A JavaScript class's base renamed in its own file: the unchanged
+/// subclass's `extends` and the override pairing its method leave it, as a
+/// fresh index of the renamed tree has them.
+pub fn javascript_subclass_base_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", "class P {\n  go() {}\n}\n")
+        .file("src/child.js", "class Q extends P {\n  go() {}\n}\n")
+        .write("src/base.js", "class P2 {\n  go() {}\n}\n")
+        .edge_before("class Q", "extends", "class P")
+        .edge_before("method P::go", "calls", "method Q::go")
+        .no_edge_after("class Q", "extends", "class P2")
+        .no_edge_after("method P2::go", "calls", "method Q::go")
+}
+
+/// An abstract class gains an abstract method: the override pairing reaches
+/// the subclass's implementation in an unchanged file.
+pub fn typescript_abstract_method_added() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/api.ts",
+            "export abstract class Api {\n  ping(): number {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/impl.ts",
+            "import { Api } from './api';\nexport class Impl extends Api {\n  send(): void {}\n  ping(): number {\n    return 2;\n  }\n}\n",
+        )
+        .write(
+            "src/api.ts",
+            "export abstract class Api {\n  abstract send(): void;\n  ping(): number {\n    return 1;\n  }\n}\n",
+        )
+        .edge_before("method Api::ping", "calls", "method Impl::ping")
+        .edge_after("method Api::send", "calls", "method Impl::send")
+}
+
 const PY_BASE: &str = "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n";
 const PY_OTHER: &str =
     "class Other:\n    @classmethod\n    def create(cls):\n        return cls()\n";

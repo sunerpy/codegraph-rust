@@ -748,6 +748,58 @@ mod tests {
         assert!(name_supertypes(Language::Python, "Collection", false).is_empty());
     }
 
+    /// Upstream #2648 (`d3a778d0`): a TS/JS head is read from its `class`
+    /// (or `interface`) keyword to its body, over up to eight lines, below
+    /// its decorators, with type parameter lists and type arguments left
+    /// out: the first `extends` of `class A<T extends Base> extends Real` is
+    /// a constraint, not the class it extends.
+    #[test]
+    fn a_ts_head_extends_the_class_after_its_type_parameters() {
+        use Language::*;
+        let class = |text: &str, lines: (i64, i64)| {
+            heads(text, &decl(TypeScript, NodeKind::Class, "A", lines))
+        };
+        assert_eq!(
+            class("class A<T extends Base> extends Real {}\n", (1, 1)),
+            Some(vec!["Real".to_string()])
+        );
+        assert_eq!(
+            class(
+                "export abstract class A<M extends object = object> extends Composite<M> {\n}\n",
+                (1, 2)
+            ),
+            Some(vec!["Composite".to_string()])
+        );
+        // A head over several lines, below a decorator whose argument holds
+        // `class:`, with an arrow type in a constraint.
+        assert_eq!(
+            class(
+                "@Decorate({ host: { class: 'view' } })\nexport class A<\n  R extends (value: string) => void,\n  S extends object = object\n>\n  extends ns.Disposable {\n  x = 1;\n}\n",
+                (1, 8)
+            ),
+            Some(vec!["Disposable".to_string()])
+        );
+        // An `extends` inside the body is not the head's.
+        assert_eq!(
+            class("class A { m<T extends Base>() {} }\n", (1, 1)),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            heads(
+                "interface I<T extends Base> extends Real {}\n",
+                &decl(TypeScript, NodeKind::Interface, "I", (1, 1))
+            ),
+            Some(vec!["Real".to_string()])
+        );
+        assert_eq!(
+            heads(
+                "class A<T extends Base> extends Real {}\n",
+                &decl(JavaScript, NodeKind::Class, "A", (1, 1))
+            ),
+            Some(vec!["Real".to_string()])
+        );
+    }
+
     #[test]
     fn a_clause_names_each_type_before_a_comma_the_end_or_implements() {
         assert_eq!(
