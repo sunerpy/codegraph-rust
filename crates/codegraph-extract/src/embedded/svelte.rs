@@ -145,3 +145,100 @@ impl<'a> SvelteExtractor<'a> {
 fn _assert_node_kind_component_available(kind: NodeKind) -> bool {
     kind == NodeKind::Component
 }
+
+#[cfg(test)]
+mod tests {
+    use codegraph_core::types::{EdgeKind, ExtractionResult, NodeKind};
+
+    fn extract(file_path: &str, source: &str) -> ExtractionResult {
+        crate::engine::extract_source(file_path, source, None)
+    }
+
+    fn start_line(result: &ExtractionResult, name: &str) -> Option<i64> {
+        result
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .map(|node| node.start_line)
+    }
+
+    fn has_ref(result: &ExtractionResult, kind: EdgeKind, name: &str, line: i64) -> bool {
+        result.unresolved_references.iter().any(|reference| {
+            reference.reference_kind == kind
+                && reference.reference_name == name
+                && reference.line == line
+        })
+    }
+
+    /// Upstream `svelte-self-closing-script.test.ts` (`61776927`, #2989): a
+    /// third-party `<script src=… />` in `<svelte:head>` has no body, and the
+    /// component's script after it is read on its own.
+    #[test]
+    fn a_self_closing_script_does_not_swallow_the_component_script_after_it() {
+        let result = extract(
+            "src/routes/+page.svelte",
+            "<svelte:head>\n  <script src=\"/analytics.js\" />\n</svelte:head>\n<p>{formatDate(date)}</p>\n<Header />\n<script>\n  const ready = true;\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(7));
+        // The markup between the two tags is still scanned.
+        assert!(has_ref(&result, EdgeKind::Calls, "formatDate", 4));
+        assert!(has_ref(&result, EdgeKind::References, "Header", 5));
+    }
+
+    /// Upstream `svelte-self-closing-script.test.ts`: a self-closing tag has
+    /// no body for the template scan to skip, so a call in its attributes is
+    /// read.
+    #[test]
+    fn a_call_in_a_self_closing_scripts_attributes_is_read() {
+        let result = extract(
+            "src/routes/+layout.svelte",
+            "<svelte:head>\n  <script src={assetUrl('/analytics.js')} />\n</svelte:head>\n<script>\n  const ready = true;\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(5));
+        assert!(has_ref(&result, EdgeKind::Calls, "assetUrl", 2));
+    }
+
+    /// A self-closing `<style />` covers nothing: the markup after it keeps
+    /// its calls.
+    #[test]
+    fn a_self_closing_style_does_not_hide_the_markup_after_it() {
+        let result = extract(
+            "src/Styled.svelte",
+            "<style global />\n<p>{formatDate(date)}</p>\n<style>p { color: red; }</style>\n",
+        );
+        assert!(has_ref(&result, EdgeKind::Calls, "formatDate", 2));
+    }
+
+    /// Svelte has no TSX scripts (upstream `sfcScriptLanguage`): a
+    /// `lang="tsx"` block is JavaScript, which reads no interface.
+    #[test]
+    fn a_tsx_script_is_javascript() {
+        let result = extract(
+            "src/Tsx.svelte",
+            "<script lang=\"tsx\">\n  interface Shape { n: number }\n  let x = 1;\n</script>\n",
+        );
+        assert!(
+            !result
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Interface && node.name == "Shape")
+        );
+    }
+
+    /// The `lang` attribute is read as written: `LANG="TS"` is JavaScript.
+    #[test]
+    fn an_uppercase_lang_attribute_is_javascript() {
+        let result = extract(
+            "src/Upper.svelte",
+            "<script LANG=\"TS\">\n  interface Shape { n: number }\n</script>\n",
+        );
+        assert!(
+            !result
+                .nodes
+                .iter()
+                .any(|node| node.kind == NodeKind::Interface && node.name == "Shape")
+        );
+    }
+}

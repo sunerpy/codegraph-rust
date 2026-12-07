@@ -167,4 +167,35 @@ mod tests {
             ]
         );
     }
+
+    /// A self-closing `<script src=… />` has no body and opens no block, as
+    /// the extractors read it: the `<script setup>` after it is the only
+    /// block, and private (KEEP-RUST; upstream's line reading opens one).
+    #[test]
+    fn a_self_closing_vue_script_opens_no_block() {
+        let source = "<script src=\"./legacy.js\" />\n<template><p /></template>\n<script setup>\nconst a = 1;\n</script>\n";
+        assert_eq!(
+            blocks(source, false),
+            [ScriptBlock {
+                start: 3,
+                end: 5,
+                exported: false
+            }]
+        );
+    }
+
+    /// The Svelte half: a head script written self-closing leaves the module
+    /// script after it exported.
+    #[test]
+    fn a_self_closing_svelte_script_opens_no_block() {
+        let source = "<svelte:head>\n  <script src=\"/a.js\" />\n</svelte:head>\n<script context=\"module\">\n  export const shared = 1;\n</script>\n";
+        assert_eq!(
+            blocks(source, true),
+            [ScriptBlock {
+                start: 4,
+                end: 6,
+                exported: true
+            }]
+        );
+    }
 }

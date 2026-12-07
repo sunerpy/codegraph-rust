@@ -253,3 +253,79 @@ struct ScriptBlock {
     content: String,
     start_line: i64,
 }
+
+#[cfg(test)]
+mod tests {
+    use codegraph_core::types::{EdgeKind, ExtractionResult};
+
+    fn extract(file_path: &str, source: &str) -> ExtractionResult {
+        crate::engine::extract_source(file_path, source, None)
+    }
+
+    fn start_line(result: &ExtractionResult, name: &str) -> Option<i64> {
+        result
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .map(|node| node.start_line)
+    }
+
+    fn calls(result: &ExtractionResult, name: &str, line: i64) -> bool {
+        result.unresolved_references.iter().any(|reference| {
+            reference.reference_kind == EdgeKind::Calls
+                && reference.reference_name == name
+                && reference.line == line
+        })
+    }
+
+    /// Upstream `extraction.test.ts`, "should not let a self-closing
+    /// <script /> swallow the next script (#2989)" (`61776927`).
+    #[test]
+    fn a_self_closing_script_does_not_swallow_the_next_script() {
+        let result = extract(
+            "Page.astro",
+            "---\nimport { formatDate } from '../utils/format';\nconst inlineScript = 'window.example = true';\n---\n<script is:inline set:html={inlineScript} />\n<time>{formatDate(new Date())}</time>\n<script>\n  const ready = true;\n  console.log(ready);\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(8));
+        // The markup between the two scripts is still scanned.
+        assert!(calls(&result, "formatDate", 6));
+    }
+
+    /// Upstream `extraction.test.ts`, "should not let a self-closing <style />
+    /// hide the markup after it (#2989)".
+    #[test]
+    fn a_self_closing_style_does_not_hide_the_markup_after_it() {
+        let result = extract(
+            "Styled.astro",
+            "<style is:global />\n<p>{formatDate(date)}</p>\n<style>.a { color: red; }</style>\n",
+        );
+        assert!(calls(&result, "formatDate", 2));
+    }
+
+    /// Upstream `extraction.test.ts`, "still reads a call in a self-closing
+    /// <script />'s attributes (#2989)": `set:html={…}` runs when the page
+    /// renders, like any attribute expression.
+    #[test]
+    fn a_call_in_a_self_closing_scripts_attributes_is_read() {
+        let result = extract(
+            "Schema.astro",
+            "---\nimport { serializeJsonLd } from '../lib/jsonld';\nconst schema = {};\n---\n<script type=\"application/ld+json\" set:html={serializeJsonLd(schema)} />\n<script>\n  const ready = true;\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(7));
+        assert!(calls(&result, "serializeJsonLd", 5));
+    }
+
+    /// A `<script>` closed with a space, `</script >`, ends there, as the
+    /// shared script element reads it (upstream `de0a4eb3`).
+    #[test]
+    fn a_script_ends_at_a_closing_tag_written_with_a_space() {
+        let result = extract(
+            "Spaced.astro",
+            "<script>\n  const ready = true;\n</script >\n<p>{formatDate(date)}</p>\n",
+        );
+        assert_eq!(start_line(&result, "ready"), Some(2));
+        assert!(calls(&result, "formatDate", 4));
+    }
+}

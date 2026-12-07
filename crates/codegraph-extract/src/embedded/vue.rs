@@ -506,4 +506,148 @@ mod tests {
             .find(|r| r.reference_kind == EdgeKind::References && r.reference_name == "Transition");
         assert!(transition.is_none());
     }
+
+    fn extract(file_path: &str, source: &str) -> ExtractionResult {
+        crate::engine::extract_source(file_path, source, None)
+    }
+
+    fn start_line(result: &ExtractionResult, name: &str) -> Option<i64> {
+        result
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .map(|node| node.start_line)
+    }
+
+    fn has_ref(result: &ExtractionResult, kind: EdgeKind, name: &str, line: i64) -> bool {
+        result.unresolved_references.iter().any(|reference| {
+            reference.reference_kind == kind
+                && reference.reference_name == name
+                && reference.line == line
+        })
+    }
+
+    fn calls(result: &ExtractionResult, name: &str, line: i64) -> bool {
+        has_ref(result, EdgeKind::Calls, name, line)
+    }
+
+    fn renders(result: &ExtractionResult, name: &str, line: i64) -> bool {
+        has_ref(result, EdgeKind::References, name, line)
+    }
+
+    fn has_node(result: &ExtractionResult, kind: NodeKind, name: &str) -> bool {
+        result
+            .nodes
+            .iter()
+            .any(|node| node.kind == kind && node.name == name)
+    }
+
+    /// Upstream `vue-self-closing-script.test.ts` (`de0a4eb3`, #3070): a
+    /// `<script src="./legacy.js" />` has no body, and the `<script setup>`
+    /// after it is read on its own.
+    #[test]
+    fn a_self_closing_script_does_not_swallow_the_script_setup_after_it() {
+        let result = extract(
+            "src/components/Page.vue",
+            "<template>\n  <p>{{ formatDate(date) }}</p>\n  <Header />\n</template>\n<script src=\"./legacy.js\" />\n<script setup>\nconst ready = true;\nfunction go() { return helper(); }\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(7));
+        assert_eq!(start_line(&result, "go"), Some(8));
+        assert!(calls(&result, "helper", 8));
+        assert!(calls(&result, "formatDate", 2));
+        assert!(renders(&result, "Header", 3));
+    }
+
+    /// Upstream `vue-self-closing-script.test.ts`: the template between a
+    /// self-closing script and the next block keeps its calls and components.
+    #[test]
+    fn a_self_closing_script_keeps_the_template_it_comes_before() {
+        let result = extract(
+            "src/components/First.vue",
+            "<script src=\"./legacy.js\" />\n<template>\n  <p>{{ formatDate(date) }}</p>\n  <Header />\n</template>\n<script setup>\nconst ready = true;\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(7));
+        assert!(calls(&result, "formatDate", 3));
+        assert!(renders(&result, "Header", 4));
+    }
+
+    /// Upstream `vue-self-closing-script.test.ts`: a self-closing script's
+    /// attributes are template markup, so a call in them is read.
+    #[test]
+    fn a_call_in_a_self_closing_scripts_attributes_is_read() {
+        let result = extract(
+            "src/components/Post.vue",
+            "<template>\n  <article>\n    <script type=\"application/ld+json\" :innerHTML=\"toJsonLd(post)\" />\n    <p>{{ formatDate(post.date) }}</p>\n    <Header />\n  </article>\n</template>\n<script setup>\nconst ready = true;\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(9));
+        assert!(calls(&result, "toJsonLd", 3));
+        assert!(calls(&result, "formatDate", 4));
+        assert!(renders(&result, "Header", 5));
+    }
+
+    /// Upstream `vue-self-closing-script.test.ts`: a block ends at a closing
+    /// tag written with a space, `</script >`.
+    #[test]
+    fn a_block_ends_at_a_closing_tag_written_with_a_space() {
+        let result = extract(
+            "src/components/Spaced.vue",
+            "<template>\n  <p>{{ formatDate(date) }}</p>\n</template>\n<script setup>\nconst ready = true;\n</script >\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(5));
+        assert!(calls(&result, "formatDate", 2));
+    }
+
+    /// A self-closing `<style />` has no body either: the template after it
+    /// keeps its components and its calls.
+    #[test]
+    fn a_self_closing_style_does_not_hide_the_template_after_it() {
+        let result = extract(
+            "src/components/Styled.vue",
+            "<style src=\"./theme.css\" />\n<template>\n  <p>{{ formatDate(date) }}</p>\n  <Header />\n</template>\n<style>.a { color: red; }</style>\n",
+        );
+        assert!(calls(&result, "formatDate", 3));
+        assert!(renders(&result, "Header", 4));
+    }
+
+    /// A self-closing script is no block: a component with nothing else holds
+    /// only its file and its component.
+    #[test]
+    fn a_self_closing_script_alone_is_no_block() {
+        let result = extract(
+            "src/components/Only.vue",
+            "<script src=\"./legacy.js\" />\n<template><p /></template>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        let kinds: Vec<NodeKind> = result.nodes.iter().map(|node| node.kind).collect();
+        assert_eq!(kinds, [NodeKind::File, NodeKind::Component]);
+    }
+
+    /// Upstream `vue-tsx-script.test.ts` (`9ee6718a`, #2824): `lang="tsx"` is
+    /// read with the TSX grammar, which keeps a script's types and its JSX.
+    #[test]
+    fn a_tsx_script_keeps_its_types_and_its_jsx() {
+        let result = extract(
+            "src/Tsx.vue",
+            "<script setup lang=\"tsx\">\ninterface Props { label: string }\nconst el = <div>{format(1)}</div>;\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert!(has_node(&result, NodeKind::Interface, "Props"));
+        assert!(has_node(&result, NodeKind::Constant, "el"));
+        assert!(calls(&result, "format", 3));
+    }
+
+    /// The `lang` attribute is read as written, as upstream's `TS_LANG_ATTR`
+    /// reads it: `LANG="TS"` is JavaScript, which reads no interface.
+    #[test]
+    fn an_uppercase_lang_attribute_is_javascript() {
+        let result = extract(
+            "src/Upper.vue",
+            "<script setup LANG=\"TS\">\ninterface Shape { n: number }\n</script>\n",
+        );
+        assert!(!has_node(&result, NodeKind::Interface, "Shape"));
+    }
 }

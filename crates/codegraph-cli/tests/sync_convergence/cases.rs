@@ -1415,6 +1415,91 @@ pub fn vue_template_call_reaches_an_added_composable() -> Case {
     )
 }
 
+const SELF_CLOSING_WIDGET_VUE: &str = "<script src=\"./legacy.js\" />\n<template><p>{{ label() }}</p></template>\n<script setup>\nfunction label() { return 'x'; }\n</script>\n";
+
+/// Upstream #3070: a Vue component's self-closing `<script src=… />` gains a
+/// body, then is self-closing again. The `<script setup>` after it is read
+/// on its own throughout, so the template's call reaches its function, and
+/// what it declares stays the component's own: another file's bare call
+/// never reaches it, though the plain script's export is reachable while it
+/// exists.
+pub fn vue_self_closing_script_gains_body() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Vue, Language::TypeScript])
+        .file(
+            "package.json",
+            "{\"name\":\"app\",\"dependencies\":{\"vue\":\"^3.5.0\"}}\n",
+        )
+        .file("src/Widget.vue", SELF_CLOSING_WIDGET_VUE)
+        .file(
+            "src/use.ts",
+            "export function run() {\n  return label() + legacy();\n}\n",
+        )
+        .write(
+            "src/Widget.vue",
+            "<script>\nexport function legacy() { return 1; }\n</script>\n<template><p>{{ label() }}</p></template>\n<script setup>\nfunction label() { return 'x'; }\n</script>\n",
+        )
+        .then()
+        .write("src/Widget.vue", SELF_CLOSING_WIDGET_VUE)
+        .edge_throughout(
+            "component src/Widget.vue::Widget",
+            "calls",
+            "function label",
+        )
+        .no_edge_after("function run", "calls", "function label")
+}
+
+/// Upstream #2989: a Svelte page's self-closing head script is removed. The
+/// module script after it was read on its own before the edit, so another
+/// file's call reaches its export, before and after.
+pub fn svelte_self_closing_script_removed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Svelte, Language::TypeScript])
+        .file(
+            "package.json",
+            "{\"name\":\"web\",\"private\":true,\"dependencies\":{\"svelte\":\"^4\"}}\n",
+        )
+        .file(
+            "src/Head.svelte",
+            "<svelte:head>\n  <script src=\"/analytics.js\" />\n</svelte:head>\n<script context=\"module\">\n  export function helper() {\n    return 1;\n  }\n</script>\n<p>{helper()}</p>\n",
+        )
+        .file("src/use.ts", "export function run() {\n  return helper();\n}\n")
+        .write(
+            "src/Head.svelte",
+            "<script context=\"module\">\n  export function helper() {\n    return 1;\n  }\n</script>\n<p>{helper()}</p>\n",
+        )
+        .edge_throughout(
+            "function run",
+            "calls",
+            "function helper @src/Head.svelte",
+        )
+}
+
+/// Upstream #2824: a Vue `<script setup lang="ts">` becomes `lang="tsx"`
+/// and gains JSX. The interface it exports stays a node (Vue hoists the
+/// types a `<script setup>` exports), so another file's type reference
+/// keeps it, and the call in the JSX is the component's.
+pub fn vue_script_lang_ts_to_tsx() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Vue, Language::TypeScript])
+        .file(
+            "package.json",
+            "{\"name\":\"app\",\"dependencies\":{\"vue\":\"^3.5.0\"}}\n",
+        )
+        .file(
+            "src/Card.vue",
+            "<script setup lang=\"ts\">\nexport interface Props { label: string }\nconst props = defineProps<Props>();\n</script>\n<template><span>{{ props.label }}</span></template>\n",
+        )
+        .file(
+            "src/show.ts",
+            "import type { Props } from './Card.vue';\nexport function show(p: Props): string {\n  return p.label;\n}\nexport function format(n: number): string {\n  return String(n);\n}\n",
+        )
+        .write(
+            "src/Card.vue",
+            "<script setup lang=\"tsx\">\nexport interface Props { label: string }\nconst props = defineProps<Props>();\nconst el = <span>{format(1)}</span>;\n</script>\n<template><span>{{ props.label }}</span></template>\n",
+        )
+        .edge_throughout("function show", "references", "interface Props")
+        .named_after("constant", "el")
+        .edge_after("component src/Card.vue::Card", "calls", "function format")
+}
+
 /// Upstream #2177: `file.text()` on an untyped receiver is fetch's body
 /// method, so a project class's `text` added later is never its target, as a
 /// fresh index of the edit finds.
