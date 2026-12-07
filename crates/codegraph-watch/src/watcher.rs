@@ -8137,9 +8137,9 @@ mod tests {
 
     /// Whether a report at an unchanged followed link relinks depends on its
     /// kind. A creation or a change in place is a late or repeated report:
-    /// the watcher keeps the link's watches and syncs nothing. A metadata
-    /// change keeps them too, but runs the one full sync a metadata change of
-    /// any watched directory runs, since it may change what the index can
+    /// the watcher keeps the link's watches and syncs nothing. A mode or
+    /// owner change keeps them too, but runs the one full sync such a change
+    /// of any watched directory runs, since it may change what the index can
     /// read below it. A removal, a rename, a changed watched root, or a report
     /// of no known kind may have taken the link away or put another in its
     /// place, so the watcher watches it again and runs one full sync, whatever
@@ -9190,6 +9190,65 @@ mod tests {
     /// A relink none of whose watches starts the stream again leaves every
     /// path without events: the watcher reports DISABLED and its loop stops.
     /// The relink's watches together spend one budget of retries.
+    /// A relink whose unwatch stopped the stream, and whose root re-watch and
+    /// later watches then fail with another error (FSEvents refuses a watch
+    /// over its root budget before it builds the stream again), leaves the
+    /// stream down with no watch that started it: the watcher must not stay
+    /// healthy.
+    #[test]
+    fn symlink_relink_whose_unwatch_stopped_the_stream_is_not_healthy_when_no_watch_starts_it() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("relink-unwatch-stopped-other");
+        let first = LinkTarget::new("relink-unwatch-stopped-first");
+        let second = LinkTarget::new("relink-unwatch-stopped-second");
+        fs::write(first.0.join("x.ts"), "export const x = 1;\n").unwrap();
+        fs::write(second.0.join("y.ts"), "export const y = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        if !symlink_at(&first.0, &dir.path().join("ext"), true) {
+            return;
+        }
+        let root = w729_root(dir.path());
+        let refused = root.join("ext");
+        let armed = Arc::new(AtomicBool::new(false));
+        let arm = Arc::clone(&armed);
+        let (heard, watch_calls) = heard_watch_calls();
+        let (watcher, _, full) = fenced_recording_watcher(
+            dir.path(),
+            WatchOptions {
+                watch_calls: Some(watch_calls),
+                unwatch_fault: Some(Arc::new(move |path: &Path| {
+                    (path == refused.as_path()).then(stream_start_failed)
+                })),
+                watch_fault: Some(Arc::new(move |_path: &Path| {
+                    arm.load(AtomicOrdering::SeqCst)
+                        .then(|| notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+                })),
+                ..WatchOptions::default()
+            },
+        );
+        armed.store(true, AtomicOrdering::SeqCst);
+        heard.lock().unwrap().clear();
+        if !symlink_at(&second.0, &dir.path().join("lib"), true) {
+            watcher.stop();
+            return;
+        }
+        let done =
+            wait_long_until(|| full.load(AtomicOrdering::SeqCst) > 0 || watcher.is_finished());
+        let health = watcher.health();
+        watcher.stop();
+        let calls = heard.lock().unwrap().clone();
+        assert!(done, "the relink ran");
+        assert!(
+            calls.contains(&(WatchCall::Watch, root.clone())),
+            "the root re-watch was asked: {calls:?}"
+        );
+        assert_ne!(
+            health,
+            WatchHealth::Healthy,
+            "no watch started the stream the unwatch stopped"
+        );
+    }
+
     #[test]
     fn symlink_relink_whose_stream_never_starts_disables_the_watcher() {
         let _env = crate::test_env::env_guard();
