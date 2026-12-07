@@ -6675,9 +6675,9 @@ mod prompt_hook_output_tests {
             "keep this\n\n\nyes"
         );
         assert_eq!(
-            strip_system_reminders(&format!(
+            strip_system_reminders(
                 "<system-reminder>a</system-reminder> b <system-reminder>c</system-reminder>"
-            )),
+            ),
             "b"
         );
     }
