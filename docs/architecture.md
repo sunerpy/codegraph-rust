@@ -827,17 +827,31 @@ socket location recorded in the rendezvous metadata.
 
 The watcher maintains per-directory watches outside ignored trees, debounces
 bursts, reloads project control files, and reconciles additions, modifications,
-deletions, and scope changes through `codegraph-watch`. A burst past 500 paths,
-a backend's sign of dropped events, or (on Windows) drift found by an idle
-sentinel escalates to one full reconcile, reported as RECOVERING until it
-commits. A directory that arrives whole is walked and its files join the batch;
-one holding more than 500 escalates like a dropped event. A watched directory
-that is removed or moved away escalates to the full reconcile as well, without
-RECOVERING, because the tracked files under it may send no events of their
-own. On ReFS, a Dev Drive included, a tree removed with `std::fs::remove_dir_all`
-reports only its files' removals and none of its directories', so a removal
-whose known directory is gone when the batch goes out counts as that
-directory's removal, and the batch waits the whole debounce like any other
+deletions, and scope changes through `codegraph-watch`. Only an event that
+queues a change the index keeps restarts the debounce: one it keeps nothing of
+(a log written at the project root, another process reading the index's own
+files) leaves a pending sync when it was due, as upstream's watcher filters an
+event before it reschedules. A burst past 500 paths, a backend's sign of
+dropped events, a file system unmounted from a watched directory or the project
+root (Linux and macOS) or mounted at a watched directory (macOS), or (on
+Windows) drift found by an idle sentinel, which also registers the root's and
+the followed links' watches again, escalates to one full reconcile, reported as
+RECOVERING until it commits. On macOS a watch whose FSEvents stream fails to
+start is asked again a few times, and a later watch that succeeds starts it
+again with every watch; only a stream still stopped once a start or a link
+change has asked for every watch reports DISABLED. A directory that arrives
+whole is walked and its files join the batch; one holding more than 500
+escalates like a dropped event. A watched directory that is removed or moved
+away, or whose permissions or owner change, escalates to the full reconcile as
+well, without RECOVERING, because the tracked files under it may send no events
+of their own. On Linux, where inotify reports every attribute change alike, a
+time or extended attribute change does too. On macOS a time change does, as a
+mode, owner or access control list change does; a change of a directory's
+extended attributes or Finder information alone does not. On ReFS, a Dev Drive
+included, a tree removed with `std::fs::remove_dir_all` reports only its files'
+removals and none of its directories', so a removal whose known directory is
+gone when the batch goes out counts as that directory's removal, and the batch
+waits the whole debounce like any other
 that owes the full reconcile. A directory removed that way and replaced by
 another tree at the same path before the batch goes out is not seen as
 removed; on Windows the syncing watcher's idle drift sentinel finds the files

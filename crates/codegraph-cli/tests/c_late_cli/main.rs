@@ -3,4 +3,5 @@
 //! target instead of one binary each.
 
 mod deprioritize_rules;
+mod live_sync_stream;
 mod reads_during_writes;

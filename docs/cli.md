@@ -1901,7 +1901,10 @@ daemon mode when several agents or editor windows need the same live index.
 The daemon watches the project for file changes and re-indexes automatically.
 Changes are debounced before the re-index triggers: a save of one or two files
 re-indexes after a 300 ms quiet window (the debounce, when that is shorter), a
-larger burst after the whole debounce, and every event restarts the wait. On
+larger burst after the whole debounce, and every event that queues a change
+restarts the wait. An event the index keeps nothing of, such as a log written at
+the project root or another process reading the index's own files, does not, so
+a steady stream of them cannot hold a sync back. On
 WSL2, watching files under `/mnt/` is automatically disabled because recursive
 `fs.watch` is too slow on those paths; the reason is surfaced in the log. On
 such a Windows drive WSL also keeps its own index: SQLite's locking does not
@@ -1994,7 +1997,16 @@ reason, the daemon logs `daemon failed to start project watcher` to
 `codegraph_status` reports no `Auto-sync:` line. A refusal of any other watch
 is a warning in the log, and the watcher keeps the watches it has. A process
 out of file descriptors is the exception to both: any watch it cannot add
-disables watching (`Auto-sync: DISABLED`).
+disables watching (`Auto-sync: DISABLED`). On macOS the FSEvents backend runs
+one stream for all of a watcher's watches, so a stream that fails to start
+leaves every watch without events. The watcher asks again a few times, waiting
+longer each time, with the retries counted for the whole start or link change
+rather than per watch, and watches the project root again when removing a
+link's watch found the stream stopped. A later watch that succeeds starts the
+stream again with every watch, the failed one's included, so only a stream
+still stopped once the start or link change has asked for every watch disables
+watching (`Auto-sync: DISABLED`, `file watcher could not start watching`). A
+stream that does not start at the root's own watch fails the start as above.
 
 A file or directory whose name the index cannot store exactly is skipped: a
 name with a backslash, a name that is not valid UTF-8, or on Windows a name with
@@ -2028,22 +2040,37 @@ runs:
   FSEvents asked for a rescan, the Windows change buffer overflowed or held a
   change record that could not be decoded, or an event arrived without naming
   any path;
-- on Linux, the file system mounted at a watched directory was unmounted,
-  which takes the files it held away without an event for each; the directory
-  left at the mount point is watched again;
+- on Linux and macOS, the file system mounted at a watched directory, or at
+  the project root itself, was unmounted, which takes the files it held away
+  without an event for each; on Linux the directory left at the mount point, or
+  the project root's directories, are watched again. When the project root's
+  own volume goes, its index goes with it, and the reconcile indexes what is
+  left at the mount point, usually nothing;
+- on macOS, a file system was mounted at a watched directory, which brings the
+  files it holds without an event for each;
 - on Windows, an idle watcher compares the index with the disk every
   `CODEGRAPH_WATCH_SENTINEL_MS` (60 s by default; `0` turns this off) and found
-  changes no event reported. It also registers its root watch again: when a
-  read of directory changes fails, the backend reports the failure, which the
-  watcher logs as a warning, and ends that watch, so no later change under it
-  is reported.
+  changes no event reported. It also registers its root watch and each
+  followed directory link's watch again: when a read of directory changes
+  fails, the backend reports the failure, which the watcher logs as a warning,
+  and ends that watch, so no later change under it is reported.
 
 In each case the watcher reports RECOVERING, naming the cause, until that full
 reconcile commits; a reconcile that fails is retried like any other failed sync.
 
 A watched directory that is removed or moved away also makes the burst run the
 full reconcile, without RECOVERING, since the tracked files under it may send no
-events of their own. On ReFS, a Dev Drive included, a tree removed with Rust's
+events of their own. So does a change of a watched directory's permissions or
+owner on Linux and macOS, a followed link's target directory included: it can
+let the index read the files in it, or stop it, and the backend names the
+directory alone. inotify reports every attribute change of a directory the same
+way, so on Linux a change of its times or extended attributes runs the
+reconcile too. On macOS a change of a directory's mode, owner or access control
+list runs it, and so does a change of its times; a change of its extended
+attributes or Finder information alone does not, though FSEvents gathers a
+directory's recent changes into one report, so an extended attribute written
+seconds after a mode change can run it again. Creating, writing, renaming or
+removing files in a directory is no such change on either system. On ReFS, a Dev Drive included, a tree removed with Rust's
 `std::fs::remove_dir_all` reports only its files' removals, so a removal whose
 known directory is gone when the burst settles counts as that directory's
 removal. A directory removed that way and replaced by another tree at the
