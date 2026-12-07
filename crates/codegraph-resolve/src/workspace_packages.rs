@@ -814,7 +814,11 @@ fn glob_step(
                 if regex
                     .get_or_init(|| segment_regex(&segment.text))
                     .as_ref()
-                    .is_some_and(|regex| regex.is_match(name))
+                    .is_some_and(|regex| {
+                        #[cfg(test)]
+                        tests::note_match(segment.text.len(), name.len());
+                        regex.is_match(name)
+                    })
                 {
                     next.insert(state + 1);
                 }
@@ -1136,7 +1140,8 @@ mod tests {
         /// Folder listings, manifest reads, recorded inputs, compiled
         /// expressions, the places of a glob matched against a name, the
         /// `**` a closure stepped over, the names a walk copied out of its
-        /// listings and the ohpm manifests read on this thread.
+        /// listings, the ohpm manifests read and the byte pairs wildcard
+        /// matches took on this thread.
         static LISTINGS: Cell<usize> = const { Cell::new(0) };
         static MANIFESTS: Cell<usize> = const { Cell::new(0) };
         static RECORDED: Cell<usize> = const { Cell::new(0) };
@@ -1145,6 +1150,7 @@ mod tests {
         static CLOSURE: Cell<usize> = const { Cell::new(0) };
         static COPIED: Cell<usize> = const { Cell::new(0) };
         static OHPM_READS: Cell<usize> = const { Cell::new(0) };
+        static PAIRS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The loader lists a folder.
@@ -1185,6 +1191,12 @@ mod tests {
     /// The loader reads an `oh-package.json5`.
     pub(super) fn note_ohpm_read() {
         OHPM_READS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The loader matches a wildcard segment of `segment` bytes against a
+    /// name of `name` bytes.
+    pub(super) fn note_match(segment: usize, name: usize) {
+        PAIRS.with(|count| count.set(count.get() + segment * name));
     }
 
     /// What `run` returns, with how many folders it listed and how many
@@ -3248,5 +3260,144 @@ mod tests {
             reads <= 3,
             "{reads} ohpm manifests read for 1,000 names on one folder"
         );
+    }
+
+    /// `count` distinct names of `len` bytes of `a` and `b`, in name order,
+    /// the same on every run (a xorshift from `seed`).
+    fn ab_names(count: usize, len: usize, seed: u64) -> Vec<String> {
+        let mut state = seed;
+        let mut names = BTreeSet::new();
+        while names.len() < count {
+            let name: String = (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    if state & 1 == 0 { 'a' } else { 'b' }
+                })
+                .collect();
+            names.insert(name);
+        }
+        names.into_iter().collect()
+    }
+
+    /// One load's members, whether it said it stopped, and the byte pairs
+    /// its wildcard matches took, a segment's bytes times the name's.
+    type PairLoad = (BTreeMap<String, String>, bool, usize);
+
+    /// The [`PairLoad`] of `patterns` over `tree`, with each folder's names
+    /// as given, then reversed.
+    fn pair_loads(
+        tree: &BTreeMap<String, Vec<String>>,
+        patterns: &[String],
+        name_of: impl Fn(&str) -> Option<String>,
+    ) -> Vec<PairLoad> {
+        [false, true]
+            .into_iter()
+            .map(|reversed| {
+                PAIRS.with(|count| count.set(0));
+                let mut walk = GlobWalk::new(tree_lister(tree, reversed));
+                let members = members_of_globs(&mut walk, patterns, &name_of);
+                (members, walk.truncated, PAIRS.with(Cell::get))
+            })
+            .collect()
+    }
+
+    /// One wildcard match takes a step for each 32 of its byte pairs, the
+    /// segment's bytes times the name's, the first of them the step its name
+    /// takes: `*` over 30 short names takes the 30 steps of their names
+    /// beside its compile, as a match always did, and over one name of 255
+    /// bytes 8.
+    #[test]
+    fn a_wildcard_match_takes_a_step_for_each_32_of_its_byte_pairs() {
+        let tree = BTreeMap::from([
+            (
+                String::new(),
+                vec!["packages".to_string(), "wide".to_string()],
+            ),
+            (
+                "packages".to_string(),
+                (0..30).map(|index| format!("p{index}")).collect(),
+            ),
+            ("wide".to_string(), vec!["x".repeat(255)]),
+        ]);
+        let walked = |pattern: &str| {
+            let mut walk = GlobWalk::new(tree_lister(&tree, false));
+            (expand_in(&mut walk, pattern).len(), walk.steps)
+        };
+        assert_eq!(walked("packages/*"), (30, 30 + 500), "folders, steps");
+        assert_eq!(walked("wide/*"), (1, 8 + 500), "folders, steps");
+    }
+
+    /// The wildcard matches of one load take steps for their bytes, so it
+    /// matches at most the budget's worth of byte pairs, 32 a step: `*a`
+    /// then 62 `?` (64 bytes) over 2,000 distinct names of 255 bytes would
+    /// otherwise match 32.6 million pairs for 2,000 steps, each match costing
+    /// hundreds of steps' worth. The load says it stopped, and finds the same
+    /// whatever order the listings give.
+    #[test]
+    fn wildcard_matches_take_steps_for_their_byte_pairs() {
+        let tree = BTreeMap::from([(String::new(), ab_names(2_000, 255, 0x9e37_79b9_7f4a_7c15))]);
+        let patterns = vec![format!("*a{}", "?".repeat(62))];
+        let loads = pair_loads(&tree, &patterns, acme_any);
+        for (_, _, pairs) in &loads {
+            assert!(
+                *pairs <= GLOB_STEP_BUDGET * 32,
+                "{pairs} byte pairs matched for 2,000 names of 255 bytes"
+            );
+        }
+        assert!(loads[0].1, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// A negated glob's wildcard match takes steps for its bytes as well:
+    /// `*a` then 254 `?` against an exact entry whose one segment is 64 KiB
+    /// would otherwise match 16.8 million byte pairs for one place's step.
+    /// The load matches at most the budget's worth, leaves out the folder
+    /// whose check the budget cannot hold (the glob does not match it, so it
+    /// would be a member), keeps `a`, says it stopped, and finds the same
+    /// whatever order the listings give.
+    #[test]
+    fn a_negated_wildcard_match_takes_steps_for_its_byte_pairs() {
+        let mut long = ab_names(1, 64 * 1024, 0x2545_f491_4f6c_dd1d).remove(0);
+        // The one character the glob's `a` must be: no match.
+        long.replace_range(long.len() - 255..long.len() - 254, "b");
+        let patterns = vec!["a".to_string(), long, format!("!*a{}", "?".repeat(254))];
+        let loads = pair_loads(&one_member_root(), &patterns, acme_any);
+        for (_, _, pairs) in &loads {
+            assert!(
+                *pairs <= GLOB_STEP_BUDGET * 32,
+                "{pairs} byte pairs matched against a segment of 64 KiB"
+            );
+        }
+        assert_eq!(
+            loads[0].0,
+            BTreeMap::from([("@acme/a".to_string(), "a".to_string())])
+        );
+        assert!(loads[0].1, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// A segment of 5,000 alternatives, `**/{*a0,…,*a4999}` (34 KB), over
+    /// 1,000 folders `a0`…`a999` would otherwise match 130 million byte
+    /// pairs for 1,000 steps. The load matches at most the budget's worth,
+    /// says it stopped, and finds the same whatever order the listings give.
+    #[test]
+    fn a_segment_of_5000_alternatives_matches_at_most_the_budgets_worth_of_byte_pairs() {
+        let alternatives: Vec<String> = (0..5_000).map(|index| format!("*a{index}")).collect();
+        let tree = BTreeMap::from([(
+            String::new(),
+            (0..1_000).map(|index| format!("a{index}")).collect(),
+        )]);
+        let patterns = vec![format!("**/{{{}}}", alternatives.join(","))];
+        let loads = pair_loads(&tree, &patterns, acme_any);
+        for (_, _, pairs) in &loads {
+            assert!(
+                *pairs <= GLOB_STEP_BUDGET * 32,
+                "{pairs} byte pairs matched for 5,000 alternatives over 1,000 folders"
+            );
+        }
+        assert!(loads[0].1, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
     }
 }
