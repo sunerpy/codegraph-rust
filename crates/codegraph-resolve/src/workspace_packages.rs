@@ -759,6 +759,8 @@ fn glob_step(
     walking: bool,
     compile: &mut impl FnMut() -> bool,
 ) -> Option<BTreeSet<usize>> {
+    #[cfg(test)]
+    tests::note_places(states.len());
     let hidden = walking && hidden_from_wildcards(name);
     let mut next = BTreeSet::new();
     for &state in states {
@@ -1069,12 +1071,14 @@ mod tests {
     use std::path::PathBuf;
 
     thread_local! {
-        /// Folder listings, manifest reads, recorded inputs and compiled
-        /// expressions on this thread.
+        /// Folder listings, manifest reads, recorded inputs, compiled
+        /// expressions and the places of a glob matched against a name on
+        /// this thread.
         static LISTINGS: Cell<usize> = const { Cell::new(0) };
         static MANIFESTS: Cell<usize> = const { Cell::new(0) };
         static RECORDED: Cell<usize> = const { Cell::new(0) };
         static COMPILES: Cell<usize> = const { Cell::new(0) };
+        static PLACES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The loader lists a folder.
@@ -1095,6 +1099,11 @@ mod tests {
     /// The loader compiles a wildcard segment's expression.
     pub(super) fn note_compile() {
         COMPILES.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The loader matches `places` places a glob may be at against a name.
+    pub(super) fn note_places(places: usize) {
+        PLACES.with(|count| count.set(count.get() + places));
     }
 
     /// What `run` returns, with how many folders it listed and how many
@@ -2836,6 +2845,103 @@ mod tests {
         );
         assert_eq!(members.len(), 30, "{members:?}");
         assert!(!members.contains_key("@acme/extra"), "{members:?}");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// What one load found, and the work it did for it.
+    #[derive(Debug, PartialEq)]
+    struct BudgetLoad {
+        /// The members it found.
+        members: BTreeMap<String, String>,
+        /// Whether the load said it stopped.
+        truncated: bool,
+        /// The places of a glob it matched against a name.
+        places: usize,
+        /// The folders whose manifest it read.
+        reads: usize,
+    }
+
+    /// The [`BudgetLoad`] of `patterns` over `tree`, `name_of` reading a
+    /// folder's manifest, with each folder's names as given, then reversed.
+    fn budget_loads(
+        tree: &BTreeMap<String, Vec<String>>,
+        patterns: &[String],
+        name_of: impl Fn(&str) -> Option<String>,
+    ) -> Vec<BudgetLoad> {
+        [false, true]
+            .into_iter()
+            .map(|reversed| {
+                PLACES.with(|count| count.set(0));
+                let reads = Cell::new(0);
+                let mut walk = GlobWalk::new(tree_lister(tree, reversed));
+                let members = members_of_globs(&mut walk, patterns, |dir| {
+                    reads.set(reads.get() + 1);
+                    name_of(dir)
+                });
+                BudgetLoad {
+                    members,
+                    truncated: walk.truncated,
+                    places: PLACES.with(Cell::get),
+                    reads: reads.get(),
+                }
+            })
+            .collect()
+    }
+
+    /// Each folder's package name, `@acme/` then its path.
+    fn acme_any(dir: &str) -> Option<String> {
+        Some(format!("@acme/{dir}"))
+    }
+
+    /// Matching a negated glob against a member folder takes its steps of the
+    /// load's matching budget, as a walk's matching does: 10,000 exact
+    /// entries beside 10,000 negated names would otherwise match every
+    /// folder against every negation, 100 million times a load. The load
+    /// matches at most the budget's worth, keeps the members the first
+    /// entries name, says it stopped, and finds the same whatever order the
+    /// listings give.
+    #[test]
+    fn negated_globs_match_member_folders_within_the_matching_budget() {
+        let mut patterns: Vec<String> = (0..10_000).map(|index| format!("p{index}")).collect();
+        patterns.extend((0..10_000).map(|index| format!("!q{index}")));
+        let loads = budget_loads(&one_member_root(), &patterns, acme_any);
+        for load in &loads {
+            assert!(
+                load.places <= GLOB_STEP_BUDGET,
+                "{} names matched for 10,000 folders and 10,000 negated globs",
+                load.places
+            );
+        }
+        let load = &loads[0];
+        assert!(load.members.contains_key("@acme/p0"), "{:?}", load.members);
+        assert!(load.truncated, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// An exact entry names its folder for a step of the load's matching
+    /// budget: 250,000 distinct exact entries would otherwise each read their
+    /// folder's manifest, however many the budget allows a walk. The load
+    /// reads at most the budget's worth, keeps the members the first entries
+    /// name, says it stopped, and finds the same whatever order the listings
+    /// give.
+    #[test]
+    fn exact_entries_name_their_folders_within_the_matching_budget() {
+        let patterns: Vec<String> = (0..250_000).map(|index| format!("p{index}")).collect();
+        let loads = budget_loads(&one_member_root(), &patterns, acme_any);
+        for load in &loads {
+            assert!(
+                load.reads <= GLOB_STEP_BUDGET,
+                "{} manifests read for 250,000 exact entries",
+                load.reads
+            );
+        }
+        let load = &loads[0];
+        assert!(
+            load.members.contains_key("@acme/p0"),
+            "{} members",
+            load.members.len()
+        );
+        assert!(load.truncated, "the load says it stopped");
         assert_eq!(loads[0], loads[1], "listings in name order and reversed");
     }
 }
