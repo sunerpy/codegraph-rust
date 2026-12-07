@@ -197,12 +197,18 @@ pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> 
     // member of the same name keeps its directory.
     let root = Path::new(project_root);
     let mut entry_by_name: BTreeMap<String, String> = BTreeMap::new();
+    // Each member folder's entry: its manifest is read once a load, however
+    // many names point at the folder.
+    let mut entries: HashMap<String, Option<String>> = HashMap::new();
     for (name, dir) in collect_ohpm_file_deps(root) {
         if by_name.contains_key(&name) {
             continue;
         }
-        if let Some(entry) = read_ohpm_main(root, &dir) {
-            entry_by_name.insert(name.clone(), entry);
+        if let Some(entry) = entries
+            .entry(dir.clone())
+            .or_insert_with(|| read_ohpm_main(root, &dir))
+        {
+            entry_by_name.insert(name.clone(), entry.clone());
         }
         by_name.insert(name, dir);
     }
