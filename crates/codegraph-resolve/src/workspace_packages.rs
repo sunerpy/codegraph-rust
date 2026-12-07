@@ -808,6 +808,8 @@ fn glob_closure(glob: &[GlobSegment], mut states: BTreeSet<usize>) -> BTreeSet<u
             .get(at)
             .is_some_and(|segment| matches!(segment.kind, SegmentKind::Globstar))
         {
+            #[cfg(test)]
+            tests::note_closure_step();
             at += 1;
             states.insert(at);
         }
@@ -1083,13 +1085,14 @@ mod tests {
 
     thread_local! {
         /// Folder listings, manifest reads, recorded inputs, compiled
-        /// expressions and the places of a glob matched against a name on
-        /// this thread.
+        /// expressions, the places of a glob matched against a name and the
+        /// `**` a closure stepped over on this thread.
         static LISTINGS: Cell<usize> = const { Cell::new(0) };
         static MANIFESTS: Cell<usize> = const { Cell::new(0) };
         static RECORDED: Cell<usize> = const { Cell::new(0) };
         static COMPILES: Cell<usize> = const { Cell::new(0) };
         static PLACES: Cell<usize> = const { Cell::new(0) };
+        static CLOSURE: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The loader lists a folder.
@@ -1115,6 +1118,11 @@ mod tests {
     /// The loader matches `places` places a glob may be at against a name.
     pub(super) fn note_places(places: usize) {
         PLACES.with(|count| count.set(count.get() + places));
+    }
+
+    /// A closure steps over a `**` after a place.
+    pub(super) fn note_closure_step() {
+        CLOSURE.with(|count| count.set(count.get() + 1));
     }
 
     /// What `run` returns, with how many folders it listed and how many
@@ -2954,5 +2962,42 @@ mod tests {
         );
         assert!(load.truncated, "the load says it stopped");
         assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// A tree for the globstar tests: `x` at the root, in `a` and in
+    /// `a/lib`, beside `.codegraph` and `src`.
+    fn globstar_tree() -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([
+            (
+                String::new(),
+                [".codegraph", "a", "src", "x"].map(str::to_string).to_vec(),
+            ),
+            ("a".to_string(), ["lib", "x"].map(str::to_string).to_vec()),
+            ("a/lib".to_string(), vec!["x".to_string()]),
+        ])
+    }
+
+    /// A run of `**` costs a walk what one `**` does: `**/` written 10,000
+    /// times, then `x`, finds the members `**/x` finds for the same steps,
+    /// and its closures step over at most twice the `**` that `**/x`'s do,
+    /// where each step would otherwise step over every `**` after every
+    /// place of the run, 50 million a step.
+    #[test]
+    fn a_run_of_globstars_costs_a_walk_what_one_globstar_does() {
+        let tree = globstar_tree();
+        let load = |pattern: String| {
+            CLOSURE.with(|count| count.set(0));
+            let mut walk = GlobWalk::new(tree_lister(&tree, false));
+            let members = members_of_globs(&mut walk, &[pattern], |dir| Some(dir.to_string()));
+            (members, walk.steps, CLOSURE.with(Cell::get))
+        };
+        let (one_members, one_steps, one) = load("**/x".to_string());
+        let (run_members, run_steps, run) = load(format!("{}x", "**/".repeat(10_000)));
+        assert_eq!(one_members.len(), 3, "{one_members:?}");
+        assert_eq!((run_members, run_steps), (one_members, one_steps));
+        assert!(
+            run <= 2 * one,
+            "{run} globstars stepped over for a run of 10,000, {one} for one"
+        );
     }
 }
