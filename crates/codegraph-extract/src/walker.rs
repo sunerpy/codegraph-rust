@@ -973,7 +973,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             skip_children = true;
         } else if has_type(self.spec.method_types(), node_type)
             && !(matches!(self.spec.language(), Language::TypeScript | Language::Tsx)
-                && node_type == "method_signature"
+                && matches!(node_type, "method_signature" | "abstract_method_signature")
                 && !self.is_inside_class_like_node())
         {
             if self.spec.class_member_is_method(node, self.source) {
