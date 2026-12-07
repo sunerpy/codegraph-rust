@@ -14,15 +14,21 @@
 //! - `status` names the writer: `State: syncing` or `State: rebuilding`, and
 //!   in its JSON `writer` is `"sync"` or `"rebuild"` beside the
 //!   `rebuilding: true` it reported before.
+//! - A lease times out only once another process holds the lock: when opening
+//!   the lock file outlasts the first try and nobody holds it, a read names no
+//!   writer, an interrupted build keeps its recovery command, and `status`
+//!   reports the index as it is.
 //!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own,
 //! no daemon, no watcher and none of the switches a developer's shell may set.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -501,4 +507,150 @@ fn status_names_the_sync_or_the_rebuild_that_holds_the_index() {
         assert_eq!(json["extractionStatus"], Value::Null, "{json}");
         assert_eq!(json["extractionStatusDetail"], "rebuilding", "{json}");
     }
+}
+
+/// Opening the lock file takes longer than a read's first lease try, as on a
+/// slow or network disk, while no process holds the lock. The test build's
+/// lease seam (`shared-handle-opened`) stops each shared acquisition of
+/// `codegraph` after it opened the lock and before it tries it; the test lets
+/// the first one's deadline pass there (`P`) and lets any later one go on at
+/// once (`R`).
+struct SlowLockOpen {
+    address: SocketAddr,
+    arrivals: Arc<AtomicUsize>,
+}
+
+impl SlowLockOpen {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the lease barrier");
+        let address = listener.local_addr().expect("the lease barrier's address");
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&arrivals);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut marker = [0_u8; 1];
+                if stream.read_exact(&mut marker).is_err() || marker[0] == b'C' {
+                    return;
+                }
+                assert_eq!(marker[0], b'h', "a shared acquisition stops after its open");
+                let release = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    b'P'
+                } else {
+                    b'R'
+                };
+                let _ = stream.write_all(&[release]);
+            }
+        });
+        Self { address, arrivals }
+    }
+
+    fn command(&self, fixture: &Fixture, args: &[&str]) -> Command {
+        let mut command = fixture.command(args);
+        command
+            .env(
+                "CODEGRAPH_TEST_LEASE_BARRIER_ADDR",
+                self.address.to_string(),
+            )
+            .env(
+                "CODEGRAPH_TEST_LEASE_BARRIER_CHECKPOINT",
+                "shared-handle-opened",
+            );
+        command
+    }
+
+    /// How many shared acquisitions reached the seam.
+    fn arrivals(&self) -> usize {
+        self.arrivals.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for SlowLockOpen {
+    fn drop(&mut self) {
+        if let Ok(mut stop) = TcpStream::connect(self.address) {
+            let _ = stop.write_all(b"C");
+        }
+    }
+}
+
+#[test]
+fn a_read_command_names_no_writer_when_opening_the_lock_outlasts_its_first_try() {
+    for args in READ_COMMANDS {
+        let fixture = Fixture::indexed("slow-open");
+        let slow = SlowLockOpen::start();
+        let mut command_args = args.to_vec();
+        command_args.extend(["-p", fixture.project_arg()]);
+
+        let run = run(slow.command(&fixture, &command_args));
+
+        assert!(
+            slow.arrivals() >= 1,
+            "{args:?} opens the lock through the seam"
+        );
+        assert!(
+            run.status.success() && run.stdout.contains("runDemo"),
+            "{args:?} answers: {}",
+            run.describe()
+        );
+        assert!(
+            !run.stderr.contains("Another process is"),
+            "{args:?}: no process holds the lock, so no writer is named: {}",
+            run.describe()
+        );
+    }
+}
+
+#[test]
+fn an_interrupted_build_keeps_its_recovery_command_when_opening_the_lock_outlasts_the_probe() {
+    for args in READ_COMMANDS {
+        let fixture = Fixture::indexed("slow-open-interrupted");
+        // A rebuild that stopped after it published `building`, as one killed
+        // there does: the state stays `building` and nobody holds the lock.
+        drop(fixture.rebuild_elsewhere());
+        let slow = SlowLockOpen::start();
+        let mut command_args = args.to_vec();
+        command_args.extend(["-p", fixture.project_arg()]);
+
+        let run = run(slow.command(&fixture, &command_args));
+
+        assert!(
+            slow.arrivals() >= 1,
+            "{args:?} probes the lock through the seam"
+        );
+        assert_eq!(run.status.code(), Some(1), "{args:?}: {}", run.describe());
+        let body = error_body(&run);
+        assert!(
+            body.starts_with("CodeGraph index build was interrupted in ")
+                && body.contains("Run `codegraph index --force "),
+            "{args:?} calls the build interrupted and names its recovery command: {body}"
+        );
+    }
+}
+
+#[test]
+fn status_names_no_writer_when_opening_the_lock_outlasts_its_wait() {
+    let fixture = Fixture::indexed("slow-open-status");
+    let quick = run(fixture.command(&["status", "--json", fixture.project_arg()]));
+    assert!(
+        quick.status.success(),
+        "status --json: {}",
+        quick.describe()
+    );
+    let expected: Value = serde_json::from_str(quick.stdout.trim()).expect("status --json");
+    assert_eq!(expected["initialized"], true, "{expected}");
+
+    let slow = SlowLockOpen::start();
+    let run = run(slow.command(&fixture, &["status", "--json", fixture.project_arg()]));
+
+    assert!(
+        slow.arrivals() >= 1,
+        "status opens the lock through the seam"
+    );
+    assert!(run.status.success(), "status --json: {}", run.describe());
+    let answered: Value = serde_json::from_str(run.stdout.trim())
+        .unwrap_or_else(|error| panic!("status --json is JSON ({error}): {}", run.describe()));
+    assert_eq!(
+        answered, expected,
+        "no process holds the lock, so status reports the index as it is"
+    );
 }
