@@ -2575,6 +2575,12 @@ index while a writer holds the lock:
 A rebuild that has not yet published `building` holds the lock while the
 state is still `current`, so for that moment it reads as a sync.
 
+The 100 ms bound covers only the wait for another holder. However long
+opening the lock file takes, as on a slow network disk, the command tries the
+lock once, so a free lock is never taken for another process: a read names no
+writer, an interrupted build keeps its `codegraph index --force` hint, and
+`status` reports the index as it is.
+
 ### After `uninit --force`
 
 `uninit --force` deletes the database and leaves `.codegraph/` holding its
