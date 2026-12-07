@@ -24,7 +24,8 @@
 //! - git writes anything on stderr while it walks the work tree (`git status`,
 //!   the listing of ignored paths): it says there what it could not read, such
 //!   as the files of a folder that lost its search bit, exits 0 and leaves them
-//!   out;
+//!   out. Only these two read stderr; every other git command sends it to the
+//!   null device;
 //! - the recorded commit is no longer in the repository;
 //! - the repository ignores the project's own folder (upstream #2932): git
 //!   lists nothing inside it;

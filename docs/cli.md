@@ -118,7 +118,9 @@ whenever git might not see a change:
 - git is missing, or has not exited with its output closed within 10 seconds. A
   process git leaves running that holds its output open, such as a background job
   a `core.fsmonitor` hook or a `git` wrapper script starts, counts as git still
-  running.
+  running. Only `git status` and the listing of ignored paths are read on stderr;
+  every other git command's stderr goes to the null device, so a process holding
+  it open delays nothing.
 
 The fast path misses one change the full inventory reports: a file that can no
 longer be read while its size and modification time stay the same, when git does
