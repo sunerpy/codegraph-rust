@@ -9295,4 +9295,94 @@ mod tests {
         assert!(settled, "the last edit syncs: {:?}", synced.lock().unwrap());
         assert_eq!(full, 0, "{round} rounds of edits run no full sync");
     }
+
+    /// What one change, with no event and no flush after it, made an inert
+    /// watcher sync within ten seconds: whether it ran a full sync, and the
+    /// paths it synced one by one. The project holds a watched `src/sub` and
+    /// ignores `config/`.
+    fn syncs_after_one_change(
+        label: &str,
+        change: impl FnOnce(&ProjectWatcher, &Path, &Path),
+    ) -> (bool, Vec<Vec<String>>) {
+        let dir = crate::sync::tests::TestDir::new(label);
+        fs::write(dir.path().join(".gitignore"), "config/\n").unwrap();
+        fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+        fs::write(dir.path().join("src/sub/c.ts"), "export const c = 1;\n").unwrap();
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(100),
+                ..WatchOptions::default()
+            },
+            || Ok(()),
+        );
+        change(&watcher, dir.path(), &w729_root(dir.path()));
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut full = false;
+        while !full && log.incremental.lock().unwrap().is_empty() && Instant::now() < until {
+            full = log.full.recv_timeout(Duration::from_millis(50)).is_ok();
+        }
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        (full, incremental)
+    }
+
+    /// Each kind of change that queues a path restarts the wait before the
+    /// sync, so each runs its sync on its own, with no later event or flush:
+    /// a reloaded control file, a removed watched directory and a watched
+    /// directory's permission change run the full sync they owe, and a new
+    /// ignored `config/` already holding a theme marker hands the marker on.
+    #[test]
+    fn each_kind_of_queued_change_runs_its_sync_on_its_own() {
+        use notify::event::{CreateKind, MetadataKind};
+        let _env = crate::test_env::env_guard();
+
+        let (full, incremental) =
+            syncs_after_one_change("watch-alone-control", |watcher, dir, _| {
+                fs::write(dir.join(".gitignore"), "config/\ndist/\n").unwrap();
+                watcher.ingest_event_for_tests(".gitignore");
+            });
+        assert!(
+            full,
+            "a reloaded control file runs its full sync: {incremental:?}"
+        );
+
+        let (full, incremental) =
+            syncs_after_one_change("watch-alone-removed-dir", |watcher, dir, _| {
+                fs::remove_dir_all(dir.join("src/sub")).unwrap();
+                watcher.ingest_removed_dir_for_tests("src/sub");
+            });
+        assert!(
+            full,
+            "a removed watched directory runs its full sync: {incremental:?}"
+        );
+
+        let (full, incremental) =
+            syncs_after_one_change("watch-alone-dir-metadata", |watcher, _, root| {
+                watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(
+                    ModifyKind::Metadata(MetadataKind::Any),
+                ))
+                .add_path(root.join("src/sub"))));
+            });
+        assert!(
+            full,
+            "a watched directory's permission change runs its full sync: {incremental:?}"
+        );
+
+        let (full, incremental) =
+            syncs_after_one_change("watch-alone-theme-folder", |watcher, dir, root| {
+                fs::create_dir_all(dir.join("config")).unwrap();
+                fs::write(dir.join("config/settings_schema.json"), "[]").unwrap();
+                watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Create(
+                    CreateKind::Folder,
+                ))
+                .add_path(root.join("config"))));
+            });
+        assert!(!full, "a new theme folder owes no full sync");
+        assert_eq!(
+            incremental,
+            vec![vec!["config/settings_schema.json".to_string()]],
+            "a new ignored config/ hands on the marker it already holds"
+        );
+    }
 }
