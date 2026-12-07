@@ -47,7 +47,7 @@ use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
 /// Metadata key present when no sync left a class-name call unrefreshed.
 pub const VERSION_KEY: &str = "class_heads_version";
 /// Value of [`VERSION_KEY`].
-pub const VERSION: &str = "1";
+pub const VERSION: &str = "2";
 
 /// How many levels up a walk from a class name goes (`inheritedClassMethod`).
 const WALK_LEVELS: usize = 5;
