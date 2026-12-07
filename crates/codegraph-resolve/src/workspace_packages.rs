@@ -990,6 +990,9 @@ struct GlobWalk<L> {
     /// Whether a budget left a folder unqueued, or a name unmatched, an
     /// expression uncompiled or a manifest unread.
     truncated: bool,
+    /// Whether a walk stopped at a charge the budget refused: no walk of
+    /// the load lists a folder after it.
+    stopped: bool,
 }
 
 impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
@@ -1000,6 +1003,7 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
             admitted: HashSet::new(),
             steps: 0,
             truncated: false,
+            stopped: false,
         }
     }
 
@@ -1023,10 +1027,24 @@ impl<L: FnMut(&str) -> Vec<String>> GlobWalk<L> {
         false
     }
 
-    /// Whether the load has a step left, taking none: once the budget is
-    /// spent, a walk lists and copies no more names.
-    fn has_step(&mut self) -> bool {
+    /// Whether a walk may list a folder and copy its names, taking no step:
+    /// none may once the budget is spent, or once a walk of the load
+    /// stopped at a charge the budget refused ([`Self::stop`]).
+    fn may_list(&mut self) -> bool {
+        if self.stopped {
+            self.truncated = true;
+            return false;
+        }
         self.take(0)
+    }
+
+    /// A walk stopped at a charge the budget refused, after it listed the
+    /// folder whose name needed it: no later walk lists a folder, as none
+    /// does once the budget is spent, so the listings and the names they
+    /// copy stay within the budget's worth and that one folder's.
+    fn stop(&mut self) {
+        self.stopped = true;
+        self.truncated = true;
     }
 
     /// Whether the budget has a step left, `steps` of which are then taken.
@@ -1116,7 +1134,7 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
             base.clone()
         });
     }
-    if !walk.admit(&base) {
+    if !walk.may_list() || !walk.admit(&base) {
         return out;
     }
     let mut level = vec![(base, start)];
@@ -1130,8 +1148,9 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
         let mut next = Vec::new();
         for (relative, states) in level {
             // A folder is listed and its names copied only while the
-            // load has a step left for them.
-            if !walk.has_step() {
+            // load has a step left for them and no walk has stopped at a
+            // charge the budget refused.
+            if !walk.may_list() {
                 return out;
             }
             #[cfg(test)]
@@ -1143,6 +1162,7 @@ fn expand_in<L: FnMut(&str) -> Vec<String>>(
                 let Some(advanced) =
                     glob_step(&glob, &states, &name, true, &mut |steps| walk.charge(steps))
                 else {
+                    walk.stop();
                     return out;
                 };
                 if advanced.is_empty() {
