@@ -196,8 +196,8 @@ impl WorkspacePackages {
 pub fn load_workspace_packages(project_root: &str) -> Option<WorkspacePackages> {
     let patterns = read_workspace_globs(project_root);
     let mut walk = GlobWalk::new(|relative: &str| list_folder(project_root, relative));
-    let mut by_name = members_of_globs(&mut walk, &patterns, |dir| {
-        within_root(project_root, dir).and_then(|dir_abs| read_package_name(&dir_abs))
+    let mut by_name = members_of_globs(&mut walk, &patterns, |dir, charge| {
+        within_root(project_root, dir).and_then(|dir_abs| read_package_name(&dir_abs, charge))
     });
     if walk.truncated {
         note_truncated();
@@ -265,11 +265,14 @@ fn distinct_entries(patterns: &[String]) -> Vec<Entry> {
 /// `!**/example`) matches is no member, wherever the glob is listed; a
 /// negation reads nothing, and its matching and its expressions take their
 /// steps of `walk`'s budget ([`glob_matches`]), so a folder the budget leaves
-/// a negated glob unmatched against is no member either.
+/// a negated glob unmatched against is no member either. Probing a folder's
+/// manifest takes [`MANIFEST_PROBE_STEPS`] first, and `name_of` reads it
+/// through the charge it is handed ([`read_member_manifest`]), so a folder
+/// whose probe or read the budget refuses is no member.
 fn members_of_globs<L: FnMut(&str) -> Vec<String>>(
     walk: &mut GlobWalk<L>,
     patterns: &[String],
-    mut name_of: impl FnMut(&str) -> Option<String>,
+    mut name_of: impl FnMut(&str, &mut dyn FnMut(usize) -> bool) -> Option<String>,
 ) -> BTreeMap<String, String> {
     let entries = distinct_entries(patterns);
     let excluded: Vec<Vec<GlobSegment>> = entries
@@ -282,7 +285,7 @@ fn members_of_globs<L: FnMut(&str) -> Vec<String>>(
     let mut by_name: BTreeMap<String, String> = BTreeMap::new();
     // Each folder's package name, once a load: a negated glob leaves it
     // out (and one the budget leaves unmatched against it), or its
-    // manifest names it.
+    // manifest names it, unless the budget refuses the probe or a piece.
     let mut decided: HashMap<String, Option<String>> = HashMap::new();
     for entry in &entries {
         let Entry::Glob(normalized) = entry else {
@@ -297,8 +300,10 @@ fn members_of_globs<L: FnMut(&str) -> Vec<String>>(
                         .any(|glob| glob_matches(glob, &dir, walk) != Some(false))
                     {
                         None
+                    } else if walk.charge(MANIFEST_PROBE_STEPS) {
+                        name_of(&dir, &mut |steps| walk.charge(steps))
                     } else {
-                        name_of(&dir)
+                        None
                     };
                     decided.insert(dir.clone(), name.clone());
                     name
@@ -669,6 +674,19 @@ const GLOB_COMPILE_BYTES: usize = 32;
 /// the worst rate measured, matching about this many costs a step, so a
 /// match takes [`match_steps`].
 const GLOB_MATCH_PAIRS: usize = 32;
+/// The steps probing a member folder's manifest takes (KEEP-RUST), its
+/// first [`MANIFEST_PIECE`] bytes read and parsed included: at the rate
+/// measured, a probe of a small manifest costs about this many, so a load
+/// probes at most about 10,500 manifests.
+const MANIFEST_PROBE_STEPS: usize = 18;
+/// The bytes of a member manifest one piece holds: a probe reads the first
+/// for [`MANIFEST_PROBE_STEPS`].
+const MANIFEST_PIECE: usize = 4_096;
+/// The steps each piece of a member manifest past its first takes as it is
+/// read (KEEP-RUST): at the worst rate measured, reading and parsing a
+/// piece of JSON costs about this many, so one load reads at most about
+/// 3.6 MiB of member manifests past their first pieces.
+const MANIFEST_PIECE_STEPS: usize = 220;
 
 /// Whether a wildcard skips the folder `name` while a glob walks: a dot
 /// folder or one of [`GLOB_SKIP_DIRS`].
@@ -1149,23 +1167,60 @@ fn expand_workspace_glob(project_root: &str, pattern: &str) -> Vec<String> {
 }
 
 /// Read the `name` field from a member directory's package.json
-/// (`readPackageName`, `workspace-packages.ts:173-180`).
-fn read_package_name(dir_abs: &Path) -> Option<String> {
+/// (`readPackageName`, `workspace-packages.ts:173-180`), each piece past
+/// its first taking its steps through `charge` ([`read_member_manifest`]).
+fn read_package_name(dir_abs: &Path, charge: &mut dyn FnMut(usize) -> bool) -> Option<String> {
     #[cfg(test)]
     tests::note_manifest_read();
-    note_read(WorkspaceInput::File(dir_abs.join("package.json")));
-    let text = codegraph_core::source_file::read_regular_to_string(
-        &dir_abs.join("package.json"),
-        codegraph_core::source_file::CONFIG_READ_LIMIT,
-    )
-    .ok()?;
-    #[cfg(test)]
-    tests::note_manifest_pieces(text.len().saturating_sub(4_096).div_ceil(4_096));
+    let path = dir_abs.join("package.json");
+    note_read(WorkspaceInput::File(path.clone()));
+    let text = read_member_manifest(&path, charge)?;
     let pkg: Value = serde_json::from_str(&text).ok()?;
     pkg.get("name")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// The text of the member manifest at `path`, read as
+/// [`codegraph_core::source_file::read_regular_to_string`] reads it under
+/// [`codegraph_core::source_file::CONFIG_READ_LIMIT`], a piece at a time:
+/// the first [`MANIFEST_PIECE`] bytes come with the probe, and each further
+/// piece takes [`MANIFEST_PIECE_STEPS`] through `charge` as it is read,
+/// before the next is read or the text parsed. `None` for no regular file,
+/// one past the limit or not UTF-8, and once `charge` refuses a piece.
+fn read_member_manifest(path: &Path, charge: &mut dyn FnMut(usize) -> bool) -> Option<String> {
+    use std::io::Read as _;
+    let limit = codegraph_core::source_file::CONFIG_READ_LIMIT;
+    let (file, metadata) = codegraph_core::source_file::open_regular_file(path).ok()?;
+    if metadata.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    let mut file = file.take(limit + 1);
+    loop {
+        let read = (&mut file)
+            .take(MANIFEST_PIECE as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if read == 0 {
+            break;
+        }
+        if bytes.len() > MANIFEST_PIECE {
+            #[cfg(test)]
+            tests::note_manifest_pieces(1);
+            if !charge(MANIFEST_PIECE_STEPS) {
+                return None;
+            }
+        }
+        if read < MANIFEST_PIECE {
+            break;
+        }
+    }
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]
@@ -1383,13 +1438,13 @@ mod tests {
         let root = temp_dir("readname");
         write_pkg(&root.join("p"), "mypkg");
         assert_eq!(
-            read_package_name(&root.join("p")),
+            read_package_name(&root.join("p"), &mut |_| true),
             Some("mypkg".to_string())
         );
         std::fs::write(root.join("p").join("package.json"), r#"{ "name": "" }"#).unwrap();
-        assert!(read_package_name(&root.join("p")).is_none());
+        assert!(read_package_name(&root.join("p"), &mut |_| true).is_none());
         std::fs::write(root.join("p").join("package.json"), r#"{ }"#).unwrap();
-        assert!(read_package_name(&root.join("p")).is_none());
+        assert!(read_package_name(&root.join("p"), &mut |_| true).is_none());
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -2413,7 +2468,7 @@ mod tests {
                 }
                 names
             });
-            let members = members_of_globs(&mut walk, &patterns, |dir| {
+            let members = members_of_globs(&mut walk, &patterns, |dir, _| {
                 declared.get(dir).map(|name| name.to_string())
             });
             assert_eq!(
@@ -2757,7 +2812,7 @@ mod tests {
         let patterns = ["a/**".to_string(), "b/*".to_string()];
         for reversed in [false, true] {
             let mut walk = GlobWalk::new(tree_lister(&tree, reversed));
-            let members = members_of_globs(&mut walk, &patterns, |dir| {
+            let members = members_of_globs(&mut walk, &patterns, |dir, _| {
                 (dir == "b/x").then(|| "@acme/bx".to_string())
             });
             assert_eq!(
@@ -2776,7 +2831,7 @@ mod tests {
     fn a_walk_that_finds_its_last_levels_members_stops_at_no_budget() {
         let tree = level_nine_tree(10);
         let mut walk = GlobWalk::new(tree_lister(&tree, false));
-        let members = members_of_globs(&mut walk, &["a/**".to_string()], |dir| {
+        let members = members_of_globs(&mut walk, &["a/**".to_string()], |dir, _| {
             dir.rsplit('/')
                 .next()
                 .filter(|name| name.starts_with('n'))
@@ -2855,7 +2910,7 @@ mod tests {
         let mut loads = Vec::new();
         for reversed in [false, true] {
             let mut walk = GlobWalk::new(tree_lister(&tree, reversed));
-            let members = members_of_globs(&mut walk, &patterns, |dir| {
+            let members = members_of_globs(&mut walk, &patterns, |dir, _| {
                 if dir == ".extra/x" {
                     return Some("@acme/extra".to_string());
                 }
@@ -2892,7 +2947,7 @@ mod tests {
             .map(|reversed| {
                 COMPILES.with(|count| count.set(0));
                 let mut walk = GlobWalk::new(tree_lister(tree, reversed));
-                let members = members_of_globs(&mut walk, patterns, &name_of);
+                let members = members_of_globs(&mut walk, patterns, |dir, _| name_of(dir));
                 (members, walk.truncated, COMPILES.with(Cell::get))
             })
             .collect()
@@ -3019,7 +3074,7 @@ mod tests {
                 COPIED.with(|count| count.set(0));
                 let reads = Cell::new(0);
                 let mut walk = GlobWalk::new(tree_lister(tree, reversed));
-                let members = members_of_globs(&mut walk, patterns, |dir| {
+                let members = members_of_globs(&mut walk, patterns, |dir, _| {
                     reads.set(reads.get() + 1);
                     name_of(dir)
                 });
@@ -3115,7 +3170,7 @@ mod tests {
         let load = |pattern: String| {
             CLOSURE.with(|count| count.set(0));
             let mut walk = GlobWalk::new(tree_lister(&tree, false));
-            let members = members_of_globs(&mut walk, &[pattern], |dir| Some(dir.to_string()));
+            let members = members_of_globs(&mut walk, &[pattern], |dir, _| Some(dir.to_string()));
             (members, walk.steps, CLOSURE.with(Cell::get))
         };
         let (one_members, one_steps, one) = load("**/x".to_string());
@@ -3346,7 +3401,7 @@ mod tests {
             .map(|reversed| {
                 PAIRS.with(|count| count.set(0));
                 let mut walk = GlobWalk::new(tree_lister(tree, reversed));
-                let members = members_of_globs(&mut walk, patterns, &name_of);
+                let members = members_of_globs(&mut walk, patterns, |dir, _| name_of(dir));
                 (members, walk.truncated, PAIRS.with(Cell::get))
             })
             .collect()
@@ -3466,7 +3521,7 @@ mod tests {
             .map(|reversed| {
                 COMPILED_BYTES.with(|count| count.set(0));
                 let mut walk = GlobWalk::new(tree_lister(tree, reversed));
-                let members = members_of_globs(&mut walk, patterns, &name_of);
+                let members = members_of_globs(&mut walk, patterns, |dir, _| name_of(dir));
                 (members, walk.truncated, COMPILED_BYTES.with(Cell::get))
             })
             .collect()
@@ -3561,8 +3616,8 @@ mod tests {
     fn disk_load(root: &Path, entry: &str) -> (BTreeMap<String, String>, usize) {
         let root = root.to_string_lossy().to_string();
         let mut walk = GlobWalk::new(|relative: &str| list_folder(&root, relative));
-        let members = members_of_globs(&mut walk, &[entry.to_string()], |dir| {
-            within_root(&root, dir).and_then(|dir_abs| read_package_name(&dir_abs))
+        let members = members_of_globs(&mut walk, &[entry.to_string()], |dir, charge| {
+            within_root(&root, dir).and_then(|dir_abs| read_package_name(&dir_abs, charge))
         });
         (members, walk.steps)
     }
