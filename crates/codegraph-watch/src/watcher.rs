@@ -9,7 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use notify::event::{AccessKind, AccessMode, CreateKind, EventKind, ModifyKind, RemoveKind};
+use notify::event::{
+    AccessKind, AccessMode, CreateKind, EventKind, MetadataKind, ModifyKind, RemoveKind,
+};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use codegraph_core::IndexPaths;
@@ -1953,10 +1955,13 @@ struct WatchEventBatch {
     /// backend reports it as `Create(Other)` tagged `mount`. The files it
     /// brings come without an event each.
     mount: bool,
-    /// The event changed its paths' metadata: permissions, owner, times or
-    /// extended attributes (notify's `Modify(Metadata)`). For a directory it
-    /// may let the index read the files in it, or stop it, and names none of
-    /// them.
+    /// The event may have changed its paths' mode or owner: notify's
+    /// `Modify(Metadata)` of kind `Any`, `Permissions` or `Ownership`. For a
+    /// directory it may let the index read the files in it, or stop it, and
+    /// names none of them. inotify reports every attribute change as `Any`,
+    /// a chmod, chown, utime or extended attribute write alike. The other
+    /// kinds change no one's access, such as the extended attributes and the
+    /// Finder information FSEvents reports apart.
     metadata: bool,
     /// The event only created its paths or changed them in place. A removal,
     /// a rename or a changed watched root may each take a link away or put
@@ -2005,7 +2010,12 @@ impl WatchEventBatch {
             rescan: false,
             unmount: false,
             mount: false,
-            metadata: matches!(kind, EventKind::Modify(ModifyKind::Metadata(_))),
+            metadata: matches!(
+                kind,
+                EventKind::Modify(ModifyKind::Metadata(
+                    MetadataKind::Any | MetadataKind::Permissions | MetadataKind::Ownership
+                ))
+            ),
             creates_or_modifies,
         }
     }
@@ -2448,7 +2458,7 @@ fn event_loop(ctx: EventLoopCtx) {
                         }
                         continue;
                     }
-                    // A watched directory whose permissions, owner or times
+                    // A watched directory whose mode or owner may have
                     // changed may let the index read the files in it, or stop
                     // it, and inotify and FSEvents name the directory alone: as
                     // for a removed directory, only the full scan finds what
