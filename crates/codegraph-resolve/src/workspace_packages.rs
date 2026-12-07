@@ -750,7 +750,7 @@ fn segment_regex(text: &str) -> Option<regex::Regex> {
         }
     }
     #[cfg(test)]
-    tests::note_compile();
+    tests::note_compile(text.len());
     let characters: Vec<char> = text.chars().collect();
     let mut source = String::from("^");
     let mut at = 0;
@@ -1164,8 +1164,8 @@ mod tests {
         /// Folder listings, manifest reads, recorded inputs, compiled
         /// expressions, the places of a glob matched against a name, the
         /// `**` a closure stepped over, the names a walk copied out of its
-        /// listings, the ohpm manifests read and the byte pairs wildcard
-        /// matches took on this thread.
+        /// listings, the ohpm manifests read, the byte pairs wildcard
+        /// matches took and the bytes of segment compiled on this thread.
         static LISTINGS: Cell<usize> = const { Cell::new(0) };
         static MANIFESTS: Cell<usize> = const { Cell::new(0) };
         static RECORDED: Cell<usize> = const { Cell::new(0) };
@@ -1175,6 +1175,7 @@ mod tests {
         static COPIED: Cell<usize> = const { Cell::new(0) };
         static OHPM_READS: Cell<usize> = const { Cell::new(0) };
         static PAIRS: Cell<usize> = const { Cell::new(0) };
+        static COMPILED_BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The loader lists a folder.
@@ -1192,9 +1193,11 @@ mod tests {
         RECORDED.with(|count| count.set(count.get() + 1));
     }
 
-    /// The loader compiles a wildcard segment's expression.
-    pub(super) fn note_compile() {
+    /// The loader compiles the expression of a wildcard segment of `bytes`
+    /// bytes.
+    pub(super) fn note_compile(bytes: usize) {
         COMPILES.with(|count| count.set(count.get() + 1));
+        COMPILED_BYTES.with(|count| count.set(count.get() + bytes));
     }
 
     /// The loader matches `places` places a glob may be at against a name.
@@ -3421,6 +3424,102 @@ mod tests {
                 "{pairs} byte pairs matched for 5,000 alternatives over 1,000 folders"
             );
         }
+        assert!(loads[0].1, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// One load's members, whether it said it stopped, and the bytes of the
+    /// wildcard segments whose expressions it compiled.
+    type CompiledBytesLoad = (BTreeMap<String, String>, bool, usize);
+
+    /// The [`CompiledBytesLoad`] of `patterns` over `tree`, with each
+    /// folder's names as given, then reversed.
+    fn compiled_bytes_loads(
+        tree: &BTreeMap<String, Vec<String>>,
+        patterns: &[String],
+        name_of: impl Fn(&str) -> Option<String>,
+    ) -> Vec<CompiledBytesLoad> {
+        [false, true]
+            .into_iter()
+            .map(|reversed| {
+                COMPILED_BYTES.with(|count| count.set(0));
+                let mut walk = GlobWalk::new(tree_lister(tree, reversed));
+                let members = members_of_globs(&mut walk, patterns, &name_of);
+                (members, walk.truncated, COMPILED_BYTES.with(Cell::get))
+            })
+            .collect()
+    }
+
+    /// Compiling a wildcard segment takes 500 steps for each 32 of its
+    /// bytes: a segment of 32 bytes takes 500, one of 33 bytes 1,000, beside
+    /// the step of the one name each glob matches and, for the 33 bytes, the
+    /// second step of that match.
+    #[test]
+    fn a_compile_takes_500_steps_for_each_32_bytes_of_its_segment() {
+        let tree = BTreeMap::from([(String::new(), vec!["a".to_string()])]);
+        let walked = |pattern: String| {
+            let mut walk = GlobWalk::new(tree_lister(&tree, false));
+            (expand_in(&mut walk, &pattern), walk.steps)
+        };
+        let short = format!("{{a,{}}}", "z".repeat(28));
+        let long = format!("{{a,{}}}", "z".repeat(29));
+        assert_eq!((short.len(), long.len()), (32, 33));
+        assert_eq!(walked(short), (vec!["a".to_string()], 1 + 500));
+        assert_eq!(walked(long), (vec!["a".to_string()], 2 + 1_000));
+    }
+
+    /// A segment whose compile the budget cannot hold whole is never
+    /// compiled: one of 64 KiB would take 1,024,000 steps. Its walk stops
+    /// there and finds nothing, an entry after it still finds its member, as
+    /// the refused compile took no step, and the load says it stopped.
+    #[test]
+    fn a_segment_the_budget_cannot_compile_whole_is_never_compiled() {
+        let mut big = String::from("{*a0");
+        let mut index = 1;
+        while big.len() < 64 * 1024 - 16 {
+            big.push_str(&format!(",*a{index}"));
+            index += 1;
+        }
+        big.push('}');
+        let patterns = vec![big, "a".to_string()];
+        let loads = compiled_bytes_loads(&one_member_root(), &patterns, acme_a);
+        for (_, _, bytes) in &loads {
+            assert_eq!(*bytes, 0, "bytes of segment compiled");
+        }
+        assert_eq!(
+            loads[0].0,
+            BTreeMap::from([("@acme/a".to_string(), "a".to_string())])
+        );
+        assert!(loads[0].1, "the load says it stopped");
+        assert_eq!(loads[0], loads[1], "listings in name order and reversed");
+    }
+
+    /// The compiles of one load take steps for their bytes, so it compiles at
+    /// most the budget's worth of segment bytes, 32 for each 500 steps:
+    /// 400 distinct segments of 1 KiB, which at 500 steps a compile would
+    /// compile 317 times, compile at most 12,800 bytes. The load keeps the
+    /// member the first glob finds, says it stopped, and finds the same
+    /// whatever order the listings give.
+    #[test]
+    fn distinct_long_segments_compile_at_most_the_budgets_worth_of_bytes() {
+        let patterns: Vec<String> = (0..400)
+            .map(|index| {
+                let head = format!("{{z{index},a,");
+                format!("{head}{}}}", "q".repeat(1_024 - head.len() - 1))
+            })
+            .collect();
+        assert!(patterns.iter().all(|pattern| pattern.len() == 1_024));
+        let loads = compiled_bytes_loads(&one_member_root(), &patterns, acme_a);
+        for (_, _, bytes) in &loads {
+            assert!(
+                *bytes <= GLOB_STEP_BUDGET / 500 * 32,
+                "{bytes} bytes of segment compiled for 400 distinct segments of 1 KiB"
+            );
+        }
+        assert_eq!(
+            loads[0].0,
+            BTreeMap::from([("@acme/a".to_string(), "a".to_string())])
+        );
         assert!(loads[0].1, "the load says it stopped");
         assert_eq!(loads[0], loads[1], "listings in name order and reversed");
     }
