@@ -382,6 +382,33 @@ fn disable_for_a_stream_that_never_started(
     }
 }
 
+/// Whether the stream is down partway through one start or one relink. A
+/// watch whose stream still did not start after the retries stops it, but
+/// FSEvents builds its one stream again, with every registered path, the
+/// failed one's too, at each later watch that changes the paths: a later
+/// watch that succeeds started it again. Only a stream still stopped once
+/// every watch was asked for leaves the watcher without events.
+#[derive(Debug, Default)]
+struct StreamState {
+    stopped_by: Option<notify::Error>,
+}
+
+impl StreamState {
+    fn stopped(&mut self, err: notify::Error) {
+        self.stopped_by = Some(err);
+    }
+
+    fn started(&mut self) {
+        self.stopped_by = None;
+    }
+
+    /// The error of the watch that stopped the stream, if no later watch
+    /// started it again.
+    fn still_stopped(self) -> Option<notify::Error> {
+        self.stopped_by
+    }
+}
+
 // Each production target constructs exactly one variant; unit tests exercise both.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -897,7 +924,8 @@ fn reconcile_watch_dirs(
 /// whose stream did not start is asked again ([`StreamRetries`]), and an
 /// unwatch that left the stream stopped watches the root again. Returns the
 /// new supplemental watches and whether their cap truncated them, or `None`
-/// when a watch failure degraded or disabled the watcher.
+/// when a watch failure degraded the watcher or the stream was still stopped
+/// once the relink had asked for every watch ([`StreamState`]).
 #[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn relink(
     watcher: &SharedWatcher,
@@ -951,6 +979,7 @@ fn relink(
     };
     let (unwatch, watch) = relink_plan(&old_set, &new_set);
     let mut retries = StreamRetries::default();
+    let mut stream = StreamState::default();
     let mut stream_stopped = false;
     for dir in unwatch {
         let path = project_root.join(dir);
@@ -988,15 +1017,13 @@ fn relink(
             }
             watcher.watch(project_root, root_mode)
         });
-        if let Err(err) = rewatched {
-            if stream_failed_to_start(&err) {
-                disable_for_a_stream_that_never_started(&err, degraded, on_degraded);
-                return None;
-            }
-            match handle_watch_error(&err, degraded, on_degraded, on_sync_error) {
+        match rewatched {
+            Ok(()) => stream.started(),
+            Err(err) if stream_failed_to_start(&err) => stream.stopped(err),
+            Err(err) => match handle_watch_error(&err, degraded, on_degraded, on_sync_error) {
                 WatchErrorClass::Degrade => return None,
                 WatchErrorClass::Warn | WatchErrorClass::Other => {}
-            }
+            },
         }
     }
     for dir in watch {
@@ -1009,16 +1036,18 @@ fn relink(
             }
             watcher.watch(&path, mode)
         });
-        if let Err(err) = registered {
-            if stream_failed_to_start(&err) {
-                disable_for_a_stream_that_never_started(&err, degraded, on_degraded);
-                return None;
-            }
-            match handle_watch_error(&err, degraded, on_degraded, on_sync_error) {
+        match registered {
+            Ok(()) => stream.started(),
+            Err(err) if stream_failed_to_start(&err) => stream.stopped(err),
+            Err(err) => match handle_watch_error(&err, degraded, on_degraded, on_sync_error) {
                 WatchErrorClass::Degrade => return None,
                 WatchErrorClass::Warn | WatchErrorClass::Other => {}
-            }
+            },
         }
+    }
+    if let Some(err) = stream.still_stopped() {
+        disable_for_a_stream_that_never_started(&err, degraded, on_degraded);
+        return None;
     }
     Some((new_supplemental, truncated))
 }
@@ -1635,6 +1664,7 @@ impl ProjectWatcher {
             }
             let mut watch_err: Option<notify::Error> = None;
             let mut retries = StreamRetries::default();
+            let mut stream = StreamState::default();
             for (dir, mode) in &targets {
                 let registered = watch_retrying(&mut retries, || {
                     // A test may refuse a target in place of the backend.
@@ -1644,6 +1674,9 @@ impl ProjectWatcher {
                     }
                     watcher.watch(dir, *mode)
                 });
+                if registered.is_ok() {
+                    stream.started();
+                }
                 if let Err(err) = registered {
                     let is_root = dir == &project_root;
                     match classify_notify_error(&err) {
@@ -1670,13 +1703,9 @@ impl ProjectWatcher {
                         }
                         // A stream that still did not start after the retries
                         // leaves every path without events, whichever path it
-                        // was asked for.
+                        // was asked for, until a later watch starts it again.
                         WatchErrorClass::Other if stream_failed_to_start(&err) => {
-                            disable_for_a_stream_that_never_started(
-                                &err,
-                                &degraded,
-                                &options.on_degraded,
-                            );
+                            stream.stopped(err);
                         }
                         // A user-raisable watch limit below the root: inotify's watch
                         // count or the FSEvents stream-root budget. Warn and keep the
@@ -1693,6 +1722,9 @@ impl ProjectWatcher {
                         }
                     }
                 }
+            }
+            if let Some(err) = stream.still_stopped() {
+                disable_for_a_stream_that_never_started(&err, &degraded, &options.on_degraded);
             }
             if let (Some(err), Some(cb)) = (&watch_err, &options.on_sync_error) {
                 cb(format!("watch (partial) warning: {err}"));
