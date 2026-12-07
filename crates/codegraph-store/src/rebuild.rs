@@ -3089,4 +3089,40 @@ mod tests {
             "nothing is created in the folder the session checked"
         );
     }
+
+    /// The project folder was moved away after its paths were resolved, and
+    /// a new folder was made at its path. A full rebuild of every kind that
+    /// would create a new index there refuses before it creates anything, in
+    /// the new folder or the moved one. Runs on every platform.
+    #[test]
+    fn a_rebuild_creates_no_index_in_a_folder_made_where_the_resolved_one_was() {
+        for kind in [
+            RebuildKind::ExplicitInit,
+            RebuildKind::Reindex,
+            RebuildKind::AutoInit,
+        ] {
+            let parent = TempProject::new("rebuild-replaced-project");
+            let resolved = parent.0.join("app");
+            let moved = parent.0.join("app.orig");
+            std::fs::create_dir(&resolved).expect("create the project folder");
+            let paths = IndexPaths::resolve(&resolved, None).expect("resolve the project folder");
+            std::fs::rename(&resolved, &moved).expect("move the resolved project folder away");
+            std::fs::create_dir(&resolved).expect("make a new folder at its path");
+
+            let outcome = begin_full_rebuild(&paths, kind, deadline(), || false);
+
+            assert!(
+                std::fs::symlink_metadata(resolved.join(".codegraph")).is_err(),
+                "{kind:?}: nothing may be created in the folder made at the resolved path"
+            );
+            assert!(
+                std::fs::symlink_metadata(moved.join(".codegraph")).is_err(),
+                "{kind:?}: nothing may be created in the moved folder either"
+            );
+            assert!(
+                outcome.is_err(),
+                "{kind:?}: the rebuild of a replaced project folder must fail"
+            );
+        }
+    }
 }
