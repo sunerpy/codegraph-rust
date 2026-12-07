@@ -282,7 +282,10 @@ pub const GIT_POINTER_READ_LIMIT: u64 = 4 * 1024;
 /// checked out at a path whose last segments repeat what its gitdir names
 /// after a `modules` entry, such as a worktree `three` of the submodule
 /// `deps` (`.git/modules/deps/worktrees/three`) checked out at
-/// `deps/worktrees/three`, which is indexed. Nor are an embedded clone (a
+/// `deps/worktrees/three`, which is indexed. It does not reach a submodule
+/// in a project below its repository's root, which git names by its path
+/// from that root: one there whose path ends in `worktrees/<name>` can
+/// still read as a worktree and be skipped. Nor are an embedded clone (a
 /// `.git` directory) and a `.git` that is a link, unreadable, too large or
 /// without a `gitdir:` first line. The scan and the watcher ask this of
 /// every directory, where upstream asks it only of an untracked nested

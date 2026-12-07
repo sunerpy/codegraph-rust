@@ -1856,14 +1856,26 @@ first line is `gitdir: <path>`, the path ending at a worktree's own entry,
 `.git/modules/<module>/worktrees/`, with `/` or `\`, a drive prefix such as
 `C:/` and a trailing separator. Only the text is read, so a pointer into
 another repository's worktrees counts too. A submodule's checkout stays
-indexed, in a main checkout (`.git/modules/<module>`) and in a project that is
-itself a linked worktree (`.git/worktrees/<wt>/modules/<module>`), and so do an
+indexed, in a main checkout (`.git/modules/<path>`) and in a project that is
+itself a linked worktree (`.git/worktrees/<wt>/modules/<path>`): git names a
+submodule by its path, so a gitdir that ends at `modules/` and then the last
+one or more segments of the directory's own path, each compared whole, is read
+as the submodule checked out there, even at a path such as
+`deps/worktrees/three` that ends like a worktree's entry. A worktree checked
+out at a path whose last segments repeat its gitdir after `modules/` (the
+worktree `three` of the submodule `deps` checked out at
+`deps/worktrees/three`) is indexed for that reason. In a project that is a
+folder below its repository's root, git names a submodule by its path from the
+repository's root, which holds more than the directory's path in the project,
+so a submodule there whose path ends in `worktrees/<name>` is skipped in a
+linked worktree, and in a main checkout when the project folder sits directly
+below the repository's root and the submodule at `worktrees/<name>`. An
 embedded clone (a `.git` directory) and a directory whose `.git` is a link,
-larger, unreadable, or without such a first line. In a main checkout, a
-worktree of a nested submodule or of a submodule whose name holds a `/` is
-indexed too, as upstream's pattern reads it. A folder moves out of or into the
-index when only its `.git` comes, goes or changes: the watcher watches a
-skipped worktree's folder itself, not below it, for its `.git`, and hands a
+larger, unreadable, or without such a first line stay indexed too. In a main
+checkout, a worktree of a nested submodule or of a submodule whose name holds a
+`/` is indexed too, as upstream's pattern reads it. A folder moves out of or
+into the index when only its `.git` comes, goes or changes: the watcher watches
+a skipped worktree's folder itself, not below it, for its `.git`, and hands a
 changed `.git` to the next sync, which keeps or drops the folder's files as
 indexing would, and watches the folder again once it is back.
 The root `.gitignore` prunes the index
