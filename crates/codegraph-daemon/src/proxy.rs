@@ -2907,7 +2907,7 @@ mod tests {
     #[test]
     fn an_error_after_the_session_began_forwarding_is_not_a_failed_attach() {
         use crate::transport::{Rendezvous, bind};
-        use interprocess::local_socket::traits::Listener as _;
+        use interprocess::local_socket::traits::{Listener as _, Stream as _};
         use std::io::Write as _;
 
         let dir = std::env::temp_dir().join(format!(
@@ -2928,6 +2928,13 @@ mod tests {
             while Instant::now() < deadline {
                 match listener.accept() {
                     Ok(mut stream) => {
+                        // On macOS an accepted socket inherits the listener's
+                        // O_NONBLOCK, so the read below would end at once with
+                        // WouldBlock and close the connection before the proxy's
+                        // client hello. Read it blocking, as on Linux.
+                        stream
+                            .set_nonblocking(false)
+                            .expect("a blocking accepted stream");
                         let hello = json!({
                             "codegraph": env!("CARGO_PKG_VERSION"),
                             "protocol": EXPECTED_PROTOCOL,
