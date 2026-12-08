@@ -1440,6 +1440,14 @@ fn a_live_daemon_refuses_at_once_while_an_exclusive_connection_holds() {
 
 /// A daemon whose project folder is deleted exits once the project has stayed
 /// gone for the grace period (one second here), long before its idle timeout.
+///
+/// The project goes away in one rename, and the moved folder is deleted only
+/// once the daemon has exited. On every lifecycle tick the daemon writes its
+/// record back at the project path when it is missing, and a recursive delete
+/// empties `.codegraph/` before it removes the folder itself: a record written
+/// in between fails that last step with `DirectoryNotEmpty`. A rename cannot
+/// fail that way, and after it those writes find no folder. The daemon judges
+/// the project by its path, so it sees the same as after a delete.
 /// Unix only: on Windows the daemon's open files keep the folder from going.
 #[cfg(unix)]
 #[test]
@@ -1447,12 +1455,14 @@ fn a_daemon_leaves_once_its_project_is_gone() {
     let dir = TestDir::new("gone");
     let project = indexed_project(&dir);
     let mut daemon = Daemon::start(&project, dir.path(), "daemon", &[(GONE_GRACE_ENV, "1000")]);
-    fs::remove_dir_all(&project).unwrap();
+    let gone = dir.path().join("project-gone");
+    fs::rename(&project, &gone).unwrap();
     assert!(
         daemon.exits_within(Duration::from_secs(5)),
-        "the daemon still runs 5 s after its project was deleted (grace 1 s); its log:\n{}",
+        "the daemon still runs 5 s after its project went away (grace 1 s); its log:\n{}",
         daemon.log()
     );
+    fs::remove_dir_all(&gone).unwrap();
 }
 
 /// A project that comes back within the grace period, as a network share that
