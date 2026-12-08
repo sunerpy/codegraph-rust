@@ -1233,16 +1233,22 @@ pipes to close does not see them close until the build ends.
 The session also hands the build the identity of the folder it checked. The
 build checks by file identity that the folder is the one the session checked,
 the same physical directory: before it scans the folder, again just before it
-takes the index lock, when it opens the folder to create the index directory,
-and once more while it holds the lock. When it is not, as when the folder was
-replaced by a link to another folder after the session checked it, the build
-writes no database and no index state and ends as a failed build
-(`exit status 1`). Refused before it creates the index directory, it creates
-nothing. Refused while it holds the lock, a new index directory it created,
-with its lock and `.gitignore`, stays in the folder the session checked. When
-an index directory with no lock and no index state already existed where the
-path led, the build takes it over and adds the lock there without this check,
-and that lock may stay in the other folder after the refusal.
+takes the index lock, when it opens the folder to create the index directory or
+to add the lock to an index directory that has none, and once more while it
+holds the lock. When it is not, as when the folder was replaced by a link to
+another folder after the session checked it, the build writes no database and
+no index state and ends as a failed build (`exit status 1`). Refused before it
+creates the index directory or the lock, it creates nothing. Refused while it
+holds the lock, what it created stays in the folder the session checked: a new
+index directory with its lock and `.gitignore`, or the lock it added to an
+index directory that had no lock and no index state. Taking the lock of an
+index directory that already has one still goes by path. If the project folder,
+or a folder above it, is replaced after the project was resolved and before the
+lock is taken, and the folder the path then leads to already holds a locked
+index, automatic initialization refuses before it writes anything. An explicit
+`init` rebuilds that index, replacing what was there. `index` and `sync` refuse
+it when its index state names that other folder, and work on it only when it
+holds a lock and no index state.
 
 The `initialize` instructions and `tools/list` are the same with the switch on
 or off. The call that starts a build waits for it for up to

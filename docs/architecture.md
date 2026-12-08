@@ -286,7 +286,11 @@ open folder from the handle (`project_identity_of_open_directory` in
 compares it with the identity the paths were resolved with. A folder replaced
 since the paths were resolved, or one a replaced folder above it leads to, is
 refused with `IndexLeaseError::ProjectReplaced`, and nothing is created in it,
-for `init`, `index` and automatic initialization alike. [`cli.md`](cli.md#files-codegraph-writes-in-the-index-directory) lists
+for `init`, `index` and automatic initialization alike. The lock of an index
+directory that exists with no lock and no index state, such as one holding only
+`config.toml`, is added by `IndexLease::create_exclusive_in_existing_root` after
+the same check, relative to the index directory it opens without following a
+link from the opened project folder. [`cli.md`](cli.md#files-codegraph-writes-in-the-index-directory) lists
 what each case looks like to a user.
 
 ### Resolution
@@ -812,10 +816,11 @@ rebuild (`begin_auto_init_rebuild` in `codegraph-store`) resolves the folder
 again and compares once more just before it takes the outer exclusive lease and
 as soon as it holds it; a mismatch ends it with
 `RebuildError::NotTheCheckedProject` and exit status 1 before any database or
-state is written. In between, the lease of a missing namespace compares the
-folder it opened before it creates the index directory, and the rebuild maps
-its `IndexLeaseError::ProjectReplaced` to the same error, so a refusal before
-the lease is held creates nothing. The `init` builds as `RebuildKind::AutoInit`:
+state is written. In between, the lease of a missing namespace, or of an index
+directory with no lock and no state, compares the folder it opened before it
+creates the index directory or the lock, and the rebuild maps its
+`IndexLeaseError::ProjectReplaced` to the same error, so a refusal before the
+lease is held creates nothing. The `init` builds as `RebuildKind::AutoInit`:
 under the outer exclusive lease it accepts only a missing namespace, returns
 `RebuildError::AlreadyCurrent` without changing a byte when another process
 published the index first, and refuses every other state before it writes. The
