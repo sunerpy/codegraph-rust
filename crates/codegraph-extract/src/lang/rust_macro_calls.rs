@@ -140,7 +140,7 @@ pub(crate) fn rust_macro_arg_refs<'tree>(
 fn group_tokens(group: Node<'_>) -> Vec<Node<'_>> {
     let count = group.child_count();
     (1..count.saturating_sub(1))
-        .filter_map(|index| group.child(index as u32))
+        .filter_map(|index| group.child(index))
         .collect()
 }
 
