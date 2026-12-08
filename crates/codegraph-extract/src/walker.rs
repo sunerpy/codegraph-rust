@@ -6968,6 +6968,13 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             func
         });
+        // #2720 — a Rust turbofish call (`s.get::<u32>()`, `helper::<u8>()`)
+        // calls the function the turbofish wraps.
+        let func = if self.spec.language() == Language::Rust {
+            func.map(crate::lang::rust_turbofish_callee)
+        } else {
+            func
+        };
         // Such a call is written where that tail starts.
         let position = if self.spec.language() == Language::Dart {
             crate::lang::dart_misparsed_call_start(node).unwrap_or(node)
@@ -7065,14 +7072,29 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                         } else if receiver.kind() == "call_expression"
                             && matches!(self.spec.language(), Language::Rust | Language::Go)
                         {
-                            let inner = child_by_field(receiver, "function")
+                            let rust = self.spec.language() == Language::Rust;
+                            // #2720 — the inner call's turbofish is no part of
+                            // its name either (`Pool::<u8>::create::<u16>()`).
+                            let inner_fn = child_by_field(receiver, "function").map(|inner| {
+                                if rust {
+                                    crate::lang::rust_turbofish_callee(inner)
+                                } else {
+                                    inner
+                                }
+                            });
+                            let inner = inner_fn
                                 .map(|inner| {
-                                    node_text(inner, self.source).replace(char::is_whitespace, "")
+                                    let text = node_text(inner, self.source)
+                                        .replace(char::is_whitespace, "");
+                                    if rust {
+                                        crate::lang::strip_rust_turbofish(&text)
+                                    } else {
+                                        text
+                                    }
                                 })
                                 .unwrap_or_default();
-                            let reencode = if self.spec.language() == Language::Rust {
-                                child_by_field(receiver, "function")
-                                    .is_some_and(|inner| inner.kind() == "scoped_identifier")
+                            let reencode = if rust {
+                                inner_fn.is_some_and(|inner| inner.kind() == "scoped_identifier")
                             } else {
                                 child_by_field(receiver, "function")
                                     .is_some_and(|inner| inner.kind() == "identifier")
@@ -7237,6 +7259,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 }
             } else if matches!(func.kind(), "scoped_identifier" | "scoped_call_expression") {
                 callee_name = node_text(func, self.source);
+                // #2720 — a path's turbofish is no part of the name either
+                // (`Pool::<u8>::new` calls `Pool::new`).
+                if self.spec.language() == Language::Rust {
+                    callee_name = crate::lang::strip_rust_turbofish(&callee_name);
+                }
             } else {
                 callee_name = node_text(func, self.source);
             }

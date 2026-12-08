@@ -27,3 +27,22 @@ pub fn rust_call_appears_in_a_macros_arguments() -> Case {
         .no_edge_before("function run", "calls", "function label")
         .edge_after("function run", "calls", "function label @src/util.rs")
 }
+
+/// Upstream #2720: a turbofish call a sync writes reaches the function it
+/// wraps, as a fresh index links it.
+pub fn rust_turbofish_call_appears() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod util;\nmod run;\n")
+        .file("src/util.rs", "pub fn parse<T>() -> u8 {\n    1\n}\n")
+        .file(
+            "src/run.rs",
+            "use crate::util::parse;\n\npub fn run() -> u8 {\n    0\n}\n",
+        )
+        .write(
+            "src/run.rs",
+            "use crate::util::parse;\n\npub fn run() -> u8 {\n    parse::<u16>()\n}\n",
+        )
+        .no_edge_before("function run", "calls", "function parse")
+        .edge_after("function run", "calls", "function parse @src/util.rs")
+}

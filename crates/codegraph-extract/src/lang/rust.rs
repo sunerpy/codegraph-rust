@@ -27,6 +27,57 @@ pub(crate) fn rust_impl_type_name(type_node: Option<Node<'_>>, source: &str) -> 
     }
 }
 
+/// The function a Rust turbofish call wraps (upstream #2720): the
+/// `function` of a `generic_function` callee (`s.get::<u32>`,
+/// `helper::<u8>`, `Pool::<u8>::create::<u16>`), whose type arguments are no
+/// part of the name it calls. Any other callee is returned as it is.
+pub(crate) fn rust_turbofish_callee(func: Node<'_>) -> Node<'_> {
+    if func.kind() == "generic_function" {
+        child_by_field(func, "function").unwrap_or(func)
+    } else {
+        func
+    }
+}
+
+/// A Rust callee path without its turbofish type arguments (upstream #2720
+/// `stripRustTurbofish`): `Vec::<u8>::new` calls `Vec::new`,
+/// `Store::with_capacity::<u8>` calls `Store::with_capacity`. The arguments'
+/// brackets nest (`::<Vec<u8>>`), and the `>` of a `->` closes none
+/// (`::<fn() -> u8>`).
+pub(crate) fn strip_rust_turbofish(text: &str) -> String {
+    if !text.contains("::<") {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        if text[at..].starts_with("::<") {
+            let mut depth = 0usize;
+            let mut end = at + 2;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'<' => depth += 1,
+                    b'>' if bytes[end - 1] != b'-' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                end += 1;
+            }
+            at = end + 1;
+            continue;
+        }
+        let ch = text[at..].chars().next().expect("a char boundary");
+        out.push(ch);
+        at += ch.len_utf8();
+    }
+    out
+}
+
 impl LanguageSpec for RustSpec {
     fn language(&self) -> Language {
         Language::Rust
@@ -240,6 +291,50 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn a_turbofish_is_no_part_of_a_callee_path() {
+        for (written, called) in [
+            ("Vec::<u8>::new", "Vec::new"),
+            ("Store::with_capacity::<u8>", "Store::with_capacity"),
+            (
+                "TfPool::<Vec<u8>>::with_capacity::<u8>",
+                "TfPool::with_capacity",
+            ),
+            ("tf_run::<fn() -> u8>", "tf_run"),
+            ("a::b::<HashMap<K, Vec<V>>>::c", "a::b::c"),
+            ("plain::path", "plain::path"),
+            ("é::<u8>::ü", "é::ü"),
+        ] {
+            assert_eq!(strip_rust_turbofish(written), called, "{written}");
+        }
+    }
+
+    #[test]
+    fn a_turbofish_callee_is_the_function_it_wraps() {
+        let src = "fn f() { s.get::<u32>(); helper::<u8>(); plain(); }\n";
+        let tree = parse(src);
+        let mut calls = Vec::new();
+        fn walk<'t>(node: Node<'t>, out: &mut Vec<Node<'t>>) {
+            if node.kind() == "call_expression" {
+                out.push(node);
+            }
+            for index in 0..node.named_child_count() {
+                if let Some(child) = node.named_child(index as u32) {
+                    walk(child, out);
+                }
+            }
+        }
+        walk(tree.root_node(), &mut calls);
+        let names: Vec<String> = calls
+            .iter()
+            .map(|call| {
+                let func = child_by_field(*call, "function").unwrap();
+                node_text(rust_turbofish_callee(func), src)
+            })
+            .collect();
+        assert_eq!(names, ["s.get", "helper", "plain"]);
     }
 
     #[test]
