@@ -1114,37 +1114,43 @@ to match.
   the name in the call's language, and none among several. From there it
   climbs each class's own `extends` edge, and a class whose `extends`
   resolves to nothing ends the walk. A value imported from another module
-  or awaited from a function walks nothing (next entry). colby falls back
-  to `esClassSupertypes`, which unions the supertypes of every class of the
-  name at every level: a value of an imported `Widget` reached another
-  module's `Widget` base, the first by name, a `Widget` imported as another
-  module's function or declared as the file's own reached the project class
-  `Widget`'s base, a class two levels up was any class of its base's name,
-  and a known class whose bases lack the method gave way to a namesake's. A
-  `Widget` imported from a package walks nothing in colby either
-  (`tsOutsideTypeDeclaration`). Only a JavaScript or JSX walk climbs this
-  way; a TypeScript, TSX, Vue, Svelte or Astro walk of a type the call's
-  own file writes keeps colby's union (`name_matcher.rs`).
-- **An imported or awaited TS/JS value walks no supertype (#2641, #2644,
-  #2726).** A typed call in JavaScript, TypeScript, their JSX forms or a
-  Vue, Svelte or Astro script whose type lacks the method walks the type's
-  supertypes only for a type the call's own file writes. A value imported
-  from another module (`w.render()` on the `new Widget()` of `./m`) climbs
-  nothing, even when that module imports the class back from the call's
-  own file, and when its class lacks the method the call keeps its import
-  edge, where colby walks from the class that module's import names (the
-  declaring file #2641 and #2644 pass to `esInheritedMethod`). A value
-  awaited from a function (`const w = await make()`,
-  `make(): Promise<Widget>`) takes only a method its class declares, where
-  colby walks from the class the return annotation names. Which class each has
-  depends on the value's module or the awaited function's: their imports,
-  a barrel they import through, a file that appears and answers their
-  import, a `lib.ts` that comes ahead of `lib/index.ts`, a function
-  `Widget` added beside the value. The call's file points to none of them,
-  so an incremental sync that edits only those files could not be kept
-  equal to a fresh index. A method the class declares itself is still
-  reached, through the class that module names. The walk stays off until a
-  sync can follow those import answers (`name_matcher.rs`).
+  or awaited from another module's function walks nothing (next entry).
+  colby falls back to `esClassSupertypes`, which unions the supertypes of
+  every class of the name at every level: a value of an imported `Widget`
+  reached another module's `Widget` base, the first by name, a `Widget`
+  imported as another module's function or declared as the file's own
+  reached the project class `Widget`'s base, a class two levels up was any
+  class of its base's name, and a known class whose bases lack the method
+  gave way to a namesake's. A `Widget` imported from a package walks
+  nothing in colby either (`tsOutsideTypeDeclaration`). Only a JavaScript
+  or JSX walk climbs this way; a TypeScript, TSX, Vue, Svelte or Astro walk
+  of a type the call's own file writes keeps colby's union
+  (`name_matcher.rs`).
+- **An imported TS/JS value, or one awaited from another module's
+  function, walks no supertype (#2641, #2644, #2726).** A typed call in
+  JavaScript, TypeScript, their JSX forms or a Vue, Svelte or Astro script
+  whose type lacks the method walks the type's supertypes only for a type
+  the call's own file writes. A value imported from another module
+  (`w.render()` on the `new Widget()` of `./m`) climbs nothing, even when
+  that module imports the class back from the call's own file, and when its
+  class lacks the method the call keeps its import edge, where colby walks
+  from the class that module's import names (the declaring file #2641 and
+  #2644 pass to `esInheritedMethod`). A value awaited from a function
+  another module declares (`const w = await make()`,
+  `make(): Promise<Widget>` imported from `./factory`) takes only a method
+  its class declares, even when the annotation names the call file's own
+  class imported back, where colby walks from the class the return
+  annotation names. Which class each has depends on the value's module or
+  the awaited function's: their imports, a barrel they import through, a
+  file that appears and answers their import, a `lib.ts` that comes ahead
+  of `lib/index.ts`, a function `Widget` added beside the value. The call's
+  file points to none of them, so an incremental sync that edits only those
+  files could not be kept equal to a fresh index. A value awaited from a
+  function the call's own file declares walks as a typed local of that file
+  does: the file's annotation and imports name its class. A method the
+  class declares itself is still reached, through the class that module
+  names. The walk stays off until a sync can follow those import answers
+  (`name_matcher.rs`).
 
 ### Synthesis
 
