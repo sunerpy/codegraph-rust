@@ -7294,6 +7294,20 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
     }
 
+    /// The calls and variant paths in the arguments of a Rust expression
+    /// macro (upstream #3384 `extractRustMacroCalls`), read from its token
+    /// tree as the call extractor names them
+    /// ([`crate::lang::rust_macro_arg_refs`]), each where its expression
+    /// starts.
+    fn extract_rust_macro_arg_refs(&mut self, node: SyntaxNode<'tree>) {
+        let Some(caller_id) = self.node_stack.last().cloned() else {
+            return;
+        };
+        for reference in crate::lang::rust_macro_arg_refs(node, self.source) {
+            self.push_ref(&caller_id, &reference.name, reference.kind, reference.at);
+        }
+    }
+
     /// The C++ local function-pointer bindings `node` makes (#1172): each
     /// `init_declarator` of a `declaration` that declares an identifier,
     /// and an `assignment_expression` to an identifier. A body is walked in
@@ -7857,6 +7871,12 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             self.ruby_receiver_call(node);
             self.visit_ruby_call_arguments(node);
             return;
+        }
+        // #3384 — the calls and variant paths written in the arguments of a
+        // Rust expression macro (`format!`, `assert_eq!`, `vec!`, `matches!`),
+        // whose token tree holds no call node.
+        if self.spec.language() == Language::Rust && node_type == "macro_invocation" {
+            self.extract_rust_macro_arg_refs(node);
         }
         if is_jsx_element_kind(node_type) {
             self.extract_jsx_component_ref(node);
@@ -12447,6 +12467,38 @@ export function add(a: number, b: number): number { return a + b; }
         let (nodes, _) = run("m.ts", src, Language::TypeScript);
         let add = node(&nodes, NodeKind::Function, "add");
         assert_eq!(add.docstring.as_deref(), Some("Adds two numbers."));
+    }
+
+    /// Upstream #3384: an expression macro's arguments give the references
+    /// the same expressions give outside a macro, by name and kind.
+    #[test]
+    fn rust_macro_arguments_name_what_the_call_extractor_names() {
+        const EXPRS: &str = "label(), v.get(), self.m(), self.code.as_str(), Foo::new().a(), \
+            x.y.z(), g().h(), \"s\".len(), v.iter().collect::<Vec<_>>(), a::b::<u8>(1), \
+            Mode::A.flip(), helper::<u8>(), ::std::mem::take(x)";
+        let src = format!(
+            "impl S {{\n    fn inside(&self) {{\n        println!(\"{{:?}}\", ({EXPRS}));\n    }}\n    \
+             fn outside(&self) {{\n        let _ = ({EXPRS});\n    }}\n}}\n"
+        );
+        let (nodes, refs) = run("m.rs", &src, Language::Rust);
+        let of = |name: &str| {
+            let id = &nodes
+                .iter()
+                .find(|n| n.name == name && n.kind == NodeKind::Method)
+                .unwrap()
+                .id;
+            let mut out: Vec<(String, EdgeKind)> = refs
+                .iter()
+                .filter(|r| &r.from_node_id == id)
+                .filter(|r| matches!(r.reference_kind, EdgeKind::Calls | EdgeKind::References))
+                .map(|r| (r.reference_name.clone(), r.reference_kind))
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.as_str().cmp(b.1.as_str())));
+            out
+        };
+        let inside = of("inside");
+        assert!(!inside.is_empty());
+        assert_eq!(inside, of("outside"));
     }
 
     #[test]

@@ -323,13 +323,20 @@ fn main() { let _ = guarded(None); untouched(); quoted(); }
 /// `matches!` guard's method call is read, its pattern's binding not.
 #[test]
 fn pr3384_torture_shapes_name_what_the_call_extractor_names() {
-    let project = macro_project(
-        "pub struct Inner;
+    let project = Project::new()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"torture\"\nversion = \"0.1.0\"\n",
+        )
+        .file("src/m.rs", "pub fn size<T>(n: u8) -> u8 {\n    n\n}\n")
+        .file(
+            "src/main.rs",
+            "pub struct Inner;
 impl Inner { pub fn b(&self) -> u8 { 0 } }
 pub struct Vis { pub a: Inner }
 pub enum Mode { A }
 impl Mode { pub fn flip(&self) -> u8 { 0 } }
-mod m { pub fn size<T>(n: u8) -> u8 { n } }
+mod m;
 fn label() -> u8 { 0 }
 fn count() -> u8 { 0 }
 fn make() -> u8 { 0 }
@@ -344,14 +351,15 @@ fn macro_calls(v: &Vis, x: Option<u8>) {
 }
 fn main() {}
 ",
-    );
+        )
+        .index();
     let graph = project.graph();
     let report = graph.report();
     let out = out_of(graph, "macro_calls");
     for edge in [
         "calls label",
         "calls count",
-        "calls m::size",
+        "calls size",
         "calls make",
         "references Mode",
     ] {
