@@ -165,14 +165,17 @@ impl SessionRegistry {
 
     /// Return the ids of sessions whose host pid is KNOWN and NOT alive,
     /// per `is_alive`. Sessions with no announced pid are never returned (never
-    /// swept).
+    /// swept), and neither are sessions that announced host pid 0: 0 names no
+    /// host, the same rule as `supervision_lost_reason`. A proxy whose parent
+    /// pid reads 0 sends it (every Windows proxy, and a unix proxy started from
+    /// outside its pid namespace, as by `docker exec`); probed, it reads as dead.
     pub(crate) fn dead_session_ids(&self, is_alive: impl Fn(u32) -> bool) -> Vec<u64> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter_map(|(id, entry)| match entry.pid {
-                Some(pid) if !is_alive(pid) => Some(*id),
+                Some(pid) if pid != 0 && !is_alive(pid) => Some(*id),
                 _ => None,
             })
             .collect()
