@@ -2426,8 +2426,10 @@ fn event_loop(ctx: EventLoopCtx) {
                 // own, so a folder back in scope is watched again, and walked
                 // when the watcher does not know it; the sync handed the
                 // `project.godot` or the `.git` reclassifies its files. Met
-                // with no removal hint of the batch's: the folder is there or
-                // not whatever removed the file.
+                // with none of the batch's removal hint, mount, unmount or
+                // metadata change: the folder is there or not whatever
+                // removed the file, and what came to the file came to it
+                // alone.
                 let moved_folders = normalized
                     .iter()
                     .filter(|(_, _, is_control)| !is_control)
@@ -2465,7 +2467,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     // backend drops events, only a full scan finds the change.
                     // The directory stays known, so below it is watched again
                     // when still there, and is a removed directory when gone.
-                    if unmount && known_dirs.contains(&relative) {
+                    if unmount && !moved_folder && known_dirs.contains(&relative) {
                         full_sync_pending = true;
                         begin_lost_event_recovery(
                             &degraded,
@@ -2480,7 +2482,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     // A file system mounted at a watched directory brings the
                     // files it holds without an event each, and covers what
                     // was there: only a full scan finds either change.
-                    if mount && known_dirs.contains(&relative) {
+                    if mount && !moved_folder && known_dirs.contains(&relative) {
                         full_sync_pending = true;
                         begin_lost_event_recovery(
                             &degraded,
@@ -2519,6 +2521,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     // for a removed directory, only the full scan finds what
                     // changed. No event was lost, so this is no recovery.
                     if metadata
+                        && !moved_folder
                         && known_dirs.contains(&relative)
                         && runtime_scope.policy.should_watch_dir(&relative)
                     {
@@ -9995,7 +9998,10 @@ mod tests {
         );
         for (shape, kind) in [
             ("a `.git` file's metadata change", MetadataKind::Any),
-            ("a `.git` file's permission change", MetadataKind::Permissions),
+            (
+                "a `.git` file's permission change",
+                MetadataKind::Permissions,
+            ),
             ("a `.git` file's owner change", MetadataKind::Ownership),
         ] {
             watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(
