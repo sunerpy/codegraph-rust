@@ -17,7 +17,8 @@
 //!   live daemon serves and another connection has open;
 //! - a live daemon's search of its own project folds back the SQLite sidecars
 //!   no connection holds, and leaves those an open connection holds; a direct
-//!   session leaves both;
+//!   session leaves both; while a connection in SQLite's exclusive locking
+//!   mode holds the index, the daemon refuses at once and leaves it as it is;
 //! - a daemon exits once its project is gone, and keeps running when the
 //!   project comes back within the grace period;
 //! - a daemon whose socket path names another entry exits at once and leaves
@@ -1350,6 +1351,92 @@ fn a_direct_session_leaves_sidecars_nobody_holds() {
         "the direct session removed sidecars: -wal {}, -shm {}",
         wal.exists(),
         shm.exists()
+    );
+    session.close();
+}
+
+/// How soon a live daemon answers a read it refuses while a connection in
+/// SQLite's exclusive locking mode holds the index. The recovery that runs
+/// first stops waiting for SQLite's locks when its 500 ms lease bound
+/// (`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`) ends; two seconds leave
+/// room for a loaded host and stay well below the five seconds SQLite's
+/// ordinary lock wait takes.
+#[cfg(unix)]
+const REFUSED_WITHIN: Duration = Duration::from_secs(2);
+
+/// The length and modification time of the file at `path`, read without
+/// opening it: closing any descriptor of the database in this process would
+/// drop the locks a connection of this process holds on it.
+#[cfg(unix)]
+fn unopened_state(path: &Path) -> Option<(u64, SystemTime)> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().unwrap()))
+}
+
+/// A connection in SQLite's exclusive locking mode that has read the
+/// database of a project a live daemon serves keeps its `-wal` and its lock
+/// until it closes, so every other connection's locks wait for it. The
+/// daemon's search is refused within [`REFUSED_WITHIN`], as it is for any
+/// open connection, the database and its `-wal` are left as they were, and
+/// the daemon logs no failure. Once the connection closes, the search
+/// answers.
+#[cfg(unix)]
+#[test]
+fn a_live_daemon_refuses_at_once_while_an_exclusive_connection_holds() {
+    let dir = TestDir::new("exclusive");
+    let project = indexed_project(&dir);
+    let daemon = Daemon::start(&project, dir.path(), "daemon", &[]);
+    let mut session = Session::start(&project, dir.path(), "session", &[]);
+    session.handshake();
+    session.wait_for_symbol(SYMBOL);
+
+    let db = codegraph_core::IndexPaths::resolve(&project, None)
+        .unwrap()
+        .current_db();
+    let holder = rusqlite::Connection::open(&db).unwrap();
+    let mode: String = holder
+        .query_row("PRAGMA locking_mode=EXCLUSIVE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "exclusive", "SQLite kept the {mode} locking mode");
+    let nodes: i64 = holder
+        .query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))
+        .unwrap();
+    assert!(nodes > 0, "the index has no nodes");
+    let wal = sidecar(&db, "-wal");
+    let held = (unopened_state(&db), unopened_state(&wal));
+    assert!(held.1.is_some(), "the exclusive connection keeps no -wal");
+
+    let asked = Instant::now();
+    let refused = session.search(SYMBOL);
+    let took = asked.elapsed();
+    assert!(
+        refused.contains("unexpected SQLite sidecar"),
+        "the search did not refuse the sidecar an open connection holds: {refused}\n\
+         daemon log:\n{}",
+        daemon.log()
+    );
+    assert!(
+        took < REFUSED_WITHIN,
+        "the refused search took {took:?}, not under {REFUSED_WITHIN:?}; daemon log:\n{}",
+        daemon.log()
+    );
+    assert_eq!(
+        (unopened_state(&db), unopened_state(&wal)),
+        held,
+        "the database or its -wal changed under the open connection"
+    );
+    let log = daemon.log();
+    assert!(
+        !log.contains("could not fold") && !log.contains("failed to configure SQLite pragmas"),
+        "the daemon logged a failure for a database another connection holds:\n{log}"
+    );
+
+    drop(holder);
+    let answered = session.search(SYMBOL);
+    assert!(
+        answered.contains(SYMBOL) && answered.contains("src/live.ts"),
+        "the search did not answer once the connection closed: {answered}\ndaemon log:\n{}",
+        daemon.log()
     );
     session.close();
 }
