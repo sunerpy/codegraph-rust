@@ -7,3 +7,5 @@ mod db_open_errors;
 mod deprioritize_rules;
 mod live_sync_stream;
 mod reads_during_writes;
+#[cfg(windows)]
+mod unc_spellings;

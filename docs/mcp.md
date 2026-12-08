@@ -867,7 +867,10 @@ whether a default project was resolved is which tool parameters are required:
 
 The stdio server resolves a default project from these sources:
 
-1. **`--path` flag** — explicit pin; always wins.
+1. **`--path` flag** — explicit pin; always wins. On Windows a `--path` that
+   starts with two separators and names no share, such as `\\server\`, is
+   refused as a network path ([Sensitive folders](#sensitive-folders)), and
+   `serve` exits with that error instead of starting.
 2. **find-up from cwd** — ascends from the working directory to the nearest
    `.codegraph/` index root. A cwd at or inside an indexed project resolves it
    here, and `projectPath` is optional.
@@ -983,15 +986,14 @@ CodeGraph never opens a sensitive folder as a project. These are refused:
   (`\\server\share\…`, `\\localhost\C$\…`, `\\wsl$\…`, `\\wsl.localhost\…`), a
   mapped network drive, whose real path is a share, and a device or volume path
   (`\\.\UNC\…`, `\\?\GLOBALROOT\…`, `\\?\Volume{…}\…`). A workspace root the
-  client reports, or a `projectPath` taken as spelled, that starts with two
-  separators and has no prefix Rust's `Path` can parse is a share even when it
-  names no share, such as `\\server\` or `\\server\\share`, since Windows opens
-  it on the server it names. A command-line path, `--path`, and the first
-  candidate for a `projectPath` (the value joined to the current directory) are
-  made absolute before the check, so there such a spelling is read as a folder
-  on the current drive (`\\server\` as `C:\server`) and no server is asked. A
-  share can lead back to any local folder, and the path alone does not show
-  which, so the host and share names make no difference.
+  client reports, a `projectPath`, a command-line path or `--path` that starts
+  with two separators and has no prefix Rust's `Path` can parse is a share even
+  when it names no share, such as `\\server\` or `\\server\\share`, since Windows
+  opens it on the server it names. It is refused as given, before it is joined
+  to the current directory, where Rust would read `\\server\` as `C:\server`; a
+  `projectPath` is refused before any of its candidates is tried. A share can
+  lead back to any local folder, and the path alone does not show which, so the
+  host and share names make no difference.
 
 The home directory itself is not a sensitive folder, unless it is one of the
 system folders above, such as `/root`. It and the folders above it get no
@@ -1042,10 +1044,15 @@ Every place that would serve a folder checks it first:
   success-shaped text that starts with `No default project:` and names the
   refusal. A session that refused its own folder still adopts an ordinary
   indexed root the client reports, even when the folder came from `--path`.
+  The exception is a Windows `--path` that starts with two separators and names
+  no share, such as `\\server\`: `serve` exits with the network-path refusal
+  instead of starting ([Project resolution](#project-resolution), item 1).
 - **Sessions pinned to one project** (the daemon's sessions and
   `serve --http --path`): the project is checked on every call, and the HTTP
   server also says it once at startup. A refused `--path` is pinned as given,
-  so the server does not walk up from it to an index above it.
+  so the server does not walk up from it to an index above it. A Windows
+  `--path` that starts with two separators and names no share is not pinned:
+  `serve --http` exits with the network-path refusal before it listens.
 - **Background services:** no daemon, watcher or catch-up runs for a sensitive
   folder.
 

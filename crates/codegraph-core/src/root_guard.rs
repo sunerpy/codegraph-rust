@@ -1,7 +1,7 @@
 //! Which folders CodeGraph refuses to use as a project root.
 //!
 //! One guard shared by every entry that opens, serves, watches or indexes a
-//! project. It answers three questions about a path:
+//! project. It answers four questions about a path:
 //!
 //! - [`too_broad_refusal`]: the filesystem root or the home directory itself,
 //!   too broad for a watcher, a daemon or a catch-up sync.
@@ -11,6 +11,9 @@
 //! - [`indexable_root_refusal`]: everything a new index must not be built in:
 //!   the two above, a proper ancestor of the home directory, and a Windows
 //!   drive as WSL mounts it.
+//! - [`unparsed_share_refusal`]: on Windows, a path as given that starts with
+//!   two separators and names no share, for a caller that makes the path
+//!   absolute before it asks the other three.
 //!
 //! A path is compared in two forms. The lexical form is the path made absolute
 //! against the current directory with `.` and `..` folded, without asking the
@@ -25,10 +28,11 @@
 //! a path whose either form is not on a drive letter (UNC, device and volume
 //! names) is refused as a network or device path. A path that starts with two
 //! separators counts as a share even where `Path` finds no prefix in it
-//! (`\\server\`, `\\server\\share`): Win32 opens it on the server it names. A
-//! caller that makes such a path absolute with `Path` first has already read it
-//! as a folder on the current drive (`C:\server`), so the guard sees that
-//! folder. The lexical form is judged before the file system is asked anything.
+//! (`\\server\`, `\\server\\share`): Win32 opens it on the server it names.
+//! Made absolute with `Path` it would read as a folder on the current drive
+//! (`C:\server`), so a caller that makes a path it was given absolute first
+//! asks [`unparsed_share_refusal`] about the path as given. The lexical form is
+//! judged before the file system is asked anything.
 //! Paths compare component by component, ignoring case on Windows and macOS,
 //! whose file systems ignore it by default. The home credential folders are
 //! also compared by physical identity, which catches an alias whose spelling
@@ -147,6 +151,22 @@ pub fn sensitive_refusal(path: &Path) -> Option<Refused> {
 /// under WSL a Windows drive root (`/mnt/c`; `/mnt/c/proj` is fine).
 pub fn indexable_root_refusal(path: &Path) -> Option<Refused> {
     check(path, Check::Indexable)
+}
+
+/// On Windows, why `path`, as given, is refused before it is made absolute:
+/// it starts with two separators and `Path` finds no prefix in it, a share
+/// with no share name such as `\\server\` or `//server//share/x`. Win32 opens
+/// it on the server it names, while joining it to the current directory reads
+/// it as a folder on the current drive (`C:\server`). A caller that makes a
+/// path absolute before the other checks asks this first. The refusal is the
+/// network-path refusal the other checks give for the same spelling. `None`
+/// for any other path, and on every other platform. Nothing is read.
+pub fn unparsed_share_refusal(path: &Path) -> Option<Refused> {
+    is_unparsed_share(path).then(|| Refused {
+        kind: RootRefusal::NetworkPath,
+        spelled: path.to_path_buf(),
+        resolved: None,
+    })
 }
 
 /// Which question a check answers.
@@ -1473,5 +1493,70 @@ mod tests {
         assert_eq!(kind(r"\\server\share\proj"), None);
         assert_eq!(kind(r"C:\"), Some(FilesystemRoot));
         assert_eq!(kind(r"\\?\C:\"), Some(FilesystemRoot));
+    }
+
+    /// Two separators with no prefix `Path` can parse, refused as given and
+    /// as the other checks refuse the same spelling, on Windows only.
+    const UNPARSED_SHARES: [&str; 9] = [
+        r"\\server",
+        r"\\server\",
+        r"\\server\\share\proj",
+        r"\\server\\share\..\x",
+        "//server/",
+        "//server//share/proj",
+        "///server/share/proj",
+        r"\/server\\share",
+        r"\\",
+    ];
+
+    /// Spellings with a prefix `Path` parses, or with no two leading
+    /// separators: not this refusal's business.
+    const PARSED_OR_LOCAL: [&str; 12] = [
+        r"\\?\C:\proj",
+        r"\\.\C:\proj",
+        "//./C:/proj",
+        r"\\?\UNC\server\share\proj",
+        r"\\server\share\proj",
+        r"\\server\share",
+        r"\??\C:\proj",
+        r"C:\proj",
+        r"\proj",
+        "/proj",
+        "proj",
+        "",
+    ];
+
+    #[cfg(windows)]
+    #[test]
+    fn a_two_separator_spelling_with_no_share_is_refused_before_it_is_made_absolute() {
+        let setup = windows_setup();
+        for path in UNPARSED_SHARES {
+            let refused = unparsed_share_refusal(Path::new(path)).expect(path);
+            assert_eq!(refused.kind, NetworkPath, "{path}");
+            // Byte for byte: `PathBuf` equality compares components, which
+            // cannot tell `\\server\` from `\server`.
+            assert_eq!(
+                refused.spelled.as_os_str(),
+                std::ffi::OsStr::new(path),
+                "{path}"
+            );
+            assert_eq!(refused.resolved, None, "{path}");
+            for check in [Check::Sensitive, Check::Indexable] {
+                let guarded = setup.run(Path::new(path), check).expect(path);
+                assert_eq!(guarded, refused, "{path} {check:?}");
+                assert_eq!(guarded.spelled.as_os_str(), refused.spelled.as_os_str());
+            }
+        }
+        for path in PARSED_OR_LOCAL {
+            assert_eq!(unparsed_share_refusal(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn only_windows_reads_two_separators_as_a_share() {
+        for path in UNPARSED_SHARES.iter().chain(&PARSED_OR_LOCAL) {
+            assert_eq!(unparsed_share_refusal(Path::new(path)), None, "{path}");
+        }
     }
 }
