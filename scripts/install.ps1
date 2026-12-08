@@ -26,15 +26,51 @@ switch -Regex ($archRaw) {
 }
 $target = "$archPart-pc-windows-msvc"
 
-if ($env:CODEGRAPH_VERSION) {
-    $version = $env:CODEGRAPH_VERSION -replace '^v', ''
-} else {
-    $release = Invoke-RestMethod `
-        -Uri "https://api.github.com/repos/$Repo/releases/latest" `
-        -Headers @{ 'User-Agent' = 'codegraph-installer' }
-    $version = $release.tag_name -replace '^v', ''
-    if (-not $version) { throw 'Could not resolve the latest release' }
+# >>> Resolve-CodeGraphVersion
+function Resolve-CodeGraphVersion {
+    param(
+        [string]$Pinned,
+        [string]$Repository,
+        [string]$WebBase = 'https://github.com',
+        [string]$ApiBase = 'https://api.github.com'
+    )
+    if ($Pinned) { return ($Pinned -replace '^v', '') }
+    # A tag read from the network becomes part of a URL only if it is a release
+    # version: vMAJOR.MINOR.PATCH with an optional pre-release or build suffix.
+    # \z, not $, which .NET also matches before a final newline.
+    $releaseTag = '^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?\z'
+    # github.com/<repo>/releases/latest redirects to .../releases/tag/<tag>; one
+    # HEAD that does not follow it reads the tag. The unauthenticated API allows
+    # 60 requests an hour per IP and then answers 403, so it is only the fallback.
+    $tag = $null
+    try {
+        $request = [System.Net.HttpWebRequest]::Create("$WebBase/$Repository/releases/latest")
+        $request.Method = 'HEAD'
+        $request.AllowAutoRedirect = $false
+        $request.UserAgent = 'codegraph-installer'
+        $request.Timeout = 15000
+        $response = $request.GetResponse()
+        try {
+            if ($response.Headers['Location'] -match '/releases/tag/([^/?#\s]+)') { $tag = $Matches[1] }
+        } finally {
+            $response.Close()
+        }
+    } catch {}
+    if (-not ($tag -cmatch $releaseTag)) {
+        $tag = $null
+        try {
+            $tag = [string](Invoke-RestMethod `
+                -Uri "$ApiBase/repos/$Repository/releases/latest" `
+                -Headers @{ 'User-Agent' = 'codegraph-installer' }).tag_name
+        } catch {}
+    }
+    if (-not ($tag -cmatch $releaseTag)) {
+        throw 'Could not resolve the latest release from GitHub; set CODEGRAPH_VERSION to the version to install and run the installer again'
+    }
+    $tag -creplace '^v', ''
 }
+# <<< Resolve-CodeGraphVersion
+$version = Resolve-CodeGraphVersion $env:CODEGRAPH_VERSION $Repo
 
 $asset = "$Bin-$version-$target.$ext"
 $baseUrl = "https://github.com/$Repo/releases/download/v$version"

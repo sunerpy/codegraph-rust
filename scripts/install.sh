@@ -13,12 +13,23 @@ SUMS="SHA256SUMS"
 err() { printf 'error: %s\n' "$1" >&2; exit 1; }
 info() { printf '%s\n' "$1" >&2; }
 
+# redirect_of prints where a redirect points without following it (busybox
+# wget follows it once, after printing where it points).
 if command -v curl >/dev/null 2>&1; then
 	download() { curl -fsSL "$1" -o "$2"; }
 	fetch() { curl -fsSL "$1"; }
+	redirect_of() { curl -sSI --max-time 15 -o /dev/null -w '%{redirect_url}' "$1"; }
 elif command -v wget >/dev/null 2>&1; then
 	download() { wget -qO "$2" "$1"; }
 	fetch() { wget -qO - "$1"; }
+	# busybox wget (Alpine's) has no --max-redirect, and its --help does not
+	# list it; GNU wget's does.
+	redirect_of() {
+		case $(wget --help 2>&1) in
+		*--max-redirect*) wget -S --spider --max-redirect=0 --tries=1 --timeout=15 "$1" 2>&1 ;;
+		*) wget -S --spider -T 15 "$1" 2>&1 ;;
+		esac | sed -n 's/^[[:space:]]*[Ll]ocation:[[:space:]]*//p' | head -1
+	}
 else
 	err "curl or wget is required"
 fi
@@ -50,15 +61,30 @@ arm64 | aarch64) arch_part="aarch64" ;;
 *) err "unsupported architecture: $(uname -m)" ;;
 esac
 
+# A tag read from the network becomes part of a URL only if it is a release
+# version: vMAJOR.MINOR.PATCH with an optional pre-release or build suffix.
+is_release_tag() {
+	LC_ALL=C awk 'BEGIN { exit !(ARGV[1] ~ /^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$/) }' "$1"
+}
+
 target="${arch_part}-${os_part}"
 ext="tar.gz"
 if [ -n "${CODEGRAPH_VERSION:-}" ]; then
 	version=$(printf '%s' "$CODEGRAPH_VERSION" | sed 's/^v//')
 else
+	# github.com/<repo>/releases/latest redirects to .../releases/tag/<tag>.
+	# The unauthenticated API allows 60 requests an hour per IP and then
+	# answers 403, so it is only the fallback.
 	info "Resolving latest release..."
-	api="https://api.github.com/repos/${REPO}/releases/latest"
-	tag=$(fetch "$api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-	[ -n "$tag" ] || err "could not resolve latest release"
+	tag=$(redirect_of "https://github.com/${REPO}/releases/latest" 2>/dev/null |
+		sed -n 's|.*/releases/tag/\([^/?#[:space:]]*\).*|\1|p' | head -1)
+	if ! is_release_tag "$tag"; then
+		api="https://api.github.com/repos/${REPO}/releases/latest"
+		tag=$(fetch "$api" 2>/dev/null |
+			sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+	fi
+	is_release_tag "$tag" ||
+		err "could not resolve the latest release from GitHub; set CODEGRAPH_VERSION to the version to install and run the installer again"
 	version=$(printf '%s' "$tag" | sed 's/^v//')
 fi
 

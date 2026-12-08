@@ -323,6 +323,38 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-08 — `760e31f2` (#2939) PORTED: both installers read the latest release from the releases/latest redirect before the API
+
+The v1.6.4 audit recorded `760e31f2` (row 80) as `PARTIAL`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md): a pinned
+`CODEGRAPH_VERSION` already got its `v` and asked nothing in both installers,
+but neither read the `github.com/<repo>/releases/latest` redirect, so with the
+API answering 403 `install.ps1` stopped with the raw `(403) Forbidden` and
+`install.sh` with `could not resolve latest release`. Upstream's commit changes
+only `install.ps1`; its `install.sh` got the redirect in the earlier #336. This
+change ports the redirect to both scripts; the audit row stays as recorded. It
+is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `760e31f2` redirect first, API fallback, friendly error | **PORT** (to `install.sh` too; the redirect is read rather than followed, except by busybox wget, and the tag is checked, KEEP-RUST, below) | `Resolve-CodeGraphVersion` between `# >>> Resolve-CodeGraphVersion` markers (`install.ps1`): a HEAD with `System.Net.HttpWebRequest` and `AllowAutoRedirect` off, the tag from `Location` by `/releases/tag/([^/?#]+)`, the API inside `try`/`catch`, a `throw` naming `CODEGRAPH_VERSION` when both fail; `__tests__/install-ps1-version.test.ts`; upstream `install.sh` (#336) follows the redirect with `curl -fsSLI -w '%{url_effective}'` | `Resolve-CodeGraphVersion` between the same markers (`scripts/install.ps1`); `redirect_of` (`curl -sSI -w '%{redirect_url}'`, GNU wget `-S --spider --max-redirect=0 --tries=1`, or busybox wget `-S --spider -T 15` when `wget --help` does not list `--max-redirect`) and `is_release_tag` (`scripts/install.sh`); the redirect request times out after 15 s | installer output only; downloads and the `SHA256SUMS` check unchanged; no graph or schema change ([README](../../README.md#verified-release-installer)) | `scripts/tests/install-latest.test.sh` (curl, GNU wget and busybox wget stand-ins, run by `make script-tests`); `scripts/tests/install-ps1-latest.test.ps1` (a loopback stand-in; pwsh and Windows PowerShell 5.1) |
+| `760e31f2` a pinned version gets its `v` | **ALREADY-HAVE** | `if ($version -notmatch '^v') { $version = "v$version" }` (`install.ps1`) | both installers strip a leading `v` from `CODEGRAPH_VERSION` and download from `.../releases/download/v<version>/` | — | the `pinned_*` cases of both tests |
+
+Differences remain. The installers read the tag from the 302's `Location`,
+where upstream's `install.sh` follows the redirect to the tag page. busybox
+wget, which has no `--max-redirect`, prints that `Location` and then follows
+the redirect once, one more request (a GET of the tag page) than curl or GNU
+wget makes. A tag read from the network is used only if it matches
+`^v?MAJOR.MINOR.PATCH` with an optional `-` or `+` suffix of
+`[0-9A-Za-z.-]`; anything else counts as no answer, so a malformed redirect tag
+falls back to the API and a malformed API tag stops the install with the hint.
+Upstream uses any tag, URL-unescaped. The PowerShell resolver returns the
+version without its `v`, as the asset name needs, and uses a pinned
+`CODEGRAPH_VERSION` as before, where upstream also trims it.
+`codegraph self-update` still asks only the API, as before: its GitHub backend
+already sends `GITHUB_TOKEN` or `GH_TOKEN` and, on failure, says how to
+authenticate.
+
 ### 2026-12-07 — `63ca5681` (#2796) PORTED: an index SQLite cannot open names SQLite's code and what to check
 
 The 2026-10-22 audit recorded `63ca5681` (row 106) as `PARTIAL`, in
