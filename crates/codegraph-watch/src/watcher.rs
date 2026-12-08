@@ -6025,58 +6025,22 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
 
-        let synced = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
-        let recorder = Arc::clone(&synced);
-        let sync_fn: SyncFn = Arc::new(move |paths| {
-            recorder.lock().unwrap().push(paths.clone());
-            Ok(SyncOutcome {
-                files_checked: paths.len(),
-                ..Default::default()
-            })
-        });
-        let watcher = ProjectWatcher::start(
-            dir.path(),
-            WatchOptions {
-                debounce: Duration::from_millis(50),
-                sync_fn: Some(sync_fn),
-                ..WatchOptions::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-        let reached = |file: &str| {
-            synced
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|paths| paths.iter().any(|p| p == file))
-        };
-        let wait_for = |file: &str| {
-            for _ in 0..60 {
-                if reached(file) {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            false
-        };
-
-        std::thread::sleep(Duration::from_millis(150));
+        let (watcher, synced) = pointer_watcher(dir.path());
         fs::write(
             dir.path().join("addons/tool/vendored.ts"),
             "export const v = 1;\n",
         )
         .unwrap();
         fs::remove_file(dir.path().join("project.godot")).unwrap();
-        let removal_seen = wait_for("project.godot");
-        let walked = wait_for("addons/tool/plugin.ts");
+        let removal_seen = pointer_reaches_sync(&synced, "project.godot");
+        let walked = pointer_reaches_sync(&synced, "addons/tool/plugin.ts");
         std::thread::sleep(Duration::from_millis(150));
         fs::write(
             dir.path().join("addons/tool/later.ts"),
             "export const l = 1;\n",
         )
         .unwrap();
-        let later_seen = wait_for("addons/tool/later.ts");
+        let later_seen = pointer_reaches_sync(&synced, "addons/tool/later.ts");
         watcher.stop();
         let synced = synced.lock().unwrap().clone();
         assert!(
