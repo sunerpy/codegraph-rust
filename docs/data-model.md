@@ -901,7 +901,10 @@ for one that records no binding or has lost its stamp they keep that refusal
 rather than answer it as replaced, because a checkpoint another connection held
 back can leave the published database's last rows in the log. A sync and
 `uninit --force`, which accept a live reader's sidecars, answer that database
-as replaced: the sync rebuilds it and uninit discards it.
+as replaced: the sync rebuilds it and uninit discards it. For an MCP request of
+its own project, a running daemon first tries to fold sidecars no connection
+holds back into the database, and the read gate decides after that
+([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)).
 
 No command serves a replaced database. Reads and MCP tools refuse it, naming
 the reason and `codegraph sync`; `status` reports it as `replaced`
