@@ -265,12 +265,14 @@ gives_up_in_15s() { # ...and gives up after 15 s
   *) problem "releases/latest asked without a 15 s limit" ;;
   esac
 }
-asked_api() { grep -Fqx -- "$tool GET $api_url" "$log" || problem "API not asked"; }
+# The request lines without the time limit the stubs append, for exact matches.
+requests() { sed 's/ timeout=[0-9]*$//' "$log"; }
+asked_api() { requests | grep -Fqx -- "$tool GET $api_url" || problem "API not asked"; }
 not_asked_api() { ! grep -Fq -- "$api_url" "$log" || problem "API asked"; }
 not_followed() { # busybox wget has no --max-redirect: it follows the redirect once
   if [ "$tool" = busybox ]; then
     if [ "$(grep -Fc -- '/releases/tag/' "$log")" -ne 1 ] ||
-      ! grep -Fqx -- "busybox GET https://github.com/$repo/releases/tag/v$version" "$log"; then
+      ! requests | grep -Fqx -- "busybox GET https://github.com/$repo/releases/tag/v$version"; then
       problem "busybox did not follow the redirect exactly once"
     fi
   else
@@ -282,7 +284,7 @@ downloads() { # <tag or none>
   if [ "$1" = none ]; then
     ! grep -Fq -- '/releases/download/' "$log" || problem "an asset was downloaded"
   else
-    grep -Fqx -- "$tool GET https://github.com/$repo/releases/download/$1/$asset" "$log" || problem "no $1 asset download"
+    requests | grep -Fqx -- "$tool GET https://github.com/$repo/releases/download/$1/$asset" || problem "no $1 asset download"
     other=$(grep -F -- '/releases/download/' "$log" | grep -Fv -- "/releases/download/$1/" || true)
     [ -z "$other" ] || problem "a download outside $1"
   fi
