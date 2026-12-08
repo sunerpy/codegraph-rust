@@ -4,6 +4,7 @@
 
 mod daemon_identity;
 mod daemon_state_files;
+mod mcp_daemon_gone;
 #[cfg(unix)]
 mod mcp_home_adoption;
 mod mcp_stdout_closed;
