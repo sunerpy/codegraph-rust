@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use codegraph_core::file_class::is_manual_mock_path;
 use codegraph_core::types::{
     Edge, EdgeKind, FileRecord, Language, Node, NodeKind, ReferenceSubkind, UnresolvedRef,
 };
@@ -1700,6 +1701,29 @@ impl Store {
         let mut stmt = self.conn.prepare("SELECT path FROM files ORDER BY path")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         rows.collect()
+    }
+
+    /// The paths of the Jest or Vitest manual mocks, the files
+    /// [`is_manual_mock_path`] names, in path order: what the synthesis
+    /// merge guards against. A mock's directory segment is followed by `/`,
+    /// so its lower-cased path holds `__mocks__/`, and only such rows leave
+    /// SQLite; a project without a mock reads none. `instr` matches no
+    /// wildcard (`LIKE` reads `_` as any character) and `lower` makes the
+    /// match independent of `PRAGMA case_sensitive_like`; the predicate then
+    /// drops a row whose segment only ends in the name (`x__mocks__/`).
+    pub fn manual_mock_file_paths(&self) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM files WHERE instr(lower(path), '__mocks__/') > 0 ORDER BY path",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut paths = Vec::new();
+        for path in rows {
+            let path = path?;
+            if is_manual_mock_path(&path) {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
     }
 
     /// The distinct languages of the files (upstream
@@ -7145,6 +7169,51 @@ mod tests {
         let mut languages = store.file_languages().unwrap();
         languages.sort_by_key(|language| language.as_str());
         assert_eq!(languages, [Language::Python, Language::Rust]);
+    }
+
+    /// The query keeps exactly the paths `is_manual_mock_path` names, in
+    /// path order, whatever `PRAGMA case_sensitive_like` says: `_` is no
+    /// wildcard (`xxmocksxx/`), the segment is whole (`x__mocks__/`), a
+    /// file named `__mocks__.ts` is no mock, and the case is ASCII's any.
+    #[test]
+    fn manual_mock_file_paths_are_the_files_under_a_mocks_directory() {
+        let store = store("manual-mock-paths");
+        let paths = [
+            "__mocks__/fs.ts",
+            "__mock__/x.ts",
+            "mocks/x.ts",
+            "src/__MOCKS__/x.ts",
+            "src/__Mocks__/nested/deep.ts",
+            "src/__mocks__.ts",
+            "src/__mocks__/x.ts",
+            "src/__mocks__x/x.ts",
+            "src/x__mocks__/x.ts",
+            "src/xxmocksxx/x.ts",
+            "src/xxmocksxx__mocks__.ts",
+        ];
+        for path in paths {
+            store.upsert_file(&file(path)).unwrap();
+        }
+        let expected: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|path| is_manual_mock_path(path))
+            .collect();
+        assert_eq!(
+            expected,
+            [
+                "__mocks__/fs.ts",
+                "src/__MOCKS__/x.ts",
+                "src/__Mocks__/nested/deep.ts",
+                "src/__mocks__/x.ts",
+            ]
+        );
+        assert_eq!(store.manual_mock_file_paths().unwrap(), expected);
+        store
+            .conn
+            .execute_batch("PRAGMA case_sensitive_like = ON")
+            .unwrap();
+        assert_eq!(store.manual_mock_file_paths().unwrap(), expected);
     }
 
     #[test]

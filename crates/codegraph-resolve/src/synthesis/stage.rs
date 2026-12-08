@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
-use codegraph_core::file_class::{is_manual_mock_path, is_test_path};
+use codegraph_core::file_class::is_test_path;
 use codegraph_core::node_id::hash_content;
 use codegraph_core::source_file::{SourceText, oversize_stamp, read_source_file};
 use codegraph_core::types::{Edge, EdgeKind, FileRecord, Language, Node, NodeKind, UnresolvedRef};
@@ -948,18 +948,18 @@ struct MockGuard<'a> {
 
 impl<'a> MockGuard<'a> {
     /// The guard over what `store` indexes. Read off the store rather than
-    /// through the view, so no step's footprint records the file list.
+    /// through the view, so no step's footprint records the file list; the
+    /// store returns only the mocks' paths, so a project without one reads
+    /// no path.
     fn of(store: &'a Store) -> Result<Self> {
         let mut ids = HashSet::new();
-        for path in store.file_paths()? {
-            if is_manual_mock_path(&path) {
-                ids.extend(
-                    store
-                        .nodes_by_file_path(&path)?
-                        .into_iter()
-                        .map(|node| node.id),
-                );
-            }
+        for path in store.manual_mock_file_paths()? {
+            ids.extend(
+                store
+                    .nodes_by_file_path(&path)?
+                    .into_iter()
+                    .map(|node| node.id),
+            );
         }
         Ok(Self {
             store: (!ids.is_empty()).then_some(store),
