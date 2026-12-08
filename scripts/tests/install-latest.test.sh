@@ -118,18 +118,20 @@ exit 0
 SH
 
 # wget: --spider is a HEAD, -S prints the response headers to stderr, a
-# redirect is followed unless --max-redirect=0, -O writes the body. A failed
-# request prints its error to stderr even with -q, so the harness cannot miss
-# a leaked one.
+# redirect is followed unless --max-redirect=0, a 5xx is tried again (as a
+# GET, as GNU wget's spider does) unless --tries=1, -O writes the body. A
+# failed request prints its error to stderr even with -q, so the harness
+# cannot miss a leaked one.
 cat >"$work/wget" <<'SH'
 #!/bin/sh
-spider=0 show=0 maxred=20 out= url=
+spider=0 show=0 maxred=20 tries=20 out= url=
 while [ "$#" -gt 0 ]; do
   case $1 in
   -O | -qO) out=$2; shift 2 ;;
   -S | --server-response) show=1; shift ;;
   --spider) spider=1; shift ;;
   --max-redirect=*) maxred=${1#*=}; shift ;;
+  --tries=*) tries=${1#*=}; shift ;;
   -U | --user-agent | --header) shift 2 ;;
   -*) shift ;;
   *) url=$1; shift ;;
@@ -154,6 +156,9 @@ case $status in
   req=$location
   . "$CG_ANSWER" ;;
 esac
+if [ "$status" -ge 500 ] && [ "$tries" -ne 1 ]; then
+  echo "wget GET $url" >>"$CG_LOG"
+fi
 if [ "$status" -ge 400 ]; then
   case $status in 403) reason=Forbidden ;; 404) reason='Not Found' ;; *) reason=Error ;; esac
   echo "wget: server returned error: HTTP/1.1 $status $reason" >&2
@@ -202,8 +207,9 @@ refused() {
   grep -q -- 'CODEGRAPH_VERSION' "$err" || problem "no CODEGRAPH_VERSION hint on stderr"
   ! grep -Eqi -- '403|forbidden|rate limit' "$err" || problem "raw API error on stderr"
 }
-asked_first() { # the first request is a HEAD of releases/latest
+asked_first() { # the first request is a HEAD of releases/latest, and the only one there
   [ "$(head -n 1 "$log")" = "$tool HEAD $latest_url" ] || problem "first request is not a HEAD of releases/latest"
+  [ "$(grep -Fc -- " $latest_url" "$log")" -eq 1 ] || problem "releases/latest asked more than once"
 }
 asked_api() { grep -Fqx -- "$tool GET $api_url" "$log" || problem "API not asked"; }
 not_asked_api() { ! grep -Fq -- "$api_url" "$log" || problem "API asked"; }

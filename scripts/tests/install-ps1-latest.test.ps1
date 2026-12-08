@@ -178,6 +178,8 @@ $cases = @(
     @{ Name = 'pinned_bare_asks_nothing'; Pinned = '1.6.2'; Web = 'error'; WebTag = ''; Api = 'limited'; ApiTag = ''; Want = '1.6.2'; Hits = @() },
     # A tag that is not a release version is never returned.
     @{ Name = 'malformed_tags_are_refused'; Pinned = ''; Web = 'redirect'; WebTag = 'v1;rm'; Api = 'ok'; ApiTag = 'v1;rm'; Want = $null; Hits = @($latest, $api) },
+    # Nor is an API tag that ends in a newline (JSON "\n").
+    @{ Name = 'api_tag_ending_in_a_newline_is_refused'; Pinned = ''; Web = 'error'; WebTag = ''; Api = 'ok'; ApiTag = 'v9.9.8\n'; Want = $null; Hits = @($latest, $api) },
     # A malformed tag from the redirect is not used; the API's valid one is.
     @{ Name = 'malformed_redirect_tag_falls_back_to_api'; Pinned = ''; Web = 'redirect'; WebTag = 'v9.9.9%2F..'; Api = 'ok'; ApiTag = 'v9.9.8'; Want = '9.9.8'; Hits = @($latest, $api) }
 )
