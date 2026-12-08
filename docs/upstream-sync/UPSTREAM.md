@@ -144,8 +144,10 @@
     still uses, and that session cannot serve another tool call until its host
     restarts it. This is Rust's own, with no upstream counterpart, and comes
     from reading the code; it was not observed on Windows. The fix, a proxied
-    session that reports its own pid or its real parent pid, changes what the
-    hello means, and the owner decides it (OD-C93);
+    session that reports its own pid (on Windows it could also report its real
+    parent pid; on Unix a session started from outside its pid namespace
+    cannot see that pid), changes what the hello means, and the owner decides
+    it (OD-C93);
   - Django's ORM dispatch (`_iterable_class`), which waits for a sync lane that
     reads it (KNOWN_DIFFS.md, W7-19b).
 - **Upstream repository:** <https://github.com/colbymchenry/codegraph>.

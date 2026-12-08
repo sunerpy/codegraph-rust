@@ -182,9 +182,10 @@ impl SessionRegistry {
     }
 
     /// Whether ANY connected session's host pid is KNOWN and provably alive per
-    /// `is_alive`. A session with no announced pid is the sole class the sweep
-    /// cannot verify (a phantom client whose socket-close was never delivered),
-    /// so it never counts as provably alive. Backs the #1200 inactivity-backstop
+    /// `is_alive`. A session with no announced pid, or one that announced host
+    /// pid 0, is a class the sweep cannot verify (it could be a phantom client
+    /// whose socket-close was never delivered), so it never counts as provably
+    /// alive. Backs the #1200 inactivity-backstop
     /// gate: the daemon must keep running while at least one client is provably
     /// alive, no matter how long that client has been quiet.
     pub(crate) fn has_provably_alive_client(&self, is_alive: impl Fn(u32) -> bool) -> bool {
