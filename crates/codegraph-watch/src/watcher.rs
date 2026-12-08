@@ -10018,6 +10018,62 @@ mod tests {
         );
     }
 
+    /// A mount or an unmount reported at a `.git` file, a file bind-mounted
+    /// in place or taken away, changes that file alone: the folder holding it
+    /// is met as if it had an event of its own, but no file system came to
+    /// or went from the folder, so no full sync runs.
+    #[test]
+    fn a_mount_or_unmount_at_a_git_pointer_runs_no_full_sync() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-git-pointer-mount");
+        fs::create_dir_all(dir.path().join("lib/src")).unwrap();
+        fs::write(dir.path().join("lib/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join("lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                ..WatchOptions::default()
+            },
+            || Ok(()),
+        );
+        for (shape, event) in [
+            (
+                "an inotify unmount at a `.git` file",
+                unmount_event(root.join("lib/.git")),
+            ),
+            (
+                "an FSEvents unmount at a `.git` file",
+                Event::new(EventKind::Remove(RemoveKind::Other))
+                    .add_path(root.join("lib/.git"))
+                    .set_info("mount"),
+            ),
+            (
+                "a mount at a `.git` file",
+                Event::new(EventKind::Create(CreateKind::Other))
+                    .add_path(root.join("lib/.git"))
+                    .set_info("mount"),
+            ),
+        ] {
+            watcher.ingest_notify_event_for_tests(Ok(event));
+            watcher.flush_for_tests();
+            assert!(
+                log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+                "{shape} runs no full sync"
+            );
+        }
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            incremental
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "lib/.git")),
+            "the `.git` reaches a path-scoped sync: {incremental:?}"
+        );
+    }
+
     /// Each metadata change notify may report at a watched directory that can
     /// change what the index reads below it runs the one full sync: inotify
     /// reports a chmod, chown or utime as `Metadata(Any)`; FSEvents reports a
