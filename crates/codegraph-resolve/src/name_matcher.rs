@@ -3671,6 +3671,44 @@ pub(crate) fn resolve_method_on_type(
     preferred_fqn: Option<&str>,
     depth: u32,
 ) -> Option<ResolvedRef> {
+    method_on_type(
+        type_name,
+        method_name,
+        reference,
+        context,
+        confidence,
+        resolved_by,
+        preferred_fqn,
+        depth,
+        Supertypes::Walk,
+    )
+}
+
+/// Whether [`method_on_type`] may take the member from the type's
+/// supertypes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Supertypes {
+    /// When the type declares no such member, from its supertypes
+    /// ([`resolve_method_on_type`]).
+    Walk,
+    /// Only a member the type declares.
+    Skip,
+}
+
+/// [`resolve_method_on_type`], walking the type's supertypes only under
+/// [`Supertypes::Walk`].
+#[allow(clippy::too_many_arguments)]
+fn method_on_type(
+    type_name: &str,
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    confidence: f64,
+    resolved_by: ResolvedBy,
+    preferred_fqn: Option<&str>,
+    depth: u32,
+    supertypes: Supertypes,
+) -> Option<ResolvedRef> {
     let method_candidates = nodes_named(context, method_name);
     let want = format!("{type_name}::{method_name}");
     let matches: Vec<Arc<Node>> = method_candidates
@@ -3709,7 +3747,7 @@ pub(crate) fn resolve_method_on_type(
 
     if matches.is_empty() {
         // Conformance fallback via supertypes (name-matcher.ts:289-305).
-        if depth < 4 {
+        if supertypes == Supertypes::Walk && depth < 4 {
             // A TS/JS type whose declaration is known (the file `preferred_fqn`
             // names, or else the call's own) takes the member its own
             // supertypes declare before any type of the same name elsewhere
@@ -3718,14 +3756,20 @@ pub(crate) fn resolve_method_on_type(
             let es = is_js_family(reference.language);
             let declared_in = preferred_fqn.unwrap_or(&reference.file_path);
             // A JavaScript or JSX walk climbs edges only, and only for a type
-            // the call's own file names (a typed local, a field, a `new`
-            // expression). A value imported from another module, whose class
-            // `preferred_fqn` names by what that module says, walks nothing: a
-            // sync that edits only that module would leave the call as it was.
+            // the call's own file writes (a typed local, a field, a `new`
+            // expression). A value imported from another module walks
+            // nothing, whichever file its module's import of the class leads
+            // to, the call's own included through a cycle: a sync that edits
+            // only that module or what its import reaches would leave the
+            // call as it was. For a JavaScript call only such a value sets
+            // `preferred_fqn` (to the file that module says declares the
+            // class; a call chain's import specifier needs a return type,
+            // which JavaScript never records). An awaited value walks
+            // nothing either ([`Supertypes::Skip`]).
             let js_walk = depth == 0
                 && matches!(reference.language, Language::JavaScript | Language::Jsx)
                 && context.reads_supertype_nodes();
-            if js_walk && declared_in != reference.file_path {
+            if js_walk && preferred_fqn.is_some() {
                 return None;
             }
             if depth == 0
@@ -6614,9 +6658,21 @@ pub fn match_method_call(
                 } => {
                     // Resolve on the awaited type from its own file, and accept
                     // only a method that file's type declares (upstream v1.6.1).
+                    // A JavaScript or JSX call takes only a method the type
+                    // declares itself: the awaited function's module names the
+                    // type (its return annotation and imports), and a sync of
+                    // the call's file reads neither again, so no walk climbs
+                    // from it (a JavaScript walk starts only at a type the
+                    // call's own file writes).
                     let mut at_type = reference.clone();
                     at_type.file_path = file_path.clone();
-                    let typed = resolve_method_on_type(
+                    let supertypes =
+                        if matches!(reference.language, Language::JavaScript | Language::Jsx) {
+                            Supertypes::Skip
+                        } else {
+                            Supertypes::Walk
+                        };
+                    let typed = method_on_type(
                         &type_name,
                         &method_name,
                         &at_type,
@@ -6625,6 +6681,7 @@ pub fn match_method_call(
                         ResolvedBy::InstanceMethod,
                         None,
                         0,
+                        supertypes,
                     )?;
                     let target = context.get_node_by_id_shared(&typed.target_node_id)?;
                     if target.qualified_name.starts_with(&format!("{type_name}::"))
