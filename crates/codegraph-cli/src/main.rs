@@ -5106,6 +5106,10 @@ where
     ) {
         Ok(codegraph_daemon::ProxyOutcome::Proxied) => Ok(()),
         Ok(codegraph_daemon::ProxyOutcome::VersionMismatch) => Ok(()),
+        // The session failed after it began forwarding the host's messages:
+        // the host was answered, so this is the session's error, not an attach
+        // that failed.
+        Err(err) if codegraph_daemon::proxy_session_failed(&err) => Err(err),
         Err(err) => {
             tracing::debug!(error = %err, "serve_adopted: proxy attach failed");
             heal_stale_daemon_if_dead(&project_root);
@@ -5556,7 +5560,8 @@ fn serve_after_replacement(
 
 /// What attaching to a running daemon came to.
 enum WarmAttach {
-    /// The proxy bridged the session until one side closed.
+    /// The proxy bridged the session until one side closed, or failed after
+    /// it began forwarding the host's messages.
     Proxied(Result<()>),
     /// The daemon is another build: its hello did not match this one.
     VersionMismatch,
@@ -5620,6 +5625,9 @@ fn proxy_to_running_daemon(project_root: &Path, answered: Option<&Path>) -> Warm
             tracing::debug!("proxy_to_running_daemon: daemon version mismatch");
             WarmAttach::VersionMismatch
         }
+        // The session began forwarding the host's messages and answered the
+        // host itself: no other server may take over its input.
+        Err(err) if codegraph_daemon::proxy_session_failed(&err) => WarmAttach::Proxied(Err(err)),
         // Checked before the heal: an unproven rendezvous is never removed.
         Err(err) if codegraph_daemon::is_unproven(&err) => {
             tracing::debug!(error = %format!("{err:#}"), "proxy_to_running_daemon: rendezvous unproven");
