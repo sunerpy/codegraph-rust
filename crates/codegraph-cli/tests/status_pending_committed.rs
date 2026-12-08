@@ -186,3 +186,54 @@ fn cli_and_mcp_status_see_clean_committed_delta_without_mutating_the_index() {
     assert_eq!(clean["pendingChanges"]["modifiedPaths"], json!([]));
     assert_eq!(clean["pendingChanges"]["removedPaths"], json!([]));
 }
+
+/// A `.git` file naming a linked worktree, written into a folder whose files
+/// the repository tracks: the scan leaves the folder out from then on, so CLI
+/// and MCP status report its files removed, though git lists no change there.
+#[test]
+fn status_reports_a_tracked_folder_that_became_a_linked_worktree() {
+    let project = Project::new();
+    let root = project.path();
+    fs::create_dir_all(root.join("wt/src")).unwrap();
+    fs::write(
+        root.join("wt/src/w.ts"),
+        "export function inWorktree(): number { return 5; }\n",
+    )
+    .unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "tracked folder"]);
+    codegraph(root, &["init", "."]);
+
+    let top = root.to_string_lossy().replace('\\', "/");
+    fs::write(
+        root.join("wt/.git"),
+        format!("gitdir: {top}/.git/worktrees/wt\n"),
+    )
+    .unwrap();
+    assert!(
+        git(root, &["status", "--porcelain"]).trim().is_empty(),
+        "git lists no change for the pointer"
+    );
+
+    let value: Value =
+        serde_json::from_str(&codegraph(root, &["status", ".", "--json"])).expect("status JSON");
+    assert_eq!(
+        value["pendingChanges"],
+        json!({
+            "added": 0,
+            "modified": 0,
+            "removed": 1,
+            "addedPaths": [],
+            "modifiedPaths": [],
+            "removedPaths": ["wt/src/w.ts"],
+        })
+    );
+
+    let engine = codegraph_mcp::CodeGraphEngine::open(root).unwrap();
+    let result = engine.execute("codegraph_status", &json!({}));
+    let text = &result.content[0].text;
+    assert!(
+        text.contains("removed: wt/src/w.ts"),
+        "MCP status names the removed file: {text}"
+    );
+}
