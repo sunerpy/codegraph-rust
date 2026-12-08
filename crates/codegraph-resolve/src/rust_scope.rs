@@ -412,6 +412,12 @@ pub(crate) fn is_rust_name_in_scope(
     if crate::rust_modules::is_scoped_reference(reference, context) {
         return true;
     }
+    // A private item is named only in its own module and the modules inside
+    // it, ahead of the ranking, so the crate's own `pub(crate)` item can win
+    // instead (upstream #2692).
+    if !crate::rust_modules::is_item_visible_from(candidate, reference) {
+        return false;
+    }
     let name = reference.reference_name.as_str();
     // Unknown source keeps the binding, as the prelude variants' rule does.
     let Some(facts) = context.source_facts(&reference.file_path) else {
@@ -489,6 +495,15 @@ pub(crate) fn is_rust_name_in_scope(
         if uses.external.contains(&seg) && !uses.bound.contains(&seg) {
             return false;
         }
+        // Through a module a `use` binds, an item of a crate that `use`'s
+        // path can reach: tokio's `io::Handle` under `use crate::runtime::io`
+        // is tokio's, not tokio-test's (upstream #2692).
+        let from = crate::rust_modules::bound_from(&root, &reference.file_path, context);
+        if !from.is_empty()
+            && !crate::rust_modules::use_can_reach(&from, candidate, reference, context)
+        {
+            return false;
+        }
         // Otherwise the module or type the path names: the file's own items
         // are reached so only from an inline `mod` of the file, read from its
         // braces (upstream #2711, #2713).
@@ -531,16 +546,25 @@ pub(crate) fn is_rust_name_in_scope(
             || crate::rust_modules::use_items_at(name, reference, context)
                 .is_none_or(|ids| ids.contains(&candidate.id));
     }
-    // An item a `use` binds is, where the project holds the modules the path
-    // walks, the item of that module: the `use` that binds the name where the
-    // reference is (a block's own, else its module's), else those of the
-    // whole file (upstream #3014, #2702).
-    if module_item
-        && !crate::rust_modules::bound_from(name, &reference.file_path, context).is_empty()
-        && crate::rust_modules::use_items_at(name, reference, context)
+    // An item a `use` binds is one its path's crate can name and, where the
+    // project holds the modules the path walks, the item of that module: the
+    // `use` that binds the name where the reference is (a block's own, else
+    // its module's), else those of the whole file (upstream #3014, #2692,
+    // #2702).
+    let from = if module_item {
+        crate::rust_modules::bound_from(name, &reference.file_path, context)
+    } else {
+        BTreeSet::new()
+    };
+    if !from.is_empty() {
+        if !crate::rust_modules::use_can_reach(&from, candidate, reference, context) {
+            return false;
+        }
+        if crate::rust_modules::use_items_at(name, reference, context)
             .is_some_and(|ids| !ids.contains(&candidate.id))
-    {
-        return false;
+        {
+            return false;
+        }
     }
     // `use std::task::{Context, Poll}`: the file's `Context` is std's. A
     // method call `.env(…)` is no imported name, and a name not on its line

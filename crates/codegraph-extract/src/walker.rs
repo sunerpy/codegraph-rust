@@ -4707,6 +4707,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 docstring: self.docstring_for(node),
                 is_exported: self.spec.is_exported(node, self.source),
                 signature,
+                // #2692 — a Rust type alias records its visibility, as a
+                // function or struct does: a private one stays in its module.
+                visibility: (self.spec.language() == Language::Rust)
+                    .then(|| self.spec.get_visibility(node))
+                    .flatten(),
                 ..NodeExtra::default()
             },
         );

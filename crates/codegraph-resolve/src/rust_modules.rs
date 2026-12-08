@@ -879,6 +879,8 @@ pub(crate) struct RustCrate {
     /// Each dependency of any kind that is a project crate: the name code
     /// writes → that crate's directory.
     pub(crate) keys: BTreeMap<String, String>,
+    /// The project crates its `[dependencies]` name, by directory.
+    pub(crate) deps: BTreeSet<String>,
     /// The library root its manifest gives a `path` of its own.
     pub(crate) lib: Option<String>,
     /// The binaries' roots its manifest gives a `path`.
@@ -887,11 +889,14 @@ pub(crate) struct RustCrate {
     pub(crate) others: Vec<String>,
 }
 
-/// The project's crates.
+/// The project's crates and which of them each depends on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RustCrateGraph {
     /// The project's crates by directory: the root package's is `""`.
     pub(crate) crates: BTreeMap<String, RustCrate>,
+    /// A crate's directory → itself and every project crate it depends on,
+    /// transitively.
+    pub(crate) reach: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl RustCrateGraph {
@@ -976,8 +981,23 @@ impl RustCrateGraph {
                     continue;
                 };
                 let entry = graph.crates.get_mut(dir).expect("a crate of the graph");
-                entry.keys.insert(dep.key.clone(), to);
+                entry.keys.insert(dep.key.clone(), to.clone());
+                if dep.kind == DependencyKind::Normal {
+                    entry.deps.insert(to);
+                }
             }
+        }
+        for dir in &dirs {
+            let mut seen = BTreeSet::from([dir.clone()]);
+            let mut pending = vec![dir.clone()];
+            while let Some(next) = pending.pop() {
+                for to in &graph.crates[&next].deps {
+                    if seen.insert(to.clone()) {
+                        pending.push(to.clone());
+                    }
+                }
+            }
+            graph.reach.insert(dir.clone(), seen);
         }
         graph
     }
@@ -1876,6 +1896,74 @@ pub(crate) fn bound_from(
         .collect()
 }
 
+/// Whether a `use` path from one of `roots` can name `candidate`, by its
+/// crate (upstream `rustUseCanReach`): a path from a crate the file's own
+/// manifest depends on, or from its own crate's name, names that crate's
+/// item or one it re-exports from a crate its `[dependencies]` name, in
+/// turn; `crate::`, `self::` and `super::` start from the file's own crate.
+/// Any other path, and a file in no crate the manifests name, say nothing.
+pub(crate) fn use_can_reach(
+    roots: &BTreeSet<String>,
+    candidate: &Node,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let modules = modules(context);
+    let graph = &modules.graph;
+    let (Some(at), Some(own)) = (
+        graph.crate_dir_of(&candidate.file_path),
+        graph.crate_dir_of(&reference.file_path),
+    ) else {
+        return true;
+    };
+    let krate = &graph.crates[own];
+    roots.iter().any(|root| {
+        let from = if matches!(root.as_str(), "crate" | "self" | "super") || *root == krate.name {
+            Some(own.to_string())
+        } else {
+            krate.keys.get(root).cloned()
+        };
+        from.is_none_or(|from| {
+            graph
+                .reach
+                .get(&from)
+                .is_some_and(|reach| reach.contains(at))
+        })
+    })
+}
+
+/// The directory a Rust file's private items are visible from: its own
+/// module subtree (`src/net.rs` and `src/net/mod.rs` own `src/net/`; a
+/// crate root owns its directory).
+fn private_scope_dir(file: &str) -> String {
+    let base = pathutil::basename(file);
+    let dir = parent_dir(file);
+    if matches!(base, "mod.rs" | "lib.rs" | "main.rs") {
+        dir
+    } else {
+        join(&dir, base.strip_suffix(".rs").unwrap_or(base))
+    }
+}
+
+/// Whether `reference`'s file can name this Rust item (upstream
+/// `isRustItemVisibleFrom`, #2692): a private one — no `pub` of any form —
+/// is named only in its own module and the modules inside it.
+pub(crate) fn is_item_visible_from(candidate: &Node, reference: &RefView) -> bool {
+    if candidate.language != Language::Rust
+        || candidate.visibility.as_deref() != Some("private")
+        || !is_module_item_kind(candidate.kind)
+    {
+        return true;
+    }
+    if candidate.file_path == reference.file_path {
+        return true;
+    }
+    let owner = private_scope_dir(&candidate.file_path);
+    !owner.is_empty()
+        && reference.file_path.starts_with(owner.as_str())
+        && reference.file_path.as_bytes().get(owner.len()) == Some(&b'/')
+}
+
 /// Whether `candidate` is declared in the inline module `name` of its own
 /// file, at that module's own level (upstream `isInRustInlineModule`,
 /// #2713): an item in a module inside it is not.
@@ -2337,6 +2425,7 @@ mod tests {
         assert_eq!(app.keys.get("facade").map(String::as_str), Some("facade"));
         assert_eq!(app.keys.get("helper").map(String::as_str), Some("helper"));
         assert!(!app.keys.contains_key("out"));
+        assert_eq!(app.deps, BTreeSet::from(["facade".to_string()]));
         assert_eq!(
             graph.crates["facade"]
                 .keys
@@ -2344,6 +2433,8 @@ mod tests {
                 .map(String::as_str),
             Some("types")
         );
+        assert!(graph.reach["app"].contains("types"));
+        assert!(!graph.reach["app"].contains("helper"));
         assert_eq!(graph.crates["bin"].bins, ["bin/crates/core/main.rs"]);
         assert_eq!(graph.crate_dir_of("app/tests/x.rs"), Some("app"));
         assert_eq!(graph.crate_dir_of("appx/src/x.rs"), None);

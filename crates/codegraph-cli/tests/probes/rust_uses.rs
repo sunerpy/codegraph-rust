@@ -2231,3 +2231,91 @@ fn a_head_a_block_use_binds_walks_from_that_use() {
         graph.report()
     );
 }
+
+/// Upstream #2692: a private item is out of scope outside its module ahead
+/// of the ranking, so where the `use` path can't be walked (a `#[path]`
+/// module) the crate's `pub(crate)` alias still wins over a private one the
+/// ranking would take first (`src/audit.rs`), which the visibility gate after
+/// it would then drop, leaving the name unresolved.
+#[test]
+fn a_private_item_leaves_the_name_to_a_visible_one_where_the_walk_stops() {
+    let project = index(&[
+        ("Cargo.toml", APP_MANIFEST),
+        (
+            "src/lib.rs",
+            "#[path = \"failure/mod.rs\"]\nmod error;\nmod audit;\nmod serve;\n",
+        ),
+        (
+            "src/failure/mod.rs",
+            "pub(crate) type Result<T> = std::result::Result<T, ()>;\n",
+        ),
+        (
+            "src/audit.rs",
+            "type Result<T> = std::result::Result<T, u8>;\n\npub fn apply() -> Result<()> {\n    Ok(())\n}\n",
+        ),
+        (
+            "src/serve.rs",
+            "use crate::error::Result;\n\npub fn serve() -> Result<()> {\n    Ok(())\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            targets_of(graph, "src/serve.rs", "Result", &["references"]),
+            targets_of(graph, "src/audit.rs", "Result", &["references"]),
+        ),
+        (
+            strings(&["src/failure/mod.rs@1"]),
+            strings(&["src/audit.rs@1"])
+        ),
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream #2692: where a `use` path can't be walked (a `#[path]` module
+/// whose `Handle` a macro declares), the name it binds, and a path through
+/// the module it binds, still belong to the crate the path names: neither
+/// is the `helper` member's `io::Handle`.
+#[test]
+fn a_use_the_walk_cant_follow_never_names_another_crates_item() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"app\", \"helper\"]\n",
+        ),
+        ("app/Cargo.toml", APP_MANIFEST),
+        (
+            "app/src/lib.rs",
+            "#[path = \"rt/io/mod.rs\"]\npub mod io;\nmod bound;\nmod pathed;\n",
+        ),
+        (
+            "app/src/rt/io/mod.rs",
+            "macro_rules! cfg_io {\n    ($($item:item)*) => { $($item)* };\n}\n\ncfg_io! {\n    pub struct Handle;\n}\n",
+        ),
+        (
+            "app/src/bound.rs",
+            "use crate::io::Handle;\n\npub fn hold(h: Handle) {}\n",
+        ),
+        (
+            "app/src/pathed.rs",
+            "use crate::io;\n\npub fn hold(h: io::Handle) {}\n",
+        ),
+        (
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+        ),
+        ("helper/src/lib.rs", "pub mod io;\n"),
+        ("helper/src/io.rs", "pub struct Handle;\n"),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            targets_of(graph, "app/src/bound.rs", "Handle", &["references"]),
+            targets_of(graph, "app/src/pathed.rs", "Handle", &["references"]),
+        ),
+        (Vec::<String>::new(), Vec::<String>::new()),
+        "{}",
+        graph.report()
+    );
+}
