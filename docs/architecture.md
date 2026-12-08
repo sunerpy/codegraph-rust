@@ -159,8 +159,10 @@ recorded theme root the same way before they stat or list it. A row that fails
 is read as unreadable. On Linux, the handle check every
 reader shares also refuses an opened file on a pseudo filesystem (procfs,
 sysfs, debugfs, cgroup and similar) before reading a byte. Serving source to a client adds a check
-through the links on disk
-([`mcp.md`](mcp.md#source-outside-the-project-root)).
+through the links on disk, `codegraph_core::containment`
+([`mcp.md`](mcp.md#source-outside-the-project-root)); a project install of
+agent files makes the same check before it writes
+([`cli.md`](cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
 
 ### Storage
 
@@ -925,17 +927,31 @@ its `.git` file when the watch policy is asked; such a worktree's folder is
 watched itself for that file, whose coming or going moves the folder's files
 in or out of scope), debounces
 bursts, reloads project control files, and reconciles additions, modifications,
-deletions, and scope changes through `codegraph-watch`. A burst past 500 paths,
-a backend's sign of dropped events, or (on Windows) drift found by an idle
-sentinel escalates to one full reconcile, reported as RECOVERING until it
-commits. A directory that arrives whole is walked and its files join the batch;
-one holding more than 500 escalates like a dropped event. A watched directory
-that is removed or moved away escalates to the full reconcile as well, without
-RECOVERING, because the tracked files under it may send no events of their
-own. On ReFS, a Dev Drive included, a tree removed with `std::fs::remove_dir_all`
-reports only its files' removals and none of its directories', so a removal
-whose known directory is gone when the batch goes out counts as that
-directory's removal, and the batch waits the whole debounce like any other
+deletions, and scope changes through `codegraph-watch`. Only an event that
+queues a change the index keeps restarts the debounce: one it keeps nothing of
+(a log written at the project root, another process reading the index's own
+files) leaves a pending sync when it was due, as upstream's watcher filters an
+event before it reschedules. A burst past 500 paths, a backend's sign of
+dropped events, a file system unmounted from a watched directory or the project
+root (Linux and macOS) or mounted at a watched directory (macOS), or (on
+Windows) drift found by an idle sentinel, which also registers the root's and
+the followed links' watches again, escalates to one full reconcile, reported as
+RECOVERING until it commits. On macOS a watch whose FSEvents stream fails to
+start is asked again a few times, and a later watch that succeeds starts it
+again with every watch; only a stream still stopped once a start or a link
+change has asked for every watch reports DISABLED. A directory that arrives
+whole is walked and its files join the batch; one holding more than 500
+escalates like a dropped event. A watched directory that is removed or moved
+away, or whose permissions or owner change, escalates to the full reconcile as
+well, without RECOVERING, because the tracked files under it may send no events
+of their own. On Linux, where inotify reports every attribute change alike, a
+time or extended attribute change does too. On macOS a time change does, as a
+mode, owner or access control list change does; a change of a directory's
+extended attributes or Finder information alone does not. On ReFS, a Dev Drive
+included, a tree removed with `std::fs::remove_dir_all` reports only its files'
+removals and none of its directories', so a removal whose known directory is
+gone when the batch goes out counts as that directory's removal, and the batch
+waits the whole debounce like any other
 that owes the full reconcile. A directory removed that way and replaced by
 another tree at the same path before the batch goes out is not seen as
 removed; on Windows the syncing watcher's idle drift sentinel finds the files
@@ -1452,6 +1468,17 @@ moved (its triggers aside) re-resolves every file of its languages whole (the `p
 the frameworks again), and a framework that came
 or went, or an app that moved onto or off a framework that runs only in its
 apps, re-extracts every file, since framework nodes are made at extraction.
+A sync about to re-extract every file for a framework change, or every Lua
+and Luau file because the custom Lua loader names changed or the `lua_loaders`
+row is missing, first removes the rows of those files that are gone from disk
+or at a path where the scan admits no file, judged by a stat; when one went, it
+reads the control inputs, the Dart pubspec manifests and the frameworks again
+from the files left, and when that shows a framework change it judges every
+other file the same way. The rows it records then describe the files it
+leaves, as a fresh index's do, except for a file the stat still passes that the
+re-extraction drops when it reads it (a `.ts` file that became an MPEG-TS
+stream, say): what the sync read there stays in the rows until a later sync
+reads those inputs again, as the CLI's full sync always does.
 The `control_inputs_version` marker is withdrawn and restored with the others,
 and `frameworks_version` only by a sync re-extracting for a framework change.
 The watcher hands a control file's event to the sync, ignored or not, and an
@@ -1471,9 +1498,21 @@ resolution moved into `resolved_refs` and the ones still in `unresolved_refs`),
 only at the sites it refreshes unless the file goes whole, and otherwise, and
 always for `project.godot`, whose extraction reads other files, an in-memory
 extraction, run in parallel across the dependents. Every dependent's new
-resolution state is then written in one transaction. Each mutation acquires the
-store's short-lived `index.lock` writer authority; readers use corroborated state
-and shared leases. A separate persistent `writer.pid` file carries an OS kernel
+resolution state is then written in one transaction. Each mutation holds the
+store's `index.lock` writer authority, an exclusive lease, for as long as it
+writes: briefly for a sync of a few files, and up to minutes for a sync of a
+whole project or a rebuild. Readers use corroborated state and shared leases,
+and a read command or `status` that cannot get its lease within 100 ms names
+the writer from the state slots, a rebuild for `building` and a sync for
+`current`
+([CLI reference](cli.md#read-commands-and-status-while-another-process-writes-the-index)).
+A lease's deadline bounds only the wait for another holder: every acquisition
+checks and opens `index.lock`, then tries its kernel lock at least once, and
+times out only when a try found the lock held and the deadline had passed. A
+lock file that is slow to open, as on a slow network disk,
+therefore never reads as another process writing the index, and a deadline
+that passed before the call still gets its one try.
+A separate persistent `writer.pid` file carries an OS kernel
 exclusive lock for the lifetime of the ONE process allowed to run watcher/catch-up
 services for that project. Its JSON (`pid`, mode, start time) is diagnostic only;
 the kernel lock is authority and is released automatically on process exit.

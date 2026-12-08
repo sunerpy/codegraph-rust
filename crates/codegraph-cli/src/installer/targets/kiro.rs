@@ -5,14 +5,14 @@
 //! `<dir>/.kiro/steering/codegraph.md` — now only swept on install for
 //! self-heal and deleted on uninstall. No permissions concept.
 
-use std::fs;
 use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    ConfigRead, inject_kiro_http_comment, mcp_server_config, read_config_file, read_json_file,
-    remove_codegraph_from_config_file, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    ConfigRead, create_dirs, created_json, delete_file, inject_kiro_http_comment,
+    mcp_server_config, read_config_file, read_json_file, remove_codegraph_from_config_file,
+    reported, reported_jsonc, to_upstream_json, upsert_nested_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -84,10 +84,10 @@ impl AgentTarget for KiroTarget {
     fn install(&self, ctx: &InstallContext, loc: Location, _opts: InstallOptions) -> WriteResult {
         let (mcp, mcp_note) = write_mcp_entry(ctx, loc);
         // Nothing was configured when the file was left unchanged.
-        let configured = mcp.action != FileAction::Skipped;
+        let configured = !mcp.action.left_alone();
         let mut files = vec![mcp];
-        let cleanup = remove_steering_entry(ctx, loc);
-        if cleanup.action == FileAction::Removed {
+        let (cleanup, cleanup_note) = remove_steering_entry(ctx, loc);
+        if cleanup.action != FileAction::NotFound {
             files.push(cleanup);
         }
         let notes = match loc {
@@ -114,7 +114,11 @@ impl AgentTarget for KiroTarget {
         };
         WriteResult {
             files,
-            notes: mcp_note.into_iter().chain(notes).collect(),
+            notes: mcp_note
+                .into_iter()
+                .chain(cleanup_note)
+                .chain(notes)
+                .collect(),
         }
     }
 
@@ -122,13 +126,10 @@ impl AgentTarget for KiroTarget {
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
         let file = mcp_json_path(ctx, loc);
         let (action, note) = remove_codegraph_from_config_file(&file);
-        let files = vec![
-            FileWrite { path: file, action },
-            remove_steering_entry(ctx, loc),
-        ];
+        let (cleanup, cleanup_note) = remove_steering_entry(ctx, loc);
         WriteResult {
-            files,
-            notes: note.into_iter().collect(),
+            files: vec![FileWrite { path: file, action }, cleanup],
+            notes: note.into_iter().chain(cleanup_note).collect(),
         }
     }
 
@@ -155,6 +156,12 @@ impl AgentTarget for KiroTarget {
         }
     }
 
+    // The steering doc an earlier version wrote, which install sweeps:
+    // leaving it does not keep the MCP server from being added.
+    fn other_config_paths(&self, ctx: &InstallContext, loc: Location) -> Vec<PathBuf> {
+        vec![steering_path(ctx, loc)]
+    }
+
     fn supports_skills(&self, _loc: Location) -> bool {
         true
     }
@@ -172,64 +179,49 @@ impl AgentTarget for KiroTarget {
 // passes projectPath per call (v0.21.0). For live auto-update run
 // `codegraph init --target=kiro` per project.
 //
-// The note is for a config that can't be read as UTF-8 text.
+// The note is for a config that can't be read as UTF-8 text or written.
 fn write_mcp_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = mcp_json_path(ctx, loc);
     if let Some(dir) = file.parent() {
-        let _ = fs::create_dir_all(dir);
+        let _ = create_dirs(dir);
     }
     let after = match loc {
         Location::Local => build_kiro_local_mcp_config(ctx),
         Location::Global => mcp_server_config(),
     };
-    let write = match read_config_file(&file) {
-        ConfigRead::Unreadable(note) => {
-            let file = FileWrite {
-                path: file,
-                action: FileAction::Skipped,
-            };
-            return (file, Some(note));
-        }
-        ConfigRead::Unparseable => FileWrite {
-            path: file,
-            action: FileAction::Skipped,
-        },
+    let (action, note) = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
+        ConfigRead::Unparseable => (FileAction::Skipped, None),
         ConfigRead::Missing => {
             let mut config = Map::new();
             upsert_mcp_server(&mut config, "codegraph", after);
-            let _ = write_json_file(&file, &config);
-            inject_kiro_http_comment(&file);
-            FileWrite {
-                path: file,
-                action: FileAction::Created,
-            }
+            created_json(&file, &config)
         }
-        ConfigRead::Parsed(_) => {
-            let action = upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None)
-                .unwrap_or(FileAction::Skipped);
-            if action != FileAction::Skipped {
-                inject_kiro_http_comment(&file);
-            }
-            FileWrite { path: file, action }
-        }
+        ConfigRead::Parsed(_) => reported_jsonc(
+            &file,
+            upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None),
+        ),
     };
-    (write, None)
+    if !action.left_alone() {
+        inject_kiro_http_comment(&file);
+    }
+    (FileWrite { path: file, action }, note)
 }
 
-// Ports removeSteeringEntry (kiro.ts:158).
-fn remove_steering_entry(ctx: &InstallContext, loc: Location) -> FileWrite {
+// Ports removeSteeringEntry (kiro.ts:158). The steering doc is CodeGraph's
+// own, so a link there is deleted like the file, as upstream does (#2768);
+// the note is for a deletion that went wrong.
+fn remove_steering_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Option<String>) {
     let file = steering_path(ctx, loc);
     if !file.exists() {
-        return FileWrite {
+        let file = FileWrite {
             path: file,
             action: FileAction::NotFound,
         };
+        return (file, None);
     }
-    let _ = fs::remove_file(&file);
-    FileWrite {
-        path: file,
-        action: FileAction::Removed,
-    }
+    let (action, note) = reported(&file, delete_file(&file).map(|()| FileAction::Removed));
+    (FileWrite { path: file, action }, note)
 }
 
 pub static KIRO_TARGET: KiroTarget = KiroTarget;
@@ -238,6 +230,7 @@ pub static KIRO_TARGET: KiroTarget = KiroTarget;
 mod tests {
     use super::super::super::shared::KIRO_HTTP_COMMENT_SENTINEL;
     use super::*;
+    use std::fs;
 
     fn ctx() -> InstallContext {
         InstallContext {

@@ -25,8 +25,8 @@ site publishes the references below unchanged.
   extraction tiers, and static-analysis boundaries
 - [Godot static analysis](godot.md) — scenes, resources, scripts, autoloads,
   honesty signals, and known runtime boundaries
-- [Troubleshooting](troubleshooting.md) — opt-in JSONL diagnostics and evidence to
-  include in a report
+- [Troubleshooting](troubleshooting.md) — opt-in JSONL diagnostics, evidence to
+  include in a report, and what to do when SQLite cannot open the index
 
 ## Understand the implementation
 

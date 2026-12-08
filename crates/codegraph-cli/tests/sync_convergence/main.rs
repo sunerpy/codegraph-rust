@@ -48,8 +48,9 @@ use support::{Graph, Indexed, Project};
 
 /// The metadata rows [`run_case`] compares beside the canonical rows, by key
 /// prefix: what the cases that build their trees themselves (`unreadable`,
-/// `unreadable_windows`) compare as well.
-#[cfg(any(unix, windows))]
+/// `unreadable_windows`) and those that run their own flow (a framework or
+/// Lua loader change that finds a stored file gone, in `cases`) compare as
+/// well.
 const METADATA_PREFIXES: &[&str] = &[
     "js_module_surface",
     "cpp_type_surface",

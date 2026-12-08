@@ -1455,6 +1455,44 @@ to match.
   (`codegraph-core/src/config.rs` `is_linked_worktree_dir`,
   [CLI reference](../cli.md#live-file-watch)).
 
+### Ranking
+
+- **Deprioritize rule limits (OD-C82).** colby keeps every non-blank
+  `deprioritize` string in `codegraph.json` and compiles them all with
+  node-ignore (`extractPatternList`, `src/project-config.ts:284-300`;
+  `currentMatcher`, `src/index.ts:263-271`; at `461a5d87`). The port skips a
+  rule longer than 4,096 bytes once normalized, and keeps at most 1,024 rules
+  and 65,536 bytes of rules in one load, `codegraph.json` and `config.toml`
+  together: the rule that would pass either limit is skipped with every rule
+  after it, under one warning (`MAX_RULE_LEN`, `MAX_RULES` and
+  `MAX_RULES_LEN`, `deprioritize.rs`; the
+  [CLI reference](../cli.md#ranking-only-path-de-prioritization)). The port
+  compiles each rule with globset as up to three globs, each a set of its own,
+  for every `codegraph search` and MCP tool call, and without the limits the
+  memory of one load grew with the rules: a rule a few MiB long took GBs,
+  65,536 rules of `*` nearly 2 GB, and under a memory limit the process
+  aborted. The limits bound only the memory compiling the rules takes: each
+  glob that globset matches with a regex also fills a lazy DFA cache of its
+  own while ranking, of up to 10 MiB, which no limit bounds.
+- **Deprioritize rule syntax (#255, OD-C87).** colby compiles each
+  `deprioritize` rule as a gitignore line with node-ignore 7.0.14
+  (`currentMatcher`, `src/index.ts:263-271`; `package-lock.json:2159-2160`;
+  at `461a5d87`), where `{` is an ordinary character (node-ignore
+  `index.js:461-462`). The port has read each rule as globset globs
+  since #255 (`036330cf`), where braces and classes are syntax
+  (`compile_rule`, `deprioritize.rs`; the
+  [CLI reference](../cli.md#ranking-only-path-de-prioritization)). The same
+  text can therefore match different paths on the two sides: `{a,b}/**`
+  matches the files under the folders `a` and `b` here, and those under one
+  folder named `{a,b}` in colby. Anchoring differs too: a leading `/` ties a
+  gitignore line to the root, while the port drops it, so `/foo` matches
+  `foo` at any depth here and only at the root in colby; and a line whose
+  only `/` is a trailing one matches at any depth as a gitignore line, while
+  the port reads `vendor/` as `vendor/**`, which matches only the top-level
+  `vendor`. The port keeps globset's syntax, because reading the rules as
+  gitignore lines would change what the rules users have already written
+  mean.
+
 ### Path order, not index order
 
 Where a walk is capped or the first declaration wins, colby reads same-named
@@ -1740,9 +1778,11 @@ the directory's real path does not change (`watcher.rs`).
   exceeds a debounce configured below it (the environment and config values
   are clamped to at least 100 ms already). A pending path counts as one file
   whether it is a file's own path or an alias of it (`queue_with_aliases`),
-  and a burst that owes a full reconcile (a removed directory, a control
-  file, a sign of dropped events) waits the whole debounce (`watcher.rs`,
-  `quiet_window`).
+  and a burst that owes a full reconcile (a removed directory, a watched
+  directory's permission or owner change, a control file, a sign of dropped
+  events or a mount) waits the whole debounce (`watcher.rs`, `quiet_window`).
+  As in colby, whose `handleChange` filters an event before `scheduleSync`,
+  only an event that queues a path restarts the wait (`queue_path`).
 
 ### Diagnostics
 
@@ -1819,6 +1859,24 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   [MCP reference](../mcp.md#automatic-initialization-opt-in)). It is off by
   default, and while it is off no session builds an index.
 
+### Reads while the index is written
+
+- **Read commands and `status` read nothing under a writer (`475e56b2`,
+  `01873666`; v1.6.4 audit rows 75 and 67).** colby's read commands and
+  `status` open the index read-only while `codegraph index` rebuilds it, and
+  answer from the graph being built: the commands add
+  `An index rebuild ("codegraph index") is running in another process` on
+  stderr, and `status` reports `initialized: true`, the counts so far and
+  `rebuildInProgress: true` (`src/bin/codegraph.ts`). A sync does not block
+  colby's readers. The port keeps its read gate closed while any process holds
+  `index.lock` exclusively, a rebuild or an incremental sync: a read command
+  refuses a running rebuild at once and otherwise waits up to 30 s for the
+  lock, saying on stderr which writer it waits for; `status` reports no
+  statistics, `initialized: false` and `rebuilding: true`, and names the
+  writer on its `State:` line and in `writer` (`main.rs`:
+  `resolve_required_project`, `open_for_read_command`, `cmd_status`; the
+  [CLI reference](../cli.md#read-commands-and-status-while-another-process-writes-the-index)).
+
 ### Installer
 
 - **Files the installer can't read.** colby reads an instructions file
@@ -1849,3 +1907,32 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   skips the mark when it reads the first line and keeps it in front when it
   writes the file (`scan_toml_statements`, `shared.rs`; `split_text`,
   `targets/hermes.rs`).
+- **Links in a project.** colby reads and writes through a linked
+  instructions or config file, or a file in a linked folder, wherever the link
+  leads, at both locations (`atomicWriteFileSync` and `removeFileUnlessLinked`,
+  `src/installer/targets/shared.ts`). The port reads and writes through links
+  the same way at the global location, but a project install, uninstall or
+  refresh neither reads nor changes a file whose real location, through the
+  links on disk, is outside the project or in git metadata in it (a part of
+  the path named `.git`, in any case, as git takes the name), a link into a
+  folder not made yet counting as leading where it would lead, through any
+  folder link on the way, and reads a file in the project only when it is a
+  regular file, not a FIFO, a socket or a device: such a file is reported
+  `Skipped (left unchanged)` with a note that names it and where it leads,
+  and the command exits 0 (`ProjectWrites`, `check_within_project`,
+  `resolved_as_far_as_it_goes`, `is_git_metadata` and `check_readable`,
+  `shared.rs`, with `containment` from `codegraph-core`; the
+  [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
+  On Linux a chain the system can't follow, counting the links in each link's
+  own path, is not judged by where it would lead: it has too many links
+  (`system_gives_up_on`, `shared.rs`).
+- **The permissions of a file it rewrites.** colby writes a file by creating
+  `<path>.tmp.<pid>` with `writeFileSync` and renaming it onto the file
+  (`writeThenRename`, `src/installer/targets/shared.ts`), so the file it
+  replaces takes the permissions a new file gets: a `0600`
+  `~/.codex/config.toml`, or the `0600` file a link leads to, becomes `0644`
+  under a `022` umask. On Linux and macOS the port gives the temporary file
+  the permission bits of the file it replaces before it writes to it, so the
+  file keeps them; a file it makes for the first time gets the default
+  permissions, as colby's does (`keep_permissions`, `shared.rs`; the
+  [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).

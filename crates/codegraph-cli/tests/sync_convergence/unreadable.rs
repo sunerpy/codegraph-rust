@@ -27,9 +27,7 @@
 //! change makes extract every stored file again, and, on Linux, a live
 //! watcher's. Only where a directory cannot be listed, so that no scan can
 //! complete, does a sync tell a link by the record of the links the last full
-//! build followed. One known gap is an ignored case: when that
-//! framework-change pass removes the only file of a directory, the
-//! `control_inputs` rows still list the directory's control files.
+//! build followed.
 //!
 //! Each case changes the permissions of an indexed tree, brings a `cli` tree
 //! (`codegraph sync`) and a `watch` tree (`codegraph_watch::sync_changed_paths`
@@ -1144,9 +1142,6 @@ fn a_file_behind_a_directory_link_whose_target_cannot_be_looked_up_leaves() {
 }
 
 #[test]
-#[ignore = "unscheduled: when the framework-change loop removes the only file of src/lib, the \
-            sync writes the control_inputs rows it computed before the loop, which still list \
-            the control files of src/lib"]
 fn a_file_behind_a_directory_link_whose_target_cannot_be_looked_up_leaves_on_a_framework_change() {
     link_cannot_be_followed(
         "a_file_behind_a_directory_link_whose_target_cannot_be_looked_up_leaves_on_a_framework_change",
@@ -1721,9 +1716,6 @@ fn a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_when_handed
 }
 
 #[test]
-#[ignore = "unscheduled: when the framework-change loop removes the only file of src/lib, the \
-            sync writes the control_inputs rows it computed before the loop, which still list \
-            the control files of src/lib"]
 fn a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_on_a_framework_change() {
     recorded_directory_link_replaced_by_a_file(
         "a_file_behind_a_recorded_directory_link_replaced_by_a_file_leaves_on_a_framework_change",
@@ -1758,11 +1750,12 @@ fn wait_for_a_sync_of(case: &str, synced: &std::sync::Mutex<Vec<String>>, relati
 /// A live watcher (`codegraph_watch::ProjectWatcher` on inotify) sees the
 /// indexed regular file [`REPLACED`] give way to a file link and `src` lose
 /// its search bit in one burst. Reading the links again finds them as they
-/// were, since the scan cannot follow the new link, so the watcher hands the
-/// path to its incremental sync rather than running a full one. That sync
-/// must remove the path's row: `src` lists the path as a link, and a fresh
-/// index of the same disk state has no row for it. No other file is in
-/// `src`, as a watcher hands no file to a sync for a directory's mode change.
+/// were, since the scan cannot follow the new link, so no relink is owed; but
+/// `src`'s mode change runs the full reconcile a watched directory's mode
+/// change runs. That sync must remove the path's row: `src` lists the path as
+/// a link, and a fresh index of the same disk state has no row for it. The
+/// sync handed the path alone is the `Handed` case of
+/// [`replaced_in_a_directory_without_its_search_bit`].
 #[cfg(target_os = "linux")]
 #[test]
 #[allow(clippy::field_reassign_with_default)] // WatchOptions has private test hooks.
@@ -1933,4 +1926,123 @@ fn a_directory_that_cannot_be_listed_leaves_the_record_to_tell_its_links() {
         None,
         "[{CASE}] the watch index's row of {LINK}, which the record names as a link"
     );
+}
+
+/// A live watcher (`codegraph_watch::ProjectWatcher` on inotify) sees
+/// `src/sub`, which holds files alone, lose its search bit, and later get it
+/// back. inotify reports a directory's mode change at the directory alone,
+/// without an event for any file in it, so the watcher reconciles the whole
+/// project: after each change the index equals a fresh `init` of the same
+/// disk state, `c.ts` an error row while `src/sub` cannot be searched and an
+/// indexed file again once it can.
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::field_reassign_with_default)] // WatchOptions has private test hooks.
+fn a_watched_directory_whose_search_bit_goes_and_comes_back_converges_under_a_live_watcher() {
+    use std::sync::{Arc, Mutex};
+
+    use codegraph_watch::{ProjectWatcher, WatchOptions};
+
+    const CASE: &str =
+        "a_watched_directory_whose_search_bit_goes_and_comes_back_converges_under_a_live_watcher";
+    const CANARY: &str = "canary.ts";
+    if !modes_apply(CASE) {
+        return;
+    }
+    let files = [("src/sub/c.ts", SUB_TS), ("src/uses.ts", USES_SUB)];
+    let mut watch = Tree::new("watch", &files);
+    watch.init();
+
+    let synced = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let sink = Arc::clone(&synced);
+    let mut options = WatchOptions::default();
+    options.debounce = Duration::from_millis(200);
+    // No periodic full reconcile: the case is the sync the events start.
+    options.drift_sentinel = None;
+    options.on_sync_complete = Some(Arc::new(move |outcome| {
+        sink.lock()
+            .expect("the completed syncs")
+            .push(outcome.trigger_paths);
+    }));
+    let watcher = ProjectWatcher::start(&watch.root, options)
+        .expect("start the watcher")
+        .expect("watching is enabled for a temporary project");
+    // The backend is reporting once a canary edit reaches a sync.
+    let deadline = Instant::now() + REPORTED_WITHIN;
+    let mut canary = String::new();
+    for round in 1.. {
+        canary = format!("export const canary = {round};\n");
+        watch.write(CANARY, &canary, round);
+        std::thread::sleep(Duration::from_millis(250));
+        if synced
+            .lock()
+            .expect("the completed syncs")
+            .iter()
+            .flatten()
+            .any(|path| path == CANARY)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "[{CASE}] the live watcher never reported the canary edit"
+        );
+    }
+    // The watcher has run every sync the edits so far started once a second
+    // passes without one and nothing is pending.
+    let settle = |after: &str| {
+        let deadline = Instant::now() + REPORTED_WITHIN;
+        loop {
+            synced.lock().expect("the completed syncs").clear();
+            std::thread::sleep(Duration::from_secs(1));
+            if synced.lock().expect("the completed syncs").is_empty()
+                && watcher.pending_files().is_empty()
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "[{CASE}] the live watcher kept syncing after {after}"
+            );
+        }
+    };
+    settle("the canary edit");
+    let fresh_files = [
+        ("src/sub/c.ts", SUB_TS),
+        ("src/uses.ts", USES_SUB),
+        (CANARY, canary.as_str()),
+    ];
+
+    for (mode, step) in [(0o644, "loses its search bit"), (0o755, "gets it back")] {
+        watch.chmod("src/sub", mode);
+        let deadline = Instant::now() + REPORTED_WITHIN;
+        while synced.lock().expect("the completed syncs").is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "[{CASE}] no sync ran within {REPORTED_WITHIN:?} after src/sub {step}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        settle(&format!("src/sub {step}"));
+        let mut fresh = Tree::new("fresh", &fresh_files);
+        fresh.chmod("src/sub", mode);
+        fresh.init();
+        let case = format!("{CASE}: src/sub {step}");
+        if mode == 0o644 {
+            assert_rows(
+                &case,
+                &[&fresh, &watch],
+                "src/sub/c.ts",
+                &FileStamp::read_failed(DENIED),
+            );
+        } else {
+            let row = watch.file_row("src/sub/c.ts");
+            assert!(
+                row.as_ref().is_some_and(|row| row.nodes > 0),
+                "[{case}] the watch index holds src/sub/c.ts again: {row:?}"
+            );
+        }
+        assert_converges(&case, &fresh, &[&watch]);
+    }
+    watcher.stop();
 }

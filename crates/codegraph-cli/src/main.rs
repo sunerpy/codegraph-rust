@@ -253,6 +253,9 @@ fn cli_main() {
         if let Some(guidance) = codegraph_store::wsl_shared_index_guidance(err.as_ref()) {
             eprint!("{guidance}");
         }
+        if let Some(guidance) = codegraph_store::sqlite_open_guidance(err.as_ref()) {
+            eprint!("{guidance}");
+        }
         std::process::exit(auto_init::exit_code(&err));
     }
 }
@@ -1395,18 +1398,6 @@ fn cmd_self_update(check: bool, force: bool, tag: Option<String>) -> Result<()> 
     Ok(())
 }
 
-/// Claude Code `UserPromptSubmit` payload piped on stdin: `{"prompt", "cwd"}`
-/// (upstream `bin/codegraph.ts:1199-1201`). Permissive: extra fields are
-/// ignored and a non-JSON body is handled by the raw-string fallback in
-/// [`cmd_prompt_hook`], so this never fails the hook.
-#[derive(Debug, Default, serde::Deserialize)]
-struct PromptHookPayload {
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    cwd: Option<String>,
-}
-
 /// Claude Code's documented inline hook-output limit (#1694). Larger output is
 /// persisted to a file and the model sees only a short preview.
 const CLAUDE_CODE_INLINE_HOOK_OUTPUT_LIMIT: usize = 10_000;
@@ -1447,8 +1438,27 @@ fn is_task_notification_wrapper(prompt: &str) -> bool {
 /// that is entirely that envelope, its opening tag bare or followed by
 /// whitespace and attributes, is skipped (upstream v1.6.2 `isAgentMessage`).
 fn is_agent_message_wrapper(prompt: &str) -> bool {
+    is_whole_envelope(prompt, "agent-message")
+}
+
+/// A message another local Claude Code session sends to this one arrives as a
+/// `<cross-session-message from="…">…</cross-session-message>` prompt, which
+/// the hook receives too (upstream #2798). Same rule as
+/// [`is_agent_message_wrapper`]: only a prompt that is entirely that envelope
+/// is skipped.
+fn is_cross_session_message_wrapper(prompt: &str) -> bool {
+    is_whole_envelope(prompt, "cross-session-message")
+}
+
+/// Whether `prompt`, past leading and trailing whitespace, is entirely one
+/// `<tag …>…</tag>` envelope whose opening tag is bare or followed by
+/// whitespace and attributes.
+fn is_whole_envelope(prompt: &str, tag: &str) -> bool {
     let trimmed = prompt.trim_matches(char::is_whitespace);
-    let Some(rest) = trimmed.strip_prefix("<agent-message") else {
+    let Some(rest) = trimmed
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_prefix(tag))
+    else {
         return false;
     };
     let Some(open_end) = rest.find('>') else {
@@ -1456,7 +1466,76 @@ fn is_agent_message_wrapper(prompt: &str) -> bool {
     };
     let attributes = &rest[..open_end];
     (attributes.is_empty() || attributes.starts_with(char::is_whitespace))
-        && rest[open_end + 1..].ends_with("</agent-message>")
+        && rest[open_end + 1..].ends_with(&format!("</{tag}>"))
+}
+
+/// The opening of a block of host status Claude Code's desktop app puts in
+/// front of the prompt it submits.
+const SYSTEM_REMINDER_OPEN: &str = "<system-reminder";
+/// The closing tag of that block.
+const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
+
+/// The prompt the user typed, without the `<system-reminder>…</system-reminder>`
+/// blocks Claude Code's desktop app puts in front of it, such as which other
+/// local sessions are linked (upstream #2798). The hook receives them as part
+/// of the prompt, but they are the host's status, not the user's words: gated
+/// and explored on, they made a bare "yes" inject context about the reminder,
+/// and they hid a task notification, a subagent hand-back or another session's
+/// message behind them from the envelope checks.
+///
+/// Every complete block (an opening tag that is bare or followed by whitespace
+/// and attributes holding no `<` or `>`, through the next closing tag) gives
+/// way to a line break, and the rest is trimmed. A `<system-reminder>` the user
+/// only mentions, with no closing tag after it, stays. Only the text up to the
+/// last closing tag can hold a complete block, and an attribute run stops at
+/// the next `<`, so the scan stays linear however many tags a pasted prompt
+/// leaves open.
+fn strip_system_reminders(prompt: &str) -> std::borrow::Cow<'_, str> {
+    let Some(last_close) = prompt.rfind(SYSTEM_REMINDER_CLOSE) else {
+        return std::borrow::Cow::Borrowed(prompt.trim());
+    };
+    let head_end = last_close + SYSTEM_REMINDER_CLOSE.len();
+    let mut kept = String::with_capacity(prompt.len());
+    let mut rest = &prompt[..head_end];
+    while let Some(open) = rest.find(SYSTEM_REMINDER_OPEN) {
+        let after_name = &rest[open + SYSTEM_REMINDER_OPEN.len()..];
+        let block_end = system_reminder_tag_len(after_name).and_then(|tag_len| {
+            after_name[tag_len..]
+                .find(SYSTEM_REMINDER_CLOSE)
+                .map(|close| tag_len + close + SYSTEM_REMINDER_CLOSE.len())
+        });
+        match block_end {
+            Some(end) => {
+                kept.push_str(&rest[..open]);
+                kept.push('\n');
+                rest = &after_name[end..];
+            }
+            // `<system-reminders>`, an opening tag another `<` breaks, or
+            // one no closing tag follows: the user's text, kept.
+            None => {
+                kept.push_str(&rest[..open + SYSTEM_REMINDER_OPEN.len()]);
+                rest = after_name;
+            }
+        }
+    }
+    kept.push_str(rest);
+    kept.push_str(&prompt[head_end..]);
+    std::borrow::Cow::Owned(kept.trim().to_owned())
+}
+
+/// How much of `after_name`, the text right after a `<system-reminder` tag
+/// name, the rest of the opening tag takes: a `>` at once, or whitespace and
+/// attributes up to the first `>`. `None` when it is no opening tag, as when a
+/// `<` comes before that `>`.
+fn system_reminder_tag_len(after_name: &str) -> Option<usize> {
+    if after_name.starts_with('>') {
+        return Some(1);
+    }
+    if !after_name.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let end = after_name.find(['<', '>'])?;
+    after_name[end..].starts_with('>').then_some(end + 1)
 }
 
 /// `codegraph prompt-hook` — the Claude `UserPromptSubmit` hook entry point,
@@ -1469,11 +1548,19 @@ fn is_agent_message_wrapper(prompt: &str) -> bool {
 /// - silent — nothing verified → zero-cost no-op.
 ///
 /// Input: an explicit `--query`/positional arg (raw-string path) wins; else
-/// stdin is parsed as the `{prompt,cwd}` JSON payload, falling back to treating
-/// the raw stdin as the literal query. Project resolution: payload `.cwd` →
+/// stdin that is JSON is the `{prompt,cwd}` payload, of which only a string
+/// `prompt` is the query (none when it is empty or blank, of another type or
+/// missing, or when the JSON is not an object) and only a string `cwd` is
+/// read, and only stdin that is not JSON is the literal query. Either way the
+/// desktop app's `<system-reminder>` blocks are removed first
+/// ([`strip_system_reminders`]), and a prompt that is then empty, or entirely
+/// a host envelope (a task notification, a subagent hand-back, another
+/// session's message), gets nothing. Project resolution: payload `.cwd` →
 /// `--path` → cwd; a system or credential folder gets nothing
-/// ([`prompt_hook_project`]). Honors the `CODEGRAPH_NO_PROMPT_HOOK`/`CODEGRAPH_PROMPT_HOOK`
-/// kill-switch. Degradable by contract: every failure path exits 0 silently.
+/// ([`prompt_hook_project`]), and so does an index another process is writing
+/// once the hook has waited [`STATUS_LEASE_TIMEOUT`] for its lease. Honors the
+/// `CODEGRAPH_NO_PROMPT_HOOK`/`CODEGRAPH_PROMPT_HOOK` kill-switch. Degradable
+/// by contract: every failure path exits 0 silently.
 fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
     if matches!(std::env::var("CODEGRAPH_NO_PROMPT_HOOK"), Ok(v) if v == "1")
         || matches!(std::env::var("CODEGRAPH_PROMPT_HOOK"), Ok(v) if v == "0")
@@ -1487,22 +1574,41 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         _ => {
             let mut buf = String::new();
             io::stdin().read_to_string(&mut buf).ok();
-            match serde_json::from_str::<PromptHookPayload>(&buf) {
-                Ok(payload) => match payload.prompt {
-                    Some(p) if !p.trim().is_empty() => (p, payload.cwd),
-                    _ => (buf, None),
-                },
+            match serde_json::from_str::<serde_json::Value>(&buf) {
+                // Stdin that is JSON is Claude Code's `UserPromptSubmit`
+                // payload, whatever its shape, and only its string `prompt`
+                // and string `cwd` are read: any other prompt, or JSON that is
+                // not an object, is no query, and the payload's text is never
+                // read as one. A key given twice counts with its last value.
+                Ok(payload) => {
+                    let text = |key: &str| {
+                        payload
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    };
+                    (text("prompt").unwrap_or_default(), text("cwd"))
+                }
+                // Only stdin that is not JSON is the query, whole.
                 Err(_) => (buf, None),
             }
         }
     };
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(());
-    }
-    // System-injected task notifications and subagent hand-backs are not
-    // user prompts (#1832, #2184).
-    if is_task_notification_wrapper(query) || is_agent_message_wrapper(query) {
+    // The desktop app's `<system-reminder>` blocks are host status, not what
+    // the user typed: each complete block gives way to a line break, leading
+    // and trailing whitespace is then trimmed, and the gate and explore see
+    // only what is left (#2798). The project comes from the payload's cwd,
+    // `--path` or the working directory, never from the prompt.
+    let stripped = strip_system_reminders(&query);
+    let query = stripped.as_ref();
+    // Nothing is no prompt, and neither are system-injected task
+    // notifications, subagent hand-backs and messages from other sessions:
+    // exit before any project lookup or explore work (#1832, #2184, #2798).
+    if query.is_empty()
+        || is_task_notification_wrapper(query)
+        || is_agent_message_wrapper(query)
+        || is_cross_session_message_wrapper(query)
+    {
         return Ok(());
     }
 
@@ -1523,10 +1629,15 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         return Ok(());
     }
 
-    // Project resolution: payload .cwd → --path → cwd.
-    let start = match payload_cwd {
-        Some(c) if !c.trim().is_empty() => absolute_path(PathBuf::from(c)),
-        _ => absolute_path(path.unwrap_or_else(|| PathBuf::from("."))),
+    // Project resolution: payload .cwd → --path → cwd. A spelling that names
+    // no share is refused as a network path, and the hook stays out of it as
+    // it stays out of every folder the guard refuses.
+    let given = match payload_cwd {
+        Some(c) if !c.trim().is_empty() => PathBuf::from(c),
+        _ => path.unwrap_or_else(|| PathBuf::from(".")),
+    };
+    let Ok(start) = given_path(given) else {
+        return Ok(());
     };
     let Some(project) = prompt_hook_project(&start) else {
         return Ok(());
@@ -1535,7 +1646,12 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
         return Ok(());
     }
 
-    let engine = match codegraph_mcp::CodeGraphEngine::open(&project) {
+    // A process writing the index, a rebuild or an incremental sync, holds its
+    // lease exclusively. The hook runs on every prompt, so it waits for the
+    // lease only as long as `status` does and then stays out, injecting
+    // nothing, instead of holding the prompt as long as a read command waits
+    // (#2936).
+    let engine = match codegraph_mcp::CodeGraphEngine::open_within(&project, STATUS_LEASE_TIMEOUT) {
         Ok(engine) => engine,
         Err(_) => return Ok(()),
     };
@@ -1640,7 +1756,7 @@ fn cmd_init(
     _yes: bool,
     diagnostics: DiagnosticArgs,
 ) -> Result<()> {
-    let project = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let project = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     if auto_init::is_internal() {
         return auto_init::outcome(init_for_auto_init(&project, &diagnostics), &project);
     }
@@ -2177,9 +2293,9 @@ fn cmd_index(
     // The folder named (or the current one) is refused before any index is
     // looked for in or above it, as `init` refuses it; the project found is
     // checked again below.
-    guard_indexable_root(&absolute_path(
+    guard_indexable_root(&given_path(
         path.as_deref().unwrap_or_else(|| Path::new(".")),
-    ))?;
+    )?)?;
     let project = resolve_required_rebuild_project(path, allow_ancestor)?;
     guard_indexable_root(&project)?;
     let paths = index_paths(&project)?;
@@ -2234,9 +2350,9 @@ fn sync_project_with(
         Some(refused) => Err(anyhow!("{}", sync_refusal_message(root, &refused))),
         None => Ok(()),
     };
-    refuse(&absolute_path(
+    refuse(&given_path(
         path.as_deref().unwrap_or_else(|| Path::new(".")),
-    ))?;
+    )?)?;
     let project = resolve(path)?;
     refuse(&project)?;
     Ok(project)
@@ -2457,8 +2573,21 @@ fn cmd_sync(path: Option<PathBuf>, quiet: bool, diagnostics: DiagnosticArgs) -> 
     Ok(())
 }
 
+/// A path as `status --json` gives it: the path itself when it is UTF-8, and
+/// otherwise its lossy reading, each byte that is not UTF-8 shown as U+FFFD,
+/// as the text output shows it. A JSON string cannot hold such a path, and
+/// serializing the `Path` itself fails.
+fn path_json(path: &Path) -> serde_json::Value {
+    serde_json::Value::String(path.to_string_lossy().into_owned())
+}
+
+/// [`path_json`] for each path of `paths`.
+fn paths_json(paths: &[PathBuf]) -> serde_json::Value {
+    paths.iter().map(|path| path_json(path)).collect()
+}
+
 fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
-    let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     let project = resolve_project_path_optional(&start);
     // Fail closed on an unsafe/aliased/overlapping configured root: status must
     // surface the stable diagnostic, NOT mask an invalid `CODEGRAPH_DIR` as a
@@ -2494,20 +2623,20 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "missing",
                     "extractionStatusDetail": detail,
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2534,20 +2663,20 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "current",
                     "extractionStatusDetail": error.to_string(),
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2577,21 +2706,21 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "current",
                     "extractionStatusDetail": error.to_string(),
                     "recoveryCommand": recovery,
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2630,21 +2759,21 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
                 let mut status = json!({
                     "initialized": false,
                     "version": VERSION,
-                    "projectPath": project,
-                    "indexPath": index_root,
+                    "projectPath": path_json(&project),
+                    "indexPath": path_json(&index_root),
                     "lastIndexed": null,
-                    "dbPath": db,
+                    "dbPath": path_json(&db),
                     "dbExists": db_exists,
                     "dbSizeBytes": db_size,
                     "extractionStatus": "current",
                     "extractionStatusDetail": error.to_string(),
                     "recoveryCommand": null,
                     "legacyIndexPresent": legacy_index_present,
-                    "legacyIndexPaths": legacy_index_paths,
+                    "legacyIndexPaths": paths_json(&legacy_index_paths),
                     "daemonRunning": daemon_running,
-                    "daemonPidPath": daemon_pid_path,
-                    "daemonSocketPath": daemon_socket_path,
-                    "daemonLogPath": daemon_log_path,
+                    "daemonPidPath": path_json(&daemon_pid_path),
+                    "daemonSocketPath": path_json(&daemon_socket_path),
+                    "daemonLogPath": path_json(&daemon_log_path),
                 });
                 if wal_size > 0 {
                     status["walSizeBytes"] = json!(wal_size);
@@ -2681,32 +2810,37 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     if status_open.rebuilding {
+        // Another process holds the lease exclusively, so nothing of the
+        // index is read, only the state slots that name the writer.
+        let writer = IndexWriter::observe(&resolved);
         if json_output {
-            print_json(&json!({
-                // The exclusive owner may be between lifecycle publications.
-                // DB presence alone cannot corroborate a readable Current index.
-                "initialized": false,
+            let mut status = json!({
                 "version": VERSION,
-                "projectPath": project,
-                "indexPath": index_root,
-                "lastIndexed": null,
-                "rebuilding": true,
-                "dbPath": db,
+                "projectPath": path_json(&project),
+                "indexPath": path_json(&index_root),
+                "dbPath": path_json(&db),
                 "dbExists": db_exists,
-                "extractionStatus": null,
-                "extractionStatusDetail": "rebuilding",
                 "legacyIndexPresent": legacy_index_present,
-                "legacyIndexPaths": legacy_index_paths,
+                "legacyIndexPaths": paths_json(&legacy_index_paths),
                 "daemonRunning": daemon_running,
-                "daemonPidPath": daemon_pid_path,
-                "daemonSocketPath": daemon_socket_path,
-                "daemonLogPath": daemon_log_path,
-            }))?;
+                "daemonPidPath": path_json(&daemon_pid_path),
+                "daemonSocketPath": path_json(&daemon_socket_path),
+                "daemonLogPath": path_json(&daemon_log_path),
+            });
+            if let (Some(status), serde_json::Value::Object(busy)) =
+                (status.as_object_mut(), busy_status_fields(writer))
+            {
+                status.extend(busy);
+            }
+            print_json(&status)?;
         } else {
             println!("\nCodeGraph Status\n");
             println!("Project: {}", project.display());
             println!("DB Path: {}", db.display());
-            println!("State:   rebuilding");
+            println!(
+                "State:   {}",
+                writer.map_or("rebuilding", IndexWriter::doing)
+            );
         }
         return Ok(());
     }
@@ -2728,19 +2862,19 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             let mut status = json!({
                 "initialized": false,
                 "version": VERSION,
-                "projectPath": project,
-                "indexPath": index_root,
+                "projectPath": path_json(&project),
+                "indexPath": path_json(&index_root),
                 "lastIndexed": null,
-                "dbPath": db,
+                "dbPath": path_json(&db),
                 "dbExists": db_exists,
                 "extractionStatus": extraction_status_name(&extraction_status),
                 "extractionStatusDetail": extraction_status_detail,
                 "legacyIndexPresent": legacy_index_present,
-                "legacyIndexPaths": legacy_index_paths,
+                "legacyIndexPaths": paths_json(&legacy_index_paths),
                 "daemonRunning": daemon_running,
-                "daemonPidPath": daemon_pid_path,
-                "daemonSocketPath": daemon_socket_path,
-                "daemonLogPath": daemon_log_path,
+                "daemonPidPath": path_json(&daemon_pid_path),
+                "daemonSocketPath": path_json(&daemon_socket_path),
+                "daemonLogPath": path_json(&daemon_log_path),
             });
             if matches!(&extraction_status, ExtractionStatus::Building { .. }) {
                 status["recoveryCommand"] = json!(if uninit_tombstone_present(&resolved) {
@@ -2873,8 +3007,8 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
         let mut status = json!({
             "initialized": true,
             "version": VERSION,
-            "projectPath": project,
-            "indexPath": index_root,
+            "projectPath": path_json(&project),
+            "indexPath": path_json(&index_root),
             "lastIndexed": last_indexed.map(iso_like_millis),
             "fileCount": counts.file_count,
             "nodeCount": counts.node_count,
@@ -2894,16 +3028,16 @@ fn cmd_status(path: Option<PathBuf>, json_output: bool) -> Result<()> {
             },
             "worktreeMismatch": null,
             "index": index_obj,
-                "dbPath": db,
+                "dbPath": path_json(&db),
                 "dbExists": db_exists,
                 "extractionStatus": extraction_status_name(&extraction_status),
                 "extractionStatusDetail": extraction_status.to_string(),
                 "legacyIndexPresent": legacy_index_present,
-                "legacyIndexPaths": legacy_index_paths,
+                "legacyIndexPaths": paths_json(&legacy_index_paths),
                 "daemonRunning": daemon_running,
-            "daemonPidPath": daemon_pid_path,
-            "daemonSocketPath": daemon_socket_path,
-            "daemonLogPath": daemon_log_path,
+            "daemonPidPath": path_json(&daemon_pid_path),
+            "daemonSocketPath": path_json(&daemon_socket_path),
+            "daemonLogPath": path_json(&daemon_log_path),
         });
         if wal_size > 0 {
             status["walSizeBytes"] = json!(wal_size);
@@ -3160,9 +3294,13 @@ mod status_contract_tests {
     //! `status --json` names each `extractionStatus` for the scripts and agents
     //! that match on it: a new state adds a name and renames none, and each
     //! detail keeps its text.
-    use super::{extraction_status_name, status_extraction_detail};
+    use super::{
+        IndexWriter, busy_status_fields, extraction_status_name, path_json, paths_json,
+        status_extraction_detail,
+    };
     use codegraph_store::{CorruptReason, ExtractionStatus, ReplacedReason};
-    use std::path::Path;
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
 
     const REPLACED_REASONS: [ReplacedReason; 3] = [
         ReplacedReason::BindingMissing,
@@ -3239,6 +3377,75 @@ mod status_contract_tests {
         ] {
             assert_eq!(status_extraction_detail(&status, false, project), detail);
         }
+    }
+
+    /// While another process holds the lease, `rebuilding` stays `true`
+    /// whichever process it is, the other fields keep the values they had
+    /// before `writer` was added, and `writer` names a rebuild for
+    /// `building`, a sync for `current`, and nothing for any other state.
+    #[test]
+    fn a_busy_status_keeps_rebuilding_true_and_names_the_writer() {
+        let mut cases = vec![
+            (ExtractionStatus::Building { built: 24 }, json!("rebuild")),
+            (ExtractionStatus::Current, json!("sync")),
+            (ExtractionStatus::Uninitialized, Value::Null),
+            (ExtractionStatus::Missing, Value::Null),
+            (ExtractionStatus::Outdated { built: 23 }, Value::Null),
+            (ExtractionStatus::Future { built: 25 }, Value::Null),
+            (corrupt(), Value::Null),
+        ];
+        cases.extend(
+            REPLACED_REASONS.map(|reason| (ExtractionStatus::Replaced { reason }, Value::Null)),
+        );
+        for (status, writer) in cases {
+            assert_eq!(
+                busy_status_fields(IndexWriter::of(&status)),
+                json!({
+                    "initialized": false,
+                    "lastIndexed": null,
+                    "rebuilding": true,
+                    "writer": writer,
+                    "extractionStatus": null,
+                    "extractionStatusDetail": "rebuilding",
+                }),
+                "{status}"
+            );
+        }
+        assert_eq!(IndexWriter::Rebuild.doing(), "rebuilding");
+        assert_eq!(IndexWriter::Sync.doing(), "syncing");
+    }
+
+    /// A UTF-8 path is given as serializing the path itself gives it, so the
+    /// JSON of a UTF-8 project is what it was.
+    #[test]
+    fn a_utf8_path_reads_as_the_path_itself_serializes() {
+        let paths = [
+            PathBuf::from("/work/app"),
+            PathBuf::from("/work/app/.codegraph/codegraph.db"),
+            PathBuf::from("/work/café/日本"),
+            PathBuf::from("C:\\work\\app"),
+            PathBuf::from(""),
+        ];
+        for path in &paths {
+            assert_eq!(
+                path_json(path),
+                serde_json::to_value(path).unwrap(),
+                "{path:?}"
+            );
+        }
+        assert_eq!(paths_json(&paths), serde_json::to_value(paths).unwrap());
+        assert_eq!(paths_json(&[]), json!([]));
+    }
+
+    /// A path that is not UTF-8 reads lossily, each such byte as U+FFFD,
+    /// where serializing the path itself fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_reads_lossily() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/work/app\xFF"));
+        assert!(serde_json::to_value(path).is_err());
+        assert_eq!(path_json(path), json!("/work/app\u{FFFD}"));
     }
 }
 
@@ -3503,7 +3710,7 @@ fn cmd_serve(
         return cmd_serve_http(path, &http_addr, detach);
     }
     let explicit_path = path.is_some();
-    let search_from = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let search_from = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     let resolution = codegraph_mcp::resolve_server_root(&search_from, true);
     let project_root = serve_default_root(&search_from, &resolution, resolve_project_path_optional);
     if resolution.via_subproject_scan {
@@ -3676,18 +3883,16 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
     let addr = resolve_http_addr(http_addr)?;
     let addr_key = addr.to_string();
 
-    let (project, mode) = match path {
+    let (project, mode) = match path.map(given_path).transpose()? {
         // A folder the root guard refuses is pinned as given: the server says
         // so once at startup and refuses it on every call. Nothing walks up
         // from it or asks the file system about it first, so an index above
         // it is not served and a network path is not touched.
-        Some(raw)
-            if codegraph_core::root_guard::sensitive_refusal(&absolute_path(&raw)).is_some() =>
-        {
-            (Some(absolute_path(raw)), HttpMode::Pinned)
+        Some(start) if codegraph_core::root_guard::sensitive_refusal(&start).is_some() => {
+            (Some(start), HttpMode::Pinned)
         }
-        Some(raw) => {
-            let project = resolve_project_path_optional(&absolute_path(raw));
+        Some(start) => {
+            let project = resolve_project_path_optional(&start);
             let db = db_path(&project)?;
             if !db.is_file() {
                 anyhow::bail!(
@@ -6394,7 +6599,8 @@ mod root_refusal_tests {
 mod prompt_hook_output_tests {
     use super::{
         CLAUDE_CODE_INLINE_HOOK_OUTPUT_LIMIT, PROMPT_HOOK_MAX_INJECT, cap_prompt_hook_injection,
-        is_agent_message_wrapper, is_task_notification_wrapper,
+        is_agent_message_wrapper, is_cross_session_message_wrapper, is_task_notification_wrapper,
+        strip_system_reminders,
     };
 
     #[test]
@@ -6461,6 +6667,169 @@ mod prompt_hook_output_tests {
             "<task-notification>done</task-notification>\n\n"
         ));
     }
+
+    #[test]
+    fn cross_session_message_gate_takes_only_a_prompt_that_is_the_whole_envelope() {
+        let message = "<cross-session-message from=\"local_5f0c2a1e\" name=\"trace-auth\">\nTraced how AuthService.login calls TokenStore.save.\n</cross-session-message>";
+        assert!(is_cross_session_message_wrapper(message));
+        assert!(is_cross_session_message_wrapper(&format!(" \n{message}\n")));
+        assert!(is_cross_session_message_wrapper(
+            "<cross-session-message>trace AuthService login flow</cross-session-message>"
+        ));
+        assert!(is_cross_session_message_wrapper(
+            "<cross-session-message\n  from=\"a\"\n>multi\nline</cross-session-message>"
+        ));
+        assert!(!is_cross_session_message_wrapper(&format!(
+            "Why does {message} trigger the hook?"
+        )));
+        assert!(!is_cross_session_message_wrapper(&format!(
+            "{message} Explain this."
+        )));
+        assert!(!is_cross_session_message_wrapper(
+            "<cross-session-messages>trace AuthService</cross-session-messages>"
+        ));
+        assert!(!is_cross_session_message_wrapper(
+            "<cross-session-message from=\"x\">trace AuthService"
+        ));
+        assert!(!is_cross_session_message_wrapper(
+            "<cross-session-message from=\"x\""
+        ));
+        assert!(!is_cross_session_message_wrapper("trace AuthService login"));
+        // The rule of each envelope stays its own.
+        assert!(!is_agent_message_wrapper(message));
+        assert!(!is_cross_session_message_wrapper(
+            "<agent-message from=\"a\">report</agent-message>"
+        ));
+    }
+
+    const REMINDER: &str = "<system-reminder>\nLinked sessions now (status, not an instruction): trace-auth = local_5f0c2a1e (working).\n</system-reminder>";
+
+    #[test]
+    fn reminders_in_front_of_the_prompt_are_dropped_however_they_are_separated() {
+        assert_eq!(
+            strip_system_reminders(&format!("{REMINDER}\n\nhow does AuthService.login work?")),
+            "how does AuthService.login work?"
+        );
+        assert_eq!(
+            strip_system_reminders(&format!("{REMINDER}\n{REMINDER}\n\nyes")),
+            "yes"
+        );
+        assert_eq!(strip_system_reminders(&format!("{REMINDER}yes")), "yes");
+        assert_eq!(
+            strip_system_reminders(&format!("{REMINDER}\r\n\r\nyes")),
+            "yes"
+        );
+        assert_eq!(
+            strip_system_reminders(
+                "<system-reminder source=\"desktop\">status</system-reminder>\nyes"
+            ),
+            "yes"
+        );
+        assert_eq!(
+            strip_system_reminders(
+                "<system-reminder\n  source=\"desktop\"\n>status</system-reminder>\tyes"
+            ),
+            "yes"
+        );
+    }
+
+    #[test]
+    fn a_prompt_of_only_reminders_leaves_nothing() {
+        assert_eq!(strip_system_reminders(REMINDER), "");
+        assert_eq!(
+            strip_system_reminders(&format!(" \n{REMINDER}\n\n{REMINDER}\n")),
+            ""
+        );
+        assert_eq!(
+            strip_system_reminders("<system-reminder></system-reminder>"),
+            ""
+        );
+    }
+
+    #[test]
+    fn text_around_a_reminder_elsewhere_stays_and_envelopes_are_left_for_their_checks() {
+        assert_eq!(
+            strip_system_reminders(&format!("why does the hook react to this?\n\n{REMINDER}")),
+            "why does the hook react to this?"
+        );
+        assert_eq!(
+            strip_system_reminders(&format!("log line one\n{REMINDER}\nlog line two")),
+            "log line one\n\n\nlog line two"
+        );
+        assert_eq!(
+            strip_system_reminders(&format!("before{REMINDER}after")),
+            "before\nafter"
+        );
+        let envelope =
+            "<cross-session-message from=\"local_x\">trace AuthService</cross-session-message>";
+        let prompt = format!("{REMINDER}\n\n{envelope}");
+        let stripped = strip_system_reminders(&prompt);
+        assert_eq!(stripped, envelope);
+        assert!(is_cross_session_message_wrapper(&stripped));
+        assert!(is_task_notification_wrapper(&strip_system_reminders(
+            &format!("{REMINDER}\n<task-notification>done</task-notification>")
+        )));
+        assert!(is_agent_message_wrapper(&strip_system_reminders(&format!(
+            "{REMINDER}\n{REMINDER}\n\n<agent-message from=\"a\">report</agent-message>"
+        ))));
+    }
+
+    /// A block ends at the first closing tag after it, so what the user wrote
+    /// between two reminders stays.
+    #[test]
+    fn text_between_two_reminders_stays() {
+        assert_eq!(
+            strip_system_reminders(&format!("{REMINDER}\nkeep this\n{REMINDER}\nyes")),
+            "keep this\n\n\nyes"
+        );
+        assert_eq!(
+            strip_system_reminders(
+                "<system-reminder>a</system-reminder> b <system-reminder>c</system-reminder>"
+            ),
+            "b"
+        );
+    }
+
+    #[test]
+    fn a_prompt_that_only_mentions_the_tag_is_left_alone() {
+        for prompt in [
+            "how does AuthService.login work?",
+            "why does <system-reminder> show up in the hook input?",
+            "<system-reminders>trace AuthService</system-reminders>",
+            "<system-reminder-extra>trace AuthService</system-reminder>",
+            "a stray </system-reminder> closing tag",
+            "<system-reminder x=1 <b>trace</b></system-reminder>",
+        ] {
+            assert_eq!(strip_system_reminders(prompt), prompt, "{prompt:?}");
+        }
+        assert_eq!(
+            strip_system_reminders("  a padded question\n"),
+            "a padded question"
+        );
+    }
+
+    #[test]
+    fn a_long_pasted_prompt_full_of_tags_is_scanned_in_linear_time() {
+        // Opening tags another `<` breaks, then a closing tag at the end.
+        let mut broken = "<system-reminder x=1 ".repeat(50_000);
+        broken.push('\n');
+        broken.push_str(&"word ".repeat(20_000));
+        broken.push_str("</system-reminder>");
+        // Complete opening tags no closing tag follows.
+        let unclosed = "<system-reminder>".repeat(60_000);
+        // The same, closed once at the end: one block.
+        let closed_once = format!("{unclosed}</system-reminder>");
+        assert!(broken.len() > 1_000_000 && unclosed.len() > 1_000_000);
+        let started = std::time::Instant::now();
+        assert_eq!(strip_system_reminders(&broken), broken.trim());
+        assert_eq!(strip_system_reminders(&unclosed), unclosed);
+        assert_eq!(strip_system_reminders(&closed_once), "");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "stripping three 1 MB prompts took {:?}",
+            started.elapsed()
+        );
+    }
 }
 
 /// What `unlock` did with the project's daemon record: whether it removed it,
@@ -6520,7 +6889,7 @@ fn unlock_daemon_record(project: &Path) -> Result<(bool, Option<String>)> {
 }
 
 fn cmd_unlock(path: Option<PathBuf>) -> Result<()> {
-    let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     index_paths(&start)?;
     let project = resolve_project_path_optional(&start);
     warn_ancestor_index_retarget(&start, &project);
@@ -6895,7 +7264,7 @@ fn cmd_explore(
     json_output: bool,
 ) -> Result<()> {
     let project = resolve_required_project(path)?;
-    let engine = codegraph_mcp::CodeGraphEngine::open(&project)?;
+    let engine = open_engine(&project)?;
     let mut args = json!({ "query": query });
     if let Some(max_files) = max_files {
         args["maxFiles"] = json!(max_files);
@@ -6913,7 +7282,7 @@ fn cmd_node(
     strict: bool,
 ) -> Result<()> {
     let project = resolve_required_project(path)?;
-    let engine = codegraph_mcp::CodeGraphEngine::open(&project)?;
+    let engine = open_engine(&project)?;
     // #1314: `-f/--file` PINS an overloaded symbol to one file and must still
     // carry `includeCode`, exactly like the bare-symbol branch below — the
     // pinned definition's source body is the whole point of the pin.
@@ -6957,7 +7326,7 @@ fn cmd_context(
             parse_max_nodes(raw).ok_or_else(|| anyhow!("{}", max_nodes_message(raw)))?;
     }
     let project = resolve_required_project(path)?;
-    let built = codegraph_mcp::CodeGraphEngine::open(&project)
+    let built = open_engine(&project)
         .and_then(|engine| engine.build_context(&task.join(" "), &options))
         .context("Context build failed")?;
     for notice in &built.notices {
@@ -9686,12 +10055,150 @@ fn lookup_symbol_not_found_message(symbol: &str) -> String {
 
 fn open_store(project: &Path) -> Result<Store> {
     let paths = index_paths(project)?;
-    Store::open_for_read(
-        &paths,
-        std::time::Instant::now() + READ_LEASE_TIMEOUT,
-        || false,
+    open_for_read_command(project, |deadline| {
+        Store::open_for_read(&paths, deadline, || false).map_err(Into::into)
+    })
+}
+
+/// [`codegraph_mcp::CodeGraphEngine::open`] for a read command, with the wait
+/// [`open_for_read_command`] gives it.
+fn open_engine(project: &Path) -> Result<codegraph_mcp::CodeGraphEngine> {
+    open_for_read_command(project, |deadline| {
+        codegraph_mcp::CodeGraphEngine::open_within(
+            project,
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        )
+    })
+}
+
+/// Open `project`'s index for a read command with `open`, which waits for the
+/// index's shared lease until the deadline it is given. A process writing the
+/// index, a rebuild or an incremental sync, holds that lease exclusively. Once
+/// the read has waited as long as `status` does ([`STATUS_LEASE_TIMEOUT`]) it
+/// says on stderr which process it waits for, as the state slots name it
+/// ([`IndexWriter`]), and waits for the rest of [`READ_LEASE_TIMEOUT`]; past
+/// that its error names the process too. Stdout is left to the command, so
+/// `--json` output stays JSON alone.
+fn open_for_read_command<T>(
+    project: &Path,
+    open: impl Fn(std::time::Instant) -> Result<T>,
+) -> Result<T> {
+    let started = std::time::Instant::now();
+    match open(started + STATUS_LEASE_TIMEOUT) {
+        Err(error) if is_lease_timeout(&error) => {}
+        opened => return opened,
+    }
+    let paths = index_paths(project)?;
+    if let Some(writer) = IndexWriter::observe(&paths) {
+        eprintln!("{}", read_wait_note(writer, project));
+    }
+    open(started + READ_LEASE_TIMEOUT).map_err(|error| {
+        if is_lease_timeout(&error) {
+            read_wait_error(error, IndexWriter::observe(&paths), project)
+        } else {
+            error
+        }
+    })
+}
+
+/// The stderr line of a read command that waits for `writer`.
+fn read_wait_note(writer: IndexWriter, project: &Path) -> String {
+    format!(
+        "Another process is {} the CodeGraph index in {}; waiting up to {} s for it to finish",
+        writer.doing(),
+        project.display(),
+        READ_LEASE_TIMEOUT.as_secs()
     )
-    .map_err(Into::into)
+}
+
+/// The lease timeout `error` of a read command that waited the whole
+/// [`READ_LEASE_TIMEOUT`], naming the process it waited for when the state
+/// slots name one.
+fn read_wait_error(
+    error: anyhow::Error,
+    writer: Option<IndexWriter>,
+    project: &Path,
+) -> anyhow::Error {
+    match writer {
+        Some(writer) => error.context(format!(
+            "another process is still {} the CodeGraph index in {} after {} s; try again once it \
+             finishes",
+            writer.doing(),
+            project.display(),
+            READ_LEASE_TIMEOUT.as_secs()
+        )),
+        None => error,
+    }
+}
+
+/// Whether `error` is the timeout of a wait for the index lease.
+fn is_lease_timeout(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<codegraph_store::StoreError>(),
+        Some(codegraph_store::StoreError::Lease(
+            codegraph_store::IndexLeaseError::TimedOut { .. }
+        ))
+    )
+}
+
+/// The kind of process that holds an index's lease exclusively, as the state
+/// slots name it when they are read without the lease: a rebuild publishes
+/// `building`, and an incremental sync leaves the state `current`, as does a
+/// rebuild that has not published `building` yet. Any other state names no
+/// writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexWriter {
+    Rebuild,
+    Sync,
+}
+
+impl IndexWriter {
+    fn of(status: &ExtractionStatus) -> Option<Self> {
+        match status {
+            ExtractionStatus::Building { .. } => Some(Self::Rebuild),
+            ExtractionStatus::Current => Some(Self::Sync),
+            _ => None,
+        }
+    }
+
+    /// The writer the state slots name now. Only a reader that could not get
+    /// the lease asks, and it reads nothing else.
+    fn observe(paths: &codegraph_core::IndexPaths) -> Option<Self> {
+        Self::of(&Store::extraction_status(paths))
+    }
+
+    /// `writer` in `status --json`.
+    fn json_name(self) -> &'static str {
+        match self {
+            Self::Rebuild => "rebuild",
+            Self::Sync => "sync",
+        }
+    }
+
+    /// What the writer is doing to the index, as `status` prints its state.
+    fn doing(self) -> &'static str {
+        match self {
+            Self::Rebuild => "rebuilding",
+            Self::Sync => "syncing",
+        }
+    }
+}
+
+/// The fields of `status --json` while another process holds the index's
+/// lease exclusively. `rebuilding` says the index is busy, whichever process
+/// holds it, as it always has; `writer` names the process when the state
+/// slots say which ([`IndexWriter`]), and is `null` otherwise.
+fn busy_status_fields(writer: Option<IndexWriter>) -> serde_json::Value {
+    json!({
+        // The exclusive owner may be between lifecycle publications.
+        // DB presence alone cannot corroborate a readable Current index.
+        "initialized": false,
+        "lastIndexed": null,
+        "rebuilding": true,
+        "writer": writer.map(IndexWriter::json_name),
+        "extractionStatus": null,
+        "extractionStatusDetail": "rebuilding",
+    })
 }
 
 /// Whether `project` has a current-namespace index DB. An unsafe/aliased
@@ -9741,7 +10248,8 @@ fn init_observes_readable_current(
 
 /// Another process is rebuilding the index of `project` now: it holds the
 /// lease and the index state is `building` ([`BuildingProbe::Running`]). An
-/// explicit init exits 1 with it; an automatic one steps aside.
+/// explicit init and a read command exit 1 with it; an automatic init steps
+/// aside.
 #[derive(Debug)]
 struct AnotherProcessRebuilding {
     project: PathBuf,
@@ -9930,6 +10438,76 @@ mod building_probe_tests {
     }
 }
 
+#[cfg(test)]
+mod read_wait_tests {
+    //! What a read command says while another process holds the index lease.
+    use super::{IndexWriter, is_lease_timeout, read_wait_error, read_wait_note};
+    use codegraph_store::{IndexLeaseError, StoreError};
+    use std::path::{Path, PathBuf};
+
+    fn lease_timeout() -> anyhow::Error {
+        StoreError::Lease(IndexLeaseError::TimedOut {
+            path: PathBuf::from("/work/app/.codegraph/index.lock"),
+        })
+        .into()
+    }
+
+    #[test]
+    fn the_note_names_the_writer_the_project_and_the_wait() {
+        let project = Path::new("/work/app");
+        assert_eq!(
+            read_wait_note(IndexWriter::Sync, project),
+            "Another process is syncing the CodeGraph index in /work/app; waiting up to 30 s for \
+             it to finish"
+        );
+        assert_eq!(
+            read_wait_note(IndexWriter::Rebuild, project),
+            "Another process is rebuilding the CodeGraph index in /work/app; waiting up to 30 s \
+             for it to finish"
+        );
+    }
+
+    #[test]
+    fn the_final_timeout_names_the_writer_and_keeps_the_lease_error() {
+        let project = Path::new("/work/app");
+        for (writer, doing) in [
+            (IndexWriter::Sync, "syncing"),
+            (IndexWriter::Rebuild, "rebuilding"),
+        ] {
+            let error = read_wait_error(lease_timeout(), Some(writer), project);
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "another process is still {doing} the CodeGraph index in /work/app after 30 s; \
+                     try again once it finishes: timed out acquiring permanent index lock \
+                     /work/app/.codegraph/index.lock"
+                )
+            );
+            assert!(is_lease_timeout(&error), "{error:#}");
+        }
+        // A state that names no writer keeps the lease error as it was.
+        let error = read_wait_error(lease_timeout(), None, project);
+        assert_eq!(
+            format!("{error:#}"),
+            "timed out acquiring permanent index lock /work/app/.codegraph/index.lock"
+        );
+    }
+
+    #[test]
+    fn only_a_lease_timeout_is_waited_out() {
+        assert!(is_lease_timeout(&lease_timeout()));
+        assert!(is_lease_timeout(&lease_timeout().context("opening")));
+        let cancelled: anyhow::Error = StoreError::Lease(IndexLeaseError::Cancelled {
+            path: PathBuf::from("/work/app/.codegraph/index.lock"),
+        })
+        .into();
+        assert!(!is_lease_timeout(&cancelled));
+        assert!(!is_lease_timeout(&anyhow::anyhow!(
+            "timed out acquiring permanent index lock /work/app/.codegraph/index.lock"
+        )));
+    }
+}
+
 /// Discovery predicate for the destructive `index` command. A durable state
 /// slot keeps an interrupted Building namespace discoverable even if the DB was
 /// already deleted. A raw DB remains discoverable only so the under-lease Store
@@ -9967,20 +10545,35 @@ fn uninit_tombstone_present(paths: &codegraph_core::IndexPaths) -> bool {
 /// Resolve a readable project and report lifecycle-specific recovery without
 /// authorizing mutation. Only an all-present-slot OwnerMismatch or a Missing
 /// existing root with no permanent lock names explicit init; mixed or other
-/// corruption continues to require manual recovery.
+/// corruption continues to require manual recovery. A `building` index that
+/// another process is rebuilding now is refused at once with
+/// [`AnotherProcessRebuilding`], never called interrupted.
 fn resolve_required_project(path: Option<PathBuf>) -> Result<PathBuf> {
-    let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     index_paths(&start)?;
     let project = resolve_project_path_optional(&start);
     let paths = index_paths(&project)?;
-    match Store::extraction_status(&paths) {
+    let mut status = Store::extraction_status(&paths);
+    // A `building` index is either being rebuilt by another process now, which
+    // a read would only wait 30 s for and then fail, or what a build that did
+    // not finish left behind. Only the second is an interrupted build.
+    if matches!(status, ExtractionStatus::Building { .. }) {
+        match probe_building_index(&paths) {
+            Ok(BuildingProbe::Running) => return Err(AnotherProcessRebuilding { project }.into()),
+            // The build ended, or the state moved on, between the two reads.
+            Ok(BuildingProbe::NotBuilding) => status = Store::extraction_status(&paths),
+            // A lease error other than the timeout, such as an index without
+            // its permanent lock, keeps the interrupted-build recovery.
+            Ok(BuildingProbe::Unfinished) | Err(_) => {}
+        }
+    }
+    match status {
         ExtractionStatus::Current if paths.current_db().is_file() => Ok(project),
         ExtractionStatus::Current => bail!(
-            "CodeGraph index state is current in {}, but {} is missing; no CodeGraph CLI command can recover this externally damaged namespace. After confirming no CodeGraph process is using it, run `rm -rf -- \"{}\" && codegraph init \"{}\"`.",
+            "CodeGraph index state is current in {}, but {} is missing; {}",
             project.display(),
             paths.current_db().display(),
-            paths.current_root().display(),
-            project.display()
+            codegraph_store::damaged_namespace_recovery(paths.current_root(), &project)
         ),
         ExtractionStatus::Building { built: _ } if uninit_tombstone_present(&paths) => bail!(
             "CodeGraph index build was interrupted in {}; reads remain blocked to avoid false empty results. Run `codegraph init {}` to rebuild it: the index still carries an uninit tombstone, which only `init` removes.",
@@ -10112,7 +10705,7 @@ fn resolve_required_rebuild_project(
     path: Option<PathBuf>,
     allow_ancestor: bool,
 ) -> Result<PathBuf> {
-    let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
     index_paths(&start)?;
     if has_rebuild_namespace(&start) {
         return Ok(start);
@@ -10236,7 +10829,8 @@ fn cmd_ui(
             )),
         },
     };
-    let start = absolute_path(path.unwrap_or_else(|| PathBuf::from(".")));
+    let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))
+        .unwrap_or_else(|error| ui_refusal(error));
     // A folder the root guard refuses is refused as given, before anything
     // is probed or walked up from: an index above it is not shown for it,
     // and a network path is not touched.
@@ -10333,6 +10927,21 @@ fn resolve_project_path_optional(start: &Path) -> PathBuf {
         current = parent;
     }
     start.to_path_buf()
+}
+
+/// [`absolute_path`] for a project path the user gave a command (a positional
+/// path, `-p`/`--path`, the prompt hook's `cwd`). On Windows a path that
+/// starts with two separators and names no share, such as `\\server\` or
+/// `//server//share/x`, is refused first as a network path, with the words
+/// an MCP tool call gets for it: `Path` finds no prefix in it, so made
+/// absolute it would read as a folder on the current drive (`C:\server`),
+/// while Win32 opens it on the server it names. Nothing is read.
+fn given_path(path: impl AsRef<Path>) -> Result<PathBuf> {
+    let path = path.as_ref();
+    if let Some(refused) = root_guard::unparsed_share_refusal(path) {
+        bail!("{}", codegraph_mcp::refusal_message(&refused));
+    }
+    Ok(absolute_path(path))
 }
 
 fn absolute_path(path: impl AsRef<Path>) -> PathBuf {
@@ -11928,6 +12537,36 @@ mod pure_helper_tests {
         let out = absolute_path("some/rel");
         assert!(out.is_absolute());
         assert!(out.ends_with("some/rel"));
+    }
+
+    /// A given path that starts with two separators and names no share is
+    /// refused with the MCP network-path refusal on Windows, and made absolute
+    /// as before everywhere else; any other path is made absolute as before.
+    #[test]
+    fn given_path_refuses_only_a_two_separator_spelling_with_no_share_on_windows() {
+        for spelling in [r"\\server\", r"\\server", "//server//share/proj", r"\\"] {
+            let given = given_path(spelling);
+            if cfg!(windows) {
+                let error = given.expect_err(spelling).to_string();
+                assert_eq!(
+                    error,
+                    format!("Refusing to operate on a network or device path: {spelling}")
+                );
+            } else {
+                assert_eq!(given.unwrap(), absolute_path(spelling), "{spelling}");
+            }
+        }
+        let mut others = vec![".", "some/rel", "/proj"];
+        if cfg!(windows) {
+            others.extend([r"\\?\C:\proj", r"\\.\C:\proj", r"C:\proj", r"\proj"]);
+        }
+        for spelling in others {
+            assert_eq!(
+                given_path(spelling).unwrap(),
+                absolute_path(spelling),
+                "{spelling}"
+            );
+        }
     }
 
     #[test]

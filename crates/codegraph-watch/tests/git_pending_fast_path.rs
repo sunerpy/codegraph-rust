@@ -122,6 +122,36 @@ fn git_available() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
+/// Run git in `dir` as a test repository's author, without the ambient
+/// repository selection; its stdout. Panics when git fails.
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let mut command = Command::new("git");
+    command.current_dir(dir);
+    for var in GIT_ENV {
+        command.env_remove(var);
+    }
+    let output = command
+        .args([
+            "-c",
+            "user.name=cg",
+            "-c",
+            "user.email=cg@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "protocol.file.allow=always",
+        ])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 struct Repo {
     /// The project root (a subdirectory of the work tree for `in_subdir`).
     root: PathBuf,
@@ -173,31 +203,7 @@ impl Repo {
     }
 
     fn git_at(&self, dir: &Path, args: &[&str]) -> String {
-        let mut command = Command::new("git");
-        command.current_dir(dir);
-        for var in GIT_ENV {
-            command.env_remove(var);
-        }
-        let output = command
-            .args([
-                "-c",
-                "user.name=cg",
-                "-c",
-                "user.email=cg@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "protocol.file.allow=always",
-            ])
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        git_in(dir, args)
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -1800,4 +1806,784 @@ fn a_sparse_checkout_changed_around_a_project_inside_the_cone_declines_until_a_f
             .assert_fast("widened around the project, then synced")
             .is_empty()
     );
+}
+
+/// The rows that make up an index's graph, each table's rows sorted: nodes,
+/// edges, unresolved references and files, without timestamps or row ids.
+fn canonical_rows(db: &Path) -> Vec<String> {
+    // Read-write, so closing it removes the `-wal` and `-shm` files it opened:
+    // a read-only connection leaves them behind, and the index then refuses
+    // its next reader.
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut rows = Vec::new();
+    for (table, query) in [
+        (
+            "nodes",
+            "SELECT id, kind, name, qualified_name, file_path, language, start_line, end_line, \
+             start_column, end_column, docstring, signature, visibility, is_exported, is_async, \
+             is_static, is_abstract, decorators, type_parameters, return_type FROM nodes",
+        ),
+        (
+            "edges",
+            "SELECT source, target, kind, metadata, line, col, provenance FROM edges",
+        ),
+        (
+            "unresolved_refs",
+            "SELECT from_node_id, reference_name, reference_kind, line, col, candidates, \
+             file_path, language, reference_subkind FROM unresolved_refs",
+        ),
+        (
+            "files",
+            "SELECT path, content_hash, language, size, node_count, errors, generated FROM files",
+        ),
+    ] {
+        let mut statement = conn.prepare(query).unwrap();
+        let columns = statement.column_count();
+        let mut table_rows = statement
+            .query_map([], |row| {
+                (0..columns)
+                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .map(|row| format!("{table} {:?}", row.unwrap()))
+            .collect::<Vec<_>>();
+        table_rows.sort();
+        rows.extend(table_rows);
+    }
+    rows
+}
+
+/// A full sync, then the index equals one built from scratch over the same
+/// tree (in its own index root, which every scan leaves out).
+fn assert_sync_matches_a_fresh_index(repo: &Repo, context: &str) {
+    repo.sync();
+    let synced = canonical_rows(
+        &IndexPaths::resolve(&repo.root, codegraph_dir().as_deref())
+            .unwrap()
+            .current_db(),
+    );
+    let fresh = {
+        let _dir = IndexDirGuard::set("cg-fresh-index");
+        repo.sync();
+        let rows = canonical_rows(
+            &IndexPaths::resolve(&repo.root, Some("cg-fresh-index"))
+                .unwrap()
+                .current_db(),
+        );
+        // Out of the tree again, so it adds no path to git's or the scan's view.
+        fs::remove_dir_all(repo.root.join("cg-fresh-index")).unwrap();
+        rows
+    };
+    assert!(!fresh.is_empty(), "{context}: the fresh index holds rows");
+    assert_eq!(
+        synced, fresh,
+        "{context}: the synced index equals a fresh one"
+    );
+}
+
+/// Sets a mode on a folder and puts 0755 back on drop, so a failing case
+/// still leaves a tree its cleanup can remove.
+#[cfg(unix)]
+struct ModeGuard(PathBuf);
+
+#[cfg(unix)]
+impl ModeGuard {
+    fn set(path: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        Self(path.to_path_buf())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// A folder that lost its search bit hides its files from git: `git status`
+/// says on stderr that it cannot read them, exits 0 and lists nothing. The
+/// fast path declines on the warning, and the full inventory reports the file
+/// it can no longer read as modified.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_lost_its_search_bit_declines_the_fast_path() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("search-bit");
+    repo.write("src/sub/c.ts", "export const c = 1;\n");
+    repo.write(
+        "src/uses.ts",
+        "import { c } from './sub/c';\nexport const d = c;\n",
+    );
+    repo.commit("init");
+    repo.sync();
+    assert!(repo.assert_fast("indexed").is_empty());
+    // The owner of a file this process creates is its effective user.
+    if fs::metadata(repo.root.join("src/uses.ts")).unwrap().uid() == 0 {
+        eprintln!("skipped: running as root, whom no folder mode keeps out");
+        return;
+    }
+    let _mode = ModeGuard::set(&repo.root.join("src/sub"), 0o644);
+
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        (source, pending.modified.clone()),
+        (PendingSource::FullInventory, paths(&["src/sub/c.ts"])),
+        "git warns that it cannot read src/sub/c.ts"
+    );
+    assert_eq!(pending, repo.full(), "the answer is the full inventory's");
+    assert_sync_matches_a_fresh_index(&repo, "a folder that lost its search bit");
+    assert!(
+        repo.assert_declines("synced, the folder still unsearchable")
+            .is_empty()
+    );
+}
+
+/// Run `pending` with a stand-in git that runs the real one, first writing
+/// `warning` (a shell command) to stderr when one of its arguments is
+/// `trigger`; how long `pending` took comes back too.
+#[cfg(unix)]
+fn pending_with_a_warning_git(
+    repo: &Repo,
+    trigger: &str,
+    warning: &str,
+) -> (PendingChanges, PendingSource, Duration) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake = repo.top.with_extension("warning-git");
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = {trigger} ]; then\n    {warning} >&2\n    break\n  fi\ndone\nexec git \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&fake);
+    git_pending_hooks::set_git_program(Some(fake.clone()));
+    let started = Instant::now();
+    let (pending, source) = repo.pending();
+    let took = started.elapsed();
+    git_pending_hooks::set_git_program(None);
+    fs::remove_file(&fake).ok();
+    (pending, source, took)
+}
+
+/// `git status` that warns on stderr and still exits 0 may have left out what
+/// it could not read: the fast path declines.
+#[cfg(unix)]
+#[test]
+fn a_warning_from_git_status_declines() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("status-warns") else {
+        skip("git is not installed");
+        return;
+    };
+    repo.write("src/a.ts", "export const a = 2;\n");
+    let (pending, source, _) =
+        pending_with_a_warning_git(&repo, "status", "echo 'src/sub/c.ts: Permission denied'");
+    assert_eq!(
+        source,
+        PendingSource::FullInventory,
+        "a warning from git status declines"
+    );
+    assert_eq!(pending, repo.full());
+    assert_eq!(pending.modified, paths(&["src/a.ts"]));
+}
+
+/// The listing of ignored paths walks the work tree too: a warning there
+/// declines as well.
+#[cfg(unix)]
+#[test]
+fn a_warning_from_the_listing_of_ignored_paths_declines() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("ignored-listing-warns") else {
+        skip("git is not installed");
+        return;
+    };
+    repo.write("src/a.ts", "export const a = 2;\n");
+    let (pending, source, _) = pending_with_a_warning_git(
+        &repo,
+        "--ignored",
+        "echo 'warning: could not open directory src/sub/: Permission denied'",
+    );
+    assert_eq!(
+        source,
+        PendingSource::FullInventory,
+        "a warning from the ignored listing declines"
+    );
+    assert_eq!(pending, repo.full());
+    assert_eq!(pending.modified, paths(&["src/a.ts"]));
+}
+
+/// A megabyte of warnings, far more than a pipe holds, is read as git writes
+/// it: git finishes and the fast path declines well within git's timeout.
+#[cfg(unix)]
+#[test]
+fn a_megabyte_of_warnings_from_git_status_declines_within_the_timeout() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("status-warns-loudly") else {
+        skip("git is not installed");
+        return;
+    };
+    let (pending, source, took) =
+        pending_with_a_warning_git(&repo, "status", "head -c 1048576 /dev/zero | tr '\\000' w");
+    assert_eq!(
+        source,
+        PendingSource::FullInventory,
+        "a warning from git status declines"
+    );
+    assert!(pending.is_empty());
+    assert!(
+        took < Duration::from_secs(10),
+        "git finished writing its warnings within its 10 s timeout, took {took:?}"
+    );
+}
+
+/// Only the commands that walk the work tree answer for what git could not
+/// read; a megabyte of warnings from another one is read and set aside, and
+/// the fast path answers.
+#[cfg(unix)]
+#[test]
+fn a_megabyte_of_warnings_from_another_git_command_keeps_the_fast_path() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("rev-parse-warns-loudly") else {
+        skip("git is not installed");
+        return;
+    };
+    repo.write("src/a.ts", "export const a = 2;\n");
+    let (pending, source, _) = pending_with_a_warning_git(
+        &repo,
+        "rev-parse",
+        "head -c 1048576 /dev/zero | tr '\\000' w",
+    );
+    assert_eq!(
+        source,
+        PendingSource::GitFastPath,
+        "a warning from rev-parse does not decline"
+    );
+    assert_eq!(pending, repo.full());
+    assert_eq!(pending.modified, paths(&["src/a.ts"]));
+}
+
+/// The fast path answers, reporting `removed`, and agrees with the full
+/// inventory.
+fn assert_fast_removes(repo: &Repo, removed: &[&str], context: &str) {
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        (source, pending.removed.clone()),
+        (PendingSource::GitFastPath, paths(removed)),
+        "{context}: the fast path reports the deletion"
+    );
+    assert_eq!(pending, repo.full(), "{context}: the inventory agrees");
+}
+
+/// A file under a nested `.gitignore` the scan keeps, deleted after it was
+/// indexed: git lists an ignored path only while it exists, so only the
+/// record the last full sync wrote names it, as a file git did not track.
+/// An edit to it, while it exists, reads as modified.
+#[test]
+fn a_deleted_file_a_nested_gitignore_ignores_reads_as_removed() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("ignored-file-deleted");
+    repo.write("sub/.gitignore", "*.gen.ts\n");
+    repo.write("sub/tracked.ts", "export const t = 1;\n");
+    repo.write("sub/x.gen.ts", "export const x = 1;\n");
+    repo.commit("init");
+    repo.sync();
+    assert!(repo.full().is_empty(), "the ignored file was indexed");
+
+    repo.write("sub/x.gen.ts", "export const x = 2;\n");
+    assert_eq!(
+        repo.assert_declines("an edit to a file git ignores")
+            .modified,
+        paths(&["sub/x.gen.ts"])
+    );
+    repo.sync();
+
+    fs::remove_file(repo.root.join("sub/x.gen.ts")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["sub/x.gen.ts"],
+        "a deleted file a nested .gitignore ignores",
+    );
+    assert_sync_matches_a_fresh_index(&repo, "a deleted ignored file");
+}
+
+/// The same for a folder a nested `.gitignore` ignores, deleted whole.
+#[test]
+fn a_deleted_folder_a_nested_gitignore_ignores_reads_as_removed() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("ignored-folder-deleted");
+    repo.write("sub/.gitignore", "gen/\n");
+    repo.write("sub/tracked.ts", "export const t = 1;\n");
+    repo.write("sub/gen/g.ts", "export const g = 1;\n");
+    repo.commit("init");
+    repo.sync();
+    assert!(repo.full().is_empty(), "the ignored folder was indexed");
+
+    fs::remove_dir_all(repo.root.join("sub/gen")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["sub/gen/g.ts"],
+        "a deleted folder a nested .gitignore ignores",
+    );
+    assert_sync_matches_a_fresh_index(&repo, "a deleted ignored folder");
+}
+
+/// A project in a folder its repository ignores, kept out of the ignored
+/// state by a force-added tracked file: an untracked file there, deleted
+/// after it was indexed, reads as removed. The project sits below the work
+/// tree's root, so git's paths are rebased onto it.
+#[test]
+fn a_deleted_untracked_file_in_an_ignored_project_folder_reads_as_removed() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::with_project("ignored-project-file-deleted", Some("app"));
+    fs::write(repo.top.join(".gitignore"), "app/\n").unwrap();
+    repo.write("src/keep.ts", "export const keep = 1;\n");
+    repo.write("src/other.ts", "export const other = 1;\n");
+    repo.git(&["add", ".gitignore"]);
+    repo.git(&["add", "-f", "app/src/keep.ts"]);
+    repo.git(&["commit", "-q", "-m", "init"]);
+    repo.sync();
+    assert!(
+        repo.assert_declines("an ignored file the scan keeps")
+            .is_empty()
+    );
+
+    fs::remove_file(repo.root.join("src/other.ts")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["src/other.ts"],
+        "a deleted untracked file in an ignored project folder",
+    );
+    assert_sync_matches_a_fresh_index(&repo, "a deleted file in an ignored project folder");
+}
+
+/// A project whose stored files git all tracks gains no candidate: a clean
+/// Shopify theme, whose marker would decline as a candidate, keeps the fast
+/// path at the root of its work tree and below it.
+#[test]
+fn a_project_of_tracked_files_gains_no_candidates() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    for repo in [
+        Repo::new("tracked-theme"),
+        Repo::in_subdir("tracked-theme-below"),
+    ] {
+        repo.write(
+            "layout/theme.liquid",
+            "<html>{{ content_for_layout }}</html>\n",
+        );
+        repo.write("sections/main.liquid", "<main></main>\n");
+        repo.write(
+            "templates/index.json",
+            "{\"sections\":{\"main\":{\"type\":\"main\"}},\"order\":[\"main\"]}",
+        );
+        repo.commit("init");
+        repo.sync();
+        let stored = repo.store().file_paths().unwrap();
+        assert!(
+            stored.iter().any(|path| path == "layout/theme.liquid"),
+            "the marker is a stored row: {stored:?}"
+        );
+        assert!(
+            repo.assert_fast("a clean theme of tracked files")
+                .is_empty()
+        );
+    }
+}
+
+/// A project with a file a nested `.gitignore` ignores and the scan keeps,
+/// beside a tracked one, indexed.
+fn indexed_with_an_ignored_file(tag: &str) -> Option<Repo> {
+    if !git_available() {
+        skip("git is not installed");
+        return None;
+    }
+    let repo = Repo::new(tag);
+    repo.write("sub/.gitignore", "*.gen.ts\n");
+    repo.write("sub/tracked.ts", "export const t = 1;\n");
+    repo.write("sub/x.gen.ts", "export const x = 1;\n");
+    repo.commit("init");
+    repo.sync();
+    Some(repo)
+}
+
+/// A record an older codegraph wrote (version 2) leaves out the stored rows
+/// git did not track, so it cannot name a deleted file git ignores: status
+/// takes the full inventory, an incremental sync forgets the record, and the
+/// next full sync writes one the fast path takes again.
+#[test]
+fn a_record_from_before_untracked_rows_were_recorded_declines_until_a_full_sync() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed_with_an_ignored_file("record-v2") else {
+        return;
+    };
+    let mut record = raw_record(&repo.root).expect("a record");
+    let fields = record.as_object_mut().unwrap();
+    fields.insert("v".to_string(), serde_json::json!(2));
+    fields
+        .get_mut("dirty")
+        .and_then(serde_json::Value::as_array_mut)
+        .unwrap()
+        .retain(|path| path.as_str() != Some("sub/x.gen.ts"));
+    write_raw_record(&repo.root, &record);
+
+    fs::remove_file(repo.root.join("sub/x.gen.ts")).unwrap();
+    let (pending, source) = repo.pending();
+    assert_eq!(
+        (source, pending.removed.clone()),
+        (PendingSource::FullInventory, paths(&["sub/x.gen.ts"])),
+        "a version 2 record: the full inventory reports the deletion"
+    );
+    assert_eq!(pending, repo.full(), "a version 2 record");
+
+    repo.write("sub/tracked.ts", "export const t = 2;\n");
+    repo.sync_paths(&["sub/tracked.ts"]);
+    assert_eq!(
+        repo.record(),
+        None,
+        "an incremental sync forgets a version 2 record"
+    );
+    assert_eq!(
+        repo.assert_declines("after an incremental sync").removed,
+        paths(&["sub/x.gen.ts"])
+    );
+    repo.sync();
+    assert!(repo.assert_fast("after a full sync").is_empty());
+}
+
+/// A stored file git stops tracking after the record was made, here one a
+/// nested `.gitignore` ignores that was force-added: the commit that drops it
+/// names it, so its deletion reads as removed although git no longer lists
+/// the path.
+#[test]
+fn a_file_git_stops_tracking_after_the_record_reads_as_removed_once_deleted() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("untracked-after-record");
+    repo.write("sub/.gitignore", "*.gen.ts\n");
+    repo.write("sub/tracked.ts", "export const t = 1;\n");
+    repo.write("sub/y.gen.ts", "export const y = 1;\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["add", "-f", "sub/y.gen.ts"]);
+    repo.git(&["commit", "-q", "-m", "init"]);
+    repo.sync();
+    assert!(repo.assert_fast("an ignored file git tracks").is_empty());
+
+    repo.git(&["rm", "-q", "--cached", "sub/y.gen.ts"]);
+    repo.git(&["commit", "-q", "-m", "stop tracking y"]);
+    assert!(
+        repo.assert_declines("an ignored file git stopped tracking")
+            .is_empty()
+    );
+
+    fs::remove_file(repo.root.join("sub/y.gen.ts")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["sub/y.gen.ts"],
+        "a file git stopped tracking after the record, deleted",
+    );
+    assert_sync_matches_a_fresh_index(&repo, "a file git stopped tracking, deleted");
+}
+
+/// A file git ignores and the scan keeps, added by an incremental sync after
+/// the record was made: the sync records the path it handles, so the file's
+/// deletion reads as removed.
+#[test]
+fn an_ignored_file_an_incremental_sync_added_reads_as_removed_once_deleted() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed_with_an_ignored_file("ignored-added-incrementally") else {
+        return;
+    };
+    fs::remove_file(repo.root.join("sub/x.gen.ts")).unwrap();
+    repo.sync();
+    assert!(repo.assert_fast("no ignored file left").is_empty());
+
+    repo.write("sub/new.gen.ts", "export const n = 1;\n");
+    assert_eq!(
+        repo.assert_declines("a new file git ignores").added,
+        paths(&["sub/new.gen.ts"])
+    );
+    repo.sync_paths(&["sub/new.gen.ts"]);
+    assert!(repo.full().is_empty(), "the incremental sync stored it");
+
+    fs::remove_file(repo.root.join("sub/new.gen.ts")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["sub/new.gen.ts"],
+        "an ignored file an incremental sync added, deleted",
+    );
+    assert_sync_matches_a_fresh_index(&repo, "an ignored file added incrementally, deleted");
+}
+
+/// A file git ignores, force-added and committed while a full sync ran, then
+/// dropped from git again and deleted: git did not track it when the build
+/// started, at the commit the record names, so the record names it, and its
+/// deletion reads as removed. Neither the commit the record names nor HEAD
+/// holds the file, so no diff names it.
+#[test]
+fn an_ignored_file_git_tracked_only_while_the_build_ran_reads_as_removed_once_deleted() {
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("ignored-tracked-during-build");
+    repo.write("sub/.gitignore", "*.gen.ts\n");
+    repo.write("sub/tracked.ts", "export const t = 1;\n");
+    repo.write("sub/x.gen.ts", "export const x = 1;\n");
+    repo.commit("init");
+    git_pending_hooks::set_after_git_begin(Some(Box::new(|root| {
+        git_in(root, &["add", "-f", "sub/x.gen.ts"]);
+        git_in(root, &["commit", "-q", "-m", "track x"]);
+    })));
+    repo.sync();
+    git_pending_hooks::set_after_git_begin(None);
+    assert!(
+        repo.git(&["ls-files", "sub/x.gen.ts"]).contains("x.gen.ts"),
+        "git tracked the file once the build ended"
+    );
+
+    repo.git(&["rm", "-q", "--cached", "sub/x.gen.ts"]);
+    repo.git(&["commit", "-q", "-m", "stop tracking x"]);
+    fs::remove_file(repo.root.join("sub/x.gen.ts")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["sub/x.gen.ts"],
+        "an ignored file git tracked only while the build ran, deleted",
+    );
+    assert_sync_matches_a_fresh_index(&repo, "an ignored file tracked during the build, deleted");
+}
+
+/// A file git ignores, force-added and committed while a full sync is still
+/// reading git's state (here right after its `git status`, through a stand-in
+/// git), then dropped from git again and deleted. The record names the commit
+/// HEAD was before that, which does not hold the file, so the record must name
+/// the file too: no diff or status line does once it is deleted.
+#[cfg(unix)]
+#[test]
+fn an_ignored_file_committed_while_the_build_reads_git_reads_as_removed_once_deleted() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("ignored-committed-during-git-capture");
+    repo.write("sub/.gitignore", "*.gen.ts\n");
+    repo.write("sub/tracked.ts", "export const t = 1;\n");
+    repo.write("sub/x.gen.ts", "export const x = 1;\n");
+    repo.commit("init");
+    let init = repo.git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    // On its first `git status`, the stand-in runs it, then commits the
+    // ignored file (quietly: a word on stderr would decline the capture).
+    let fake = repo.top.with_extension("racing-git");
+    let done = repo.top.with_extension("racing-git-done");
+    let commit_quietly =
+        "git -c user.name=cg -c user.email=cg@example.invalid -c commit.gpgsign=false";
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = status ] && [ ! -e '{done}' ]; then\n    : > '{done}'\n    git \"$@\"\n    rc=$?\n    {commit_quietly} add -f sub/x.gen.ts >/dev/null 2>&1\n    {commit_quietly} commit -q -m 'track x' >/dev/null 2>&1\n    exit $rc\n  fi\ndone\nexec git \"$@\"\n",
+            done = done.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&fake);
+    git_pending_hooks::set_git_program(Some(fake.clone()));
+    repo.sync();
+    git_pending_hooks::set_git_program(None);
+    fs::remove_file(&fake).ok();
+    assert!(done.exists(), "the stand-in git ran git status");
+    fs::remove_file(&done).ok();
+    assert!(
+        repo.git(&["ls-files", "sub/x.gen.ts"]).contains("x.gen.ts"),
+        "git tracked the file once the build ended"
+    );
+    assert_eq!(
+        repo.record().expect("a git record")["commit"],
+        serde_json::json!(init),
+        "the record names the commit from before the file was committed"
+    );
+
+    repo.git(&["rm", "-q", "--cached", "sub/x.gen.ts"]);
+    repo.git(&["commit", "-q", "-m", "stop tracking x"]);
+    fs::remove_file(repo.root.join("sub/x.gen.ts")).unwrap();
+    assert_fast_removes(
+        &repo,
+        &["sub/x.gen.ts"],
+        "an ignored file committed while the build read git, deleted",
+    );
+    assert_sync_matches_a_fresh_index(
+        &repo,
+        "an ignored file committed while the build read git, deleted",
+    );
+}
+
+/// Run `pending` under git's `timeout` with a stand-in git that, on the
+/// command `on`, first leaves a background process behind holding one of
+/// git's pipes open
+/// (`held`: 1 stdout, 2 stderr; the other goes to `/dev/null`), as a hook or
+/// a wrapper's `cmd >/dev/null &` does, then runs the real git. The answer and
+/// how long it took, or `None` when `pending` had not returned after `bound`;
+/// then how many background processes the stand-in started. Each one ends by
+/// itself after a minute and is killed before this returns, so a `pending`
+/// still waiting on its pipe returns too.
+#[cfg(unix)]
+fn pending_with_a_git_that_leaves_a_pipe_open(
+    repo: &Repo,
+    on: &str,
+    held: u8,
+    timeout: Duration,
+    bound: Duration,
+) -> (Option<(PendingChanges, PendingSource, Duration)>, usize) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake = repo.top.with_extension("lingering-git");
+    let pids = repo.top.with_extension("lingering-pids");
+    let closed = if held == 1 { 2 } else { 1 };
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = {on} ]; then\n    ( exec sleep 60 ) {closed}>/dev/null </dev/null &\n    echo $! >> '{pids}'\n    break\n  fi\ndone\nexec git \"$@\"\n",
+            pids = pids.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&fake);
+    git_pending_hooks::set_git_program(Some(fake.clone()));
+    git_pending_hooks::set_git_timeout(Some(timeout));
+    let answer = std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let started = Instant::now();
+            let (pending, source) = repo.pending();
+            let _ = sender.send((pending, source, started.elapsed()));
+        });
+        let answer = receiver.recv_timeout(bound).ok();
+        for pid in fs::read_to_string(&pids).unwrap_or_default().lines() {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+        answer
+    });
+    git_pending_hooks::set_git_program(None);
+    git_pending_hooks::set_git_timeout(None);
+    let started = fs::read_to_string(&pids)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    fs::remove_file(&fake).ok();
+    fs::remove_file(&pids).ok();
+    (answer, started)
+}
+
+/// Git has exited but a process it left behind holds the pipe `held` open, so
+/// that pipe never ends: the wait for git's output shares git's deadline, and
+/// the full inventory answers once it passes.
+#[cfg(unix)]
+fn assert_a_pipe_left_open_declines_at_the_deadline(held: u8, tag: &str, context: &str) {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed(tag) else {
+        skip("git is not installed");
+        return;
+    };
+    repo.write("src/a.ts", "export const a = 2;\n");
+    let timeout = Duration::from_secs(2);
+    let bound = Duration::from_secs(20);
+    let (answer, started) =
+        pending_with_a_git_that_leaves_a_pipe_open(&repo, "status", held, timeout, bound);
+    assert_eq!(
+        started, 1,
+        "{context}: the stand-in git left one process behind"
+    );
+    let Some((pending, source, took)) = answer else {
+        panic!(
+            "{context}: pending had not returned after {bound:?}, with git's deadline at {timeout:?}"
+        );
+    };
+    assert_eq!(source, PendingSource::FullInventory, "{context}: declined");
+    assert!(
+        took >= timeout,
+        "{context}: the output was waited on until git's deadline, took {took:?}"
+    );
+    assert_eq!(pending, repo.full(), "{context}");
+    assert_eq!(pending.modified, paths(&["src/a.ts"]), "{context}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_that_leaves_its_stderr_open_declines_at_its_deadline() {
+    assert_a_pipe_left_open_declines_at_the_deadline(2, "stderr-left-open", "stderr held open");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_that_leaves_its_stdout_open_declines_at_its_deadline() {
+    assert_a_pipe_left_open_declines_at_the_deadline(1, "stdout-left-open", "stdout held open");
+}
+
+/// Only the commands that walk the work tree answer for what git wrote on
+/// stderr, so only they wait for it: a process `rev-parse` leaves behind
+/// holding stderr open delays nothing, and the fast path answers.
+#[cfg(unix)]
+#[test]
+fn a_stderr_another_git_command_leaves_open_keeps_the_fast_path() {
+    let _hooks = hooks_guard();
+    let Some(repo) = indexed("rev-parse-stderr-left-open") else {
+        skip("git is not installed");
+        return;
+    };
+    repo.write("src/a.ts", "export const a = 2;\n");
+    let timeout = Duration::from_secs(2);
+    let bound = Duration::from_secs(20);
+    let (answer, started) =
+        pending_with_a_git_that_leaves_a_pipe_open(&repo, "rev-parse", 2, timeout, bound);
+    assert!(started >= 1, "the stand-in git left a process behind");
+    let Some((pending, source, took)) = answer else {
+        panic!("pending had not returned after {bound:?}, with git's deadline at {timeout:?}");
+    };
+    assert_eq!(
+        source,
+        PendingSource::GitFastPath,
+        "a stderr rev-parse leaves open does not decline"
+    );
+    assert!(
+        took < timeout,
+        "nothing waited on the stderr rev-parse left open, took {took:?}"
+    );
+    assert_eq!(pending, repo.full());
+    assert_eq!(pending.modified, paths(&["src/a.ts"]));
 }

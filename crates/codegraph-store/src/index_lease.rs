@@ -4,6 +4,10 @@
 //! clones only that `Arc`; the file is unlocked and closed when the final owner
 //! drops. Acquisition always uses the nonblocking standard-library `try_lock*`
 //! calls in a bounded loop with a monotonic deadline and cancellation checks.
+//! The deadline bounds only the wait for another holder: every acquisition
+//! tries the lock at least once, so [`IndexLeaseError::TimedOut`] means that a
+//! `try_lock*` found the lock held and the deadline had passed, never that
+//! checking or opening the lock file took the whole bound.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -109,7 +113,8 @@ pub enum IndexLeaseError {
         source: std::io::Error,
     },
     /// The bounded acquisition deadline elapsed while another process held an
-    /// incompatible lock.
+    /// incompatible lock: the last `try_lock*` found it held. A deadline that
+    /// passed before the first attempt still gets that attempt.
     #[error("timed out acquiring permanent index lock {path}")]
     TimedOut { path: PathBuf },
     /// The caller cancelled bounded acquisition.
@@ -209,9 +214,6 @@ impl IndexLease {
         if cancelled() {
             return Err(IndexLeaseError::Cancelled { path: lock_path });
         }
-        if Instant::now() >= deadline {
-            return Err(IndexLeaseError::TimedOut { path: lock_path });
-        }
         let metadata =
             std::fs::symlink_metadata(root).map_err(|source| IndexLeaseError::CreateRoot {
                 path: root.to_path_buf(),
@@ -262,9 +264,6 @@ impl IndexLease {
         let lock_path = paths.permanent_lock();
         if cancelled() {
             return Err(IndexLeaseError::Cancelled { path: lock_path });
-        }
-        if Instant::now() >= deadline {
-            return Err(IndexLeaseError::TimedOut { path: lock_path });
         }
         let project =
             cap_std::fs::Dir::from_std_file(open_directory_no_follow(paths.project()).map_err(
@@ -401,9 +400,6 @@ impl IndexLease {
         if cancelled() {
             return Err(IndexLeaseError::Cancelled { path: lock_path });
         }
-        if Instant::now() >= deadline {
-            return Err(IndexLeaseError::TimedOut { path: lock_path });
-        }
         let initial = validated_path_metadata(&lock_path)?;
         let initial_identity =
             identity_for_validated_path(&lock_path, &initial).map_err(|_| changed(&lock_path))?;
@@ -431,6 +427,8 @@ impl IndexLease {
             return Err(changed(&lock_path));
         }
         checkpoint(AcquireCheckpoint::HandleOpened);
+        #[cfg(feature = "test-hooks")]
+        lease_test_shared_handle_opened(mode, deadline);
         Self::acquire_file(
             file,
             PendingAcquisition {
@@ -458,12 +456,11 @@ impl IndexLease {
             deadline,
             opened_identity,
         } = pending;
+        // The deadline is checked only after a busy attempt: however long the
+        // lock file took to check and open, the lock is tried at least once.
         loop {
             if cancelled() {
                 return Err(IndexLeaseError::Cancelled { path: lock_path });
-            }
-            if Instant::now() >= deadline {
-                return Err(IndexLeaseError::TimedOut { path: lock_path });
             }
 
             let attempt = match mode {
@@ -522,9 +519,12 @@ impl IndexLease {
 /// The existing mode selector writes `S` or `X` only after the kernel lock and
 /// final-path corroboration both succeed. The checkpoint selector can separately
 /// stop existing-root lock creation at `HandleOpened`, writing `H` before the
-/// first kernel-lock attempt. Both protocols wait for one `R` release byte with
-/// bounded socket timeouts. No corresponding strings or I/O path are compiled
-/// into normal/release builds.
+/// first kernel-lock attempt (`handle-opened`), or stop every shared
+/// acquisition of an existing lock there, writing `h`
+/// (`shared-handle-opened`, [`lease_test_shared_handle_opened`]). The protocols
+/// wait for one release byte with bounded socket timeouts: `R`, or for `h` also
+/// `P`. No corresponding strings or I/O path are compiled into normal/release
+/// builds.
 #[cfg(feature = "test-hooks")]
 fn lease_test_barrier(mode: LeaseMode) {
     const MODE_ENV: &str = "CODEGRAPH_TEST_LEASE_BARRIER_MODE";
@@ -555,8 +555,40 @@ fn lease_test_checkpoint(checkpoint: AcquireCheckpoint) {
     lease_test_wait(b'H', CHECKPOINT_ENV);
 }
 
+/// Stop a shared acquisition of an existing lock after it opened the lock
+/// file and before its first kernel-lock attempt, when the checkpoint
+/// selector is `shared-handle-opened`. The release byte `R` goes on at once;
+/// `P` first waits until `deadline` has passed, as when opening the lock file
+/// took longer than the caller's whole bound.
+#[cfg(feature = "test-hooks")]
+fn lease_test_shared_handle_opened(mode: LeaseMode, deadline: Instant) {
+    const CHECKPOINT_ENV: &str = "CODEGRAPH_TEST_LEASE_BARRIER_CHECKPOINT";
+
+    if mode != LeaseMode::Shared
+        || !matches!(std::env::var(CHECKPOINT_ENV), Ok(value) if value == "shared-handle-opened")
+    {
+        return;
+    }
+    match lease_test_exchange(b'h', CHECKPOINT_ENV) {
+        b'R' => {}
+        b'P' => {
+            while Instant::now() < deadline {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        other => panic!("invalid lease test barrier release byte {other:#04x}"),
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 fn lease_test_wait(marker: u8, selector_env: &str) {
+    let release = lease_test_exchange(marker, selector_env);
+    assert_eq!(release, b'R', "invalid lease test barrier release byte");
+}
+
+/// Write `marker` to the test barrier and return its one release byte.
+#[cfg(feature = "test-hooks")]
+fn lease_test_exchange(marker: u8, selector_env: &str) -> u8 {
     const ADDR_ENV: &str = "CODEGRAPH_TEST_LEASE_BARRIER_ADDR";
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -579,7 +611,7 @@ fn lease_test_wait(marker: u8, selector_env: &str) {
     stream
         .read_exact(&mut release)
         .expect("receive lease test barrier release");
-    assert_eq!(release, [b'R'], "invalid lease test barrier release byte");
+    release[0]
 }
 
 const INITIAL_GITIGNORE_BYTES: &[u8] = b"*\n";
@@ -1258,5 +1290,297 @@ mod tests {
                 path.display()
             )
         );
+    }
+}
+
+/// A lease times out only once it saw another holder: a deadline that passes
+/// before the first kernel-lock attempt, while the lock file is still checked
+/// and opened, or even before the call, still gets that attempt.
+#[cfg(test)]
+mod deadline_tests {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    /// How far ahead the deadline lies when an acquisition starts; a
+    /// checkpoint then waits until it has passed.
+    const BOUND: Duration = Duration::from_millis(50);
+
+    struct TempProject(PathBuf);
+
+    impl TempProject {
+        /// A project without an index root.
+        fn new(label: &str) -> Self {
+            let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "codegraph-index-lease-deadline-{label}-{}-{serial}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&path).expect("create lease deadline project");
+            Self(
+                path.canonicalize()
+                    .expect("canonical lease deadline project"),
+            )
+        }
+
+        /// A project whose index root holds a permanent lock nobody holds.
+        fn with_lock(label: &str) -> Self {
+            let project = Self::new(label);
+            let paths = project.paths();
+            std::fs::create_dir(paths.current_root()).expect("create current root");
+            std::fs::write(paths.permanent_lock(), b"lock").expect("write permanent lock");
+            project
+        }
+
+        fn paths(&self) -> IndexPaths {
+            IndexPaths::resolve(&self.0, None).expect("resolve lease deadline paths")
+        }
+    }
+
+    impl Drop for TempProject {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn after(bound: Duration) -> Instant {
+        Instant::now()
+            .checked_add(bound)
+            .expect("test deadline is representable")
+    }
+
+    fn expired() -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("expired deadline is representable")
+    }
+
+    /// Wait until `deadline` has passed.
+    fn pass(deadline: Instant) {
+        while Instant::now() < deadline {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    /// Hold the lock from another handle in `mode`, as another process does.
+    fn hold(paths: &IndexPaths, mode: LeaseMode) -> File {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(paths.permanent_lock())
+            .expect("open the lock for another holder");
+        match mode {
+            LeaseMode::Shared => file.try_lock_shared(),
+            LeaseMode::Exclusive => file.try_lock(),
+        }
+        .expect("the other holder takes the free lock");
+        file
+    }
+
+    /// The mode another holder takes to keep a `mode` acquisition out.
+    fn conflicting(mode: LeaseMode) -> LeaseMode {
+        match mode {
+            LeaseMode::Shared => LeaseMode::Exclusive,
+            LeaseMode::Exclusive => LeaseMode::Shared,
+        }
+    }
+
+    /// Acquire the existing lock in `mode`; the deadline passes at `at`.
+    fn acquire_passing_at(
+        paths: &IndexPaths,
+        mode: LeaseMode,
+        at: AcquireCheckpoint,
+    ) -> Result<IndexLease, IndexLeaseError> {
+        let deadline = after(BOUND);
+        let reached = Cell::new(false);
+        let result = IndexLease::acquire_existing_with(
+            paths,
+            mode,
+            deadline,
+            || false,
+            |point| {
+                if point == at {
+                    pass(deadline);
+                    reached.set(true);
+                }
+            },
+        );
+        assert!(reached.get(), "the acquisition reaches {at:?}");
+        result
+    }
+
+    #[track_caller]
+    fn assert_acquired(mode: LeaseMode, at: AcquireCheckpoint) {
+        let project = TempProject::with_lock("free");
+        let lease = acquire_passing_at(&project.paths(), mode, at).unwrap_or_else(|error| {
+            panic!(
+                "a free lock is tried once although the deadline passed at {at:?}, before the \
+                 first attempt: {error}"
+            )
+        });
+        assert_eq!(lease.is_shared(), mode == LeaseMode::Shared);
+        assert_eq!(lease.is_exclusive(), mode == LeaseMode::Exclusive);
+    }
+
+    #[test]
+    fn a_free_lock_is_shared_when_the_deadline_passes_after_its_handle_opened() {
+        assert_acquired(LeaseMode::Shared, AcquireCheckpoint::HandleOpened);
+    }
+
+    #[test]
+    fn a_free_lock_is_taken_exclusively_when_the_deadline_passes_after_its_handle_opened() {
+        assert_acquired(LeaseMode::Exclusive, AcquireCheckpoint::HandleOpened);
+    }
+
+    #[test]
+    fn a_free_lock_is_shared_when_the_deadline_passes_after_its_first_check() {
+        assert_acquired(
+            LeaseMode::Shared,
+            AcquireCheckpoint::InitialMetadataValidated,
+        );
+    }
+
+    #[test]
+    fn a_free_lock_is_taken_exclusively_when_the_deadline_passes_after_its_first_check() {
+        assert_acquired(
+            LeaseMode::Exclusive,
+            AcquireCheckpoint::InitialMetadataValidated,
+        );
+    }
+
+    #[test]
+    fn a_held_lock_still_times_out_when_the_deadline_passes_before_the_first_attempt() {
+        for mode in [LeaseMode::Shared, LeaseMode::Exclusive] {
+            for at in [
+                AcquireCheckpoint::InitialMetadataValidated,
+                AcquireCheckpoint::HandleOpened,
+            ] {
+                let project = TempProject::with_lock("held");
+                let paths = project.paths();
+                let holder = hold(&paths, conflicting(mode));
+                let error = acquire_passing_at(&paths, mode, at)
+                    .expect_err("a held lock is not acquired once the deadline passed");
+                assert!(
+                    matches!(
+                        &error,
+                        IndexLeaseError::TimedOut { path } if *path == paths.permanent_lock()
+                    ),
+                    "{mode:?} at {at:?}: {error}"
+                );
+                drop(holder);
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_still_stops_an_acquisition_whose_deadline_passed() {
+        let project = TempProject::with_lock("cancelled");
+        let paths = project.paths();
+        for mode in [LeaseMode::Shared, LeaseMode::Exclusive] {
+            let error = IndexLease::acquire_existing_with(&paths, mode, expired(), || true, |_| {})
+                .expect_err("a cancelled acquisition stops at once");
+            assert!(
+                matches!(error, IndexLeaseError::Cancelled { .. }),
+                "{mode:?} cancelled before the call: {error}"
+            );
+
+            let deadline = after(BOUND);
+            let cancel = Cell::new(false);
+            let error = IndexLease::acquire_existing_with(
+                &paths,
+                mode,
+                deadline,
+                || cancel.get(),
+                |point| {
+                    if point == AcquireCheckpoint::HandleOpened {
+                        pass(deadline);
+                        cancel.set(true);
+                    }
+                },
+            )
+            .expect_err("a cancelled acquisition does not try the lock");
+            assert!(
+                matches!(error, IndexLeaseError::Cancelled { .. }),
+                "{mode:?} cancelled after its handle opened: {error}"
+            );
+        }
+        // Neither attempt kept the lock.
+        drop(hold(&paths, LeaseMode::Exclusive));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_replaced_after_its_first_check_is_refused_although_the_deadline_passed() {
+        let project = TempProject::with_lock("replaced");
+        let paths = project.paths();
+        let lock_path = paths.permanent_lock();
+        let displaced = paths.current_root().join("displaced.lock");
+        let replacement = paths.current_root().join("replacement.lock");
+        std::fs::write(&replacement, b"replacement").expect("write replacement lock");
+
+        let deadline = after(BOUND);
+        let mut replaced = false;
+        let error = IndexLease::acquire_existing_with(
+            &paths,
+            LeaseMode::Shared,
+            deadline,
+            || false,
+            |point| {
+                if point == AcquireCheckpoint::InitialMetadataValidated && !replaced {
+                    pass(deadline);
+                    std::fs::rename(&lock_path, &displaced).expect("displace checked lock");
+                    std::fs::rename(&replacement, &lock_path).expect("install replacement lock");
+                    replaced = true;
+                }
+            },
+        )
+        .expect_err("the opened file must be the checked one");
+        assert!(
+            matches!(
+                &error,
+                IndexLeaseError::LockChangedDuringAcquisition { path } if *path == lock_path
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_new_index_gets_its_lock_although_the_deadline_passed_before_the_call() {
+        let project = TempProject::new("create-expired");
+        let lease = IndexLease::create_exclusive(&project.paths(), expired(), || false)
+            .expect("creating the lock tries it once although the deadline passed");
+        assert!(lease.is_exclusive());
+    }
+
+    #[test]
+    fn a_new_index_gets_its_lock_when_the_deadline_passes_after_its_handle_opened() {
+        let project = TempProject::new("create-handle-opened");
+        let deadline = after(BOUND);
+        let lease = IndexLease::create_exclusive_with(
+            &project.paths(),
+            deadline,
+            || false,
+            |point| {
+                if point == AcquireCheckpoint::HandleOpened {
+                    pass(deadline);
+                }
+            },
+        )
+        .expect("creating the lock tries it once although the deadline passed");
+        assert!(lease.is_exclusive());
+    }
+
+    #[test]
+    fn a_lockless_index_root_gets_its_lock_although_the_deadline_passed_before_the_call() {
+        let project = TempProject::new("lockless-expired");
+        let paths = project.paths();
+        std::fs::create_dir(paths.current_root()).expect("create current root");
+        let lease = IndexLease::create_exclusive_in_existing_root(&paths, expired(), || false)
+            .expect("creating the lock tries it once although the deadline passed");
+        assert!(lease.is_exclusive());
+        assert!(paths.permanent_lock().is_file());
     }
 }

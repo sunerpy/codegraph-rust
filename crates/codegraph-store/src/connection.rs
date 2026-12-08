@@ -6,6 +6,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::database_binding;
 use crate::migrations;
+use crate::queries::NodeScans;
 use crate::{
     CURRENT_EXTRACTION_VERSION, EXTRACTION_VERSION_KEY, ExtractionStatus, IndexLease,
     IndexLeaseError, IndexLeaseValidationError, IndexStateClassification, NAMESPACE_BINDING_KEY,
@@ -357,6 +358,9 @@ pub struct Store {
     access: StoreAccess,
     guarded_paths: Option<IndexPaths>,
     lease: Option<IndexLease>,
+    /// The node scans a read-only open keeps the answers of; the other
+    /// accesses leave it empty.
+    pub(crate) node_scans: NodeScans,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,6 +407,7 @@ impl Store {
             access: StoreAccess::Legacy,
             guarded_paths: None,
             lease: None,
+            node_scans: NodeScans::default(),
         })
     }
 
@@ -702,6 +707,7 @@ impl Store {
                     access: StoreAccess::StateWrite,
                     guarded_paths: Some(paths.clone()),
                     lease: Some(lease),
+                    node_scans: NodeScans::default(),
                 };
                 // A slot an older release published names no binding. The
                 // first sync binds it, before its own first change, and a
@@ -839,6 +845,7 @@ impl Store {
             access: StoreAccess::StateWrite,
             guarded_paths: Some(paths.clone()),
             lease: Some(lease.clone()),
+            node_scans: NodeScans::default(),
         })
     }
 
@@ -990,6 +997,7 @@ impl Store {
             access: _,
             guarded_paths: _,
             lease,
+            node_scans: _,
         } = self;
         drop(_source_conn);
         conn.close().map_err(|(_conn, source)| StoreError::Close {
@@ -1112,6 +1120,14 @@ impl Store {
         &self.conn
     }
 
+    /// Whether nothing can change what this Store reads while it is open: a
+    /// read-only open queries the read-only image it deserialized and holds,
+    /// until it drops, the shared lease a writer's exclusive lease waits for.
+    /// A writer's or a legacy open's database changes under it.
+    pub(crate) fn reads_a_snapshot(&self) -> bool {
+        self.access == StoreAccess::StateRead
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1146,6 +1162,7 @@ fn open_current_read_only(
         access: StoreAccess::StateRead,
         guarded_paths: Some(paths.clone()),
         lease: Some(lease),
+        node_scans: NodeScans::default(),
     }))
 }
 

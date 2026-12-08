@@ -10,6 +10,7 @@ pub mod queries;
 pub mod rebuild;
 pub mod schema;
 mod schema_probe;
+pub mod sqlite_open_guidance;
 #[cfg(all(test, unix))]
 #[path = "../../codegraph-core/src/test_fifo.rs"]
 mod test_fifo;
@@ -47,6 +48,9 @@ pub use rebuild::{
     ActiveFullRebuild, FullRebuild, RebuildError, RebuildKind, begin_auto_init_rebuild,
     begin_full_rebuild, refuse_newer_schema_before_rebuild, refuse_tombstoned_before_rebuild,
     resume_full_rebuild,
+};
+pub use sqlite_open_guidance::{
+    damaged_namespace_recovery, sqlite_open_guidance, sqlite_open_guidance_removes_files,
 };
 pub use uninit::{UninitError, UninitOutcome, uninit_index, uninit_index_with_drain};
 pub use viewer::{FilePairEdgeRow, RoutingRow, TopCallingFile};

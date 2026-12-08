@@ -8,14 +8,14 @@
 //! resolves `codegraph` to an absolute path; elsewhere it uses the bare command.
 //! Global-only; shares GEMINI.md with the gemini target (not touched here).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    ConfigRead, read_config_file, read_json_file, remove_codegraph_from_config_file,
-    remove_codegraph_from_mcp_servers, to_upstream_json, upsert_nested_key_jsonc, write_json_file,
+    ConfigRead, create_dirs, created_json, read_config_file, read_json_file,
+    remove_codegraph_from_config_file, remove_codegraph_from_mcp_servers, reported, reported_jsonc,
+    to_upstream_json, upsert_nested_key_jsonc, write_json_file,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -120,7 +120,7 @@ impl AgentTarget for AntigravityTarget {
         }
         let (mcp, note) = write_mcp_entry(ctx);
         let mut notes: Vec<String> = note.into_iter().collect();
-        if mcp.action == FileAction::Skipped {
+        if mcp.action.left_alone() {
             // The entry an older install wrote to the legacy config stays
             // until the unified one takes CodeGraph's: removing it now would
             // leave CodeGraph in neither file. Nothing changed, so there is
@@ -140,8 +140,9 @@ impl AgentTarget for AntigravityTarget {
             };
         }
         let mut files = vec![mcp];
-        if let Some(cleanup) = cleanup_legacy_entry(ctx) {
+        if let Some((cleanup, note)) = cleanup_legacy_entry(ctx) {
             files.push(cleanup);
+            notes.extend(note);
         }
         notes.push("Restart Antigravity for MCP changes to take effect.".to_string());
         WriteResult { files, notes }
@@ -188,6 +189,18 @@ impl AgentTarget for AntigravityTarget {
         format!("# Add to {}\n\n{snippet}\n", file.display())
     }
 
+    // The legacy config install moves CodeGraph's entry out of once the
+    // unified config is the one it writes: leaving it does not keep the MCP
+    // server from being added.
+    fn other_config_paths(&self, ctx: &InstallContext, loc: Location) -> Vec<PathBuf> {
+        if loc == Location::Global && preferred_mcp_config_path(ctx) == unified_mcp_config_path(ctx)
+        {
+            vec![legacy_mcp_config_path(ctx)]
+        } else {
+            Vec::new()
+        }
+    }
+
     // Skill support is DECOUPLED from supports_location: MCP is global-only
     // (supports_location(Local)==false above) but Antigravity reads workspace
     // skills, so both locations support skills here. Global skill dir is
@@ -206,41 +219,27 @@ impl AgentTarget for AntigravityTarget {
 }
 
 // Ports writeMcpEntry (antigravity.ts:234), with the note for a config that
-// can't be read as UTF-8 text.
+// can't be read as UTF-8 text or written.
 fn write_mcp_entry(ctx: &InstallContext) -> (FileWrite, Option<String>) {
     let file = preferred_mcp_config_path(ctx);
     if let Some(dir) = file.parent() {
-        let _ = fs::create_dir_all(dir);
+        let _ = create_dirs(dir);
     }
     let after = build_antigravity_entry();
-    let write = match read_config_file(&file) {
-        ConfigRead::Unreadable(note) => {
-            let file = FileWrite {
-                path: file,
-                action: FileAction::Skipped,
-            };
-            return (file, Some(note));
-        }
-        ConfigRead::Unparseable => FileWrite {
-            path: file,
-            action: FileAction::Skipped,
-        },
+    let (action, note) = match read_config_file(&file) {
+        ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
+        ConfigRead::Unparseable => (FileAction::Skipped, None),
         ConfigRead::Missing => {
             let mut config = Map::new();
             upsert_mcp_server(&mut config, "codegraph", after);
-            let _ = write_json_file(&file, &config);
-            FileWrite {
-                path: file,
-                action: FileAction::Created,
-            }
+            created_json(&file, &config)
         }
-        ConfigRead::Parsed(_) => {
-            let action = upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None)
-                .unwrap_or(FileAction::Skipped);
-            FileWrite { path: file, action }
-        }
+        ConfigRead::Parsed(_) => reported_jsonc(
+            &file,
+            upsert_nested_key_jsonc(&file, "mcpServers", "codegraph", &after, None),
+        ),
     };
-    (write, None)
+    (FileWrite { path: file, action }, note)
 }
 
 /// The legacy config and what it holds, when the unified config is the
@@ -259,15 +258,22 @@ fn legacy_entry(ctx: &InstallContext) -> Option<(PathBuf, Map<String, Value>)> {
     Some((legacy, config))
 }
 
-// Ports cleanupLegacyEntry (antigravity.ts:261).
-fn cleanup_legacy_entry(ctx: &InstallContext) -> Option<FileWrite> {
+// Ports cleanupLegacyEntry (antigravity.ts:261), with the note for a legacy
+// config that can't be written.
+fn cleanup_legacy_entry(ctx: &InstallContext) -> Option<(FileWrite, Option<String>)> {
     let (legacy, mut config) = legacy_entry(ctx)?;
     remove_codegraph_from_mcp_servers(&mut config);
-    let _ = write_json_file(&legacy, &config);
-    Some(FileWrite {
-        path: legacy,
-        action: FileAction::Removed,
-    })
+    let (action, note) = reported(
+        &legacy,
+        write_json_file(&legacy, &config).map(|()| FileAction::Removed),
+    );
+    Some((
+        FileWrite {
+            path: legacy,
+            action,
+        },
+        note,
+    ))
 }
 
 // Ports removeCodegraphFromFile (antigravity.ts:275): leaves an emptied `{}` in
@@ -287,6 +293,7 @@ pub static ANTIGRAVITY_TARGET: AntigravityTarget = AntigravityTarget;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn ctx() -> InstallContext {
         InstallContext {

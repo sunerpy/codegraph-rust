@@ -28,14 +28,14 @@
 //! touched. The upsert is JSONC-surgical and only ever writes the `codegraph`
 //! key, preserving sibling servers, comments, and key order.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use super::super::shared::{
-    ConfigRead, mcp_server_config, read_config_file, read_json_file, remove_nested_key_jsonc,
-    to_upstream_json, unreadable_note, upsert_nested_key_jsonc, write_json_file,
+    ConfigRead, create_dirs, created_json, mcp_server_config, read_config_file, read_json_file,
+    remove_nested_key_jsonc, removed_jsonc, reported_jsonc, to_upstream_json, unreadable_note,
+    upsert_nested_key_jsonc,
 };
 use super::super::types::{
     AgentTarget, DetectionResult, FileAction, FileWrite, InstallContext, InstallOptions, Location,
@@ -123,57 +123,43 @@ fn detect_at(file: &Path, marker_dir: &Path, wrapper: &str) -> DetectionResult {
 
 /// JSONC-surgical upsert of `<wrapper>.codegraph = entry`, creating the parent
 /// directory and the file when absent; with the note for a config that can't
-/// be read as UTF-8 text, which is left as it is.
+/// be read as UTF-8 text, which is left as it is, or can't be written.
 fn write_entry(file: &Path, wrapper: &str, entry: &Value) -> (FileWrite, Option<String>) {
     if let Some(dir) = file.parent() {
-        let _ = fs::create_dir_all(dir);
+        let _ = create_dirs(dir);
     }
-    let write = match read_config_file(file) {
-        ConfigRead::Unreadable(note) => {
-            let file = FileWrite {
-                path: file.to_path_buf(),
-                action: FileAction::Skipped,
-            };
-            return (file, Some(note));
-        }
-        ConfigRead::Unparseable => FileWrite {
-            path: file.to_path_buf(),
-            action: FileAction::Skipped,
-        },
+    let (action, note) = match read_config_file(file) {
+        ConfigRead::Unreadable(note) => (FileAction::Skipped, Some(note)),
+        ConfigRead::Unparseable => (FileAction::Skipped, None),
         ConfigRead::Missing => {
             let mut config = Map::new();
             let mut servers = Map::new();
             servers.insert("codegraph".to_string(), entry.clone());
             config.insert(wrapper.to_string(), Value::Object(servers));
-            let _ = write_json_file(file, &config);
-            FileWrite {
-                path: file.to_path_buf(),
-                action: FileAction::Created,
-            }
+            created_json(file, &config)
         }
-        ConfigRead::Parsed(_) => {
-            let action = upsert_nested_key_jsonc(file, wrapper, "codegraph", entry, None)
-                .unwrap_or(FileAction::Skipped);
-            FileWrite {
-                path: file.to_path_buf(),
-                action,
-            }
-        }
+        ConfigRead::Parsed(_) => reported_jsonc(
+            file,
+            upsert_nested_key_jsonc(file, wrapper, "codegraph", entry, None),
+        ),
     };
-    (write, None)
+    let file = FileWrite {
+        path: file.to_path_buf(),
+        action,
+    };
+    (file, note)
 }
 
 /// Remove `<wrapper>.codegraph`, leaving a config that can't be read as UTF-8
-/// text as it is, with the note.
+/// text as it is, with the note, as for one that can't be written.
 fn remove_entry(file: &Path, wrapper: &str) -> (FileWrite, Option<String>) {
     let path = file.to_path_buf();
     if let Some(note) = unreadable_note(file) {
         let action = FileAction::Skipped;
         return (FileWrite { path, action }, Some(note));
     }
-    let action =
-        remove_nested_key_jsonc(file, wrapper, "codegraph").unwrap_or(FileAction::NotFound);
-    (FileWrite { path, action }, None)
+    let (action, note) = removed_jsonc(file, remove_nested_key_jsonc(file, wrapper, "codegraph"));
+    (FileWrite { path, action }, note)
 }
 
 fn print_snippet(file: &Path, wrapper: &str, entry: &Value, why: Option<&str>) -> String {
@@ -227,7 +213,7 @@ impl AgentTarget for VsCodeTarget {
             ),
         };
         // Nothing was configured when the file was left unchanged.
-        let configured = mcp.0.action != FileAction::Skipped;
+        let configured = !mcp.0.action.left_alone();
         let mut notes = Vec::new();
         match loc {
             Location::Global => {
@@ -376,7 +362,7 @@ impl AgentTarget for JetBrainsTarget {
         let mcp = write_entry(&jetbrains_mcp_json(ctx), "servers", &mcp_server_config());
         let mut notes = vec!["JetBrains Copilot MCP config is GLOBAL only.".to_string()];
         // Nothing changed when the file was left unchanged.
-        if mcp.0.action != FileAction::Skipped {
+        if !mcp.0.action.left_alone() {
             notes.push("Restart the IDE for MCP changes to take effect.".to_string());
         }
         WriteResult::for_file(mcp, notes)
@@ -418,6 +404,7 @@ fn unsupported_local(display_name: &str) -> WriteResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     /// A temp-rooted context. Sets BOTH `app_data` and `xdg_config_home` under
     /// the temp home so `config_base_for` resolves inside it on every OS.

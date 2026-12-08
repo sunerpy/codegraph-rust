@@ -119,7 +119,6 @@
   - React's Pattern 1 taking a same-directory namesake before the file's own
     declaration, in `.tsx`, `.jsx` and `.js` alike (OD-B67);
   - value references in `.jsx` files (`has_value_refs` lacks JSX, OD-B68);
-  - the six whole-table scans each explore runs (OD-B75);
   - a shorter sync-convergence matrix on Windows CI, such as an in-process CLI
     driver (OD-B77);
   - the read-only open's read of the whole main database into memory, untimed
@@ -128,6 +127,15 @@
     (OD-B92);
   - running the synthesis passes in parallel, W9-00's row 9, `DEFER` with its
     prefilter result (OD-B93);
+  - the memory that ranking with the deprioritize rules takes, which the
+    three limits on the rules' length and number do not bound, as they bound
+    only compiling the rules: each glob that globset matches with a regex
+    fills a lazy DFA cache of its own, of up to 10 MiB (globset 0.4.20,
+    `hybrid_cache_capacity`), so 1,024 rules of 26 bytes (about 30 KB of
+    config) took 1,487 MiB for one `codegraph search` on a project of 1,000
+    files with paths of about 100 bytes, and `v0.56.0`, which has no limits,
+    took 1,522 MiB; the next round merges the globs a load keeps into one
+    `GlobSet` (OD-C86);
   - Django's ORM dispatch (`_iterable_class`), which waits for a sync lane that
     reads it (KNOWN_DIFFS.md, W7-19b).
 - **Upstream repository:** <https://github.com/colbymchenry/codegraph>.
@@ -314,6 +322,238 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-07 — `63ca5681` (#2796) PORTED: an index SQLite cannot open names SQLite's code and what to check
+
+The 2026-10-22 audit recorded `63ca5681` (row 106) as `PARTIAL`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md): the port
+already reported SQLite's error with the database's path, and an MCP tool call
+already answered `isError`, but nothing said what to check, and nothing asked
+the agent to retry once. This change ports the per-code hint and the retry-once
+note; the audit row stays as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `63ca5681` per-code hint | **PORT** (the recovery for `SQLITE_CORRUPT` and `SQLITE_NOTADB` is KEEP-RUST, below) | `HINTS` and `DatabaseOpenError` (`src/db/open-error.ts`): SQLite's name for the low byte of the extended code and one sentence for BUSY, PERM, READONLY, IOERR, CORRUPT, FULL, CANTOPEN and NOTADB; the Windows/WSL shared-index guidance wins its case (`toDatabaseOpenError`); `__tests__/sqlite-open-error.test.ts` | `sqlite_open_guidance` and `damaged_namespace_recovery` (`crates/codegraph-store/src/sqlite_open_guidance.rs`), printed on stderr after the error by the CLI's top level (`crates/codegraph-cli/src/main.rs`), including for `index --force` and `uninit --force`, whose `RebuildError::Store` and `UninitError::Store` wrap the Store error transparently; the WSL guidance (`crates/codegraph-store/src/wsl_shared_index.rs`) reads through the same two wrappers and still wins its case; the missing-database message of `resolve_required_project` takes its recovery from `damaged_namespace_recovery` too | one stderr line; exit status, stdout and JSON unchanged; no graph or schema change ([`troubleshooting.md`](../troubleshooting.md#sqlite-cannot-open-the-index)) | `sqlite_open_guidance::tests` (codegraph-store); `crates/codegraph-cli/tests/c_late_cli/db_open_errors.rs` (`a_database_this_process_may_not_open_says_what_to_check`, `a_text_file_in_place_of_the_database_names_the_recovery_that_works`, `a_damaged_database_names_the_recovery_that_works`, `rebuilding_or_removing_an_index_sqlite_cannot_read_says_what_to_check`, `an_index_directory_codegraph_dir_names_is_named_in_the_recovery_that_works`); `building_state_recovery_current_without_database_names_the_working_manual_remedy` (`batch_m_uninit.rs`); `an_io_error_from_a_rebuild_or_an_uninit_on_a_shared_default_index_explains_the_wsl_fix` (`wsl_shared_index::tests`) |
+| `63ca5681` MCP retry-once note | **PORT** | `databaseOpenFailureText` (`src/mcp/tools.ts`): the open failure, then a retry-once note, for a `DatabaseOpenError` and not for the WSL guidance | `open_failure_message` (`crates/codegraph-mcp/src/roots.rs`), used by `execute_owned` (`rmcp_handler.rs`) and the stdio loop's `tools/call` (`server.rs`), and by `live_sync_failure_message` when a call's live synchronization cannot be prepared (the default daemon mode, whose daemon refuses such an index) and the index, opened once without waiting for a writer, fails with an error that has the SQLite hint or the WSL guidance; any other outcome, a writer holding the index included, keeps the live synchronization error | `isError` text only ([`mcp.md`](../mcp.md#error-channels)) | `execute_owned_open_failure_says_what_to_check_and_to_retry_once`, `a_project_whose_live_sync_fails_and_whose_index_cannot_open_says_what_to_check`, `a_project_whose_live_sync_fails_but_whose_index_opens_keeps_the_live_sync_error`, `a_project_whose_live_sync_fails_while_a_writer_holds_its_index_keeps_the_live_sync_error_at_once` (`rmcp_handler.rs`); `tools_call_open_failure_says_what_to_check_and_to_retry_once` and the three `tools_call_whose_live_sync_fails_*` tests (`server.rs`); `db_open_errors.rs` (`in_the_default_daemon_mode_a_call_naming_the_project_says_what_to_check`) |
+| `63ca5681` path on the first statements' failures; the default project's failure reaching the tool call | **ALREADY-HAVE** | `DatabaseConnection.open`/`initialize` wrap the connection's first statements (`src/db/sqlite-adapter.ts`); `src/mcp/engine.ts` answers a default project's open failure instead of "no project loaded" | every `StoreError` SQLite variant (`Open`, `Configure`, `Migrate`, `ReadNamespaceBinding` and the rest) names the database (`crates/codegraph-store/src/connection.rs`); a default project's open failure answers `Failed to open project at <path>: <reason>` | — | `execute_owned_open_failure_returns_error_result`, `tools_call_open_failure_returns_engine_error_result` |
+| `63ca5681` Node runtime wording | **N/A** | `NodeSqliteUnavailableError` (`src/db/node-sqlite.ts`) | no Node runtime: SQLite is linked into the binary | — | — |
+
+Differences remain. colby's hint for `SQLITE_CORRUPT` says to run
+`codegraph index`, and for `SQLITE_NOTADB` to move the file aside and run
+`codegraph init`. Neither works in the port. On a current index whose database
+SQLite cannot read, `codegraph index --force`, `init`, `sync` and
+`uninit --force` all exit 1 and change nothing: the rebuild refuses a database
+whose schema version it cannot read (OD-19). A database moved aside leaves a
+current state without a database, which the same four commands refuse too. The
+port's hint for both codes names the recovery it also gives for a current
+state without a database: after confirming no CodeGraph process uses the index,
+remove the database, its `-wal` and `-shm` files and both index-state slots, and
+run `codegraph init`; the index directory and the user's `config.toml` and
+`codegraph.json` in it stay. For an index directory other than `.codegraph` (one
+`CODEGRAPH_DIR` names, or WSL's `.codegraph-wsl`) the command puts
+`CODEGRAPH_DIR="<name>"` before `codegraph init`, so it rebuilds that directory
+in a shell without `CODEGRAPH_DIR`. Because that command removes files, the port's MCP
+answer adds, after the hint, that removing them is the user's decision and not
+the agent's, as colby's WSL guidance (`wslSharedIndexGuidance`,
+`src/mcp/tools.ts`) leaves setting `CODEGRAPH_DIR` and building the index to the
+user ("don't do either yourself").
+colby appends the hint to the error message; the port prints it on its own line
+after the error, so the error text itself does not change.
+
+### 2026-12-07 — the read commands' half of `475e56b2` (#2936) and `01873666` PORTED: read commands and `status` name the process writing the index
+
+The v1.6.4 audit recorded `475e56b2` (row 75) and `01873666` (row 67) as
+`PARTIAL`, in [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). The
+prompt hook's half of `475e56b2` was ported in the next entry down; this
+change ports the read commands' half and `01873666`. The audit rows stay as
+recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `475e56b2` read commands | **PORT** (for any process writing the index, an incremental sync included; the reader waits or refuses instead of reading a graph being built, KEEP-RUST) | the read commands' stderr line `An index rebuild ("codegraph index") is running in another process` while a live process holds `rebuild.pid` (`src/bin/codegraph.ts`; `__tests__/read-commands-during-rebuild.test.ts`) | `resolve_required_project` asks `probe_building_index` and refuses a running rebuild with `AnotherProcessRebuilding`; `open_for_read_command`, which `open_store` and `open_engine` (explore, node, context) use, tries the lease for `STATUS_LEASE_TIMEOUT`, names the writer on stderr (`IndexWriter`, `read_wait_note`) and waits the rest of `READ_LEASE_TIMEOUT` (`crates/codegraph-cli/src/main.rs`) | exit status and stderr only; no graph or schema change ([`cli.md`](../cli.md#read-commands-and-status-while-another-process-writes-the-index)) | `crates/codegraph-cli/tests/c_late_cli/reads_during_writes.rs` (`a_read_command_says_at_once_that_another_process_is_rebuilding_the_index`, `a_read_command_says_that_it_waits_for_another_processs_sync_then_answers`); `read_wait_tests` in the `codegraph` binary |
+| `01873666` status during a rebuild | **PORT** (was `PARTIAL`; statistics are not read under a writer, KEEP-RUST) | `codegraph status` opens the index read-only and says a rebuild is running (`rebuildInProgress`), without the advice meant for an index at rest (`src/bin/codegraph.ts`; `__tests__/status-during-rebuild.test.ts`) | `cmd_status` reads the state slots once the 100 ms lease times out: `State: syncing` for `current`, `State: rebuilding` otherwise, and `writer` beside `rebuilding: true` (`IndexWriter`, `busy_status_fields`) | `status --json` adds `writer` while another process holds the lock; every other field keeps its value; no graph or schema change ([`cli.md`](../cli.md#read-commands-and-status-while-another-process-writes-the-index)) | `reads_during_writes.rs` (`status_names_the_sync_or_the_rebuild_that_holds_the_index`); `status_contract_tests::a_busy_status_keeps_rebuilding_true_and_names_the_writer` |
+
+Differences remain, recorded in
+[`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#reads-while-the-index-is-written). colby's
+readers answer from the graph a rebuild is writing and are not blocked by a
+sync; the port's readers read nothing while any process holds the index lock
+exclusively, so during a rebuild a read command exits 1 at once, during a sync
+it waits up to 30 s, and `status` reports `initialized: false` with no
+statistics where colby reports `initialized: true` and the counts so far.
+Rust's JSON key stays `rebuilding`, where colby's is `rebuildInProgress`.
+colby's read fallbacks for an index an older schema wrote remain N/A: the
+port's state gate refuses an older index instead of reading it.
+
+The same change makes `status --json` give a path that is not valid Unicode,
+such as a Linux folder name with a byte that is not UTF-8, lossily instead of
+ending in a panic. That fix is Rust-only and has no upstream counterpart.
+
+### 2026-12-07 — `c1744e7e` (#2798) and the prompt hook's half of `475e56b2` (#2936) PORTED: the prompt hook reads past system reminders and stays out while the index is written
+
+The 2026-10-22 audit recorded `c1744e7e` (row 107) as `PORT`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md); the v1.6.4
+audit recorded `475e56b2` (row 75) as `PARTIAL`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+`c1744e7e` and the prompt hook's half of `475e56b2`; the audit rows stay as
+recorded. The read commands' half of `475e56b2`, a line on stderr while another
+process writes the index, is not in this change. It is on the branch and
+unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `c1744e7e` system reminders and other sessions' messages | **PORT** | `stripSystemReminders`, `SYSTEM_REMINDER_BLOCK` and `isCrossSessionMessage` (`src/directory.ts`); the hook's order in `src/bin/codegraph.ts`: strip the reminders, then skip an empty prompt and the three envelopes, before the gate | `strip_system_reminders`, `system_reminder_tag_len`, `is_cross_session_message_wrapper` and `is_whole_envelope`, which `is_agent_message_wrapper` now uses too (`crates/codegraph-cli/src/main.rs`); `cmd_prompt_hook` strips before the envelope checks, the gate, project resolution and explore | what the hook injects for a prompt with reminders in it or another session's message; no graph or schema change ([`cli.md`](../cli.md#--prompt-hook-detail), [`mcp.md`](../mcp.md#claude-prompt-hook-confidence-tiered-gate)) | `crates/codegraph-cli/tests/prompt_hook.rs` (`a_short_reply_after_desktop_reminders_is_silent`, `a_prompt_of_only_reminders_is_silent`, `a_question_after_reminders_is_explored_as_if_asked_alone`, `prose_after_a_reminder_gets_the_symbol_hint_not_an_explore`, `a_message_from_another_session_is_silent_alone_and_behind_reminders`, `a_question_that_mentions_the_cross_session_tag_is_answered`); `main.rs` unit tests (`cross_session_message_gate_takes_only_a_prompt_that_is_the_whole_envelope`, `reminders_in_front_of_the_prompt_are_dropped_however_they_are_separated`, `a_prompt_of_only_reminders_leaves_nothing`, `text_around_a_reminder_elsewhere_stays_and_envelopes_are_left_for_their_checks`, `text_between_two_reminders_stays`, `a_prompt_that_only_mentions_the_tag_is_left_alone`, `a_long_pasted_prompt_full_of_tags_is_scanned_in_linear_time`) |
+| `475e56b2` prompt hook | **PORT** (for any process writing the index, an incremental sync included, not only a rebuild) | the hook's `isRebuildInProgress` check before `openIndexToRead` (`src/bin/codegraph.ts`) | `CodeGraphEngine::open_within` (`crates/codegraph-mcp/src/engine.rs`), which `CodeGraphEngine::open` now calls with the read commands' 30 s; `cmd_prompt_hook` opens with `STATUS_LEASE_TIMEOUT` (`crates/codegraph-cli/src/main.rs`) | the hook injects nothing while another process holds the index lock; no graph or schema change ([`cli.md`](../cli.md#--prompt-hook-detail), [`mcp.md`](../mcp.md#claude-prompt-hook-confidence-tiered-gate)) | `crates/codegraph-cli/tests/prompt_hook.rs` (`the_hook_stays_out_at_once_while_another_process_writes_the_index`) |
+
+Differences remain. Upstream's hook stays out only while a live process holds
+`rebuild.pid`, so it reads the index during a sync, which does not block
+upstream's readers. In Rust a rebuild and an incremental sync both hold the
+index lock exclusively while they write, and a reader waits for it, so the hook
+tries the lock once for as long as `status` does, 100 ms, and stays out when it
+does not get it: a prompt submitted during a sync gets no context. The hook
+records no gate outcome (`noop-rebuild` is a telemetry counter, and telemetry is
+excluded), and it never writes: upstream's one hook write, filling an empty
+segment vocabulary, has no counterpart, since Rust derives the segments at
+query time. Upstream's hook reads only a JSON payload: it is silent for stdin
+that is not JSON and has no `--query`. Rust, as before this change, takes stdin
+that is not JSON whole as the query, as it takes `--query`, and strips the
+reminders from both too. From a payload Rust reads `prompt` and `cwd` only when
+they are strings, where upstream converts any value with `String()`, so a
+`prompt` or `cwd` that is a list of one string is read as that string there and
+not here. Whitespace, after a tag name and in the trim, is Unicode
+`White_Space`, as the subagent hand-back check already reads it, where
+upstream's `\s` and `trim` also take U+FEFF and not U+0085.
+
+### 2026-12-06 — A deprioritize rule that globset cannot compile or build is ignored
+
+Not an upstream port: a Rust-side fix. A deprioritize rule, from
+`[indexing].deprioritize` or `.codegraph/codegraph.json`, is compiled with
+globset as up to three globs, and the rules are loaded for every
+`codegraph search` and for every MCP tool call. Each glob that parsed became a
+matcher through `Glob::compile_matcher`, which in globset 0.4.20 panics when the
+glob's regex does not compile: braces nested too deeply for the regex parser
+(from 84 levels when each holds two elements and a comma, 125 with a comma
+alone, 250 with one element), or a regex over the size limit. One such rule
+made `codegraph search` exit 101 and every MCP tool call for the project fail,
+`codegraph_status` included: rmcp answered that the tool handler panicked, and
+the hand-written server let the panic out of the session. Braces nested
+thousands of levels deeper overflowed the stack of the thread loading the rules
+while globset built the regex, which ends the process.
+
+Each glob now compiles into a set that holds only it. A set reports a regex
+that does not compile as an error, so that glob is skipped with the warning a
+glob that does not parse already got (`ignoring invalid deprioritize glob`), and
+the rule's other globs and the other rules still apply. Before any glob reaches
+globset, a rule whose braces nest more than 200 deep is skipped whole with the
+same warning; the depth is counted the way globset reads classes, and 200 is
+the depth `affected --filter` already stops at. Braces with one element on
+every level, nested 201 to 249 deep, compiled before and are skipped now. For
+the options these rules use and the stored paths they are asked about, a
+one-glob set matches what the glob's matcher matched, so a rule that compiled
+before ranks the same, unless a limit skips it now: a rule longer than 4,096
+bytes once normalized is skipped whole, and the rule that would take the rules
+kept past 1,024 rules or 65,536 bytes in total is skipped with every rule after
+it. It is on the branch and unreleased.
+
+Upstream cannot fail this way (`461a5d87`; read, not run).
+`extractPatternList` (`src/project-config.ts:284-300`) keeps the non-blank
+strings; `currentMatcher` (`src/index.ts:263-271`) compiles them with
+node-ignore 7.0.14 (`package-lock.json:2159-2160`) as gitignore lines, where `{`
+is a literal character (node-ignore `index.js:461-462`); and compiling and
+matching sit in a try/catch (`src/index.ts:280-299`, "Ranking must never take
+the search down with it.") that ranks every path as usual for that request.
+Upstream limits neither the length nor the number of the rules, so the three
+limits are Rust's own: a rule past them is skipped here and applied upstream.
+KNOWN_DIFFS records them as KEEP-RUST, with their reason. The rule syntax
+itself differs: Rust has read the rules as globset globs since #255
+(`036330cf`), where braces and classes are syntax, so the same text can be a
+literal line upstream and an alternation here. That difference is older than
+this fix, and the owner keeps it (OD-C87): KNOWN_DIFFS records it as
+KEEP-RUST, with its reason.
+
+The graph is unchanged, so there is no extraction-version bump and no golden
+change; rules that compiled before match the same paths, but for those the
+length, count or total limit skips now. Unit tests pin a rule that does not
+compile, the 200-level limit and how the count reads classes;
+`codegraph search` and `codegraph_status`, over rmcp and over the hand-written
+server, answer for a project whose `config.toml` holds such a rule, and
+`search` for one whose braces nest 30,000 deep.
+
+### 2026-12-06 — A read-only open scans the node table for a name infix once
+
+Not an upstream port: a Rust-side performance change. Explore looks the names
+of a query up from its entry-point search, its exact targets and its Flow.
+Each lookup goes through codegraph-graph's `search_nodes`, which seeds the
+definers of a multi-segment name from `Store::seedable_nodes_by_name_infix`,
+and that query reads every node of the seedable kinds and sorts the matches.
+On typescript-large, a query naming two qualified symbols scanned the node
+table six times, three times for each name. A query naming no multi-segment
+symbol runs no such scan.
+
+A read-only open now keeps each scan's answer by the lowercase needle and the
+limit, and reads `distinct_non_file_node_names` at most once. Such a Store
+queries the read-only image it deserialized and holds its shared lease until
+it drops, so a second scan would read the same rows. Every MCP tool call,
+viewer request and CLI command opens one of its own, so nothing it keeps
+outlives the request. A writer's Store and a legacy open keep nothing. Each
+limit is a scan of its own: the order ends at the start line, and SQLite
+promises no order between rows that tie on all four keys, so a shorter answer
+is not cut from a longer one. The two-name queries now scan twice. This takes
+the scans each explore ran (OD-B75) off the list left for the next round. It
+is on the branch and unreleased.
+
+The graph and every answer are unchanged, so there is no extraction-version
+bump and no golden change. The 32 golden corpora check identical, the MCP
+structural goldens are unchanged, and explore's answers to the five measured
+queries on typescript-large and express-medium are byte-identical before and
+after. Store unit tests check one scan per needle and limit on a read-only
+open, two limits as two scans, and a new scan after a write on a writer and on
+a legacy open, and the same for the distinct names; engine tests check that
+two engines keep their own answers and that an engine opened after a write
+sees the node it added.
+
+### 2026-12-06 — `0abae119` (#2768) PORTED: installer writes go through a linked file, and a project install writes only inside the project
+
+The 2026-10-22 audit recorded `0abae119` (row 92) as `PORT`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md). This change
+ports it; the audit row stays as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `0abae119` linked files | **PORT** (a project location in a KEEP-RUST shape) | `atomicWriteFileSync`, `linkTarget`, `linkWriteError`, `removeFileUnlessLinked` and `removeMarkedSection` (`src/installer/targets/shared.ts`); the uninstall paths of `targets/claude.ts`, `targets/codex.ts` and `targets/copilot-cli.ts`; `refreshTargets` (`src/installer/index.ts`) and the refresh sweep (`src/bin/codegraph.ts`) | `atomic_write_file`, `refuse_a_folder`, `refuse_a_link_on_the_way`, `keep_permissions`, `link_target`, `resolved_as_far_as_it_goes`, `system_gives_up_on`, `link_write_error`, `remove_file_unless_linked`, `delete_file`, `ProjectWrites`, `check_within_project`, `is_git_metadata`, `check_readable` and `read_file` (`crates/codegraph-cli/src/installer/shared.rs`); `FileAction::Failed` (`types.rs`); every target's write and removal paths, and the skill's (`write_skill_to_dir`, `uninstall_from_dir`, `skill.rs`), report a write or deletion that fails (`targets/*.rs`); `run_install`, `run_uninstall`, `run_skill_install`, `run_skill_update` and `run_skill_uninstall` exit 1 once every agent was handled, and `run_skill_status` sets the same project fence and leaves unread a skill file a local install would not read (`installer/mod.rs`; `left_unread`, `skill.rs`); `Containment`, `OutsideReason` and `containment` moved unchanged to `crates/codegraph-core/src/containment.rs`, with the MCP wording kept in `crates/codegraph-mcp/src/outside_root.rs` | what install, `skill update` and uninstall do with a file that is a link: it stays a link and the file it leads to is written; a write that fails is reported and the command exits 1; on Unix a rewritten file keeps its permission bits; no graph or schema change ([`cli.md`](../cli.md#codegraph-install--uninstall--wire-up-ai-agents), [`mcp.md`](../mcp.md#codex-cli--global-and-project-local-config)) | `crates/codegraph-cli/tests/installer.rs` (`every_target_keeps_each_of_its_files_that_is_a_link_through_install_and_uninstall`, `linked_files_get_codegraphs_entries_next_to_the_users_and_uninstall_takes_only_those_out`, `a_relative_link_keeps_its_text_and_is_followed_from_the_folder_that_really_holds_it`, `a_link_to_a_missing_file_creates_it_and_a_link_into_a_missing_folder_is_an_error`, `a_link_to_a_file_in_a_read_only_folder_is_an_error_and_nothing_changes`, `uninstall_empties_a_linked_file_that_held_only_codegraphs_part_instead_of_deleting_the_link`, `a_refresh_that_cannot_write_through_one_agents_link_still_refreshes_the_others`, `a_config_folder_that_is_a_link_gets_its_files_inside_the_real_folder_and_keeps_the_link`, `a_link_to_a_file_on_another_volume_is_written_in_that_files_folder`, and for a project `a_project_file_that_links_out_of_the_project_is_left_alone_and_one_that_links_inside_is_written`, `a_project_link_to_a_file_or_folder_not_made_yet_outside_the_project_makes_nothing_there`, `a_project_legacy_file_that_links_out_of_the_project_is_left_alone_and_claude_stays_on_the_done_line`, `a_project_folder_that_links_out_of_the_project_gets_nothing_written_into_it`, `a_project_skill_folder_that_links_out_of_the_project_is_named_by_uninstall_and_skill_uninstall`, `a_project_link_into_git_metadata_is_left_alone_by_install_and_init`, `a_project_link_to_a_file_not_made_yet_in_git_metadata_makes_nothing_there`, `a_project_link_into_a_folder_not_made_yet_outside_the_project_is_left_alone`, `a_project_link_into_a_folder_not_made_yet_in_git_metadata_is_left_alone`, `a_folder_link_on_the_way_into_a_folder_not_made_yet_is_followed_to_where_it_leads`, `a_config_folder_that_links_into_a_folder_not_made_yet_fails_with_a_note_naming_the_link`, `a_config_folder_that_is_a_file_or_a_link_to_one_keeps_the_notes_it_had`, `a_project_file_that_leads_to_a_fifo_is_left_unread_and_unchanged`, `a_project_file_that_links_to_dev_zero_is_left_unread_and_unchanged`, `every_local_target_leaves_each_of_its_files_that_leads_to_a_fifo_unread`, `skill_status_reads_a_project_skill_file_only_where_a_local_install_would`, `skill_status_leaves_a_project_skill_file_that_links_to_dev_zero_unread`, and `a_skill_file_that_cannot_be_written_fails_the_command_and_the_other_agents_are_refreshed`, `a_skill_file_that_leads_to_a_folder_fails_before_anything_is_made_beside_the_folder`, `a_chain_of_forty_links_to_a_file_not_made_yet_is_written_through`, `a_chain_of_more_links_than_the_system_follows_or_a_loop_is_left_unread`, `a_skill_chain_through_a_folder_link_on_every_hop_counts_it_as_the_system_does`, `a_project_chain_through_a_folder_link_on_every_hop_counts_it_as_the_system_does`, `a_file_install_and_uninstall_rewrite_keeps_its_permissions_and_a_new_one_gets_the_defaults`, `a_global_file_that_leads_to_a_socket_is_still_read_as_it_was`); `shared.rs` unit tests (`a_dangling_chain_is_followed_hop_by_hop_from_each_links_real_folder`, `a_link_loop_is_an_error_that_names_the_link_and_writes_nothing`, `a_chain_of_forty_links_is_followed_to_its_end_and_one_of_forty_one_is_not`, `a_temporary_name_that_is_taken_is_never_written_through`, `a_write_whose_file_is_a_folder_fails_before_anything_is_made`, `without_a_fence_a_link_is_written_through_wherever_it_leads`, `a_fenced_project_keeps_every_change_inside_it`, `a_fenced_link_into_a_folder_not_made_yet_is_judged_by_where_it_would_lead`, `a_chain_of_links_to_a_folder_not_made_yet_on_the_way_is_followed_link_by_link`, `a_loop_on_the_way_or_more_links_in_all_than_the_limit_writes_nothing`, `a_chain_whose_links_lead_through_a_folder_link_counts_it_on_every_hop`, `where_a_folder_chain_through_a_folder_link_leads_counts_it_on_every_hop`, `the_systems_too_many_levels_of_links_is_told_apart_from_other_errors`, `a_folder_link_on_the_way_that_leads_nowhere_fails_the_write_and_names_it`, `a_fenced_project_leaves_its_git_metadata_alone_whatever_the_case_of_the_name`, `a_fenced_project_reads_only_regular_files_and_says_why`, `the_fence_is_lifted_when_dropped_and_only_on_its_own_thread`) |
+
+Differences remain. A project install, uninstall or refresh neither reads
+nor changes a file whose real location is outside the project or in git
+metadata in it, and reads only regular files there, where upstream reads and
+writes through every link; this is kept on purpose and listed under
+[Installer in `KNOWN_DIFFS.md`](KNOWN_DIFFS.md#installer), as is the next one.
+On Unix a file a write replaces keeps its permission bits, where upstream's
+new temporary file takes the default ones. A write or deletion
+that fails, the skill's files included, is reported `Failed (left unchanged)`
+for its file with a note, the other agents are still handled, and install,
+uninstall and the `skill` commands exit 1 at the end; upstream's install and uninstall stop at the first write that throws
+and exit 1, and only its refresh sweep carries on. A write that fails without
+a link, such as one into a folder that can't be made, is reported the same way
+with the error, where it was dropped before. Rust has no `codegraph upgrade`
+refresh (`codegraph self-update` does not touch agent files), so upstream's
+`upgrade.test.ts` case is covered by the `skill update` case. Upstream's two
+tests that simulate a link by spying on `lstat`, `realpath` and `readlink`,
+for machines that can't make file links, have no Rust counterpart: on such a
+Windows machine the real-link tests print why they are skipped. The temporary
+file is always created new beside the file it replaces, with a counter after
+the process id when that name is taken, and none is made when the file to
+replace is a folder, or a link leads to one: the write fails first, where
+upstream makes the temporary file beside the folder and removes it when the
+rename fails. The chain of links is followed as upstream's `linkTarget`
+follows it, up to 40 links. For the project check, which upstream does not
+have, where a chain that ends in a folder not made yet would lead is worked
+out through any folder link on the way, and those links count toward the
+same 40. On Linux the system's own lookup, which upstream's `linkTarget` does
+not consult, decides first: a chain it gives up on, the links in each link's
+own path counted too, has too many links. A file in a folder that is a link
+leading nowhere yet is refused before any folder is made, with the note of a
+link into a folder that does not exist, where upstream's write fails making
+the folder with the system's error.
 
 ### 2026-12-05 — A declaration's decorators are found without numbering its siblings
 

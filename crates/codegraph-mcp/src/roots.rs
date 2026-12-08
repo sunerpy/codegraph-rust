@@ -613,6 +613,63 @@ pub(crate) fn format_subproject_candidates(base: Option<&Path>, roots: &[PathBuf
 /// and never runs it on its own (sunerpy/codegraph-rust#269).
 const ASK_BEFORE_INIT: &str = "If the project has no CodeGraph index yet, tell the user so, offer to run `codegraph init .` in the project directory, and do not run it without the user's consent.";
 
+/// What an answer whose project SQLite could not open asks of the agent, after
+/// SQLite's code and what to check (upstream #2796).
+const RETRY_ONCE: &str = "Retry the call once; if it fails again, stop using CodeGraph for this and tell the user the message above.";
+
+/// What an answer whose hint names files to remove says about them: as with
+/// [`ASK_BEFORE_INIT`], the step is the user's, and the agent does not take it.
+const USER_REMOVES: &str =
+    "Removing those files is the user's decision: do not run that command yourself.";
+
+/// The error text of a tool call whose project at `project_path` could not be
+/// opened: the failure, then the Windows and WSL guidance for an index the two
+/// share, or else SQLite's code, what to check, [`USER_REMOVES`] when that
+/// names files to remove, and [`RETRY_ONCE`].
+pub(crate) fn open_failure_message(project_path: &Path, error: &anyhow::Error) -> String {
+    let mut message = format!(
+        "Failed to open project at {}: {error}",
+        project_path.display()
+    );
+    if let Some(guidance) = codegraph_store::wsl_shared_index_guidance(error.as_ref()) {
+        message.push('\n');
+        message.push_str(&guidance);
+    } else if let Some(guidance) = codegraph_store::sqlite_open_guidance(error.as_ref()) {
+        message.push('\n');
+        message.push_str(&guidance);
+        if codegraph_store::sqlite_open_guidance_removes_files(error.as_ref()) {
+            message.push_str(USER_REMOVES);
+            message.push('\n');
+        }
+        message.push_str(RETRY_ONCE);
+    }
+    message
+}
+
+/// The error text of a tool call whose live synchronization for the explicit
+/// project at `project_path` could not be prepared. A daemon refuses to start
+/// on an index it cannot open, so the failure may only be the daemon not
+/// coming up: the project's index is then opened read-only once, without
+/// waiting for a process that writes it. If that open fails with an error
+/// that has SQLite's hint or the Windows and WSL guidance, the call answers
+/// with [`open_failure_message`], which says what to check. Any other outcome
+/// (the index opens, a writer holds it, some other open failure) keeps the
+/// live synchronization error.
+pub(crate) fn live_sync_failure_message(project_path: &Path, error: &anyhow::Error) -> String {
+    match crate::engine::CodeGraphEngine::open_within(project_path, std::time::Duration::ZERO) {
+        Err(open_error)
+            if codegraph_store::wsl_shared_index_guidance(open_error.as_ref()).is_some()
+                || codegraph_store::sqlite_open_guidance(open_error.as_ref()).is_some() =>
+        {
+            open_failure_message(project_path, &open_error)
+        }
+        _ => format!(
+            "Failed to prepare live synchronization for {}: {error:#}",
+            project_path.display()
+        ),
+    }
+}
+
 pub(crate) fn not_indexed_message(
     raw_project: Option<&str>,
     search_from: Option<&Path>,
@@ -737,6 +794,9 @@ impl ProjectArg {
 /// folders CodeGraph never opens as a project, and a refused one is never
 /// probed: the first refused candidate before an indexed one is
 /// [`ProjectArg::Refused`], a refused default [`ProjectArg::DefaultRefused`].
+/// Before any candidate is built, a raw path that starts with two separators
+/// and names no share is [`ProjectArg::Refused`] as given
+/// ([`root_guard::unparsed_share_refusal`]; Windows only).
 /// `default_refusal` is the session's own refused default (the folder it
 /// started in, a client root it did not adopt), explained to a call without
 /// `projectPath` when no indexed default is left.
@@ -791,6 +851,12 @@ fn resolve_project_arg_with(
         };
     };
 
+    // On Windows a spelling that starts with two separators and names no
+    // share is refused as given, before `cwd.join` could read it as a folder
+    // on the current drive (`\\server\` as `C:\server`).
+    if let Some(refused) = root_guard::unparsed_share_refusal(Path::new(raw)) {
+        return ProjectArg::Refused(refused);
+    }
     let raw_path = PathBuf::from(raw);
     let mut candidates: Vec<PathBuf> = Vec::new();
     if raw_path.is_absolute() {
@@ -1893,6 +1959,50 @@ mod tests {
             ),
             ProjectArg::NotIndexed
         ));
+    }
+
+    /// On Windows a `projectPath` that starts with two separators and names no
+    /// share is refused as a network path, taken exactly as given, even when
+    /// the folder it reads as once joined to the current directory
+    /// (`\\server\` as `C:\server`) holds an index. Elsewhere the same text is
+    /// an ordinary path and resolves as before.
+    #[test]
+    fn a_two_separator_project_path_that_names_no_share_is_refused_as_given() {
+        let cwd = PathBuf::from(if cfg!(windows) {
+            r"C:\cg-stub-cwd"
+        } else {
+            "/tmp/cg-stub-cwd"
+        });
+        for raw in [
+            r"\\server\",
+            r"\\server",
+            r"\\server\\share\proj",
+            "//server//share/proj",
+        ] {
+            let joined = cwd.join(raw);
+            let probe = stub_probe(vec![(joined.clone(), RootStatus::Indexed)]);
+            let resolved =
+                resolve_project_arg_with(Some(raw), Some(&cwd), None, None, &probe, never_refused);
+            if cfg!(windows) {
+                match resolved {
+                    ProjectArg::Refused(refused) => {
+                        assert_eq!(refused.kind, RootRefusal::NetworkPath, "{raw}");
+                        // Byte for byte: `PathBuf` equality compares
+                        // components, which cannot tell `\\server\` from
+                        // `\server`.
+                        assert_eq!(
+                            refused.spelled.as_os_str(),
+                            std::ffi::OsStr::new(raw),
+                            "{raw}"
+                        );
+                        assert_eq!(refused.resolved, None, "{raw}");
+                    }
+                    other => panic!("{raw} must be refused as a network path, got {other:?}"),
+                }
+            } else {
+                assert_eq!(resolved.resolved(), Some(joined.as_path()), "{raw}");
+            }
+        }
     }
 
     /// The shared invalid-config message embeds the verbatim diagnostic AND the

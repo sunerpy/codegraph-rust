@@ -24,7 +24,7 @@ pub fn wsl_shared_index_guidance(error: &(dyn Error + 'static)) -> Option<String
     guidance_for(error, codegraph_core::wsl::is_wsl_windows_drive)
 }
 
-fn guidance_for(
+pub(crate) fn guidance_for(
     error: &(dyn Error + 'static),
     on_wsl_windows_drive: impl Fn(&Path) -> bool,
 ) -> Option<String> {
@@ -34,7 +34,7 @@ fn guidance_for(
         cause = current.source();
         Some(current)
     })
-    .find_map(|error| io_failure_database(error.downcast_ref::<StoreError>()?))?;
+    .find_map(|error| io_failure_database(crate::sqlite_open_guidance::store_error_of(error)?))?;
     let data_dir = db.parent()?;
     if data_dir.file_name()? != DEFAULT_CURRENT_DIR || !on_wsl_windows_drive(db) {
         return None;
@@ -105,5 +105,26 @@ mod tests {
             source: rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(5), None),
         };
         assert_eq!(guidance_for(&not_io, |_| true), None, "SQLITE_BUSY");
+    }
+
+    #[test]
+    fn an_io_error_from_a_rebuild_or_an_uninit_on_a_shared_default_index_explains_the_wsl_fix() {
+        // Both wrap a Store error transparently: their `source()` is the
+        // Store error's own source, so the Store error never shows up on the
+        // chain.
+        let db = "/mnt/c/repo/.codegraph/codegraph.db";
+        let rebuild = anyhow::Error::new(crate::RebuildError::Store(io_error(db)))
+            .context("rebuilding the index");
+        let uninit = anyhow::Error::new(crate::UninitError::Store(io_error(db)))
+            .context("removing the index");
+        for (label, error) in [("rebuild", &rebuild), ("uninit", &uninit)] {
+            let guidance = guidance_for(error.as_ref(), |_| true)
+                .unwrap_or_else(|| panic!("{label}: WSL guidance"));
+            assert!(
+                guidance.contains("CODEGRAPH_DIR=.codegraph-wsl"),
+                "{label}: {guidance}"
+            );
+            assert_eq!(guidance_for(error.as_ref(), |_| false), None, "{label}");
+        }
     }
 }

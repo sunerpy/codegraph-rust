@@ -120,7 +120,9 @@ the local MCP server to appear. Install finds the `[mcp_servers.codegraph]`
 table however `config.toml` writes it, never adds a second one, and leaves an
 entry written with dotted keys or as an inline table as it is;
 [`codegraph install`](cli.md#codegraph-install--uninstall--wire-up-ai-agents)
-lists the shapes it leaves alone.
+lists the shapes it leaves alone. A `config.toml` or `AGENTS.md` that is a link,
+for example into a dotfiles repository, is written through and stays a link; in
+a project, one that leads out of the project is left unchanged with a note.
 
 ---
 
@@ -612,7 +614,27 @@ Three error channels:
 - **A project whose index cannot be opened** — the same `isError` tool result,
   `Failed to open project at <path>: <reason>`. An index a newer CodeGraph wrote
   is one: the reason names both schema versions and nothing in the index changes
-  ([`cli.md`](cli.md#an-index-a-newer-codegraph-wrote)).
+  ([`cli.md`](cli.md#an-index-a-newer-codegraph-wrote)). When SQLite itself
+  failed with one of the result codes an open meets in practice (busy, no
+  permission, read-only, I/O error, damaged, disk full, cannot open, not a
+  database), the next line names the code and what to check, the line the CLI
+  prints on stderr
+  ([`troubleshooting.md`](troubleshooting.md#sqlite-cannot-open-the-index)).
+  When that line names files to remove (a damaged database, or a file that is
+  not a database), the answer goes on with
+  `Removing those files is the user's decision: do not run that command yourself.`,
+  which the CLI does not print. The answer ends with
+  `Retry the call once; if it fails again, stop using CodeGraph for this and tell the user the message above.`
+  An I/O error on an index Windows and WSL share gets the WSL guidance instead,
+  without the retry sentence. A call with `projectPath` first prepares the
+  project's live synchronization ([Daemon & live watch](#daemon--live-watch)),
+  and a daemon refuses to start on an index it cannot open. When that
+  preparation fails, the index is opened read-only once, without waiting for a
+  process that is writing it. If that open fails with one of the SQLite codes
+  above, or with the I/O error of an index Windows and WSL share, the call gets
+  this same answer. Otherwise (the index opens, a writer holds it, or the open
+  fails some other way) the call keeps
+  `Failed to prepare live synchronization for <project>: <reason>`.
 
 A `tools/call` passes its arguments as an object. A missing `arguments`, `null`
 and `{}` mean no arguments, and so does `""`, which some clients send for none:
@@ -845,7 +867,10 @@ whether a default project was resolved is which tool parameters are required:
 
 The stdio server resolves a default project from these sources:
 
-1. **`--path` flag** — explicit pin; always wins.
+1. **`--path` flag** — explicit pin; always wins. On Windows a `--path` that
+   starts with two separators and names no share, such as `\\server\`, is
+   refused as a network path ([Sensitive folders](#sensitive-folders)), and
+   `serve` exits with that error instead of starting.
 2. **find-up from cwd** — ascends from the working directory to the nearest
    `.codegraph/` index root. A cwd at or inside an indexed project resolves it
    here, and `projectPath` is optional.
@@ -961,15 +986,14 @@ CodeGraph never opens a sensitive folder as a project. These are refused:
   (`\\server\share\…`, `\\localhost\C$\…`, `\\wsl$\…`, `\\wsl.localhost\…`), a
   mapped network drive, whose real path is a share, and a device or volume path
   (`\\.\UNC\…`, `\\?\GLOBALROOT\…`, `\\?\Volume{…}\…`). A workspace root the
-  client reports, or a `projectPath` taken as spelled, that starts with two
-  separators and has no prefix Rust's `Path` can parse is a share even when it
-  names no share, such as `\\server\` or `\\server\\share`, since Windows opens
-  it on the server it names. A command-line path, `--path`, and the first
-  candidate for a `projectPath` (the value joined to the current directory) are
-  made absolute before the check, so there such a spelling is read as a folder
-  on the current drive (`\\server\` as `C:\server`) and no server is asked. A
-  share can lead back to any local folder, and the path alone does not show
-  which, so the host and share names make no difference.
+  client reports, a `projectPath`, a command-line path or `--path` that starts
+  with two separators and has no prefix Rust's `Path` can parse is a share even
+  when it names no share, such as `\\server\` or `\\server\\share`, since Windows
+  opens it on the server it names. It is refused as given, before it is joined
+  to the current directory, where Rust would read `\\server\` as `C:\server`; a
+  `projectPath` is refused before any of its candidates is tried. A share can
+  lead back to any local folder, and the path alone does not show which, so the
+  host and share names make no difference.
 
 The home directory itself is not a sensitive folder, unless it is one of the
 system folders above, such as `/root`. It and the folders above it get no
@@ -1020,10 +1044,15 @@ Every place that would serve a folder checks it first:
   success-shaped text that starts with `No default project:` and names the
   refusal. A session that refused its own folder still adopts an ordinary
   indexed root the client reports, even when the folder came from `--path`.
+  The exception is a Windows `--path` that starts with two separators and names
+  no share, such as `\\server\`: `serve` exits with the network-path refusal
+  instead of starting ([Project resolution](#project-resolution), item 1).
 - **Sessions pinned to one project** (the daemon's sessions and
   `serve --http --path`): the project is checked on every call, and the HTTP
   server also says it once at startup. A refused `--path` is pinned as given,
-  so the server does not walk up from it to an index above it.
+  so the server does not walk up from it to an index above it. A Windows
+  `--path` that starts with two separators and names no share is not pinned:
+  `serve --http` exits with the network-path refusal before it listens.
 - **Background services:** no daemon, watcher or catch-up runs for a sensitive
   folder.
 
@@ -1302,10 +1331,20 @@ It is silent the same way when the folder it starts from (the payload's `cwd`,
 else `--path`, else the process cwd), or the index it finds above that folder,
 is a [sensitive folder](#sensitive-folders); it does not look above such a
 folder.
-Host-generated task completions and subagent hand-backs are also discarded
-before classification when the whole prompt is a `<task-notification>` or an
-`<agent-message …>` envelope; the same text inside a real user discussion does
-not match that anchored gate.
+The `<system-reminder>` blocks Claude Code's desktop app puts in front of the
+prompt, host status such as which local sessions are linked, are removed before
+classification, so only what the user typed is gated and explored: a reply such
+as `yes` behind them injects nothing, and a question behind them gets what it
+gets alone. A `<system-reminder>` mentioned without a closing tag stays.
+Host-generated task completions, subagent hand-backs and messages from other
+local sessions are also discarded before classification when the whole prompt,
+past the reminders, is a `<task-notification>`, an `<agent-message …>` or a
+`<cross-session-message …>` envelope; the same text inside a real user
+discussion does not match that anchored gate. While another process writes the
+index (a rebuild, or an incremental sync), the hook injects nothing: it stops
+waiting for the index lock after 100 ms, as `status` does, instead of holding
+the prompt for the 30 seconds a read command waits
+([`--prompt-hook` detail](cli.md#--prompt-hook-detail)).
 
 ---
 
@@ -1383,11 +1422,15 @@ per-file banner above:
   contention budget (a long foreground `index`), in which case the reconcile is
   retried every 30 s, or the watcher saw a sign that file events were lost (an
   overflowed or dropped event stream, an event without a path, a burst of more
-  than 500 paths, a file system unmounted from a watched directory on Linux, or,
-  on Windows, drift its sentinel found), in which case it runs right away.
+  than 500 paths, a file system unmounted from a watched directory or from the
+  project root on Linux and macOS, a file system mounted at a watched directory
+  on macOS, or, on Windows, drift its sentinel found), in which case it runs
+  right away.
   Watching continues and changes are still collected; until the reconcile
   commits each response starts with `⚠️ CodeGraph auto-sync is RECOVERING …`.
-- **DISABLED** — watching stopped (watch resources exhausted, or syncs failing
+- **DISABLED** — watching stopped (watch resources exhausted, a macOS watch
+  stream still stopped after its retries once a start or link change asked for
+  every watch, or syncs failing
   persistently). Responses start with `⚠️ CodeGraph auto-sync is DISABLED …` and
   the reason; run `codegraph sync` and restart the server.
 

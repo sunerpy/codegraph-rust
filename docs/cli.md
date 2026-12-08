@@ -67,12 +67,15 @@ In a git work tree, a full `index` or `sync` also records the commit it started 
 the sparse checkout it started under, and whether an index entry under the project
 was `skip-worktree` or `assume-unchanged` then.
 It records every path that may differ from that commit as well: paths git reported
-dirty during the build, files whose size or mtime moved while it ran, and paths a
-fresh scan and the database disagree on. Incremental syncs add the paths they
-handle. `status` then classifies only git's candidates and those recorded paths,
-by the same rules: what changed between the recorded commit and `HEAD`, plus what
-`git status` reports now. The full inventory still answers whenever git might not
-see a change:
+dirty during the build, files whose size or mtime moved while it ran, paths a
+fresh scan and the database disagree on, and every indexed file that commit does
+not hold. Git lists an ignored path only while it exists, so a file
+git ignores but the scan keeps, such as one under a nested `.gitignore`, deleted
+after it was indexed, is named by the record alone. Incremental syncs add the
+paths they handle. `status` then classifies only git's candidates and those
+recorded paths, by the same rules: what changed between the recorded commit and
+`HEAD`, plus what `git status` reports now. The full inventory still answers
+whenever git might not see a change:
 
 - there is no record, the commit no longer exists, or the repository has no commit;
 - the scope changed: config, root `.gitignore`, `.git/info/exclude`, extension
@@ -96,6 +99,11 @@ see a change:
   names `app/` ignores a project in `app/`: git lists nothing inside it;
 - git ignores a path the scan keeps, such as one under a nested `.gitignore` or an
   `include` override;
+- git writes anything on stderr while it walks the work tree (`git status`, or the
+  listing of ignored paths), such as a warning that it cannot read a file in a
+  directory that lost its search bit: git still exits 0 and leaves the file out. A
+  full `index` or `sync` that meets such a warning records nothing, so the full
+  inventory answers until one where git stays quiet;
 - git might call changed bytes or names clean: `core.autocrlf`, any gitattributes
   source (`.gitattributes`, `info/attributes`, and the global and system attributes
   files git resolves, including `core.attributesFile`), or a
@@ -107,14 +115,16 @@ see a change:
   `config/` or `layout/` directory beside a `templates/` or `sections/` folder),
   or a theme the index records has lost every marker: a marker's coming or
   going makes the theme's unchanged JSON templates source or not;
-- git is missing or does not answer within 10 seconds.
+- git is missing, or has not exited with its output closed within 10 seconds. A
+  process git leaves running that holds its output open, such as a background job
+  a `core.fsmonitor` hook or a `git` wrapper script starts, counts as git still
+  running. Only `git status` and the listing of ignored paths are read on stderr;
+  every other git command's stderr goes to the null device, so a process holding
+  it open delays nothing.
 
-The fast path misses a change the full inventory reports: a file git ignores but
-the scan keeps, such as one under a nested `.gitignore`, deleted after it was
-indexed. Git lists an ignored path only while it exists, so `status` does not
-report the deletion; the next `sync` still removes the file from the index. It
-also misses a file that can no longer be read while its size and modification
-time stay the same, when git does not list the file (see
+The fast path misses one change the full inventory reports: a file that can no
+longer be read while its size and modification time stay the same, when git does
+not list the file (see
 [Source files the index cannot read](#source-files-the-index-cannot-read)); the
 next `sync` still finds it.
 
@@ -240,8 +250,14 @@ and the path alone does not show which. Keep the project on a local drive; for a
 project inside WSL, run CodeGraph inside WSL. `status`, `uninit` and the read
 commands still accept such a path, so an index built by an earlier version can
 be removed. A path argument that starts with two separators but names no share,
-such as `\\server\`, is read as a folder on the current drive (`C:\server`), so
-no server is asked.
+such as `\\server\` or `//server//share/x`, is refused by every command that
+takes a project path, `status`, `uninit` and the read commands included, with
+the refusal an MCP tool call gets for a network path
+(`Refusing to operate on a network or device path: <path>`), before anything
+is read: Rust would read it as a folder on the current drive (`C:\server`),
+while Windows opens it on the server it names. The prompt hook stays silent for
+such a `cwd` or `--path`. Device paths such as `\\?\C:\proj` and `\\.\C:\proj` are
+read as before.
 
 `init` checks the folder before it looks for an existing index, so an index an
 earlier version built in such a folder is not reported as already initialized,
@@ -334,8 +350,10 @@ codegraph's own entry and leaves other MCP servers intact.
 
 **Files install can't read, and the summary.** Install and the `skill update`
 refresh create an instructions file (below), Codex's `config.toml` or Hermes's
-`config.yaml` only when nothing is at its path, and install does the same with
-a JSON config: an agent's MCP config, or Claude Code's `settings.json`. Such a
+`config.yaml` only when nothing is at its path, or when the path is a link to a
+file that does not exist yet (see **Linked files** below), and install does the
+same with a JSON config: an agent's MCP config, or Claude Code's
+`settings.json`. Such a
 file that is there but can't be read as UTF-8 text, for example one saved as
 Latin-1 or UTF-16 or one the user has no permission to read, is neither
 written, deleted nor backed up by them or by uninstall: it is reported as
@@ -365,6 +383,69 @@ the files it left unchanged the same way, with their agents, on a line after
 its closing `Removed CodeGraph from …` line that says CodeGraph's entry may
 still be in them; when it removed nothing, that line takes the place of
 `CodeGraph was not configured in any … agent — nothing to remove.`
+`skill uninstall` names a skill file it left in place the same way, on a line
+that says the CodeGraph skill may still be in it, in place of
+`The CodeGraph skill was not installed in any … agent — nothing to remove.`
+when it removed nothing.
+
+**Linked files.** An agent's instructions or config file that is a symbolic
+link, for example into a dotfiles repository, is written through: install, the
+`skill update` refresh and uninstall change the file at the end of the link, in
+that file's folder, and leave the link as it was, relative or absolute. On
+Windows a junction counts as a link. A link to a file that does not exist yet
+gets that file when the folder it would be in exists; no folder is made where a
+link points. A chain of links to a file not made yet is followed from the real
+folder that holds each link, as the system follows it, for up to 40 links. On
+Linux a chain is counted as the system counts it when it opens the file, with
+the links in each link's own path, and one the system can't follow has too many
+links. When uninstall empties a file that is a link, it keeps the link and
+writes the emptied content through it; a regular file it empties is deleted. A
+stale Cursor rules file or Kiro steering file is CodeGraph's own and is deleted
+even when it is a link. On Linux and macOS a file these commands rewrite,
+through a link or not, keeps its permission bits, so a `0600` config stays
+`0600`; a file they make for the first time gets the default permissions. A
+file that a change can't be written to, such as a link to a file in a read-only
+folder or a link into a folder that does not exist, is reported
+`Failed (left unchanged)` with a note that names the link and the file it leads
+to, and so is the skill's `SKILL.md` or its `.codegraph-skill.json` marker that
+can't be written or deleted. A file in a folder that is a link leading nowhere
+yet, such as `~/.gemini` linked into a dotfiles repository not cloned yet, is
+reported the same way before anything is made: the note names that link and
+where the file would be. The other agents are still handled, and install,
+uninstall, `skill install`, `skill update` and `skill uninstall` then end with
+an error that names the files they could not change and exit 1. For a file that
+is a folder or a link to one, a link loop, a chain of more links than the
+system follows when it opens a file (40 on Linux, 32 on macOS), or a file in a
+folder that is a link the system gives up on in one of these ways, the result
+depends on the kind of file. An instructions or config file is read before it
+is changed, and that read fails: the file is reported `Skipped (left unchanged)`
+with a note that it can't be read, and the command exits 0. The skill's
+`SKILL.md` or `.codegraph-skill.json` marker that install, `skill install` or
+`skill update` writes is reported `Failed (left unchanged)` before anything is
+made beside it, with a note that says it is a folder or that its link, or the
+folder link on the way, can't be followed, and the command exits 1.
+
+A local install, uninstall, skill install, skill uninstall, refresh or
+`skill status` (`--local`, or `codegraph init --target`) neither reads nor
+changes a file whose real location is outside the project or in git metadata
+in it: a path with a part named `.git` in any case, which covers the `.git`
+folder, the `.git` file of a linked worktree or a submodule, and a nested
+repository's `.git`. For a link into a folder that is not made yet, where the
+link would lead decides: its links, a folder link on the way included, are
+followed as far as they are there, within the same 40 links counted the same
+way, and the rest of the path is taken as written. In the project it reads only
+a regular file. A file that is a link, or sits in a folder that is a link,
+leading out of the project or into git metadata, and one that is or leads to a
+FIFO, a socket or a device, is left unread and unchanged: a command that would
+read or change such a file reports it `Skipped (left unchanged)` with a note
+that names it and where it leads, and exits 0, as for a file install can't
+read; `skill status` prints the agent's line as `left unread —` followed by
+that note. These checks are made before each read and write. They do not cover
+another process that replaces a folder or a link in the project while the
+command runs, nor hard links: a file in the project that is a hard link to a
+file elsewhere is read as the project's own, and a write gives the project a
+new file and leaves the other name as it was. A global install reads and writes
+through links wherever they lead.
 
 **Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
 opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in
@@ -599,6 +680,12 @@ Codex CLI: outdated (0.40.1 -> 0.47.0)
 opencode: locally modified (base 0.40.1; embedded 0.47.0)
 ```
 
+With `--local`, `skill status` reads a skill file only where a local install
+would (see **Linked files** under
+[`codegraph install`](#codegraph-install--uninstall--wire-up-ai-agents)): for
+a `SKILL.md` or `.codegraph-skill.json` it leaves unread, the agent's line is
+`left unread —` followed by the note install gives for that file.
+
 The same `skill update` command also refreshes CodeGraph's marker-fenced
 instructions for targets that install them: Claude Code, Codex CLI, opencode,
 Gemini CLI, and Zuno. It follows the marker rules of
@@ -608,6 +695,10 @@ section's line breaks, a duplicate section is removed, a stray marker stays
 text, and, in a file that reads as UTF-8, the user's instructions around the
 section are kept byte for byte. A file that can't be read as UTF-8 text is
 reported `Skipped (left unchanged)` with a note, with or without `--dry-run`.
+An instructions file that is a link is written through it, as for
+[`codegraph install`](#codegraph-install--uninstall--wire-up-ai-agents); one
+the refresh can't write is reported `Failed (left unchanged)` with a note, the
+other agents are still refreshed, and the command exits 1.
 opencode's file gets opencode's section. For example:
 
 ```bash
@@ -1550,6 +1641,16 @@ leaves the bound slot as the only one. An index that then loses that slot has
 none left: `status` reports it as `missing`, reads and `sync` refuse it, and
 each names `codegraph init`, which rebuilds the index.
 
+## `codegraph status` — paths that are not UTF-8
+
+`status --json` gives each path it reports (`projectPath`, `indexPath`,
+`dbPath`, `legacyIndexPaths`, `daemonPidPath`, `daemonSocketPath` and
+`daemonLogPath`) as a JSON string. A path that is not valid Unicode, such as a
+Linux folder name holding a byte that is not UTF-8, is given lossily: each
+such byte reads as U+FFFD (`�`), as in the text output. Such a string does
+not name the folder, so it cannot be used to open the project again. A UTF-8
+path is given as it is.
+
 ---
 
 ## Daemon, watch & environment variables
@@ -1816,7 +1917,10 @@ daemon mode when several agents or editor windows need the same live index.
 The daemon watches the project for file changes and re-indexes automatically.
 Changes are debounced before the re-index triggers: a save of one or two files
 re-indexes after a 300 ms quiet window (the debounce, when that is shorter), a
-larger burst after the whole debounce, and every event restarts the wait. On
+larger burst after the whole debounce, and every event that queues a change
+restarts the wait. An event the index keeps nothing of, such as a log written at
+the project root or another process reading the index's own files, does not, so
+a steady stream of them cannot hold a sync back. On
 WSL2, watching files under `/mnt/` is automatically disabled because recursive
 `fs.watch` is too slow on those paths; the reason is surfaced in the log. On
 such a Windows drive WSL also keeps its own index: SQLite's locking does not
@@ -1963,7 +2067,16 @@ reason, the daemon logs `daemon failed to start project watcher` to
 `codegraph_status` reports no `Auto-sync:` line. A refusal of any other watch
 is a warning in the log, and the watcher keeps the watches it has. A process
 out of file descriptors is the exception to both: any watch it cannot add
-disables watching (`Auto-sync: DISABLED`).
+disables watching (`Auto-sync: DISABLED`). On macOS the FSEvents backend runs
+one stream for all of a watcher's watches, so a stream that fails to start
+leaves every watch without events. The watcher asks again a few times, waiting
+longer each time, with the retries counted for the whole start or link change
+rather than per watch, and watches the project root again when removing a
+link's watch found the stream stopped. A later watch that succeeds starts the
+stream again with every watch, the failed one's included, so only a stream
+still stopped once the start or link change has asked for every watch disables
+watching (`Auto-sync: DISABLED`, `file watcher could not start watching`). A
+stream that does not start at the root's own watch fails the start as above.
 
 A file or directory whose name the index cannot store exactly is skipped: a
 name with a backslash, a name that is not valid UTF-8, or on Windows a name with
@@ -1997,22 +2110,37 @@ runs:
   FSEvents asked for a rescan, the Windows change buffer overflowed or held a
   change record that could not be decoded, or an event arrived without naming
   any path;
-- on Linux, the file system mounted at a watched directory was unmounted,
-  which takes the files it held away without an event for each; the directory
-  left at the mount point is watched again;
+- on Linux and macOS, the file system mounted at a watched directory, or at
+  the project root itself, was unmounted, which takes the files it held away
+  without an event for each; on Linux the directory left at the mount point, or
+  the project root's directories, are watched again. When the project root's
+  own volume goes, its index goes with it, and the reconcile indexes what is
+  left at the mount point, usually nothing;
+- on macOS, a file system was mounted at a watched directory, which brings the
+  files it holds without an event for each;
 - on Windows, an idle watcher compares the index with the disk every
   `CODEGRAPH_WATCH_SENTINEL_MS` (60 s by default; `0` turns this off) and found
-  changes no event reported. It also registers its root watch again: when a
-  read of directory changes fails, the backend reports the failure, which the
-  watcher logs as a warning, and ends that watch, so no later change under it
-  is reported.
+  changes no event reported. It also registers its root watch and each
+  followed directory link's watch again: when a read of directory changes
+  fails, the backend reports the failure, which the watcher logs as a warning,
+  and ends that watch, so no later change under it is reported.
 
 In each case the watcher reports RECOVERING, naming the cause, until that full
 reconcile commits; a reconcile that fails is retried like any other failed sync.
 
 A watched directory that is removed or moved away also makes the burst run the
 full reconcile, without RECOVERING, since the tracked files under it may send no
-events of their own. On ReFS, a Dev Drive included, a tree removed with Rust's
+events of their own. So does a change of a watched directory's permissions or
+owner on Linux and macOS, a followed link's target directory included: it can
+let the index read the files in it, or stop it, and the backend names the
+directory alone. inotify reports every attribute change of a directory the same
+way, so on Linux a change of its times or extended attributes runs the
+reconcile too. On macOS a change of a directory's mode, owner or access control
+list runs it, and so does a change of its times; a change of its extended
+attributes or Finder information alone does not, though FSEvents gathers a
+directory's recent changes into one report, so an extended attribute written
+seconds after a mode change can run it again. Creating, writing, renaming or
+removing files in a directory is no such change on either system. On ReFS, a Dev Drive included, a tree removed with Rust's
 `std::fs::remove_dir_all` reports only its files' removals, so a removal whose
 known directory is gone when the burst settles counts as that directory's
 removal. A directory removed that way and replaced by another tree at the
@@ -2200,7 +2328,22 @@ overrides:
 Rules are project-root-relative, evaluated in order, and use last-match-wins;
 prefix a rule with `!` to clear an earlier match. JSON rules are evaluated
 first, then TOML rules, so TOML has final authority. Blank, invalid, or
-non-string JSON rules are ignored.
+non-string JSON rules are ignored. A rule without a `/` matches a file or folder
+name at any depth, with everything under such a folder, and a literal path also
+covers everything under it; globset compiles each of these forms as a glob of
+its own. A glob that globset cannot compile, such as one whose braces nest too
+deeply for its regex, is skipped with a warning of its own, and the rule's other
+globs and the other rules still apply. A rule whose braces nest more than 100
+deep is not handed to globset at all: it is skipped whole, with one warning. A
+rule longer than 4,096 bytes once normalized (with surrounding whitespace and a
+leading `!`, `./` or `/` removed, backslashes read as `/`, doubled slashes
+merged and a trailing `/` read as `/**`) is skipped whole the same way, before
+its braces are counted. At most 1,024 rules are kept, and the rules kept may
+take 65,536 bytes in total once normalized: the rule that would take them past
+either limit and every rule after it are skipped, with one warning for them
+all. These limits bound the memory compiling the rules takes, not what ranking
+with them takes: each glob that globset matches with a regex has a lazy DFA
+cache of its own, of up to 10 MiB, that fills as it matches the paths ranked.
 
 This policy affects only `search`/`explore` ranking: path relevance loses 15
 points and the exact-name bonus is multiplied by `0.75`. A file that is both
@@ -2444,7 +2587,9 @@ version built (every file, see
 path of `status` sees the change only when git lists the file: git can miss a
 mode change made within the second of the change time it recorded for the file,
 and misses every one under `core.trustctime=false`. The next `sync` still
-finds it.
+finds it. When a directory on the file's path lost its search bit, `git status`
+warns on stderr that it cannot read the file, so the full inventory answers
+instead.
 
 A path that names no regular file is not a read failure and gets no row, as a
 deleted file gets none: a file removed after the scan, a path under a directory
@@ -2468,6 +2613,13 @@ directory that lost only its search bit get the error row as long as it holds
 no subdirectory that indexing descends into. A link to a directory that cannot
 be listed does not stop the run: indexing skips the link, as described above.
 
+`status` and `status --json` stop on such a directory too: they exit 1 with the
+same error, and the MCP `codegraph_status` tool answers with an `isError` result,
+`Error: Tool execution failed: read dir <directory>`, because their full
+inventory scans the tree the same way. A git repository is no exception:
+`git status` warns on stderr that it cannot open or read the directory, so the
+fast path declines and the full inventory answers.
+
 ### An index whose last build did not finish
 
 A build that stops before it finishes, because it was killed or failed, leaves
@@ -2489,6 +2641,54 @@ process holds the index lock:
 
 An index left `building` without its permanent lock cannot be checked this
 way: `init` refuses it with a message that says to run `codegraph status`.
+
+### Read commands and `status` while another process writes the index
+
+A rebuild (`init`, `index`, or a `sync` that rebuilds) and an incremental sync
+(`codegraph sync`, a watcher's or a daemon's sync, a catch-up) hold the index
+lock exclusively while they write. The index state is `building` during a
+rebuild and stays `current` during an incremental sync. Nothing reads the
+index while a writer holds the lock:
+
+- A read command (`search`, `callers`, `explore`, `node`, `context` and the
+  others that read the index) checks a `building` index as `init` does. If
+  another process holds the lock and the index is still `building` after
+  100 ms, the command exits 1 at once with
+  `another process is rebuilding the CodeGraph index in <project>; wait for it to finish or try again later`.
+  A `building` index that no process holds is an
+  [interrupted build](#an-index-whose-last-build-did-not-finish), and the read
+  says so.
+- Otherwise a read command tries the lock for 100 ms. If another process holds
+  it, the command prints one line on stderr that names the writer by the index
+  state, `syncing` for `current` and `rebuilding` for `building`:
+  `Another process is syncing the CodeGraph index in <project>; waiting up to 30 s for it to finish`.
+  It then waits until 30 s have passed since it first tried, and answers once
+  the lock is free. Stdout is unchanged, so `--json` output is still JSON
+  alone. If the lock is still held after 30 s, the error says
+  `another process is still syncing the CodeGraph index in <project> after 30 s; try again once it finishes`,
+  followed by the lock timeout. When the state is neither `current` nor
+  `building`, the command prints no line and fails with the lock timeout
+  alone.
+- `status` tries the lock for 100 ms. If another process holds it, `status`
+  reads only the state slots and reports no statistics. The text output prints
+  `State:   syncing` for a `current` index and `State:   rebuilding` otherwise.
+  `status --json` reports `initialized: false`, `rebuilding: true`,
+  `extractionStatus: null` and `extractionStatusDetail: "rebuilding"`, as it
+  always has while the index is busy, and adds `writer`: `"rebuild"` for a
+  `building` index, `"sync"` for a `current` one and `null` for any other
+  state. `rebuilding` means that some process holds the lock, whichever it is.
+  `writer` appears only while the lock is held.
+- The prompt hook injects nothing while the lock is held
+  ([`--prompt-hook` detail](#--prompt-hook-detail)).
+
+A rebuild that has not yet published `building` holds the lock while the
+state is still `current`, so for that moment it reads as a sync.
+
+The 100 ms bound covers only the wait for another holder. However long
+opening the lock file takes, as on a slow network disk, the command tries the
+lock once, so a free lock is never taken for another process: a read names no
+writer, an interrupted build keeps its `codegraph index --force` hint, and
+`status` reports the index as it is.
 
 ### After `uninit --force`
 
@@ -2709,14 +2909,37 @@ a query as an argument or reads one from stdin, runs `codegraph_explore` against
 the nearest index, and prints structured context. HIGH-tier Explore text is
 capped at 9,000 UTF-8 bytes so the complete wrapper stays below Claude Code's
 10,000-byte inline hook-output limit; truncation never splits a multi-byte
-character. A prompt that is entirely a host envelope, past leading and trailing
-whitespace, is skipped before index work: a `<task-notification>` task completion
-or an `<agent-message …>` subagent hand-back. A real prompt that mentions either
-tag, or adds a question after the envelope, is not suppressed. If no index is
-found or no query is provided, the hook exits cleanly and silently. It is
-silent too when the folder it starts from, or the index it finds above it, is a
-[sensitive folder](mcp.md#sensitive-folders), and it does not look above such a
-folder.
+character.
+
+Before anything else, the hook removes the `<system-reminder>` blocks Claude
+Code's desktop app puts in front of a prompt, host status such as which local
+sessions are linked, whether the prompt comes as an argument, in the stdin
+payload or as raw stdin. Each complete block, an opening tag (bare or with
+attributes) through the next `</system-reminder>`, is replaced by a line break,
+and then leading and trailing whitespace is trimmed, so the gate and explore see
+only what the user typed: a question behind reminders gets what it gets alone,
+and a reply such as `yes` behind them gets nothing. The project is chosen from
+the payload's `cwd`, `--path` or the process's working directory, never from the
+prompt. A `<system-reminder>` the user only mentions, with no closing tag after
+it, stays. A prompt that is then empty, or entirely a host envelope past leading
+and trailing whitespace, is skipped before index work: a `<task-notification>`
+task completion, an `<agent-message …>` subagent hand-back, or a
+`<cross-session-message …>` message from another local session. A real prompt
+that mentions one of these tags, or adds a question after the envelope, is not
+suppressed. If no index is found or no query is provided, the hook exits cleanly
+and silently. Stdin that is JSON is the payload, and only a string `prompt` and
+a string `cwd` are read from it: a `prompt` that is empty or blank, not a string
+or missing, or JSON that is not an object, provides no query, and a `cwd` that
+is not a string is not used. Only stdin that is not JSON is read whole as the
+query. It is silent too when the folder it starts from, or the index it finds
+above it, is a [sensitive folder](mcp.md#sensitive-folders), and it does not
+look above such a folder.
+
+While another process writes the index, a rebuild or an incremental sync that
+holds the index lock, the hook injects nothing: as `status` does, it stops
+waiting for the lock after 100 ms and exits 0 without opening the database,
+where a read command would wait up to 30 seconds. A prompt submitted during a
+sync therefore gets no context.
 
 `codegraph install --prompt-hook` writes a `UserPromptSubmit` hook into Claude
 Code's config that calls `codegraph prompt-hook` before each prompt. This is
