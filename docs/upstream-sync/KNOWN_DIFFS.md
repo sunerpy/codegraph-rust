@@ -1098,6 +1098,22 @@ to match.
   name like any other reference: on rebar3, 833 `?config(…)` uses (Common
   Test's macro, from a header outside the project) bound a vendored
   module's `-type config()` (`name_matcher.rs`).
+- **A JavaScript class's member-expression base (G26).** A JavaScript or
+  JSX class's `extends` is a reference to its base as written: a name
+  (`extends Base`) or a member expression (`extends React.Component`); a
+  call (`extends mixin(Base)`) builds a class and names none. colby reads
+  only a name there (`tree-sitter.ts`'s `class_heritage` branch takes an
+  `identifier` or a `type_identifier`), so a member-expression base is no
+  reference at all. Here it
+  resolves through the file's imports like any other reference
+  ([`languages.md`](../languages.md)): `base.Base` under
+  `import * as base from './base'` is an `extends` edge to that module's
+  `Base`. A head bound from a package (`React` from `react`), or one nothing
+  binds, leaves the reference unresolved, even when the project declares a
+  class of its last segment's name, so a React class component adds an
+  unresolved reference and no edge. It is kept because the base is the one
+  the source writes, and a member-expression base that names a project
+  module's class gets the `extends` edge colby's graph lacks (`walker.rs`).
 - **A JavaScript walk by a type's name (#2726).** A JavaScript or JSX
   typed call whose type lacks the method climbs only edges, and only for a
   type the call's own file writes: a typed local, a field or a `new`
