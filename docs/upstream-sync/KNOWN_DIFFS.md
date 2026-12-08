@@ -1194,7 +1194,16 @@ to match.
   handler lookup here (`named_handler`), so a handler name only a mock
   declares falls back to the enclosing function, as a name no callable has
   does, where colby's channel names the mock and its merge then drops the
-  edge. As in colby, the view covers the lookups by name, lower name,
+  edge. The other passes that pick a target by name (the object registry and
+  the cross-tier, link and framework passes among them) have no mock filter,
+  here as in colby, so a mock stays among a name's candidates, and the merge
+  can drop an edge but not supply one: when a mock re-declares the name
+  (`src/__mocks__/commands.ts` beside `src/commands.ts`), the port's rule for
+  several candidates draws no edge from production code, where the tree
+  without the mock has one. colby takes the first candidate by path: its
+  edge reaches the mock, which its merge then drops, when the mock sorts
+  first, and reaches the module when the module sorts first.
+  As in colby, the view covers the lookups by name, lower name,
   qualified name and kind (and the method and callable lookups built on
   them), not those by file, id, file list or basename, so a Vue component
   found by its file's basename (`resolveComponent`) and an inherited member
