@@ -478,7 +478,8 @@ mod tests {
         std::fs::write(outside.path().join("secret.txt"), "x").unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
-        assert!(resolve_project_file(dir.path(), "link/secret.txt").is_err());
+        let refusal = resolve_project_file(dir.path(), "link/secret.txt").unwrap_err();
+        assert!(refusal.0.contains("outside the project"), "{refusal}");
     }
 
     /// A path that does not exist yet passes only when its nearest existing
@@ -505,7 +506,16 @@ mod tests {
             ".codegraph/dangling/trails/tour.json",
         ]
         .into_iter()
-        .filter(|relative| resolve_project_file(root, relative).is_ok())
+        .filter(|relative| match resolve_project_file(root, relative) {
+            Ok(_) => true,
+            Err(refusal) => {
+                assert!(
+                    refusal.0.contains("outside the project"),
+                    "{relative}: {refusal}"
+                );
+                false
+            }
+        })
         .collect();
         assert_eq!(accepted, Vec::<&str>::new(), "these must be refused");
         assert!(

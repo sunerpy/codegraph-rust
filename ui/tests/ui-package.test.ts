@@ -39,7 +39,9 @@ import {
   setGraphAdapter,
   setNavigationDriver,
   symbolHref,
+  toast,
   trail,
+  trails,
   resolveTrailNames,
   type GraphAdapter,
   type NavigationDriver,
@@ -52,6 +54,8 @@ import {
   type WireHierarchy,
   type WireScreensPayload,
   type WireSymbolPayload,
+  type WireTrail,
+  type WireTrails,
 } from '../src/index';
 
 /* ---------------------------------------------------------------- fixtures */
@@ -1049,5 +1053,143 @@ describe('a long trail (#1976)', () => {
     await resolveTrailNames();
     expect(batches).toEqual([60, 4]);
     expect(trail.hops.every((hop) => hop.name)).toBe(true);
+  });
+});
+
+/* ------------------------------------------------- the toast after a save */
+
+/** A saved trail of one hop, as the list answers it. */
+function wireTrail(id: string, name: string): WireTrail {
+  return {
+    id,
+    name,
+    note: '',
+    author: 'someone',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    hops: [
+      {
+        dir: 'start',
+        name: 'parseToken',
+        qualifiedName: 'parseToken',
+        kind: 'function',
+        savedFile: 'src/auth/token.ts',
+        savedLine: 12,
+        status: 'ok',
+        id: SYMBOL.node.id,
+        file: 'src/auth/token.ts',
+        line: 12,
+        note: null,
+      },
+    ],
+    resolved: 1,
+    intact: true,
+    encoded: null,
+    openFrom: 1,
+    openCount: 1,
+    openId: SYMBOL.node.id,
+  };
+}
+
+/** The list answer for `list`. */
+function trailList(list: WireTrail[]): WireTrails {
+  return {
+    trails: list,
+    readOnly: false,
+    readOnlyReason: null,
+    directory: '.codegraph/ui/trails',
+    skipped: 0,
+    bounded: list.length >= 200,
+  };
+}
+
+/** The 200 trails the list reads, none of them named Tour. */
+const OTHER_TRAILS = Array.from({ length: 200 }, (_, i) =>
+  wireTrail(`a${String(i).padStart(3, '0')}`, `A ${String(i).padStart(3, '0')}`)
+);
+
+const squash = (text: string | null | undefined) => (text ?? '').replace(/\s+/g, ' ').trim();
+
+/**
+ * Open the trail bar's form against an adapter that lists `list` and answers
+ * the save with `answer` (or fails it), type `name`, read what the form says,
+ * submit it, and read the toast.
+ */
+async function saveThroughTheBar(list: WireTrail[], answer: WireTrails | Error, name: string) {
+  const { adapter } = mockAdapter();
+  const sent: unknown[] = [];
+  adapter.trails = () => Promise.resolve(trailList(list));
+  adapter.saveTrail = (request) => {
+    sent.push(request);
+    return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
+  };
+  adapter.deleteTrail = () => Promise.reject(new Error('not in this test'));
+  setGraphAdapter(adapter);
+  await trails.reload();
+  trail.push({ id: SYMBOL.node.id, name: 'parseToken', kind: 'function', dir: 'start' });
+  await render(TrailBar, {});
+  const open = [...host.querySelectorAll('button')].find((b) => squash(b.textContent) === 'Save trail');
+  expect(open, squash(host.textContent)).toBeTruthy();
+  open!.click();
+  await settle();
+  const input = host.querySelector<HTMLInputElement>('#trail-name')!;
+  input.value = name;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  await settle();
+  const submit = host.querySelector<HTMLButtonElement>('form.saveform button[type="submit"]')!;
+  const hint = host.querySelector<HTMLSpanElement>('form.saveform .hint')!;
+  const before = { button: squash(submit.textContent), warn: hint.classList.contains('warn') };
+  host.querySelector<HTMLFormElement>('form.saveform')!.dispatchEvent(
+    new Event('submit', { bubbles: true, cancelable: true })
+  );
+  await settle();
+  return { before, toast: toast.message, sent };
+}
+
+/** Let the effects and promises a click started settle. */
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 4; turn += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+  }
+}
+
+describe('the toast after a save says what the answer says', () => {
+  beforeEach(() => toast.clear());
+  afterEach(() => toast.clear());
+
+  it('says replaced when the answer replaced a trail the list did not hold', async () => {
+    // The list stops at 200 trails, so the form offers Save; the server met
+    // a trail named Tour past them and replaced it (#400).
+    const answer = { ...trailList([wireTrail('tour', 'Tour'), ...OTHER_TRAILS]), saved: 'tour', replaced: true };
+    const { before, toast: shown, sent } = await saveThroughTheBar(OTHER_TRAILS, answer, 'Tour');
+    expect(sent).toEqual([{ name: 'Tour', note: '', hops: [{ dir: 'start', id: SYMBOL.node.id }] }]);
+    expect(before).toEqual({ button: 'Save', warn: false });
+    expect(shown).toBe('Trail replaced · Tour');
+  });
+
+  it('says replaced, and the form warns first, when the list holds the trail it replaces', async () => {
+    const listed = [wireTrail('tour', 'Tour'), ...OTHER_TRAILS.slice(1)];
+    const answer = { ...trailList(listed), saved: 'tour', replaced: true };
+    const { before, toast: shown } = await saveThroughTheBar(listed, answer, 'Tour');
+    expect(before).toEqual({ button: 'Replace', warn: true });
+    expect(shown).toBe('Trail replaced · Tour');
+  });
+
+  it('says saved when the answer replaced nothing', async () => {
+    const answer = {
+      ...trailList([wireTrail('fresh-walk', 'Fresh walk'), ...OTHER_TRAILS]),
+      saved: 'fresh-walk',
+      replaced: false,
+    };
+    const { before, toast: shown } = await saveThroughTheBar(OTHER_TRAILS, answer, 'Fresh walk');
+    expect(before).toEqual({ button: 'Save', warn: false });
+    expect(shown).toBe('Trail saved · Fresh walk');
+  });
+
+  it('shows no toast when the save fails', async () => {
+    const { toast: shown } = await saveThroughTheBar(OTHER_TRAILS, new Error('Saved trails could not be written'), 'Tour');
+    expect(shown).toBeNull();
+    expect(trails.failure).toBe('Saved trails could not be written');
   });
 });
