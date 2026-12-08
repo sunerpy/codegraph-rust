@@ -75,9 +75,21 @@ const REPLY_DRAIN_BUDGET: Duration = Duration::from_secs(20);
 
 /// How long a session that lost its daemon waits, after it answered what the
 /// daemon owed, for the host -> daemon pump to finish a line it holds (see
-/// [`ReplyLedger::begin_line`]). The pump answers such a line itself; a pump
-/// parked on a host read holds nothing, so the wait is then zero.
+/// [`ReplyLedger::begin_line`]). The pump answers such a line itself, and the
+/// complete lines it already read; a pump parked on a host read holds
+/// nothing, so the wait is then zero.
 const HOLD_BUDGET: Duration = Duration::from_secs(2);
+
+/// The capacity of the host -> daemon pump's own read buffer: no smaller than
+/// any buffer between it and the host's pipe. std buffers stdin in
+/// `STDIN_BUF_SIZE`, 8 KiB on Unix and 12 KiB on Windows, and `main.rs` wraps
+/// stdin in an 8 KiB `BufReader`. A `BufReader` that holds nothing hands a
+/// read at least its capacity straight to the reader under it, so every
+/// complete line the session takes from the pipe lands in the pump's buffer,
+/// where a lost daemon's ending can answer it. Only what a reader under it
+/// already held when the pump began (lines an adopted session's handshake
+/// loop read ahead) reaches the pump's buffer on a later read.
+const HOST_READ_CAPACITY: usize = 64 * 1024;
 
 /// The stderr line, after `[CodeGraph MCP] `, of a proxied session that ends
 /// because its daemon connection closed while the host still talked to it.
@@ -130,10 +142,11 @@ fn daemon_write_failed(error: &anyhow::Error) -> bool {
     error.downcast_ref::<DaemonWriteFailed>().is_some()
 }
 
-/// The host -> daemon pump took a line after a lost daemon's ending answered
-/// what the daemon owed ([`LineSlot::Closed`]): it answered that line, and
-/// every complete line it had already read, itself, and forwarded none. The
-/// ending exits the process.
+/// The host -> daemon pump found the ledger closed by a lost daemon's ending,
+/// which answered what the daemon owed ([`LineSlot::Closed`],
+/// [`LineEnd::Closed`]): it answered the line it took, if that one found the
+/// ledger closed, and every complete line it had already read, itself, and
+/// forwarded none of them. The ending exits the process.
 #[derive(Debug)]
 struct AnsweredForLostDaemon;
 
@@ -543,11 +556,15 @@ const HALF_CLOSE_EOFS_DAEMON: bool = false;
 /// When the daemon goes away while the host still talks to the session, the
 /// ledger also decides who answers each request with an error, exactly once.
 /// The up pump enters every host line through [`begin_line`](Self::begin_line)
-/// and leaves it through [`end_line`](Self::end_line);
+/// and lets it go through [`end_or_keep_line`](Self::end_or_keep_line), which
+/// keeps it held while the pump's buffer holds another complete line;
 /// [`close_for_daemon_loss`](Self::close_for_daemon_loss) takes what is owed
 /// and closes the ledger under the same lock. A request entered before the
 /// close is in what it takes, and the ending answers it; a line entered after
-/// it finds the ledger closed, and the up pump answers it instead.
+/// it finds the ledger closed, and the up pump answers it instead, as it
+/// answers each complete line it already read once it finds the ledger closed
+/// with a line held. The ending waits for the up pump to let go of what it
+/// holds.
 #[derive(Default)]
 struct ReplyLedger {
     state: Mutex<LedgerState>,
@@ -583,6 +600,20 @@ enum LineSlot {
     Closed,
 }
 
+/// What [`ReplyLedger::end_or_keep_line`] did with the line the up pump
+/// handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEnd {
+    /// Let it go: the pump holds no line until it takes the next.
+    Left,
+    /// Kept it held: the pump's buffer holds another complete line, the next
+    /// it takes, so an ending that closes the ledger meanwhile waits for it.
+    Kept,
+    /// Kept it held because a lost daemon's ending closed the ledger: answer
+    /// every complete line already read here, then let it go.
+    Closed,
+}
+
 impl ReplyLedger {
     /// The up pump took a host line. Mark it held and, unless the ledger is
     /// closed, record `owed` (the id of a request the daemon is to answer).
@@ -611,17 +642,57 @@ impl ReplyLedger {
         slot
     }
 
-    /// The up pump finished the line it took with
+    /// The up pump let go of the line it took with
     /// [`begin_line`](Self::begin_line).
     fn end_line(&self) {
-        #[cfg(test)]
-        self.pause_at(PausePoint::BeforeEndLine);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.holding = false;
         self.settled.notify_all();
+    }
+
+    /// The up pump handled the line it took with
+    /// [`begin_line`](Self::begin_line) and goes for the next. It keeps
+    /// holding when a lost daemon's ending closed the ledger
+    /// ([`LineEnd::Closed`]: it answers the lines it already read, then
+    /// [`end_line`](Self::end_line)), and when its buffer holds another
+    /// complete line (`more_buffered`, [`LineEnd::Kept`]); otherwise it lets
+    /// go ([`LineEnd::Left`]).
+    fn end_or_keep_line(&self, more_buffered: bool) -> LineEnd {
+        #[cfg(test)]
+        self.pause_at(PausePoint::BeforeEndLine);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return LineEnd::Closed;
+        }
+        if more_buffered {
+            return LineEnd::Kept;
+        }
+        state.holding = false;
+        self.settled.notify_all();
+        LineEnd::Left
+    }
+
+    /// A forward to the daemon failed while the up pump holds the line.
+    /// Unless a lost daemon's ending already closed the ledger, record
+    /// `buffered`, the requests the pump read behind that line, as owed, so
+    /// the ending answers them ([`LineSlot::Open`]); [`LineSlot::Closed`]
+    /// leaves them to the pump.
+    fn owe_unless_closed(&self, buffered: &[Value]) -> LineSlot {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return LineSlot::Closed;
+        }
+        state.outstanding.extend_from_slice(buffered);
+        LineSlot::Open
     }
 
     /// A lost daemon's ending: close the ledger and take every id still owed,
@@ -711,8 +782,8 @@ impl ReplyLedger {
 }
 
 /// Where a test can hold the up pump: once it took a line, before
-/// [`ReplyLedger::begin_line`] locks the ledger, and before
-/// [`ReplyLedger::end_line`] does.
+/// [`ReplyLedger::begin_line`] locks the ledger, and once it handled the line,
+/// before [`ReplyLedger::end_or_keep_line`] does.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PausePoint {
@@ -801,15 +872,18 @@ fn half_close_write(_stream: &Shared<Stream>) {}
 /// On `initialize`, ALSO forward it to prime the daemon engine and record its
 /// id so the daemon reply is suppressed.
 ///
-/// Every line goes through `ledger`'s [`begin_line`](ReplyLedger::begin_line)
-/// and [`end_line`](ReplyLedger::end_line). A line that finds the ledger
-/// closed by a lost daemon's ending is not forwarded: this pump answers it,
-/// and each complete line it already read, with the `-32603` error, and
-/// returns [`AnsweredForLostDaemon`]. A failed forward is
-/// [`DaemonWriteFailed`].
+/// Every line goes through `ledger`'s [`begin_line`](ReplyLedger::begin_line),
+/// and the pump lets it go ([`end_or_keep_line`](ReplyLedger::end_or_keep_line))
+/// only before a read its buffer cannot serve with a complete line. Once a lost
+/// daemon's ending closed the ledger, the pump forwards nothing more: it
+/// answers the line it took, if that one found the ledger closed, and each
+/// complete line it already read, with the `-32603` error, and returns
+/// [`AnsweredForLostDaemon`]. A failed forward is [`DaemonWriteFailed`]; the
+/// requests already read behind it are then owed as well, or answered here
+/// when the ledger is already closed.
 fn pump_host_to_daemon<R, S, W>(
     host_in: R,
-    mut daemon_send: S,
+    daemon_send: S,
     host_out: &Arc<Mutex<W>>,
     shutdown: &Arc<AtomicBool>,
     suppressed_id: &Arc<Mutex<Option<Value>>>,
@@ -821,14 +895,64 @@ where
     W: Write,
 {
     // Its own buffer, so the lines already read are in view when a lost
-    // daemon's ending closes the ledger.
-    let mut host_in = BufReader::new(host_in);
+    // daemon's ending closes the ledger (see `HOST_READ_CAPACITY`).
+    let mut host_in = BufReader::with_capacity(HOST_READ_CAPACITY, host_in);
+    let mut held = HeldLine::new(ledger);
+    let result = pump_host_lines(
+        &mut host_in,
+        daemon_send,
+        &mut held,
+        host_out,
+        shutdown,
+        suppressed_id,
+    );
+    if result.as_ref().is_err_and(daemon_write_failed) {
+        // Still holding the line whose forward failed: the requests already
+        // read behind it go where it went, to the ending's snapshot, or, once
+        // the ending closed the ledger, to an answer from here.
+        let buffered = buffered_request_ids(host_in.buffer());
+        if ledger.owe_unless_closed(&buffered) == LineSlot::Closed {
+            answer_unforwarded_requests(host_out, &buffered, shutdown);
+        }
+    }
+    held.leave();
+    result
+}
+
+/// The loop of [`pump_host_to_daemon`]. Returns with the line it took last
+/// still `held`.
+fn pump_host_lines<R, S, W>(
+    host_in: &mut BufReader<R>,
+    mut daemon_send: S,
+    held: &mut HeldLine<'_>,
+    host_out: &Arc<Mutex<W>>,
+    shutdown: &AtomicBool,
+    suppressed_id: &Arc<Mutex<Option<Value>>>,
+) -> Result<()>
+where
+    R: Read,
+    S: Write,
+    W: Write,
+{
     let mut raw = String::new();
     // Which lifecycle the host runs: an `initialize` handshake, or the
     // 2026-07-28 one that opens with `server/discover` instead.
     let mut initialized = false;
     let mut discovered = false;
     loop {
+        // Let the last line go before a read that can block. While the buffer
+        // holds another complete line the pump keeps holding, so a lost
+        // daemon's ending that closes the ledger meanwhile waits for that line
+        // too; and once one closed it, the lines already read are answered
+        // here.
+        if held.is_held() {
+            let more = host_in.buffer().contains(&b'\n');
+            if held.end_or_keep(more) == LineEnd::Closed {
+                let buffered = buffered_request_ids(host_in.buffer());
+                answer_unforwarded_requests(host_out, &buffered, shutdown);
+                return Err(anyhow::Error::msg(AnsweredForLostDaemon));
+            }
+        }
         raw.clear();
         match host_in.read_line(&mut raw) {
             Ok(0) | Err(_) => break,
@@ -867,12 +991,14 @@ where
             Some("tools/list") if local_tools_list => None,
             _ => id.clone(),
         };
-        if ledger.begin_line(owed) == LineSlot::Closed {
-            answer_closed_lines(line, host_in.buffer(), host_out, shutdown);
-            ledger.end_line();
+        if held.begin(owed) == LineSlot::Closed {
+            let unforwarded: Vec<Value> = request_id(line)
+                .into_iter()
+                .chain(buffered_request_ids(host_in.buffer()))
+                .collect();
+            answer_unforwarded_requests(host_out, &unforwarded, shutdown);
             return Err(anyhow::Error::msg(AnsweredForLostDaemon));
         }
-        let _held = LineHeld(ledger);
 
         match method {
             Some("initialize") => {
@@ -934,52 +1060,87 @@ fn without_line_ending(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-/// Leaves the line the up pump holds ([`ReplyLedger::end_line`]) on every
-/// way out of its handling, an error included.
-struct LineHeld<'a>(&'a ReplyLedger);
+/// The line the up pump holds in its ledger, from
+/// [`ReplyLedger::begin_line`] until it lets it go; dropping it lets the line
+/// go on every way out of the pump, an error included.
+struct HeldLine<'a> {
+    ledger: &'a ReplyLedger,
+    held: bool,
+}
 
-impl Drop for LineHeld<'_> {
-    fn drop(&mut self) {
-        self.0.end_line();
+impl<'a> HeldLine<'a> {
+    fn new(ledger: &'a ReplyLedger) -> Self {
+        Self {
+            ledger,
+            held: false,
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// Take a line ([`ReplyLedger::begin_line`]).
+    fn begin(&mut self, owed: Option<Value>) -> LineSlot {
+        self.held = true;
+        self.ledger.begin_line(owed)
+    }
+
+    /// Let the handled line go, or keep holding
+    /// ([`ReplyLedger::end_or_keep_line`]).
+    fn end_or_keep(&mut self, more_buffered: bool) -> LineEnd {
+        let end = self.ledger.end_or_keep_line(more_buffered);
+        if end == LineEnd::Left {
+            self.held = false;
+        }
+        end
+    }
+
+    /// Let the line go ([`ReplyLedger::end_line`]), if one is held.
+    fn leave(&mut self) {
+        if std::mem::take(&mut self.held) {
+            self.ledger.end_line();
+        }
     }
 }
 
-/// The up pump took `line` after a lost daemon's ending closed the ledger:
-/// answer it, and each complete line in `buffered` (read from the host but
-/// not handled yet), with the `-32603` error when it is a request. Nothing is
-/// forwarded, and nothing is written once the watchdog found the host gone
-/// (`host_gone`) or a write fails.
-fn answer_closed_lines<W: Write>(
-    line: &str,
-    buffered: &[u8],
-    host_out: &Mutex<W>,
-    host_gone: &AtomicBool,
-) {
-    let complete = buffered
+impl Drop for HeldLine<'_> {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+/// The id of `line` when it is a request: a JSON object with a `method` and
+/// an `id`.
+fn request_id(line: &str) -> Option<Value> {
+    let request = serde_json::from_str::<Value>(line).ok()?;
+    request.get("method")?;
+    request.get("id").cloned()
+}
+
+/// The ids of the requests ([`request_id`]) among the complete lines in
+/// `buffered`: read from the host, not handled yet.
+fn buffered_request_ids(buffered: &[u8]) -> Vec<Value> {
+    buffered
         .split_inclusive(|&byte| byte == b'\n')
         .filter(|chunk| chunk.ends_with(b"\n"))
         .filter_map(|chunk| std::str::from_utf8(chunk).ok())
-        .map(without_line_ending);
+        .filter_map(|line| request_id(without_line_ending(line)))
+        .collect()
+}
+
+/// Answer each request in `ids`, which the up pump read once the daemon was
+/// gone and never forwarded, with the `-32603` error
+/// ([`write_daemon_lost_replies`]).
+fn answer_unforwarded_requests<W: Write>(
+    host_out: &Mutex<W>,
+    ids: &[Value],
+    host_gone: &AtomicBool,
+) {
     let mut out = host_out
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for line in std::iter::once(line).chain(complete) {
-        if host_gone.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some(request) = serde_json::from_str::<Value>(line).ok() else {
-            continue;
-        };
-        if request.get("method").is_none() {
-            continue;
-        }
-        let Some(id) = request.get("id") else {
-            continue;
-        };
-        if write_daemon_lost_reply(&mut *out, id).is_err() {
-            return;
-        }
-    }
+    write_daemon_lost_replies(&mut *out, ids, host_gone);
 }
 
 /// daemon -> host: forward each daemon line to the host, dropping the response
@@ -1170,7 +1331,8 @@ fn end_after_daemon_lost<W: Write>(
 /// with the `-32603` error, unless the watchdog found the host gone
 /// (`host_gone`); a failed write stops the answers. Then let the writer go and
 /// wait, at most [`HOLD_BUDGET`], until the up pump holds no line: a line it
-/// took after the close is its own to answer.
+/// took after the close, and each complete line it already read when it
+/// found the ledger closed, is its own to answer.
 fn answer_after_daemon_lost<W: Write>(
     host_out: &Mutex<W>,
     ledger: &ReplyLedger,
@@ -1181,13 +1343,7 @@ fn answer_after_daemon_lost<W: Write>(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let owed = ledger.close_for_daemon_loss();
-        if !host_gone.load(Ordering::SeqCst) {
-            for id in &owed {
-                if write_daemon_lost_reply(&mut *out, id).is_err() {
-                    break;
-                }
-            }
-        }
+        write_daemon_lost_replies(&mut *out, &owed, host_gone);
     }
     ledger.wait_until_released(HOLD_BUDGET);
 }
@@ -1210,6 +1366,17 @@ fn daemon_lost_reply(id: &Value) -> String {
 fn write_daemon_lost_reply<W: Write>(out: &mut W, id: &Value) -> std::io::Result<()> {
     writeln!(out, "{}", daemon_lost_reply(id))?;
     out.flush()
+}
+
+/// Answer each request in `ids` ([`write_daemon_lost_reply`]), unless the
+/// watchdog found the host gone (`host_gone`); a failed write stops the
+/// answers.
+fn write_daemon_lost_replies<W: Write>(out: &mut W, ids: &[Value], host_gone: &AtomicBool) {
+    for id in ids {
+        if host_gone.load(Ordering::SeqCst) || write_daemon_lost_reply(out, id).is_err() {
+            return;
+        }
+    }
 }
 
 /// Park the calling thread for good: an ending on another thread exits the
@@ -2388,7 +2555,9 @@ mod tests {
             vec![daemon_lost_error(json!(3)), daemon_lost_error(json!(4))]
         );
         assert_eq!(daemon.ids(), vec![json!(3)]);
-        assert_eq!(ledger.slots(), vec![LineSlot::Open, LineSlot::Closed]);
+        // Request 4 was answered from the pump's buffer, as the pump found the
+        // ledger closed with request 3 still held, not as a line of its own.
+        assert_eq!(ledger.slots(), vec![LineSlot::Open]);
         assert!(!ledger.holding());
 
         // A line that is never let go holds the ending only for its budget.
@@ -2414,7 +2583,14 @@ mod tests {
         );
         assert_eq!(host_lines(&host_out), vec![daemon_lost_error(json!(8))]);
         drop(release);
-        pump.join().expect("the pump thread").expect("runs to EOF");
+        // Let go late, the pump finds the ledger closed and reads no more.
+        let result = pump.join().expect("the pump thread");
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        assert_eq!(host_lines(&host_out), vec![daemon_lost_error(json!(8))]);
+        assert!(!ledger.holding());
     }
 
     /// Complete lines the up pump already read when it finds the ledger
