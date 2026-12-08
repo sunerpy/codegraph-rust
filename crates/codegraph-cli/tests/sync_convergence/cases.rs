@@ -7374,6 +7374,66 @@ pub fn typescript_middle_class_module_ahead_of_its_folder_moves_a_typed_call() -
         )
 }
 
+const JS_ZETA_RENDER: &str = "export class Zeta {\n  render() {\n    return 2;\n  }\n}\n";
+const JS_WIDGET_OVER_ZETA: &str =
+    "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n";
+const JS_CALL_ON_IMPORTED_VALUE: &str =
+    "import { w } from './m';\nexport function go() {\n  w.render();\n}\n";
+
+/// `w.render()` on a value `w` another module makes (`new Widget()`, a
+/// name that module neither imports nor declares): that module gains a
+/// function `Widget`, and the unchanged call keeps the import of `w`, as
+/// a fresh index of the edited tree has it.
+pub fn javascript_imported_value_file_declares_its_type_as_a_function() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.js", JS_ZETA_RENDER)
+        .file("src/a.js", JS_WIDGET_OVER_ZETA)
+        .file("src/m.js", "export const w = new Widget();\n")
+        .file("src/c.js", JS_CALL_ON_IMPORTED_VALUE)
+        .write(
+            "src/m.js",
+            "function Widget() {}\nexport const w = new Widget();\n",
+        )
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same with the function exported.
+pub fn javascript_imported_value_file_exports_its_type_as_a_function() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.js", JS_ZETA_RENDER)
+        .file("src/a.js", JS_WIDGET_OVER_ZETA)
+        .file("src/m.js", "export const w = new Widget();\n")
+        .file("src/c.js", JS_CALL_ON_IMPORTED_VALUE)
+        .write(
+            "src/m.js",
+            "export function Widget() {}\nexport const w = new Widget();\n",
+        )
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// `w.render()` on a value `w` another module makes from a `Widget` it
+/// imports from `./w`, which does not exist: `src/w.js` appears and
+/// forwards `./a`'s `Widget`, a class over `Zeta`, and the unchanged call
+/// ends as a fresh index of the edited tree has it.
+pub fn javascript_imported_value_file_type_import_answered_by_a_new_barrel() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.js", JS_ZETA_RENDER)
+        .file("src/a.js", JS_WIDGET_OVER_ZETA)
+        .file(
+            "src/m.js",
+            "import { Widget } from './w';\nexport const w = new Widget();\n",
+        )
+        .file("src/c.js", JS_CALL_ON_IMPORTED_VALUE)
+        .write("src/w.js", "export { Widget } from './a';\n")
+        .edge_before("function go", "calls", "constant w")
+        .no_edge_before("function go", "calls", "method Zeta::render")
+}
+
 const PY_BASE: &str = "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n";
 const PY_OTHER: &str =
     "class Other:\n    @classmethod\n    def create(cls):\n        return cls()\n";

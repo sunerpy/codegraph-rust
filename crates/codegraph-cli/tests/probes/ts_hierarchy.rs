@@ -897,6 +897,57 @@ fn a_javascript_call_walks_only_the_class_the_naming_file_binds() {
     );
 }
 
+/// A JavaScript value imported from another module (`w`, the `new
+/// Widget()` of `./m`) walks no class's `extends`, whatever its module
+/// says of `Widget`: imported from `./a`, whose `Widget` extends `Zeta`,
+/// forwarded from `./a` by a barrel, or neither imported nor declared with
+/// `./a`'s the only class of the name. The call keeps the import of `w`.
+#[test]
+fn a_javascript_value_imported_from_another_module_walks_no_base() {
+    const ZETA: &str = "export class Zeta {\n  render() {\n    return 1;\n  }\n}\n";
+    const WIDGET_A: &str = "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n";
+    const CALL_VALUE: &str = "import { w } from './m';\nexport function go() {\n  w.render();\n}\n";
+    let with = |files: &[(&'static str, &'static str)]| {
+        let mut project = Project::new()
+            .file("package.json", APP)
+            .file("src/zeta.js", ZETA)
+            .file("src/a.js", WIDGET_A)
+            .file("src/c.js", CALL_VALUE);
+        for (path, text) in files {
+            project = project.file(path, text);
+        }
+        project.index()
+    };
+    let projects = [
+        with(&[(
+            "src/m.js",
+            "import { Widget } from './a';\nexport const w = new Widget();\n",
+        )]),
+        with(&[
+            ("src/w.js", "export { Widget } from './a';\n"),
+            (
+                "src/m.js",
+                "import { Widget } from './w';\nexport const w = new Widget();\n",
+            ),
+        ]),
+        with(&[("src/m.js", "export const w = new Widget();\n")]),
+    ];
+    let got: Vec<Vec<String>> = projects
+        .iter()
+        .map(|project| callees(project.graph(), "src/c.js", "go"))
+        .collect();
+    assert_eq!(
+        got,
+        [["src/m.js:w"], ["src/m.js:w"], ["src/m.js:w"]],
+        "{}",
+        projects
+            .iter()
+            .map(|project| project.graph().report())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
 /// The negatives an interface's `extends` keeps: two modules each declaring
 /// an interface of the name, the file's import picks; a name another module
 /// exports, unimported, links nothing; `implements ns.Other<number>` with no
