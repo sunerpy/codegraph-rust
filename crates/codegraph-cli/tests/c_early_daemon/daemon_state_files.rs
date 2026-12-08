@@ -1110,7 +1110,6 @@ enum Starter {
 }
 
 /// The sidecar `suffix` of the database `db`.
-#[cfg(unix)]
 fn sidecar(db: &Path, suffix: &str) -> PathBuf {
     let mut path = db.as_os_str().to_os_string();
     path.push(suffix);
@@ -1209,7 +1208,6 @@ fn startup_recovery_never_removes_sidecars_under_a_live_daemon(#[case] starter: 
 /// Read the database `db` through a read-only connection and close it as the
 /// last one. A read-only connection cannot fold the log back, so its close
 /// leaves `-wal` and `-shm` that no connection holds.
-#[cfg(unix)]
 fn read_through_a_read_only_connection(db: &Path) {
     let reader =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -1225,7 +1223,6 @@ fn read_through_a_read_only_connection(db: &Path) {
 /// holds. The daemon's next search of its own project answers: the daemon
 /// folds them back into the index, and both are gone. Without that, every
 /// read is refused until the next edit makes the daemon sync.
-#[cfg(unix)]
 #[test]
 fn a_live_daemon_folds_sidecars_no_connection_holds() {
     let dir = TestDir::new("orphan");
@@ -1271,6 +1268,7 @@ fn a_live_daemon_folds_sidecars_no_connection_holds() {
 /// holds its `-wal` and `-shm`. While it is open the daemon's search is
 /// refused, both keep their inodes, and the connection still reads; once it
 /// closes, the last connection, SQLite removes both and the search answers.
+/// Unix only: it compares inodes.
 #[cfg(unix)]
 #[test]
 fn a_live_daemon_leaves_sidecars_an_open_connection_holds() {
@@ -1322,7 +1320,6 @@ fn a_live_daemon_leaves_sidecars_an_open_connection_holds() {
 /// A direct session (`CODEGRAPH_NO_DAEMON=1`) is no daemon: after a read-only
 /// connection leaves `-wal` and `-shm` that no connection holds, its search
 /// is still refused and both stay.
-#[cfg(unix)]
 #[test]
 fn a_direct_session_leaves_sidecars_nobody_holds() {
     let dir = TestDir::new("direct");
