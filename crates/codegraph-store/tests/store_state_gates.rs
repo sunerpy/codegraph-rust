@@ -2193,9 +2193,9 @@ fn stale_sidecar_recovery_leaves_a_database_another_process_has_open() {
 /// read the database and keeps the main file's lock. The recovery a running
 /// daemon makes for a refused read stops waiting for that lock when its
 /// deadline ends, [`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`] after it
-/// starts: it reports `false` and touches nothing, well before SQLite's
-/// ordinary five-second wait would have ended. Unix only until the lock
-/// behaviour of the exclusive locking mode is checked on Windows.
+/// starts: it reports that it declined and touches nothing, well before
+/// SQLite's ordinary five-second wait would have ended. Unix only until the
+/// lock behaviour of the exclusive locking mode is checked on Windows.
 #[cfg(unix)]
 #[test]
 fn a_refused_reads_recovery_stops_waiting_for_an_exclusive_mode_connection_at_its_deadline() {
