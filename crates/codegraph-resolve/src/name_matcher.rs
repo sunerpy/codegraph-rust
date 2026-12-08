@@ -10273,6 +10273,9 @@ mod tests {
         files: std::collections::HashSet<String>,
         file_content: HashMap<String, String>,
         supertypes: HashMap<(String, Language), Vec<String>>,
+        /// A node id's `extends`/`implements` targets; any entry makes the
+        /// context read the edges ([`ResolutionContext::reads_supertype_nodes`]).
+        supertype_nodes: HashMap<String, Vec<Node>>,
         imports: HashMap<String, Vec<ImportMapping>>,
     }
 
@@ -10312,6 +10315,10 @@ mod tests {
         }
         fn import(mut self, path: &str, mappings: Vec<ImportMapping>) -> Self {
             self.imports.insert(path.to_string(), mappings);
+            self
+        }
+        fn supertype_nodes(mut self, id: &str, sups: Vec<Node>) -> Self {
+            self.supertype_nodes.insert(id.to_string(), sups);
             self
         }
         /// Declare `type_name` imported into `path`, ADDING to any mappings the
@@ -10376,6 +10383,15 @@ mod tests {
         }
         fn get_import_mappings(&self, file_path: &str, _language: Language) -> Vec<ImportMapping> {
             self.imports.get(file_path).cloned().unwrap_or_default()
+        }
+        fn reads_supertype_nodes(&self) -> bool {
+            !self.supertype_nodes.is_empty()
+        }
+        fn get_supertype_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+            self.supertype_nodes
+                .get(id)
+                .map(|nodes| nodes.iter().cloned().map(Arc::new).collect())
+                .unwrap_or_default()
         }
     }
 
@@ -13323,6 +13339,79 @@ mod tests {
         )
         .expect("fqn disambiguation");
         assert_eq!(res.target_node_id, "method:a");
+    }
+
+    /// A TS call on a type its own file declares walks the declaration's
+    /// `extends` edges whether or not the caller names the file declaring
+    /// the class (`preferred_fqn`, which a typed local may pass): only a
+    /// call through a value another module exports stops the walk, and it
+    /// says so itself rather than through the file it passes.
+    #[test]
+    fn method_on_type_walks_a_ts_type_s_edges_whatever_file_the_caller_names() {
+        let widget = Node {
+            start_line: 2,
+            end_line: 2,
+            ..mk(
+                "class:widget",
+                NodeKind::Class,
+                "Widget",
+                "Widget",
+                "src/c.ts",
+                Language::TypeScript,
+            )
+        };
+        let zeta = Node {
+            start_line: 1,
+            end_line: 5,
+            ..mk(
+                "class:zeta",
+                NodeKind::Class,
+                "Zeta",
+                "Zeta",
+                "src/zeta.ts",
+                Language::TypeScript,
+            )
+        };
+        let render = Node {
+            start_line: 2,
+            end_line: 4,
+            ..mk(
+                "method:render",
+                NodeKind::Method,
+                "render",
+                "Zeta::render",
+                "src/zeta.ts",
+                Language::TypeScript,
+            )
+        };
+        let ctx = Ctx::default()
+            .name("render", vec![render])
+            .name("Widget", vec![widget])
+            .supertype_nodes("class:widget", vec![zeta]);
+        let r = refv(
+            "w.render",
+            EdgeKind::Calls,
+            "src/c.ts",
+            Language::TypeScript,
+            4,
+        );
+        for preferred in [None, Some("src/c.ts")] {
+            let res = resolve_method_on_type(
+                "Widget",
+                "render",
+                &r,
+                &ctx,
+                0.85,
+                ResolvedBy::InstanceMethod,
+                preferred,
+                0,
+            );
+            assert_eq!(
+                res.map(|res| res.target_node_id).as_deref(),
+                Some("method:render"),
+                "preferred_fqn {preferred:?}"
+            );
+        }
     }
 
     // ================= match_function_ref =====================================
