@@ -187,6 +187,16 @@ impl CodeGraphEngine {
         Self::open_within(project_root, Self::READ_LEASE_TIMEOUT)
     }
 
+    /// The index namespace [`Self::open`] opens for `project_root`: the
+    /// project-local index directory that `CODEGRAPH_DIR` names, or the
+    /// default one, resolved fail-closed through `codegraph-core::IndexPaths`.
+    pub(crate) fn index_paths(project_root: &Path) -> anyhow::Result<codegraph_core::IndexPaths> {
+        Ok(codegraph_core::IndexPaths::resolve(
+            project_root,
+            std::env::var("CODEGRAPH_DIR").ok().as_deref(),
+        )?)
+    }
+
     /// [`Self::open`], waiting at most `lease_timeout` for the index's shared
     /// lease. A process writing the index, a rebuild or an incremental sync,
     /// holds that lease exclusively; once `lease_timeout` has passed, the open
@@ -194,10 +204,7 @@ impl CodeGraphEngine {
     /// starts when the lease is first tried, after the project's configuration
     /// is read.
     pub fn open_within(project_root: &Path, lease_timeout: Duration) -> anyhow::Result<Self> {
-        let paths = codegraph_core::IndexPaths::resolve(
-            project_root,
-            std::env::var("CODEGRAPH_DIR").ok().as_deref(),
-        )?;
+        let paths = Self::index_paths(project_root)?;
         let config = Config::load_for_paths(None, &paths)?;
         let deprioritize = Arc::new(DeprioritizeMatcher::load_for_paths(&paths, &config));
         let store = Store::open_for_read(&paths, Instant::now() + lease_timeout, || false)?;

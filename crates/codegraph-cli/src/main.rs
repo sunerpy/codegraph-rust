@@ -1883,17 +1883,6 @@ fn cmd_uninit(path: Option<PathBuf>, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Bounded budget for the ONE exclusive acquisition of the stale-sidecar
-/// recovery attempted before the strict startup read gate.
-///
-/// Deliberately much shorter than [`REBUILD_LEASE_TIMEOUT`]: this acquisition is
-/// a best-effort repair on the latency-critical daemon-startup path, and the ONLY
-/// legitimate reason it cannot be taken is that another cooperating holder (a
-/// live reader or writer) owns the namespace — in which case there is nothing to
-/// recover and startup must proceed to its unchanged verdict immediately instead
-/// of stalling behind a long-lived MCP reader's shared lease.
-const STALE_SIDECAR_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
-
 /// Whether this project's PREVIOUS rendezvous owner, or another writer of the
 /// project, may still be running.
 ///
@@ -1944,19 +1933,25 @@ fn previous_daemon_owner_may_be_live(project_root: &Path) -> bool {
 /// Both guards must hold: nothing of the project is provably left running (no
 /// writer holds its slot, nothing listens at its rendezvous candidates, and the
 /// previous owner is gone; see [`previous_daemon_owner_may_be_live`]) AND the
-/// exclusive lease is obtainable within a short bound, so a live daemon's or a
+/// exclusive lease is obtainable within
+/// [`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`], so a live daemon's or a
 /// live MCP reader's sidecars are never folded underneath them. Under that lease
 /// the store proves no other SQLite connection has the database open before it
 /// folds anything, and removes nothing itself. A failure here is swallowed to a
 /// log line: recovery is opportunistic, and the authoritative verdict is always
 /// the gate's.
+///
+/// The owner check only spares a live daemon the attempt; safety rests on the
+/// lease and the proof. A running daemon makes the same recovery for its own
+/// project without it, when the read gate refuses one of its MCP reads for a
+/// sidecar (`codegraph-mcp`'s `rmcp_handler`); the CLI's own reads never fold.
 fn recover_dead_owner_sidecars(paths: &codegraph_core::IndexPaths, project_root: &Path) {
     if previous_daemon_owner_may_be_live(project_root) {
         return;
     }
     match Store::recover_stale_current_sidecars(
         paths,
-        std::time::Instant::now() + STALE_SIDECAR_RECOVERY_TIMEOUT,
+        std::time::Instant::now() + codegraph_store::STALE_SIDECAR_RECOVERY_WAIT,
         || false,
     ) {
         Ok(true) => tracing::info!(

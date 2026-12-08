@@ -13,6 +13,21 @@ use crate::{
     ReplacedReason, StatePublishError, classify,
 };
 
+/// Bounded budget for the ONE exclusive acquisition of a stale-sidecar
+/// recovery ([`Store::recover_stale_current_sidecars`]): the one attempted
+/// before the strict daemon-startup read gate, `index` and `sync`, and the one
+/// a running daemon attempts when the read gate refuses a read of its own
+/// project for a sidecar.
+///
+/// Deliberately much shorter than a rebuild's lease timeout: this acquisition
+/// is a best-effort repair on a latency-critical path (a daemon starting, or a
+/// tool call waiting for its answer), and the ONLY legitimate reason it cannot
+/// be taken is that another cooperating holder (a live reader or writer) owns
+/// the namespace — in which case there is nothing to recover and the caller
+/// must proceed to its unchanged verdict immediately instead of stalling behind
+/// a long-lived MCP reader's shared lease.
+pub const STALE_SIDECAR_RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Why a `Current` state slot could not be corroborated against the SQLite
 /// extraction stamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -868,8 +883,13 @@ impl Store {
     /// that first proves itself the only one with the database open (see
     /// `prove_sole_connection`) and keeps that proof until it closes. SQLite
     /// removes `-wal` and `-shm` itself in that close; nothing is removed by
-    /// path. Callers should still rule out a live previous RENDEZVOUS owner
-    /// first, which spares a live daemon the attempt.
+    /// path. Safety rests on that lease and that proof alone. A caller that is
+    /// not the project's live daemon should still rule out a live previous
+    /// RENDEZVOUS owner first, which spares a live daemon the attempt. The
+    /// live daemon itself calls this only for its own project, when the read
+    /// gate refused one of its reads for a sidecar, so it also folds the log
+    /// that a connection which is no longer open, such as a read-only one that
+    /// closed last, left behind.
     ///
     /// Reports `Ok(false)` — changing nothing — when there is nothing to
     /// recover (no sidecar), when the namespace is not a tombstone-free

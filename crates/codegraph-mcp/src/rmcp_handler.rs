@@ -164,6 +164,12 @@ pub struct CodeGraphHandler {
     /// Automatic initialization of the launch folder: only a stdio session
     /// the front end handed a policy has it.
     auto_init: Option<Arc<AutoInitSession>>,
+    /// The project whose index this handler's process owns, as a running
+    /// daemon owns its project's: a read of it that the read gate refuses for
+    /// a `-wal`/`-shm` sidecar first folds back the sidecars no connection
+    /// holds ([`open_engine`]). Only a daemon session sets it
+    /// ([`Self::folding_own_index`]).
+    own_index: Option<PathBuf>,
     roots_exchange: watch::Sender<RootsExchange>,
     /// What a test holds each tool call with after the call resolved its
     /// project ([`Self::hold_calls_after_resolution`]).
@@ -190,10 +196,22 @@ impl CodeGraphHandler {
             root_discovery: None,
             project_services,
             auto_init: None,
+            own_index: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
         }
+    }
+
+    /// This handler, for a session of the daemon that owns `project_root`'s
+    /// index: a read of that project that the read gate refuses for a
+    /// `-wal`/`-shm` sidecar runs the stale-sidecar recovery once and then
+    /// opens the project again ([`open_engine`]). No other session folds:
+    /// direct stdio sessions, the HTTP server and the CLI keep every read
+    /// read-only.
+    pub(crate) fn folding_own_index(mut self, project_root: PathBuf) -> Self {
+        self.own_index = Some(project_root);
+        self
     }
 
     /// Streamable-HTTP constructor: the project is PINNED via
@@ -335,6 +353,7 @@ impl CodeGraphHandler {
             root_discovery: Some(Arc::new(Mutex::new(discovery))),
             project_services,
             auto_init: None,
+            own_index: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -393,6 +412,7 @@ impl CodeGraphHandler {
             root_discovery: Some(Arc::new(Mutex::new(discovery))),
             project_services,
             auto_init: None,
+            own_index: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -824,8 +844,15 @@ fn tool_result_to_call_result(result: &ToolResult) -> CallToolResult {
 
 /// Open a request-scoped engine + execute + render inside a `spawn_blocking`
 /// closure. The engine (and therefore SQLite handle + shared lease) drops only
-/// after the owned result has been fully produced.
-fn execute_owned(project_path: &Path, tool_name: &str, args: &Value) -> ToolResult {
+/// after the owned result has been fully produced. `own_index` is the project
+/// a daemon session owns ([`CodeGraphHandler::folding_own_index`]), `None` in
+/// every other session.
+fn execute_owned(
+    project_path: &Path,
+    tool_name: &str,
+    args: &Value,
+    own_index: Option<&Path>,
+) -> ToolResult {
     #[cfg(feature = "test-hooks")]
     if tool_name == PANIC_TOOL {
         panic!("simulated tool handler panic (Q5-unwind test)");
@@ -838,13 +865,85 @@ fn execute_owned(project_path: &Path, tool_name: &str, args: &Value) -> ToolResu
         return ToolResult::text(format!("slept {secs}s"));
     }
 
-    let engine = match CodeGraphEngine::open(project_path) {
+    let engine = match open_engine(project_path, own_index) {
         Ok(engine) => engine,
         Err(e) => {
             return ToolResult::error(crate::roots::open_failure_message(project_path, &e));
         }
     };
     engine.execute(tool_name, args)
+}
+
+/// Whether `refusal`, a failed engine open of `project_path`, is one a daemon
+/// session answers by folding sidecars back: the read gate refused a `Current`
+/// index for a `-wal`/`-shm` sidecar, and `project_path` is the project the
+/// daemon owns (`own_index`), compared by project identity. Any other refusal,
+/// and any other project, one an explicit `projectPath` names included, is
+/// answered as it is.
+fn folds_own_sidecars(
+    refusal: &anyhow::Error,
+    project_path: &Path,
+    own_index: Option<&Path>,
+) -> bool {
+    matches!(
+        refusal.downcast_ref::<codegraph_store::StoreError>(),
+        Some(codegraph_store::StoreError::CurrentWithDatabaseSidecar { .. })
+    ) && own_index.is_some_and(|own| same_directory(own, project_path))
+}
+
+/// [`CodeGraphEngine::open`] of `project_path`, in a session whose daemon
+/// owns `own_index`.
+///
+/// When the read gate refuses the daemon's own project for a `-wal`/`-shm`
+/// sidecar ([`folds_own_sidecars`]), the stale-sidecar recovery runs once,
+/// bounded by [`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`]. It folds the
+/// log back only under the exclusive index lease, which no other request,
+/// sync or writer of the project holds meanwhile, and on a connection that
+/// proves no other SQLite connection in any process has the database open;
+/// SQLite removes the sidecars itself as that connection closes. The CLI's
+/// live-owner check is skipped: the running daemon is that owner. When the
+/// recovery folded them, the project is opened again and the unchanged read
+/// gate decides once more; otherwise the first refusal is the answer, word
+/// for word. One recovery and one reopen per request at most.
+fn open_engine(project_path: &Path, own_index: Option<&Path>) -> anyhow::Result<CodeGraphEngine> {
+    let refusal = match CodeGraphEngine::open(project_path) {
+        Ok(engine) => return Ok(engine),
+        Err(refusal) => refusal,
+    };
+    if !folds_own_sidecars(&refusal, project_path, own_index) {
+        return Err(refusal);
+    }
+    let Ok(paths) = CodeGraphEngine::index_paths(project_path) else {
+        return Err(refusal);
+    };
+    match codegraph_store::Store::recover_stale_current_sidecars(
+        &paths,
+        std::time::Instant::now() + codegraph_store::STALE_SIDECAR_RECOVERY_WAIT,
+        || false,
+    ) {
+        Ok(true) => {
+            tracing::info!(
+                project = %project_path.display(),
+                "folded SQLite sidecars no connection held back into the index"
+            );
+            CodeGraphEngine::open(project_path)
+        }
+        Ok(false) => {
+            tracing::debug!(
+                project = %project_path.display(),
+                "did not fold the SQLite sidecars back into the index; the read stays refused"
+            );
+            Err(refusal)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                project = %project_path.display(),
+                "could not fold SQLite sidecars back into the index; the read stays refused"
+            );
+            Err(refusal)
+        }
+    }
 }
 
 /// The `protocolVersion` [`CodeGraphHandler::get_info`] offers, which rmcp's
@@ -1042,6 +1141,7 @@ impl ServerHandler for CodeGraphHandler {
         let explicit_project = raw_project.is_some();
         let project_services = self.project_services.clone();
         let auto_init = self.auto_init.clone();
+        let own_index = self.own_index.clone();
         // What a not-indexed answer lists, for a call about an index a failed
         // build of this session left.
         let discovery = auto_init.as_ref().map(|_| self.discovery_snapshot());
@@ -1080,7 +1180,7 @@ impl ServerHandler for CodeGraphHandler {
                     {
                         session.report_services_failure(&project, &error);
                     }
-                    return execute_owned(&project_path, &tool_name, &args);
+                    return execute_owned(&project_path, &tool_name, &args, own_index.as_deref());
                 }
             }
             // Default-project reads keep the established startup lifecycle. An
@@ -1097,7 +1197,7 @@ impl ServerHandler for CodeGraphHandler {
                     &error,
                 ));
             }
-            execute_owned(&project_path, &tool_name, &args)
+            execute_owned(&project_path, &tool_name, &args, own_index.as_deref())
         });
 
         let timed_out;
@@ -1843,7 +1943,7 @@ mod handler_tests {
     #[test]
     fn execute_owned_open_failure_returns_error_result() {
         let project = placeholder_indexed("exec-open-fail");
-        let result = execute_owned(&project.path, "codegraph_search", &json!({}));
+        let result = execute_owned(&project.path, "codegraph_search", &json!({}), None);
         assert_eq!(result.is_error, Some(true));
         let text: String = result.content.iter().map(|c| c.text.clone()).collect();
         assert!(
@@ -1856,10 +1956,88 @@ mod handler_tests {
     fn execute_owned_open_failure_says_what_to_check_and_to_retry_once() {
         // The placeholder is not a SQLite database.
         let project = placeholder_indexed("exec-open-hint");
-        let result = execute_owned(&project.path, "codegraph_search", &json!({}));
+        let result = execute_owned(&project.path, "codegraph_search", &json!({}), None);
         assert_eq!(result.is_error, Some(true));
         let text: String = result.content.iter().map(|c| c.text.clone()).collect();
         assert_says_what_to_check_and_to_retry_once(&text);
+    }
+
+    /// The read gate's refusal of `project`'s index for its `-wal`, as
+    /// `CodeGraphEngine::open` returns it.
+    fn sidecar_refusal(project: &Path) -> anyhow::Error {
+        codegraph_store::StoreError::CurrentWithDatabaseSidecar {
+            path: project.join(".codegraph/codegraph.db-wal"),
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_session_that_owns_no_index_folds_no_sidecars() {
+        let project = unique_dir("fold-no-owner");
+        assert!(!folds_own_sidecars(
+            &sidecar_refusal(&project.path),
+            &project.path,
+            None
+        ));
+    }
+
+    #[test]
+    fn a_daemon_session_folds_no_sidecars_of_another_project() {
+        let own = unique_dir("fold-own");
+        let other = unique_dir("fold-other");
+        assert!(!folds_own_sidecars(
+            &sidecar_refusal(&other.path),
+            &other.path,
+            Some(&own.path)
+        ));
+    }
+
+    #[test]
+    fn a_daemon_session_folds_sidecars_for_no_other_refusal() {
+        let project = unique_dir("fold-other-refusal");
+        let index = project.path.join(".codegraph");
+        let refusals: [anyhow::Error; 4] = [
+            codegraph_store::StoreError::Lease(codegraph_store::IndexLeaseError::TimedOut {
+                path: index.join("index.lock"),
+            })
+            .into(),
+            codegraph_store::StoreError::StateRejected {
+                status: codegraph_store::ExtractionStatus::Replaced {
+                    reason: codegraph_store::ReplacedReason::BindingMismatch,
+                },
+            }
+            .into(),
+            codegraph_store::StoreError::CurrentDatabaseMissing {
+                path: index.join("codegraph.db"),
+            }
+            .into(),
+            // The refusal's words alone are not the refusal.
+            anyhow::anyhow!(
+                "Current index state has an unexpected SQLite sidecar at {}",
+                index.join("codegraph.db-wal").display()
+            ),
+        ];
+        for refusal in &refusals {
+            assert!(
+                !folds_own_sidecars(refusal, &project.path, Some(&project.path)),
+                "folds for: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_daemon_session_folds_the_sidecars_of_its_own_project() {
+        let project = unique_dir("fold-own-project");
+        let refusal = sidecar_refusal(&project.path);
+        assert!(folds_own_sidecars(
+            &refusal,
+            &project.path,
+            Some(&project.path)
+        ));
+        // The same folder spelled another way is the same project.
+        std::fs::create_dir(project.path.join("sub")).unwrap();
+        let spelled = project.path.join("sub").join("..");
+        assert!(folds_own_sidecars(&refusal, &spelled, Some(&project.path)));
     }
 
     /// What the answer for a project whose database is not SQLite says, in
@@ -2239,12 +2417,14 @@ mod handler_tests {
             &project.path,
             "codegraph_search",
             &json!({ "query": "add" }),
+            None,
         );
         assert_ne!(first.is_error, Some(true), "search on indexed project");
         let second = execute_owned(
             &project.path,
             "codegraph_search",
             &json!({ "query": "add" }),
+            None,
         );
         assert_ne!(
             second.is_error,

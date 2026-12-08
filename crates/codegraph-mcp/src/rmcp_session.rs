@@ -70,6 +70,28 @@ where
     .await
 }
 
+/// [`serve_session_rmcp_async_with_project_services`] for a session of the
+/// daemon that owns `project_root`'s index. A read of that project that the
+/// read gate refuses for a `-wal`/`-shm` sidecar first folds back the sidecars
+/// no connection holds, then opens the project again (see
+/// `CodeGraphHandler::folding_own_index`); a read of any other project is
+/// served as by [`serve_session_rmcp_async_with_project_services`].
+pub async fn serve_daemon_session_rmcp_async<T>(
+    transport: T,
+    project_root: PathBuf,
+    project_services: Option<ProjectServiceBroker>,
+) -> anyhow::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    serve_handler_async(
+        CodeGraphHandler::new_with_project_services(Some(project_root.clone()), project_services)
+            .folding_own_index(project_root),
+        transport,
+    )
+    .await
+}
+
 /// Serve one session over `transport` through `handler`, until the client
 /// disconnects or the transport is force-closed.
 pub(crate) async fn serve_handler_async<T>(
