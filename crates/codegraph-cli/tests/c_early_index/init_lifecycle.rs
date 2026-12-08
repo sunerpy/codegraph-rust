@@ -510,6 +510,10 @@ fn a_plain_init_ignores_the_checked_folder_variable() {
 const BARRIER_MODE: &str = "CODEGRAPH_TEST_LEASE_BARRIER_MODE";
 #[cfg(unix)]
 const BARRIER_ADDR: &str = "CODEGRAPH_TEST_LEASE_BARRIER_ADDR";
+/// The barrier's other selector: `project-root-opening` stops the creation
+/// of a new index right before it opens the project folder, saying `O`.
+#[cfg(unix)]
+const BARRIER_CHECKPOINT: &str = "CODEGRAPH_TEST_LEASE_BARRIER_CHECKPOINT";
 
 /// A listener for the lease barrier and its address.
 #[cfg(unix)]
@@ -760,6 +764,70 @@ fn auto_init_creates_nothing_where_a_parent_replaced_during_its_scan_leads() {
     assert!(
         fs::symlink_metadata(fixture.base.join("team.orig/app/.codegraph")).is_err(),
         "nothing may be created in the folder the session checked"
+    );
+}
+
+/// The parent of the folder the session checked became a link to another
+/// directory after the rebuild of the automatic initialization compared the
+/// folder for the last time before its lease, while taking the lease went to
+/// create the folder's new index directory, so the same path now leads to
+/// another folder of the same name. The rebuild refuses: no index directory,
+/// lock or `.gitignore` is created there, nor in the folder the session
+/// checked. The `init` stops right before the lease opens the folder while
+/// the test swaps the parent.
+#[cfg(unix)]
+#[test]
+fn auto_init_creates_nothing_where_a_parent_replaced_as_its_lease_opens_the_folder_leads() {
+    use std::io::Write as _;
+
+    let fixture = Fixture::new("auto-init-relinked-at-lease-open");
+    let team = fixture.base.join("team");
+    let checked = team.join("app");
+    let other = fixture.base.join("other");
+    let elsewhere = other.join("app");
+    fs::create_dir_all(&checked).unwrap();
+    fs::write(checked.join("main.rs"), "pub fn main_entry() {}\n").unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("notes.rs"), "pub fn note() {}\n").unwrap();
+    let paths = IndexPaths::resolve(&checked, None).expect("resolve the checked folder");
+    let (barrier, address) = lease_barrier();
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", checked.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env("CODEGRAPH_AUTO_INIT_INTERNAL", "1")
+        .env(CHECKED_IDENTITY, paths.project_identity())
+        .env(BARRIER_CHECKPOINT, "project-root-opening")
+        .env(BARRIER_ADDR, &address);
+
+    let started = Instant::now();
+    let mut child = command.spawn().expect("spawn codegraph");
+    let mut release = parked_at(&barrier, b'O', &mut child);
+    fs::rename(&team, fixture.base.join("team.orig")).expect("move the checked parent");
+    std::os::unix::fs::symlink(&other, &team).expect("link the parent's name elsewhere");
+    release.write_all(b"R").expect("release the lease barrier");
+    let run = finish(child, started);
+
+    assert!(
+        fs::symlink_metadata(elsewhere.join(".codegraph")).is_err(),
+        "nothing may be created in the folder the link leads to"
+    );
+    assert!(
+        fs::symlink_metadata(fixture.base.join("team.orig/app/.codegraph")).is_err(),
+        "nothing may be created in the folder the session checked"
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the automatic init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let body = error_body(&run);
+    assert!(
+        body.contains("is not the folder the MCP session checked"),
+        "the error must say that the folder is not the one the session checked: {body}"
     );
 }
 

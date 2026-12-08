@@ -278,7 +278,15 @@ passed over rather than removed. The database and its sidecars,
 `writer.pid` keep their own no-follow handling. When `.codegraph` itself is a
 link, `IndexPaths::resolve` refuses it before any of these writes, including
 the debug log and `daemon.log`, which are opened before the index lease is
-taken. [`cli.md`](cli.md#files-codegraph-writes-in-the-index-directory) lists
+taken. A new index directory is created by `IndexLease::create_exclusive`
+relative to the project folder it opens without following a link in the last
+component. Before it creates anything, it reads the physical identity of the
+open folder from the handle (`project_identity_of_open_directory` in
+`codegraph-core`, encoded and hashed as `IndexPaths::project_identity` is) and
+compares it with the identity the paths were resolved with. A folder replaced
+since the paths were resolved, or one a replaced folder above it leads to, is
+refused with `IndexLeaseError::ProjectReplaced`, and nothing is created in it,
+for `init`, `index` and automatic initialization alike. [`cli.md`](cli.md#files-codegraph-writes-in-the-index-directory) lists
 what each case looks like to a user.
 
 ### Resolution
@@ -900,7 +908,10 @@ rebuild (`begin_auto_init_rebuild` in `codegraph-store`) resolves the folder
 again and compares once more just before it takes the outer exclusive lease and
 as soon as it holds it; a mismatch ends it with
 `RebuildError::NotTheCheckedProject` and exit status 1 before any database or
-state is written. The `init` builds as `RebuildKind::AutoInit`:
+state is written. In between, the lease of a missing namespace compares the
+folder it opened before it creates the index directory, and the rebuild maps
+its `IndexLeaseError::ProjectReplaced` to the same error, so a refusal before
+the lease is held creates nothing. The `init` builds as `RebuildKind::AutoInit`:
 under the outer exclusive lease it accepts only a missing namespace, returns
 `RebuildError::AlreadyCurrent` without changing a byte when another process
 published the index first, and refuses every other state before it writes. The

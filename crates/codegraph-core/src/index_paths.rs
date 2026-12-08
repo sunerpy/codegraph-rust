@@ -461,25 +461,66 @@ fn physical_normalize(project: &Path, target: &Path) -> Result<PathBuf, IndexPat
 /// Compute the full lowercase SHA-256 of the versioned physical-identity payload
 /// for a canonical project path. Fails closed on unsupported filesystems.
 fn physical_identity(project: &Path) -> Result<String, IndexPathsError> {
-    let payload = identity_payload(project)?;
+    Ok(identity_hash(&identity_payload(project)?))
+}
+
+/// The [`IndexPaths::project_identity`] of the directory `directory` has
+/// open, read from the open handle rather than from a path: `fstat`'s
+/// `st_dev` and `st_ino` on Unix, `GetFileInformationByHandleEx(FileIdInfo)`'s
+/// volume serial number and 128-bit file id on Windows, encoded and hashed as
+/// [`IndexPaths::resolve`] does for a project path. It names the directory the
+/// handle has open even when the path it was opened by now leads elsewhere.
+/// `path` only names the directory in an error. Fails closed, as
+/// [`IndexPaths::resolve`] does, when the identifiers cannot be read.
+pub fn project_identity_of_open_directory(
+    directory: &std::fs::File,
+    path: &Path,
+) -> Result<String, IndexPathsError> {
+    Ok(identity_hash(&open_identity_payload(directory, path)?))
+}
+
+/// The project identity of a physical-identity payload: its full lowercase
+/// SHA-256.
+fn identity_hash(payload: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(&payload);
-    Ok(hex_lower(&hasher.finalize()))
+    hasher.update(payload);
+    hex_lower(&hasher.finalize())
 }
 
 #[cfg(unix)]
 pub(crate) fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsError> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    // `st_dev` + `st_ino` uniquely identify a filesystem object on POSIX; std
-    // exposes them without an external crate. A path that cannot be stat'd fails
-    // closed rather than falling back to spelling.
+    // A path that cannot be stat'd fails closed rather than falling back to
+    // spelling.
     let meta = project
         .metadata()
         .map_err(|source| IndexPathsError::UnsupportedFilesystem {
             path: project.to_path_buf(),
             detail: format!("stat failed: {source}"),
         })?;
+    Ok(unix_identity_payload(&meta))
+}
+
+#[cfg(unix)]
+fn open_identity_payload(
+    directory: &std::fs::File,
+    path: &Path,
+) -> Result<Vec<u8>, IndexPathsError> {
+    let meta = directory
+        .metadata()
+        .map_err(|source| IndexPathsError::UnsupportedFilesystem {
+            path: path.to_path_buf(),
+            detail: format!("fstat failed: {source}"),
+        })?;
+    Ok(unix_identity_payload(&meta))
+}
+
+/// The payload of the object `meta` describes.
+#[cfg(unix)]
+fn unix_identity_payload(meta: &std::fs::Metadata) -> Vec<u8> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // `st_dev` + `st_ino` uniquely identify a filesystem object on POSIX; std
+    // exposes them without an external crate.
     let dev = meta.dev();
     let ino = meta.ino();
 
@@ -489,7 +530,7 @@ pub(crate) fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsErro
     payload.push(IDENTITY_PLATFORM_UNIX);
     payload.extend_from_slice(&dev.to_le_bytes());
     payload.extend_from_slice(&ino.to_le_bytes());
-    Ok(payload)
+    payload
 }
 
 #[cfg(windows)]
@@ -500,14 +541,28 @@ pub(crate) fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsErro
     // ReFS). Raw kernel32 FFI avoids adding a dependency; the whole block is
     // `cfg(windows)` and never compiled on Unix CI.
     let (volume_serial, file_id) = windows_identity::file_id_info(project)?;
+    Ok(windows_identity_payload(volume_serial, &file_id))
+}
 
+#[cfg(windows)]
+fn open_identity_payload(
+    directory: &std::fs::File,
+    path: &Path,
+) -> Result<Vec<u8>, IndexPathsError> {
+    let (volume_serial, file_id) = windows_identity::file_id_info_of_open(directory, path)?;
+    Ok(windows_identity_payload(volume_serial, &file_id))
+}
+
+/// The payload of the object with this volume serial number and file id.
+#[cfg(windows)]
+fn windows_identity_payload(volume_serial: u64, file_id: &[u8; 16]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(IDENTITY_MAGIC.len() + 2 + 8 + 16);
     payload.extend_from_slice(IDENTITY_MAGIC);
     payload.push(IDENTITY_PAYLOAD_VERSION);
     payload.push(IDENTITY_PLATFORM_WINDOWS);
     payload.extend_from_slice(&volume_serial.to_le_bytes());
-    payload.extend_from_slice(&file_id);
-    Ok(payload)
+    payload.extend_from_slice(file_id);
+    payload
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -518,6 +573,14 @@ pub(crate) fn identity_payload(project: &Path) -> Result<Vec<u8>, IndexPathsErro
         path: project.to_path_buf(),
         detail: "platform exposes no stable filesystem object identifier".to_string(),
     })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_identity_payload(
+    _directory: &std::fs::File,
+    path: &Path,
+) -> Result<Vec<u8>, IndexPathsError> {
+    identity_payload(path)
 }
 
 /// The physical identity of the file system object `path` names, following
@@ -602,6 +665,33 @@ mod windows_identity {
             });
         }
 
+        // The query's OS error is read before CloseHandle, which itself sets
+        // the thread-local last-error and would otherwise mask the real
+        // failure.
+        let info = query_file_id_info(handle, path);
+        // SAFETY: close the handle exactly once regardless of the query result.
+        unsafe {
+            CloseHandle(handle);
+        }
+        info
+    }
+
+    /// Return `(volume_serial_number, 128-bit file id)` of the object
+    /// `file` has open, failing closed as [`file_id_info`] does. `path` only
+    /// names it in an error.
+    pub(super) fn file_id_info_of_open(
+        file: &std::fs::File,
+        path: &Path,
+    ) -> Result<(u64, [u8; 16]), IndexPathsError> {
+        use std::os::windows::io::AsRawHandle as _;
+
+        // `file` owns its handle, which stays open while it is borrowed.
+        query_file_id_info(file.as_raw_handle() as isize, path)
+    }
+
+    /// Query FILE_ID_INFO of the open `handle`; on failure the error carries
+    /// the query's own OS error.
+    fn query_file_id_info(handle: isize, path: &Path) -> Result<(u64, [u8; 16]), IndexPathsError> {
         let mut info = FileIdInfo {
             volume_serial_number: 0,
             file_id: [0u8; 16],
@@ -615,15 +705,8 @@ mod windows_identity {
                 core::mem::size_of::<FileIdInfo>() as u32,
             )
         };
-        // Capture the query's OS error BEFORE CloseHandle, which itself sets the
-        // thread-local last-error and would otherwise mask the real failure.
-        let query_err = (ok == 0).then(std::io::Error::last_os_error);
-        // SAFETY: close the handle exactly once regardless of the query result.
-        unsafe {
-            CloseHandle(handle);
-        }
-
-        if let Some(err) = query_err {
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
             return Err(IndexPathsError::UnsupportedFilesystem {
                 path: path.to_path_buf(),
                 detail: format!("GetFileInformationByHandleEx(FileIdInfo) failed: {err}"),
@@ -745,6 +828,52 @@ mod tests {
         assert_eq!(again.project_identity(), id);
 
         let _ = std::fs::remove_dir_all(&project);
+    }
+
+    /// Open the directory `path` names, as a lease opens a project folder.
+    fn open_directory(path: &Path) -> std::fs::File {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        options.open(path).expect("open the directory")
+    }
+
+    /// The identity read from an open directory is the project identity of
+    /// the folder resolved by its path, and stays that folder's after the
+    /// path leads to a new folder: moved away, with a new folder made at its
+    /// path, it differs from the new folder's.
+    #[test]
+    fn an_open_directory_has_the_project_identity_of_the_folder_it_opened() {
+        let parent = TempDir(temp_dir("open-identity"));
+        let folder = parent.join("app");
+        std::fs::create_dir(&folder).unwrap();
+        let resolved = IndexPaths::resolve(&folder, None).expect("resolve the folder");
+        let opened = open_directory(resolved.project());
+
+        let identity = project_identity_of_open_directory(&opened, resolved.project())
+            .expect("the open directory's identity");
+        assert_eq!(identity, resolved.project_identity());
+
+        std::fs::rename(&folder, parent.join("app.orig")).expect("move the folder away");
+        std::fs::create_dir(&folder).expect("make a new folder at its path");
+        let replaced = IndexPaths::resolve(&folder, None).expect("resolve the new folder");
+        assert_ne!(replaced.project_identity(), resolved.project_identity());
+        assert_eq!(
+            project_identity_of_open_directory(&opened, resolved.project())
+                .expect("the open directory's identity after the move"),
+            resolved.project_identity(),
+            "the handle still names the folder it opened"
+        );
+        assert_eq!(
+            project_identity_of_open_directory(&open_directory(&folder), &folder)
+                .expect("the new folder's identity"),
+            replaced.project_identity()
+        );
     }
 
     #[test]
