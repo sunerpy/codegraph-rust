@@ -30,6 +30,24 @@ use crate::{
 /// a long-lived MCP reader's shared lease.
 pub const STALE_SIDECAR_RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// What a running daemon's stale-sidecar recovery for a refused read
+/// ([`Store::recover_sidecars_for_refused_read`]) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarRecovery {
+    /// It folded the log back, and SQLite removed `-wal` and `-shm` as the
+    /// recovering connection closed.
+    Folded,
+    /// It folded nothing because neither sidecar was there any more: another
+    /// connection removed them first, such as a concurrent recovery's or a
+    /// sync's that closed last. It looks before it takes the exclusive index
+    /// lease, once it holds it, and once its wait for it has ended.
+    NoSidecar,
+    /// It folded nothing and a sidecar may still be there, or it folded the
+    /// log and a sidecar is still there after the close; see
+    /// [`Store::recover_stale_current_sidecars`] for when.
+    Declined,
+}
+
 /// How long a write-capable connection waits for SQLite's locks while it is
 /// configured, before anything is written.
 #[derive(Debug, Clone, Copy)]
@@ -935,10 +953,12 @@ impl Store {
     /// last, left behind.
     ///
     /// Reports `Ok(false)` — changing nothing — when there is nothing to
-    /// recover (no sidecar), when the namespace is not a tombstone-free
-    /// `Current`, when the bounded exclusive acquisition loses to a LIVE
-    /// holder (a running daemon or a long-lived MCP reader legitimately owns
-    /// those sidecars), or when another connection may have the database open.
+    /// recover (no sidecar before the exclusive acquisition, once it is held,
+    /// or once a lost acquisition has ended), when the namespace is not a
+    /// tombstone-free `Current`, when the bounded exclusive acquisition loses
+    /// to a LIVE holder (a running daemon or a long-lived MCP reader
+    /// legitimately owns those sidecars), or when another connection may have
+    /// the database open.
     /// It also reports `Ok(false)`, the log folded, when a sidecar is still
     /// there after the close: one SQLite kept, or one a connection opened since.
     ///
@@ -950,13 +970,14 @@ impl Store {
         deadline: Instant,
         cancelled: impl FnMut() -> bool,
     ) -> Result<bool> {
-        Self::recover_stale_current_sidecars_with(
+        Ok(Self::recover_stale_current_sidecars_with(
             paths,
             deadline,
             cancelled,
             LockWait::Ordinary,
             || {},
-        )
+            || {},
+        )? == SidecarRecovery::Folded)
     }
 
     /// The stale-sidecar recovery a running daemon makes for its own project
@@ -965,50 +986,67 @@ impl Store {
     /// `deadline` also ends every wait for SQLite's locks, from before the
     /// recovering connection's first pragma that touches the database. A lock
     /// another connection, in any process, still holds then means that
-    /// connection has the database open: this reports `Ok(false)`, the
-    /// connection closed and nothing changed, where the startup recovery
-    /// reports a configuration failure after SQLite's ordinary five-second
-    /// wait.
+    /// connection has the database open: this reports
+    /// [`SidecarRecovery::Declined`], the connection closed and nothing
+    /// changed, where the startup recovery reports a configuration failure
+    /// after SQLite's ordinary five-second wait. It also tells
+    /// [`SidecarRecovery::NoSidecar`], the sidecars gone without it, from the
+    /// other cases the startup recovery reports as `Ok(false)`.
     pub fn recover_sidecars_for_refused_read(
         paths: &IndexPaths,
         deadline: Instant,
         cancelled: impl FnMut() -> bool,
-    ) -> Result<bool> {
+    ) -> Result<SidecarRecovery> {
         Self::recover_stale_current_sidecars_with(
             paths,
             deadline,
             cancelled,
             LockWait::Until(deadline),
             || {},
+            || {},
         )
     }
 
-    /// [`Self::recover_stale_current_sidecars`], its connection waiting
-    /// `lock_wait` for SQLite's locks, calling `after_close` once the
-    /// recovering connection has closed, before the sidecars are looked at.
+    /// [`Self::recover_sidecars_for_refused_read`], its connection waiting
+    /// `lock_wait` for SQLite's locks, calling `before_write_open` just before
+    /// the write-capable open and `after_close` once the recovering
+    /// connection has closed, before the sidecars are looked at.
     fn recover_stale_current_sidecars_with(
         paths: &IndexPaths,
         deadline: Instant,
         cancelled: impl FnMut() -> bool,
         lock_wait: LockWait,
+        before_write_open: impl FnOnce(),
         after_close: impl FnOnce(),
-    ) -> Result<bool> {
+    ) -> Result<SidecarRecovery> {
         if Self::extraction_status(paths) != ExtractionStatus::Current {
-            return Ok(false);
+            return Ok(SidecarRecovery::Declined);
         }
         if artifact_exists(&paths.tombstone())? {
-            return Ok(false);
+            return Ok(SidecarRecovery::Declined);
         }
         if first_existing_database_sidecar(paths)?.is_none() {
-            return Ok(false);
+            return Ok(SidecarRecovery::NoSidecar);
         }
         let lease = match IndexLease::acquire_exclusive_existing(paths, deadline, cancelled) {
             Ok(lease) => lease,
-            Err(IndexLeaseError::TimedOut { .. } | IndexLeaseError::Cancelled { .. }) => {
-                return Ok(false);
+            // The holder may be a concurrent recovery that folded the
+            // sidecars meanwhile: look again, never remove.
+            Err(IndexLeaseError::TimedOut { .. }) => {
+                return Ok(if first_existing_database_sidecar(paths)?.is_none() {
+                    SidecarRecovery::NoSidecar
+                } else {
+                    SidecarRecovery::Declined
+                });
             }
+            Err(IndexLeaseError::Cancelled { .. }) => return Ok(SidecarRecovery::Declined),
             Err(error) => return Err(StoreError::Lease(error)),
         };
+        // A holder before this one, such as a concurrent recovery, may have
+        // folded them: then there is nothing to fold, and nothing is opened.
+        if first_existing_database_sidecar(paths)?.is_none() {
+            return Ok(SidecarRecovery::NoSidecar);
+        }
         let store = match Self::open_for_write_with_options(
             paths,
             lease.clone(),
@@ -1017,7 +1055,7 @@ impl Store {
             false,
             false,
             lock_wait,
-            || {},
+            before_write_open,
         ) {
             Ok(StoreWriteOpen::Current(store)) => store,
             // A replaced database is no Current one to recover. The gate that
@@ -1030,7 +1068,7 @@ impl Store {
                     status: ExtractionStatus::Replaced { .. },
                     ..
                 },
-            ) => return Ok(false),
+            ) => return Ok(SidecarRecovery::Declined),
             Err(error) => return Err(error),
             Ok(other) => {
                 unreachable!("stale sidecar recovery returned unexpected Store open: {other:?}")
@@ -1042,7 +1080,11 @@ impl Store {
         // one SQLite kept or one another connection opened since.
         let folded_away = first_existing_database_sidecar(paths)?.is_none();
         drop(lease);
-        Ok(folded_away)
+        Ok(if folded_away {
+            SidecarRecovery::Folded
+        } else {
+            SidecarRecovery::Declined
+        })
     }
 
     /// Explicit fallible completion of ONE state-gated incremental mutation of a
@@ -2620,17 +2662,172 @@ mod tests {
             deadline,
             || false,
             LockWait::Ordinary,
+            || {},
             || {
                 gone_at_close = Some(!shm.exists());
                 std::fs::write(&shm, b"a connection opened since").unwrap();
             },
         );
-        assert!(matches!(recovered, Ok(false)), "{recovered:?}");
+        assert!(
+            matches!(recovered, Ok(SidecarRecovery::Declined)),
+            "{recovered:?}"
+        );
         assert_eq!(gone_at_close, Some(true), "SQLite kept -shm at the close");
         assert_eq!(
             std::fs::read(&shm).unwrap(),
             b"a connection opened since",
             "the recovery removed a sidecar by path"
         );
+    }
+
+    /// Write the `-wal` and `-shm` a connection that closed without folding
+    /// its log leaves beside `project`'s database, and return their paths.
+    fn leave_sidecars(project: &CurrentProject) -> [PathBuf; 2] {
+        let db = project.paths.current_db();
+        let sidecars = [
+            database_sidecar_path(&db, "-wal"),
+            database_sidecar_path(&db, "-shm"),
+        ];
+        for sidecar in &sidecars {
+            std::fs::write(sidecar, b"").unwrap();
+        }
+        sidecars
+    }
+
+    /// A recovery that finds no sidecar to begin with reports that there is
+    /// none, and opens nothing.
+    #[test]
+    fn a_recovery_that_finds_no_sidecar_says_so() {
+        let project = CurrentProject::new("recovery-no-sidecar");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut opened = false;
+        let recovered = Store::recover_stale_current_sidecars_with(
+            &project.paths,
+            deadline,
+            || false,
+            LockWait::Until(deadline),
+            || opened = true,
+            || {},
+        );
+        assert!(
+            matches!(recovered, Ok(SidecarRecovery::NoSidecar)),
+            "{recovered:?}"
+        );
+        assert!(!opened, "the recovery opened a database without sidecars");
+    }
+
+    /// Sidecars gone by the time the recovery holds the exclusive lease, as
+    /// when the recovery of a concurrent request folded them while this one
+    /// waited for it, leave nothing to fold: the recovery reports that there
+    /// is no sidecar, and never opens the database for writing.
+    #[test]
+    fn a_recovery_that_finds_the_sidecars_gone_under_its_lease_opens_nothing() {
+        let project = CurrentProject::new("recovery-gone-under-lease");
+        let sidecars = leave_sidecars(&project);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        // The lease acquisition asks `cancelled` first, before it tries the
+        // lock: the sidecars were there when the recovery looked, and are gone
+        // when it holds the lease.
+        let mut first = true;
+        let mut opened = false;
+        let recovered = Store::recover_stale_current_sidecars_with(
+            &project.paths,
+            deadline,
+            || {
+                if std::mem::take(&mut first) {
+                    for sidecar in &sidecars {
+                        std::fs::remove_file(sidecar).unwrap();
+                    }
+                }
+                false
+            },
+            LockWait::Until(deadline),
+            || opened = true,
+            || {},
+        );
+        assert!(
+            matches!(recovered, Ok(SidecarRecovery::NoSidecar)),
+            "{recovered:?}"
+        );
+        assert!(
+            !opened,
+            "the recovery opened the database for writing with no sidecar to fold"
+        );
+    }
+
+    /// Two recoveries at once. The first holds the exclusive lease, folds the
+    /// log and closes, and SQLite removes both sidecars; it keeps the lease
+    /// until the second is done. The second found the sidecars when it
+    /// looked, then waited for the lease until its deadline: it reports that
+    /// there is no sidecar any more, so its read opens the index again, and
+    /// the first that it folded them.
+    #[test]
+    fn a_recovery_whose_lease_wait_ends_after_another_folded_reports_no_sidecar() {
+        use std::sync::mpsc;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+        let project = CurrentProject::new("recovery-concurrent");
+        let sidecars = leave_sidecars(&project);
+        let (holds_tx, holds_rx) = mpsc::channel::<()>();
+        let (looked_tx, looked_rx) = mpsc::channel::<()>();
+        let (closed_tx, closed_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let first = std::thread::spawn({
+            let paths = project.paths.clone();
+            move || {
+                let deadline = Instant::now() + WAIT;
+                Store::recover_stale_current_sidecars_with(
+                    &paths,
+                    deadline,
+                    || false,
+                    LockWait::Until(deadline),
+                    || {
+                        // Holding the lease: let the second look and wait.
+                        holds_tx.send(()).unwrap();
+                        looked_rx.recv_timeout(WAIT).expect("the second looked");
+                    },
+                    || {
+                        closed_tx.send(()).unwrap();
+                        done_rx.recv_timeout(WAIT).expect("the second finished");
+                    },
+                )
+            }
+        });
+        holds_rx
+            .recv_timeout(WAIT)
+            .expect("the first holds the lease");
+
+        // The deadline has passed by the first busy try of the lock, which
+        // the first recovery holds throughout.
+        let deadline = Instant::now();
+        let mut asked = 0;
+        let second = Store::recover_stale_current_sidecars_with(
+            &project.paths,
+            deadline,
+            || {
+                asked += 1;
+                match asked {
+                    // Asked before the lock is tried: the sidecars were there.
+                    1 => looked_tx.send(()).unwrap(),
+                    2 => closed_rx.recv_timeout(WAIT).expect("the first closed"),
+                    _ => {}
+                }
+                false
+            },
+            LockWait::Until(deadline),
+            || panic!("the second recovery opened the database for writing"),
+            || {},
+        );
+        done_tx.send(()).unwrap();
+        let first = first.join().unwrap();
+
+        assert!(
+            matches!(second, Ok(SidecarRecovery::NoSidecar)),
+            "{second:?}"
+        );
+        assert!(matches!(first, Ok(SidecarRecovery::Folded)), "{first:?}");
+        for sidecar in &sidecars {
+            assert!(!sidecar.exists(), "{} is still there", sidecar.display());
+        }
     }
 }

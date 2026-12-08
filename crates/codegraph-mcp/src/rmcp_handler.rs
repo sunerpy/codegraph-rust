@@ -906,9 +906,10 @@ fn folds_own_sidecars(
 /// connection in any process has the database open; SQLite removes the
 /// sidecars itself as that connection closes. The CLI's live-owner check is
 /// skipped: the running daemon is that owner. When the recovery folded them,
-/// the project is opened again and the unchanged read gate decides once
-/// more; otherwise the first refusal is the answer, word for word. One
-/// recovery and one reopen per request at most.
+/// or found them gone because another request's recovery folded them first
+/// ([`answer_after_recovery`]), the project is opened again and the
+/// unchanged read gate decides once more; otherwise the first refusal is the
+/// answer, word for word. One recovery and one reopen per request at most.
 fn open_engine(project_path: &Path, own_index: Option<&Path>) -> anyhow::Result<CodeGraphEngine> {
     let refusal = match CodeGraphEngine::open(project_path) {
         Ok(engine) => return Ok(engine),
@@ -920,19 +921,43 @@ fn open_engine(project_path: &Path, own_index: Option<&Path>) -> anyhow::Result<
     let Ok(paths) = CodeGraphEngine::index_paths(project_path) else {
         return Err(refusal);
     };
-    match codegraph_store::Store::recover_sidecars_for_refused_read(
+    let recovery = codegraph_store::Store::recover_sidecars_for_refused_read(
         &paths,
         std::time::Instant::now() + codegraph_store::STALE_SIDECAR_RECOVERY_WAIT,
         || false,
-    ) {
-        Ok(true) => {
+    );
+    answer_after_recovery(project_path, refusal, recovery, || {
+        CodeGraphEngine::open(project_path)
+    })
+}
+
+/// What a read of `project_path` answers once the read gate refused it for a
+/// sidecar (`refusal`) and the stale-sidecar recovery that followed reported
+/// `recovery`: `reopen`, called once, when the recovery folded the sidecars
+/// or found them gone, as when another request's recovery folded them
+/// first; otherwise `refusal`, word for word.
+fn answer_after_recovery<T>(
+    project_path: &Path,
+    refusal: anyhow::Error,
+    recovery: Result<codegraph_store::SidecarRecovery, codegraph_store::StoreError>,
+    reopen: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match recovery {
+        Ok(codegraph_store::SidecarRecovery::Folded) => {
             tracing::info!(
                 project = %project_path.display(),
                 "folded SQLite sidecars no connection held back into the index"
             );
-            CodeGraphEngine::open(project_path)
+            reopen()
         }
-        Ok(false) => {
+        Ok(codegraph_store::SidecarRecovery::NoSidecar) => {
+            tracing::debug!(
+                project = %project_path.display(),
+                "the SQLite sidecars were already gone; opening the index again"
+            );
+            reopen()
+        }
+        Ok(codegraph_store::SidecarRecovery::Declined) => {
             tracing::debug!(
                 project = %project_path.display(),
                 "did not fold the SQLite sidecars back into the index; the read stays refused"
@@ -2042,6 +2067,73 @@ mod handler_tests {
         std::fs::create_dir(project.path.join("sub")).unwrap();
         let spelled = project.path.join("sub").join("..");
         assert!(folds_own_sidecars(&refusal, &spelled, Some(&project.path)));
+    }
+
+    /// After a refused read's recovery folded the sidecars, or found them
+    /// gone because another request's recovery folded them first, the read
+    /// opens the project again, once, and answers what that open answers.
+    #[test]
+    fn a_refused_read_opens_again_once_its_recovery_folded_or_found_no_sidecar() {
+        let project = unique_dir("reopen-after-recovery");
+        for recovery in [
+            codegraph_store::SidecarRecovery::Folded,
+            codegraph_store::SidecarRecovery::NoSidecar,
+        ] {
+            let mut opens = 0;
+            let answer = answer_after_recovery(
+                &project.path,
+                sidecar_refusal(&project.path),
+                Ok(recovery),
+                || {
+                    opens += 1;
+                    Ok("opened")
+                },
+            );
+            assert_eq!(answer.ok(), Some("opened"), "after {recovery:?}");
+            assert_eq!(opens, 1, "after {recovery:?}");
+
+            // The open again decides: its own refusal is the answer.
+            let answer: anyhow::Result<()> = answer_after_recovery(
+                &project.path,
+                sidecar_refusal(&project.path),
+                Ok(recovery),
+                || Err(anyhow::anyhow!("the second open refused")),
+            );
+            assert_eq!(
+                answer.unwrap_err().to_string(),
+                "the second open refused",
+                "after {recovery:?}"
+            );
+        }
+    }
+
+    /// A refused read whose recovery left the sidecars, or failed, answers
+    /// the first refusal word for word and opens nothing again.
+    #[test]
+    fn a_refused_read_answers_its_refusal_when_its_recovery_left_the_sidecars() {
+        let project = unique_dir("no-reopen-after-recovery");
+        let refused = format!("{:#}", sidecar_refusal(&project.path));
+        let recoveries = [
+            Ok(codegraph_store::SidecarRecovery::Declined),
+            Err(codegraph_store::StoreError::DatabaseInUse {
+                path: project.path.join(".codegraph/codegraph.db"),
+                reason: "database is locked".to_owned(),
+            }),
+        ];
+        for recovery in recoveries {
+            let what = format!("{recovery:?}");
+            let answer: anyhow::Result<()> = answer_after_recovery(
+                &project.path,
+                sidecar_refusal(&project.path),
+                recovery,
+                || panic!("opened again after {what}"),
+            );
+            assert_eq!(
+                format!("{:#}", answer.unwrap_err()),
+                refused,
+                "after {what}"
+            );
+        }
     }
 
     /// What the answer for a project whose database is not SQLite says, in

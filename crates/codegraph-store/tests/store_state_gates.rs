@@ -2216,7 +2216,7 @@ fn a_refused_reads_recovery_stops_waiting_for_an_exclusive_mode_connection_at_it
     );
     let took = started.elapsed();
     assert!(
-        matches!(recovered, Ok(false)),
+        matches!(recovered, Ok(codegraph_store::SidecarRecovery::Declined)),
         "the recovery must leave a database another connection holds, and report it did \
          nothing: {recovered:?}"
     );
