@@ -905,6 +905,12 @@ pub struct ScanProjectResult {
     /// stored exactly (a backslash, or not valid Unicode), sorted. Nothing
     /// at or below such an entry is scanned; the list is only reported.
     pub unstorable: Vec<PathBuf>,
+    /// Logical path of every directory left out as a linked worktree nested
+    /// in the project ([`codegraph_core::config::is_linked_worktree_dir`]),
+    /// sorted. Nothing below one is scanned; the git fast path for pending
+    /// status records the list, since git lists no change when a `.git`
+    /// pointer comes or goes.
+    pub linked_worktrees: Vec<String>,
 }
 
 /// How many skipped names [`unstorable_notice`] lists before it elides the rest.
@@ -1072,7 +1078,10 @@ fn membership_by(
             return Membership::Unknown;
         }
         let is_dir = metadata.is_dir();
-        if rules.prunes_by_name(&parent, &path, name, &partial, || is_dir) {
+        if rules
+            .prunes_by_name(&parent, &path, name, &partial, || is_dir)
+            .is_some()
+        {
             return Membership::Rejected;
         }
         let last = index + 1 == components.len();
@@ -1147,6 +1156,7 @@ pub fn scan_project_with_stats(root: &Path, options: &ExtractOptions) -> Result<
         linked_dirs: Vec::new(),
         file_links: Vec::new(),
         unstorable: Vec::new(),
+        linked_worktrees: Vec::new(),
     };
     let canonical_root = walk
         .links
@@ -1187,6 +1197,16 @@ struct ScanRules<'a> {
     overrides: &'a ExtensionOverrides,
 }
 
+/// Why [`ScanRules::prunes_by_name`] prunes an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prune {
+    /// `.git` under the root, a reserved index root, an `ignore_dirs` name or
+    /// a default directory glob.
+    ByName,
+    /// A linked worktree nested in the project.
+    LinkedWorktree,
+}
+
 /// The scan's verdict on one entry whose kind is known.
 enum EntryDecision {
     Skip,
@@ -1200,19 +1220,19 @@ enum EntryDecision {
 }
 
 impl ScanRules<'_> {
-    /// Whether the entry `name` at `path` inside `dir` is pruned before its
-    /// kind is read: `.git` directly under the root, an exact reserved index
-    /// root at any depth, or an `ignore_dirs` name — except a `build`
-    /// directory that is a JVM package segment under a conventional source
-    /// root (#1642) or one below `src/` (upstream #2681), whose files
-    /// [`Self::decide`] holds to [`is_build_output_below_src`], and the
-    /// default list's `addons` outside a Godot project
+    /// Why the entry `name` at `path` inside `dir` is pruned before its kind
+    /// is read, or `None` when it is not: `.git` directly under the root, an
+    /// exact reserved index root at any depth, or an `ignore_dirs` name —
+    /// except a `build` directory that is a JVM package segment under a
+    /// conventional source root (#1642) or one below `src/` (upstream #2681),
+    /// whose files [`Self::decide`] holds to [`is_build_output_below_src`],
+    /// and the default list's `addons` outside a Godot project
     /// ([`codegraph_core::config::is_godot_addons_dir`]); with the default
     /// list, also a directory a default glob matches
     /// ([`codegraph_core::config::is_default_ignore_dir_glob`]); and any
     /// directory that is a linked worktree nested in the project
     /// ([`codegraph_core::config::is_linked_worktree_dir`]), a second copy of
-    /// a tree (upstream #848, #945).
+    /// a tree (upstream #848, #945), which alone is [`Prune::LinkedWorktree`].
     fn prunes_by_name(
         &self,
         dir: &Path,
@@ -1220,7 +1240,7 @@ impl ScanRules<'_> {
         name: &str,
         relative: &str,
         resolves_to_dir: impl FnOnce() -> bool,
-    ) -> bool {
+    ) -> Option<Prune> {
         // Skip `.git` (a direct child of the scan root) and any directory whose
         // FULL path is a resolved reserved index root — matched at any depth, so
         // a nested configured root like `<root>/cache/index` is pruned exactly,
@@ -1232,7 +1252,7 @@ impl ScanRules<'_> {
         // Below `src/` it is walked too, for the source a project keeps there
         // (upstream #2681).
         if is_reserved_root_here {
-            return true;
+            return Some(Prune::ByName);
         }
         // Whether the entry is a directory, read once and only when asked.
         let mut resolves_to_dir = Some(resolves_to_dir);
@@ -1257,7 +1277,13 @@ impl ScanRules<'_> {
                 && name == codegraph_core::config::GODOT_ADDONS_DIR
                 && !codegraph_core::config::is_godot_addons_dir(dir))
         };
-        by_name || (is_dir() && codegraph_core::config::is_linked_worktree_dir(path, relative))
+        if by_name {
+            Some(Prune::ByName)
+        } else if is_dir() && codegraph_core::config::is_linked_worktree_dir(path, relative) {
+            Some(Prune::LinkedWorktree)
+        } else {
+            None
+        }
     }
 
     fn decide(&self, relative: &str, is_dir: bool, above: GitignoreAncestry) -> EntryDecision {
@@ -1303,6 +1329,8 @@ struct ScanWalk<'a> {
     file_links: Vec<(String, PathBuf)>,
     /// Entries skipped because their names cannot be stored exactly.
     unstorable: Vec<PathBuf>,
+    /// Directories pruned as nested linked worktrees.
+    linked_worktrees: Vec<String>,
 }
 
 impl ScanWalk<'_> {
@@ -1333,10 +1361,15 @@ impl ScanWalk<'_> {
                 self.unstorable.push(below_root.to_path_buf());
                 continue;
             };
-            if self.rules.prunes_by_name(dir, &path, name, &relative, || {
+            match self.rules.prunes_by_name(dir, &path, name, &relative, || {
                 resolves_to_dir(&entry, &path)
             }) {
-                continue;
+                Some(Prune::LinkedWorktree) => {
+                    self.linked_worktrees.push(relative);
+                    continue;
+                }
+                Some(Prune::ByName) => continue,
+                None => {}
             }
             let file_type = entry.file_type()?;
             // A symlink is judged at its logical path by what it resolves to
@@ -1405,6 +1438,7 @@ impl ScanWalk<'_> {
             .sort_by(|left, right| left.relative.cmp(&right.relative));
         self.linked_dirs.sort();
         self.unstorable.sort();
+        self.linked_worktrees.sort();
         // A file link aliases its target's logical path when the target sits
         // in a scanned directory, so an edit there can re-index the link too.
         let mut file_aliases = BTreeMap::<String, Vec<String>>::new();
@@ -1436,6 +1470,7 @@ impl ScanWalk<'_> {
             linked_dirs: self.linked_dirs,
             file_aliases,
             unstorable: self.unstorable,
+            linked_worktrees: self.linked_worktrees,
         }
     }
 }
