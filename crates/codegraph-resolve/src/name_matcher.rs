@@ -3717,6 +3717,17 @@ pub(crate) fn resolve_method_on_type(
             // only (upstream #2726).
             let es = is_js_family(reference.language);
             let declared_in = preferred_fqn.unwrap_or(&reference.file_path);
+            // A JavaScript or JSX walk climbs edges only, and only for a type
+            // the call's own file names (a typed local, a field, a `new`
+            // expression). A value imported from another module, whose class
+            // `preferred_fqn` names by what that module says, walks nothing: a
+            // sync that edits only that module would leave the call as it was.
+            let js_walk = depth == 0
+                && matches!(reference.language, Language::JavaScript | Language::Jsx)
+                && context.reads_supertype_nodes();
+            if js_walk && declared_in != reference.file_path {
+                return None;
+            }
             if depth == 0
                 && es
                 && let Some(inherited) =
@@ -3729,13 +3740,10 @@ pub(crate) fn resolve_method_on_type(
                     resolved_by,
                 ));
             }
-            // A JavaScript or JSX walk climbs edges only, from the one class
-            // the call can see: never the other classes of a name it reached.
-            if depth == 0
-                && matches!(reference.language, Language::JavaScript | Language::Jsx)
-                && context.reads_supertype_nodes()
-            {
-                return es_class_walk(type_name, method_name, declared_in, reference, context).map(
+            // From the one class the call can see: never the other classes of
+            // a name it reached.
+            if js_walk {
+                return es_class_walk(type_name, method_name, reference, context).map(
                     |inherited| {
                         ResolvedRef::new(
                             reference.clone(),
@@ -3948,49 +3956,42 @@ fn es_method_above(
 }
 
 /// The method `method_name` a JavaScript or JSX value of the class
-/// `type_name` gets from a base, when the value's class is not declared in
-/// `declared_in` (the file declaring the value's class, or else the call's
-/// own, which [`es_inherited_method`] walked already): the one class that
-/// file, which names the type, can see, climbing each class's own `extends`
-/// edge ([`es_method_above`]). A file that imports the name sees only the
-/// class the import binds, whatever other classes the project has of the
-/// name: a package's, one that doesn't resolve, or another module's
-/// function is no class (upstream's `tsOutsideTypeDeclaration` gate, read
-/// in the file the type was named in, for a package's). A file that
-/// declares the name itself, as no class, sees none. A file that does
-/// neither sees the one class of the name. Upstream unions the bases of
-/// every class of the name at each level (`esClassSupertypes`), so a value
-/// of one `Widget` took another module's `Widget`'s base. A class
-/// `declared_in` holds, none visible, or more than one walks nothing.
+/// `type_name` gets from a base, when the call's own file, which names the
+/// type, declares no class or interface of the name ([`es_inherited_method`]
+/// walked one it declares already): the one class that file can see,
+/// climbing each class's own `extends` edge ([`es_method_above`]). A file
+/// that imports the name sees only the class the import binds, when that
+/// class has the name and the call's language, whatever other classes the
+/// project has of the name: a package's, one that doesn't resolve, or
+/// another module's function is no class (upstream's
+/// `tsOutsideTypeDeclaration` gate, for a package's). A file that declares
+/// the name itself, as no class, sees none. A file that does neither sees
+/// the one class of the name in the call's language. Upstream unions the
+/// bases of every class of the name at each level (`esClassSupertypes`),
+/// so a value of one `Widget` took another module's `Widget`'s base. A
+/// class or interface the file declares, none visible, or more than one
+/// walks nothing.
 fn es_class_walk(
     type_name: &str,
     method_name: &str,
-    declared_in: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<Arc<Node>> {
-    if !es_declarations_in(type_name, declared_in, context).is_empty() {
+    let file = reference.file_path.as_str();
+    if !es_declarations_in(type_name, file, context).is_empty() {
         return None;
     }
     let language = reference.language;
-    // The file naming the type reads its import in its own language.
-    let naming_language = if declared_in == reference.file_path {
-        language
-    } else {
-        context
-            .get_node_by_id_shared(&format!("file:{declared_in}"))?
-            .language
-    };
     let classes = context
         .get_nodes_by_name_shared(type_name)
         .into_iter()
         .filter(|class| class.language == language && class.kind == NodeKind::Class);
     let start: Vec<Arc<Node>> =
-        match imported_binding(type_name, declared_in, naming_language, reference, context) {
+        match imported_binding(type_name, file, language, reference, context) {
             Some(bound) => classes
                 .filter(|class| bound.as_ref().is_some_and(|node| node.id == class.id))
                 .collect(),
-            None if declares_binding(type_name, declared_in, context) => return None,
+            None if declares_binding(type_name, file, context) => return None,
             None => {
                 let classes: Vec<Arc<Node>> = classes.collect();
                 if classes.len() != 1 {
@@ -4002,10 +4003,11 @@ fn es_class_walk(
     es_method_above(&start, method_name, reference, context)
 }
 
-/// Whether `file_path` declares a value or type under the name `written`
-/// starts with (a class, an interface, a function, a variable, a
-/// constant, an enum or a type alias), as a JavaScript file's own
-/// `function Widget() {}` does.
+/// Whether `file_path` declares a value or type that is no class or
+/// interface under the name `written` starts with (a function, a variable,
+/// a constant, an enum or a type alias), as a JavaScript file's own
+/// `function Widget() {}` does. A class or interface of the name ends
+/// [`es_class_walk`] before it asks.
 fn declares_binding(written: &str, file_path: &str, context: &dyn ResolutionContext) -> bool {
     let Some(binding) =
         leading_dotted_identifier(written.trim()).and_then(|name| name.split('.').next())
@@ -4019,9 +4021,7 @@ fn declares_binding(written: &str, file_path: &str, context: &dyn ResolutionCont
             node.file_path == file_path
                 && matches!(
                     node.kind,
-                    NodeKind::Class
-                        | NodeKind::Interface
-                        | NodeKind::Function
+                    NodeKind::Function
                         | NodeKind::Variable
                         | NodeKind::Constant
                         | NodeKind::Enum

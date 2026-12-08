@@ -715,12 +715,12 @@ fn a_javascript_walk_past_the_first_class_climbs_each_class_s_own_base() {
 }
 
 /// A JavaScript value whose class another module declares (`w`, a `new
-/// Widget()` of `./a`) walks that class's bases only: when they lack the
-/// method, a `Widget` the call's file declares, or one it imports from
-/// elsewhere, never answers for it, and the call keeps the import of `w`
-/// it has when no class of the name has another base.
+/// Widget()` of `./a`, imported from `./m`) takes no base of a `Widget`
+/// the call's file declares, or of one it imports from elsewhere: a value
+/// imported from another module walks no class, and the call keeps the
+/// import of `w`.
 #[test]
-fn a_javascript_value_of_a_known_class_walks_only_that_class() {
+fn a_javascript_value_of_a_known_class_takes_no_namesake_s_base() {
     const ALPHA: &str = "export class Alpha {\n  draw() {\n    return 1;\n  }\n}\n";
     const ZETA: &str = "export class Zeta {\n  render() {\n    return 2;\n  }\n}\n";
     const WIDGET_A: &str =
@@ -766,11 +766,12 @@ fn a_javascript_value_of_a_known_class_walks_only_that_class() {
 }
 
 /// A JavaScript value whose class a JSX module declares (`w`, a `new
-/// Widget()` of `./a`, which is `a.jsx`) walks no other class of the name
-/// when that class's bases lack the method: the project's one JavaScript
-/// `Widget` (`b.js`'s, extending `Zeta`) never answers `w.render()`,
-/// although it is the only class of the name in the call's language, and
-/// the call keeps the import of `w`.
+/// Widget()` of `./a`, which is `a.jsx`, imported from `./m`) walks no
+/// other class of the name: the project's one JavaScript `Widget`
+/// (`b.js`'s, extending `Zeta`) never answers `w.render()`, although it is
+/// the only class of the name in the call's language. A value imported
+/// from another module walks no class, and the call keeps the import of
+/// `w`.
 #[test]
 fn a_javascript_value_of_a_jsx_class_walks_no_javascript_namesake() {
     let project = Project::new()
@@ -809,13 +810,14 @@ fn a_javascript_value_of_a_jsx_class_walks_no_javascript_namesake() {
     );
 }
 
-/// A JavaScript value's class is walked only when the file naming it can
-/// see that class: a `Widget` the file imports from a package, or from a
-/// module whose `Widget` is a function, or declares itself as a function,
-/// reaches no project class's base, whether the project declares one class
-/// `Widget` or two. The file is the call's own for a local or a field, and
-/// the value's for a value imported from another module, which keeps its
-/// import then.
+/// A JavaScript value's class is walked only when the call's file, which
+/// names it for a local or a field, can see that class: a `Widget` the
+/// file imports from a package, or from a module whose `Widget` is a
+/// function, or declares itself as a function, reaches no project class's
+/// base, whether the project declares one class `Widget` or two. A value
+/// imported from another module whose `Widget` is a package's or a
+/// function walks no class either, as no imported value does, and keeps
+/// its import.
 #[test]
 fn a_javascript_call_walks_only_the_class_the_naming_file_binds() {
     const ZETA: &str = "export class Zeta {\n  render() {\n    return 1;\n  }\n}\n";
