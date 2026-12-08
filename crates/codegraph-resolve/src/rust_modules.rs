@@ -1045,6 +1045,7 @@ pub struct RustTables {
     names_in_file: Mutex<HashMap<String, NamesInFile>>,
     use_items: Mutex<HashMap<(String, String), Option<Ids>>>,
     visible_items: Mutex<HashMap<VisibleKey, Option<Ids>>>,
+    glob_items: Mutex<HashMap<(String, String), Option<Ids>>>,
     path_targets: Mutex<HashMap<String, Option<String>>>,
     scoped: Mutex<HashSet<ScopedKey>>,
 }
@@ -1762,6 +1763,36 @@ impl Modules<'_> {
                 .offset(reference.line, reference.column),
         )
     }
+
+    /// The ids of the items named `name` that the globs of `file` bring in.
+    /// `None` when the file has no globs or they can't be followed.
+    fn glob_items(&self, name: &str, file: &str) -> Option<Ids> {
+        let key = (file.to_string(), name.to_string());
+        if let Some(hit) = lock(&self.tables.glob_items).get(&key) {
+            return hit.clone();
+        }
+        let ids = self.layout(file).and_then(|layout| {
+            let globs: Vec<UsePath> = layout.globs().cloned().collect();
+            if !layout.balanced || globs.is_empty() {
+                return None;
+            }
+            let items = self.globbed_items(
+                &globs,
+                &|glob: &UsePath| self.module_at(file, glob.at),
+                name,
+                &mut HashSet::new(),
+            )?;
+            let mut ids: Vec<String> = Vec::new();
+            for node in items {
+                if !ids.contains(&node.id) {
+                    ids.push(node.id.clone());
+                }
+            }
+            Some(Arc::new(ids))
+        });
+        lock(&self.tables.glob_items).insert(key, ids.clone());
+        ids
+    }
 }
 
 /// The `use`s that bind a name where a reference is.
@@ -1786,6 +1817,29 @@ pub(crate) fn use_items_at(
     context: &dyn ResolutionContext,
 ) -> Option<Arc<Vec<String>>> {
     modules(context).use_items_at(name, reference)
+}
+
+/// Whether one of `file`'s globs brings `candidate` in: by the modules they
+/// walk to, when those can be followed (`Some`), and whether the name they
+/// bring in is one item only; `None` when they can't be followed.
+pub(crate) fn glob_brings_in(
+    name: &str,
+    candidate: &Node,
+    file: &str,
+    context: &dyn ResolutionContext,
+) -> Option<bool> {
+    let ids = modules(context).glob_items(name, file)?;
+    if !ids.contains(&candidate.id) {
+        return Some(false);
+    }
+    // Two globs bringing in two items of one name don't compile: an item of
+    // another file beside it leaves the name to neither.
+    let files: BTreeSet<String> = ids
+        .iter()
+        .filter_map(|id| context.get_node_by_id_shared(id))
+        .map(|node| node.file_path.clone())
+        .collect();
+    Some(files.len() <= 1)
 }
 
 /// Whether the `use` of `name` in scope where `reference` is sits in a

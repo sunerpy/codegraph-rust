@@ -581,9 +581,30 @@ pub(crate) fn is_rust_name_in_scope(
         {
             return true;
         }
-        return uses.bound.contains(name) || rust_glob_covers(&uses, candidate, reference);
+        return uses.bound.contains(name)
+            || rust_glob_scope(name, candidate, &uses, reference, context);
     }
-    uses.names.contains(name) || rust_glob_covers(&uses, candidate, reference)
+    uses.names.contains(name) || rust_glob_scope(name, candidate, &uses, reference, context)
+}
+
+/// Whether one of the file's globs brings `candidate` in: by the modules
+/// they walk to, when those can be followed, and only when they bring in
+/// one item of the name; else by the module names they end in (upstream
+/// #2714 `rustGlobScope`).
+fn rust_glob_scope(
+    name: &str,
+    candidate: &Node,
+    uses: &RustUses,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    if crate::rust_modules::is_module_item_kind(candidate.kind)
+        && let Some(brought) =
+            crate::rust_modules::glob_brings_in(name, candidate, &reference.file_path, context)
+    {
+        return brought;
+    }
+    rust_glob_covers(uses, candidate, reference)
 }
 
 /// The 1-based line of the `impl` / `trait` header at or above `reference`'s
