@@ -9972,6 +9972,52 @@ mod tests {
         );
     }
 
+    /// A `.git` file's metadata change is a file's: the folder holding it is
+    /// met as if it had an event of its own, but that is no metadata change
+    /// of the folder, so the `.git` goes to a path-scoped sync and no full
+    /// sync runs.
+    #[test]
+    fn a_git_pointer_metadata_change_runs_no_full_sync() {
+        use notify::event::MetadataKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-git-pointer-metadata");
+        fs::create_dir_all(dir.path().join("lib/src")).unwrap();
+        fs::write(dir.path().join("lib/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join("lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                ..WatchOptions::default()
+            },
+            || Ok(()),
+        );
+        for (shape, kind) in [
+            ("a `.git` file's metadata change", MetadataKind::Any),
+            ("a `.git` file's permission change", MetadataKind::Permissions),
+            ("a `.git` file's owner change", MetadataKind::Ownership),
+        ] {
+            watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(
+                ModifyKind::Metadata(kind),
+            ))
+            .add_path(root.join("lib/.git"))));
+            watcher.flush_for_tests();
+            assert!(
+                log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+                "{shape} runs no full sync"
+            );
+        }
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            incremental
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "lib/.git")),
+            "the `.git` reaches a path-scoped sync: {incremental:?}"
+        );
+    }
+
     /// Each metadata change notify may report at a watched directory that can
     /// change what the index reads below it runs the one full sync: inotify
     /// reports a chmod, chown or utime as `Metadata(Any)`; FSEvents reports a
