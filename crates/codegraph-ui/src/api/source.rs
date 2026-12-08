@@ -5,7 +5,9 @@
 //! chokepoint ([`crate::security::resolve_project_file`]); the refusal runs
 //! before the index lookup. A file that drifted since indexing is not sliced at
 //! stored line numbers: by default it is omitted, and `ondrift=current` serves
-//! its current bytes with a reason saying nothing the graph holds lines up.
+//! its current bytes with a reason saying nothing the graph holds lines up. A
+//! file that is gone or cannot be read is answered with no source and the
+//! reason, never as a server error.
 
 use std::path::{Path, PathBuf};
 
@@ -156,6 +158,9 @@ pub struct FileShape {
     pub reason: Option<String>,
 }
 
+/// Why an indexed file that is on disk has no source to show.
+const UNREADABLE_REASON: &str = "The file is in the index but could not be read from disk.";
+
 pub fn read_file_shape(
     ctx: &Ctx<'_>,
     stored_path: &str,
@@ -193,7 +198,7 @@ pub fn read_file_shape(
     result.unwrap_or(FileShape {
         drift: true,
         total_lines: None,
-        reason: Some("The file is in the index but could not be read from disk.".to_string()),
+        reason: Some(UNREADABLE_REASON.to_string()),
     })
 }
 
@@ -266,8 +271,15 @@ pub fn build(ctx: &Ctx<'_>, query: &Query) -> ApiResult<Value> {
             (meta.len() as f64 / 1024.0 / 1024.0).round()
         )));
     }
-    let content = read_lossy(&absolute, MAX_SOURCE_BYTES)
-        .map_err(|e| ApiError::internal(format!("Could not read {file}: {e}")))?;
+    // A file the index could not read either is an expected state, not a
+    // server fault: there are no bytes to serve, `ondrift=current` included.
+    // So is one that grew past the limit after the `stat` above.
+    let Ok(content) = read_lossy(&absolute, MAX_SOURCE_BYTES) else {
+        base["drift"] = json!(true);
+        base["showing"] = json!("none");
+        base["reason"] = json!(UNREADABLE_REASON);
+        return Ok(base);
+    };
     let hash = indexed_hash(meta.len(), &content, max_file_size(ctx));
     let drift = hash != record.content_hash;
     if drift && on_drift == OnDrift::Omit {
