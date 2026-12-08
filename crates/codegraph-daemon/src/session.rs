@@ -874,6 +874,25 @@ mod tests {
     }
 
     #[test]
+    fn a_host_pid_of_zero_is_never_swept() {
+        // A proxy whose parent pid reads 0 (every Windows proxy, and a unix
+        // proxy started from outside its pid namespace) announces `hostPid: 0`.
+        // 0 names no host, so the sweep must never take it for one that died.
+        let registry = SessionRegistry::default();
+        let session = registry.start_session();
+        let id = session.session_id();
+        registry.set_pid(id, 0);
+        assert_eq!(
+            registry.dead_session_ids(|_| false),
+            Vec::<u64>::new(),
+            "the sweep took host pid 0 for a host that exited"
+        );
+        // Nor does it prove a live client: the real probe finds no process 0.
+        assert!(!registry.has_provably_alive_client(crate::process::is_process_alive));
+        drop(session);
+    }
+
+    #[test]
     fn shutdown_reply_reports_the_drain_result_and_a_refusal_is_never_drained() {
         let completed: ControlAck =
             serde_json::from_str(shutdown_reply_line(true).trim()).expect("ack json");
