@@ -209,7 +209,7 @@ refused() {
 }
 asked_first() { # the first request is a HEAD of releases/latest, and the only one there
   [ "$(head -n 1 "$log")" = "$tool HEAD $latest_url" ] || problem "first request is not a HEAD of releases/latest"
-  [ "$(grep -Fc -- " $latest_url" "$log")" -eq 1 ] || problem "releases/latest asked more than once"
+  [ "$(grep -Fc -- " $latest_url" "$log")" -le 1 ] || problem "releases/latest asked more than once"
 }
 asked_api() { grep -Fqx -- "$tool GET $api_url" "$log" || problem "API not asked"; }
 not_asked_api() { ! grep -Fq -- "$api_url" "$log" || problem "API asked"; }
