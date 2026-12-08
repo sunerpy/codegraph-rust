@@ -1383,6 +1383,102 @@ fn a_typescript_awaited_value_walks_no_base() {
     );
 }
 
+/// A TypeScript or TSX value awaited from a function the call's own file
+/// declares (`async function make(): Promise<Widget>` beside `go`) walks the
+/// awaited type's bases, as a typed local of that file does: the file
+/// declares `Widget extends Zeta` with `Zeta` imported, or imports a
+/// `Widget` from `./a` that extends `Zeta`, and `w.render()` reaches
+/// `Zeta::render`; an interface the file declares, `ILocalReceiver extends
+/// IDisposable`, reaches the imported `IDisposable::dispose` (upstream's
+/// "the supertype the interface extends" with `startReceiver` beside the
+/// call). What the walk reads is the call's own file, what its imports
+/// lead to and the classes' `extends` edges. A function of another module
+/// whose annotation names the call file's own class, imported back, is no
+/// such function: that value walks no base (KEEP-RUST, as
+/// `a_typescript_awaited_value_walks_no_base`).
+#[test]
+fn a_typescript_value_awaited_from_the_call_file_s_own_function_walks_its_base() {
+    const LOCAL_FACTORY: &str = "import { Zeta } from './zeta';\nclass Widget extends Zeta {}\nasync function make(): Promise<Widget> {\n  return new Widget();\n}\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n";
+    let declared = |zeta: &str, call: &str| {
+        Project::new()
+            .file("package.json", APP)
+            .file(zeta, TS_ZETA)
+            .file(call, LOCAL_FACTORY)
+            .index()
+    };
+    let cases = [
+        (declared("src/zeta.ts", "src/c.ts"), "src/c.ts", "go"),
+        (declared("src/zeta.tsx", "src/c.tsx"), "src/c.tsx", "go"),
+        (
+            Project::new()
+                .file("package.json", APP)
+                .file("src/zeta.ts", TS_ZETA)
+                .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+                .file(
+                    "src/c.ts",
+                    "import { Widget } from './a';\nasync function make(): Promise<Widget> {\n  return new Widget();\n}\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n",
+                )
+                .index(),
+            "src/c.ts",
+            "go",
+        ),
+        (
+            Project::new()
+                .file("package.json", APP)
+                .file(
+                    "src/base/lifecycle.ts",
+                    "export interface IDisposable {\n  dispose(): void;\n}\n",
+                )
+                .file(
+                    "src/run.ts",
+                    "import { IDisposable } from './base/lifecycle';\ninterface ILocalReceiver extends IDisposable {\n  readonly port: number;\n}\nasync function startReceiver(port: number): Promise<ILocalReceiver> {\n  return { port, dispose() {} };\n}\nexport async function run(): Promise<void> {\n  const receiver = await startReceiver(0);\n  receiver.dispose();\n}\n",
+                )
+                .index(),
+            "src/run.ts",
+            "run",
+        ),
+        (
+            Project::new()
+                .file("package.json", APP)
+                .file("src/zeta.ts", TS_ZETA)
+                .file(
+                    "src/factory.ts",
+                    "import { Widget } from './c';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+                )
+                .file(
+                    "src/c.ts",
+                    "import { make } from './factory';\nimport { Zeta } from './zeta';\nexport class Widget extends Zeta {}\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n",
+                )
+                .index(),
+            "src/c.ts",
+            "go",
+        ),
+    ];
+    let got: Vec<Vec<String>> = cases
+        .iter()
+        .map(|(project, file, function)| callees(project.graph(), file, function))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            vec!["src/c.ts:make", "src/zeta.ts:Zeta::render"],
+            vec!["src/c.tsx:make", "src/zeta.tsx:Zeta::render"],
+            vec!["src/c.ts:make", "src/zeta.ts:Zeta::render"],
+            vec![
+                "src/base/lifecycle.ts:IDisposable::dispose",
+                "src/run.ts:startReceiver"
+            ],
+            vec!["src/factory.ts:make"],
+        ],
+        "{}",
+        cases
+            .iter()
+            .map(|(project, _, _)| project.graph().report())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
 /// The negatives an interface's `extends` keeps: two modules each declaring
 /// an interface of the name, the file's import picks; a name another module
 /// exports, unimported, links nothing; `implements ns.Other<number>` with no

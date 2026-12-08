@@ -7667,6 +7667,92 @@ pub fn typescript_awaited_value_type_barrel_moves() -> Case {
         .no_edge_after("function go", "calls", "method Zeta::render")
 }
 
+const TS_AWAIT_OWN_MAKE_OF_W: &str = "import { Widget } from './w';\nasync function make(): Promise<Widget> {\n  return new Widget();\n}\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n";
+
+/// `w.render()` on what a TypeScript function `make` of the call's own file
+/// resolves to, typed `Promise<Widget>` by the `Widget` that file imports
+/// from the barrel `./w`: the barrel moves from `./a`'s `Widget` over
+/// `Zeta` to `./b`'s over `Alpha`, and the unchanged call follows to
+/// `Alpha::render`, as a fresh index of the edited tree has it.
+pub fn typescript_same_file_factory_awaited_value_follows_its_barrel() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/w.ts", "export { Widget } from './a';\n")
+        .file("src/c.ts", TS_AWAIT_OWN_MAKE_OF_W)
+        .write("src/w.ts", "export { Widget } from './b';\n")
+        .edge_before("function go", "calls", "function make")
+        .edge_before("function go", "calls", "method Zeta::render")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "function make")
+        .edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same with no `./w` at first, so `Widget` names no class and the
+/// call reaches no `render`: `src/w.ts` appears and forwards `./b`'s
+/// `Widget`, and the unchanged call reaches `Alpha::render`.
+pub fn typescript_same_file_factory_awaited_value_type_import_answered_by_a_new_barrel() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/c.ts", TS_AWAIT_OWN_MAKE_OF_W)
+        .write("src/w.ts", "export { Widget } from './b';\n")
+        .edge_before("function go", "calls", "function make")
+        .no_edge_before("function go", "calls", "method Zeta::render")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "function make")
+        .edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same through a folder: `./lib` named `src/lib/index.ts`, which
+/// forwards `./a`'s `Widget`; `src/lib.ts` appears, comes ahead of it and
+/// forwards `./b`'s.
+pub fn typescript_same_file_factory_awaited_value_type_module_ahead_of_its_folder() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/lib/index.ts", "export { Widget } from '../a';\n")
+        .file(
+            "src/c.ts",
+            "import { Widget } from './lib';\nasync function make(): Promise<Widget> {\n  return new Widget();\n}\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n",
+        )
+        .write("src/lib.ts", "export { Widget } from './b';\n")
+        .edge_before("function go", "calls", "method Zeta::render")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same with the barrel fixed: the `Widget` it forwards, `./a`'s,
+/// changes its base from `Zeta` to `Alpha`, and the unchanged call follows
+/// to `Alpha::render`.
+pub fn typescript_same_file_factory_awaited_value_type_changes_its_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/w.ts", "export { Widget } from './a';\n")
+        .file("src/c.ts", TS_AWAIT_OWN_MAKE_OF_W)
+        .write("src/a.ts", TS_WIDGET_OVER_ALPHA)
+        .edge_before("function go", "calls", "method Zeta::render")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
 const PY_BASE: &str = "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n";
 const PY_OTHER: &str =
     "class Other:\n    @classmethod\n    def create(cls):\n        return cls()\n";
