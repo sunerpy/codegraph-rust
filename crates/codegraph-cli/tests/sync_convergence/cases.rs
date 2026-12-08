@@ -7517,6 +7517,156 @@ pub fn javascript_awaited_value_type_import_moves() -> Case {
     .no_edge_after("function go", "calls", "method Zeta::render")
 }
 
+const TS_ZETA_RENDER: &str = "export class Zeta {\n  render() {\n    return 2;\n  }\n}\n";
+const TS_ALPHA_RENDER: &str = "export class Alpha {\n  render() {\n    return 1;\n  }\n}\n";
+const TS_WIDGET_OVER_ZETA: &str =
+    "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n";
+const TS_WIDGET_OVER_ALPHA: &str =
+    "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n";
+const TS_CALL_ON_IMPORTED_VALUE: &str =
+    "import { w } from './m';\nexport function go() {\n  w.render();\n}\n";
+const TS_VALUE_OF_W: &str = "import { Widget } from './w';\nexport const w = new Widget();\n";
+
+/// `w.render()` on a value `w` another TypeScript module makes from a
+/// `Widget` it imports from `./w`, which does not exist, with `./a`'s
+/// `Widget` over `Zeta` and `./b`'s over `Alpha`: `src/w.ts` appears and
+/// forwards `./a`'s, and the unchanged call keeps the import of `w`, as a
+/// fresh index of the edited tree has it.
+pub fn typescript_imported_value_file_type_import_answered_by_a_new_barrel() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/m.ts", TS_VALUE_OF_W)
+        .file("src/c.ts", TS_CALL_ON_IMPORTED_VALUE)
+        .write("src/w.ts", "export { Widget } from './a';\n")
+        .edge_before("function go", "calls", "constant w")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same through a folder: `./lib` named `src/lib/index.ts`, which
+/// forwards `./a`'s `Widget`; `src/lib.ts` appears, comes ahead of it and
+/// forwards `./b`'s.
+pub fn typescript_imported_value_type_module_ahead_of_its_folder_names_another_class() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/lib/index.ts", "export { Widget } from '../a';\n")
+        .file(
+            "src/m.ts",
+            "import { Widget } from './lib';\nexport const w = new Widget();\n",
+        )
+        .file("src/c.ts", TS_CALL_ON_IMPORTED_VALUE)
+        .write("src/lib.ts", "export { Widget } from './b';\n")
+        .edge_before("function go", "calls", "constant w")
+        .no_edge_before("function go", "calls", "method Zeta::render")
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Alpha::render")
+}
+
+/// `w.render()` on a value `w` another TypeScript module makes from a
+/// `Widget` it imports from `./w`, which does not exist, in a file that
+/// declares its own `Widget` over `Zeta`: `src/w.ts` appears and forwards
+/// the call file's `Widget` to that module, and the unchanged call keeps
+/// the import of `w`, as a fresh index of the edited tree has it.
+pub fn typescript_imported_value_type_import_answered_by_the_call_file() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file(
+            "src/c.ts",
+            "import { w } from './m';\nimport { Zeta } from './zeta';\nexport class Widget extends Zeta {}\nexport function go() {\n  w.render();\n}\n",
+        )
+        .file("src/m.ts", TS_VALUE_OF_W)
+        .write("src/w.ts", "export { Widget } from './c';\n")
+        .edge_before("function go", "calls", "constant w")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// `typescript_imported_value_file_type_import_answered_by_a_new_barrel`
+/// with the call in a `.tsx` file.
+pub fn tsx_imported_value_file_type_import_answered_by_a_new_barrel() -> Case {
+    Case::new(
+        Change::AddImportTarget,
+        &[Language::Tsx, Language::TypeScript],
+    )
+    .file("package.json", "{\"name\":\"app\"}\n")
+    .file("src/zeta.ts", TS_ZETA_RENDER)
+    .file("src/alpha.ts", TS_ALPHA_RENDER)
+    .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+    .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+    .file("src/m.ts", TS_VALUE_OF_W)
+    .file("src/c.tsx", TS_CALL_ON_IMPORTED_VALUE)
+    .write("src/w.ts", "export { Widget } from './a';\n")
+    .edge_before("function go", "calls", "constant w")
+    .edge_after("function go", "calls", "constant w")
+    .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+const TS_AWAIT_MAKE: &str = "import { make } from './factory';\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n";
+
+/// `w.render()` on what a TypeScript function `make` resolves to, typed
+/// `Promise<Widget>` by the `Widget` its module imports: the import moves
+/// from `./a`'s `Widget` over `Zeta` to `./b`'s over `Alpha`, the
+/// annotation unchanged, and the unchanged call reaches neither base, as a
+/// fresh index of the edited tree has it.
+pub fn typescript_awaited_value_type_import_moves() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file(
+            "src/factory.ts",
+            "import { Widget } from './a';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+        )
+        .file("src/c.ts", TS_AWAIT_MAKE)
+        .write(
+            "src/factory.ts",
+            "import { Widget } from './b';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+        )
+        .edge_before("function go", "calls", "function make")
+        .no_edge_before("function go", "calls", "method Zeta::render")
+        .edge_after("function go", "calls", "function make")
+        .no_edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same with `make`'s module importing `Widget` through a barrel
+/// `./lib`, which moves from `./a` to `./b`.
+pub fn typescript_awaited_value_type_barrel_moves() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/lib.ts", "export { Widget } from './a';\n")
+        .file(
+            "src/factory.ts",
+            "import { Widget } from './lib';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+        )
+        .file("src/c.ts", TS_AWAIT_MAKE)
+        .write("src/lib.ts", "export { Widget } from './b';\n")
+        .edge_before("function go", "calls", "function make")
+        .no_edge_before("function go", "calls", "method Zeta::render")
+        .edge_after("function go", "calls", "function make")
+        .no_edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
 const PY_BASE: &str = "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n";
 const PY_OTHER: &str =
     "class Other:\n    @classmethod\n    def create(cls):\n        return cls()\n";

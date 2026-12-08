@@ -1100,6 +1100,200 @@ fn a_javascript_call_whose_file_imports_and_declares_its_type_walks_nothing() {
     );
 }
 
+const TS_ZETA: &str = "export class Zeta {\n  render() {\n    return 1;\n  }\n}\n";
+const TS_WIDGET_OVER_ZETA: &str =
+    "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n";
+const TS_OWN_WIDGET: &str = "export class Widget {\n  render() {\n    return 3;\n  }\n}\n";
+
+/// KEEP-RUST: a TypeScript, TSX, Vue or Svelte value imported from another
+/// module (`w`, the `new Widget()` of `./m`) walks no class's `extends`,
+/// as a JavaScript one does (colby walks from the class the value's module
+/// names): that module imports `Widget` from `./a`, whose `Widget` extends
+/// `Zeta`, forwards it through a barrel, or imports it back from the call's
+/// own file. The call keeps the import of `w`. A method the class declares
+/// itself is still reached.
+#[test]
+fn a_typescript_value_imported_from_another_module_walks_no_base() {
+    const VALUE_OF_A: &str = "import { Widget } from './a';\nexport const w = new Widget();\n";
+    const CALL_TS: &str = "import { w } from './m';\nexport function go() {\n  w.render();\n}\n";
+    let with = |files: &[(&'static str, &'static str)]| {
+        let mut project = Project::new()
+            .file("package.json", APP)
+            .file("src/zeta.ts", TS_ZETA);
+        for (path, text) in files {
+            project = project.file(path, text);
+        }
+        project.index()
+    };
+    let cases = [
+        (
+            with(&[
+                ("src/a.ts", TS_WIDGET_OVER_ZETA),
+                ("src/m.ts", VALUE_OF_A),
+                ("src/c.ts", CALL_TS),
+            ]),
+            "src/c.ts",
+        ),
+        (
+            with(&[
+                ("src/a.ts", TS_WIDGET_OVER_ZETA),
+                ("src/w.ts", "export { Widget } from './a';\n"),
+                (
+                    "src/m.ts",
+                    "import { Widget } from './w';\nexport const w = new Widget();\n",
+                ),
+                ("src/c.ts", CALL_TS),
+            ]),
+            "src/c.ts",
+        ),
+        (
+            with(&[
+                (
+                    "src/m.ts",
+                    "import { Widget } from './c';\nexport const w = new Widget();\n",
+                ),
+                (
+                    "src/c.ts",
+                    "import { w } from './m';\nimport { Zeta } from './zeta';\nexport class Widget extends Zeta {}\nexport function go() {\n  w.render();\n}\n",
+                ),
+            ]),
+            "src/c.ts",
+        ),
+        (
+            with(&[
+                ("src/a.ts", TS_WIDGET_OVER_ZETA),
+                ("src/m.ts", VALUE_OF_A),
+                ("src/c.tsx", CALL_TS),
+            ]),
+            "src/c.tsx",
+        ),
+        (
+            with(&[
+                ("src/a.ts", TS_WIDGET_OVER_ZETA),
+                ("src/m.ts", VALUE_OF_A),
+                (
+                    "src/C.vue",
+                    "<script lang=\"ts\">\nimport { w } from './m';\nexport function go() {\n  w.render();\n}\n</script>\n<template><div /></template>\n",
+                ),
+            ]),
+            "src/C.vue",
+        ),
+        (
+            with(&[
+                ("src/a.ts", TS_WIDGET_OVER_ZETA),
+                ("src/m.ts", VALUE_OF_A),
+                (
+                    "src/C.svelte",
+                    "<script lang=\"ts\">\nimport { w } from './m';\nfunction go() {\n  w.render();\n}\n</script>\n<div></div>\n",
+                ),
+            ]),
+            "src/C.svelte",
+        ),
+        (
+            with(&[
+                ("src/a.ts", TS_OWN_WIDGET),
+                ("src/m.ts", VALUE_OF_A),
+                ("src/c.ts", CALL_TS),
+            ]),
+            "src/c.ts",
+        ),
+    ];
+    let got: Vec<Vec<String>> = cases
+        .iter()
+        .map(|(project, file)| callees(project.graph(), file, "go"))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ["src/m.ts:w"],
+            ["src/m.ts:w"],
+            ["src/m.ts:w"],
+            ["src/m.ts:w"],
+            ["src/m.ts:w"],
+            ["src/m.ts:w"],
+            ["src/a.ts:Widget::render"],
+        ],
+        "{}",
+        cases
+            .iter()
+            .map(|(project, _)| project.graph().report())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// KEEP-RUST: a TypeScript, TSX, Vue or Svelte value awaited from another
+/// module's function (`await make()`, `make(): Promise<Widget>` with the
+/// `Widget` its module imports from `./a`, over `Zeta`) walks no base, as
+/// a JavaScript one does (colby walks from the return annotation's class).
+/// The call keeps `make` alone; a method the awaited class declares itself
+/// is still reached.
+#[test]
+fn a_typescript_awaited_value_walks_no_base() {
+    const FACTORY: &str = "import { Widget } from './a';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n";
+    const AWAIT_TS: &str = "import { make } from './factory';\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n";
+    let with = |widget: &'static str, call: (&'static str, &'static str)| {
+        Project::new()
+            .file("package.json", APP)
+            .file("src/zeta.ts", TS_ZETA)
+            .file("src/a.ts", widget)
+            .file("src/factory.ts", FACTORY)
+            .file(call.0, call.1)
+            .index()
+    };
+    let cases = [
+        (
+            with(TS_WIDGET_OVER_ZETA, ("src/c.ts", AWAIT_TS)),
+            "src/c.ts",
+        ),
+        (
+            with(TS_WIDGET_OVER_ZETA, ("src/c.tsx", AWAIT_TS)),
+            "src/c.tsx",
+        ),
+        (
+            with(
+                TS_WIDGET_OVER_ZETA,
+                (
+                    "src/C.vue",
+                    "<script lang=\"ts\">\nimport { make } from './factory';\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n</script>\n<template><div /></template>\n",
+                ),
+            ),
+            "src/C.vue",
+        ),
+        (
+            with(
+                TS_WIDGET_OVER_ZETA,
+                (
+                    "src/C.svelte",
+                    "<script lang=\"ts\">\nimport { make } from './factory';\nasync function go() {\n  const w = await make();\n  w.render();\n}\n</script>\n<div></div>\n",
+                ),
+            ),
+            "src/C.svelte",
+        ),
+        (with(TS_OWN_WIDGET, ("src/c.ts", AWAIT_TS)), "src/c.ts"),
+    ];
+    let got: Vec<Vec<String>> = cases
+        .iter()
+        .map(|(project, file)| callees(project.graph(), file, "go"))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            vec!["src/factory.ts:make"],
+            vec!["src/factory.ts:make"],
+            vec!["src/factory.ts:make"],
+            vec!["src/factory.ts:make"],
+            vec!["src/a.ts:Widget::render", "src/factory.ts:make"],
+        ],
+        "{}",
+        cases
+            .iter()
+            .map(|(project, _)| project.graph().report())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
 /// The negatives an interface's `extends` keeps: two modules each declaring
 /// an interface of the name, the file's import picks; a name another module
 /// exports, unimported, links nothing; `implements ns.Other<number>` with no
