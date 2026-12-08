@@ -840,8 +840,10 @@ process releases what it holds; under `CODEGRAPH_NO_DAEMON=1` that is the
 project's writer slot, watcher and catch-up, so the next direct session for the
 project is accepted. A session proxied to the shared daemon closes only its own
 daemon connection, and the daemon serves its other sessions on. Other write
-failures do not end a session served in this process, and do not end a proxied
-session when they hit a reply from the daemon. When one hits an answer a
+failures do not end a session served in this process. When one hits a reply
+from the daemon in a proxied session, the session does not end, but it delivers
+no later reply from the daemon and runs until its host closes stdin. When one
+hits an answer a
 proxied session writes itself, to `initialize` or `tools/list`, the session
 ends with status 1. A host that reads slowly only holds replies back, and one
 that stops reading while the session is idle is noticed at the next reply.

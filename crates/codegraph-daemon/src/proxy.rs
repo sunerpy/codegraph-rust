@@ -585,7 +585,10 @@ struct LedgerState {
     /// A lost daemon's ending took what was owed: nothing is recorded any
     /// more.
     closed: bool,
-    /// The up pump holds a host line, between `begin_line` and `end_line`.
+    /// The up pump holds a host line: from `begin_line` until it lets the
+    /// line go (`end_or_keep_line` returning `Left`, or `end_line` on the
+    /// closed and error paths). A `Kept` line stays held into the next
+    /// `begin_line`.
     holding: bool,
 }
 
@@ -617,7 +620,10 @@ enum LineEnd {
 impl ReplyLedger {
     /// The up pump took a host line. Mark it held and, unless the ledger is
     /// closed, record `owed` (the id of a request the daemon is to answer).
-    /// Pair it with [`end_line`](Self::end_line) once the line is handled.
+    /// Once the line is handled, the pump calls
+    /// [`end_or_keep_line`](Self::end_or_keep_line): `Left` lets it go,
+    /// `Kept` holds it into the next `begin_line`, and the closed and error
+    /// paths let it go through [`end_line`](Self::end_line).
     fn begin_line(&self, owed: Option<Value>) -> LineSlot {
         #[cfg(test)]
         self.pause_at(PausePoint::BeforeBeginLine);
