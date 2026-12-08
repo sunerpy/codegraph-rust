@@ -1361,13 +1361,11 @@ fn a_direct_session_leaves_sidecars_nobody_holds() {
 /// (`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`) ends; two seconds leave
 /// room for a loaded host and stay well below the five seconds SQLite's
 /// ordinary lock wait takes.
-#[cfg(unix)]
 const REFUSED_WITHIN: Duration = Duration::from_secs(2);
 
 /// The length and modification time of the file at `path`, read without
 /// opening it: closing any descriptor of the database in this process would
 /// drop the locks a connection of this process holds on it.
-#[cfg(unix)]
 fn unopened_state(path: &Path) -> Option<(u64, SystemTime)> {
     let metadata = fs::symlink_metadata(path).ok()?;
     Some((metadata.len(), metadata.modified().unwrap()))
@@ -1380,7 +1378,6 @@ fn unopened_state(path: &Path) -> Option<(u64, SystemTime)> {
 /// open connection, the database and its `-wal` are left as they were, and
 /// the daemon logs no failure. Once the connection closes, the search
 /// answers.
-#[cfg(unix)]
 #[test]
 fn a_live_daemon_refuses_at_once_while_an_exclusive_connection_holds() {
     let dir = TestDir::new("exclusive");
