@@ -2479,8 +2479,9 @@ output, so it stays indexed and watched. A `build` directory below a `src`
 directory (`src/build/`, `packages/app/src/core/build/`; `src` in any case,
 `build` as written) is walked too, for the source a project keeps there: only
 its TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.ets`, not a `.d.ts`), JSX, Vue,
-Svelte, Astro, Go and C# files are indexed, and what a build writes there
-(JavaScript, declarations, CSS, source maps) stays out. A root `.gitignore`
+Svelte, Astro, Go, C# and Rust files are indexed (Cargo writes its output to
+`target/`), and what a build writes there (JavaScript, declarations, CSS,
+source maps) stays out. A root `.gitignore`
 line that re-includes such a file, or its folder from the `build` folder down
 (`!src/build/`), keeps every type, and `indexing.include` still forces a file
 in. The default `addons` skips a folder only where the directory holding it has

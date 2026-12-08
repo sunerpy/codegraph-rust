@@ -1312,9 +1312,22 @@ reaches an enum only while it declares the variant; a Rust type, trait or alias 
 Rust file whose text writes it as a path receiver (`Name::`, `Name.`), the references written
 through it, since a CamelCase path receiver is an outside type unless the project declares a
 type of its name, and the `rust_receivers_version` marker is withdrawn and restored with the
-others; a bare Rust name's scope reads its own file's `use` items, which re-resolve with it, and the
-`Cargo.toml` files at or above it, which are no source files (a `Cargo.toml` change is the
-control-input lane's, below);
+others; a bare Rust name's scope, and a Rust `use` or module path, read other files' module
+structure (upstream #3014): each Rust file's `rust_module:<path>` row records its module-level
+`use`s, the names its `use`s rename, its `mod` declarations and `#[path]` attributes, its inline
+modules, its module-level items and whether its braces close, and a sync compares a changed
+file's row before and after the change and touches only the names whose reach moved — the name
+and item of a module-level `use` that came or went; for a glob, the items (and what they pass
+on, through their own `pub` globs) of the modules named like the glob's last segment and of a
+crate of that name; for a `#[path]` attribute that came or went, the items of the files the
+module's name gives; for an inline module that came or went, or braces that stopped closing, the
+file's own items and those of the file the module shadows — never a whole language; a name a
+`use` renames is touched with its path's item, by this lane or by a node that came or went, and
+the unresolved module-path references (`crate::util::take`) whose tail is a touched name
+re-resolve at their sites however many share the tail; the `rust_modules_version` marker is
+withdrawn and restored with the others, and a sync that finds it missing re-resolves every Rust
+file and rebuilds the rows; the `Cargo.toml` files at or above a Rust file are no source files
+(a `Cargo.toml` change is the control-input lane's, below);
 a Spring config file (`application.yml`, `bootstrap-dev.properties`, …) that a sync of a
 Spring project rebuilds or removes re-resolves every reference a key can bind (a Java or
 Kotlin `references` whose name holds a `.` and no `::`, and each `…:prefix` one), the

@@ -1305,6 +1305,21 @@ to match.
   picomatch a Cargo workspace writes; any other form (a leading `!`, an extglob,
   a group, an escape, a POSIX class, a brace without a comma) expands to nothing
   (`frameworks/cargo_workspace.rs`).
+- **The crates a Rust `use` path reaches (#2692, #3014).** The crate graph a
+  `use` path and a module path walk is every `Cargo.toml` at or above an
+  indexed `.rs` file, the same manifests that tell the project's crates from
+  outside ones, each with the project crates its dependencies name by `path`,
+  by the workspace's `[workspace.dependencies]` or by package name. colby's
+  graph is the root package, the workspace's members and the path dependencies
+  they name. A path dependency that leaves the root is an outside crate here,
+  its manifest unread, where colby falls back to a project crate of that
+  package name; a manifest's package name is read on its `name =` line in the
+  `[package]` section, and an array table (`[[bin]]`) ends a dependency table
+  (`rust_modules.rs`).
+- **Two Rust globs bringing in one name (#2714).** Where two globs of a file
+  bring in items of one name from different files, the bare name links neither:
+  Rust refuses the ambiguity. colby keeps both in scope and lets name matching
+  pick one (`rust_modules.rs`, `rust_scope.rs`).
 - **The bridge a name means (W7-21).** Where colby takes the first of the
   sorted candidates, the bridges answer only through the sole one and nothing
   when there are several, without trying the next: the Swift–Objective-C

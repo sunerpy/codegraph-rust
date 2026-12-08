@@ -621,6 +621,20 @@ persisted, and withdrawn with the others before a sync's first change. A sync
 that finds it missing or at another version re-resolves every Rust file. It is
 not a canonical surface.
 
+Rust module rows record what a Rust name in another file reads of a file's
+module structure (upstream #3014): `rust_module:<path>` holds the JSON
+`{"uses", "renames", "mods", "path_mods", "blocks", "items", "balanced"}`: each
+module-level `use` binding as `pub|block path|segments|local` (a glob's local
+`*`), each `[leaf, local]` pair a `use` anywhere in the file renames, the
+modules its `mod name;` lines declare without and with a `#[path]` attribute,
+its inline modules by their path of names, the names of the items it declares
+at module level (never an `impl`'s or a function's), and whether its braces
+close, every list sorted. A Rust file with none of these and balanced braces
+has no row. They are written, withdrawn and checked like the head rows under
+`rust_modules_version` (1); a sync that finds it missing or at another version
+re-resolves every Rust file and rebuilds the rows. Neither is a canonical
+surface.
+
 The Play routes lane stores no rows, only its marker: `play_routes_version` (1)
 is written by a full index, a migration and every sync whose resolution is
 persisted, and withdrawn with the others before a sync's first change. A sync
