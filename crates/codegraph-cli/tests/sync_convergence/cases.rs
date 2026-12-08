@@ -352,6 +352,253 @@ pub fn typescript_out_of_repo_call_ignores_an_added_namesake() -> Case {
         .no_edge_after("file:src/a.test.ts", "calls", "function test")
 }
 
+// Upstream #2790: production code resolves as if the project's Jest or
+// Vitest manual mocks (`__mocks__/`) were not indexed, so a mock that comes,
+// goes or comes back leaves its edges as a fresh index draws them; test code
+// still reaches the mock.
+
+const MOCK_MONOREPO_PACKAGE: &str =
+    "{\"name\":\"acme-monorepo\",\"private\":true,\"workspaces\":[\"packages/*\"]}";
+const MOCK_SHARED_PACKAGE: &str = "{\"name\":\"acme-shared\",\"version\":\"1.0.0\"}";
+const MOCK_API_PACKAGE: &str = "{\"name\":\"acme-api\",\"dependencies\":{\"acme-shared\":\"workspace:*\",\"react\":\"^18.0.0\"}}";
+const MOCK_REAL_PATH: &str = "packages/common/utils.tsx";
+const MOCK_REAL: &str = "export function formatLabel(name: string): string { return name.trim(); }\nexport function isAdmin(role: string): boolean { return role === 'admin'; }\nexport interface Label { text: string }\nexport class Client { send(): number { return 1; } }\nexport class BaseStore { load(): number { return 1; } }\nexport function Chart() { return null; }\n";
+const MOCK_PATH: &str = "packages/api/__mocks__/acme-shared.tsx";
+const MOCK: &str = "export function formatLabel(name: string): string { return 'mock'; }\nexport function isAdmin(role: string): boolean { return true; }\nexport interface Label { text: string; mocked: true }\nexport class Client { send(): number { return 0; } }\nexport class BaseStore { load(): number { return 0; } }\nexport function Chart() { return null; }\nexport function resetMocks(): void {}\n";
+const MOCK_HANDLER_PATH: &str = "packages/api/src/handler.tsx";
+const MOCK_HANDLER: &str = "import { formatLabel, isAdmin, Client, BaseStore, Chart } from 'acme-shared';\nimport type { Label } from 'acme-shared';\n\nexport function handleRequest(name: string, role: string): string {\n  if (!isAdmin(role)) return 'forbidden';\n  return formatLabel(name);\n}\nexport function label(l: Label): string { return l.text; }\nexport function send() { return new Client().send(); }\nexport class Store extends BaseStore {}\nexport function View() { return <Chart />; }\n";
+const MOCK_TEST_PATH: &str = "packages/api/src/handler.test.ts";
+const MOCK_TEST: &str = "export function setUp(): void { resetMocks(); }\n";
+
+/// The upstream sync test's tree: the workspace package and the production
+/// file that imports it, with the test that calls the mock's own helper.
+fn manual_mock_case(change: Change) -> Case {
+    Case::new(change, &[Language::Tsx, Language::TypeScript])
+        .file("package.json", MOCK_MONOREPO_PACKAGE)
+        .file("packages/common/package.json", MOCK_SHARED_PACKAGE)
+        .file(MOCK_REAL_PATH, MOCK_REAL)
+        .file("packages/api/package.json", MOCK_API_PACKAGE)
+        .file(MOCK_HANDLER_PATH, MOCK_HANDLER)
+        .file(MOCK_TEST_PATH, MOCK_TEST)
+}
+
+/// The production edges the mock never takes, before and after.
+fn real_package_edges_throughout(case: Case) -> Case {
+    case.edge_throughout(
+        "function handleRequest",
+        "calls",
+        "function formatLabel @packages/common/utils.tsx",
+    )
+    .edge_throughout(
+        "function send",
+        "instantiates",
+        "class Client @packages/common/utils.tsx",
+    )
+    .edge_throughout(
+        "class Store",
+        "extends",
+        "class BaseStore @packages/common/utils.tsx",
+    )
+}
+
+/// A mock appears beside production code that imports the package: what
+/// production code calls stays the package's own; the test reaches the mock.
+pub fn typescript_manual_mock_appears() -> Case {
+    real_package_edges_throughout(manual_mock_case(Change::AddCompetitor))
+        .write(MOCK_PATH, MOCK)
+        .no_edge_after(
+            "function handleRequest",
+            "calls",
+            "function formatLabel @packages/api/__mocks__/acme-shared.tsx",
+        )
+        .edge_after(
+            "function setUp",
+            "calls",
+            "function resetMocks @packages/api/__mocks__/acme-shared.tsx",
+        )
+}
+
+/// The mock is deleted: production code kept the package all along.
+pub fn typescript_manual_mock_deleted() -> Case {
+    real_package_edges_throughout(manual_mock_case(Change::DeleteImportedModule))
+        .file(MOCK_PATH, MOCK)
+        .remove(MOCK_PATH)
+        .edge_before(
+            "function setUp",
+            "calls",
+            "function resetMocks @packages/api/__mocks__/acme-shared.tsx",
+        )
+}
+
+/// The mock is deleted, then restored.
+pub fn typescript_manual_mock_deleted_then_restored() -> Case {
+    real_package_edges_throughout(manual_mock_case(Change::AddCompetitor))
+        .file(MOCK_PATH, MOCK)
+        .remove(MOCK_PATH)
+        .then()
+        .write(MOCK_PATH, MOCK)
+        .edge_after(
+            "function setUp",
+            "calls",
+            "function resetMocks @packages/api/__mocks__/acme-shared.tsx",
+        )
+}
+
+/// Only the mock declares the names at first, so production code means
+/// nothing by them; then the package arrives and production code reaches it.
+pub fn typescript_real_module_arrives_after_its_manual_mock() -> Case {
+    Case::new(
+        Change::AddImportTarget,
+        &[Language::Tsx, Language::TypeScript],
+    )
+    .file("package.json", MOCK_MONOREPO_PACKAGE)
+    .file("packages/api/package.json", MOCK_API_PACKAGE)
+    .file(MOCK_PATH, MOCK)
+    .file(MOCK_HANDLER_PATH, MOCK_HANDLER)
+    .file(MOCK_TEST_PATH, MOCK_TEST)
+    .write("packages/common/package.json", MOCK_SHARED_PACKAGE)
+    .write(MOCK_REAL_PATH, MOCK_REAL)
+    .no_edge_before(
+        "function handleRequest",
+        "calls",
+        "function formatLabel @packages/api/__mocks__/acme-shared.tsx",
+    )
+    .edge_after(
+        "function handleRequest",
+        "calls",
+        "function formatLabel @packages/common/utils.tsx",
+    )
+    .edge_throughout(
+        "function setUp",
+        "calls",
+        "function resetMocks @packages/api/__mocks__/acme-shared.tsx",
+    )
+}
+
+/// Production code beside a mock is edited: its references, resolved again,
+/// still mean the package's names.
+pub fn typescript_production_edit_beside_a_manual_mock() -> Case {
+    real_package_edges_throughout(manual_mock_case(Change::BodyEdit))
+        .file(MOCK_PATH, MOCK)
+        .write(
+            MOCK_HANDLER_PATH,
+            "import { formatLabel, isAdmin, Client, BaseStore, Chart } from 'acme-shared';\nimport type { Label } from 'acme-shared';\n\nexport function handleRequest(name: string, role: string): string {\n  if (!isAdmin(role)) return 'denied';\n  return formatLabel(name);\n}\nexport function label(l: Label): string { return l.text; }\nexport function send() { return new Client().send(); }\nexport class Store extends BaseStore {}\nexport function View() { return <Chart />; }\n",
+        )
+}
+
+const MOCK_VUE_PACKAGE: &str = "{\"name\":\"web\",\"dependencies\":{\"vue\":\"^3.0.0\"}}\n";
+const MOCK_VUE_CARD: &str = "<template><div><Badge /><Avatar /></div></template>\n";
+
+/// A Vue component's template tags beside component mocks: one mock sorts
+/// after the real component (`Badge.vue`), one before (`avatar/`).
+fn vue_manual_mock_case(change: Change) -> Case {
+    Case::new(change, &[Language::Vue])
+        .file("package.json", MOCK_VUE_PACKAGE)
+        .file(
+            "src/components/Badge.vue",
+            "<template><span /></template>\n",
+        )
+        .file(
+            "src/components/avatar/Avatar.vue",
+            "<template><img /></template>\n",
+        )
+        .file("src/components/Card.vue", MOCK_VUE_CARD)
+        .edge_throughout(
+            "component src/components/Card.vue::Card",
+            "calls",
+            "component src/components/Badge.vue::Badge",
+        )
+        .edge_throughout(
+            "component src/components/Card.vue::Card",
+            "calls",
+            "component src/components/avatar/Avatar.vue::Avatar",
+        )
+}
+
+/// Component mocks appear beside the components a template renders.
+pub fn vue_manual_mock_components_appear() -> Case {
+    vue_manual_mock_case(Change::AddCompetitor)
+        .write(
+            "src/components/__mocks__/Badge.vue",
+            "<template><i /></template>\n",
+        )
+        .write(
+            "src/components/__mocks__/Avatar.vue",
+            "<template><i /></template>\n",
+        )
+}
+
+/// The component mocks are deleted.
+pub fn vue_manual_mock_components_deleted() -> Case {
+    vue_manual_mock_case(Change::DeleteImportedModule)
+        .file(
+            "src/components/__mocks__/Badge.vue",
+            "<template><i /></template>\n",
+        )
+        .file(
+            "src/components/__mocks__/Avatar.vue",
+            "<template><i /></template>\n",
+        )
+        .remove("src/components/__mocks__/Badge.vue")
+        .remove("src/components/__mocks__/Avatar.vue")
+}
+
+/// An event bus whose production registration names a handler a mock
+/// declares too, and whose test registers the mock's own handler.
+fn emitter_manual_mock_case(change: Change) -> Case {
+    Case::new(change, &[Language::TypeScript])
+        .file(
+            "src/bus.ts",
+            "import { EventEmitter } from 'events';\nexport const bus = new EventEmitter();\nexport function start() {\n  bus.emit('ready');\n  bus.emit('saved');\n}\n",
+        )
+        .file(
+            "src/wire.ts",
+            "import { bus } from './bus';\nimport { handleReady } from './handlers';\nexport function wire() {\n  bus.on('ready', handleReady);\n}\n",
+        )
+        .file("src/handlers.ts", "export function handleReady(): void {}\n")
+        .file(
+            "src/bus.test.ts",
+            "import { bus } from './bus';\nimport { onSavedMock } from '../__mocks__/handlers';\nexport function listen() {\n  bus.on('saved', onSavedMock);\n}\n",
+        )
+        .edge_throughout(
+            "function start",
+            "calls",
+            "function handleReady @src/handlers.ts",
+        )
+}
+
+const MOCK_HANDLERS: &str =
+    "export function handleReady(): void {}\nexport function onSavedMock(): void {}\n";
+
+/// A handler mock appears: production code's emit still reaches only the
+/// handler production code registers.
+pub fn typescript_emitter_manual_mock_appears() -> Case {
+    emitter_manual_mock_case(Change::AddCompetitor)
+        .write("__mocks__/handlers.ts", MOCK_HANDLERS)
+        .no_edge_after(
+            "function start",
+            "calls",
+            "function onSavedMock @__mocks__/handlers.ts",
+        )
+        .no_edge_after(
+            "function start",
+            "calls",
+            "function handleReady @__mocks__/handlers.ts",
+        )
+}
+
+/// The handler mock is deleted.
+pub fn typescript_emitter_manual_mock_deleted() -> Case {
+    emitter_manual_mock_case(Change::DeleteImportedModule)
+        .file("__mocks__/handlers.ts", MOCK_HANDLERS)
+        .remove("__mocks__/handlers.ts")
+        .no_edge_before(
+            "function start",
+            "calls",
+            "function onSavedMock @__mocks__/handlers.ts",
+        )
+}
+
 /// Upstream #2136: a `super` call inside an override is the parent's, never a
 /// self-call, before and after the override's body changes.
 pub fn java_super_call_in_an_override_body_edit() -> Case {
