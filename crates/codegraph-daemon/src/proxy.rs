@@ -2183,6 +2183,39 @@ mod tests {
 
     const HELD_WITHIN: Duration = Duration::from_secs(10);
 
+    /// A lost daemon's ending ([`answer_after_daemon_lost`]) on its own
+    /// thread. The receiver gets what the host had when it returned, which in
+    /// a session is the moment the process exits.
+    fn spawn_ending(
+        host_out: &Arc<Mutex<Vec<u8>>>,
+        ledger: &Arc<ReplyLedger>,
+    ) -> (
+        thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<Vec<Value>>,
+    ) {
+        let (at_return_tx, at_return) = std::sync::mpsc::channel();
+        let host_out = Arc::clone(host_out);
+        let ledger = Arc::clone(ledger);
+        let ending = thread::spawn(move || {
+            answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(false));
+            let _ = at_return_tx.send(host_lines(&host_out));
+        });
+        (ending, at_return)
+    }
+
+    /// Wait, at most [`HELD_WITHIN`], until a lost daemon's ending closed
+    /// `ledger`.
+    fn wait_until_closed(ledger: &ReplyLedger) {
+        let deadline = Instant::now() + HELD_WITHIN;
+        while !ledger.is_closed() {
+            assert!(
+                Instant::now() < deadline,
+                "the ending never closed the ledger"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// A forward the daemon end refused leaves its request owed, so the
     /// session can answer it, and is told apart from a failed host write.
     #[test]
@@ -2327,21 +2360,14 @@ mod tests {
             .recv_timeout(HELD_WITHIN)
             .expect("the pump holds the first line");
         assert!(ledger.holding());
-        let (done_tx, done) = std::sync::mpsc::channel();
-        let ending = {
-            let host_out = Arc::clone(&host_out);
-            let ledger = Arc::clone(&ledger);
-            thread::spawn(move || {
-                answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(false));
-                let _ = done_tx.send(());
-            })
-        };
+        let (ending, done) = spawn_ending(&host_out, &ledger);
         assert!(
             done.recv_timeout(Duration::from_millis(300)).is_err(),
             "the ending did not wait for the line the pump holds"
         );
         drop(release);
-        done.recv_timeout(HELD_WITHIN)
+        let at_return = done
+            .recv_timeout(HELD_WITHIN)
             .expect("the ending went on once the pump let the line go");
         ending.join().unwrap();
         let result = pump.join().expect("the pump thread");
@@ -2350,7 +2376,13 @@ mod tests {
             "{result:?}"
         );
         // Request 3 was owed and the ending answered it; request 4 came after
-        // the close and the pump answered it. Each got one answer.
+        // the close and the pump answered it. Each got one answer, by the time
+        // the ending returned: a session exits then.
+        assert_eq!(
+            at_return,
+            vec![daemon_lost_error(json!(3)), daemon_lost_error(json!(4))],
+            "what the host had when the ending returned"
+        );
         assert_eq!(
             host_lines(&host_out),
             vec![daemon_lost_error(json!(3)), daemon_lost_error(json!(4))]
@@ -2418,6 +2450,256 @@ mod tests {
         assert!(daemon.ids().is_empty(), "forwarded: {:?}", daemon.ids());
         assert_eq!(ledger.slots(), vec![LineSlot::Closed]);
         assert!(!ledger.holding());
+    }
+
+    /// The ending closed the ledger while the up pump held request 3, which
+    /// it forwarded; request 4 is already in the pump's buffer. Request 4 is
+    /// answered by the time the ending returns, even with the pump held where
+    /// it would take request 4 as a line of its own.
+    #[test]
+    fn a_line_read_behind_a_held_line_is_answered_before_the_ending_returns() {
+        let ledger = Arc::new(ReplyLedger::default());
+        let (arrived, release) = ledger.pause_once(PausePoint::BeforeEndLine);
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let daemon = SharedSink::default();
+        let pump = spawn_pump(
+            format!("{}\n{}\n", tool_call(3), tool_call(4)),
+            daemon.clone(),
+            &host_out,
+            &ledger,
+        );
+        arrived
+            .recv_timeout(HELD_WITHIN)
+            .expect("the pump holds request 3");
+        let (_taken, let_go) = ledger.pause_once(PausePoint::BeforeBeginLine);
+        let (ending, at_return) = spawn_ending(&host_out, &ledger);
+        wait_until_closed(&ledger);
+        drop(release);
+        let at_return = at_return
+            .recv_timeout(HELD_WITHIN)
+            .expect("the ending returned");
+        assert_eq!(
+            at_return,
+            vec![daemon_lost_error(json!(3)), daemon_lost_error(json!(4))],
+            "what the host had when the ending returned"
+        );
+        drop(let_go);
+        ending.join().unwrap();
+        let result = pump.join().expect("the pump thread");
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        assert_eq!(host_lines(&host_out), at_return, "answered once each");
+        assert_eq!(daemon.ids(), vec![json!(3)]);
+        assert!(!ledger.holding());
+    }
+
+    /// The up pump forwarded request 3 and took request 4 from its buffer;
+    /// the ending closes the ledger between the two. Request 4 is answered by
+    /// the time the ending returns: the pump does not let go while its buffer
+    /// holds a complete line.
+    #[test]
+    fn a_line_read_before_the_pump_let_the_last_one_go_is_answered_before_the_ending_returns() {
+        let ledger = Arc::new(ReplyLedger::default());
+        let (arrived, release) = ledger.pause_once(PausePoint::BeforeEndLine);
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let daemon = SharedSink::default();
+        let pump = spawn_pump(
+            format!("{}\n{}\n", tool_call(3), tool_call(4)),
+            daemon.clone(),
+            &host_out,
+            &ledger,
+        );
+        arrived
+            .recv_timeout(HELD_WITHIN)
+            .expect("the pump holds request 3");
+        let (taken, let_go) = ledger.pause_once(PausePoint::BeforeBeginLine);
+        drop(release);
+        taken
+            .recv_timeout(HELD_WITHIN)
+            .expect("the pump took request 4");
+        let (ending, at_return) = spawn_ending(&host_out, &ledger);
+        wait_until_closed(&ledger);
+        drop(let_go);
+        let at_return = at_return
+            .recv_timeout(HELD_WITHIN)
+            .expect("the ending returned");
+        assert_eq!(
+            at_return,
+            vec![daemon_lost_error(json!(3)), daemon_lost_error(json!(4))],
+            "what the host had when the ending returned"
+        );
+        ending.join().unwrap();
+        let result = pump.join().expect("the pump thread");
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        assert_eq!(host_lines(&host_out), at_return, "answered once each");
+        assert_eq!(daemon.ids(), vec![json!(3)]);
+        assert_eq!(ledger.slots(), vec![LineSlot::Open, LineSlot::Closed]);
+        assert!(!ledger.holding());
+    }
+
+    /// Requests already in the up pump's buffer when a forward fails stay
+    /// owed, so the ending answers them along with the failed one; a
+    /// notification among them gets nothing.
+    #[test]
+    fn requests_read_behind_a_failed_forward_are_answered_by_the_ending() {
+        let notification = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
+        let input = format!("{}\n{notification}\n{}\n", tool_call(7), tool_call(8));
+        let ledger = Arc::new(ReplyLedger::default());
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let result = pump_host_to_daemon(
+            std::io::Cursor::new(input.into_bytes()),
+            FailingWriter(std::io::ErrorKind::BrokenPipe),
+            &host_out,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Mutex::new(None)),
+            &ledger,
+        );
+        let error = result.expect_err("the forward failed");
+        assert!(daemon_write_failed(&error), "{error:#}");
+        assert!(!ledger.holding(), "the pump left the line it held");
+        answer_after_daemon_lost(&host_out, &ledger, &AtomicBool::new(false));
+        assert_eq!(
+            host_lines(&host_out),
+            vec![daemon_lost_error(json!(7)), daemon_lost_error(json!(8))]
+        );
+    }
+
+    /// A daemon end whose first write starts a lost daemon's ending on
+    /// another thread ([`spawn_ending`], its receiver sent on `ending`) and
+    /// fails once that ending closed the ledger.
+    struct ClosingDaemon {
+        ledger: Arc<ReplyLedger>,
+        host_out: Arc<Mutex<Vec<u8>>>,
+        ending: Option<std::sync::mpsc::Sender<std::sync::mpsc::Receiver<Vec<Value>>>>,
+    }
+
+    impl Write for ClosingDaemon {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            if let Some(ending) = self.ending.take() {
+                let (_, at_return) = spawn_ending(&self.host_out, &self.ledger);
+                wait_until_closed(&self.ledger);
+                let _ = ending.send(at_return);
+            }
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// A forward fails after the ending closed the ledger: the ending answers
+    /// the failed request, and the up pump answers the requests already in
+    /// its buffer before the ending returns.
+    #[test]
+    fn requests_read_behind_a_forward_that_failed_after_the_close_are_answered_by_the_host_pump() {
+        let notification = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
+        let input = format!("{}\n{notification}\n{}\n", tool_call(7), tool_call(8));
+        let ledger = Arc::new(ReplyLedger::default());
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (ending_tx, ending) = std::sync::mpsc::channel();
+        let daemon = ClosingDaemon {
+            ledger: Arc::clone(&ledger),
+            host_out: Arc::clone(&host_out),
+            ending: Some(ending_tx),
+        };
+        let result = pump_host_to_daemon(
+            std::io::Cursor::new(input.into_bytes()),
+            daemon,
+            &host_out,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Mutex::new(None)),
+            &ledger,
+        );
+        let error = result.expect_err("the forward failed");
+        assert!(daemon_write_failed(&error), "{error:#}");
+        let at_return = ending
+            .recv_timeout(HELD_WITHIN)
+            .expect("the forward started the ending")
+            .recv_timeout(HELD_WITHIN)
+            .expect("the ending returned");
+        assert_eq!(
+            at_return,
+            vec![daemon_lost_error(json!(7)), daemon_lost_error(json!(8))],
+            "what the host had when the ending returned"
+        );
+        assert_eq!(host_lines(&host_out), at_return, "answered once each");
+        assert!(!ledger.holding());
+    }
+
+    /// A host reader that counts the bytes it handed out.
+    struct CountedReader {
+        bytes: std::io::Cursor<Vec<u8>>,
+        taken: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Read for CountedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.bytes.read(buf)?;
+            self.taken.fetch_add(read, Ordering::SeqCst);
+            Ok(read)
+        }
+    }
+
+    /// Each complete line the session took from the host's pipe is answered
+    /// once the daemon is gone, also through Windows' stdin buffer: std
+    /// buffers stdin there in 12 KiB (`STDIN_BUF_SIZE`), and `main.rs` wraps
+    /// it in an 8 KiB `BufReader`. One write of about 20 KB, more than either.
+    #[test]
+    fn every_complete_line_taken_through_a_windows_sized_stdin_buffer_is_answered() {
+        let mut input = String::new();
+        let mut id = 0;
+        while input.len() < 20_000 {
+            id += 1;
+            input.push_str(&format!("{}\n", tool_call(id)));
+        }
+        let bytes = input.into_bytes();
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pipe = CountedReader {
+            bytes: std::io::Cursor::new(bytes.clone()),
+            taken: Arc::clone(&taken),
+        };
+        let host_in = BufReader::new(BufReader::with_capacity(12 * 1024, pipe));
+        let ledger = Arc::new(ReplyLedger::default());
+        // The daemon went before the pump read anything.
+        assert!(ledger.close_for_daemon_loss().is_empty());
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let daemon = SharedSink::default();
+        let result = pump_host_to_daemon(
+            host_in,
+            daemon.clone(),
+            &host_out,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Mutex::new(None)),
+            &ledger,
+        );
+        assert!(
+            result.as_ref().is_err_and(answered_for_lost_daemon),
+            "{result:?}"
+        );
+        let taken_ids: Vec<Value> = bytes[..taken.load(Ordering::SeqCst)]
+            .split_inclusive(|&byte| byte == b'\n')
+            .filter(|line| line.ends_with(b"\n"))
+            .map(|line| serde_json::from_slice::<Value>(line).unwrap()["id"].clone())
+            .collect();
+        let answered: Vec<Value> = host_lines(&host_out)
+            .into_iter()
+            .map(|line| line["id"].clone())
+            .collect();
+        assert!(taken_ids.len() > 1, "took {} lines", taken_ids.len());
+        assert_eq!(
+            answered,
+            taken_ids,
+            "answered {} of the {} complete lines taken from the pipe",
+            answered.len(),
+            taken_ids.len()
+        );
+        assert!(daemon.ids().is_empty(), "forwarded: {:?}", daemon.ids());
     }
 
     /// The host side finishing first makes a later daemon EOF the normal
