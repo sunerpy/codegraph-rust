@@ -5,8 +5,10 @@
 # before it reaches a URL, both failing ends in a hint to set
 # CODEGRAPH_VERSION (not curl's raw 403), and a pinned version asks nothing.
 # Every case runs with curl, GNU wget and busybox wget (Alpine's only
-# download tool, which has no --max-redirect). All three are local stand-ins
-# answering from files: no request leaves the machine.
+# download tool, which has no --max-redirect), and the releases/latest request
+# gives up after 15 s with each. All three are local stand-ins answering from
+# files, logging the time limit each request was given: no request leaves the
+# machine.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 installer="$root/scripts/install.sh"
@@ -64,15 +66,17 @@ esac
 SH
 
 # curl: -I is a HEAD, -L follows, -f turns >= 400 into exit 22 (with -S
-# printing curl's own error), -o writes the body, -w prints after the transfer.
+# printing curl's own error), -o writes the body, -w prints after the transfer,
+# and --max-time (-m) is logged with the request as timeout=<seconds>.
 cat >"$work/curl" <<'SH'
 #!/bin/sh
-head=0 follow=0 failing=0 out= fmt= url=
+head=0 follow=0 failing=0 out= fmt= url= timeout=
 while [ "$#" -gt 0 ]; do
   case $1 in
   -o) out=$2; shift 2 ;;
   -w) fmt=$2; shift 2 ;;
-  -m | --max-time | --connect-timeout | -A | --user-agent | -H | --header) shift 2 ;;
+  -m | --max-time) timeout=$2; shift 2 ;;
+  --connect-timeout | -A | --user-agent | -H | --header) shift 2 ;;
   --*) shift ;;
   -*)
     case $1 in *I*) head=1 ;; esac
@@ -83,7 +87,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 method=GET; [ "$head" -eq 1 ] && method=HEAD
-echo "curl $method $url" >>"$CG_LOG"
+echo "curl $method $url${timeout:+ timeout=$timeout}" >>"$CG_LOG"
 req=$url
 . "$CG_ANSWER"
 effective=$url redirect=
@@ -121,7 +125,8 @@ SH
 # wget: --help lists --max-redirect, --spider is a HEAD, -S prints the
 # response headers to stderr, a redirect is followed unless --max-redirect=0,
 # a 5xx is tried again (as a GET, as GNU wget's spider does) unless
-# --tries=1, -O writes the body. A failed request prints its error to stderr
+# --tries=1, -O writes the body, -T or --timeout is logged with the request as
+# timeout=<seconds>. A failed request prints its error to stderr
 # even with -q, so the harness cannot miss a leaked one. Run as busybox
 # (CG_WGET_AS=busybox, by the busybox stand-in below) it logs as busybox, and
 # its --spider sends a GET, prints no "[following]" line and never retries,
@@ -129,7 +134,7 @@ SH
 cat >"$work/wget" <<'SH'
 #!/bin/sh
 as=${CG_WGET_AS:-wget}
-spider=0 show=0 maxred=20 tries=20 out= url=
+spider=0 show=0 maxred=20 tries=20 out= url= timeout=
 while [ "$#" -gt 0 ]; do
   case $1 in
   --help)
@@ -141,13 +146,15 @@ while [ "$#" -gt 0 ]; do
   --spider) spider=1; shift ;;
   --max-redirect=*) maxred=${1#*=}; shift ;;
   --tries=*) tries=${1#*=}; shift ;;
-  -T | -U | --user-agent | --header) shift 2 ;;
+  --timeout=*) timeout=${1#*=}; shift ;;
+  -T | --timeout) timeout=$2; shift 2 ;;
+  -U | --user-agent | --header) shift 2 ;;
   -*) shift ;;
   *) url=$1; shift ;;
   esac
 done
 method=GET; [ "$spider" -eq 1 ] && [ "$as" = wget ] && method=HEAD
-echo "$as $method $url" >>"$CG_LOG"
+echo "$as $method $url${timeout:+ timeout=$timeout}" >>"$CG_LOG"
 req=$url
 . "$CG_ANSWER"
 if [ "$show" -eq 1 ]; then
@@ -246,10 +253,17 @@ refused() {
   ! grep -Eqi -- '403|forbidden|rate limit' "$err" || problem "raw API error on stderr"
 }
 asked_first() { # the first request is to releases/latest, and the only one there
-  local method=HEAD
+  local method=HEAD first
   [ "$tool" != busybox ] || method=GET # busybox's --spider sends a GET
-  [ "$(head -n 1 "$log")" = "$tool $method $latest_url" ] || problem "first request is not a $method of releases/latest"
+  first=$(head -n 1 "$log")
+  [ "${first% timeout=*}" = "$tool $method $latest_url" ] || problem "first request is not a $method of releases/latest"
   [ "$(grep -Fc -- " $latest_url" "$log")" -le 1 ] || problem "releases/latest asked more than once"
+}
+gives_up_in_15s() { # ...and gives up after 15 s
+  case $(head -n 1 "$log") in
+  *" $latest_url timeout=15") ;;
+  *) problem "releases/latest asked without a 15 s limit" ;;
+  esac
 }
 asked_api() { grep -Fqx -- "$tool GET $api_url" "$log" || problem "API not asked"; }
 not_asked_api() { ! grep -Fq -- "$api_url" "$log" || problem "API asked"; }
@@ -289,37 +303,37 @@ verdict() {
 for tool in curl wget busybox; do
   # The API is rate-limited; the redirect alone names the release.
   run redirect_with_api_refusing "$tool" redirect "v$version" limited -
-  installed; asked_first; not_followed; not_asked_api; downloads "v$version"; verdict
+  installed; asked_first; gives_up_in_15s; not_followed; not_asked_api; downloads "v$version"; verdict
   # The redirect has no Location: the API answers.
   run no_location_falls_back_to_api "$tool" nolocation - ok "v$version"
-  installed; asked_first; asked_api; downloads "v$version"; verdict
+  installed; asked_first; gives_up_in_15s; asked_api; downloads "v$version"; verdict
   # The redirect request fails with a 500: the API answers.
   run redirect_error_falls_back_to_api "$tool" error - ok "v$version"
-  installed; asked_first; asked_api; downloads "v$version"; verdict
+  installed; asked_first; gives_up_in_15s; asked_api; downloads "v$version"; verdict
   # Neither answers: a hint to pin the version, not the API's 403.
   run neither_answers "$tool" error - limited -
-  refused; asked_first; asked_api; downloads none; verdict
+  refused; asked_first; gives_up_in_15s; asked_api; downloads none; verdict
   # A pinned version asks neither and installs that tag.
   run pinned_asks_nothing "$tool" error - limited - "v$version"
   installed; no_resolution; downloads "v$version"; verdict
   # A tag that is not a release version never reaches a URL.
   run malformed_tags_are_refused "$tool" redirect 'v1;rm' ok 'v1;rm'
-  refused; asked_first; asked_api; downloads none; verdict
+  refused; asked_first; gives_up_in_15s; asked_api; downloads none; verdict
   # Nor is a tag that is a release version only past its start, or only up
   # to its suffix: from the API it stops the install with the hint...
   run api_tag_with_a_path_before_it_is_refused "$tool" error - ok '../v9.9.9'
-  refused; asked_first; asked_api; downloads none; verdict
+  refused; asked_first; gives_up_in_15s; asked_api; downloads none; verdict
   run api_tag_with_a_path_in_its_suffix_is_refused "$tool" error - ok 'v9.9.9-a/../b'
-  refused; asked_first; asked_api; downloads none; verdict
+  refused; asked_first; gives_up_in_15s; asked_api; downloads none; verdict
   # ...and from the redirect, whose tag stops at / ? # or a space, it counts
   # as no answer.
   run redirect_tag_with_a_bad_start_falls_back_to_api "$tool" redirect 'x;v9.9.9' limited -
-  refused; asked_first; asked_api; downloads none; verdict
+  refused; asked_first; gives_up_in_15s; asked_api; downloads none; verdict
   run redirect_tag_with_a_bad_suffix_falls_back_to_api "$tool" redirect 'v9.9.9+a;b' limited -
-  refused; asked_first; asked_api; downloads none; verdict
+  refused; asked_first; gives_up_in_15s; asked_api; downloads none; verdict
   # A malformed tag from the redirect is not used; the API's valid one is.
   run malformed_redirect_tag_falls_back_to_api "$tool" redirect 'v9.9.9%2F..' ok "v$version"
-  installed; asked_first; asked_api; downloads "v$version"; verdict
+  installed; asked_first; gives_up_in_15s; asked_api; downloads "v$version"; verdict
 done
 
 echo "latest-release harness: $pass passed, $fail failed"

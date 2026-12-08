@@ -3,7 +3,8 @@
 read with one HEAD that does not follow it, and only then asks the GitHub API,
 which answers 403 after 60 unauthenticated requests an hour per IP. A tag is
 checked before it reaches a URL, both failing ends in a hint to set
-CODEGRAPH_VERSION (not the raw 403), and a pinned version asks nothing.
+CODEGRAPH_VERSION (not the raw 403), and a pinned version asks nothing. A
+releases/latest that never answers is given up after 15 s for the API.
 
 Each case runs the resolver exactly as install.ps1 ships it (the block between
 its Resolve-CodeGraphVersion markers) in a child of this same PowerShell
@@ -61,8 +62,12 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ('cg-ps1-latest-' + [Guid]::NewGuid
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 
 # One HTTP/1.1 exchange on an accepted connection, answered from the case's
-# mode and closed. Records "<METHOD> <path>".
-function Send-Answer($Client, $Hits, $Case) {
+# mode and closed. Records "<METHOD> <path>". In a 'stall' case releases/latest
+# is read and never answered: its connection stays open in $Exchange.Held, and
+# the exchange records when it stalled and when the next request came.
+function Send-Answer($Client, $Exchange, $Case) {
+    $Hits = $Exchange.Hits
+    $held = $false
     try {
         $Client.ReceiveTimeout = 5000
         $stream = $Client.GetStream()
@@ -77,6 +82,13 @@ function Send-Answer($Client, $Hits, $Case) {
         $method = $parts[0]
         $path = $parts[1]
         $Hits.Add("$method $path")
+        if ($null -ne $Exchange.StalledAt -and $null -eq $Exchange.NextAt) { $Exchange.NextAt = [DateTime]::UtcNow }
+        if ($Case.Web -eq 'stall' -and $path -eq "/$repo/releases/latest") {
+            $Exchange.StalledAt = [DateTime]::UtcNow
+            $Exchange.Held.Add($Client)
+            $held = $true
+            return
+        }
         $status = '404 Not Found'
         $headers = ''
         $body = ''
@@ -109,16 +121,22 @@ function Send-Answer($Client, $Hits, $Case) {
     } catch {
         $Hits.Add("stand-in error: $($_.Exception.Message)")
     } finally {
-        $Client.Close()
+        if (-not $held) { $Client.Close() }
     }
 }
 
 function Format-Literal([string]$Value) { "'" + $Value.Replace("'", "''") + "'" }
 
 # Runs the shipped resolver in a child PowerShell and serves its requests
-# until it exits. Returns the exit code, stdout, stderr and the requests.
+# until it exits. Returns the exit code, stdout, stderr, the requests and, in a
+# 'stall' case, the seconds from the stalled request to the next one.
 function Invoke-Resolver($Case) {
-    $hits = New-Object System.Collections.Generic.List[string]
+    $exchange = @{
+        Hits = (New-Object System.Collections.Generic.List[string])
+        Held = (New-Object System.Collections.Generic.List[object])
+        StalledAt = $null
+        NextAt = $null
+    }
     $file = Join-Path $work ($Case.Name + '.ps1')
     $lines = @(
         "`$ErrorActionPreference = 'Stop'",
@@ -143,23 +161,29 @@ function Invoke-Resolver($Case) {
     $deadline = [DateTime]::UtcNow.AddSeconds(90)
     while (-not $process.HasExited) {
         if ($listener.Pending()) {
-            Send-Answer $listener.AcceptTcpClient() $hits $Case
+            Send-Answer $listener.AcceptTcpClient() $exchange $Case
         } elseif ([DateTime]::UtcNow -gt $deadline) {
             $process.Kill()
             $process.WaitForExit()
-            $hits.Add('timed out after 90 s')
+            $exchange.Hits.Add('timed out after 90 s')
             break
         } else {
             Start-Sleep -Milliseconds 10
         }
     }
     $process.WaitForExit()
-    while ($listener.Pending()) { Send-Answer $listener.AcceptTcpClient() $hits $Case }
+    while ($listener.Pending()) { Send-Answer $listener.AcceptTcpClient() $exchange $Case }
+    foreach ($client in $exchange.Held) { $client.Close() }
+    $waited = $null
+    if ($null -ne $exchange.StalledAt -and $null -ne $exchange.NextAt) {
+        $waited = ($exchange.NextAt - $exchange.StalledAt).TotalSeconds
+    }
     New-Object PSObject -Property @{
         Code = $process.ExitCode
         Out = $stdout.Result.Trim()
         Err = $stderr.Result
-        Hits = @($hits)
+        Hits = @($exchange.Hits)
+        Waited = $waited
     }
 }
 
@@ -189,7 +213,10 @@ $cases = @(
     # Nor is an API tag that ends in a newline (JSON "\n").
     @{ Name = 'api_tag_ending_in_a_newline_is_refused'; Pinned = ''; Web = 'error'; WebTag = ''; Api = 'ok'; ApiTag = 'v9.9.8\n'; Want = $null; Hits = @($latest, $api) },
     # A malformed tag from the redirect is not used; the API's valid one is.
-    @{ Name = 'malformed_redirect_tag_falls_back_to_api'; Pinned = ''; Web = 'redirect'; WebTag = 'v9.9.9%2F..'; Api = 'ok'; ApiTag = 'v9.9.8'; Want = '9.9.8'; Hits = @($latest, $api) }
+    @{ Name = 'malformed_redirect_tag_falls_back_to_api'; Pinned = ''; Web = 'redirect'; WebTag = 'v9.9.9%2F..'; Api = 'ok'; ApiTag = 'v9.9.8'; Want = '9.9.8'; Hits = @($latest, $api) },
+    # releases/latest never answers: the resolver gives up after 15 s and the
+    # API answers.
+    @{ Name = 'stalled_redirect_gives_up_after_15_s'; Pinned = ''; Web = 'stall'; WebTag = ''; Api = 'ok'; ApiTag = 'v9.9.8'; Want = '9.9.8'; Hits = @($latest, $api) }
 )
 
 try {
@@ -212,6 +239,16 @@ try {
         }
         if (($result.Hits -join "`n") -cne ($case.Hits -join "`n")) {
             $problems += "requests [$($result.Hits -join ', ')], want [$($case.Hits -join ', ')]"
+        }
+        # The 15 s count from GetResponse; the stand-in's clock starts when it has
+        # read the request and stops when the API request arrives, so 10 to 25 s
+        # leaves room for a slow start on either side.
+        if ($case.Web -eq 'stall') {
+            if ($null -eq $result.Waited) {
+                $problems += 'did not give up on the stalled releases/latest'
+            } elseif ($result.Waited -lt 10 -or $result.Waited -ge 25) {
+                $problems += ('gave up on the stalled releases/latest after {0:N1} s, want 15' -f $result.Waited)
+            }
         }
         Report $name $problems $result
     }
