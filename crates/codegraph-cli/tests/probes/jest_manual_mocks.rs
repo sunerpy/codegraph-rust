@@ -433,3 +433,112 @@ fn two_fresh_indexes_of_a_tree_with_mocks_agree() {
     let second = project(FILES).index();
     assert_eq!(first.graph().report(), second.graph().report());
 }
+
+/// A React Native app whose native module sends two events production code
+/// listens for by a handler's name: `onReadyMock`, which only a mock
+/// declares, and `onSaved`, which a mock re-declares beside the module's
+/// own. `__mocks__/` sorts before `handlers.ts`, so a pick by order alone
+/// would take the mock.
+const RN_FILES: &[(&str, &str)] = &[
+    (
+        "package.json",
+        r#"{"name":"rn-app","dependencies":{"react-native":"^0.74.0"}}"#,
+    ),
+    (
+        "ios/Native.swift",
+        "class Native: RCTEventEmitter {
+  func ready() {
+    sendEvent(withName: \"evReady\", body: nil)
+  }
+  func saved() {
+    sendEvent(withName: \"evSaved\", body: nil)
+  }
+}
+",
+    ),
+    (
+        "src/__mocks__/handlers.ts",
+        "export function onReadyMock(e: unknown) { return e; }\nexport function onSaved(e: unknown) { return e; }\n",
+    ),
+    (
+        "src/handlers.ts",
+        "export function onSaved(e: unknown) { return e; }\n",
+    ),
+    (
+        "src/listen.ts",
+        "export function named(emitter: any) {
+  emitter.on('evReady', onReadyMock);
+  emitter.on('evSaved', onSaved);
+}
+",
+    ),
+];
+
+/// `source -> target@file (event)` of every `rn-event-channel` edge, sorted.
+fn rn_event_channel(graph: &Graph) -> Vec<String> {
+    let mut rows: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.metadata
+                .get("synthesizedBy")
+                .and_then(|by| by.as_str())
+                == Some("rn-event-channel")
+        })
+        .filter_map(|edge| {
+            let source = graph.node(&edge.source)?;
+            let target = graph.node(&edge.target)?;
+            let event = edge
+                .metadata
+                .get("event")
+                .and_then(|event| event.as_str())?;
+            Some(format!(
+                "{} -> {}@{} ({event})",
+                source.qualified_name, target.name, target.file_path
+            ))
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// The React Native event channel reads a handler name production code
+/// registers as if no mock were indexed (KEEP-RUST, KNOWN_DIFFS "Jest and
+/// Vitest manual mocks"): a name only a mock declares falls back to the
+/// enclosing function, as a name no callable has does, and a name a mock
+/// re-declares means the module's own handler. Upstream's channel names the
+/// mock and its merge drops the edge.
+#[test]
+fn the_react_native_event_channel_reads_a_production_handler_name_as_if_no_mock_were_indexed() {
+    let with_mocks = project(RN_FILES).index();
+    let graph = with_mocks.graph();
+    assert_eq!(
+        rn_event_channel(graph),
+        [
+            "Native::ready -> named@src/listen.ts (evReady)",
+            "Native::saved -> onSaved@src/handlers.ts (evSaved)",
+        ],
+        "{}",
+        graph.report()
+    );
+    let mockless: Vec<(&str, &str)> = RN_FILES
+        .iter()
+        .copied()
+        .filter(|(path, _)| !path.contains("/__mocks__/"))
+        .collect();
+    let without_mocks = project(&mockless).index();
+    assert_eq!(
+        rn_event_channel(graph),
+        rn_event_channel(without_mocks.graph()),
+        "{}",
+        without_mocks.graph().report()
+    );
+    for (file, _) in &mockless {
+        assert_eq!(
+            edges_with_metadata_from(graph, file),
+            edges_with_metadata_from(without_mocks.graph(), file),
+            "{file}\n{}",
+            graph.report()
+        );
+    }
+}
