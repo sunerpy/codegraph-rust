@@ -17,7 +17,9 @@ use crate::{
 /// recovery ([`Store::recover_stale_current_sidecars`]): the one attempted
 /// before the strict daemon-startup read gate, `index` and `sync`, and the one
 /// a running daemon attempts when the read gate refuses a read of its own
-/// project for a sidecar.
+/// project for a sidecar. The running daemon's recovery
+/// ([`Store::recover_sidecars_for_refused_read`]) also stops waiting for
+/// SQLite's locks when the same budget ends.
 ///
 /// Deliberately much shorter than a rebuild's lease timeout: this acquisition
 /// is a best-effort repair on a latency-critical path (a daemon starting, or a
@@ -27,6 +29,20 @@ use crate::{
 /// must proceed to its unchanged verdict immediately instead of stalling behind
 /// a long-lived MCP reader's shared lease.
 pub const STALE_SIDECAR_RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a write-capable connection waits for SQLite's locks while it is
+/// configured, before anything is written.
+#[derive(Debug, Clone, Copy)]
+enum LockWait {
+    /// SQLite's ordinary wait ([`configure_connection`]).
+    Ordinary,
+    /// Until this instant at most, none once it has passed. Only a
+    /// stale-sidecar recovery for a refused read waits so: a lock still held
+    /// then is another connection's, one that has the database open, and the
+    /// recovery reports [`StoreError::DatabaseInUse`] rather than a
+    /// configuration failure.
+    Until(Instant),
+}
 
 /// Why a `Current` state slot could not be corroborated against the SQLite
 /// extraction stamp.
@@ -560,6 +576,7 @@ impl Store {
             true,
             true,
             false,
+            LockWait::Ordinary,
             || {},
         )
     }
@@ -582,6 +599,7 @@ impl Store {
             false,
             false,
             true,
+            LockWait::Ordinary,
             || {},
         )
     }
@@ -599,10 +617,12 @@ impl Store {
             false,
             false,
             false,
+            LockWait::Ordinary,
             before_write_open,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_for_write_with_options(
         paths: &IndexPaths,
         lease: IndexLease,
@@ -610,6 +630,7 @@ impl Store {
         allow_current_tombstone: bool,
         allow_missing_database_artifacts: bool,
         allow_current_live_sidecar: bool,
+        lock_wait: LockWait,
         before_write_open: impl FnOnce(),
     ) -> Result<StoreWriteOpen> {
         lease.validate_exclusive(paths)?;
@@ -691,9 +712,30 @@ impl Store {
                             path: db_path.clone(),
                             source,
                         })?;
-                configure_connection(&conn).map_err(|source| StoreError::Configure {
-                    path: db_path.clone(),
-                    source,
+                let configured = match lock_wait {
+                    LockWait::Ordinary => configure_connection(&conn),
+                    LockWait::Until(deadline) => configure_connection_waiting(
+                        &conn,
+                        deadline.saturating_duration_since(Instant::now()),
+                    ),
+                };
+                configured.map_err(|source| match lock_wait {
+                    // The lock another connection holds outlasted the wait:
+                    // that connection has the database open. Nothing was
+                    // written, and this connection closes as it returns.
+                    LockWait::Until(_)
+                        if purpose == StoreWritePurpose::StaleSidecarRecovery
+                            && is_lock_contention(&source) =>
+                    {
+                        StoreError::DatabaseInUse {
+                            path: db_path.clone(),
+                            reason: source.to_string(),
+                        }
+                    }
+                    _ => StoreError::Configure {
+                        path: db_path.clone(),
+                        source,
+                    },
                 })?;
                 // Before anything is written: a recovery folds a log only on a
                 // connection proven the only one with the database open. While
@@ -886,10 +928,11 @@ impl Store {
     /// path. Safety rests on that lease and that proof alone. A caller that is
     /// not the project's live daemon should still rule out a live previous
     /// RENDEZVOUS owner first, which spares a live daemon the attempt. The
-    /// live daemon itself calls this only for its own project, when the read
-    /// gate refused one of its reads for a sidecar, so it also folds the log
-    /// that a connection which is no longer open, such as a read-only one that
-    /// closed last, left behind.
+    /// live daemon itself recovers only its own project, through
+    /// [`Self::recover_sidecars_for_refused_read`], when the read gate refused
+    /// one of its reads for a sidecar, so it also folds the log that a
+    /// connection which is no longer open, such as a read-only one that closed
+    /// last, left behind.
     ///
     /// Reports `Ok(false)` — changing nothing — when there is nothing to
     /// recover (no sidecar), when the namespace is not a tombstone-free
@@ -907,15 +950,47 @@ impl Store {
         deadline: Instant,
         cancelled: impl FnMut() -> bool,
     ) -> Result<bool> {
-        Self::recover_stale_current_sidecars_with(paths, deadline, cancelled, || {})
+        Self::recover_stale_current_sidecars_with(
+            paths,
+            deadline,
+            cancelled,
+            LockWait::Ordinary,
+            || {},
+        )
     }
 
-    /// [`Self::recover_stale_current_sidecars`], calling `after_close` once
-    /// the recovering connection has closed, before the sidecars are looked at.
+    /// The stale-sidecar recovery a running daemon makes for its own project
+    /// when the read gate refused one of its reads for a `-wal`/`-shm`
+    /// sidecar: [`Self::recover_stale_current_sidecars`], except that
+    /// `deadline` also ends every wait for SQLite's locks, from before the
+    /// recovering connection's first pragma that touches the database. A lock
+    /// another connection, in any process, still holds then means that
+    /// connection has the database open: this reports `Ok(false)`, the
+    /// connection closed and nothing changed, where the startup recovery
+    /// reports a configuration failure after SQLite's ordinary five-second
+    /// wait.
+    pub fn recover_sidecars_for_refused_read(
+        paths: &IndexPaths,
+        deadline: Instant,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<bool> {
+        Self::recover_stale_current_sidecars_with(
+            paths,
+            deadline,
+            cancelled,
+            LockWait::Until(deadline),
+            || {},
+        )
+    }
+
+    /// [`Self::recover_stale_current_sidecars`], its connection waiting
+    /// `lock_wait` for SQLite's locks, calling `after_close` once the
+    /// recovering connection has closed, before the sidecars are looked at.
     fn recover_stale_current_sidecars_with(
         paths: &IndexPaths,
         deadline: Instant,
         cancelled: impl FnMut() -> bool,
+        lock_wait: LockWait,
         after_close: impl FnOnce(),
     ) -> Result<bool> {
         if Self::extraction_status(paths) != ExtractionStatus::Current {
@@ -934,10 +1009,15 @@ impl Store {
             }
             Err(error) => return Err(StoreError::Lease(error)),
         };
-        let store = match Self::open_for_write(
+        let store = match Self::open_for_write_with_options(
             paths,
             lease.clone(),
             StoreWritePurpose::StaleSidecarRecovery,
+            false,
+            false,
+            false,
+            lock_wait,
+            || {},
         ) {
             Ok(StoreWriteOpen::Current(store)) => store,
             // A replaced database is no Current one to recover. The gate that
@@ -1789,6 +1869,14 @@ fn prove_sole_connection(conn: &Connection) -> std::result::Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Whether `error` is SQLite giving up on a lock another connection holds.
+fn is_lock_contention(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 /// Append SQLite's sidecar suffix to the native database pathname without a
 /// Unicode rendering round-trip, so both Unix byte paths and Windows wide paths
 /// stay lossless.
@@ -1868,9 +1956,17 @@ fn artifact_exists(path: &Path) -> Result<bool> {
 }
 
 fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
+    configure_connection_waiting(conn, std::time::Duration::from_millis(5_000))
+}
+
+/// [`configure_connection`], waiting at most `lock_wait` for SQLite's locks.
+fn configure_connection_waiting(
+    conn: &Connection,
+    lock_wait: std::time::Duration,
+) -> rusqlite::Result<()> {
     // Order mirrors the upstream configureConnection exactly. busy_timeout must be
     // first so later file-touching pragmas wait instead of immediately failing.
-    conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+    conn.busy_timeout(lock_wait)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(
@@ -2523,6 +2619,7 @@ mod tests {
             &project.paths,
             deadline,
             || false,
+            LockWait::Ordinary,
             || {
                 gone_at_close = Some(!shm.exists());
                 std::fs::write(&shm, b"a connection opened since").unwrap();

@@ -895,16 +895,20 @@ fn folds_own_sidecars(
 /// owns `own_index`.
 ///
 /// When the read gate refuses the daemon's own project for a `-wal`/`-shm`
-/// sidecar ([`folds_own_sidecars`]), the stale-sidecar recovery runs once,
-/// bounded by [`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`]. It folds the
-/// log back only under the exclusive index lease, which no other request,
-/// sync or writer of the project holds meanwhile, and on a connection that
-/// proves no other SQLite connection in any process has the database open;
-/// SQLite removes the sidecars itself as that connection closes. The CLI's
-/// live-owner check is skipped: the running daemon is that owner. When the
-/// recovery folded them, the project is opened again and the unchanged read
-/// gate decides once more; otherwise the first refusal is the answer, word
-/// for word. One recovery and one reopen per request at most.
+/// sidecar ([`folds_own_sidecars`]), the stale-sidecar recovery runs once
+/// (`codegraph_store::Store::recover_sidecars_for_refused_read`). Its waits,
+/// for the exclusive index lease and for SQLite's locks, end
+/// [`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`] after it starts; the
+/// work it does once it holds them, reading the database again and folding
+/// the log, is not bounded by that. It folds the log back only under the
+/// exclusive index lease, which no other request, sync or writer of the
+/// project holds meanwhile, and on a connection that proves no other SQLite
+/// connection in any process has the database open; SQLite removes the
+/// sidecars itself as that connection closes. The CLI's live-owner check is
+/// skipped: the running daemon is that owner. When the recovery folded them,
+/// the project is opened again and the unchanged read gate decides once
+/// more; otherwise the first refusal is the answer, word for word. One
+/// recovery and one reopen per request at most.
 fn open_engine(project_path: &Path, own_index: Option<&Path>) -> anyhow::Result<CodeGraphEngine> {
     let refusal = match CodeGraphEngine::open(project_path) {
         Ok(engine) => return Ok(engine),
@@ -916,7 +920,7 @@ fn open_engine(project_path: &Path, own_index: Option<&Path>) -> anyhow::Result<
     let Ok(paths) = CodeGraphEngine::index_paths(project_path) else {
         return Err(refusal);
     };
-    match codegraph_store::Store::recover_stale_current_sidecars(
+    match codegraph_store::Store::recover_sidecars_for_refused_read(
         &paths,
         std::time::Instant::now() + codegraph_store::STALE_SIDECAR_RECOVERY_WAIT,
         || false,
