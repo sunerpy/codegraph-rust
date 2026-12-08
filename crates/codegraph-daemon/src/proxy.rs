@@ -834,6 +834,28 @@ mod tests {
         );
     }
 
+    /// The host pid a Windows session announces is 0 (`current_ppid` has no
+    /// parent pid to report there), and it names no host. The watchdog must
+    /// leave the pumps running past its first supervision checks rather than
+    /// take pid 0 for a host that exited and drop the next request.
+    #[test]
+    fn a_watchdog_given_host_pid_zero_leaves_the_pumps_running() {
+        let wake = Arc::new(Shutdown::new());
+        let flag = Arc::new(AtomicBool::new(false));
+        let watchdog = spawn_ppid_watchdog(Some(0), Arc::clone(&wake), Arc::clone(&flag));
+        // Three poll intervals. The defect fires on the first check, so a
+        // longer wait only makes a failure more certain; a wait too short to
+        // reach a check could only pass falsely.
+        thread::sleep(PPID_POLL_INTERVAL * 3);
+        let tripped = flag.load(Ordering::SeqCst);
+        wake.signal();
+        drop(watchdog);
+        assert!(
+            !tripped,
+            "the watchdog took host pid 0 for a host that exited and stopped the pumps"
+        );
+    }
+
     #[test]
     fn only_an_older_plain_release_is_classified_for_replacement() {
         // The hello of a daemon of v0.56.2 or earlier, which names no project.

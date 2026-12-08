@@ -240,6 +240,20 @@ mod tests {
     }
 
     #[test]
+    fn a_host_pid_of_zero_names_no_host() {
+        // Windows reports a parent pid of 0 (`current_ppid`) and no process has
+        // pid 0, so a host pid of 0 says nothing about any host: it must never
+        // read as a host that exited.
+        let state = SupervisionState {
+            original_ppid: 0,
+            current_ppid: 0,
+            host_pid: Some(0),
+            session_leader: false,
+        };
+        assert_eq!(supervision_lost_reason(&state, |_| false), None);
+    }
+
+    #[test]
     fn supervision_returns_none_when_supervisor_intact() {
         let state = SupervisionState {
             original_ppid: 10,
