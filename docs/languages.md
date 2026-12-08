@@ -57,6 +57,16 @@ its own (`export {…}`, `export =`, `export default x`) exports only what that 
 namespace nested in an ambient body is ambient too, and `declare namespace X` stays the
 file's.
 
+A Jest or Vitest manual mock, a file under a `__mocks__/` directory (in any case), stands
+in for its module only while a test runs. Code that is no test resolves as if no mock were
+indexed: a name a mock re-declares means the module's own declaration, and a name only a
+mock declares means nothing, for a call, an import's name, a type reference, a
+construction, an `extends`, a JSX or Vue template tag and an event-bus handler alike, and
+no synthesized edge leads from such code into a mock. Test code, a mock included, still
+reaches it, and so does an import that names the mock's own path (a setup file's
+`import x from './__mocks__/uuid'`). Jest's `moduleNameMapper` and `automock` are not
+read: they act only while Jest runs.
+
 In Python, a call written as a bare name (`get(1)`) never means a method, as Python has no
 implicit `self`. It takes another file's function or class only when its own file neither
 imports the name from a module outside the project (`from django.shortcuts import render`)

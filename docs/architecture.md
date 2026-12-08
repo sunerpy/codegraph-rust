@@ -336,6 +336,20 @@ Store()` there) reaches the method of the class that file imports or
 3. detected `FrameworkResolver` implementations; and
 4. bounded follow-up passes for relationships that require graph conformance.
 
+A reference from code that is no test (`is_test_path`), in a project that
+indexes Jest or Vitest manual mocks (files under a `__mocks__/` directory),
+resolves on a mockless view: a twin of the snapshot or store context, built
+the first time such a reference asks, whose lookups by name, lower name,
+qualified name and kind, and the method and callable lookups over them,
+answer as if no mock were indexed, in the whole graph's order. The twin
+keeps run caches of its own, so every table derived from those lookups is
+the view's; lookups by file, id, file list and basename, and the
+conformance pass, read the whole graph. Test code, a mock included,
+resolves on the whole graph. A mock that comes or goes needs no sync lane:
+the nodes it adds or removes touch the names it declares, which re-opens
+the references to them as any declaration does, and they resolve again on
+the view.
+
 Exact-name matching scores its pick by the evidence that decided it. The one
 candidate its scope filters leave scores 0.9, or 0.5 in another language
 family (a `.tsx` call to a `.ts` helper stays in one, as does Kotlin calling
@@ -567,7 +581,10 @@ each interface its method set covers, embeddings and the methods of embedded
 standard-library types included, at the interface's parameter and result
 counts (`go-implements`). It runs its passes in
 upstream's registry order, merges their edges (the first pass to pair a source
-and a target keeps the pair), and replaces the synthesized edges in one
+and a target keeps the pair; an edge from a node of code that is no test into
+a node a manual mock declares is dropped, whichever pass drew it, as the Vue
+template pass and the emitter's handler lookup leave a mock out for such
+code), and replaces the synthesized edges in one
 transaction, an edge whose identity a base edge holds being ignored while its
 pair stays taken. It writes only the difference: an edge it makes again
 unchanged keeps its row and id, the stored ones it no longer makes, or makes

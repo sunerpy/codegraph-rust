@@ -101,10 +101,7 @@ colby behaviors are intentionally NOT ported in v1:
   that starts there, never matches; and an Expo helper is the one function
   of its name in the navigation's file, else the project's, colby's step
   between them reading an import mapping's `resolvedPath`, which nothing
-  sets. The ported passes and the merge keep `b635dd46`'s view of Jest/Vitest
-  manual mocks: #2790's skip of a `__mocks__/` handler for production code
-  is a PORT row of the 2026-10-22 audit, left with the rest of that row to
-  the next round. The C++ override pass is `b635dd46`'s too: #2609's skip of
+  sets. The C++ override pass is `b635dd46`'s: #2609's skip of
   a member template's explicit specialization, which shares the template's
   name, is a PORT row of the same audit, left with its extraction half. An
   ArkTS interface's method signature is no node here (the ArkTS spec's
@@ -1187,6 +1184,25 @@ to match.
   `synthesis_inputs` table is never written, so #2565's and #2688's filter
   of its rows has nothing to filter (`synthesis/mod.rs`,
   `codegraph-watch/src/sync.rs`).
+- **Jest and Vitest manual mocks (#2790).** Code that is no test resolves as
+  if no `__mocks__/` file were indexed, and the Vue template pass, the
+  emitter's handler lookup and the merge leave a mock out for it, as colby's
+  `e69546e4` does. colby's `jsxChild` filters mocks in a lookup of its own;
+  the JSX pass here draws `jsx-render` only along a `references` edge
+  resolution drew, which the mockless view already decided, so it has no
+  rule of its own. The React Native event channel shares the emitter's
+  handler lookup here (`named_handler`), so a handler name only a mock
+  declares falls back to the enclosing function, as a name no callable has
+  does, where colby's channel names the mock and its merge then drops the
+  edge. As in colby, the view covers the lookups by name, lower name,
+  qualified name and kind (and the method and callable lookups built on
+  them), not those by file, id, file list or basename, so a Vue component
+  found by its file's basename (`resolveComponent`) and an inherited member
+  found by its class's name are read off the whole graph, and the
+  conformance pass of chained calls resolves on the whole graph; the merge
+  leaves the prerequisite steps' edges as they are
+  (`crates/codegraph-resolve/src/context.rs`, `snapshot_context.rs`,
+  `synthesis/stage.rs`).
 - **The handler a name means (W7-14).** An emitter handler named `h` is the
   one function or method `h` of the registering file, else the one of the
   project, and nothing when either has several: an ambiguous name stays
