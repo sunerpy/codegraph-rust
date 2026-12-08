@@ -961,6 +961,14 @@ dies, detected via `host_pid` liveness; raw parent-pid divergence is not used
 for this check because a deliberately daemonized process legitimately reparents
 to `init`.
 
+On Windows a session has no parent pid to watch, so a proxied session ends when
+its host closes its stdin; a host pid of 0 is never taken for a host that
+exited. On Windows a session reports a host pid of 0 in its hello, so the
+daemon cannot prove that a connected session is alive. The daemon may then exit
+30 minutes after the last session connected or disconnected
+(`CODEGRAPH_DAEMON_MAX_IDLE_MS`) while a session is still attached, and that
+session ends at its next request.
+
 To disable the daemon entirely and run the MCP server in the foreground, set
 `CODEGRAPH_NO_DAEMON=1`. Run only one such writer per indexed project; additional
 clients should leave daemon mode enabled and proxy to the shared process. For the

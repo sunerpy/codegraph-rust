@@ -136,6 +136,13 @@
     files with paths of about 100 bytes, and `v0.56.0`, which has no limits,
     took 1,522 MiB; the next round merges the globs a load keeps into one
     `GlobSet` (OD-C86);
+  - on Windows a session announces a host pid of 0 in its hello, so the daemon
+    cannot prove that a connected session is alive, and the 30-minute max-idle
+    backstop (`CODEGRAPH_DAEMON_MAX_IDLE_MS`) may stop a daemon that a session
+    still uses. This is Rust's own, with no upstream counterpart, and comes
+    from reading the code; it was not observed on Windows. The fix, a session
+    that reports its own pid or its real parent pid there, changes what the
+    hello means, and the owner decides it (OD-C93);
   - Django's ORM dispatch (`_iterable_class`), which waits for a sync lane that
     reads it (KNOWN_DIFFS.md, W7-19b).
 - **Upstream repository:** <https://github.com/colbymchenry/codegraph>.
