@@ -13,7 +13,8 @@ SUMS="SHA256SUMS"
 err() { printf 'error: %s\n' "$1" >&2; exit 1; }
 info() { printf '%s\n' "$1" >&2; }
 
-# redirect_of prints where a redirect points without following it.
+# redirect_of prints where a redirect points without following it (busybox
+# wget follows it once, after printing where it points).
 if command -v curl >/dev/null 2>&1; then
 	download() { curl -fsSL "$1" -o "$2"; }
 	fetch() { curl -fsSL "$1"; }
@@ -21,9 +22,13 @@ if command -v curl >/dev/null 2>&1; then
 elif command -v wget >/dev/null 2>&1; then
 	download() { wget -qO "$2" "$1"; }
 	fetch() { wget -qO - "$1"; }
+	# busybox wget (Alpine's) has no --max-redirect, and its --help does not
+	# list it; GNU wget's does.
 	redirect_of() {
-		wget -S --spider --max-redirect=0 --tries=1 --timeout=15 "$1" 2>&1 |
-			sed -n 's/^[[:space:]]*[Ll]ocation:[[:space:]]*//p' | head -1
+		case $(wget --help 2>&1) in
+		*--max-redirect*) wget -S --spider --max-redirect=0 --tries=1 --timeout=15 "$1" 2>&1 ;;
+		*) wget -S --spider -T 15 "$1" 2>&1 ;;
+		esac | sed -n 's/^[[:space:]]*[Ll]ocation:[[:space:]]*//p' | head -1
 	}
 else
 	err "curl or wget is required"
