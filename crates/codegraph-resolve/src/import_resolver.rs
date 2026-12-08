@@ -3041,8 +3041,10 @@ fn find_exported_symbol(
 /// recovered ONLY from the value's OWN declaration lines in the exporting file
 /// (the shared #1108 pattern table), so a same-named local elsewhere in that
 /// file cannot donate a type. The member is then resolved AND VALIDATED on that
-/// type by [`resolve_method_on_type`], so a failed inference or a type that does
-/// not declare the member returns `None` and the caller keeps its existing
+/// type by [`resolve_method_on_type`] (an ES module's value by
+/// [`crate::name_matcher::resolve_method_on_imported_value`], which walks no
+/// supertype where the edges are read), so a failed inference or a type that
+/// does not declare the member returns `None` and the caller keeps its existing
 /// constant edge — never a fabricated one. Calls only: a plain member READ still
 /// references the value.
 fn resolve_imported_instance_member(
@@ -3067,31 +3069,43 @@ fn resolve_imported_instance_member(
     // patterns for its name again (W7-24 cost, OD-B73).
     let facts = context.source_facts(&value.file_path)?;
     let declared = facts.value_declared_types(&value.id, |facts| declared_types_of(value, facts));
+    let es_value = is_esm_import_language(value.language);
     for (written, type_name) in declared.iter() {
-        // Several classes may share the name. The value's file says which
-        // one: the class it imports under that name, or else the one it
-        // declares (upstream #2644, OD-B57).
-        let declaring = is_esm_import_language(value.language).then(|| {
-            ts_imported_type_file(
+        let resolved = if es_value {
+            // Several classes may share the name. The value's file says which
+            // one: the class it imports under that name, or else the one it
+            // declares (upstream #2644, OD-B57).
+            let declaring = ts_imported_type_file(
                 written,
                 &value.file_path,
                 value.language,
                 reference,
                 context,
             )
-            .unwrap_or_else(|| value.file_path.clone())
-        });
-        if let Some(resolved) = resolve_method_on_type(
-            type_name,
-            member,
-            reference,
-            context,
-            0.85,
-            ResolvedBy::InstanceMethod,
-            declaring.as_deref(),
-            0,
-        ) {
-            return Some(resolved);
+            .unwrap_or_else(|| value.file_path.clone());
+            crate::name_matcher::resolve_method_on_imported_value(
+                type_name,
+                member,
+                reference,
+                context,
+                0.85,
+                ResolvedBy::InstanceMethod,
+                Some(&declaring),
+            )
+        } else {
+            resolve_method_on_type(
+                type_name,
+                member,
+                reference,
+                context,
+                0.85,
+                ResolvedBy::InstanceMethod,
+                None,
+                0,
+            )
+        };
+        if resolved.is_some() {
+            return resolved;
         }
     }
     None

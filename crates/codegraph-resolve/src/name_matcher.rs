@@ -3684,6 +3684,33 @@ pub(crate) fn resolve_method_on_type(
     )
 }
 
+/// [`resolve_method_on_type`] for a call through a value another TS/JS
+/// module exports (`resolve_imported_instance_member`'s value), whose class
+/// `preferred_fqn` names by the file declaring it: such a call walks no
+/// supertype where the context reads the edges
+/// ([`Supertypes::ImportedValue`]).
+pub(crate) fn resolve_method_on_imported_value(
+    type_name: &str,
+    method_name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    confidence: f64,
+    resolved_by: ResolvedBy,
+    preferred_fqn: Option<&str>,
+) -> Option<ResolvedRef> {
+    method_on_type(
+        type_name,
+        method_name,
+        reference,
+        context,
+        confidence,
+        resolved_by,
+        preferred_fqn,
+        0,
+        Supertypes::ImportedValue,
+    )
+}
+
 /// Whether [`method_on_type`] may take the member from the type's
 /// supertypes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3691,12 +3718,17 @@ enum Supertypes {
     /// When the type declares no such member, from its supertypes
     /// ([`resolve_method_on_type`]).
     Walk,
+    /// The value comes from another module
+    /// ([`resolve_method_on_imported_value`]): as [`Self::Walk`], except
+    /// that a TS/JS-family call walks nothing where the context reads the
+    /// supertype edges.
+    ImportedValue,
     /// Only a member the type declares.
     Skip,
 }
 
-/// [`resolve_method_on_type`], walking the type's supertypes only under
-/// [`Supertypes::Walk`].
+/// [`resolve_method_on_type`], walking the type's supertypes as
+/// [`Supertypes`] says.
 #[allow(clippy::too_many_arguments)]
 fn method_on_type(
     type_name: &str,
@@ -3747,7 +3779,7 @@ fn method_on_type(
 
     if matches.is_empty() {
         // Conformance fallback via supertypes (name-matcher.ts:289-305).
-        if supertypes == Supertypes::Walk && depth < 4 {
+        if supertypes != Supertypes::Skip && depth < 4 {
             // A TS/JS type the call's own file declares takes the member its
             // own supertypes declare before any type of the same name
             // elsewhere is asked; the walk by name then follows classes'
@@ -3760,14 +3792,15 @@ fn method_on_type(
             // nothing, whichever file its module's import of the class leads
             // to, the call's own included through a cycle: a sync that edits
             // only that module or what its import reaches would leave the
-            // call as it was. For these languages only such a value sets
-            // `preferred_fqn` (to the file that module says declares the
-            // class; no call chain of theirs passes one). An awaited value
-            // walks nothing either when another module declares the awaited
+            // call as it was. Such a call says so itself
+            // ([`Supertypes::ImportedValue`]); the file `preferred_fqn`
+            // names does not decide, so a typed local may pass the file
+            // declaring its class and keep its walk. An awaited value walks
+            // nothing either when another module declares the awaited
             // function ([`Supertypes::Skip`]). Colby walks both.
             // A context that reads no edges walks by name as before.
             let edge_walk = depth == 0 && context.reads_supertype_nodes();
-            if edge_walk && es && preferred_fqn.is_some() {
+            if edge_walk && es && supertypes == Supertypes::ImportedValue {
                 return None;
             }
             // A JavaScript or JSX walk climbs edges only.
