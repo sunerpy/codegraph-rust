@@ -80,7 +80,10 @@ whenever git might not see a change:
 - there is no record, the commit no longer exists, or the repository has no commit;
 - the scope changed: config, root `.gitignore`, `.git/info/exclude`, extension
   overrides, index root, or binary version;
-- the index was built through symlinks, or the repository has submodules;
+- the index was built through symlinks, or the repository has submodules. A
+  symlink in the project that leads to a linked worktree counts too, though
+  indexing skips it as it skips the worktree, without walking it: the full
+  inventory answers while the link is there;
 - an untracked nested repository or an `assume-unchanged` or `skip-worktree` entry
   is present;
 - the sparse checkout changed since the record: its patterns file (the one
@@ -118,12 +121,14 @@ whenever git might not see a change:
 - a folder's `.git` pointer came or went, so that the folder became a linked
   worktree, which indexing skips ([nested linked worktrees](#live-file-watch)),
   or stopped being one: a folder on the way to an indexed file now holds a
-  `.git` file naming a linked worktree, or a folder the last full `index` or
-  `sync` skipped as one is still there and no longer is. Git never lists a path
-  named `.git`, so the folder's unchanged files have no candidate. The full
-  inventory answers until a `sync` drops the folder's files, or, for a folder
-  that stopped being a worktree, until the next full `index` or `sync`. A
-  skipped worktree that is removed whole changes nothing;
+  `.git` file naming a linked worktree, a folder the last full `index` or
+  `sync` skipped as one is still there and no longer is, or the watcher has
+  handed a sync a `.git` below the project root since then. Git never lists a
+  path named `.git`, so the folder's unchanged files have no candidate. The
+  watcher's sync keeps or drops them, but only a full `index` or `sync` records
+  the folders it skips, so the full inventory answers until the next full
+  `index` or `sync`. A skipped worktree removed whole while no watcher runs
+  changes nothing;
 - git is missing, or has not exited with its output closed within 10 seconds. A
   process git leaves running that holds its output open, such as a background job
   a `core.fsmonitor` hook or a `git` wrapper script starts, counts as git still
@@ -131,9 +136,9 @@ whenever git might not see a change:
   every other git command's stderr goes to the null device, so a process holding
   it open delays nothing.
 
-The fast path misses one change the full inventory reports: a file that can no
-longer be read while its size and modification time stay the same, when git does
-not list the file (see
+One change the full inventory reports is known to get past the fast path: a file
+that can no longer be read while its size and modification time stay the same,
+when git does not list the file (see
 [Source files the index cannot read](#source-files-the-index-cannot-read)); the
 next `sync` still finds it.
 

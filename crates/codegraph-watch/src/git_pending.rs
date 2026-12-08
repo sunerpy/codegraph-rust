@@ -18,7 +18,11 @@
 //! leaving the full inventory to answer, whenever git might not see a change:
 //!
 //! - there is no record, or its scope fingerprint differs from now;
-//! - the index was built through symlinks, or the repository has submodules;
+//! - the index was built through symlinks, or the repository has submodules.
+//!   A symlink in the project that leads to a linked worktree counts too,
+//!   though the scan leaves it out as it leaves the worktree, without walking
+//!   it: the record lists it among those folders, and a link on the way to
+//!   one declines;
 //! - git is missing, slow (10 s, until it exits and its output ends), loud
 //!   (64 MiB), or has no HEAD;
 //! - git writes anything on stderr while it walks the work tree (`git status`,
