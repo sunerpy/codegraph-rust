@@ -812,7 +812,10 @@ to match.
   and it refuses two guesses the port still makes, a self-less associated
   function reached through method syntax and a by-name guess into an `impl` of
   an outside trait unless the receiver is named after the type (`be3a0e08`,
-  row 273).
+  row 273). A call written in an expression macro's arguments (`format!`,
+  `assert_eq!`, `vec!`, #3384) is named as the same call outside a macro, so
+  it keeps the port's receiver naming, not colby's longer chains
+  (`lang/rust_macro_calls.rs`).
 - **Untyped Python method values (#2218, OD-8).** `self.store.fetch` stays
   unresolved even when one project method bears the name (`member_value.rs`).
 - **C# extension methods (W3-05c, owner 2026-10-11, OD-8).** A call on an
