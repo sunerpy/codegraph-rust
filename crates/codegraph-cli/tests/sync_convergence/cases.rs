@@ -17,6 +17,8 @@ use codegraph_core::types::Language;
 
 use crate::{Case, Change, support};
 
+pub use crate::rust_cases::*;
+
 // ----- a file appears that satisfies an existing import --------------------
 
 pub fn typescript_named_import_of_an_added_file() -> Case {

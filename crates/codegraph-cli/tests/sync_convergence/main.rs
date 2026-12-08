@@ -31,6 +31,7 @@ mod support;
 
 mod cases;
 mod escalation;
+mod rust_cases;
 #[cfg(unix)]
 mod literal;
 #[cfg(unix)]
@@ -2712,6 +2713,7 @@ matrix! {
     rust_route_handler_module_is_deleted,
     rust_handler_moves_into_handlers,
     rust_handler_moves_out_of_handlers,
+    rust_call_appears_in_a_macros_arguments,
     go_router_gains_a_route_line,
     go_router_loses_a_route_line,
     go_route_path_loses_its_leading_slash,
