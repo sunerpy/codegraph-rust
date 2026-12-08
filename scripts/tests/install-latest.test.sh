@@ -4,8 +4,9 @@
 # 403 after 60 unauthenticated requests an hour per IP. A tag is checked
 # before it reaches a URL, both failing ends in a hint to set
 # CODEGRAPH_VERSION (not curl's raw 403), and a pinned version asks nothing.
-# Every case runs once with curl and once with wget. Both are local
-# stand-ins answering from files: no request leaves the machine.
+# Every case runs with curl, GNU wget and busybox wget (Alpine's only
+# download tool, which has no --max-redirect). All three are local stand-ins
+# answering from files: no request leaves the machine.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 installer="$root/scripts/install.sh"
@@ -117,28 +118,36 @@ fi
 exit 0
 SH
 
-# wget: --spider is a HEAD, -S prints the response headers to stderr, a
-# redirect is followed unless --max-redirect=0, a 5xx is tried again (as a
-# GET, as GNU wget's spider does) unless --tries=1, -O writes the body. A
-# failed request prints its error to stderr even with -q, so the harness
-# cannot miss a leaked one.
+# wget: --help lists --max-redirect, --spider is a HEAD, -S prints the
+# response headers to stderr, a redirect is followed unless --max-redirect=0,
+# a 5xx is tried again (as a GET, as GNU wget's spider does) unless
+# --tries=1, -O writes the body. A failed request prints its error to stderr
+# even with -q, so the harness cannot miss a leaked one. Run as busybox
+# (CG_WGET_AS=busybox, by the busybox stand-in below) it logs as busybox, and
+# its --spider sends a GET, prints no "[following]" line and never retries,
+# as busybox 1.36.1 does.
 cat >"$work/wget" <<'SH'
 #!/bin/sh
+as=${CG_WGET_AS:-wget}
 spider=0 show=0 maxred=20 tries=20 out= url=
 while [ "$#" -gt 0 ]; do
   case $1 in
+  --help)
+    echo "GNU Wget 1.21.4, a non-interactive network retriever."
+    echo "       --max-redirect              maximum redirections allowed per page"
+    exit 0 ;;
   -O | -qO) out=$2; shift 2 ;;
   -S | --server-response) show=1; shift ;;
   --spider) spider=1; shift ;;
   --max-redirect=*) maxred=${1#*=}; shift ;;
   --tries=*) tries=${1#*=}; shift ;;
-  -U | --user-agent | --header) shift 2 ;;
+  -T | -U | --user-agent | --header) shift 2 ;;
   -*) shift ;;
   *) url=$1; shift ;;
   esac
 done
-method=GET; [ "$spider" -eq 1 ] && method=HEAD
-echo "wget $method $url" >>"$CG_LOG"
+method=GET; [ "$spider" -eq 1 ] && [ "$as" = wget ] && method=HEAD
+echo "$as $method $url" >>"$CG_LOG"
 req=$url
 . "$CG_ANSWER"
 if [ "$show" -eq 1 ]; then
@@ -147,16 +156,16 @@ if [ "$show" -eq 1 ]; then
 fi
 case $status in
 3*)
-  echo "Location: $location [following]" >&2
+  [ "$as" = busybox ] || echo "Location: $location [following]" >&2
   if [ "$maxred" -eq 0 ]; then
     echo "0 redirections exceeded." >&2
     exit 8
   fi
-  echo "wget $method $location" >>"$CG_LOG"
+  echo "$as $method $location" >>"$CG_LOG"
   req=$location
   . "$CG_ANSWER" ;;
 esac
-if [ "$status" -ge 500 ] && [ "$tries" -ne 1 ]; then
+if [ "$as" = wget ] && [ "$status" -ge 500 ] && [ "$tries" -ne 1 ]; then
   echo "wget GET $url" >>"$CG_LOG"
 fi
 if [ "$status" -ge 400 ]; then
@@ -169,19 +178,48 @@ emit() { if [ -n "$body_file" ]; then cat "$body_file"; else printf '%s' "$body"
 if [ -z "$out" ] || [ "$out" = - ]; then emit; else emit >"$out"; fi
 exit 0
 SH
-chmod +x "$work/curl" "$work/wget"
 
-make_bin() { # <dir> <curl|wget>
+# busybox wget, as busybox 1.36.1 parses its options: --help prints its usage
+# to stderr (no --max-redirect in it), and a long option it does not have
+# (--max-redirect among them) is refused before any request, with exit 1.
+# Anything else goes to the wget stand-in, run as busybox.
+cat >"$work/busybox-wget" <<'SH'
+#!/bin/sh
+usage() {
+  echo "BusyBox v1.36.1 multi-call binary."
+  echo ""
+  echo "Usage: wget [-cqS] [--spider] [-O FILE] [-o LOGFILE] [--header STR]"
+  echo "	[--post-data STR | --post-file FILE] [-Y on/off]"
+  echo "	[--no-check-certificate] [-P DIR] [-U AGENT] [-T SEC] URL..."
+}
+for arg in "$@"; do
+  case $arg in
+  --help) usage >&2; exit 0 ;;
+  --spider | --header* | --post-data* | --post-file* | --no-check-certificate | --continue | --quiet) ;;
+  --server-response | --output-document* | --output-file* | --directory-prefix* | --proxy*) ;;
+  --user-agent* | --timeout* | --tries* | --method*) ;;
+  --*)
+    echo "wget: unrecognized option '$arg'" >&2
+    usage >&2
+    exit 1 ;;
+  esac
+done
+CG_WGET_AS=busybox exec "$CG_WGET" "$@"
+SH
+chmod +x "$work/curl" "$work/wget" "$work/busybox-wget"
+
+make_bin() { # <dir> <command name> <stand-in>
   local dir=$1 tool src
   mkdir -p "$dir"
   for tool in sh tar gzip uname sed head mktemp cut awk tr rm mkdir mv chmod cat "$hasher"; do
     src=$(command -v "$tool")
     ln -s "$src" "$dir/$tool"
   done
-  ln -s "$work/$2" "$dir/$2"
+  ln -s "$work/$3" "$dir/$2"
 }
-make_bin "$work/bin-curl" curl
-make_bin "$work/bin-wget" wget
+make_bin "$work/bin-curl" curl curl
+make_bin "$work/bin-wget" wget wget
+make_bin "$work/bin-busybox" wget busybox-wget
 
 latest_url="https://github.com/$repo/releases/latest"
 api_url="https://api.github.com/repos/$repo/releases/latest"
@@ -193,7 +231,7 @@ run() { # <name> <tool> <web> <web tag> <api> <api tag> [pinned version]
   mkdir -p "$dest"
   set +e
   env -i PATH="$work/bin-$2" HOME="$work/home" CG_REPO="$repo" CG_RELEASE="$release" \
-    CG_ANSWER="$work/answer.sh" CG_LOG="$log" CG_WEB="$3" CG_WEB_TAG="$4" CG_API="$5" CG_API_TAG="$6" \
+    CG_ANSWER="$work/answer.sh" CG_WGET="$work/wget" CG_LOG="$log" CG_WEB="$3" CG_WEB_TAG="$4" CG_API="$5" CG_API_TAG="$6" \
     CODEGRAPH_VERSION="${7:-}" CODEGRAPH_INSTALL_DIR="$dest" /bin/sh "$installer" >"$out" 2>"$err"
   rc=$?
   set -e
@@ -207,13 +245,24 @@ refused() {
   grep -q -- 'CODEGRAPH_VERSION' "$err" || problem "no CODEGRAPH_VERSION hint on stderr"
   ! grep -Eqi -- '403|forbidden|rate limit' "$err" || problem "raw API error on stderr"
 }
-asked_first() { # the first request is a HEAD of releases/latest, and the only one there
-  [ "$(head -n 1 "$log")" = "$tool HEAD $latest_url" ] || problem "first request is not a HEAD of releases/latest"
+asked_first() { # the first request is to releases/latest, and the only one there
+  local method=HEAD
+  [ "$tool" != busybox ] || method=GET # busybox's --spider sends a GET
+  [ "$(head -n 1 "$log")" = "$tool $method $latest_url" ] || problem "first request is not a $method of releases/latest"
   [ "$(grep -Fc -- " $latest_url" "$log")" -le 1 ] || problem "releases/latest asked more than once"
 }
 asked_api() { grep -Fqx -- "$tool GET $api_url" "$log" || problem "API not asked"; }
 not_asked_api() { ! grep -Fq -- "$api_url" "$log" || problem "API asked"; }
-not_followed() { ! grep -Fq -- '/releases/tag/' "$log" || problem "redirect followed"; }
+not_followed() { # busybox wget has no --max-redirect: it follows the redirect once
+  if [ "$tool" = busybox ]; then
+    if [ "$(grep -Fc -- '/releases/tag/' "$log")" -ne 1 ] ||
+      ! grep -Fqx -- "busybox GET https://github.com/$repo/releases/tag/v$version" "$log"; then
+      problem "busybox did not follow the redirect exactly once"
+    fi
+  else
+    ! grep -Fq -- '/releases/tag/' "$log" || problem "redirect followed"
+  fi
+}
 no_resolution() { ! grep -Eq -- 'releases/latest' "$log" || problem "latest release requested for a pinned version"; }
 downloads() { # <tag or none>
   if [ "$1" = none ]; then
@@ -237,7 +286,7 @@ verdict() {
   problems=
 }
 
-for tool in curl wget; do
+for tool in curl wget busybox; do
   # The API is rate-limited; the redirect alone names the release.
   run redirect_with_api_refusing "$tool" redirect "v$version" limited -
   installed; asked_first; not_followed; not_asked_api; downloads "v$version"; verdict
