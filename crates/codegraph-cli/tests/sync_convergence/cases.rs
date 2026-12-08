@@ -7434,6 +7434,89 @@ pub fn javascript_imported_value_file_type_import_answered_by_a_new_barrel() -> 
         .no_edge_before("function go", "calls", "method Zeta::render")
 }
 
+const JS_ALPHA_RENDER: &str = "export class Alpha {\n  render() {\n    return 1;\n  }\n}\n";
+const JS_WIDGET_OVER_ALPHA: &str =
+    "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n";
+const JS_CALL_FILE_WIDGET_OVER_ZETA: &str = "import { w } from './m';\nimport { Zeta } from './zeta';\nexport class Widget extends Zeta {}\nexport function go() {\n  w.render();\n}\n";
+
+/// `w.render()` on a value `w` another module makes from a `Widget` it
+/// imports from `./w`, which does not exist, in a file that declares its
+/// own `Widget` over `Zeta`: `src/w.js` appears and forwards the call
+/// file's `Widget` to that module, and the unchanged call keeps the import
+/// of `w`, as a fresh index of the edited tree has it.
+pub fn javascript_imported_value_type_import_answered_by_the_call_file() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.js", JS_ZETA_RENDER)
+        .file("src/alpha.js", JS_ALPHA_RENDER)
+        .file("src/a.js", JS_WIDGET_OVER_ALPHA)
+        .file("src/c.js", JS_CALL_FILE_WIDGET_OVER_ZETA)
+        .file(
+            "src/m.js",
+            "import { Widget } from './w';\nexport const w = new Widget();\n",
+        )
+        .write("src/w.js", "export { Widget } from './c';\n")
+        .edge_before("function go", "calls", "constant w")
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same through a folder: `./lib` named `src/lib/index.js`, which
+/// forwards `./a`'s `Widget`; `src/lib.js` appears, comes ahead of it and
+/// forwards the call file's.
+pub fn javascript_imported_value_type_module_ahead_of_its_folder_names_the_call_file() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.js", JS_ZETA_RENDER)
+        .file("src/alpha.js", JS_ALPHA_RENDER)
+        .file("src/a.js", JS_WIDGET_OVER_ALPHA)
+        .file("src/c.js", JS_CALL_FILE_WIDGET_OVER_ZETA)
+        .file("src/lib/index.js", "export { Widget } from '../a';\n")
+        .file(
+            "src/m.js",
+            "import { Widget } from './lib';\nexport const w = new Widget();\n",
+        )
+        .write("src/lib.js", "export { Widget } from './c';\n")
+        .edge_before("function go", "calls", "constant w")
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// `w.render()` on what a TypeScript function `make` resolves to, awaited
+/// in JavaScript (`./factory.ts`, imported with its extension), typed
+/// `Promise<Widget>` by the `Widget` that module imports: its import moves
+/// from `./a`'s `Widget` over `Zeta` to `./b`'s over `Alpha`, and the
+/// unchanged call reaches neither base, as a fresh index of the edited tree
+/// has it: a name the unchanged file uses now means another definition.
+pub fn javascript_awaited_value_type_import_moves() -> Case {
+    Case::new(
+        Change::ReexportEdit,
+        &[Language::JavaScript, Language::TypeScript],
+    )
+    .file("package.json", "{\"name\":\"app\"}\n")
+    .file("src/zeta.js", JS_ZETA_RENDER)
+    .file("src/alpha.js", JS_ALPHA_RENDER)
+    .file("src/a.js", JS_WIDGET_OVER_ZETA)
+    .file("src/b.js", JS_WIDGET_OVER_ALPHA)
+    .file(
+        "src/factory.ts",
+        "import { Widget } from './a';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+    )
+    .file(
+        "src/c.js",
+        "import { make } from './factory.ts';\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n",
+    )
+    .write(
+        "src/factory.ts",
+        "import { Widget } from './b';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+    )
+    .edge_before("function go", "calls", "function make")
+    .no_edge_before("function go", "calls", "method Zeta::render")
+    .edge_after("function go", "calls", "function make")
+    .no_edge_after("function go", "calls", "method Alpha::render")
+    .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
 const PY_BASE: &str = "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n";
 const PY_OTHER: &str =
     "class Other:\n    @classmethod\n    def create(cls):\n        return cls()\n";

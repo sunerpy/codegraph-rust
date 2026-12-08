@@ -950,6 +950,125 @@ fn a_javascript_value_imported_from_another_module_walks_no_base() {
     );
 }
 
+/// A JavaScript value imported from another module walks no base when
+/// that module imports its type back from the call's own file: `./m`'s
+/// `w` is a `new Widget()` of `./c`'s `Widget`, which extends `Zeta`. The
+/// class is the call file's, but the value's module names it, so the call
+/// keeps the import of `w`.
+#[test]
+fn a_javascript_value_imported_through_a_cycle_walks_no_base() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file(
+            "src/zeta.js",
+            "export class Zeta {\n  render() {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/alpha.js",
+            "export class Alpha {\n  render() {\n    return 2;\n  }\n}\n",
+        )
+        .file(
+            "src/a.js",
+            "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n",
+        )
+        .file(
+            "src/c.js",
+            "import { w } from './m';\nimport { Zeta } from './zeta';\nexport class Widget extends Zeta {}\nexport function go() {\n  w.render();\n}\n",
+        )
+        .file(
+            "src/m.js",
+            "import { Widget } from './c';\nexport const w = new Widget();\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "src/c.js", "go"),
+        ["src/m.js:w"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// A JavaScript value awaited from a TypeScript function (`await make()`,
+/// `./factory.ts` imported with its extension) walks no base: `make`'s
+/// `Promise<Widget>` names the `Widget` its own module imports, `./a`'s,
+/// which extends `Zeta`, and the call's file names no type. The call keeps
+/// `make` alone. A method the awaited class declares itself is still
+/// reached, and a TypeScript call of the walking shape still climbs to
+/// `Zeta::render`.
+#[test]
+fn a_javascript_awaited_value_walks_no_base() {
+    const FACTORY: &str = "import { Widget } from './a';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n";
+    const AWAIT_JS: &str = "import { make } from './factory.ts';\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n";
+    let walking = Project::new()
+        .file("package.json", APP)
+        .file(
+            "src/zeta.js",
+            "export class Zeta {\n  render() {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/alpha.js",
+            "export class Alpha {\n  render() {\n    return 2;\n  }\n}\n",
+        )
+        .file(
+            "src/a.js",
+            "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n",
+        )
+        .file(
+            "src/b.js",
+            "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n",
+        )
+        .file("src/factory.ts", FACTORY)
+        .file("src/c.js", AWAIT_JS)
+        .index();
+    let own = Project::new()
+        .file("package.json", APP)
+        .file(
+            "src/a.js",
+            "export class Widget {\n  render() {\n    return 3;\n  }\n}\n",
+        )
+        .file(
+            "src/b.js",
+            "export class Widget {\n  render() {\n    return 4;\n  }\n}\n",
+        )
+        .file("src/factory.ts", FACTORY)
+        .file("src/c.js", AWAIT_JS)
+        .index();
+    let typescript = Project::new()
+        .file("package.json", APP)
+        .file(
+            "src/zeta.ts",
+            "export class Zeta {\n  render() {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/a.ts",
+            "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n",
+        )
+        .file("src/factory.ts", FACTORY)
+        .file(
+            "src/c.ts",
+            "import { make } from './factory';\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n",
+        )
+        .index();
+    let got = [
+        callees(walking.graph(), "src/c.js", "go"),
+        callees(own.graph(), "src/c.js", "go"),
+        callees(typescript.graph(), "src/c.ts", "go"),
+    ];
+    assert_eq!(
+        got,
+        [
+            vec!["src/factory.ts:make"],
+            vec!["src/a.js:Widget::render", "src/factory.ts:make"],
+            vec!["src/factory.ts:make", "src/zeta.ts:Zeta::render"],
+        ],
+        "{}\n{}\n{}",
+        walking.graph().report(),
+        own.graph().report(),
+        typescript.graph().report()
+    );
+}
+
 /// A JavaScript file that both imports `Widget` (`./a`'s, extending
 /// `Zeta`) and declares a class `Widget` of its own (here inside another
 /// function) walks no class for a typed local `new Widget()`: which
