@@ -1,0 +1,2287 @@
+//! Rust `use` bindings by scope and module paths along the crate's module
+//! tree (upstream #3014 at `4955eac9`, with the module-tree reads of #2702,
+//! #2711, #2713, #2714 and #2692 it builds on).
+//!
+//! A file is read as text, with comments and strings blanked
+//! ([`RustLayout`]): its `use`s, each with the block it is written in (a
+//! function's body, a block in one; an inline `mod` and a macro's braces are
+//! the module's), the modules it declares inline, and those a `#[path]`
+//! places. A path walks the crate's modules from the one it is written
+//! in ([`walk`]): `crate::`, `self::` and `super::` as Rust reads them, a
+//! module the current one declares (inline, as `name.rs` or `name/mod.rs`,
+//! or one it passes on under that name), a project crate by the name its
+//! manifest gives it, and the standard library or an outside crate as
+//! [`Walked::Outside`]. A module's item of a name is what it declares at its
+//! own level, else what its `use`s of that name bring in, else what its
+//! globs do ([`module_items`]).
+//!
+//! The crates are the project's manifests at or above an indexed `.rs` file
+//! ([`crate::rust_scope::rust_manifest_inputs`]), each with the project
+//! crates it depends on ([`RustCrateGraph`]): a path dependency inside the
+//! root, a workspace dependency and a renamed key all count; a path that
+//! leaves the root is an outside crate, and its manifest is not read.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
+use regex::Regex;
+
+use crate::pathutil;
+use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
+
+/// Roots that name a crate of the standard library.
+pub(crate) const STD_ROOTS: [&str; 4] = ["std", "core", "alloc", "proc_macro"];
+
+/// How deep a walk through re-exports and globs goes.
+const MAX_DEPTH: usize = 8;
+
+/// The most module lookups one question keeps open, so modules that glob
+/// each other end the walk.
+const MAX_OPEN_LOOKUPS: usize = 32;
+
+/// Rust items declared in a module, whose own `pub` (or its absence) says
+/// who can name them.
+pub(crate) fn is_module_item_kind(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Function
+            | NodeKind::Struct
+            | NodeKind::Enum
+            | NodeKind::Union
+            | NodeKind::TypeAlias
+            | NodeKind::Trait
+            | NodeKind::Constant
+            | NodeKind::Variable
+    )
+}
+
+fn is_identifier(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn parent_dir(path: &str) -> String {
+    path.rfind('/')
+        .map_or_else(String::new, |at| path[..at].to_string())
+}
+
+/// `source` with its comments, and the contents of its strings, raw strings
+/// and character literals, blanked to spaces: offsets and newlines stay, so
+/// an offset still maps to its line and column.
+pub(crate) fn blank_rust_code(source: &str) -> String {
+    let mask = crate::rust_lexical::rust_code_mask(source);
+    let mut out = String::with_capacity(source.len());
+    for (at, ch) in source.char_indices() {
+        if mask[at] || ch == '\n' {
+            out.push(ch);
+        } else {
+            for _ in 0..ch.len_utf8() {
+                out.push(' ');
+            }
+        }
+    }
+    out
+}
+
+/// An inline `mod name { … }`, by the offsets of its braces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModBlock {
+    pub(crate) name: String,
+    pub(crate) open: usize,
+    pub(crate) close: usize,
+    /// The open brace of the inline module it is declared in; `None` for
+    /// the file's own top level.
+    pub(crate) parent: Option<usize>,
+}
+
+/// One binding a `use` item makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UsePath {
+    /// The path as written, less any `as` alias:
+    /// `["crate", "sync", "watch", "Receiver"]`.
+    pub(crate) segs: Vec<String>,
+    /// The name it binds; `None` for a glob, which brings in its module's.
+    pub(crate) local: Option<String>,
+    /// The offset of its `use` item, which decides the module the path
+    /// starts from.
+    pub(crate) at: usize,
+    /// A `pub use` (of any reach), which a glob over its module passes on.
+    pub(crate) is_pub: bool,
+    /// The braces of the block it is written in, where alone it binds its
+    /// name; `None` for a `use` of the module itself.
+    pub(crate) scope: Option<(usize, usize)>,
+}
+
+impl UsePath {
+    fn is_std(&self) -> bool {
+        self.segs
+            .first()
+            .is_some_and(|root| STD_ROOTS.contains(&root.as_str()))
+    }
+}
+
+/// What resolution reads of a Rust file's text: its `use`s, the modules it
+/// declares inline, and the out-of-line modules it declares.
+#[derive(Debug, Default)]
+pub(crate) struct RustLayout {
+    /// The offset each line starts at.
+    pub(crate) line_starts: Vec<usize>,
+    pub(crate) uses: Vec<UsePath>,
+    /// The inline modules, in source order.
+    pub(crate) blocks: Vec<ModBlock>,
+    /// Whether every brace closes, so `blocks` and the scopes can be
+    /// trusted.
+    pub(crate) balanced: bool,
+    /// Modules declared with a `#[path = "…"]` of their own, whose file
+    /// cannot be told from their name.
+    pub(crate) path_mods: BTreeSet<String>,
+    /// The bodies of the file's `impl` and `trait` blocks, as `(open,
+    /// close)` brace offsets: what they declare belongs to a type, never to
+    /// the module.
+    impl_bodies: Vec<(usize, usize)>,
+    /// The project's (and outside crates') bindings by the name they bind.
+    named: HashMap<String, Vec<usize>>,
+    /// The standard library's bindings by the name they bind.
+    std_named: HashMap<String, Vec<usize>>,
+    /// The project's globs.
+    globs: Vec<usize>,
+}
+
+fn use_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?:^|[;{}\s])use\s+([^;]{1,2000});").expect("Rust use pattern")
+    })
+}
+
+fn pub_before_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| Regex::new(r"(?-u:\b)pub(?:\s*\([^()]*\))?\s*$").expect("Rust pub pattern"))
+}
+
+fn path_mod_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(
+            r"#\[\s*(?:cfg_attr\s*\([^\]]*(?-u:\b)path|path)\s*=[^\]]*\]\s*(?:#!?\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .expect("Rust path mod pattern")
+    })
+}
+
+fn mod_block_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?-u:\b)mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*\{")
+            .expect("Rust mod block pattern")
+    })
+}
+
+fn use_token_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?:r#)?\$?[A-Za-z_][A-Za-z0-9_]*|::|[{},*]").expect("Rust use token")
+    })
+}
+
+/// The slice of `text` that ends at `end` and starts at most `back` bytes
+/// before it, on a char boundary.
+fn tail_before(text: &str, end: usize, back: usize) -> &str {
+    let mut start = end.saturating_sub(back);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..end]
+}
+
+/// What one `use` tree binds, by the path each binding names:
+/// `crate::sync::{watch::{self, Receiver as Rx}, *}` binds `watch` to
+/// `crate::sync::watch` and `Rx` to `crate::sync::watch::Receiver`, and
+/// globs `crate::sync` (local `None`).
+pub(crate) fn use_tree_bindings(tree: &str) -> Vec<(Vec<String>, Option<String>)> {
+    let tokens: Vec<&str> = use_token_pattern()
+        .find_iter(tree)
+        .map(|m| m.as_str())
+        .collect();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let before = at;
+        read_use_tree(&tokens, &mut at, &[], &mut out);
+        if at == before {
+            at += 1;
+        }
+    }
+    out
+}
+
+fn read_use_tree(
+    tokens: &[&str],
+    at: &mut usize,
+    prefix: &[String],
+    out: &mut Vec<(Vec<String>, Option<String>)>,
+) {
+    let mut segs: Vec<String> = prefix.to_vec();
+    while *at < tokens.len() {
+        let token = tokens[*at];
+        if token == "::" {
+            *at += 1;
+            continue;
+        }
+        if token == "*" {
+            *at += 1;
+            out.push((segs, None));
+            return;
+        }
+        if token == "{" {
+            *at += 1;
+            while *at < tokens.len() && tokens[*at] != "}" {
+                let before = *at;
+                read_use_tree(tokens, at, &segs, out);
+                if tokens.get(*at) == Some(&",") || *at == before {
+                    *at += 1;
+                }
+            }
+            *at += 1;
+            return;
+        }
+        if token == "," || token == "}" || (token == "as" && segs.len() > prefix.len()) {
+            break;
+        }
+        segs.push(token.strip_prefix("r#").unwrap_or(token).to_string());
+        *at += 1;
+        if tokens.get(*at) != Some(&"::") {
+            break;
+        }
+    }
+    if segs.len() == prefix.len() {
+        return;
+    }
+    let mut local: Option<String> = None;
+    if tokens.get(*at) == Some(&"as") {
+        local = tokens.get(*at + 1).map(|alias| (*alias).to_string());
+        *at += 2;
+    }
+    // `watch::{self, …}` binds the module itself.
+    if segs.last().is_some_and(|last| last == "self") {
+        segs.pop();
+    }
+    let local = local.or_else(|| segs.last().cloned());
+    if let Some(local) = local
+        && !segs.is_empty()
+        && local != "_"
+        && is_identifier(&local)
+    {
+        out.push((segs, Some(local)));
+    }
+}
+
+/// Whether the `{` at `at` opens a macro's input: `name! {`,
+/// `path::name! {`, `macro_rules! name {`.
+fn is_macro_brace(code: &[u8], at: usize) -> bool {
+    let mut p = at;
+    while p > 0 && code[p - 1].is_ascii_whitespace() {
+        p -= 1;
+    }
+    if p == 0 {
+        return false;
+    }
+    let p = p - 1;
+    if code[p] == b'!' {
+        return true;
+    }
+    // `macro_rules! name {`: the name, then the `!` before it.
+    let mut q = p + 1;
+    while q > 0 && (code[q - 1].is_ascii_alphanumeric() || code[q - 1] == b'_') {
+        q -= 1;
+    }
+    if q == p + 1 {
+        return false;
+    }
+    while q > 0 && code[q - 1].is_ascii_whitespace() {
+        q -= 1;
+    }
+    if q == 0 || code[q - 1] != b'!' {
+        return false;
+    }
+    let bang = q - 1;
+    let before = &code[bang.saturating_sub(24)..bang];
+    let trimmed = before
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(&before[..0], |end| &before[..=end]);
+    trimmed.ends_with(b"macro_rules")
+}
+
+/// The innermost inline module whose braces hold `offset`: its open
+/// brace, or `None` for the file's top level.
+pub(crate) fn block_at(blocks: &[ModBlock], offset: usize) -> Option<usize> {
+    let mut found = None;
+    for block in blocks {
+        if block.open > offset {
+            break;
+        }
+        if offset < block.close {
+            found = Some(block.open);
+        }
+    }
+    found
+}
+
+/// One entry of the scope stack [`RustLayout::read`] keeps.
+enum Brace {
+    Module,
+    Macro,
+    Block(usize),
+}
+
+impl RustLayout {
+    /// Read `source`'s layout.
+    pub(crate) fn read(source: &str) -> Self {
+        let code = blank_rust_code(source);
+        let bytes = code.as_bytes();
+        let mut layout = Self {
+            line_starts: std::iter::once(0)
+                .chain(
+                    bytes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| **b == b'\n')
+                        .map(|(at, _)| at + 1),
+                )
+                .collect(),
+            balanced: true,
+            ..Self::default()
+        };
+        let braces: Vec<usize> = bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(b, b'{' | b'}'))
+            .map(|(at, _)| at)
+            .collect();
+        // The inline modules.
+        let heads: HashMap<usize, String> = mod_block_pattern()
+            .captures_iter(&code)
+            .filter_map(|captures| {
+                let whole = captures.get(0)?;
+                Some((whole.end() - 1, captures.get(1)?.as_str().to_string()))
+            })
+            .collect();
+        let mut open: Vec<Option<usize>> = Vec::new();
+        let mut inner: Option<usize> = None;
+        let mut block_index: HashMap<usize, usize> = HashMap::new();
+        for &at in &braces {
+            if bytes[at] == b'{' {
+                let block = heads.get(&at).map(|name| {
+                    layout.blocks.push(ModBlock {
+                        name: name.clone(),
+                        open: at,
+                        close: bytes.len(),
+                        parent: inner,
+                    });
+                    block_index.insert(at, layout.blocks.len() - 1);
+                    inner = Some(at);
+                    at
+                });
+                open.push(block);
+                continue;
+            }
+            let Some(closed) = open.pop() else {
+                layout.balanced = false;
+                continue;
+            };
+            if let Some(block_open) = closed {
+                let index = block_index[&block_open];
+                layout.blocks[index].close = at;
+                inner = layout.blocks[index].parent;
+            }
+        }
+        if !open.is_empty() {
+            layout.balanced = false;
+        }
+        layout.impl_bodies = impl_bodies(bytes, &braces);
+        // The `use` items, each with the block it binds its names in.
+        let mut items: Vec<(usize, usize, String, bool)> = Vec::new();
+        for captures in use_pattern().captures_iter(&code) {
+            let (Some(whole), Some(tree)) = (captures.get(0), captures.get(1)) else {
+                continue;
+            };
+            let keyword = whole.start() + whole.as_str().find("use").unwrap_or(0);
+            let is_pub = pub_before_pattern().is_match(tail_before(&code, keyword, 48));
+            items.push((whole.start(), keyword, tree.as_str().to_string(), is_pub));
+        }
+        let module_opens: HashSet<usize> = layout.blocks.iter().map(|b| b.open).collect();
+        let scopes = use_scopes(bytes, &items, &braces, &module_opens);
+        for (index, (at, _, tree, is_pub)) in items.into_iter().enumerate() {
+            let scope = scopes.as_ref().and_then(|scopes| scopes[index]);
+            for (segs, local) in use_tree_bindings(&tree) {
+                // A macro's own `use $crate::…` names no module of this file's.
+                if segs.first().is_none_or(|first| first.starts_with('$')) {
+                    continue;
+                }
+                layout.uses.push(UsePath {
+                    segs,
+                    local,
+                    at,
+                    is_pub,
+                    scope,
+                });
+            }
+        }
+        for (index, path) in layout.uses.iter().enumerate() {
+            match (&path.local, path.is_std()) {
+                (Some(local), true) => layout
+                    .std_named
+                    .entry(local.clone())
+                    .or_default()
+                    .push(index),
+                (Some(local), false) => layout.named.entry(local.clone()).or_default().push(index),
+                (None, true) => {}
+                (None, false) => layout.globs.push(index),
+            }
+        }
+        // `#[path = "…"] mod imp;`, `#[cfg_attr(docsrs, path = "…")] pub mod de;`
+        for captures in path_mod_pattern().captures_iter(&code) {
+            if let Some(name) = captures.get(1) {
+                layout.path_mods.insert(name.as_str().to_string());
+            }
+        }
+        layout
+    }
+
+    /// The bindings of `name` the project's (or an outside crate's) `use`s
+    /// make.
+    pub(crate) fn named(&self, name: &str) -> impl Iterator<Item = &UsePath> {
+        self.named
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|index| &self.uses[*index])
+    }
+
+    fn std_named(&self, name: &str) -> impl Iterator<Item = &UsePath> {
+        self.std_named
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|index| &self.uses[*index])
+    }
+
+    /// The project's globs.
+    pub(crate) fn globs(&self) -> impl Iterator<Item = &UsePath> {
+        self.globs.iter().map(|index| &self.uses[*index])
+    }
+
+    /// The offset of 1-based `line`, `column` (bytes).
+    pub(crate) fn offset(&self, line: i64, column: i64) -> usize {
+        let line = usize::try_from(line.max(1) - 1).unwrap_or(0);
+        self.line_starts.get(line).copied().unwrap_or(0)
+            + usize::try_from(column.max(0)).unwrap_or(0)
+    }
+
+    fn block(&self, open: usize) -> Option<&ModBlock> {
+        self.blocks.iter().find(|block| block.open == open)
+    }
+
+    /// Whether `offset` lies in the body of an `impl` or `trait` block.
+    pub(crate) fn in_impl_body(&self, offset: usize) -> bool {
+        self.impl_bodies
+            .iter()
+            .any(|(open, close)| *open < offset && offset < *close)
+    }
+}
+
+/// The bodies of the `impl` and `trait` items of blanked `code`: `impl<T>
+/// … {` and `trait Name … {`, never the `impl Trait` of a type, which
+/// follows a `:`, `(`, `,`, `<`, `&` or `->` (upstream `readRustScopes`).
+fn impl_bodies(code: &[u8], braces: &[usize]) -> Vec<(usize, usize)> {
+    let mut close: HashMap<usize, usize> = HashMap::new();
+    let mut stack = Vec::new();
+    for &at in braces {
+        if code[at] == b'{' {
+            stack.push(at);
+        } else if let Some(open) = stack.pop() {
+            close.insert(open, at);
+        }
+    }
+    let word = |at: usize, word: &[u8]| {
+        code.get(at..at + word.len()) == Some(word)
+            && (at == 0 || !(code[at - 1].is_ascii_alphanumeric() || code[at - 1] == b'_'))
+            && !code
+                .get(at + word.len())
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    };
+    let mut out = Vec::new();
+    for at in 0..code.len() {
+        let keyword: &[u8] = if word(at, b"impl") {
+            b"impl"
+        } else if word(at, b"trait") {
+            b"trait"
+        } else {
+            continue;
+        };
+        if keyword == b"impl" {
+            let mut k = at;
+            while k > 0 && code[k - 1].is_ascii_whitespace() {
+                k -= 1;
+            }
+            if k > 0 {
+                let before = &code[k.saturating_sub(7)..k];
+                if !b"{};]".contains(&code[k - 1])
+                    && !before.ends_with(b"unsafe")
+                    && !before.ends_with(b"default")
+                {
+                    continue;
+                }
+            }
+        }
+        let mut p = at + keyword.len();
+        let mut depth = 0usize;
+        while p < code.len() {
+            match code[p] {
+                b'{' if depth == 0 => break,
+                b';' | b'}' if depth == 0 => {
+                    p = code.len();
+                    break;
+                }
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            p += 1;
+        }
+        if let Some(&end) = close.get(&p) {
+            out.push((p, end));
+        }
+    }
+    out
+}
+
+/// The block each `use` item (ascending offsets) is written in, read from
+/// the file's code braces: the innermost one around it that is no module's
+/// own. An inline `mod … {` is the module's, and a macro's braces
+/// (`cfg_rt! {`, `macro_rules! m {`), with every brace in them, are the
+/// scope around them. `None` when the braces don't pair.
+fn use_scopes(
+    code: &[u8],
+    items: &[(usize, usize, String, bool)],
+    braces: &[usize],
+    module_opens: &HashSet<usize>,
+) -> Option<Vec<Option<(usize, usize)>>> {
+    let mut out: Vec<Option<usize>> = Vec::with_capacity(items.len());
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut open: Vec<Brace> = Vec::new();
+    let innermost = |open: &[Brace]| -> Option<usize> {
+        for entry in open.iter().rev() {
+            match entry {
+                Brace::Macro => {}
+                Brace::Module => return None,
+                Brace::Block(index) => return Some(*index),
+            }
+        }
+        None
+    };
+    let mut next = 0;
+    for &at in braces {
+        while next < items.len() && items[next].1 < at {
+            out.push(innermost(&open));
+            next += 1;
+        }
+        if code[at] == b'{' {
+            let entry = if module_opens.contains(&at) {
+                Brace::Module
+            } else if matches!(open.last(), Some(Brace::Macro)) || is_macro_brace(code, at) {
+                Brace::Macro
+            } else {
+                blocks.push((at, code.len()));
+                Brace::Block(blocks.len() - 1)
+            };
+            open.push(entry);
+            continue;
+        }
+        match open.pop()? {
+            Brace::Block(index) => blocks[index].1 = at,
+            Brace::Module | Brace::Macro => {}
+        }
+    }
+    if !open.is_empty() {
+        return None;
+    }
+    while next < items.len() {
+        out.push(innermost(&open));
+        next += 1;
+    }
+    Some(
+        out.into_iter()
+            .map(|index| index.map(|index| blocks[index]))
+            .collect(),
+    )
+}
+
+// ----- the crate graph --------------------------------------------------------
+
+/// A dependency a manifest declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManifestDependency {
+    /// The name code writes for it (`futures_util`).
+    key: String,
+    /// The package it is: its key, unless `package = "…"` renames it.
+    package: String,
+    /// Its `path = "…"`, from the manifest's directory.
+    path: Option<String>,
+    /// `workspace = true`.
+    workspace: bool,
+    kind: DependencyKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DependencyKind {
+    Normal,
+    Dev,
+    Build,
+    Workspace,
+}
+
+fn dependency_header_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(
+            r"^(?:(workspace)\.|target\..+\.)?(dev-|build-)?dependencies(?:\.([A-Za-z0-9_-]+))?$",
+        )
+        .expect("Cargo dependency header")
+    })
+}
+
+fn dependency_line_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r#"^"?([A-Za-z0-9_-]+)"?\s*(?:\.\s*([A-Za-z_-]+)\s*)?=\s*(.*)$"#)
+            .expect("Cargo dependency line")
+    })
+}
+
+fn field_pattern(field: &str) -> Regex {
+    Regex::new(&format!(r#"(?-u:\b){field}\s*=\s*"([^"]+)""#)).expect("Cargo field")
+}
+
+fn package_field() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| field_pattern("package"))
+}
+
+fn path_field() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| field_pattern("path"))
+}
+
+fn workspace_field() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?-u:\b)workspace\s*=\s*true(?-u:\b)").expect("Cargo workspace field")
+    })
+}
+
+fn manifest_line(raw: &str) -> &str {
+    raw.split('#').next().unwrap_or_default().trim()
+}
+
+/// A manifest's dependencies, however each is written: `foo = "1"`, an
+/// inline table, dotted keys (`foo.workspace = true`) or a
+/// `[dependencies.foo]` table of its own (upstream
+/// `rustManifestDependencies`).
+fn manifest_dependencies(text: &str) -> Vec<ManifestDependency> {
+    let mut deps: BTreeMap<(DependencyKind, String), ManifestDependency> = BTreeMap::new();
+    fn entry<'d>(
+        deps: &'d mut BTreeMap<(DependencyKind, String), ManifestDependency>,
+        kind: DependencyKind,
+        name: &str,
+    ) -> &'d mut ManifestDependency {
+        let key = name.replace('-', "_");
+        deps.entry((kind, key.clone()))
+            .or_insert_with(|| ManifestDependency {
+                key: key.clone(),
+                package: key,
+                path: None,
+                workspace: false,
+                kind,
+            })
+    }
+    fn read(dep: &mut ManifestDependency, fields: &str) {
+        if let Some(package) = package_field().captures(fields).and_then(|c| c.get(1)) {
+            dep.package = package.as_str().replace('-', "_");
+        }
+        if let Some(path) = path_field().captures(fields).and_then(|c| c.get(1)) {
+            dep.path = Some(path.as_str().replace('\\', "/"));
+        }
+        if workspace_field().is_match(fields) {
+            dep.workspace = true;
+        }
+    }
+    let mut kind: Option<DependencyKind> = None;
+    let mut table: Option<(DependencyKind, String)> = None;
+    for raw in text.lines() {
+        let line = manifest_line(raw);
+        if line.starts_with('[') {
+            kind = None;
+            table = None;
+            let header = line.trim_start_matches('[').trim_end_matches(']').trim();
+            if line.starts_with("[[") {
+                continue;
+            }
+            if let Some(captures) = dependency_header_pattern().captures(header) {
+                let of = if captures.get(1).is_some() {
+                    DependencyKind::Workspace
+                } else {
+                    match captures.get(2).map(|m| m.as_str()) {
+                        Some("dev-") => DependencyKind::Dev,
+                        Some("build-") => DependencyKind::Build,
+                        _ => DependencyKind::Normal,
+                    }
+                };
+                match captures.get(3) {
+                    Some(name) => {
+                        let key = entry(&mut deps, of, name.as_str()).key.clone();
+                        table = Some((of, key));
+                    }
+                    None => kind = Some(of),
+                }
+            }
+            continue;
+        }
+        if let Some(table) = &table {
+            if let Some(dep) = deps.get_mut(table) {
+                read(dep, line);
+            }
+            continue;
+        }
+        let Some(of) = kind else {
+            continue;
+        };
+        let Some(captures) = dependency_line_pattern().captures(line) else {
+            continue;
+        };
+        let (Some(name), Some(value)) = (captures.get(1), captures.get(3)) else {
+            continue;
+        };
+        let fields = match captures.get(2) {
+            Some(dotted) => format!("{} = {}", dotted.as_str(), value.as_str()),
+            None => value.as_str().to_string(),
+        };
+        read(entry(&mut deps, of, name.as_str()), &fields);
+    }
+    deps.into_values().collect()
+}
+
+/// A manifest's `[package] name`, read in its section.
+fn package_name(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for raw in text.lines() {
+        let line = manifest_line(raw);
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("name") else {
+            continue;
+        };
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches(['"', '\'']).trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// The target roots a manifest names with a `path` of their own: `[lib]`,
+/// each `[[bin]]`, and each `[[example]]`, `[[test]]` and `[[bench]]`, as
+/// written.
+fn target_paths(text: &str) -> (Option<String>, Vec<String>, Vec<String>) {
+    #[derive(PartialEq)]
+    enum Table {
+        Lib,
+        Bin,
+        Other,
+        None,
+    }
+    let mut table = Table::None;
+    let (mut lib, mut bins, mut others) = (None, Vec::new(), Vec::new());
+    for raw in text.lines() {
+        let line = manifest_line(raw);
+        if line.starts_with('[') {
+            table = match line {
+                "[lib]" => Table::Lib,
+                "[[bin]]" => Table::Bin,
+                "[[example]]" | "[[test]]" | "[[bench]]" => Table::Other,
+                _ => Table::None,
+            };
+            continue;
+        }
+        if table == Table::None {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("path") else {
+            continue;
+        };
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let Some(value) = value
+            .strip_prefix('"')
+            .and_then(|v| v.split('"').next())
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.split('\'').next()))
+        else {
+            continue;
+        };
+        let value = value.replace('\\', "/");
+        match table {
+            Table::Lib => lib = Some(value),
+            Table::Bin => bins.push(value),
+            Table::Other => others.push(value),
+            Table::None => {}
+        }
+    }
+    (lib, bins, others)
+}
+
+/// A path a manifest in `dir` writes, as a project path; `None` when it
+/// leaves the project, which nothing here reads or names.
+fn manifest_join(dir: &str, relative: &str) -> Option<String> {
+    let joined = pathutil::lexical_relative(&join(dir, relative))?;
+    let joined = joined.trim_end_matches('/').to_string();
+    Some(if joined == "." { String::new() } else { joined })
+}
+
+/// One of the project's crates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RustCrate {
+    /// Its package name as code writes it (`tokio_test`).
+    pub(crate) name: String,
+    /// Each dependency of any kind that is a project crate: the name code
+    /// writes → that crate's directory.
+    pub(crate) keys: BTreeMap<String, String>,
+    /// The library root its manifest gives a `path` of its own.
+    pub(crate) lib: Option<String>,
+    /// The binaries' roots its manifest gives a `path`.
+    pub(crate) bins: Vec<String>,
+    /// The examples', tests' and benches' roots its manifest gives a `path`.
+    pub(crate) others: Vec<String>,
+}
+
+/// The project's crates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RustCrateGraph {
+    /// The project's crates by directory: the root package's is `""`.
+    pub(crate) crates: BTreeMap<String, RustCrate>,
+}
+
+impl RustCrateGraph {
+    /// The crates of every manifest at or above an indexed `.rs` file, the
+    /// root's included, read as source files are (a regular file within the
+    /// size limit, under the root).
+    pub fn load(project_root: &str, files: &[String]) -> Self {
+        let read = |relative: &str| -> Option<String> {
+            let path = pathutil::lexical_path_within_root(project_root, relative)?;
+            crate::context::read_source_file(
+                &path,
+                relative,
+                codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
+            )
+        };
+        let mut manifests: BTreeMap<String, String> = BTreeMap::new();
+        for relative in crate::rust_scope::rust_manifest_inputs(files) {
+            if let Some(text) = read(&relative) {
+                manifests.insert(parent_dir(&relative), text);
+            }
+        }
+        Self::of(&manifests)
+    }
+
+    /// The graph of `manifests`, by directory.
+    pub(crate) fn of(manifests: &BTreeMap<String, String>) -> Self {
+        let mut graph = Self::default();
+        let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+        for (dir, text) in manifests {
+            let Some(name) = package_name(text).map(|name| name.replace('-', "_")) else {
+                continue;
+            };
+            let (lib, bins, others) = target_paths(text);
+            let files = |paths: Vec<String>| -> Vec<String> {
+                paths
+                    .into_iter()
+                    .filter_map(|path| manifest_join(dir, &path))
+                    .collect()
+            };
+            by_name.entry(name.clone()).or_insert_with(|| dir.clone());
+            graph.crates.insert(
+                dir.clone(),
+                RustCrate {
+                    name,
+                    lib: lib.and_then(|lib| manifest_join(dir, &lib)),
+                    bins: files(bins),
+                    others: files(others),
+                    ..RustCrate::default()
+                },
+            );
+        }
+        let inherited: BTreeMap<String, ManifestDependency> = manifests
+            .get("")
+            .map(|text| manifest_dependencies(text))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|dep| dep.kind == DependencyKind::Workspace)
+            .map(|dep| (dep.key.clone(), dep))
+            .collect();
+        let dirs: Vec<String> = graph.crates.keys().cloned().collect();
+        for dir in &dirs {
+            for dep in manifest_dependencies(&manifests[dir]) {
+                if dep.kind == DependencyKind::Workspace {
+                    continue;
+                }
+                let shared = dep.workspace.then(|| inherited.get(&dep.key)).flatten();
+                let at = match shared {
+                    Some(shared) => shared.path.as_deref().and_then(|p| manifest_join("", p)),
+                    None => dep.path.as_deref().and_then(|p| manifest_join(dir, p)),
+                };
+                let to = match at {
+                    Some(at) if graph.crates.contains_key(&at) => Some(at),
+                    // A path written, but no crate the project holds there,
+                    // or one that leaves the root: an outside crate.
+                    Some(_) => None,
+                    None if dep.path.is_some() || shared.is_some_and(|s| s.path.is_some()) => None,
+                    None => by_name
+                        .get(shared.map_or(&dep.package, |shared| &shared.package))
+                        .cloned(),
+                };
+                let Some(to) = to.filter(|to| to != dir) else {
+                    continue;
+                };
+                let entry = graph.crates.get_mut(dir).expect("a crate of the graph");
+                entry.keys.insert(dep.key.clone(), to);
+            }
+        }
+        graph
+    }
+
+    /// The directory of the crate `file` is in: the deepest one that holds
+    /// it, the root package's (`""`), or `None`.
+    pub(crate) fn crate_dir_of(&self, file: &str) -> Option<&str> {
+        let mut best: Option<&str> = self.crates.contains_key("").then_some("");
+        for dir in self.crates.keys() {
+            if !dir.is_empty()
+                && file.starts_with(dir.as_str())
+                && file.as_bytes().get(dir.len()) == Some(&b'/')
+                && best.is_none_or(|best| dir.len() > best.len())
+            {
+                best = Some(dir.as_str());
+            }
+        }
+        best
+    }
+}
+
+// ----- the module tree --------------------------------------------------------
+
+/// A Rust module, by where its items are written.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RustModule {
+    /// The file its items are written in.
+    pub(crate) file: String,
+    /// Where the files of the modules it declares live: `src/sync` for
+    /// `src/sync/mod.rs` and `src/sync.rs` alike.
+    pub(crate) dir: String,
+    /// Its block's open brace, for a module declared inline; `None` for the
+    /// file's own.
+    pub(crate) block: Option<usize>,
+    /// A crate's root, which nothing is above.
+    pub(crate) root: bool,
+    /// The package's other root, which holds crate-root items too: the
+    /// `main.rs` beside its `lib.rs`.
+    pub(crate) alt: Option<String>,
+}
+
+/// Where a walk ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Walked {
+    Module(RustModule),
+    /// The standard library, or a crate from outside the project.
+    Outside,
+}
+
+/// The ids a lookup found, in the order found.
+type Ids = Arc<Vec<String>>;
+
+type ScopedKey = (String, i64, i64, String, String);
+
+/// A file's nodes by name.
+type NamesInFile = Arc<HashMap<String, Vec<Arc<Node>>>>;
+
+/// A `use`'s items where a reference is: file, name, block, `use` offset.
+type VisibleKey = (String, String, i64, usize);
+
+/// The memos of one resolution pass.
+#[derive(Debug, Default)]
+pub struct RustTables {
+    graph: OnceLock<Arc<RustCrateGraph>>,
+    names_in_file: Mutex<HashMap<String, NamesInFile>>,
+    use_items: Mutex<HashMap<(String, String), Option<Ids>>>,
+    visible_items: Mutex<HashMap<VisibleKey, Option<Ids>>>,
+    path_targets: Mutex<HashMap<String, Option<String>>>,
+    scoped: Mutex<HashSet<ScopedKey>>,
+}
+
+impl RustTables {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// One resolution question's view of the project's Rust modules.
+struct Modules<'c> {
+    context: &'c dyn ResolutionContext,
+    tables: Arc<RustTables>,
+    graph: Arc<RustCrateGraph>,
+    outside: Arc<crate::rust_scope::RustCrates>,
+}
+
+fn modules(context: &dyn ResolutionContext) -> Modules<'_> {
+    let tables = context.rust_tables();
+    let graph = Arc::clone(tables.graph.get_or_init(|| {
+        Arc::new(RustCrateGraph::load(
+            context.get_project_root(),
+            &context.get_all_files_shared(),
+        ))
+    }));
+    Modules {
+        context,
+        tables,
+        graph,
+        outside: context.get_rust_crates(),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Modules<'_> {
+    /// `file`'s layout; an unreadable file's is an empty one, as an empty
+    /// file's is.
+    fn layout(&self, file: &str) -> Option<Arc<RustLayout>> {
+        static EMPTY: OnceLock<Arc<RustLayout>> = OnceLock::new();
+        Some(
+            self.context
+                .source_facts(file)
+                .map(|facts| facts.rust_layout())
+                .unwrap_or_else(|| {
+                    Arc::clone(EMPTY.get_or_init(|| Arc::new(RustLayout::read(""))))
+                }),
+        )
+    }
+
+    fn exists(&self, file: &str) -> bool {
+        self.context.is_indexed_file(file)
+    }
+
+    fn nodes_named(&self, file: &str, name: &str) -> Vec<Arc<Node>> {
+        let index = {
+            let hit = lock(&self.tables.names_in_file).get(file).cloned();
+            match hit {
+                Some(index) => index,
+                None => {
+                    let mut index: HashMap<String, Vec<Arc<Node>>> = HashMap::new();
+                    for node in self.context.get_nodes_in_file_shared(file) {
+                        index.entry(node.name.clone()).or_default().push(node);
+                    }
+                    let index = Arc::new(index);
+                    lock(&self.tables.names_in_file).insert(file.to_string(), Arc::clone(&index));
+                    index
+                }
+            }
+        };
+        index.get(name).cloned().unwrap_or_default()
+    }
+
+    fn crate_of(&self, file: &str) -> Option<(&str, &RustCrate)> {
+        let dir = self.graph.crate_dir_of(file)?;
+        Some((dir, &self.graph.crates[dir]))
+    }
+
+    /// Whether a Rust file is a Cargo target's root: `src/lib.rs`,
+    /// `src/main.rs`, `src/bin/x.rs`, `tests/x.rs`, `build.rs`, or one its
+    /// manifest names.
+    fn is_target_root(&self, file: &str) -> bool {
+        let Some((dir, krate)) = self.crate_of(file) else {
+            let base = pathutil::basename(file);
+            return base == "lib.rs" || base == "main.rs";
+        };
+        if krate.lib.as_deref() == Some(file)
+            || krate.bins.iter().any(|bin| bin == file)
+            || krate.others.iter().any(|other| other == file)
+        {
+            return true;
+        }
+        let rel = if dir.is_empty() {
+            file
+        } else {
+            &file[dir.len() + 1..]
+        };
+        if matches!(rel, "src/lib.rs" | "src/main.rs" | "build.rs") {
+            return true;
+        }
+        let target = |prefix: &str| {
+            rel.strip_prefix(prefix).is_some_and(|rest| {
+                let mut parts = rest.split('/');
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some(name), None, None) => name.ends_with(".rs") && name.len() > 3,
+                    (Some(name), Some("main.rs"), None) => !name.is_empty(),
+                    _ => false,
+                }
+            })
+        };
+        target("src/bin/") || target("tests/") || target("examples/") || target("benches/")
+    }
+
+    /// The module a Rust file is, at its own top level.
+    fn file_module(&self, file: &str) -> RustModule {
+        let root = self.is_target_root(file);
+        let dir = if root || pathutil::basename(file) == "mod.rs" {
+            parent_dir(file)
+        } else {
+            file.strip_suffix(".rs").unwrap_or(file).to_string()
+        };
+        RustModule {
+            file: file.to_string(),
+            dir,
+            block: None,
+            root,
+            alt: None,
+        }
+    }
+
+    /// The module `offset` in `file` is written in: the file's, or the
+    /// inline one around it.
+    fn module_at(&self, file: &str, offset: usize) -> RustModule {
+        let own = self.file_module(file);
+        let Some(layout) = self.layout(file) else {
+            return own;
+        };
+        let Some(open) = block_at(&layout.blocks, offset) else {
+            return own;
+        };
+        let mut names = Vec::new();
+        let mut at = Some(open);
+        while let Some(block) = at.and_then(|open| layout.block(open)) {
+            names.push(block.name.clone());
+            at = block.parent;
+        }
+        let mut dir = own.dir;
+        for name in names.iter().rev() {
+            dir = join(&dir, name);
+        }
+        RustModule {
+            file: file.to_string(),
+            dir,
+            block: Some(open),
+            root: false,
+            alt: None,
+        }
+    }
+
+    fn root_module(file: String) -> RustModule {
+        RustModule {
+            dir: parent_dir(&file),
+            file,
+            block: None,
+            root: true,
+            alt: None,
+        }
+    }
+
+    /// The root of the crate `file` is in — what its `crate::` names: a
+    /// test, example, bench or bin target's own file, else the package's
+    /// `src/lib.rs` (or `src/main.rs`); in no crate the manifests name, the
+    /// nearest `lib.rs` or `main.rs` above it. `None` when no single root is
+    /// the file's: a `tests/support/` module serves every test that declares
+    /// it.
+    fn crate_root_module(&self, file: &str) -> Option<RustModule> {
+        let Some((dir, krate)) = self.crate_of(file) else {
+            return self.nearest_root_module(file);
+        };
+        if krate.others.iter().any(|other| other == file) {
+            return Some(Self::root_module(file.to_string()));
+        }
+        let base = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let rel = &file[base.len()..];
+        for prefix in ["src/bin/", "tests/", "examples/", "benches/"] {
+            let Some(rest) = rel.strip_prefix(prefix) else {
+                continue;
+            };
+            let (name, nested) = match rest.split_once('/') {
+                Some((name, _)) => (name, true),
+                None => (rest, false),
+            };
+            if !nested && name.ends_with(".rs") && name.len() > 3 {
+                return self
+                    .exists(file)
+                    .then(|| Self::root_module(file.to_string()));
+            }
+            if nested && !name.is_empty() {
+                let main = format!("{base}{prefix}{name}/main.rs");
+                return self.exists(&main).then(|| Self::root_module(main));
+            }
+        }
+        if !rel.starts_with("src/") {
+            // A root its manifest places elsewhere: the nearest one whose
+            // directory holds the file.
+            let holds = |root: &&String| {
+                let root_dir = parent_dir(root);
+                (root_dir.is_empty()
+                    || (file.starts_with(root_dir.as_str())
+                        && file.as_bytes().get(root_dir.len()) == Some(&b'/')))
+                    && self.exists(root)
+            };
+            let own = krate
+                .lib
+                .iter()
+                .chain(&krate.bins)
+                .filter(holds)
+                .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| b.cmp(a)));
+            return own.map(|root| Self::root_module(root.clone()));
+        }
+        let lib = format!("{base}src/lib.rs");
+        let main = format!("{base}src/main.rs");
+        let (has_lib, has_main) = (self.exists(&lib), self.exists(&main));
+        if !has_lib && !has_main {
+            return None;
+        }
+        let (root, alt) = if has_main && (file == main || !has_lib) {
+            (main, has_lib.then_some(lib))
+        } else {
+            (lib, has_main.then_some(main))
+        };
+        Some(RustModule {
+            file: root,
+            dir: format!("{base}src"),
+            block: None,
+            root: true,
+            alt,
+        })
+    }
+
+    /// For a file no manifest covers, the crate root nearest above it.
+    fn nearest_root_module(&self, file: &str) -> Option<RustModule> {
+        let mut dir = parent_dir(file);
+        for _ in 0..64 {
+            for name in ["lib.rs", "main.rs"] {
+                let root = join(&dir, name);
+                if self.exists(&root) {
+                    return Some(RustModule {
+                        file: root,
+                        dir,
+                        block: None,
+                        root: true,
+                        alt: None,
+                    });
+                }
+            }
+            if dir.is_empty() {
+                return None;
+            }
+            dir = parent_dir(&dir);
+        }
+        None
+    }
+
+    /// The root of a project crate's library: what a path that starts with
+    /// the crate's name walks from.
+    fn lib_module(&self, crate_dir: &str) -> Option<RustModule> {
+        let file = self
+            .graph
+            .crates
+            .get(crate_dir)
+            .and_then(|krate| krate.lib.clone())
+            .unwrap_or_else(|| join(crate_dir, "src/lib.rs"));
+        self.exists(&file).then(|| Self::root_module(file))
+    }
+
+    /// The module `name` that `m` declares: inline (`mod name { … }`), else
+    /// `<name>.rs` or `<name>/mod.rs` in its directory, else one it passes on
+    /// under that name. `None` for one a `#[path]` puts elsewhere, whose
+    /// file cannot be told from its name.
+    fn submodule(&self, m: &RustModule, name: &str, depth: usize) -> Option<RustModule> {
+        let dir = join(&m.dir, name);
+        let layout = self.layout(&m.file)?;
+        if layout.path_mods.contains(name) {
+            return None;
+        }
+        if let Some(block) = layout
+            .blocks
+            .iter()
+            .find(|block| block.name == name && block.parent == m.block)
+        {
+            return Some(RustModule {
+                file: m.file.clone(),
+                dir,
+                block: Some(block.open),
+                root: false,
+                alt: None,
+            });
+        }
+        for file in [format!("{dir}.rs"), format!("{dir}/mod.rs")] {
+            if self.exists(&file) {
+                return Some(RustModule {
+                    file,
+                    dir,
+                    block: None,
+                    root: false,
+                    alt: None,
+                });
+            }
+        }
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        for path in layout.named(name) {
+            if path.scope.is_some() || block_at(&layout.blocks, path.at) != m.block {
+                continue;
+            }
+            if let Some(Walked::Module(passed)) = self.walk(&path.segs, m, depth + 1) {
+                return Some(passed);
+            }
+        }
+        None
+    }
+
+    /// The module `m` is declared in — what `super::` names — or `None`
+    /// above a crate's root.
+    fn super_module(&self, m: &RustModule) -> Option<RustModule> {
+        if let Some(open) = m.block {
+            let layout = self.layout(&m.file)?;
+            let parent = layout.block(open)?.parent;
+            return Some(match parent {
+                Some(parent) => RustModule {
+                    file: m.file.clone(),
+                    dir: parent_dir(&m.dir),
+                    block: Some(parent),
+                    root: false,
+                    alt: None,
+                },
+                None => self.file_module(&m.file),
+            });
+        }
+        if m.root {
+            return None;
+        }
+        let dir = parent_dir(&m.dir);
+        let mut files = vec![join(&dir, "mod.rs")];
+        if !dir.is_empty() {
+            files.push(format!("{dir}.rs"));
+        }
+        files.push(join(&dir, "lib.rs"));
+        files.push(join(&dir, "main.rs"));
+        files
+            .into_iter()
+            .find(|file| self.exists(file))
+            .map(|file| self.file_module(&file))
+    }
+
+    /// The module the segments of a path walk to from `from`, the module
+    /// the path is written in: `crate::`, `self::` and `super::` as Rust
+    /// reads them; a module `from` declares (2018 paths start from the
+    /// current module); a project crate by the name its manifest gives the
+    /// file's crate, or by its own. [`Walked::Outside`] for the standard
+    /// library and every other crate; `None` when a step finds no module
+    /// the project holds.
+    fn walk(&self, segs: &[String], from: &RustModule, depth: usize) -> Option<Walked> {
+        let Some((first, rest)) = segs.split_first() else {
+            return Some(Walked::Module(from.clone()));
+        };
+        let mut at = match first.as_str() {
+            "crate" => self.crate_root_module(&from.file),
+            "self" => Some(from.clone()),
+            "super" => self.super_module(from),
+            root if STD_ROOTS.contains(&root) => return Some(Walked::Outside),
+            head => match self.submodule(from, head, depth) {
+                Some(module) => Some(module),
+                None => {
+                    let own = self.crate_of(&from.file);
+                    let dep = own.and_then(|(dir, krate)| {
+                        if krate.name == head {
+                            Some(dir.to_string())
+                        } else {
+                            krate.keys.get(head).cloned()
+                        }
+                    });
+                    match dep {
+                        Some(dep) => self.lib_module(&dep),
+                        None if self.outside.dependencies.contains(head) => {
+                            return Some(Walked::Outside);
+                        }
+                        None => None,
+                    }
+                }
+            },
+        };
+        for seg in rest {
+            let module = at?;
+            at = match seg.as_str() {
+                "self" => Some(module),
+                "super" => self.super_module(&module),
+                name => self.submodule(&module, name, depth),
+            };
+        }
+        at.map(Walked::Module)
+    }
+
+    /// The items `m` declares as `name` at its own level: not in a module it
+    /// declares inline, nor inside a function. With `public_only`, only its
+    /// `pub` ones.
+    fn declared_items(&self, m: &RustModule, name: &str, public_only: bool) -> Vec<Arc<Node>> {
+        let mut out = Vec::new();
+        for file in std::iter::once(&m.file).chain(&m.alt) {
+            let Some(layout) = self.layout(file) else {
+                continue;
+            };
+            let block = if *file == m.file { m.block } else { None };
+            for node in self.nodes_named(file, name) {
+                if node.language != Language::Rust
+                    || node.qualified_name != name
+                    || !is_module_item_kind(node.kind)
+                    || (public_only && node.visibility.as_deref() == Some("private"))
+                {
+                    continue;
+                }
+                let at = layout.offset(node.start_line, node.start_column);
+                // An `impl`'s or a trait's associated item is the type's.
+                if block_at(&layout.blocks, at) == block && !layout.in_impl_body(at) {
+                    out.push(node);
+                }
+            }
+        }
+        out
+    }
+
+    /// The items named `name` in module `m`, as Rust looks a name up in a
+    /// module: the ones it declares, else the ones its `use`s of that name
+    /// bring in, else the ones its globs do. An outside crate's add
+    /// nothing. `None` when one of them can't be followed. `public_only` is
+    /// a glob's view from outside the module.
+    fn module_items(
+        &self,
+        m: &RustModule,
+        name: &str,
+        seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+        public_only: bool,
+    ) -> Option<Vec<Arc<Node>>> {
+        let key = (m.file.clone(), m.block, name.to_string(), public_only);
+        if seen.contains(&key) {
+            return Some(Vec::new());
+        }
+        if seen.len() >= MAX_OPEN_LOOKUPS {
+            return None;
+        }
+        let layout = self.layout(&m.file)?;
+        if !layout.balanced {
+            return None;
+        }
+        seen.insert(key.clone());
+        let result = (|| {
+            let declared = self.declared_items(m, name, public_only);
+            if !declared.is_empty() {
+                return Some(declared);
+            }
+            let here = |path: &UsePath| {
+                (path.is_pub || !public_only)
+                    && path.scope.is_none()
+                    && block_at(&layout.blocks, path.at) == m.block
+            };
+            let mut found = Vec::new();
+            for path in layout.named(name).filter(|path| here(path)) {
+                found.extend(self.use_path_items(&path.segs, m, seen)?);
+            }
+            // A `use` of the name shadows the globs.
+            if !found.is_empty() {
+                return Some(found);
+            }
+            let globs: Vec<UsePath> = layout.globs().filter(|path| here(path)).cloned().collect();
+            self.globbed_items(&globs, &|_| m.clone(), name, seen)
+        })();
+        seen.remove(&key);
+        result
+    }
+
+    /// The items named `name` that `globs` bring in, each walked from the
+    /// module `from_of` gives for it: all of it from inside, its public
+    /// part from anywhere else. `None` when one can't be followed and none
+    /// brings the name in.
+    fn globbed_items(
+        &self,
+        globs: &[UsePath],
+        from_of: &dyn Fn(&UsePath) -> RustModule,
+        name: &str,
+        seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+    ) -> Option<Vec<Arc<Node>>> {
+        let mut found = Vec::new();
+        let mut unknown = false;
+        for glob in globs {
+            let from = from_of(glob);
+            match self.walk(&glob.segs, &from, 0) {
+                Some(Walked::Outside) => {}
+                None => unknown = true,
+                Some(Walked::Module(module)) => {
+                    let public_only = !self.module_within(&from, &module);
+                    match self.module_items(&module, name, seen, public_only) {
+                        Some(items) => found.extend(items),
+                        None => unknown = true,
+                    }
+                }
+            }
+        }
+        (!found.is_empty() || !unknown).then_some(found)
+    }
+
+    /// Whether module `inner` is `outer` or one declared inside it, inline
+    /// or in a file below its directory.
+    fn module_within(&self, inner: &RustModule, outer: &RustModule) -> bool {
+        if inner.file == outer.file {
+            let Some(layout) = self.layout(&inner.file) else {
+                return inner.block == outer.block;
+            };
+            let mut at = inner.block;
+            loop {
+                if at == outer.block {
+                    return true;
+                }
+                match at {
+                    None => return false,
+                    Some(open) => at = layout.block(open).and_then(|block| block.parent),
+                }
+            }
+        }
+        let prefix = if outer.dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", outer.dir)
+        };
+        inner.file.starts_with(&prefix) && !(outer.dir.is_empty() && outer.block.is_some())
+    }
+
+    /// The items a `use` path names from `from`: its last segment's, in the
+    /// module the rest walks to — or, when that segment's parent is an enum
+    /// the module holds, the enum's variant.
+    fn use_path_items(
+        &self,
+        segs: &[String],
+        from: &RustModule,
+        seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+    ) -> Option<Vec<Arc<Node>>> {
+        if segs.len() < 2 {
+            return None;
+        }
+        let (last, prefix) = segs.split_last()?;
+        match self.walk(prefix, from, 0) {
+            Some(Walked::Outside) => return Some(Vec::new()),
+            Some(Walked::Module(module)) => return self.module_items(&module, last, seen, false),
+            None => {}
+        }
+        let owner = if segs.len() > 2 {
+            match self.walk(&segs[..segs.len() - 2], from, 0) {
+                Some(Walked::Module(module)) => module,
+                Some(Walked::Outside) => return Some(Vec::new()),
+                None => return None,
+            }
+        } else {
+            from.clone()
+        };
+        let enums: Vec<Arc<Node>> = self
+            .module_items(&owner, &segs[segs.len() - 2], seen, false)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|node| node.kind == NodeKind::Enum)
+            .collect();
+        if enums.is_empty() {
+            return None;
+        }
+        Some(
+            enums
+                .iter()
+                .flat_map(|item| self.enum_variants(item, last))
+                .collect(),
+        )
+    }
+
+    /// The variant `name` of a Rust enum: the member written inside its
+    /// braces, not a namesake's in the same file.
+    fn enum_variants(&self, item: &Node, name: &str) -> Vec<Arc<Node>> {
+        let qualified = format!("{}::{name}", item.qualified_name);
+        self.nodes_named(&item.file_path, name)
+            .into_iter()
+            .filter(|node| {
+                node.kind == NodeKind::EnumMember
+                    && node.qualified_name == qualified
+                    && node.start_line >= item.start_line
+                    && node.start_line <= item.end_line.max(item.start_line)
+            })
+            .collect()
+    }
+
+    /// The ids of what `paths` of `file` name, each walked from the module
+    /// it is written in; `None` if one can't be followed.
+    fn paths_items(&self, paths: &[UsePath], file: &str) -> Option<Ids> {
+        let mut ids: Vec<String> = Vec::new();
+        for path in paths {
+            let from = self.module_at(file, path.at);
+            for node in self.use_path_items(&path.segs, &from, &mut HashSet::new())? {
+                if !ids.contains(&node.id) {
+                    ids.push(node.id.clone());
+                }
+            }
+        }
+        Some(Arc::new(ids))
+    }
+
+    /// The ids of what the `use`s that bind `name` anywhere in `file`
+    /// name. `None` when the file binds no such name, or one of its paths
+    /// can't be followed.
+    fn use_items(&self, name: &str, file: &str) -> Option<Ids> {
+        let key = (file.to_string(), name.to_string());
+        if let Some(hit) = lock(&self.tables.use_items).get(&key) {
+            return hit.clone();
+        }
+        let layout = self.layout(file);
+        let ids = layout.filter(|layout| layout.balanced).and_then(|layout| {
+            let paths: Vec<UsePath> = layout.named(name).cloned().collect();
+            (!paths.is_empty())
+                .then(|| self.paths_items(&paths, file))
+                .flatten()
+        });
+        lock(&self.tables.use_items).insert(key, ids.clone());
+        ids
+    }
+
+    /// The `use`s that bind `name` at `offset` of `file`, as Rust scopes
+    /// them: those of the innermost block around it, else those of the
+    /// module it is written in. `None` when none binds it there, or the
+    /// file's braces don't close.
+    fn visible_use(&self, name: &str, file: &str, offset: usize) -> Option<VisibleUse> {
+        let layout = self.layout(file)?;
+        if !layout.balanced {
+            return None;
+        }
+        let module = block_at(&layout.blocks, offset);
+        let mut best: Option<VisibleUse> = None;
+        let candidates = layout
+            .named(name)
+            .map(|path| (path, false))
+            .chain(layout.std_named(name).map(|path| (path, true)));
+        for (path, std) in candidates {
+            if let Some((open, close)) = path.scope
+                && (offset <= open || offset >= close)
+            {
+                continue;
+            }
+            if block_at(&layout.blocks, path.at) != module {
+                continue;
+            }
+            let block = path.scope.map_or(-1, |(open, _)| open as i64);
+            match &best {
+                Some(current) if block < current.block => continue,
+                Some(current) if block == current.block => {}
+                _ => {
+                    best = Some(VisibleUse {
+                        paths: Vec::new(),
+                        std: Vec::new(),
+                        block,
+                    });
+                }
+            }
+            let current = best.as_mut().expect("a visible use");
+            if std {
+                current.std.push(path.clone());
+            } else {
+                current.paths.push(path.clone());
+            }
+        }
+        best
+    }
+
+    /// The ids of what the `use`s binding `name` where `reference` is name:
+    /// empty for a name only the standard library's `use` binds there;
+    /// where no `use` binds it there, those of the whole file.
+    fn use_items_at(&self, name: &str, reference: &RefView) -> Option<Ids> {
+        let offset = self.ref_offset(reference)?;
+        let Some(visible) = self.visible_use(name, &reference.file_path, offset) else {
+            return self.use_items(name, &reference.file_path);
+        };
+        if visible.paths.is_empty() {
+            return Some(Arc::new(Vec::new()));
+        }
+        let key = (
+            reference.file_path.clone(),
+            name.to_string(),
+            visible.block,
+            visible.paths[0].at,
+        );
+        if let Some(hit) = lock(&self.tables.visible_items).get(&key) {
+            return hit.clone();
+        }
+        let ids = self.paths_items(&visible.paths, &reference.file_path);
+        lock(&self.tables.visible_items).insert(key, ids.clone());
+        ids
+    }
+
+    fn ref_offset(&self, reference: &RefView) -> Option<usize> {
+        Some(
+            self.layout(&reference.file_path)?
+                .offset(reference.line, reference.column),
+        )
+    }
+}
+
+/// The `use`s that bind a name where a reference is.
+#[derive(Debug, Clone)]
+struct VisibleUse {
+    /// The project's paths among them (and an outside crate's).
+    paths: Vec<UsePath>,
+    /// The standard library's.
+    std: Vec<UsePath>,
+    /// The open brace of the block they are written in, or -1 for a `use`
+    /// of the module itself.
+    block: i64,
+}
+
+// ----- the questions resolution asks ----------------------------------------
+
+/// The ids of the items the `use`s binding `name` where `reference` is
+/// name (upstream `rustUseItemsAt`).
+pub(crate) fn use_items_at(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Vec<String>>> {
+    modules(context).use_items_at(name, reference)
+}
+
+/// Whether the `use` of `name` in scope where `reference` is sits in a
+/// block (a function's body or a block in one), not the module.
+pub(crate) fn block_use_binds(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let modules = modules(context);
+    modules
+        .ref_offset(reference)
+        .and_then(|offset| modules.visible_use(name, &reference.file_path, offset))
+        .is_some_and(|visible| visible.block >= 0)
+}
+
+/// Each name a non-std project `use` of `file` binds → the first segments
+/// of the paths that bind it (`crate`, `super`, `tokio_test`); a `use` from
+/// an outside crate binds none here.
+pub(crate) fn bound_from(
+    name: &str,
+    file: &str,
+    context: &dyn ResolutionContext,
+) -> BTreeSet<String> {
+    let modules = modules(context);
+    let Some(layout) = modules.layout(file) else {
+        return BTreeSet::new();
+    };
+    layout
+        .named(name)
+        .filter_map(|path| path.segs.first())
+        .filter(|root| !modules.outside.dependencies.contains(root.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Kinds a Rust path to a module's item names: never a method.
+fn is_path_item_kind(kind: NodeKind) -> bool {
+    is_module_item_kind(kind)
+}
+
+/// Whether `reference` was answered from the scope around it
+/// ([`match_use_bound_name`]): nothing else judges its name.
+pub(crate) fn is_scoped_reference(reference: &RefView, context: &dyn ResolutionContext) -> bool {
+    lock(&context.rust_tables().scoped).contains(&scoped_key(reference))
+}
+
+fn scoped_key(reference: &RefView) -> ScopedKey {
+    (
+        reference.file_path.clone(),
+        reference.line,
+        reference.column,
+        reference.reference_name.clone(),
+        reference.from_node_id.clone(),
+    )
+}
+
+/// The item a Rust path written in `reference`'s file names (upstream
+/// `rustPathTarget`, #3014): `crate::util::take`, `super::Item` (from an
+/// inline `mod tests { }` too), `util::take` through a module a `use` binds
+/// (one in the function first), a project crate's by its name — walking the
+/// modules from the one the path is written in, else, as a 2015 path, from
+/// its crate's root, to what the last module declares, passes on or globs
+/// in; in a `use`, an enum's variant too. Never a method, an associated item
+/// or a function's local item. `None` when the path names no module the
+/// project holds, or one that holds nothing by that name, and for one whose
+/// head a `use` takes from the standard library. A path through a type
+/// (`Widget::new`) is left to the rest of resolution.
+pub(crate) fn path_target(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let name = reference.reference_name.trim_start_matches("::");
+    let segs: Vec<String> = name.split("::").map(str::to_string).collect();
+    if segs.len() < 2 || !segs.iter().all(|seg| is_identifier(seg)) {
+        return None;
+    }
+    let variants = reference.reference_kind == EdgeKind::Imports;
+    let owner = &segs[segs.len() - 2];
+    if !variants && owner.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let modules = modules(context);
+    let offset = modules.ref_offset(reference)?;
+    let from = modules.module_at(&reference.file_path, offset);
+    let head = &segs[0];
+    let bare = !matches!(head.as_str(), "crate" | "self" | "super");
+    // A `use` in the function, or in a block of it, binds the head there
+    // alone, ahead of the module's own.
+    let mut head_use = None;
+    if bare && let Some(bound) = modules.visible_use(head, &reference.file_path, offset) {
+        if !bound.std.is_empty() && bound.paths.is_empty() {
+            return None;
+        }
+        if bound.block >= 0 && !bound.paths.is_empty() {
+            head_use = Some(bound);
+        }
+    }
+    let key = format!(
+        "{}\0{}\0{}\0{}\0{}",
+        reference.file_path,
+        from.block.map_or(-1, |open| open as i64),
+        u8::from(variants),
+        head_use.as_ref().map_or(String::new(), |used| format!(
+            "{}:{}",
+            used.block, used.paths[0].at
+        )),
+        segs.join("::")
+    );
+    if let Some(hit) = lock(&modules.tables.path_targets).get(&key) {
+        return hit
+            .as_ref()
+            .and_then(|id| context.get_node_by_id_shared(id));
+    }
+    let items = match &head_use {
+        Some(used) => {
+            let mut found = Vec::new();
+            let mut failed = false;
+            for path in &used.paths {
+                let mut walked = path.segs.clone();
+                walked.extend(segs[1..].iter().cloned());
+                let from = modules.module_at(&reference.file_path, path.at);
+                match modules.use_path_items(&walked, &from, &mut HashSet::new()) {
+                    Some(items) => found.extend(items),
+                    None => failed = true,
+                }
+            }
+            (!failed).then_some(found)
+        }
+        None => {
+            let mut items = modules.use_path_items(&segs, &from, &mut HashSet::new());
+            // As a 2015 path, from the crate's root — unless the module
+            // declares the head itself where a `#[path]` puts it.
+            if items.is_none()
+                && bare
+                && !modules
+                    .layout(&from.file)
+                    .is_some_and(|layout| layout.path_mods.contains(head.as_str()))
+                && let Some(root) = modules.crate_root_module(&reference.file_path)
+            {
+                items = modules.use_path_items(&segs, &root, &mut HashSet::new());
+            }
+            items
+        }
+    };
+    let target = items.and_then(|items| {
+        items.into_iter().find(|node| {
+            is_path_item_kind(node.kind) || (variants && node.kind == NodeKind::EnumMember)
+        })
+    });
+    lock(&modules.tables.path_targets).insert(key, target.as_ref().map(|node| node.id.clone()));
+    target
+}
+
+/// What a bare Rust name a `use` renames may be, by the reference's kind.
+fn renamed_kind_fits(reference: &RefView, kind: NodeKind) -> Option<bool> {
+    if reference.is_function_ref {
+        return Some(kind == NodeKind::Function);
+    }
+    Some(match reference.reference_kind {
+        EdgeKind::Calls => matches!(
+            kind,
+            NodeKind::Function
+                | NodeKind::Struct
+                | NodeKind::Union
+                | NodeKind::EnumMember
+                | NodeKind::Variable
+                | NodeKind::Constant
+        ),
+        EdgeKind::References => is_module_item_kind(kind) || kind == NodeKind::EnumMember,
+        _ => return None,
+    })
+}
+
+/// A bare Rust name as the scope around it binds it, which a match by its
+/// name can't read (upstream `matchRustUseBoundName`, #3014):
+///
+/// - a call to a name a local binds there — a parameter, a `let`, a
+///   closure's parameter, nearer than any `use` of the name — calls that
+///   local: `Some(None)`, unless the local is a `let` holding a function by
+///   its path, which is that function;
+/// - a name a `use` renames (`use crate::util::take as consume; consume()`)
+///   is the item its path names, which no declaration carries by that name,
+///   or nothing: a rename of a std item, or of one the walk can't follow.
+///
+/// `None` otherwise.
+pub(crate) fn match_use_bound_name(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Option<ResolvedRef>> {
+    if reference.language != Language::Rust {
+        return None;
+    }
+    renamed_kind_fits(reference, NodeKind::Function)?;
+    let name = reference.reference_name.as_str();
+    if !is_identifier(name) {
+        return None;
+    }
+    let facts = context.source_facts(&reference.file_path)?;
+    let line_index = usize::try_from(reference.line).ok()?.checked_sub(1)?;
+    let line = facts.raw_line(line_index)?;
+    let column = usize::try_from(reference.column).ok()?;
+    if !line.is_char_boundary(column.min(line.len()))
+        || !line
+            .get(column..)
+            .is_some_and(|rest| rest.starts_with(name))
+    {
+        return None;
+    }
+    let before = line[..column].trim_end();
+    if before.ends_with('.') || before.ends_with("::") {
+        return None;
+    }
+    let after = line[column + name.len()..].trim_start();
+    if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let shaped = if reference.reference_kind == EdgeKind::Calls {
+        after.starts_with('(')
+            || after
+                .strip_prefix("::")
+                .is_some_and(|rest| rest.trim_start().starts_with('<'))
+    } else {
+        !(after.starts_with('.') || after.starts_with("::"))
+    };
+    if !shaped {
+        return None;
+    }
+    let modules = modules(context);
+    let offset = modules.ref_offset(reference)?;
+    let visible = modules.visible_use(name, &reference.file_path, offset);
+    let local = if reference.reference_kind == EdgeKind::References {
+        None
+    } else {
+        shadowing_local(name, reference, offset, visible.as_ref(), context)
+    };
+    let target: Option<Arc<Node>> = if let Some(local) = local {
+        // A `let` that holds a function by its path is that function.
+        let held = (local.kind == crate::rust_bindings::BindingKind::Let)
+            .then(|| local.init.clone())
+            .flatten()
+            .map(|init| strip_held_turbofish(&init));
+        let Some(held) = held.filter(|held| is_path_text(held)) else {
+            return Some(None);
+        };
+        if held == name {
+            return None;
+        }
+        if !held.contains("::") {
+            return Some(None);
+        }
+        let mut path = reference.clone();
+        path.reference_name = held;
+        path_target(&path, context)
+    } else {
+        let visible = visible?;
+        let renames = |path: &UsePath| path.segs.last().is_some_and(|last| last != name);
+        if !(visible.paths.iter().any(renames) || visible.std.iter().any(renames)) {
+            return None;
+        }
+        if visible.paths.is_empty() {
+            return Some(None);
+        }
+        let ids = modules.use_items_at(name, reference)?;
+        ids.iter()
+            .filter_map(|id| context.get_node_by_id_shared(id))
+            .find(|node| renamed_kind_fits(reference, node.kind) == Some(true))
+    };
+    let Some(target) = target.filter(|node| renamed_kind_fits(reference, node.kind) == Some(true))
+    else {
+        return Some(None);
+    };
+    lock(&modules.tables.scoped).insert(scoped_key(reference));
+    Some(Some(ResolvedRef::new(
+        reference.clone(),
+        target.id.clone(),
+        0.9,
+        ResolvedBy::Import,
+    )))
+}
+
+/// A `let`'s held path without a trailing turbofish or whitespace:
+/// `take::<u8>` holds `take`.
+fn strip_held_turbofish(init: &str) -> String {
+    let text = match init.find("::<").or_else(|| {
+        let at = init.find("::")?;
+        init[at + 2..].trim_start().starts_with('<').then_some(at)
+    }) {
+        Some(at) if init.trim_end().ends_with('>') => &init[..at],
+        _ => init,
+    };
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn is_path_text(text: &str) -> bool {
+    !text.is_empty() && text.split("::").all(is_identifier)
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+/// The local a bare name at `offset` of `reference`'s function is there: a
+/// parameter, a `let`, a closure's, a pattern's — unless an item of the name
+/// is nearer, as a block's own `use` or a function the block declares. A
+/// nested `fn` sees no local of the function around it.
+fn shadowing_local(
+    name: &str,
+    reference: &RefView,
+    offset: usize,
+    visible: Option<&VisibleUse>,
+    context: &dyn ResolutionContext,
+) -> Option<crate::rust_bindings::RustBinding> {
+    let caller = context.get_node_by_id_shared(&reference.from_node_id)?;
+    if !matches!(caller.kind, NodeKind::Function | NodeKind::Method) {
+        return None;
+    }
+    let facts = context.source_facts(&reference.file_path)?;
+    // A local is written before the reference, in the function: the name's
+    // own text first.
+    let written = (caller.start_line..=reference.line).any(|line| {
+        let Some(text) = usize::try_from(line)
+            .ok()
+            .and_then(|line| line.checked_sub(1))
+            .and_then(|index| facts.raw_line(index))
+        else {
+            return false;
+        };
+        let text = if line == reference.line {
+            let column = usize::try_from(reference.column)
+                .unwrap_or(0)
+                .min(text.len());
+            text.get(..column).unwrap_or_default()
+        } else {
+            text
+        };
+        let bytes = text.as_bytes();
+        text.match_indices(name).any(|(at, _)| {
+            (at == 0 || !is_word_byte(bytes[at - 1]))
+                && !bytes.get(at + name.len()).is_some_and(|b| is_word_byte(*b))
+        })
+    });
+    if !written {
+        return None;
+    }
+    let scopes = facts.rust_scopes();
+    let local = scopes.binding_at(name, offset)?.clone();
+    if let Some(function) = scopes.fn_at(offset)
+        && local.from < function.from
+    {
+        return None;
+    }
+    if visible.is_some_and(|visible| visible.block >= local.from as i64) {
+        return None;
+    }
+    // `fn f(take: fn()) { fn take() {} take() }`: the block's own item.
+    let layout = facts.rust_layout();
+    for node in context.get_nodes_in_file_shared(&reference.file_path) {
+        if node.name != name || node.kind != NodeKind::Function || node.qualified_name == name {
+            continue;
+        }
+        let at = layout.offset(node.start_line, node.start_column);
+        if let Some((open, close)) = scopes.inner_block_at(at)
+            && open >= local.from
+            && open < offset
+            && offset < close
+        {
+            return None;
+        }
+    }
+    Some(local)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_use_tree_binds_each_leaf_by_its_path() {
+        let bindings = use_tree_bindings(
+            "crate::sync::{watch::{self, Receiver as Rx}, *, r#type::Kind, _hidden as _}",
+        );
+        let shown: Vec<String> = bindings
+            .into_iter()
+            .map(|(segs, local)| {
+                format!(
+                    "{}={}",
+                    local.unwrap_or_else(|| "*".into()),
+                    segs.join("::")
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "watch=crate::sync::watch",
+                "Rx=crate::sync::watch::Receiver",
+                "*=crate::sync",
+                "Kind=crate::sync::type::Kind",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_layout_reads_scopes_inline_modules_and_declarations() {
+        let src = "use crate::a::take;\n\
+                   items! { use crate::b::take; }\n\
+                   cfg_if::cfg_if! { if x { use crate::c::give; } }\n\
+                   #[path = \"ios.rs\"]\nmod imp;\nmod other;\n\
+                   mod inline { pub use super::take; }\n\
+                   const S: &str = \"use crate::wrong::take;\";\n\
+                   fn f() { use crate::d::take; }\n";
+        let layout = RustLayout::read(src);
+        assert!(layout.balanced);
+        let scopes: Vec<(String, bool)> = layout
+            .uses
+            .iter()
+            .map(|path| (path.segs.join("::"), path.scope.is_some()))
+            .collect();
+        assert_eq!(
+            scopes,
+            [
+                ("crate::a::take".to_string(), false),
+                ("crate::b::take".to_string(), false),
+                ("crate::c::give".to_string(), false),
+                ("super::take".to_string(), false),
+                ("crate::d::take".to_string(), true),
+            ]
+        );
+        assert_eq!(layout.path_mods, BTreeSet::from(["imp".to_string()]));
+        assert_eq!(layout.blocks.len(), 1);
+        assert_eq!(layout.blocks[0].name, "inline");
+        let inline_use = &layout.uses[3];
+        assert_eq!(
+            block_at(&layout.blocks, inline_use.at),
+            Some(layout.blocks[0].open)
+        );
+        assert!(!layout.uses[0].is_pub && inline_use.is_pub);
+    }
+
+    #[test]
+    fn unbalanced_braces_leave_every_use_to_its_module() {
+        let layout = RustLayout::read("fn f() { use crate::a::take;\n");
+        assert!(!layout.balanced);
+        assert!(layout.uses.iter().all(|path| path.scope.is_none()));
+    }
+
+    #[test]
+    fn the_crate_graph_reads_paths_workspace_keys_and_renames() {
+        let manifests: BTreeMap<String, String> = [
+            (
+                "",
+                "[workspace]\nmembers = [\"app\", \"helper\"]\n\n[workspace.dependencies]\nhelper = { path = \"helper\" }\n",
+            ),
+            (
+                "app",
+                "[package]\nname = \"app\"\n\n[dependencies]\nfacade = { path = \"../facade\" }\nout = { path = \"../../out\" }\n\n[dev-dependencies]\nhelper.workspace = true\n",
+            ),
+            (
+                "facade",
+                "[package]\ncategories = [\"a\"]\nname = \"facade\"\n\n[dependencies]\nshared = { package = \"shared-types\", path = \"../types\" }\n",
+            ),
+            ("helper", "[package]\nname = \"helper\"\n"),
+            ("types", "[package]\nname = \"shared-types\"\n"),
+            (
+                "bin",
+                "[package]\nname = \"ripgrep\"\n\n[[bin]]\nbench = false\npath = \"crates/core/main.rs\"\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(dir, text)| (dir.to_string(), text.to_string()))
+        .collect();
+        let graph = RustCrateGraph::of(&manifests);
+        let app = &graph.crates["app"];
+        assert_eq!(app.keys.get("facade").map(String::as_str), Some("facade"));
+        assert_eq!(app.keys.get("helper").map(String::as_str), Some("helper"));
+        assert!(!app.keys.contains_key("out"));
+        assert_eq!(
+            graph.crates["facade"]
+                .keys
+                .get("shared")
+                .map(String::as_str),
+            Some("types")
+        );
+        assert_eq!(graph.crates["bin"].bins, ["bin/crates/core/main.rs"]);
+        assert_eq!(graph.crate_dir_of("app/tests/x.rs"), Some("app"));
+        assert_eq!(graph.crate_dir_of("appx/src/x.rs"), None);
+    }
+
+    #[test]
+    fn a_held_turbofish_is_no_part_of_the_path() {
+        assert_eq!(strip_held_turbofish("take::<u8>"), "take");
+        assert_eq!(
+            strip_held_turbofish("crate :: other :: take"),
+            "crate::other::take"
+        );
+        assert_eq!(strip_held_turbofish("|| {}"), "||{}");
+    }
+}

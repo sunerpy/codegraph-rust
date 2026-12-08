@@ -407,6 +407,11 @@ pub(crate) fn is_rust_name_in_scope(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> bool {
+    // What the scope around the reference says it is needs no other look
+    // at its name (upstream #3014).
+    if crate::rust_modules::is_scoped_reference(reference, context) {
+        return true;
+    }
     let name = reference.reference_name.as_str();
     // Unknown source keeps the binding, as the prelude variants' rule does.
     let Some(facts) = context.source_facts(&reference.file_path) else {
@@ -492,11 +497,40 @@ pub(crate) fn is_rust_name_in_scope(
             .rsplit_once("::")
             .map(|(owner, _)| owner.rsplit("::").next().unwrap_or(owner))
             .unwrap_or_default();
-        return (!owner.is_empty() && uses.globs.contains(owner))
-            || (uses.names.contains(name) && uses.names.contains(owner));
+        if !((!owner.is_empty() && uses.globs.contains(owner))
+            || (uses.names.contains(name) && uses.names.contains(owner)))
+        {
+            return false;
+        }
+        // A `use` of the variant itself names that enum's: `use
+        // crate::models::E::Good` is `models`'s `E::Good`, not an `E::Good`
+        // another module declares (upstream #3014).
+        return crate::rust_modules::bound_from(name, &reference.file_path, context).is_empty()
+            || crate::rust_modules::use_items_at(name, reference, context)
+                .is_none_or(|ids| ids.contains(&candidate.id));
     }
+    let module_item = crate::rust_modules::is_module_item_kind(candidate.kind);
     if candidate.file_path == reference.file_path {
-        return true;
+        // A `use` in the block around the reference shadows its module's own
+        // item of the name: `fn f() { use crate::util::take; take() }` is
+        // util's `take`, not the file's (upstream #3014).
+        if candidate.qualified_name != name || !module_item {
+            return true;
+        }
+        return !crate::rust_modules::block_use_binds(name, reference, context)
+            || crate::rust_modules::use_items_at(name, reference, context)
+                .is_none_or(|ids| ids.contains(&candidate.id));
+    }
+    // An item a `use` binds is, where the project holds the modules the path
+    // walks, the item of that module: the `use` that binds the name where the
+    // reference is (a block's own, else its module's), else those of the
+    // whole file (upstream #3014, #2702).
+    if module_item
+        && !crate::rust_modules::bound_from(name, &reference.file_path, context).is_empty()
+        && crate::rust_modules::use_items_at(name, reference, context)
+            .is_some_and(|ids| !ids.contains(&candidate.id))
+    {
+        return false;
     }
     // `use std::task::{Context, Poll}`: the file's `Context` is std's. A
     // method call `.env(…)` is no imported name, and a name not on its line

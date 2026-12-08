@@ -10450,7 +10450,9 @@ pub fn rust_first_source_under_a_nested_manifest_makes_its_crate_the_projects() 
 
 /// W5-06: the last `.rs` file under a nested manifest deleted: its crate is
 /// an outside dependency again, so the `use` no longer binds the project's
-/// namesake.
+/// namesake. While it is the project's, `gamma` passes on a `Thing` of the
+/// app crate it depends on, which no module of the app's library names, so
+/// name matching finds the app's own `Thing` within gamma's reach (#2692).
 pub fn rust_last_source_under_a_nested_manifest_leaves_its_crate_outside() -> Case {
     Case::new(Change::DeleteImportedModule, &[Language::Rust])
         .file(
@@ -10459,9 +10461,9 @@ pub fn rust_last_source_under_a_nested_manifest_leaves_its_crate_outside() -> Ca
         )
         .file(
             "crates/c/Cargo.toml",
-            "[package]\nname = \"gamma\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"gamma\"\nversion = \"0.1.0\"\n\n[dependencies]\napp = { path = \"../..\" }\n",
         )
-        .file("crates/c/src/lib.rs", "pub struct Other;\n")
+        .file("crates/c/src/lib.rs", "pub use app::Thing;\n")
         .file("src/thing.rs", "pub struct Thing;\n")
         .file("src/main.rs", GAMMA_MAIN)
         .edge_before("function make", "references", "struct Thing")

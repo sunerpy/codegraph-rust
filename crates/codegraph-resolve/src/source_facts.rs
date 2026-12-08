@@ -165,6 +165,8 @@ pub struct SourceFacts {
     awaited_raw_names: OnceLock<HashSet<String>>,
     awaited_index: OnceLock<Arc<AwaitedIndex>>,
     rust_use_scopes: OnceLock<crate::rust_lexical::RustUseScopes>,
+    rust_layout: OnceLock<Arc<crate::rust_modules::RustLayout>>,
+    rust_scopes: OnceLock<Arc<crate::rust_bindings::RustScopes>>,
     /// What the file's `use` items bring in, read against the crates of the
     /// pass that first asked.
     rust_uses: OnceLock<(
@@ -227,6 +229,8 @@ impl SourceFacts {
             awaited_raw_names: OnceLock::new(),
             awaited_index: OnceLock::new(),
             rust_use_scopes: OnceLock::new(),
+            rust_layout: OnceLock::new(),
+            rust_scopes: OnceLock::new(),
             rust_uses: OnceLock::new(),
             python_from_imports: OnceLock::new(),
             python_module_symbols: Mutex::new(HashMap::new()),
@@ -313,6 +317,23 @@ impl SourceFacts {
     fn rust_use_scopes(&self) -> &crate::rust_lexical::RustUseScopes {
         self.rust_use_scopes
             .get_or_init(|| crate::rust_lexical::RustUseScopes::scan(&self.source))
+    }
+
+    /// The Rust file's `use`s by scope, inline modules and module
+    /// declarations, read once (upstream #3014 `rustUsesOf`).
+    pub(crate) fn rust_layout(&self) -> Arc<crate::rust_modules::RustLayout> {
+        Arc::clone(
+            self.rust_layout
+                .get_or_init(|| Arc::new(crate::rust_modules::RustLayout::read(&self.source))),
+        )
+    }
+
+    /// The Rust file's local bindings, read once (upstream `rust-scopes.ts`).
+    pub(crate) fn rust_scopes(&self) -> Arc<crate::rust_bindings::RustScopes> {
+        Arc::clone(
+            self.rust_scopes
+                .get_or_init(|| Arc::new(crate::rust_bindings::RustScopes::read(&self.source))),
+        )
     }
 
     /// What the file's `use` items bring in, outside crates told apart by

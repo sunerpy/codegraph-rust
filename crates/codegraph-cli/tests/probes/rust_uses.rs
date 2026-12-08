@@ -2066,3 +2066,86 @@ fn a_private_item_is_out_of_reach_from_outside_its_module() {
         graph.report()
     );
 }
+
+const APP_MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+
+/// Upstream #3014: the import a `use` records under its first segment
+/// (`use log::info;` records `log`) is no item of the module: a glob of the
+/// module still brings in the crate's own `log`.
+#[test]
+fn an_import_a_use_records_is_no_item_of_its_module() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlog = \"0.4\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod util;\npub mod a;\n\npub fn go() {\n    crate::a::log();\n}\n",
+        ),
+        ("src/util.rs", "pub fn log() {}\n"),
+        (
+            "src/a.rs",
+            "use log::info;\npub use crate::util::*;\n\npub fn f() {\n    info!(\"x\");\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        calls(graph, "src/lib.rs", "go"),
+        ["function log src/util.rs:1"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream #3014: a `use` path the module it is written in can't walk is
+/// read as a 2015 path, from the crate's root: `use util::helper;` in
+/// `src/other/a.rs` is the root's `util`, not `src/other/util.rs`.
+#[test]
+fn a_use_path_the_module_cant_walk_starts_from_the_crate_root() {
+    let project = index(&[
+        ("Cargo.toml", APP_MANIFEST),
+        ("src/lib.rs", "mod util;\nmod other;\n"),
+        ("src/util.rs", "pub fn helper() {}\n"),
+        ("src/other.rs", "pub mod util;\npub mod a;\n"),
+        ("src/other/util.rs", "pub fn helper() {}\n"),
+        (
+            "src/other/a.rs",
+            "use util::helper;\n\npub fn go() {\n    helper();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        targets_of(graph, "src/other/a.rs", "helper", &["imports"]),
+        ["src/util.rs@1"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream #3014: a `use` in the function binds a path's head there, ahead
+/// of the module's own: `gzip::write()` under `use crate::store::gzip;` is
+/// `src/store/gzip.rs`'s, though `src/net/gzip.rs` is a module of that name
+/// too.
+#[test]
+fn a_head_a_block_use_binds_walks_from_that_use() {
+    let project = index(&[
+        ("Cargo.toml", APP_MANIFEST),
+        ("src/lib.rs", "mod store;\nmod net;\nmod run;\n"),
+        ("src/store.rs", "pub mod gzip;\n"),
+        ("src/store/gzip.rs", "pub fn write() {}\n"),
+        ("src/net.rs", "pub mod gzip;\n"),
+        ("src/net/gzip.rs", "pub fn write() {}\n"),
+        (
+            "src/run.rs",
+            "pub fn go() {\n    use crate::store::gzip;\n    gzip::write();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        calls(graph, "src/run.rs", "go"),
+        ["function write src/store/gzip.rs:1"],
+        "{}",
+        graph.report()
+    );
+}

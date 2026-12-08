@@ -2835,6 +2835,15 @@ impl ReferenceResolver {
         {
             return (self.gate_language(claimed, reference, context), None);
         }
+        // A bare Rust name a `use` renames (`use crate::util::take as consume;
+        // consume()`) is the item its path names, which no declaration carries
+        // by that name — the pre-filter below would drop it — and a call to a
+        // name a local binds where it is written (a parameter, a `let`, a
+        // closure's) is to that local, whatever the file imports (upstream
+        // #3014 `matchRustUseBoundName`).
+        if let Some(bound) = crate::rust_modules::match_use_bound_name(reference, context) {
+            return (self.gate_language(bound, reference, context), None);
+        }
 
         // Fast pre-filter (index.ts:664-670). The `FrameworkResolver`
         // claims-reference escape is a no-op while the extension-point list is

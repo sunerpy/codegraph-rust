@@ -875,6 +875,11 @@ pub trait ResolutionContext {
         Arc::new(crate::go_packages::GoTables::new())
     }
 
+    /// The Rust module-tree memos of one resolution pass (upstream #3014).
+    fn rust_tables(&self) -> Arc<crate::rust_modules::RustTables> {
+        Arc::new(crate::rust_modules::RustTables::new())
+    }
+
     /// The Solidity `is`-chain memos of one resolution pass (W4-SOL-01).
     fn solidity_tables(&self) -> Arc<crate::solidity_scope::SolidityTables> {
         Arc::new(crate::solidity_scope::SolidityTables::new())

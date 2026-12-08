@@ -648,7 +648,8 @@ fn rust_bare_prelude_variant_binds_a_project_variant_only_with_a_use_in_scope() 
     // a braced use, a fn-local use. A parent's use does not reach a child
     // module, a fn-local use does not reach a sibling fn, a commented-out use is
     // no use, and `use …::Err as Failure` brings in `Failure`, not `Err`; those
-    // calls are the prelude's `Err`.
+    // calls are the prelude's `Err`. The renamed `Failure(0)` itself calls the
+    // variant its path names (upstream #3014).
     let g = resolve_fixture("rust_receiver");
     let err = "Err@src/outcome.rs:L3".to_string();
     for from in ["top_level_use", "child_glob", "braced_use", "fn_local_use"] {
@@ -663,16 +664,28 @@ fn rust_bare_prelude_variant_binds_a_project_variant_only_with_a_use_in_scope() 
         "{:?}",
         calls_from(&g, "braced_use")
     );
-    for from in [
-        "parent_use_does_not_leak",
-        "sibling_fn",
-        "commented_use",
-        "alias_is_not_err",
-    ] {
+    for from in ["parent_use_does_not_leak", "sibling_fn", "commented_use"] {
         assert!(
             !calls_from(&g, from).iter().any(|t| t.starts_with("Err@")),
             "{from}: {:?}",
             calls_from(&g, from)
         );
     }
+    let aliased: Vec<(Option<i64>, String)> = g
+        .of_kind(EdgeKind::Calls)
+        .into_iter()
+        .filter(|e| g.node(&e.source).name == "alias_is_not_err")
+        .map(|e| {
+            let t = g.node(&e.target);
+            (
+                e.line,
+                format!("{}@{}:L{}", t.name, t.file_path, t.start_line),
+            )
+        })
+        .collect();
+    assert_eq!(
+        aliased,
+        [(Some(50), err)],
+        "`Failure(0)` only, never `Err(8)`"
+    );
 }

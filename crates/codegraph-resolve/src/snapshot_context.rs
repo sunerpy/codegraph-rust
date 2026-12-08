@@ -235,6 +235,7 @@ struct SnapshotCaches {
     swift_tables: OnceLock<Arc<crate::swift_type_visibility::SwiftTables>>,
     objc_tables: OnceLock<Arc<crate::objc_scope::ObjcTables>>,
     go_tables: OnceLock<Arc<crate::go_packages::GoTables>>,
+    rust_tables: OnceLock<Arc<crate::rust_modules::RustTables>>,
     solidity_tables: OnceLock<Arc<crate::solidity_scope::SolidityTables>>,
     route_tables: OnceLock<Arc<crate::frameworks::route_href::RouteTables>>,
     /// The Cargo workspace's crates for the run (W7-19h).
@@ -287,6 +288,7 @@ impl SnapshotCaches {
             swift_tables: OnceLock::new(),
             objc_tables: OnceLock::new(),
             go_tables: OnceLock::new(),
+            rust_tables: OnceLock::new(),
             solidity_tables: OnceLock::new(),
             route_tables: OnceLock::new(),
             cargo_workspace_crates: OnceLock::new(),
@@ -1212,6 +1214,14 @@ impl ResolutionContext for SnapshotResolutionContext {
             self.caches
                 .go_tables
                 .get_or_init(|| Arc::new(crate::go_packages::GoTables::new())),
+        )
+    }
+
+    fn rust_tables(&self) -> Arc<crate::rust_modules::RustTables> {
+        Arc::clone(
+            self.caches
+                .rust_tables
+                .get_or_init(|| Arc::new(crate::rust_modules::RustTables::new())),
         )
     }
 

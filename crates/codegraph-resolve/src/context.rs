@@ -141,6 +141,7 @@ struct Caches {
     swift_tables: Option<Arc<crate::swift_type_visibility::SwiftTables>>,
     objc_tables: Option<Arc<crate::objc_scope::ObjcTables>>,
     go_tables: Option<Arc<crate::go_packages::GoTables>>,
+    rust_tables: Option<Arc<crate::rust_modules::RustTables>>,
     solidity_tables: Option<Arc<crate::solidity_scope::SolidityTables>>,
     /// The routers' route tables for the pass (W7-07).
     route_tables: Option<Arc<crate::frameworks::route_href::RouteTables>>,
@@ -223,6 +224,7 @@ impl Caches {
             swift_tables: None,
             objc_tables: None,
             go_tables: None,
+            rust_tables: None,
             solidity_tables: None,
             route_tables: None,
             class_expressions: None,
@@ -461,6 +463,7 @@ impl<'a> StoreResolutionContext<'a> {
         c.swift_tables = None;
         c.objc_tables = None;
         c.go_tables = None;
+        c.rust_tables = None;
         c.solidity_tables = None;
         c.class_expressions = None;
         drop(c);
@@ -1243,6 +1246,15 @@ impl ResolutionContext for StoreResolutionContext<'_> {
                 .borrow_mut()
                 .go_tables
                 .get_or_insert_with(|| Arc::new(crate::go_packages::GoTables::new())),
+        )
+    }
+
+    fn rust_tables(&self) -> Arc<crate::rust_modules::RustTables> {
+        Arc::clone(
+            self.caches
+                .borrow_mut()
+                .rust_tables
+                .get_or_insert_with(|| Arc::new(crate::rust_modules::RustTables::new())),
         )
     }
 

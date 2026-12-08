@@ -3773,46 +3773,17 @@ fn find_python_module_file(
         .map(|n| n.file_path.clone())
 }
 
-/// Rust qualified path `A::B::C` → leaf `C` in the file the module prefix
-/// `A::B` resolves to. Ports `resolveRustPathReference`.
+/// Rust qualified path `A::B::C` → the item module `A::B` holds by the name
+/// `C`, walking the crate's modules as Rust does from the one the path is
+/// written in (upstream #3014 `resolveRustPathReference`,
+/// [`crate::rust_modules::path_target`]). `None` when the prefix is no module
+/// path the project holds (`Widget::new`: `Widget` is a struct), so
+/// associated-function calls and variant paths fall through untouched.
 fn resolve_rust_path_reference(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
-    let segments: Vec<&str> = reference
-        .reference_name
-        .split("::")
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segments.len() < 2 {
-        return None;
-    }
-    let leaf = *segments.last()?;
-    let mod_segs = &segments[..segments.len() - 1];
-
-    let file = resolve_rust_module_file(mod_segs, &reference.file_path, context)?;
-    if file == reference.file_path {
-        return None;
-    }
-    let target = context
-        .get_nodes_in_file_shared(&file)
-        .into_iter()
-        .find(|n| {
-            n.name == leaf
-                && matches!(
-                    n.kind,
-                    NodeKind::Function
-                        | NodeKind::Struct
-                        | NodeKind::Union
-                        | NodeKind::Enum
-                        | NodeKind::Trait
-                        | NodeKind::TypeAlias
-                        | NodeKind::Constant
-                        | NodeKind::Method
-                        | NodeKind::Class
-                        | NodeKind::Interface
-                )
-        })?;
+    let target = crate::rust_modules::path_target(reference, context)?;
     Some(ResolvedRef::new(
         reference.clone(),
         target.id.clone(),
