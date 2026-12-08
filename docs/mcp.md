@@ -1202,8 +1202,11 @@ and once more while it holds the lock. When it is not, as when the folder was
 replaced by a link to another folder after the session checked it, the build
 writes no database and no index state and ends as a failed build
 (`exit status 1`). Refused before it creates the index directory, it creates
-nothing. Refused while it holds the lock, the index directory it created, with
-the lock and `.gitignore`, stays in the folder the session checked.
+nothing. Refused while it holds the lock, a new index directory it created,
+with its lock and `.gitignore`, stays in the folder the session checked. When
+an index directory with no lock and no index state already existed where the
+path led, the build takes it over and adds the lock there without this check,
+and that lock may stay in the other folder after the refusal.
 
 The `initialize` instructions and `tools/list` are the same with the switch on
 or off. The call that starts a build waits for it for up to
