@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
+use codegraph_core::file_class::{is_manual_mock_path, is_test_path};
 use codegraph_core::node_id::hash_content;
 use codegraph_core::source_file::{SourceText, oversize_stamp, read_source_file};
 use codegraph_core::types::{Edge, EdgeKind, FileRecord, Language, Node, NodeKind, UnresolvedRef};
@@ -651,7 +652,7 @@ fn synthesize_reusing(
         .flat_map(|(_, made)| made.unwrap_or_default())
         .collect();
     let started = Instant::now();
-    let edges = combine(edges, passes);
+    let edges = combine(edges, passes, &MockGuard::of(view.store)?)?;
     timings.merge = started.elapsed();
     Ok(Some(ReusingOutput {
         edges: Some(edges),
@@ -886,7 +887,7 @@ fn synthesize_in(mut view: View<'_>, timings: &mut StageTimings) -> Result<Stage
         .map(UnindexedReader::into_inputs)
         .unwrap_or_default();
     let started = Instant::now();
-    let edges = combine(edges, passes);
+    let edges = combine(edges, passes, &MockGuard::of(view.store)?)?;
     timings.merge = started.elapsed();
     let mut languages: Vec<String> = languages
         .iter()
@@ -905,27 +906,89 @@ fn synthesize_in(mut view: View<'_>, timings: &mut StageTimings) -> Result<Stage
 /// The stage's output: the prerequisite steps' edges as they are (upstream
 /// inserts them before the passes run) beside the passes' merged ones,
 /// sorted.
-fn combine(prerequisites: Vec<Edge>, passes: Vec<Vec<Edge>>) -> Vec<Edge> {
+fn combine(
+    prerequisites: Vec<Edge>,
+    passes: Vec<Vec<Edge>>,
+    mocks: &MockGuard<'_>,
+) -> Result<Vec<Edge>> {
     let mut edges = prerequisites;
-    edges.extend(merge(passes));
+    edges.extend(merge(passes, mocks)?);
     edges.sort_by(edge_order);
-    edges
+    Ok(edges)
 }
 
 /// Upstream's merge: each edge takes its `source>target` key, and a later
 /// edge with a taken key is dropped, so the earlier pass keeps the pair. An
 /// edge whose identity a base edge holds stays here and is ignored by the
 /// insert (`idx_edges_identity`), still holding its key, as upstream's stage
-/// trigger skips it after the merge.
-fn merge(passes: Vec<Vec<Edge>>) -> Vec<Edge> {
+/// trigger skips it after the merge. An edge from code outside a test into a
+/// manual mock's node is dropped too, whatever pass drew it ([`MockGuard`]).
+fn merge(passes: Vec<Vec<Edge>>, mocks: &MockGuard<'_>) -> Result<Vec<Edge>> {
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut merged: Vec<Edge> = passes
-        .into_iter()
-        .flatten()
-        .filter(|edge| seen.insert((edge.source.clone(), edge.target.clone())))
-        .collect();
+    let mut merged = Vec::new();
+    for edge in passes.into_iter().flatten() {
+        if seen.insert((edge.source.clone(), edge.target.clone())) && !mocks.drops(&edge)? {
+            merged.push(edge);
+        }
+    }
     merged.sort_by(edge_order);
-    merged
+    Ok(merged)
+}
+
+/// The nodes of the indexed Jest or Vitest manual mocks (`__mocks__/`): a
+/// mock answers only for test code, so the merge drops an edge from code
+/// that is no test into one of them, whatever pass paired the two (upstream
+/// #2790). The prerequisite steps' edges are not merged, so not guarded.
+struct MockGuard<'a> {
+    /// The store the edges' sources are read from; none when no mock is
+    /// indexed.
+    store: Option<&'a Store>,
+    ids: HashSet<String>,
+}
+
+impl<'a> MockGuard<'a> {
+    /// The guard over what `store` indexes. Read off the store rather than
+    /// through the view, so no step's footprint records the file list.
+    fn of(store: &'a Store) -> Result<Self> {
+        let mut ids = HashSet::new();
+        for path in store.file_paths()? {
+            if is_manual_mock_path(&path) {
+                ids.extend(
+                    store
+                        .nodes_by_file_path(&path)?
+                        .into_iter()
+                        .map(|node| node.id),
+                );
+            }
+        }
+        Ok(Self {
+            store: (!ids.is_empty()).then_some(store),
+            ids,
+        })
+    }
+
+    /// A guard that drops nothing.
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            store: None,
+            ids: HashSet::new(),
+        }
+    }
+
+    /// Whether `edge` reaches a mock's node from a node of code that is no
+    /// test. An edge whose source is gone is kept, as upstream keeps it.
+    fn drops(&self, edge: &Edge) -> Result<bool> {
+        let Some(store) = self.store else {
+            return Ok(false);
+        };
+        if !self.ids.contains(&edge.target) {
+            return Ok(false);
+        }
+        Ok(store
+            .node_by_id(&edge.source)?
+            .is_some_and(|source| !is_test_path(&source.file_path)))
+    }
 }
 
 /// The order the stage writes edges in.
@@ -1882,16 +1945,20 @@ mod tests {
     #[test]
     fn merge_keeps_the_first_edge_of_a_pair() {
         let by = |edge: &Edge| edge.metadata.as_ref().unwrap()["synthesizedBy"].clone();
-        let merged = merge(vec![
+        let merged = merge(
             vec![
-                synthesized("c", "b", "callback"),
-                synthesized("a", "b", "callback"),
+                vec![
+                    synthesized("c", "b", "callback"),
+                    synthesized("a", "b", "callback"),
+                ],
+                vec![
+                    synthesized("a", "b", "event-emitter"),
+                    synthesized("a", "c", "event-emitter"),
+                ],
             ],
-            vec![
-                synthesized("a", "b", "event-emitter"),
-                synthesized("a", "c", "event-emitter"),
-            ],
-        ]);
+            &MockGuard::none(),
+        )
+        .unwrap();
         let rows: Vec<(String, String, serde_json::Value)> = merged
             .iter()
             .map(|edge| (edge.source.clone(), edge.target.clone(), by(edge)))
@@ -1918,7 +1985,9 @@ mod tests {
         let combined = combine(
             vec![contains],
             vec![vec![synthesized("a", "b", "callback")]],
-        );
+            &MockGuard::none(),
+        )
+        .unwrap();
         let rows: Vec<(&str, &str, &str)> = combined
             .iter()
             .map(|edge| {
