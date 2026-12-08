@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use codegraph_core::IndexPaths;
 use codegraph_store::{
@@ -2231,6 +2231,79 @@ fn a_refused_reads_recovery_stops_waiting_for_an_exclusive_mode_connection_at_it
     assert_eq!(
         after.shm_inode, before.shm_inode,
         "recovery created, removed or replaced -shm"
+    );
+    holder.close();
+}
+
+/// A file's length, modification time and, on Unix, inode (0 elsewhere),
+/// read with `symlink_metadata` alone, so looking opens no file.
+#[derive(Debug, PartialEq, Eq)]
+struct FileStat {
+    len: u64,
+    modified: SystemTime,
+    inode: u64,
+}
+
+fn file_stat(path: &Path) -> Option<FileStat> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(FileStat {
+        len: metadata.len(),
+        modified: metadata.modified().expect("a file modification time"),
+        inode,
+    })
+}
+
+/// The main database file, `-wal` and `-shm`, in that order.
+fn database_stat(paths: &IndexPaths) -> [Option<FileStat>; 3] {
+    let db = paths.current_db();
+    [
+        file_stat(&db),
+        file_stat(&sqlite_sidecar(&db, "-wal")),
+        file_stat(&sqlite_sidecar(&db, "-shm")),
+    ]
+}
+
+/// The same holder, with the recovery's deadline already over when it starts
+/// and the lease free: the recovery takes the lease at its first try and opens
+/// the database, and waits for SQLite's lock only as long as its deadline has
+/// left, which is not at all, rather than a new
+/// [`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`]. It reports that it
+/// declined, and no file changed.
+#[test]
+fn a_refused_reads_recovery_past_its_deadline_waits_for_no_sqlite_lock() {
+    let project = TempProject::new("recovery-past-deadline");
+    let paths = stage_current(&project, Some(&CURRENT_EXTRACTION_VERSION.to_string()));
+    let holder = WalHolder::spawn_exclusive_mode_reader(project.path());
+    let before = database_stat(&paths);
+    assert!(
+        before[1].is_some(),
+        "the exclusive-mode connection must keep a -wal"
+    );
+
+    let started = Instant::now();
+    let recovered = Store::recover_sidecars_for_refused_read(&paths, started, || false);
+    let took = started.elapsed();
+    assert!(
+        matches!(recovered, Ok(codegraph_store::SidecarRecovery::Declined)),
+        "the recovery must leave a database another connection holds, and report it did \
+         nothing: {recovered:?}"
+    );
+    // With no time left, SQLite tries the lock once and gives up (about 0 ms
+    // here); a wait counted afresh at the open lasts the whole bound. Half of
+    // the bound tells them apart and leaves room for a loaded host.
+    let limit = codegraph_store::STALE_SIDECAR_RECOVERY_WAIT / 2;
+    assert!(
+        took < limit,
+        "the recovery took {took:?}, not under {limit:?}, with its deadline already over"
+    );
+    assert_eq!(
+        database_stat(&paths),
+        before,
+        "the recovery changed the database or its sidecars under an open connection"
     );
     holder.close();
 }
