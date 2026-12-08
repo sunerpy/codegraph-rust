@@ -1392,6 +1392,9 @@ fn sync_paths_with_store(
     // And for the Rust files writing a path receiver whose type came or
     // went: every Rust file is re-resolved once (W4-RS-03).
     let rust_bootstrap = crate::rust_receivers::needs_bootstrap(store)?;
+    // And for the Rust names whose reach other files' module structure
+    // decides: every Rust file is re-resolved once (upstream #3014).
+    let rust_modules_bootstrap = crate::rust_modules::needs_bootstrap(store)?;
     // And for the PHP files whose calls walk other files' class heads:
     // every PHP file is re-resolved once (W4-PHP-01).
     let php_bootstrap = crate::php_heads::needs_bootstrap(store)?;
@@ -1613,6 +1616,7 @@ fn sync_paths_with_store(
         || go_bootstrap
         || solidity_bootstrap
         || rust_bootstrap
+        || rust_modules_bootstrap
         || php_bootstrap
         || class_heads_bootstrap
         || case_bootstrap
@@ -2417,6 +2421,32 @@ fn sync_paths_with_store(
             }
             changed_names.note_any(reexported);
         }
+        // What a Rust name reaches through other files' `use`s, `mod`s and
+        // inline modules moved: the names whose reach moved are touched, a
+        // rename's with its item's, and the module-path references parked on
+        // them re-resolve at their sites (upstream #3014).
+        let rust_modules = crate::rust_modules::rust_module_refresh(
+            store,
+            project_root,
+            scope.options.max_file_size,
+            &changed_names.rust_modules,
+            &changed_names.any,
+            &reindexed,
+            &changed_names.removed_files,
+            rust_modules_bootstrap,
+        )?;
+        for file in &rust_modules.files {
+            dependent_sites.remove(file);
+            dependent_fallbacks.insert(file.clone());
+        }
+        for affected in &rust_modules.sites {
+            merge_dependent_site(
+                &mut dependent_sites,
+                &mut dependent_fallbacks,
+                affected.clone(),
+            );
+        }
+        changed_names.note_any(rust_modules.names.iter().cloned());
         let name_list: Vec<String> = changed_names.any.iter().cloned().collect();
         for affected in store.reference_sites_of_edges_to_named_targets(&name_list)? {
             if !reindexed.contains(&affected.file_path) {
@@ -2967,6 +2997,7 @@ fn sync_paths_with_store(
         swift.write_rows(store)?;
         objc.write_rows(store)?;
         go.write_rows(store)?;
+        rust_modules.write_rows(store)?;
         php.write_rows(store)?;
         class_heads.write_rows(store)?;
         terraform.write_rows(store)?;
@@ -2992,6 +3023,7 @@ fn sync_paths_with_store(
         crate::objc_heads::write_marker(store)?;
         crate::go_heads::write_marker(store)?;
         crate::rust_receivers::write_marker(store)?;
+        crate::rust_modules::write_marker(store)?;
         crate::php_heads::write_marker(store)?;
         crate::class_heads::write_marker(store)?;
         crate::terraform_wiring::write_marker(store)?;
@@ -4052,6 +4084,7 @@ fn remove_tracked_file(
         .note(store, relative, &old_nodes, None)?;
     changed_names.objc.note(store, relative, None)?;
     changed_names.go.note(store, relative, None)?;
+    changed_names.rust_modules.note(store, relative, None)?;
     changed_names.php.note(store, relative, &old_nodes, None)?;
     changed_names
         .class_heads
@@ -4524,6 +4557,11 @@ fn reextract_into_store(
         relative,
         Some((file.language, source, &result.nodes)),
     )?;
+    changed_names.rust_modules.note(
+        store,
+        relative,
+        Some((file.language, source, &result.nodes)),
+    )?;
     changed_names.php.note(
         store,
         relative,
@@ -4799,6 +4837,10 @@ struct ChangedNames {
     /// CamelCase path receiver of such a name is the project's or an outside
     /// type by it (W4-RS-03).
     rust_receiver_types: BTreeSet<String>,
+    /// What the changed files held that a Rust name in other files reads of
+    /// their module structure: `use`s, `mod`s, inline modules (upstream
+    /// #3014).
+    rust_modules: crate::rust_modules::RustModuleChanges,
     /// What the changed files held that a PHP call in other files reads:
     /// class, trait, interface and enum heads (W4-PHP-01).
     php: crate::php_heads::PhpChanges,
@@ -4909,6 +4951,7 @@ impl ChangedNames {
             crate::objc_heads::withdraw_marker(store)?;
             crate::go_heads::withdraw_marker(store)?;
             crate::rust_receivers::withdraw_marker(store)?;
+            crate::rust_modules::withdraw_marker(store)?;
             crate::php_heads::withdraw_marker(store)?;
             crate::class_heads::withdraw_marker(store)?;
             crate::terraform_wiring::withdraw_marker(store)?;
@@ -13883,6 +13926,64 @@ pub(crate) mod tests {
                 "unrelated unresolved row {before_name} must retain row identity"
             );
         }
+    }
+
+    /// A body edit of one Rust file leaves the Rust module lane nothing to
+    /// do for another: the unrelated file's parked references keep their
+    /// rows. A lane that read its marker after the first change would send
+    /// every Rust file whole (upstream #3014's lane).
+    #[test]
+    fn rust_module_lane_leaves_an_unrelated_rust_file_alone_on_a_body_edit() {
+        let dir = TestDir::new("watch-rust-modules-narrow");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "mod a;\nmod b;\n").unwrap();
+        fs::write(
+            dir.path().join("src/a.rs"),
+            "pub fn x() -> u8 {\n    1\n}\n",
+        )
+        .unwrap();
+        let mut b = String::from("use crate::a::x;\n\npub fn consume() {\n");
+        for index in 0..200 {
+            b.push_str(&format!("    missing_{index:03}();\n"));
+        }
+        b.push_str("}\n");
+        fs::write(dir.path().join("src/b.rs"), b).unwrap();
+        let db = default_db_path(dir.path()).unwrap();
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            ["Cargo.toml", "src/lib.rs", "src/a.rs", "src/b.rs"],
+        )
+        .unwrap();
+        let parked = |db: &Path| -> Vec<(String, i64)> {
+            let store = Store::open(db).unwrap();
+            let mut stmt = store
+                .connection()
+                .prepare(
+                    "SELECT reference_name, id FROM unresolved_refs \
+                     WHERE file_path = 'src/b.rs' AND reference_name LIKE 'missing_%' \
+                     ORDER BY reference_name, id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = parked(&db);
+        assert_eq!(before.len(), 200, "the fixture parks 200 calls");
+        fs::write(
+            dir.path().join("src/a.rs"),
+            "pub fn x() -> u8 {\n    2\n}\n",
+        )
+        .unwrap();
+        sync_changed_paths(dir.path(), &db, ["src/a.rs"]).unwrap();
+        assert_eq!(parked(&db), before, "src/b.rs was re-resolved");
     }
 
     #[test]

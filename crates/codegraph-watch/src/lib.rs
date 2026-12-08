@@ -36,6 +36,7 @@ pub mod rn_bridges;
 mod route_modules;
 pub mod ruby_heads;
 pub mod rust_crate_roots;
+pub mod rust_modules;
 pub mod rust_receivers;
 pub mod scala_surfaces;
 pub mod shopify_themes;

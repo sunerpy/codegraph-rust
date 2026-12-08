@@ -68,6 +68,7 @@ const METADATA_PREFIXES: &[&str] = &[
     "swift_heads",
     "objc_heads",
     "go_heads",
+    "rust_module",
     "php_heads",
     "lua_module",
     "dart_heads",
@@ -982,6 +983,8 @@ fn run_case_observing(
         "vapor_routes",
         // The Rust crate roots marker (W7-19h).
         "rust_crate_roots",
+        // The Rust module rows and marker (upstream #3014).
+        "rust_module",
         // The bridge-facts rows and the bridge lane marker (W7-21).
         "rn_bridge",
         // The binding-facts rows lane B compares (W7-31, OD-B72).
@@ -2725,7 +2728,10 @@ matrix! {
     rust_use_reaches_a_name_its_module_starts_passing_on,
     rust_use_through_a_module_that_gains_a_path_attribute,
     rust_renamed_use_reaches_an_item_its_module_gains_past_the_tail_ceiling,
-    rust_glob_reaches_a_name_its_module_starts_passing_on_past_the_tail_ceiling,
+    rust_module_path_reaches_a_name_its_module_starts_passing_on_past_the_tail_ceiling,
+    rust_module_path_moves_to_an_inline_module_renamed_into_its_name,
+    rust_module_path_loses_its_file_module_to_an_empty_inline_module,
+    rust_module_path_reaches_an_item_an_inline_module_unwraps_in_place,
     go_router_gains_a_route_line,
     go_router_loses_a_route_line,
     go_route_path_loses_its_leading_slash,

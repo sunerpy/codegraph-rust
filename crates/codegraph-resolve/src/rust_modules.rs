@@ -5,8 +5,8 @@
 //! A file is read as text, with comments and strings blanked
 //! ([`RustLayout`]): its `use`s, each with the block it is written in (a
 //! function's body, a block in one; an inline `mod` and a macro's braces are
-//! the module's), the modules it declares inline, and those a `#[path]`
-//! places. A path walks the crate's modules from the one it is written
+//! the module's), the modules it declares inline, and the `mod name;` lines
+//! it writes. A path walks the crate's modules from the one it is written
 //! in ([`walk`]): `crate::`, `self::` and `super::` as Rust reads them, a
 //! module the current one declares (inline, as `name.rs` or `name/mod.rs`,
 //! or one it passes on under that name), a project crate by the name its
@@ -144,6 +144,8 @@ pub(crate) struct RustLayout {
     /// Whether every brace closes, so `blocks` and the scopes can be
     /// trusted.
     pub(crate) balanced: bool,
+    /// `mod name;` with no `#[path]` of its own.
+    pub(crate) mods: BTreeSet<String>,
     /// Modules declared with a `#[path = "…"]` of their own, whose file
     /// cannot be told from their name.
     pub(crate) path_mods: BTreeSet<String>,
@@ -179,6 +181,14 @@ fn path_mod_pattern() -> &'static Regex {
             r"#\[\s*(?:cfg_attr\s*\([^\]]*(?-u:\b)path|path)\s*=[^\]]*\]\s*(?:#!?\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
         )
         .expect("Rust path mod pattern")
+    })
+}
+
+fn mod_decl_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?-u:\b)mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*;")
+            .expect("Rust mod decl pattern")
     })
 }
 
@@ -454,9 +464,22 @@ impl RustLayout {
             }
         }
         // `#[path = "…"] mod imp;`, `#[cfg_attr(docsrs, path = "…")] pub mod de;`
+        let mut path_mod_at = HashSet::new();
         for captures in path_mod_pattern().captures_iter(&code) {
-            if let Some(name) = captures.get(1) {
-                layout.path_mods.insert(name.as_str().to_string());
+            let (Some(whole), Some(name)) = (captures.get(0), captures.get(1)) else {
+                continue;
+            };
+            layout.path_mods.insert(name.as_str().to_string());
+            if let Some(keyword) = whole.as_str().rfind("mod") {
+                path_mod_at.insert(whole.start() + keyword);
+            }
+        }
+        for captures in mod_decl_pattern().captures_iter(&code) {
+            let (Some(whole), Some(name)) = (captures.get(0), captures.get(1)) else {
+                continue;
+            };
+            if !path_mod_at.contains(&whole.start()) {
+                layout.mods.insert(name.as_str().to_string());
             }
         }
         layout
@@ -2321,6 +2344,152 @@ fn shadowing_local(
     Some(local)
 }
 
+// ----- what a sync compares -------------------------------------------------
+
+/// Metadata key prefix of a Rust file's module row ([`ModuleRow`]).
+pub const MODULE_ROW_KEY_PREFIX: &str = "rust_module:";
+
+/// The metadata key of `path`'s module row.
+pub fn module_row_key(path: &str) -> String {
+    format!("{MODULE_ROW_KEY_PREFIX}{path}")
+}
+
+/// What other files' resolution reads of one Rust file's text, which a sync
+/// compares before and after a change (`codegraph_watch::rust_modules`):
+/// its module-level `use`s, the names its `use`s rename, its `mod`
+/// declarations (with or without a `#[path]`), its inline modules, the items
+/// it declares at module level, and whether its braces close.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModuleRow {
+    /// Each module-level `use` binding: `pub|block path|segments|local`, a
+    /// glob's local `*`.
+    pub uses: BTreeSet<String>,
+    /// Each `(leaf, local)` a `use` anywhere in the file renames.
+    pub renames: BTreeSet<(String, String)>,
+    /// `mod name;` with no `#[path]` of its own.
+    pub mods: BTreeSet<String>,
+    /// Modules declared with a `#[path]` of their own.
+    pub path_mods: BTreeSet<String>,
+    /// The inline modules, by the path of names from the file's top level.
+    pub blocks: BTreeSet<String>,
+    /// The names of the items the file declares at module level (in an
+    /// inline module too), never an `impl`'s or a function's.
+    pub items: BTreeSet<String>,
+    pub balanced: bool,
+}
+
+impl ModuleRow {
+    /// The row of `text`, a Rust file whose extraction gave `nodes`.
+    pub fn of(text: &str, nodes: &[Node]) -> Self {
+        let layout = RustLayout::read(text);
+        let block_path = |open: Option<usize>| -> String {
+            let mut names = Vec::new();
+            let mut at = open;
+            while let Some(block) = at.and_then(|open| layout.block(open)) {
+                names.push(block.name.as_str());
+                at = block.parent;
+            }
+            names.reverse();
+            names.join("/")
+        };
+        let mut row = Self {
+            mods: layout.mods.clone(),
+            path_mods: layout.path_mods.clone(),
+            balanced: layout.balanced,
+            ..Self::default()
+        };
+        for path in &layout.uses {
+            if let Some(local) = &path.local
+                && path.segs.last() != Some(local)
+                && let Some(leaf) = path.segs.last()
+            {
+                row.renames.insert((leaf.clone(), local.clone()));
+            }
+            if path.scope.is_none() {
+                row.uses.insert(format!(
+                    "{}|{}|{}|{}",
+                    u8::from(path.is_pub),
+                    block_path(block_at(&layout.blocks, path.at)),
+                    path.segs.join("::"),
+                    path.local.as_deref().unwrap_or("*")
+                ));
+            }
+        }
+        for block in &layout.blocks {
+            row.blocks.insert(block_path(Some(block.open)));
+        }
+        for node in nodes {
+            if node.language == Language::Rust
+                && node.qualified_name == node.name
+                && is_module_item_kind(node.kind)
+                && !layout.in_impl_body(layout.offset(node.start_line, node.start_column))
+            {
+                row.items.insert(node.name.clone());
+            }
+        }
+        row
+    }
+
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).expect("rust module row encodes")
+    }
+
+    pub fn decode(value: &str) -> Option<Self> {
+        serde_json::from_str(value).ok()
+    }
+
+    /// Each module-level `use` binding: whether it is `pub`, its block
+    /// path, its segments and the name it binds (`None` for a glob).
+    pub fn use_entries(&self) -> impl Iterator<Item = (bool, &str, Vec<&str>, Option<&str>)> {
+        self.uses.iter().filter_map(|entry| {
+            let mut parts = entry.splitn(4, '|');
+            let is_pub = parts.next()? == "1";
+            let block = parts.next()?;
+            let segs: Vec<&str> = parts.next()?.split("::").collect();
+            let local = parts.next()?;
+            Some((is_pub, block, segs, (local != "*").then_some(local)))
+        })
+    }
+}
+
+impl RustCrateGraph {
+    /// The library roots of the project crates a path's first segment
+    /// `name` may name: a crate of that package name, or one a manifest
+    /// depends on by that key.
+    pub fn lib_roots_named(&self, name: &str) -> BTreeSet<String> {
+        let mut dirs: BTreeSet<&str> = BTreeSet::new();
+        for (dir, krate) in &self.crates {
+            if krate.name == name {
+                dirs.insert(dir);
+            }
+            if let Some(to) = krate.keys.get(name) {
+                dirs.insert(to);
+            }
+        }
+        dirs.into_iter()
+            .map(|dir| {
+                self.crates[dir]
+                    .lib
+                    .clone()
+                    .unwrap_or_else(|| join(dir, "src/lib.rs"))
+            })
+            .collect()
+    }
+
+    /// The roots of the crate `file` is in: its library's, and its
+    /// `src/main.rs`.
+    pub fn crate_roots_of(&self, file: &str) -> BTreeSet<String> {
+        let Some(dir) = self.crate_dir_of(file) else {
+            return BTreeSet::new();
+        };
+        let krate = &self.crates[dir];
+        let mut roots: BTreeSet<String> = krate.bins.iter().cloned().collect();
+        roots.insert(krate.lib.clone().unwrap_or_else(|| join(dir, "src/lib.rs")));
+        roots.insert(join(dir, "src/main.rs"));
+        roots
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2378,6 +2547,7 @@ mod tests {
             ]
         );
         assert_eq!(layout.path_mods, BTreeSet::from(["imp".to_string()]));
+        assert_eq!(layout.mods, BTreeSet::from(["other".to_string()]));
         assert_eq!(layout.blocks.len(), 1);
         assert_eq!(layout.blocks[0].name, "inline");
         let inline_use = &layout.uses[3];

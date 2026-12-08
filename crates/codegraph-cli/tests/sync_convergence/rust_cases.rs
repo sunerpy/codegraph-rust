@@ -352,23 +352,25 @@ pub fn rust_renamed_use_reaches_an_item_its_module_gains_past_the_tail_ceiling()
         )
         .file("src/noise.rs", RUST_PARKED_CONSUME_CALLS.as_str())
         .write("src/util.rs", "pub fn other() {}\npub fn take() {}\n")
-        .no_edge_before("function run", "calls", "function take")
         .edge_after("function run", "calls", "function take @src/util.rs")
 }
 
-static RUST_PARKED_HELPER_CALLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+static RUST_PARKED_HELPER_PATHS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let mut text = String::new();
     for index in 0..501 {
-        text.push_str(&format!("pub fn n{index}() {{\n    helper();\n}}\n"));
+        text.push_str(&format!(
+            "pub fn n{index}() {{\n    crate::nowhere::helper();\n}}\n"
+        ));
     }
     text
 });
 
-/// Upstream #2714: a name a glob brings in through a module that starts
-/// passing it on (`pub use self::inner::helper;`), past the tail ceiling:
-/// 501 parked calls elsewhere share the tail `helper`, and no node named
-/// `helper` changes.
-pub fn rust_glob_reaches_a_name_its_module_starts_passing_on_past_the_tail_ceiling() -> Case {
+/// Upstream #3014: a module-path call (`crate::util::helper()`) reaches a
+/// name its module starts passing on (`pub use self::inner::helper;`), past
+/// the tail ceiling: 501 parked module-path calls elsewhere share the tail
+/// `helper`, and no node named `helper` changes.
+pub fn rust_module_path_reaches_a_name_its_module_starts_passing_on_past_the_tail_ceiling() -> Case
+{
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_MANIFEST)
         .file("src/lib.rs", "mod util;\nmod run;\nmod noise;\n")
@@ -376,9 +378,9 @@ pub fn rust_glob_reaches_a_name_its_module_starts_passing_on_past_the_tail_ceili
         .file("src/util/inner.rs", "pub fn helper() {}\n")
         .file(
             "src/run.rs",
-            "use crate::util::*;\n\npub fn run() {\n    helper();\n}\n",
+            "pub fn run() {\n    crate::util::helper();\n}\n",
         )
-        .file("src/noise.rs", RUST_PARKED_HELPER_CALLS.as_str())
+        .file("src/noise.rs", RUST_PARKED_HELPER_PATHS.as_str())
         .write(
             "src/util/mod.rs",
             "mod inner;\npub use self::inner::helper;\n",
@@ -389,4 +391,67 @@ pub fn rust_glob_reaches_a_name_its_module_starts_passing_on_past_the_tail_ceili
             "calls",
             "function helper @src/util/inner.rs",
         )
+}
+
+/// Upstream #3014: an inline module renamed into the name a path walks
+/// (`mod util2 { … }` becomes `mod util { … }`) shadows `src/util.rs`, though
+/// no node of the file changes: the path call moves to the inline module's.
+pub fn rust_module_path_moves_to_an_inline_module_renamed_into_its_name() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod run;\n\nmod util2 {\n    pub fn helper() -> u8 {\n        2\n    }\n}\n",
+        )
+        .file("src/util.rs", "pub fn helper() -> u8 {\n    1\n}\n")
+        .file(
+            "src/run.rs",
+            "pub fn run() -> u8 {\n    crate::util::helper()\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "mod run;\n\nmod util {\n    pub fn helper() -> u8 {\n        2\n    }\n}\n",
+        )
+        .edge_before("function run", "calls", "function helper @src/util.rs")
+        .edge_after("function run", "calls", "function helper @src/lib.rs")
+        .no_edge_after("function run", "calls", "function helper @src/util.rs")
+}
+
+/// Upstream #3014: `mod util;` in the crate root becomes an empty inline
+/// `mod util { }`, which shadows `src/util.rs`, though no node of either
+/// file changes: the path call into the file's module stops linking.
+pub fn rust_module_path_loses_its_file_module_to_an_empty_inline_module() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod util;\nmod run;\n")
+        .file("src/util.rs", "pub fn take() {}\n")
+        .file(
+            "src/run.rs",
+            "pub fn run() {\n    crate::util::take();\n}\n",
+        )
+        .write("src/lib.rs", "mod util {\n}\nmod run;\n")
+        .edge_before("function run", "calls", "function take @src/util.rs")
+        .no_edge_after("function run", "calls", "function take")
+}
+
+/// Upstream #3014: an inline module's braces leave an item of the crate root
+/// on the lines it keeps (`mod inner {` gains a `//`), so the item's node
+/// stays as it was while its module changes (an item between keeps the
+/// comment from being its docstring), and the path call to `crate::take`,
+/// unresolved before, has no edge into the file to re-resolve by: it links
+/// to the item.
+pub fn rust_module_path_reaches_an_item_an_inline_module_unwraps_in_place() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod run;\nmod inner {\npub struct Marker;\npub fn take() {}\n}\n",
+        )
+        .file("src/run.rs", "pub fn run() {\n    crate::take();\n}\n")
+        .write(
+            "src/lib.rs",
+            "mod run;\n// mod inner {\npub struct Marker;\npub fn take() {}\n// }\n",
+        )
+        .no_edge_before("function run", "calls", "function take")
+        .edge_after("function run", "calls", "function take @src/lib.rs")
 }

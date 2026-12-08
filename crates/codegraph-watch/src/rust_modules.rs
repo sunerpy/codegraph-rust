@@ -1,0 +1,565 @@
+//! What a Rust name reads of other files' module structure (upstream #3014,
+//! [`codegraph_resolve::rust_modules`]), so that a sync re-resolves an
+//! unchanged file as a fresh index would.
+//!
+//! A `use` and a module path walk the crate's modules: another file's
+//! `mod` declarations (and their `#[path]` attributes), its inline modules,
+//! its module-level `use`s and globs decide what a name in an unchanged file
+//! means, though no node of that name changes. Every full index and
+//! migration writes a row per Rust file ([`ModuleRow`]: its module-level
+//! `use`s, the names its `use`s rename, its `mod` declarations, its inline
+//! modules, its module-level items, whether its braces close). A sync
+//! compares a changed file's row before and after the change and touches
+//! the names whose reach moved, never a whole language:
+//!
+//! - a module-level `use` that came or went: the name it binds and the item
+//!   its path ends in; for a glob, the items (and what they pass on) of the
+//!   modules named like the glob's last segment, transitively through their
+//!   own `pub` globs;
+//! - a `#[path]` attribute that came or went on a `mod` declaration: the
+//!   items of the files the module's name gives;
+//! - an inline module that came or went, or braces that stopped closing:
+//!   the file's own items, and those of the file the module shadows.
+//!
+//! A name a `use` renames (`use crate::util::take as consume`) waits on its
+//! path's item: when that item's name is touched, by this lane or by a node
+//! that came or went, so is the rename's. The unresolved module-path
+//! references (`crate::util::take`) whose tail is a touched name re-resolve
+//! at their sites, uncapped by the name lane's per-tail ceiling. The rows
+//! are written last, with the other rows; an index without the marker at
+//! [`VERSION`] re-resolves every Rust file once and rebuilds the rows.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
+
+use anyhow::Result;
+use codegraph_core::source_file::{SourceText, read_stored_source};
+use codegraph_core::types::{Language, Node};
+use codegraph_resolve::rust_modules::{
+    MODULE_ROW_KEY_PREFIX, ModuleRow, RustCrateGraph, module_row_key,
+};
+use codegraph_store::Store;
+use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
+
+/// Metadata key present when no sync left a Rust module dependent
+/// unrefreshed.
+pub const VERSION_KEY: &str = "rust_modules_version";
+/// Value of [`VERSION_KEY`].
+pub const VERSION: &str = "1";
+
+/// How deep the walk through globs' modules goes, as the resolver's does.
+const MAX_GLOB_DEPTH: usize = 8;
+
+/// `source`'s module row, `None` when it records nothing: a file that is no
+/// Rust file, holds no module structure, or is not text.
+pub fn row_of(language: Language, source: &SourceText, nodes: &[Node]) -> Option<ModuleRow> {
+    match source {
+        SourceText::Text(text) if language == Language::Rust => {
+            let row = ModuleRow::of(text, nodes);
+            (row != empty_row()).then_some(row)
+        }
+        _ => None,
+    }
+}
+
+/// The row of a file with no module structure: what a missing row reads as.
+fn empty_row() -> ModuleRow {
+    ModuleRow {
+        balanced: true,
+        ..ModuleRow::default()
+    }
+}
+
+/// Write the rows of a full index or a migration (any order).
+pub fn write_index_rows(store: &Store, rows: &mut [(String, ModuleRow)]) -> Result<()> {
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, row) in rows.iter() {
+        store.set_project_metadata(&module_row_key(path), &row.encode())?;
+    }
+    Ok(())
+}
+
+/// Whether this index needs every Rust file re-resolved and its rows
+/// rebuilt.
+pub(crate) fn needs_bootstrap(store: &Store) -> Result<bool> {
+    Ok(store.get_project_metadata(VERSION_KEY)?.as_deref() != Some(VERSION))
+}
+
+/// Record that every Rust module dependent is current: a full index, a
+/// migration, or a sync whose resolution is persisted.
+pub fn write_marker(store: &Store) -> Result<()> {
+    store.set_project_metadata(VERSION_KEY, VERSION)?;
+    Ok(())
+}
+
+/// Withdraw the marker before a sync's first change.
+pub(crate) fn withdraw_marker(store: &Store) -> Result<()> {
+    store.delete_project_metadata(VERSION_KEY)?;
+    Ok(())
+}
+
+fn read_row(store: &Store, path: &str) -> Result<Option<ModuleRow>> {
+    Ok(store
+        .get_project_metadata(&module_row_key(path))?
+        .and_then(|value| ModuleRow::decode(&value)))
+}
+
+/// What one sync recorded of a changed file.
+#[derive(Debug, Default)]
+struct Change {
+    old_row: Option<ModuleRow>,
+    new_row: Option<ModuleRow>,
+}
+
+/// What a sync's changed files held for the Rust module lane.
+#[derive(Debug, Default)]
+pub(crate) struct RustModuleChanges {
+    changes: BTreeMap<String, Change>,
+}
+
+impl RustModuleChanges {
+    /// `path` changed (its old row still in the store) to `new` (its
+    /// language, text and nodes), or left the index (`None`).
+    pub(crate) fn note(
+        &mut self,
+        store: &Store,
+        path: &str,
+        new: Option<(Language, &SourceText, &[Node])>,
+    ) -> Result<()> {
+        let old_row = read_row(store, path)?;
+        let new_row = new.and_then(|(language, source, nodes)| row_of(language, source, nodes));
+        if old_row.is_none() && new_row.is_none() {
+            return Ok(());
+        }
+        // A file changed twice in one sync keeps what it held before the
+        // first change.
+        let change = self
+            .changes
+            .entry(path.to_string())
+            .or_insert_with(|| Change {
+                old_row,
+                ..Change::default()
+            });
+        change.new_row = new_row;
+        Ok(())
+    }
+}
+
+/// What a sync's Rust module lane calls for.
+#[derive(Debug, Default)]
+pub(crate) struct RustModuleRefresh {
+    /// Unchanged files to re-resolve whole: every Rust file, for a
+    /// bootstrap.
+    pub(crate) files: BTreeSet<String>,
+    /// Unresolved module-path references to re-resolve at their sites.
+    pub(crate) sites: Vec<FileReferenceSite>,
+    /// Names to touch for the name lane.
+    pub(crate) names: BTreeSet<String>,
+    /// Rows to write once the sync's resolution is persisted (`None`
+    /// deletes).
+    rows: BTreeMap<String, Option<ModuleRow>>,
+    /// Whether every row was rebuilt, so the prefix is cleared first.
+    rebuilt: bool,
+}
+
+impl RustModuleRefresh {
+    /// Write the rows. Called after the sync's resolution is persisted.
+    pub(crate) fn write_rows(&self, store: &Store) -> Result<()> {
+        if self.rebuilt {
+            store.delete_project_metadata_with_prefix(MODULE_ROW_KEY_PREFIX)?;
+        }
+        for (path, row) in &self.rows {
+            let key = module_row_key(path);
+            match row {
+                Some(row) => {
+                    store.set_project_metadata(&key, &row.encode())?;
+                }
+                None if !self.rebuilt => {
+                    store.delete_project_metadata(&key)?;
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<SourceText> {
+    read_stored_source(project_root, path, max_file_size)
+        .ok()
+        .map(|(_, source)| source)
+}
+
+/// The directory the modules a Rust file declares live in: `src/sync` for
+/// `src/sync/mod.rs` and `src/sync.rs` alike, a crate root's own directory.
+fn module_dir(path: &str) -> String {
+    let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
+    if matches!(base, "mod.rs" | "lib.rs" | "main.rs") {
+        dir.to_string()
+    } else {
+        path.strip_suffix(".rs").unwrap_or(path).to_string()
+    }
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// The module name a Rust file is known by in a path: `glob` for
+/// `src/glob.rs`, `walk` for `src/walk/mod.rs`; none for a crate root.
+fn module_name(path: &str) -> Option<&str> {
+    let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
+    match base {
+        "lib.rs" | "main.rs" => None,
+        "mod.rs" => Some(dir.rsplit('/').next().unwrap_or(dir)).filter(|name| !name.is_empty()),
+        _ => base.strip_suffix(".rs"),
+    }
+}
+
+/// Whether `name` is a reference written through a module path
+/// (`crate::util::take`, `util::take`): one the resolver's module walk
+/// parks, never a type's member (`Widget::new`).
+fn is_module_path(name: &str) -> bool {
+    let segs: Vec<&str> = name.trim_start_matches("::").split("::").collect();
+    segs.len() >= 2
+        && segs[segs.len() - 2]
+            .chars()
+            .next()
+            .is_some_and(|first| !first.is_ascii_uppercase())
+}
+
+/// The rows the lane reads: every stored row, a changed file's both
+/// before and after its change.
+struct Rows {
+    stored: BTreeMap<String, ModuleRow>,
+    changed: BTreeMap<String, Vec<ModuleRow>>,
+    files: Vec<String>,
+    graph: Option<RustCrateGraph>,
+}
+
+impl Rows {
+    fn load(store: &Store, changes: &RustModuleChanges) -> Result<Self> {
+        let stored = store
+            .project_metadata_with_prefix(MODULE_ROW_KEY_PREFIX)?
+            .into_iter()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.strip_prefix(MODULE_ROW_KEY_PREFIX)?.to_string(),
+                    ModuleRow::decode(&value)?,
+                ))
+            })
+            .collect();
+        let changed = changes
+            .changes
+            .iter()
+            .map(|(path, change)| {
+                (
+                    path.clone(),
+                    change
+                        .old_row
+                        .iter()
+                        .chain(&change.new_row)
+                        .cloned()
+                        .collect(),
+                )
+            })
+            .collect();
+        let files = store
+            .all_files()?
+            .into_iter()
+            .filter(|file| file.language == Language::Rust)
+            .map(|file| file.path)
+            .chain(changes.changes.keys().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Ok(Self {
+            stored,
+            changed,
+            files,
+            graph: None,
+        })
+    }
+
+    /// The rows `path` held before and after this sync.
+    fn of(&self, path: &str) -> Vec<&ModuleRow> {
+        match self.changed.get(path) {
+            Some(rows) => rows.iter().collect(),
+            None => self.stored.get(path).into_iter().collect(),
+        }
+    }
+
+    /// The names a module of the file `path` passes on: its items, the
+    /// names its module-level `pub use`s bind, and through its `pub`
+    /// globs, transitively, the names of the modules they name.
+    fn passed_on(
+        &mut self,
+        path: &str,
+        project_root: &Path,
+        depth: usize,
+        seen: &mut BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        if depth > MAX_GLOB_DEPTH || !seen.insert(path.to_string()) {
+            return;
+        }
+        let mut globs = Vec::new();
+        for row in self.of(path) {
+            out.extend(row.items.iter().cloned());
+            for (is_pub, _, segs, local) in row.use_entries() {
+                match local {
+                    Some(local) if is_pub => {
+                        out.insert(local.to_string());
+                    }
+                    None if is_pub => globs.push(
+                        segs.iter()
+                            .map(|seg| (*seg).to_string())
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        for segs in globs {
+            for target in self.glob_targets(path, &segs, project_root) {
+                self.passed_on(&target, project_root, depth + 1, seen, out);
+            }
+        }
+    }
+
+    /// The files a glob `segs` written in `path` may bring names in from:
+    /// the module named like its last segment, wherever it is, and the
+    /// library of a crate of that name.
+    fn glob_targets(&mut self, path: &str, segs: &[String], project_root: &Path) -> Vec<String> {
+        let Some(last) = segs.last() else {
+            return Vec::new();
+        };
+        match last.as_str() {
+            "self" => return vec![path.to_string()],
+            "super" => {
+                let dir = module_dir(path);
+                let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+                return [
+                    join(parent, "mod.rs"),
+                    format!("{parent}.rs"),
+                    join(parent, "lib.rs"),
+                    join(parent, "main.rs"),
+                ]
+                .into_iter()
+                .filter(|file| self.files.binary_search(file).is_ok())
+                .collect();
+            }
+            "crate" => {
+                let roots = self.graph(project_root).crate_roots_of(path);
+                return roots
+                    .into_iter()
+                    .filter(|file| self.files.binary_search(file).is_ok())
+                    .collect();
+            }
+            _ => {}
+        }
+        let mut targets: Vec<String> = self
+            .files
+            .iter()
+            .filter(|file| module_name(file) == Some(last.as_str()))
+            .cloned()
+            .collect();
+        for root in self.graph(project_root).lib_roots_named(last) {
+            if self.files.binary_search(&root).is_ok() && !targets.contains(&root) {
+                targets.push(root);
+            }
+        }
+        targets
+    }
+
+    fn graph(&mut self, project_root: &Path) -> &RustCrateGraph {
+        let files = &self.files;
+        self.graph
+            .get_or_insert_with(|| RustCrateGraph::load(&project_root.to_string_lossy(), files))
+    }
+}
+
+/// The names one changed file's rows move.
+fn seeds(
+    path: &str,
+    old: &ModuleRow,
+    new: &ModuleRow,
+    rows: &mut Rows,
+    project_root: &Path,
+    names: &mut BTreeSet<String>,
+) {
+    let dir = module_dir(path);
+    // A module-level `use` that came or went: the name it binds and the item
+    // its path ends in; a glob, what its modules pass on.
+    for entry in old.uses.symmetric_difference(&new.uses) {
+        let mut parts = entry.splitn(4, '|');
+        let (Some(_), Some(_), Some(segs), Some(local)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let segs: Vec<String> = segs.split("::").map(str::to_string).collect();
+        if local == "*" {
+            for target in rows.glob_targets(path, &segs, project_root) {
+                rows.passed_on(&target, project_root, 0, &mut BTreeSet::new(), names);
+            }
+        } else {
+            names.insert(local.to_string());
+            if let Some(last) = segs.last() {
+                names.insert(last.clone());
+            }
+        }
+    }
+    // A `#[path]` that came or went, which leaves a module's items to name
+    // matching or reads its file again: the items of the files the module's
+    // name gives. (A plain `mod name;` is recorded for the `#[path]`
+    // placement rules, but no rule here reads it.)
+    let moved_mods: BTreeSet<&String> =
+        old.path_mods.symmetric_difference(&new.path_mods).collect();
+    let blocks_moved: BTreeSet<&String> = old.blocks.symmetric_difference(&new.blocks).collect();
+    let shadowed = blocks_moved
+        .iter()
+        .filter_map(|block| block.split('/').next())
+        .map(str::to_string);
+    for name in moved_mods.into_iter().cloned().chain(shadowed) {
+        for file in [
+            format!("{}.rs", join(&dir, &name)),
+            join(&join(&dir, &name), "mod.rs"),
+        ] {
+            if rows.files.binary_search(&file).is_ok() {
+                rows.passed_on(&file, project_root, 0, &mut BTreeSet::new(), names);
+            }
+        }
+    }
+    // An inline module that came or went, or braces that stopped closing:
+    // the file's own items.
+    if !blocks_moved.is_empty() || old.balanced != new.balanced {
+        names.extend(old.items.iter().cloned());
+        names.extend(new.items.iter().cloned());
+        if old.balanced != new.balanced {
+            for row in [old, new] {
+                names.extend(
+                    row.use_entries()
+                        .filter_map(|(_, _, _, local)| local.map(str::to_string)),
+                );
+            }
+        }
+    }
+}
+
+/// Read what the Rust module lane calls for, after every changed file is
+/// re-extracted (the store holds the new nodes; the rows are still the old
+/// ones). `touched` holds the names this sync touched so far. With
+/// `bootstrap`, every row is rebuilt from disk instead and every Rust file
+/// re-resolves.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rust_module_refresh(
+    store: &Store,
+    project_root: &Path,
+    max_file_size: u64,
+    changes: &RustModuleChanges,
+    touched: &HashSet<String>,
+    reindexed: &HashSet<String>,
+    removed: &BTreeSet<String>,
+    bootstrap: bool,
+) -> Result<RustModuleRefresh> {
+    let mut refresh = RustModuleRefresh::default();
+    let unchanged = |path: &str| !reindexed.contains(path) && !removed.contains(path);
+    if bootstrap {
+        refresh.rebuilt = true;
+        for file in store.all_files()? {
+            if file.language != Language::Rust || removed.contains(&file.path) {
+                continue;
+            }
+            if unchanged(&file.path) {
+                refresh.files.insert(file.path.clone());
+            }
+            let row = match changes.changes.get(&file.path) {
+                Some(change) => change.new_row.clone(),
+                None => read_text(project_root, &file.path, max_file_size).and_then(|source| {
+                    let nodes = store.nodes_by_file_path(&file.path).unwrap_or_default();
+                    row_of(file.language, &source, &nodes)
+                }),
+            };
+            refresh.rows.insert(file.path, row);
+        }
+        return Ok(refresh);
+    }
+    if changes.changes.is_empty() {
+        return Ok(refresh);
+    }
+    let mut rows = Rows::load(store, changes)?;
+    let mut names = BTreeSet::new();
+    let mut moved_items = BTreeSet::new();
+    for (path, change) in &changes.changes {
+        refresh.rows.insert(path.clone(), change.new_row.clone());
+        let old = change.old_row.clone().unwrap_or_else(empty_row);
+        let new = change.new_row.clone().unwrap_or_else(empty_row);
+        moved_items.extend(old.items.symmetric_difference(&new.items).cloned());
+        seeds(path, &old, &new, &mut rows, project_root, &mut names);
+    }
+    // A rename waits on its path's item: touched with it.
+    let mut renamed = BTreeSet::new();
+    for path in rows.files.clone() {
+        for row in rows.of(&path) {
+            for (leaf, local) in &row.renames {
+                if names.contains(leaf) || moved_items.contains(leaf) || touched.contains(leaf) {
+                    renamed.insert(local.clone());
+                }
+            }
+        }
+    }
+    names.extend(renamed);
+    // A module-path reference waits on its tail, which the name lane
+    // retries only up to a per-tail ceiling: those of the unchanged files
+    // re-resolve at their sites, however many there are.
+    let retry: Vec<String> = names.union(&moved_items).cloned().collect();
+    if !retry.is_empty() {
+        for reference in store.unresolved_refs_by_name_tails(&retry, usize::MAX)? {
+            if reference.language == Language::Rust
+                && unchanged(&reference.file_path)
+                && is_module_path(&reference.reference_name)
+            {
+                refresh.sites.push(FileReferenceSite {
+                    file_path: reference.file_path,
+                    site: Some(ReferenceSite {
+                        from_node_id: reference.from_node_id,
+                        line: reference.line,
+                        col: reference.col,
+                    }),
+                });
+            }
+        }
+    }
+    refresh.names = names;
+    Ok(refresh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_known_by_its_module_name() {
+        assert_eq!(module_name("src/glob.rs"), Some("glob"));
+        assert_eq!(module_name("src/walk/mod.rs"), Some("walk"));
+        assert_eq!(module_name("src/lib.rs"), None);
+        assert_eq!(module_name("mod.rs"), None);
+        assert_eq!(module_dir("src/sync/mod.rs"), "src/sync");
+        assert_eq!(module_dir("src/sync.rs"), "src/sync");
+        assert_eq!(module_dir("src/lib.rs"), "src");
+    }
+
+    #[test]
+    fn a_module_path_is_no_types_member() {
+        assert!(is_module_path("crate::util::take"));
+        assert!(is_module_path("util::take"));
+        assert!(is_module_path("::std::mem::take"));
+        assert!(!is_module_path("Widget::new"));
+        assert!(!is_module_path("take"));
+    }
+}

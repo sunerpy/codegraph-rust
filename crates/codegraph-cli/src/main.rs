@@ -8743,6 +8743,7 @@ fn index_project_inner(
         Option<codegraph_resolve::swift_type_visibility::HeadRow>,
         Option<codegraph_resolve::objc_scope::HeadRow>,
         Option<codegraph_resolve::go_packages::HeadRow>,
+        Option<codegraph_resolve::rust_modules::ModuleRow>,
         Option<codegraph_resolve::php_scope::HeadRow>,
         Option<codegraph_watch::class_heads::HeadsRow>,
         Option<codegraph_resolve::lua_scope::LuaModuleRow>,
@@ -8768,6 +8769,8 @@ fn index_project_inner(
         Vec::new();
     let mut objc_rows: Vec<(String, codegraph_resolve::objc_scope::HeadRow)> = Vec::new();
     let mut go_rows: Vec<(String, codegraph_resolve::go_packages::HeadRow)> = Vec::new();
+    let mut rust_module_rows: Vec<(String, codegraph_resolve::rust_modules::ModuleRow)> =
+        Vec::new();
     let mut php_rows: Vec<(String, codegraph_resolve::php_scope::HeadRow)> = Vec::new();
     let mut class_head_rows: Vec<(String, codegraph_watch::class_heads::HeadsRow)> = Vec::new();
     let mut bridge_rows: Vec<(String, codegraph_watch::rn_bridges::BridgeFacts)> = Vec::new();
@@ -8879,6 +8882,8 @@ fn index_project_inner(
             let swift_row = codegraph_watch::swift_heads::row_of(language, &source, &result.nodes);
             let objc_row = codegraph_watch::objc_heads::row_of(language, &source, &result.nodes);
             let go_row = codegraph_watch::go_heads::row_of(language, &source, &result.nodes);
+            let rust_module_row =
+                codegraph_watch::rust_modules::row_of(language, &source, &result.nodes);
             let php_row = codegraph_watch::php_heads::row_of(language, &source, &result.nodes);
             let class_head_row =
                 codegraph_watch::class_heads::row_of(language, &source, &result.nodes);
@@ -8912,6 +8917,7 @@ fn index_project_inner(
                 swift_row,
                 objc_row,
                 go_row,
+                rust_module_row,
                 php_row,
                 class_head_row,
                 lua_row,
@@ -8942,6 +8948,7 @@ fn index_project_inner(
                 swift_row,
                 objc_row,
                 go_row,
+                rust_module_row,
                 php_row,
                 class_head_row,
                 lua_row,
@@ -9028,6 +9035,9 @@ fn index_project_inner(
             }
             if let Some(row) = go_row {
                 go_rows.push((relative.clone(), row));
+            }
+            if let Some(row) = rust_module_row {
+                rust_module_rows.push((relative.clone(), row));
             }
             if let Some(row) = php_row {
                 php_rows.push((relative.clone(), row));
@@ -9121,6 +9131,8 @@ fn index_project_inner(
     drop(objc_rows);
     codegraph_watch::go_heads::write_index_rows(&store, &mut go_rows)?;
     drop(go_rows);
+    codegraph_watch::rust_modules::write_index_rows(&store, &mut rust_module_rows)?;
+    drop(rust_module_rows);
     codegraph_watch::php_heads::write_index_rows(&store, &mut php_rows)?;
     drop(php_rows);
     codegraph_watch::class_heads::write_index_rows(&store, &mut class_head_rows)?;
@@ -9159,6 +9171,7 @@ fn index_project_inner(
     codegraph_watch::swift_heads::write_marker(&store)?;
     codegraph_watch::objc_heads::write_marker(&store)?;
     codegraph_watch::go_heads::write_marker(&store)?;
+    codegraph_watch::rust_modules::write_marker(&store)?;
     codegraph_watch::rust_receivers::write_marker(&store)?;
     codegraph_watch::php_heads::write_marker(&store)?;
     codegraph_watch::class_heads::write_marker(&store)?;
