@@ -2069,6 +2069,88 @@ fn a_private_item_is_out_of_reach_from_outside_its_module() {
 
 const APP_MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
 
+/// Upstream #2711, #3014: a path from `std` or `core` is the standard
+/// library's, beside a project module of the name its head or its next
+/// segment spells, and in the file of a namesake too: `core::take()` in a
+/// crate root that declares `mod core`, `std::mem::Discriminant` beside
+/// `src/mem.rs` and `std::ffi::OsStr` in `src/ffi.rs`, which declares an
+/// `OsStr`, stay unresolved.
+#[test]
+fn a_path_from_a_std_root_is_the_standard_librarys_beside_a_module_of_its_name() {
+    let project = index(&[
+        ("Cargo.toml", APP_MANIFEST),
+        (
+            "src/lib.rs",
+            "mod core;\nmod ffi;\nmod mem;\nmod run;\n\npub fn go() {\n    core::take();\n}\n",
+        ),
+        ("src/core.rs", "pub fn take() {}\n"),
+        (
+            "src/ffi.rs",
+            "pub struct OsStr;\n\npub fn wrap(s: &std::ffi::OsStr) -> usize {\n    0\n}\n",
+        ),
+        ("src/mem.rs", "pub struct Discriminant;\n"),
+        (
+            "src/run.rs",
+            "pub fn hold(d: std::mem::Discriminant<u8>) -> usize {\n    0\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            calls(graph, "src/lib.rs", "go"),
+            targets_of(graph, "src/run.rs", "Discriminant", &["references"]),
+            targets_of(graph, "src/ffi.rs", "OsStr", &["references"]),
+        ),
+        (
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+            Vec::<String>::new()
+        ),
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream #2711, #2714, #3014: a path from a crate the manifest depends
+/// on, and a glob over one, are that crate's, beside a project module of its
+/// name: `mio::Interest` is not `src/net/mio.rs`'s, `serde::to_string()` is
+/// not the crate root's `mod serde`'s, and `use serde::*` brings in nothing
+/// of `src/util/serde.rs`.
+#[test]
+fn a_path_from_a_dependency_is_that_crates_beside_a_module_of_its_name() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmio = \"1\"\nserde = \"1\"\n",
+        ),
+        ("src/lib.rs", "mod net;\nmod serde;\nmod util;\nmod run;\n"),
+        ("src/net.rs", "pub mod mio;\n"),
+        ("src/net/mio.rs", "pub struct Interest;\n"),
+        ("src/serde.rs", "pub fn to_string() {}\n"),
+        ("src/util.rs", "pub mod serde;\n"),
+        ("src/util/serde.rs", "pub fn to_text() {}\n"),
+        (
+            "src/run.rs",
+            "use serde::*;\n\npub fn wait(i: mio::Interest) {}\n\npub fn go() {\n    to_text();\n}\n\npub fn send() {\n    serde::to_string();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            targets_of(graph, "src/run.rs", "Interest", &["references"]),
+            calls(graph, "src/run.rs", "go"),
+            calls(graph, "src/run.rs", "send"),
+        ),
+        (
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+            Vec::<String>::new()
+        ),
+        "{}",
+        graph.report()
+    );
+}
+
 /// Upstream #3014: the import a `use` records under its first segment
 /// (`use log::info;` records `log`) is no item of the module: a glob of the
 /// module still brings in the crate's own `log`.

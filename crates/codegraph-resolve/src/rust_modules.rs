@@ -1822,6 +1822,26 @@ pub(crate) fn bound_from(
         .collect()
 }
 
+/// Whether `candidate` is declared in the inline module `name` of its own
+/// file, at that module's own level (upstream `isInRustInlineModule`,
+/// #2713): an item in a module inside it is not.
+pub(crate) fn is_in_inline_module(
+    candidate: &Node,
+    name: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let Some(layout) = modules(context)
+        .layout(&candidate.file_path)
+        .filter(|layout| layout.balanced)
+    else {
+        return false;
+    };
+    let at = layout.offset(candidate.start_line, candidate.start_column);
+    block_at(&layout.blocks, at)
+        .and_then(|open| layout.block(open))
+        .is_some_and(|block| block.name == name)
+}
+
 /// Kinds a Rust path to a module's item names: never a method.
 fn is_path_item_kind(kind: NodeKind) -> bool {
     is_module_item_kind(kind)

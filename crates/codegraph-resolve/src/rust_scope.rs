@@ -468,13 +468,18 @@ pub(crate) fn is_rust_name_in_scope(
                 return false;
             }
         }
-        if matches!(root.as_str(), "std" | "core" | "alloc")
-            && candidate.file_path != reference.file_path
+        // A path from std or a crate the manifests depend on is that
+        // crate's, in the file of a namesake too: clap's `std::ffi::OsStr` is
+        // not its own `struct OsStr`, tokio's `mio::Interest` not its own
+        // `Interest` (upstream #2711).
+        if (matches!(root.as_str(), "std" | "core" | "alloc")
+            || crates.dependencies.contains(&root))
+            && !crates.project.contains(&root)
+            && !uses.bound.contains(&root)
         {
             return false;
         }
         if matches!(seg.as_str(), "" | "crate" | "self" | "super" | "Self")
-            || candidate.file_path == reference.file_path
             || crates.project.contains(&seg)
         {
             return true;
@@ -484,9 +489,14 @@ pub(crate) fn is_rust_name_in_scope(
         if uses.external.contains(&seg) && !uses.bound.contains(&seg) {
             return false;
         }
+        // Otherwise the module or type the path names: the file's own items
+        // are reached so only from an inline `mod` of the file, read from its
+        // braces (upstream #2711, #2713).
         return rust_module_name(&candidate.file_path) == seg
             || candidate.file_path.contains(&format!("/{seg}/"))
-            || candidate.qualified_name.split("::").any(|part| part == seg);
+            || candidate.qualified_name.split("::").any(|part| part == seg)
+            || (candidate.file_path == reference.file_path
+                && crate::rust_modules::is_in_inline_module(candidate, &seg, context));
     }
     if candidate.kind == NodeKind::EnumMember {
         if reference.reference_kind == EdgeKind::References {
