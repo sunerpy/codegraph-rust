@@ -950,6 +950,37 @@ fn a_javascript_value_imported_from_another_module_walks_no_base() {
     );
 }
 
+/// A JavaScript file that both imports `Widget` (`./a`'s, extending
+/// `Zeta`) and declares a class `Widget` of its own (here inside another
+/// function) walks no class for a typed local `new Widget()`: which
+/// `Widget` the local has is not known from the file's names alone, so
+/// `w.render()` reaches neither the imported class's base nor any other.
+#[test]
+fn a_javascript_call_whose_file_imports_and_declares_its_type_walks_nothing() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file(
+            "src/zeta.js",
+            "export class Zeta {\n  render() {\n    return 2;\n  }\n}\n",
+        )
+        .file(
+            "src/a.js",
+            "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n",
+        )
+        .file(
+            "src/c.js",
+            "import { Widget } from './a';\nfunction local() {\n  class Widget {}\n  return new Widget();\n}\nexport function go() {\n  const w = new Widget();\n  w.render();\n  return local;\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "src/c.js", "go"),
+        Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+}
+
 /// The negatives an interface's `extends` keeps: two modules each declaring
 /// an interface of the name, the file's import picks; a name another module
 /// exports, unimported, links nothing; `implements ns.Other<number>` with no
