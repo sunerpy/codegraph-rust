@@ -139,6 +139,8 @@ Every response carries `nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer` and a content security policy that allows only
 the viewer's own scripts and connections.
 
+## Live updates
+
 `GET /api/events` is a server-sent event stream: `hello` (the index revision the
 client is synchronised against, and which observers came up), `changed` (source
 files that changed on disk, root-relative logical paths, at most 200 named with
