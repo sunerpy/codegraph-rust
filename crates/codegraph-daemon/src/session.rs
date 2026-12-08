@@ -467,7 +467,7 @@ pub(crate) async fn serve_session_async(
     // control frame ACTIVELY ends this session (dropping the transport closes the
     // socket) instead of waiting for the client to disconnect.
     tokio::select! {
-        served = codegraph_mcp::rmcp_session::serve_session_rmcp_async_with_project_services(
+        served = codegraph_mcp::rmcp_session::serve_daemon_session_rmcp_async(
             transport,
             project_root,
             project_services,

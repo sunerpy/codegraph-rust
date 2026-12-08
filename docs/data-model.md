@@ -853,6 +853,11 @@ temp_store = MEMORY
 mmap_size = 268435456
 ```
 
+The connection a running daemon opens to fold sidecars back for a refused
+read sets a shorter `busy_timeout`, the rest of its 500 ms bound, and treats a
+lock still held after it as another connection having the database open
+([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)).
+
 A rebuild validates its exclusive `IndexLease` between file-touching PRAGMAs.
 Bulk indexing temporarily uses `synchronous=OFF` and a larger page cache, turns
 memory mapping off (`mmap_size=0`, so database pages are not held twice), and
@@ -901,7 +906,10 @@ for one that records no binding or has lost its stamp they keep that refusal
 rather than answer it as replaced, because a checkpoint another connection held
 back can leave the published database's last rows in the log. A sync and
 `uninit --force`, which accept a live reader's sidecars, answer that database
-as replaced: the sync rebuilds it and uninit discards it.
+as replaced: the sync rebuilds it and uninit discards it. For an MCP request of
+its own project, a running daemon first tries to fold sidecars no connection
+holds back into the database, and the read gate decides after that
+([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)).
 
 No command serves a replaced database. Reads and MCP tools refuse it, naming
 the reason and `codegraph sync`; `status` reports it as `replaced`

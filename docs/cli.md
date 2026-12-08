@@ -1550,7 +1550,10 @@ reports `initialized: false`, `extractionStatus: "current"`, the typed refusal i
 `extractionStatusDetail`, and the trustworthy path and DB/WAL size fields; it omits
 file/node/edge counts and `journalMode`. Human output identifies this as
 `current (blocked by SQLite sidecar)`. `status` never checkpoints, deletes, or
-otherwise heals the sidecar. A database beside the leftover WAL that records
+otherwise heals the sidecar. A running daemon does: when one of its MCP reads of
+its own project meets a log that no connection holds, it folds the log back
+into the database, so `status` reports the index as current again after that
+([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)). A database beside the leftover WAL that records
 another binding than the one its state slot names is the exception: `status`
 reports it as [replaced](#codegraph-status--a-replaced-database), without the
 WAL fields. One that records no binding or has lost its extraction stamp is

@@ -1680,6 +1680,39 @@ whose accept backlog is full refuses a connect too, so the candidate check
 counts it as nobody; a daemon holds its writer slot for as long as it runs, and
 that and the exclusive lock still stop the recovery.
 
+A running daemon makes the same recovery for its own project when the read gate
+refuses one of its MCP reads for a sidecar. Sidecars no connection holds can
+appear while it runs: a read-only connection of another SQLite client (a
+`sqlite3` shell, a script, a database browser) that reads the index and closes
+last always leaves `-wal` and `-shm`, and two connections that close at the same
+moment can each leave them to the other. Until the daemon's next sync, every
+read would be refused. The daemon skips the owner check, since it is that
+owner, and relies on what makes the recovery safe in the first place: the
+bounded exclusive lease, which no other request, sync or writer of the project
+holds meanwhile, and the proof that no other connection has the database open.
+Sidecars that a connection still holds are left alone, and the read is refused
+as before. The attempt stops waiting 500 ms after it starts, for the lease and
+for SQLite's locks alike: while its connection is configured, it waits for a
+lock another connection holds only until then, and a lock still held at that
+point, such as the one a connection in SQLite's exclusive locking mode keeps,
+means that connection has the database open, so nothing is changed. (The
+recovery before a daemon starts, `sync` and `index` waits SQLite's ordinary five
+seconds there.) Once it holds the lease, the attempt looks for the sidecars
+again, and so does one whose wait for the lease ran out: when another read's
+attempt has folded them meanwhile, it opens nothing. Each refused read makes
+one attempt at most; when it folded the log, or found the sidecars gone, the
+project is opened again and the unchanged read gate decides once more, otherwise
+the read gets the first refusal, word for word. A refused read waits for another
+read's fold only until its own 500 ms bound: when a fold takes longer than that,
+as one can on a large index, the reads refused alongside the one that folds
+still get the sidecar refusal. A read that arrives once the fold has begun waits
+for the index lease, as it would during a sync, and is answered once the fold is
+done, as are the reads after it. A fold is logged at `info` in
+`.codegraph/daemon.log`. Only the daemon's own sessions fold, and only for the
+daemon's project: a read of another project through an explicit `projectPath`,
+direct sessions, the HTTP server, CLI read commands and `status` stay read-only
+and keep refusing until the daemon answers one of its reads or a sync runs.
+
 Streamable HTTP is different: a server is keyed by bind address and can be pinned
 to one project or globally accept explicit per-call projects. Detached HTTP and
 foreground stdio processes use global observability registries. Those registries
