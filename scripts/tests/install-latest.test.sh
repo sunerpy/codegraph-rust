@@ -256,6 +256,18 @@ for tool in curl wget; do
   # A tag that is not a release version never reaches a URL.
   run malformed_tags_are_refused "$tool" redirect 'v1;rm' ok 'v1;rm'
   refused; asked_first; asked_api; downloads none; verdict
+  # Nor is a tag that is a release version only past its start, or only up
+  # to its suffix: from the API it stops the install with the hint...
+  run api_tag_with_a_path_before_it_is_refused "$tool" error - ok '../v9.9.9'
+  refused; asked_first; asked_api; downloads none; verdict
+  run api_tag_with_a_path_in_its_suffix_is_refused "$tool" error - ok 'v9.9.9-a/../b'
+  refused; asked_first; asked_api; downloads none; verdict
+  # ...and from the redirect, whose tag stops at / ? # or a space, it counts
+  # as no answer.
+  run redirect_tag_with_a_bad_start_falls_back_to_api "$tool" redirect 'x;v9.9.9' limited -
+  refused; asked_first; asked_api; downloads none; verdict
+  run redirect_tag_with_a_bad_suffix_falls_back_to_api "$tool" redirect 'v9.9.9+a;b' limited -
+  refused; asked_first; asked_api; downloads none; verdict
   # A malformed tag from the redirect is not used; the API's valid one is.
   run malformed_redirect_tag_falls_back_to_api "$tool" redirect 'v9.9.9%2F..' ok "v$version"
   installed; asked_first; asked_api; downloads "v$version"; verdict
