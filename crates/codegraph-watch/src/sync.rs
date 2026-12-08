@@ -2561,8 +2561,13 @@ fn sync_paths_with_store(
                 &mut dependent_fallbacks,
             )?;
         }
-        // No file goes whole past this point: a lane that sends one goes
-        // above, where its supertype edges are compared.
+        // No lane sends a file whole past this point: a lane that sends one
+        // goes above, where its supertype edges are compared. The refresh
+        // below still re-resolves whole a site dependent whose site matches
+        // no stored reference (`needs_fallback`); its `extends` target moves
+        // only with an import answer that moved, whose lane sent the file
+        // whole above, or with a name the changed files' rows and the moved
+        // types already retry.
         let dependent_fallbacks = dependent_fallbacks;
         debug_assert!(
             class_heads.compared_every(&dependent_fallbacks),

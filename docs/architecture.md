@@ -1430,7 +1430,11 @@ barrel whose re-exports moved, of a file that now answers its parked import, or
 of a module that now comes ahead of its import's answer. The unchanged files are
 compared once every lane has sent its files whole, before their edges are
 refreshed, and again for the files the moved types' sites send whole, until none
-joins; no file goes whole after that point. The edges into a changed file's
+joins; no lane sends a file whole after that point. The refresh itself still
+re-resolves whole a file whose recorded site matches no stored reference, but
+its `extends` target can move only with an import answer that moved, whose lane
+sent the file whole before the comparison, or with a name the changed files'
+rows and the moved types already retry. The edges into a changed file's
 types, gone with its old nodes, count among what such an importer's edges led
 to; while it resolves, a sync whose rows were current
 as it started reads the heads of a file it neither rebuilds nor removes from
