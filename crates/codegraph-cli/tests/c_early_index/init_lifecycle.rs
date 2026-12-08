@@ -511,7 +511,8 @@ const BARRIER_MODE: &str = "CODEGRAPH_TEST_LEASE_BARRIER_MODE";
 #[cfg(unix)]
 const BARRIER_ADDR: &str = "CODEGRAPH_TEST_LEASE_BARRIER_ADDR";
 /// The barrier's other selector: `project-root-opening` stops the creation
-/// of a new index right before it opens the project folder, saying `O`.
+/// of a new index, or of the lock of an index directory that has none, right
+/// before it opens the project folder, saying `O`.
 #[cfg(unix)]
 const BARRIER_CHECKPOINT: &str = "CODEGRAPH_TEST_LEASE_BARRIER_CHECKPOINT";
 
@@ -828,6 +829,162 @@ fn auto_init_creates_nothing_where_a_parent_replaced_as_its_lease_opens_the_fold
     assert!(
         body.contains("is not the folder the MCP session checked"),
         "the error must say that the folder is not the one the session checked: {body}"
+    );
+}
+
+/// The sorted names in `dir`.
+#[cfg(unix)]
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("list the index directory")
+        .map(|entry| {
+            entry
+                .expect("read an index directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Two folders of the same name, `team/app` and `other/app` under the
+/// fixture, each with one source file and an index directory that holds only
+/// `config.toml`: no lock and no state, so taking the index lease takes the
+/// index directory over and adds the lock to it.
+#[cfg(unix)]
+fn lockless_twin_folders(fixture: &Fixture) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let team = fixture.base.join("team");
+    let checked = team.join("app");
+    let other = fixture.base.join("other");
+    let elsewhere = other.join("app");
+    for (folder, file, body) in [
+        (&checked, "main.rs", "pub fn main_entry() {}\n"),
+        (&elsewhere, "notes.rs", "pub fn note() {}\n"),
+    ] {
+        fs::create_dir_all(folder.join(".codegraph")).unwrap();
+        fs::write(
+            folder.join(".codegraph/config.toml"),
+            "[app]\nname = \"app\"\n",
+        )
+        .unwrap();
+        fs::write(folder.join(file), body).unwrap();
+    }
+    (team, checked, other, elsewhere)
+}
+
+/// The folder the session checked holds an index directory with only
+/// `config.toml`, which the rebuild of the automatic initialization takes
+/// over. Its parent became a link to another directory after the rebuild
+/// compared the folder for the last time before its lease, while taking the
+/// lease went to add the lock, so the same path now leads to another folder of
+/// the same name whose index directory holds only `config.toml` too. The
+/// rebuild refuses and adds the lock to neither. The `init` stops right before
+/// the takeover opens the folder while the test swaps the parent.
+#[cfg(unix)]
+#[test]
+fn auto_init_adds_no_lock_where_a_parent_replaced_as_its_takeover_opens_the_folder_leads() {
+    use std::io::Write as _;
+
+    let fixture = Fixture::new("auto-init-relinked-at-takeover-open");
+    let (team, checked, other, elsewhere) = lockless_twin_folders(&fixture);
+    let paths = IndexPaths::resolve(&checked, None).expect("resolve the checked folder");
+    let (barrier, address) = lease_barrier();
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", checked.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env("CODEGRAPH_AUTO_INIT_INTERNAL", "1")
+        .env(CHECKED_IDENTITY, paths.project_identity())
+        .env(BARRIER_CHECKPOINT, "project-root-opening")
+        .env(BARRIER_ADDR, &address);
+
+    let started = Instant::now();
+    let mut child = command.spawn().expect("spawn codegraph");
+    let mut release = parked_at(&barrier, b'O', &mut child);
+    fs::rename(&team, fixture.base.join("team.orig")).expect("move the checked parent");
+    std::os::unix::fs::symlink(&other, &team).expect("link the parent's name elsewhere");
+    release.write_all(b"R").expect("release the lease barrier");
+    let run = finish(child, started);
+
+    assert_eq!(
+        names_in(&elsewhere.join(".codegraph")),
+        ["config.toml"],
+        "no lock may be added in the folder the link leads to"
+    );
+    assert_eq!(
+        names_in(&fixture.base.join("team.orig/app/.codegraph")),
+        ["config.toml"],
+        "no lock may be added in the folder the session checked"
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the automatic init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let body = error_body(&run);
+    assert!(
+        body.contains("is not the folder the MCP session checked"),
+        "the error must say that the folder is not the one the session checked: {body}"
+    );
+}
+
+/// A plain `init` of a folder whose index directory holds only
+/// `config.toml`, which taking the index lease takes over. The folder's parent
+/// became a link to another directory as the takeover went to add the lock, so
+/// the same path now leads to another folder of the same name whose index
+/// directory holds only `config.toml` too. The `init` fails and writes nothing
+/// in either folder: no lock, database or state. It stops right before the
+/// takeover opens the folder while the test swaps the parent.
+#[cfg(unix)]
+#[test]
+fn init_adds_no_lock_where_a_parent_replaced_as_its_takeover_opens_the_folder_leads() {
+    use std::io::Write as _;
+
+    let fixture = Fixture::new("init-relinked-at-takeover-open");
+    let (team, checked, other, elsewhere) = lockless_twin_folders(&fixture);
+    let (barrier, address) = lease_barrier();
+    let mut command = fixture.command(
+        &fixture.base,
+        &["init", checked.to_str().expect("UTF-8 project path")],
+    );
+    command
+        .env(BARRIER_CHECKPOINT, "project-root-opening")
+        .env(BARRIER_ADDR, &address);
+
+    let started = Instant::now();
+    let mut child = command.spawn().expect("spawn codegraph");
+    let mut release = parked_at(&barrier, b'O', &mut child);
+    fs::rename(&team, fixture.base.join("team.orig")).expect("move the checked parent");
+    std::os::unix::fs::symlink(&other, &team).expect("link the parent's name elsewhere");
+    release.write_all(b"R").expect("release the lease barrier");
+    let run = finish(child, started);
+
+    assert_eq!(
+        names_in(&elsewhere.join(".codegraph")),
+        ["config.toml"],
+        "nothing may be added in the folder the link leads to"
+    );
+    assert_eq!(
+        names_in(&fixture.base.join("team.orig/app/.codegraph")),
+        ["config.toml"],
+        "nothing may be added in the folder the init resolved"
+    );
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the init must fail\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let body = error_body(&run);
+    assert!(
+        body.contains("is no longer the project folder its index paths were resolved for"),
+        "the error must say that the project folder was replaced: {body}"
     );
 }
 

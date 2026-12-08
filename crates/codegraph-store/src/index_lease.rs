@@ -225,6 +225,8 @@ impl IndexLease {
         if cancelled() {
             return Err(IndexLeaseError::Cancelled { path: lock_path });
         }
+        #[cfg(feature = "test-hooks")]
+        lease_test_project_root_opening();
         let metadata =
             std::fs::symlink_metadata(root).map_err(|source| IndexLeaseError::CreateRoot {
                 path: root.to_path_buf(),
@@ -1382,6 +1384,54 @@ mod tests {
         drop(lease);
     }
 
+    /// The parent of the project folder became a link to another tree after
+    /// the project's paths were resolved, and the other tree's folder of the
+    /// same name holds an index directory with no lock and no index state.
+    /// Taking it over creates the lock in neither folder.
+    #[test]
+    fn a_lockless_index_directory_gets_no_lock_in_a_folder_a_replaced_parent_leads_to() {
+        let team = TempProject::new("lockless-parent-relinked");
+        let other = TempProject::new("lockless-parent-relinked-other");
+        let resolved = team.0.join("app");
+        let elsewhere = other.0.join("app");
+        std::fs::create_dir_all(resolved.join(".codegraph"))
+            .expect("create the project's lockless index directory");
+        std::fs::create_dir_all(elsewhere.join(".codegraph"))
+            .expect("create the other tree's lockless index directory");
+        let paths = IndexPaths::resolve(&resolved, None).expect("resolve the project folder");
+        let displaced = team.0.with_file_name(format!(
+            "codegraph-index-lease-displaced-lockless-parent-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::rename(&team.0, &displaced).expect("move the project's parent away");
+        symlink(&other.0, &team.0).expect("link the parent's name to the other tree");
+
+        let outcome = IndexLease::create_exclusive_in_existing_root(&paths, deadline(), || false);
+
+        let locked_elsewhere =
+            std::fs::symlink_metadata(elsewhere.join(".codegraph/index.lock")).is_ok();
+        let locked_in_project =
+            std::fs::symlink_metadata(displaced.join("app/.codegraph/index.lock")).is_ok();
+        std::fs::remove_file(&team.0).expect("remove the parent's link");
+        std::fs::rename(&displaced, &team.0).expect("restore the parent for cleanup");
+        assert!(
+            !locked_elsewhere,
+            "no lock may be created in the folder the replaced parent leads to"
+        );
+        assert!(
+            !locked_in_project,
+            "no lock may be created in the project folder either"
+        );
+        assert!(
+            matches!(
+                &outcome,
+                Err(IndexLeaseError::ProjectReplaced { path }) if path == paths.project()
+            ),
+            "taking over through a replaced parent must fail: {outcome:?}"
+        );
+    }
+
     #[test]
     fn lockless_root_recovery_lock_not_found_is_actionable() {
         let path = PathBuf::from("/tmp/project/.codegraph/index.lock");
@@ -1717,6 +1767,45 @@ mod deadline_tests {
                 Err(IndexLeaseError::ProjectReplaced { path }) if path == paths.project()
             ),
             "creating the index of a replaced project folder must fail: {outcome:?}"
+        );
+    }
+
+    /// The project folder, holding an index directory with no lock and no
+    /// index state, was moved away after its paths were resolved, and a new
+    /// folder with such an index directory was made at its path. Taking it
+    /// over creates the lock in neither folder. Runs on every platform.
+    #[test]
+    fn a_lockless_index_directory_gets_no_lock_in_a_folder_made_where_the_resolved_one_was() {
+        let parent = TempProject::new("replaced-lockless-project");
+        let resolved = parent.0.join("app");
+        let moved = parent.0.join("app.orig");
+        std::fs::create_dir_all(resolved.join(".codegraph"))
+            .expect("create the project's lockless index directory");
+        let paths = IndexPaths::resolve(&resolved, None).expect("resolve the project folder");
+        std::fs::rename(&resolved, &moved).expect("move the resolved project folder away");
+        std::fs::create_dir_all(resolved.join(".codegraph"))
+            .expect("make a new folder with a lockless index directory at its path");
+
+        let outcome = IndexLease::create_exclusive_in_existing_root(
+            &paths,
+            after(Duration::from_secs(5)),
+            || false,
+        );
+
+        assert!(
+            std::fs::symlink_metadata(resolved.join(".codegraph/index.lock")).is_err(),
+            "no lock may be created in the folder made at the resolved path"
+        );
+        assert!(
+            std::fs::symlink_metadata(moved.join(".codegraph/index.lock")).is_err(),
+            "no lock may be created in the moved folder either"
+        );
+        assert!(
+            matches!(
+                &outcome,
+                Err(IndexLeaseError::ProjectReplaced { path }) if path == paths.project()
+            ),
+            "taking over the index directory of a replaced project folder must fail: {outcome:?}"
         );
     }
 }

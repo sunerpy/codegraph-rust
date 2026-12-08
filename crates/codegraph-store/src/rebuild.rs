@@ -3175,4 +3175,151 @@ mod tests {
             }
         }
     }
+
+    /// The sorted names in `dir`.
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("list the index directory")
+            .map(|entry| {
+                entry
+                    .expect("read an index directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The project folder, holding an index directory with no lock and no
+    /// state, was moved away after the rebuild compared it for the last time
+    /// before its lease, and a new folder with such an index directory was
+    /// made at its path. Taking the lease adds no lock to the new folder's
+    /// index directory, nor to the moved one, for every kind of rebuild. The
+    /// lease's first cancellation check, which comes after those comparisons
+    /// and before the lock is looked for, makes the swap. Runs on every
+    /// platform.
+    #[test]
+    fn a_rebuild_takes_over_no_index_directory_in_a_folder_made_where_the_resolved_one_was() {
+        for kind in [
+            RebuildKind::ExplicitInit,
+            RebuildKind::Reindex,
+            RebuildKind::AutoInit,
+        ] {
+            let parent = TempProject::new("rebuild-replaced-lockless");
+            let resolved = parent.0.join("app");
+            let moved = parent.0.join("app.orig");
+            std::fs::create_dir_all(resolved.join(".codegraph"))
+                .expect("create the project's lockless index directory");
+            let paths = IndexPaths::resolve(&resolved, None).expect("resolve the project folder");
+            let mut replaced = false;
+            let cancelled = || {
+                if !replaced {
+                    std::fs::rename(&resolved, &moved).expect("move the project folder away");
+                    std::fs::create_dir_all(resolved.join(".codegraph"))
+                        .expect("make a new folder with a lockless index directory");
+                    replaced = true;
+                }
+                false
+            };
+            let outcome = match kind {
+                RebuildKind::AutoInit => begin_auto_init_rebuild(
+                    &paths,
+                    paths.project_identity(),
+                    None,
+                    deadline(),
+                    cancelled,
+                ),
+                _ => begin_full_rebuild(&paths, kind, deadline(), cancelled),
+            };
+
+            assert!(replaced, "{kind:?}: the lease checked for cancellation");
+            assert!(
+                names_in(&resolved.join(".codegraph")).is_empty(),
+                "{kind:?}: nothing may be created in the new folder's index directory: {:?}",
+                names_in(&resolved.join(".codegraph"))
+            );
+            assert!(
+                names_in(&moved.join(".codegraph")).is_empty(),
+                "{kind:?}: nothing may be created in the moved folder's index directory either"
+            );
+            let error = outcome.expect_err("the rebuild of a replaced project folder must fail");
+            if kind == RebuildKind::AutoInit {
+                // An automatic initialization names the folder the path
+                // leads to now: the new one.
+                assert_names(
+                    &error,
+                    &resolved
+                        .canonicalize()
+                        .expect("canonicalize the new folder"),
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &error,
+                        RebuildError::Lease(IndexLeaseError::ProjectReplaced { path })
+                            if path == paths.project()
+                    ),
+                    "{kind:?}: unexpected error: {error}"
+                );
+            }
+        }
+    }
+
+    /// The parent of the folder the session checked became a link to another
+    /// tree after the build compared the folder for the last time before its
+    /// lease, and the other tree's folder of the same name holds an index
+    /// directory with only `config.toml`: no lock and no state, which the
+    /// lease takes over. No lock is added there, nor in the folder the
+    /// session checked.
+    #[cfg(unix)]
+    #[test]
+    fn auto_init_adds_no_lock_where_a_parent_replaced_before_its_takeover_leads() {
+        let parent = TempProject::new("auto-init-takeover-relinked");
+        let team = parent.0.join("team");
+        let checked = team.join("app");
+        let other = parent.0.join("other");
+        let elsewhere = other.join("app");
+        for folder in [&checked, &elsewhere] {
+            std::fs::create_dir_all(folder.join(".codegraph")).expect("create an index directory");
+            std::fs::write(
+                folder.join(".codegraph/config.toml"),
+                "[app]\nname = \"app\"\n",
+            )
+            .expect("write its config.toml");
+        }
+        let paths = IndexPaths::resolve(&checked, None).expect("resolve the checked folder");
+        let mut replaced = false;
+        let outcome =
+            begin_auto_init_rebuild(&paths, paths.project_identity(), None, deadline(), || {
+                if !replaced {
+                    std::fs::rename(&team, parent.0.join("team.orig"))
+                        .expect("move the checked parent");
+                    std::os::unix::fs::symlink(&other, &team)
+                        .expect("link the parent's name elsewhere");
+                    replaced = true;
+                }
+                false
+            });
+
+        assert!(replaced, "the lease checked for cancellation");
+        assert_eq!(
+            names_in(&elsewhere.join(".codegraph")),
+            ["config.toml"],
+            "no lock may be added in the folder the link leads to"
+        );
+        assert_eq!(
+            names_in(&parent.0.join("team.orig/app/.codegraph")),
+            ["config.toml"],
+            "no lock may be added in the folder the session checked"
+        );
+        let error = outcome.expect_err("auto-init must not build the folder the link leads to");
+        assert_names(
+            &error,
+            &elsewhere
+                .canonicalize()
+                .expect("canonicalize the other folder"),
+        );
+    }
 }
