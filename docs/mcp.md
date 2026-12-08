@@ -963,11 +963,19 @@ to `init`.
 
 On Windows a session has no parent pid to watch, so a proxied session ends when
 its host closes its stdin; a host pid of 0 is never taken for a host that
-exited. On Windows a session reports a host pid of 0 in its hello, so the
-daemon cannot prove that a connected session is alive. The daemon may then exit
-30 minutes after the last session connected or disconnected
-(`CODEGRAPH_DAEMON_MAX_IDLE_MS`) while a session is still attached, and that
-session ends at its next request.
+exited. On Unix a proxied session started from outside its pid namespace, for
+example by `docker exec`, also reads a parent pid of 0; neither the session nor
+the daemon's client sweep takes that for a host that exited, so the session
+ends when its host closes its stdin.
+
+A proxied session reports a host pid of 0 in its hello on Windows, and on Unix
+when it reads a parent pid of 0, so the daemon cannot prove that it is alive; a
+cold-start session, which serves in its own process, reports its own pid, and
+the max-idle backstop leaves the daemon running while that session is alive.
+Otherwise the daemon may exit 30 minutes after the last session connected or
+disconnected (`CODEGRAPH_DAEMON_MAX_IDLE_MS`) while a session is still
+attached, and that session then gets no answer to its next request and answers
+each later one with the JSON-RPC error `-32602` until its host restarts it.
 
 To disable the daemon entirely and run the MCP server in the foreground, set
 `CODEGRAPH_NO_DAEMON=1`. Run only one such writer per indexed project; additional
