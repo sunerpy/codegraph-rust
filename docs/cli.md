@@ -122,11 +122,16 @@ whenever git might not see a change:
   every other git command's stderr goes to the null device, so a process holding
   it open delays nothing.
 
-The fast path misses one change the full inventory reports: a file that can no
-longer be read while its size and modification time stay the same, when git does
-not list the file (see
-[Source files the index cannot read](#source-files-the-index-cannot-read)); the
-next `sync` still finds it.
+The fast path misses these changes the full inventory reports; the next `sync`
+still finds them:
+
+- a file that can no longer be read while its size and modification time stay
+  the same, when git does not list the file (see
+  [Source files the index cannot read](#source-files-the-index-cannot-read));
+- a `.git` file naming a linked worktree written into a folder whose files the
+  repository tracks. Git never lists a path named `.git`, and the folder's files
+  are unchanged, so no candidate names them, though the scan now leaves the
+  folder out.
 
 Git runs without optional locks, so `status` never rewrites `.git/index`.
 
