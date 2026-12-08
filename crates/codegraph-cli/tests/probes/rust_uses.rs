@@ -1,0 +1,2068 @@
+//! What a Rust name a `use` binds, or a path writes, links to through the
+//! real pipeline: `use` bindings by Rust's scopes and module paths along the
+//! crate's module tree. Ports upstream's `rust-use-call`, `rust-use-scopes`,
+//! `rust-crate-roots`, `rust-module-path-call` (#3014, `3f8e8b0f`),
+//! `rust-use-path-module` (#2702), `rust-path-same-file` (#2711, #2713),
+//! `rust-glob-use-items` (#2714), `rust-private-item-scope` and the Rust
+//! cases of `reference-target-kind` (#2692), each at `461a5d87`, one project
+//! per upstream fixture.
+
+use crate::support::{Graph, Indexed, Project};
+
+fn index(files: &[(&str, &str)]) -> Indexed {
+    let mut project = Project::new();
+    for (path, contents) in files {
+        project = project.file(path, contents);
+    }
+    project.index()
+}
+
+/// `kind qualifiedName file:line` of a node.
+fn described(graph: &Graph, id: &str) -> String {
+    let node = graph.node(id).expect("an edge's target node");
+    format!(
+        "{} {} {}:{}",
+        node.kind, node.qualified_name, node.file_path, node.start_line
+    )
+}
+
+/// The `calls` targets of the function `name` in `file`, as `kind
+/// qualifiedName file:line`, sorted (upstream `rust-use-call`'s `calls`).
+fn calls(graph: &Graph, file: &str, name: &str) -> Vec<String> {
+    let caller = graph
+        .nodes
+        .iter()
+        .find(|node| node.file_path == file && node.name == name && node.kind == "function")
+        .unwrap_or_else(|| panic!("no function {name} in {file}\n{}", graph.report()));
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "calls" && edge.source == caller.id)
+        .map(|edge| described(graph, &edge.target))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The `kind` targets of the nodes of `file` (those named `name`, when
+/// given), as `kind qualifiedName file:line`, sorted (upstream's
+/// `describeEdges`).
+fn edges_of(graph: &Graph, file: &str, kind: &str, name: Option<&str>) -> Vec<String> {
+    let from: Vec<&str> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.file_path == file && name.is_none_or(|name| node.name == name))
+        .map(|node| node.id.as_str())
+        .collect();
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == kind && from.contains(&edge.source.as_str()))
+        .map(|edge| described(graph, &edge.target))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The files of the functions named `take` that the function `name` in
+/// `file` calls, sorted (upstream `rust-use-scopes`' `takes`).
+fn takes(graph: &Graph, file: &str, name: &str) -> Vec<String> {
+    let caller = graph
+        .nodes
+        .iter()
+        .find(|node| node.file_path == file && node.name == name && node.kind == "function")
+        .unwrap_or_else(|| panic!("no function {name} in {file}\n{}", graph.report()));
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "calls" && edge.source == caller.id)
+        .filter_map(|edge| graph.node(&edge.target))
+        .filter(|node| node.name == "take")
+        .map(|node| node.file_path.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+/// What `name`, written in `file`, links to through an edge of one of
+/// `kinds`, as `file@line` of each target, deduplicated and sorted
+/// (upstream's `targetsOf`).
+fn targets_of(graph: &Graph, file: &str, name: &str, kinds: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| kinds.contains(&edge.kind.as_str()))
+        .filter(|edge| {
+            graph
+                .node(&edge.source)
+                .is_some_and(|node| node.file_path == file)
+        })
+        .filter_map(|edge| graph.node(&edge.target))
+        .filter(|node| node.name == name)
+        .map(|node| format!("{}@{}", node.file_path, node.start_line))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What `file` links `name` to on `line`, as `kind qualifiedName
+/// file@line`, deduplicated and sorted (upstream's `targetsOn`).
+fn targets_on(graph: &Graph, file: &str, line: i64, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.line == Some(line))
+        .filter(|edge| {
+            graph
+                .node(&edge.source)
+                .is_some_and(|node| node.file_path == file)
+        })
+        .filter_map(|edge| graph.node(&edge.target))
+        .filter(|node| node.name == name)
+        .map(|node| {
+            format!(
+                "{} {} {}@{}",
+                node.kind, node.qualified_name, node.file_path, node.start_line
+            )
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = items.iter().map(|item| (*item).to_string()).collect();
+    out.sort();
+    out
+}
+
+// ----- rust-use-call (#3014, PR #2308's cases) ------------------------------
+
+const USE_CALL_UTIL: &str = "pub struct Buf;
+impl Buf { pub fn take(&self) {} }
+pub fn outer() {
+    fn take() {}
+    take();
+}
+pub fn take() {}
+";
+
+const USE_CALL_CALLER: &str = "use crate::util::take;
+pub fn imported() { take(); }
+pub fn shadowed() {
+    fn take() {}
+    take();
+}
+pub fn parameter(take: fn()) { take(); }
+pub fn destructured((take, _): (fn(), i32)) { take(); }
+pub fn type_label(callback: fn(take: i32)) { take(); }
+pub fn generic<T: Fn(i32)>(callback: T) { take(); }
+pub fn after_binding() {
+    take();
+    let take = || {};
+    take();
+}
+";
+
+const USE_CALL_SCOPED: &str = "pub fn first() {
+    use crate::util::take;
+    take();
+}
+pub fn second() {
+    use crate::a::take;
+    take();
+}
+";
+
+const USE_CALL_OUTER_SHADOW: &str = "fn take() {}
+pub fn imported_in_block() {
+    use crate::util::take;
+    take();
+}
+pub fn inner_import(take: fn()) {
+    {
+        use crate::util::take;
+        take();
+    }
+}
+pub fn before_binding() {
+    use crate::util::take;
+    take();
+    let take = || {};
+}
+";
+
+fn use_call_project() -> Indexed {
+    index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nexternal = \"1\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod util;\npub mod caller;\npub mod child;\npub mod method_only;\npub fn root_take() {}\npub enum Root { RootGood(i32) }\n",
+        ),
+        (
+            "src/a.rs",
+            "pub fn take() {}\npub fn consume() {}\npub fn selected() {}\npub enum Noise { take }\n",
+        ),
+        ("src/util.rs", USE_CALL_UTIL),
+        (
+            "src/method_only.rs",
+            "pub struct Buf;\nimpl Buf { pub fn take(&self) {} }\n",
+        ),
+        ("src/caller.rs", USE_CALL_CALLER),
+        (
+            "src/alias.rs",
+            "use crate::util::take as consume;\npub fn aliased() { consume(); }\n",
+        ),
+        (
+            "src/group.rs",
+            "use crate::{util::{take as selected}, a::{take as other}};\npub fn grouped() { selected(); }\npub fn second() { other(); }\n",
+        ),
+        (
+            "src/child/mod.rs",
+            "use super::util::take;\nuse self::util::take as local_take;\npub fn parent() { take(); }\npub fn child() { local_take(); }\n",
+        ),
+        ("src/child/util.rs", "pub fn take() {}\n"),
+        ("src/scoped.rs", USE_CALL_SCOPED),
+        ("src/outer_shadow.rs", USE_CALL_OUTER_SHADOW),
+        (
+            "src/tests_mod.rs",
+            "pub fn tested_helper() {}\n#[cfg(test)]\nmod tests {\n    use super::tested_helper;\n    fn uses() { tested_helper(); }\n}\n",
+        ),
+        (
+            "src/external.rs",
+            "use external::take as consume;\npub fn external_call() { consume(); }\n",
+        ),
+        ("src/models.rs", "pub enum E { Good(i32) }\n"),
+        (
+            "src/model_decoy.rs",
+            "pub enum E { Real(i32) }\nmod hidden { pub enum E { Good(i32) } }\n",
+        ),
+        (
+            "src/model_decoy_call.rs",
+            "use crate::model_decoy::E::Good;\npub fn model_decoy() { Good(1); }\n",
+        ),
+        (
+            "src/variant.rs",
+            "use crate::models::E::Good;\npub fn variant() { Good(1); }\n",
+        ),
+        (
+            "src/variant_alias.rs",
+            "use crate::models::E::Good as Build;\npub fn alias_variant() { Build(1); }\n",
+        ),
+        (
+            "src/root_call.rs",
+            "use crate::root_take as consume;\npub fn root_call() { consume(); }\n",
+        ),
+        (
+            "src/root_variant.rs",
+            "use crate::Root::RootGood;\npub fn root_variant() { RootGood(1); }\n",
+        ),
+        (
+            "src/same_file.rs",
+            "fn same_take() {}\nuse self::same_take as consume;\npub fn same_file() { consume(); }\n",
+        ),
+        (
+            "src/inline_reexport.rs",
+            "#[cfg(unix)]\nmod imp { pub fn lone() {} }\npub use imp::*;\nuse self::lone as aliased;\npub fn via_alias() { aliased(); }\npub fn via_path() { crate::inline_reexport::lone(); }\n",
+        ),
+        (
+            "src/duplicate.rs",
+            "#[cfg(unix)]\npub fn take() {}\n#[cfg(windows)]\npub fn take() {}\n",
+        ),
+        (
+            "src/duplicate_call.rs",
+            "use crate::duplicate::take;\npub fn duplicate_call() { take(); }\n",
+        ),
+        (
+            "tests/bad_inline.rs",
+            "mod hidden { mod support { pub mod panic; } }\nuse support::panic::test_panic;\npub fn bad_inline() { test_panic(); }\n",
+        ),
+        ("tests/support/panic.rs", "pub fn test_panic() {}\n"),
+        (
+            "src/sync.rs",
+            "use crate::a::take;\npub fn synced() { take(); }\n",
+        ),
+        (
+            "src/unicode.rs",
+            "use crate::util::take;\npub fn unicode() { let crab = \"🦀Я\"; take(); }\n",
+        ),
+        (
+            "src/unicode_scoped.rs",
+            "pub fn unicode_scoped() { let crab = \"🦀Я\"; { use crate::util::take as consume; consume(); } }\n",
+        ),
+        (
+            "crates/one/Cargo.toml",
+            "[package]\nname = \"one\"\nversion = \"0.1.0\"\n",
+        ),
+        ("crates/one/src/lib.rs", "pub mod util;\n"),
+        (
+            "crates/one/src/util.rs",
+            "pub fn take() {}\npub fn only_in_one() {}\n",
+        ),
+        (
+            "crates/two/Cargo.toml",
+            "[package]\nname = \"two\"\nversion = \"0.1.0\"\n",
+        ),
+        ("crates/two/src/lib.rs", "pub mod util;\npub mod caller;\n"),
+        ("crates/two/src/util.rs", "pub fn take() {}\n"),
+        (
+            "crates/two/src/caller.rs",
+            "use crate::util::take;\nuse one::util::only_in_one;\npub fn workspace_call() { take(); }\npub fn cross_crate() { only_in_one(); }\n",
+        ),
+    ])
+}
+
+const TAKE: &str = "function take src/util.rs:7";
+
+/// Upstream #3014 (`rust-use-call.test.ts`, every case but the sync one):
+/// a bare call a `use` binds reaches the item that `use`'s path names,
+/// where the `use` is in scope — a block's own `use` before its module's,
+/// a rename, an enum's variant — and nothing when a local binds the name.
+#[test]
+fn pr3014_a_bare_call_a_use_binds_reaches_what_the_use_names() {
+    let project = use_call_project();
+    let graph = project.graph();
+    let report = graph.report();
+    let a_take = "function take src/a.rs:1";
+    for (file, function, expected) in [
+        // Chooses the imported free function among same-name methods and functions.
+        ("src/caller.rs", "imported", vec![TAKE]),
+        // Follows an alias even when no declaration carries its local name.
+        ("src/alias.rs", "aliased", vec![TAKE]),
+        ("src/group.rs", "grouped", vec![TAKE]),
+        ("src/group.rs", "second", vec![a_take]),
+        // Anchors self and super imports on the current module.
+        ("src/child/mod.rs", "parent", vec![TAKE]),
+        (
+            "src/child/mod.rs",
+            "child",
+            vec!["function take src/child/util.rs:1"],
+        ),
+        // Keeps block-local imports in their own scopes.
+        ("src/scoped.rs", "first", vec![TAKE]),
+        ("src/scoped.rs", "second", vec![a_take]),
+        // Does not replace a local function or parameter with an imported function.
+        (
+            "src/caller.rs",
+            "shadowed",
+            vec!["function shadowed::take src/caller.rs:4"],
+        ),
+        ("src/caller.rs", "parameter", vec![]),
+        ("src/caller.rs", "destructured", vec![]),
+        ("src/caller.rs", "type_label", vec![TAKE]),
+        ("src/caller.rs", "generic", vec![TAKE]),
+        ("src/caller.rs", "after_binding", vec![TAKE]),
+        // Lets a closer use shadow an outer declaration, and ignores later let bindings.
+        ("src/outer_shadow.rs", "imported_in_block", vec![TAKE]),
+        ("src/outer_shadow.rs", "inner_import", vec![TAKE]),
+        ("src/outer_shadow.rs", "before_binding", vec![TAKE]),
+        // Does not guess a target for an alias or an enum variant it cannot follow.
+        ("src/external.rs", "external_call", vec![]),
+        ("src/model_decoy_call.rs", "model_decoy", vec![]),
+        // Leaves an import it cannot follow to the general resolution, as before.
+        (
+            "crates/two/src/caller.rs",
+            "cross_crate",
+            vec!["function only_in_one crates/one/src/util.rs:2"],
+        ),
+        (
+            "src/tests_mod.rs",
+            "uses",
+            vec!["function tested_helper src/tests_mod.rs:1"],
+        ),
+        (
+            "tests/bad_inline.rs",
+            "bad_inline",
+            vec!["function test_panic tests/support/panic.rs:1"],
+        ),
+        // Reaches an inline module's function through the module's re-export.
+        (
+            "src/inline_reexport.rs",
+            "via_alias",
+            vec!["function lone src/inline_reexport.rs:2"],
+        ),
+        (
+            "src/inline_reexport.rs",
+            "via_path",
+            vec!["function lone src/inline_reexport.rs:2"],
+        ),
+        // Takes the first of two #[cfg] variants of the imported function.
+        (
+            "src/duplicate_call.rs",
+            "duplicate_call",
+            vec!["function take src/duplicate.rs:2"],
+        ),
+        // Keeps a variant attached to its imported enum, a renamed one too.
+        (
+            "src/variant.rs",
+            "variant",
+            vec!["enum_member E::Good src/models.rs:1"],
+        ),
+        (
+            "src/variant_alias.rs",
+            "alias_variant",
+            vec!["enum_member E::Good src/models.rs:1"],
+        ),
+        (
+            "src/root_variant.rs",
+            "root_variant",
+            vec!["enum_member Root::RootGood src/lib.rs:7"],
+        ),
+        // Binds crate-root functions and same-file aliases.
+        (
+            "src/root_call.rs",
+            "root_call",
+            vec!["function root_take src/lib.rs:6"],
+        ),
+        (
+            "src/same_file.rs",
+            "same_file",
+            vec!["function same_take src/same_file.rs:1"],
+        ),
+        // Uses UTF-16 source columns after Cyrillic and emoji on the call line.
+        ("src/unicode.rs", "unicode", vec![TAKE]),
+        ("src/unicode_scoped.rs", "unicode_scoped", vec![TAKE]),
+        // Resolves crate relative to the caller rather than another package.
+        (
+            "crates/two/src/caller.rs",
+            "workspace_call",
+            vec!["function take crates/two/src/util.rs:1"],
+        ),
+        // Before the sync case's edit.
+        ("src/sync.rs", "synced", vec![a_take]),
+    ] {
+        assert_eq!(
+            calls(graph, file, function),
+            strings(&expected),
+            "{file} {function}\n{report}"
+        );
+    }
+}
+
+/// Upstream #3014 ("refreshes the exact binding after a source edit and
+/// sync").
+#[test]
+fn pr3014_a_use_edited_in_a_sync_rebinds_its_call() {
+    let mut project = use_call_project();
+    assert_eq!(
+        calls(project.graph(), "src/sync.rs", "synced"),
+        ["function take src/a.rs:1"]
+    );
+    project.write(
+        "src/sync.rs",
+        "use crate::util::take;\npub fn synced() { take(); }\n",
+    );
+    let graph = project.sync();
+    assert_eq!(
+        calls(graph, "src/sync.rs", "synced"),
+        [TAKE],
+        "{}",
+        graph.report()
+    );
+}
+
+// ----- rust-use-scopes (#3014) ----------------------------------------------
+
+const SCOPES_BLOCKS: &str = "use crate::a::take;
+pub fn outer() { take(); }
+pub fn inner() { { use crate::b::take; take(); } }
+pub fn sibling() { { use crate::b::take; } { take(); } }
+pub fn after() { { use crate::b::take; } take(); }
+pub fn two() { use crate::c::take; take(); }
+pub fn three() { take(); }
+";
+
+const SCOPES_PARAMS: &str = "use crate::util::take;
+pub fn root(take: fn()) { take(); }
+pub fn body(take: fn()) { use crate::other::take; take(); }
+pub fn block(take: fn()) { { use crate::other::take; take(); } }
+pub fn closure() { let _ = |take: fn()| take(); }
+pub fn nested(take: fn()) { fn inner() { take(); } }
+";
+
+const SCOPES_LETS: &str = "use crate::util::take;
+use crate::util::noop;
+pub fn outer_let() { let take = || {}; take(); }
+pub fn initializer() { let take: fn() = { take(); noop }; }
+pub fn inner_use() { let take = || {}; { use crate::other::take; take(); } }
+pub fn inner_let() { { let take = || {}; take(); } }
+pub fn if_let(v: Option<fn()>) { if let Some(take) = v { take(); } }
+pub fn after_if_let(v: Option<fn()>) { if let Some(take) = v { } take(); }
+pub fn holds_fn() { let take = take; take(); }
+pub fn holds_generic() { let take = take::<u8>; take(); }
+pub fn holds_path() { let take = crate::other::take; take(); }
+";
+
+const SCOPES_LITERALS: &str = "use crate::real::take;
+// use crate::wrong::take;
+/* use crate::wrong::take; */
+const NORMAL: &str = \"use crate::wrong::take; { }\";
+const RAW: &str = r##\"use crate::wrong::take; mod fake {\"##;
+pub fn call() { take(); }
+";
+
+const SCOPES_MACROS: &str = "macro_rules! items { ($($i:item)*) => { $($i)* } }
+items! {
+    use crate::b::take;
+}
+pub fn call() { take(); }
+pub fn local() { use crate::c::take; take(); }
+";
+
+const SCOPES_CFGS: &str = "cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        use crate::b::take;
+    } else {
+        use crate::b::take;
+    }
+}
+pub fn call() { take(); }
+pub fn local() { use crate::c::take; take(); }
+";
+
+/// Upstream #3014 (`rust-use-scopes.test.ts`, all six cases): a `use` in a
+/// block binds its name in that block alone, a nested block's own `use`
+/// comes before its function's and its module's, a parameter, a `let`
+/// (after its statement) or a closure's parameter is the local a call
+/// reaches unless a `use` in a block inside it is nearer, a `let` holding a
+/// function by its path is that function, a `use` in a comment or a string
+/// binds nothing, and one in a macro's braces at the module's level is the
+/// module's.
+#[test]
+fn pr3014_a_use_binds_its_name_in_its_scope_and_a_local_hides_it() {
+    let take = "pub fn take() {}\npub fn noop() {}\n";
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod b;\npub mod c;\npub mod other;\npub mod util;\npub mod real;\npub mod wrong;\npub mod blocks;\npub mod params;\npub mod lets;\npub mod literals;\npub mod macros;\npub mod cfgs;\n",
+        ),
+        ("src/a.rs", take),
+        ("src/b.rs", take),
+        ("src/c.rs", take),
+        ("src/other.rs", take),
+        ("src/util.rs", take),
+        ("src/real.rs", take),
+        ("src/wrong.rs", take),
+        ("src/blocks.rs", SCOPES_BLOCKS),
+        ("src/params.rs", SCOPES_PARAMS),
+        ("src/lets.rs", SCOPES_LETS),
+        ("src/literals.rs", SCOPES_LITERALS),
+        ("src/macros.rs", SCOPES_MACROS),
+        ("src/cfgs.rs", SCOPES_CFGS),
+    ]);
+    let graph = project.graph();
+    let report = graph.report();
+    for (file, function, expected) in [
+        // A block's own use wins where it is, and no further.
+        ("src/blocks.rs", "outer", vec!["src/a.rs"]),
+        ("src/blocks.rs", "inner", vec!["src/b.rs"]),
+        ("src/blocks.rs", "sibling", vec!["src/a.rs"]),
+        ("src/blocks.rs", "after", vec!["src/a.rs"]),
+        ("src/blocks.rs", "two", vec!["src/c.rs"]),
+        ("src/blocks.rs", "three", vec!["src/a.rs"]),
+        // A parameter, unless a use in the body or a block in it is nearer.
+        ("src/params.rs", "root", vec![]),
+        ("src/params.rs", "body", vec!["src/other.rs"]),
+        ("src/params.rs", "block", vec!["src/other.rs"]),
+        ("src/params.rs", "closure", vec![]),
+        // A nested `fn` sees no parameter of the function around it.
+        ("src/params.rs", "inner", vec!["src/util.rs"]),
+        // A let from its statement on, in its own block.
+        ("src/lets.rs", "outer_let", vec![]),
+        ("src/lets.rs", "initializer", vec!["src/util.rs"]),
+        ("src/lets.rs", "inner_use", vec!["src/other.rs"]),
+        ("src/lets.rs", "inner_let", vec![]),
+        ("src/lets.rs", "if_let", vec![]),
+        ("src/lets.rs", "after_if_let", vec!["src/util.rs"]),
+        // The function a let holds by its path (serde's `let test = test::<i8>;`).
+        ("src/lets.rs", "holds_fn", vec!["src/util.rs"]),
+        ("src/lets.rs", "holds_generic", vec!["src/util.rs"]),
+        ("src/lets.rs", "holds_path", vec!["src/other.rs"]),
+        // No use in a comment or a string.
+        ("src/literals.rs", "call", vec!["src/real.rs"]),
+        // A use in a macro's braces at the module's level is the module's.
+        ("src/macros.rs", "call", vec!["src/b.rs"]),
+        ("src/macros.rs", "local", vec!["src/c.rs"]),
+        ("src/cfgs.rs", "call", vec!["src/b.rs"]),
+        ("src/cfgs.rs", "local", vec!["src/c.rs"]),
+    ] {
+        assert_eq!(
+            takes(graph, file, function),
+            strings(&expected),
+            "{file} {function}\n{report}"
+        );
+    }
+}
+
+// ----- rust-crate-roots (#3014) ---------------------------------------------
+
+/// Upstream #3014 (`rust-crate-roots.test.ts`, both cases): the root a
+/// path's `crate::` names is the one the manifest places — a `[[bin]]` with
+/// a `path` of its own — and a package whose manifest writes its `name`
+/// after an array is still that package.
+#[test]
+fn pr3014_crate_names_the_root_its_manifest_places() {
+    let bin = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"ripgrep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nbench = false\npath = \"crates/core/main.rs\"\nname = \"rg\"\n",
+        ),
+        (
+            "crates/core/main.rs",
+            "mod flags;\nmod messages;\n\nfn main() {\n    let _ = messages::errored();\n}\n",
+        ),
+        (
+            "crates/core/messages.rs",
+            "pub fn errored() -> bool {\n    false\n}\n",
+        ),
+        (
+            "crates/core/flags/mod.rs",
+            "pub mod parse;\npub mod doc;\n\npub enum Category {\n    Input,\n}\n",
+        ),
+        (
+            "crates/core/flags/parse.rs",
+            "pub fn lookup() -> usize {\n    1\n}\n",
+        ),
+        (
+            "crates/core/flags/doc.rs",
+            "use crate::flags::Category;\n\npub fn generate() -> usize {\n    crate::flags::parse::lookup()\n}\n",
+        ),
+        // Namesakes the paths must not reach.
+        (
+            "crates/core/flags/doc/parse.rs",
+            "pub fn lookup() -> usize {\n    2\n}\n",
+        ),
+        (
+            "crates/core/other.rs",
+            "pub fn errored() -> bool {\n    true\n}\npub enum Category {\n    Output,\n}\n",
+        ),
+    ]);
+    let graph = bin.graph();
+    let report = graph.report();
+    assert_eq!(
+        edges_of(graph, "crates/core/flags/doc.rs", "calls", Some("generate")),
+        ["function lookup crates/core/flags/parse.rs:1"],
+        "{report}"
+    );
+    assert_eq!(
+        edges_of(graph, "crates/core/flags/doc.rs", "imports", None),
+        ["enum Category crates/core/flags/mod.rs:4"],
+        "{report}"
+    );
+    assert_eq!(
+        edges_of(graph, "crates/core/main.rs", "calls", Some("main")),
+        ["function errored crates/core/messages.rs:1"],
+        "{report}"
+    );
+
+    let member = index(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"core-lib\"]\n"),
+        (
+            "core-lib/Cargo.toml",
+            "[package]\ncategories = [\"asynchronous\", \"network-programming\"]\ndescription = \"Core types\"\nedition = \"2021\"\nname = \"core-lib\"\nversion = \"0.1.0\"\n",
+        ),
+        ("core-lib/src/lib.rs", "pub mod body;\npub mod other;\n"),
+        (
+            "core-lib/src/body.rs",
+            "pub struct Body;\n\n#[cfg(test)]\nmod tests {\n    use crate::body::Body;\n}\n",
+        ),
+        ("core-lib/src/other.rs", "pub struct Body;\n"),
+    ]);
+    let graph = member.graph();
+    assert_eq!(
+        edges_of(graph, "core-lib/src/body.rs", "imports", None),
+        ["struct Body core-lib/src/body.rs:1"],
+        "{}",
+        graph.report()
+    );
+}
+
+// ----- rust-module-path-call (#3014, 3f8e8b0f) -----------------------------
+
+const MODULE_PATH_LIB: &str = "mod util;
+mod only;
+mod a;
+mod caller;
+mod importer;
+mod handle;
+mod worker;
+mod twice;
+mod inline_reexport;
+mod fs;
+mod uses_std;
+mod b;
+mod x;
+mod types;
+mod type_;
+mod decoy_list;
+mod uses_config;
+mod walks;
+mod plat;
+
+pub struct Config;
+
+pub fn root_fn() -> usize {
+    0
+}
+
+pub fn via_self() -> usize {
+    self::util::take(1)
+}
+";
+
+const MODULE_PATH_TESTED: &str = "mod shared;
+
+pub fn tested_helper() -> usize {
+    4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tested_helper;
+
+    fn via_inline_super() -> usize {
+        super::shared::helper() + tested_helper()
+    }
+}
+";
+
+const MODULE_PATH_WALKS: &str = "pub fn via_reexport() -> usize {
+    crate::types::make_list()
+}
+
+pub fn via_glob() -> usize {
+    crate::type_::list()
+}
+
+pub fn via_macro_reexport() -> usize {
+    crate::plat::open()
+}
+
+pub fn via_block_std() {
+    use std::fs;
+    let _ = fs::read(\"config.toml\");
+}
+";
+
+const MODULE_PATH_TWICE: &str = "#[cfg(test)]
+mod tests {
+    pub fn pick() -> usize {
+        0
+    }
+}
+
+pub fn pick() -> usize {
+    1
+}
+
+pub fn via_twice() -> usize {
+    crate::twice::pick()
+}
+";
+
+const MODULE_PATH_INLINE_REEXPORT: &str = "#[cfg(unix)]
+mod imp {
+    pub fn lone() {}
+}
+pub use imp::*;
+
+pub fn via_inline() {
+    crate::inline_reexport::lone();
+}
+";
+
+const MODULE_PATH_USES_STD: &str = "use std::fs;
+
+pub fn loads() {
+    let _ = fs::read(\"config.toml\");
+}
+";
+
+const MODULE_PATH_UTIL: &str = "pub struct Buf;
+
+impl Buf {
+    pub fn take(&self, n: usize) -> usize {
+        n
+    }
+}
+
+pub trait Take {
+    fn take(&self) -> usize;
+}
+
+fn outer() -> usize {
+    fn take() -> usize {
+        0
+    }
+    take()
+}
+
+pub fn take(n: usize) -> usize {
+    n
+}
+";
+
+const MODULE_PATH_ONLY: &str = "pub struct Only;
+
+impl Only {
+    pub fn grab(&self) -> usize {
+        0
+    }
+}
+";
+
+const MODULE_PATH_DEEP: &str = "pub struct Deep;
+
+impl Deep {
+    pub fn get(&self) -> usize {
+        0
+    }
+}
+
+pub fn get() -> usize {
+    1
+}
+";
+
+const MODULE_PATH_WORKER: &str = "pub use crate::handle::Handle;
+mod dump;
+
+pub trait Lock {
+    type Handle;
+}
+
+pub struct Guard;
+
+impl Lock for Guard {
+    type Handle = u8;
+}
+";
+
+const MODULE_PATH_CALLER: &str = "use crate::util;
+
+pub fn via_crate() -> usize {
+    crate::util::take(1)
+}
+
+pub fn via_super() -> usize {
+    super::util::take(1)
+}
+
+pub fn via_module() -> usize {
+    util::take(1)
+}
+
+pub fn via_nested() -> usize {
+    crate::a::b::get()
+}
+
+pub fn via_method_only() -> usize {
+    crate::only::grab()
+}
+
+pub fn via_missing() -> usize {
+    crate::nowhere::take(1)
+}
+";
+
+/// The `calls` targets of the first node named `name` in `file` (upstream
+/// `rust-module-path-call`'s `callsFrom`).
+fn calls_from(graph: &Graph, file: &str, name: &str) -> Vec<String> {
+    let from = graph
+        .nodes
+        .iter()
+        .find(|node| node.file_path == file && node.name == name)
+        .unwrap_or_else(|| panic!("no {name} in {file}\n{}", graph.report()));
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "calls" && edge.source == from.id)
+        .map(|edge| described(graph, &edge.target))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Upstream #3014 and `3f8e8b0f` (`rust-module-path-call.test.ts`, all 12
+/// cases): a call or `use` through a module path is the free item that
+/// module declares, passes on or globs in, walked along the crate's modules
+/// from the one the path is written in; never a method, an associated type
+/// or a function's local item; nothing for a module the project lacks or one
+/// a `use` takes from std.
+#[test]
+fn pr3014_a_module_path_reaches_the_item_its_module_holds() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", MODULE_PATH_LIB),
+        (
+            "src/b/mod.rs",
+            "pub mod c;\npub fn helper() -> usize {\n    1\n}\n",
+        ),
+        (
+            "src/b/c.rs",
+            "pub fn helper() -> usize {\n    2\n}\npub fn via_bare_super() -> usize {\n    super::helper()\n}\npub fn via_bare_crate() -> usize {\n    crate::root_fn()\n}\n",
+        ),
+        (
+            "src/x/mod.rs",
+            "pub mod tested;\npub mod shared;\npub struct Config;\npub fn root_fn() -> usize {\n    9\n}\n",
+        ),
+        ("src/x/shared.rs", "pub fn helper() -> usize {\n    3\n}\n"),
+        ("src/x/tested.rs", MODULE_PATH_TESTED),
+        (
+            "src/x/tested/shared.rs",
+            "pub fn helper() -> usize {\n    5\n}\n",
+        ),
+        (
+            "src/types/mod.rs",
+            "mod list;\npub use self::list::make_list;\n",
+        ),
+        (
+            "src/types/list.rs",
+            "pub fn make_list() -> usize {\n    6\n}\n",
+        ),
+        (
+            "src/decoy_list.rs",
+            "pub fn make_list() -> usize {\n    7\n}\n",
+        ),
+        (
+            "src/type_/mod.rs",
+            "pub mod prelude;\npub use prelude::*;\n\npub struct Type;\n\nimpl Type {\n    pub fn list() -> usize {\n        8\n    }\n}\n",
+        ),
+        (
+            "src/type_/prelude.rs",
+            "pub fn list() -> usize {\n    9\n}\n",
+        ),
+        ("src/uses_config.rs", "use crate::{Config};\n"),
+        (
+            "src/plat/mod.rs",
+            "cfg_if::cfg_if! {\n    if #[cfg(unix)] {\n        mod unix;\n        pub use self::unix::open;\n    }\n}\n",
+        ),
+        ("src/plat/unix.rs", "pub fn open() -> usize {\n    10\n}\n"),
+        ("src/decoy_open.rs", "pub fn open() -> usize {\n    11\n}\n"),
+        ("src/walks.rs", MODULE_PATH_WALKS),
+        ("src/twice.rs", MODULE_PATH_TWICE),
+        ("src/inline_reexport.rs", MODULE_PATH_INLINE_REEXPORT),
+        (
+            "src/fs/mod.rs",
+            "pub fn read(path: &str) -> usize {\n    path.len()\n}\n",
+        ),
+        ("src/uses_std.rs", MODULE_PATH_USES_STD),
+        ("src/util.rs", MODULE_PATH_UTIL),
+        ("src/only.rs", MODULE_PATH_ONLY),
+        ("src/a/mod.rs", "pub mod b;\n"),
+        ("src/a/b.rs", MODULE_PATH_DEEP),
+        ("src/importer.rs", "use crate::util::take;\n"),
+        ("src/handle.rs", "pub struct Handle;\n"),
+        ("src/worker.rs", MODULE_PATH_WORKER),
+        ("src/worker/dump.rs", "use super::Handle;\n"),
+        ("src/caller.rs", MODULE_PATH_CALLER),
+    ]);
+    let graph = project.graph();
+    let report = graph.report();
+    let take = "function take src/util.rs:20";
+    for (file, function, expected) in [
+        // The free function the module declares, never a method or local fn.
+        ("src/caller.rs", "via_crate", vec![take]),
+        ("src/caller.rs", "via_super", vec![take]),
+        ("src/caller.rs", "via_module", vec![take]),
+        ("src/lib.rs", "via_self", vec![take]),
+        // A nested module path walks to its file.
+        (
+            "src/caller.rs",
+            "via_nested",
+            vec!["function get src/a/b.rs:9"],
+        ),
+        // Nothing when the module declares no such free function, or is not indexed.
+        ("src/caller.rs", "via_method_only", vec![]),
+        ("src/caller.rs", "via_missing", vec![]),
+        // The module's own item before a namesake in a module it declares inline.
+        (
+            "src/twice.rs",
+            "via_twice",
+            vec!["function pick src/twice.rs:8"],
+        ),
+        // An inline module's item the module passes on, from the module's own file.
+        (
+            "src/inline_reexport.rs",
+            "via_inline",
+            vec!["function lone src/inline_reexport.rs:3"],
+        ),
+        // A path through a module a `use` takes from std is std's.
+        ("src/uses_std.rs", "loads", vec![]),
+        ("src/walks.rs", "via_block_std", vec![]),
+        // `super` and `crate` with no module between them and the item.
+        (
+            "src/b/c.rs",
+            "via_bare_super",
+            vec!["function helper src/b/mod.rs:2"],
+        ),
+        (
+            "src/b/c.rs",
+            "via_bare_crate",
+            vec!["function root_fn src/lib.rs:23"],
+        ),
+        // `super` in an inline module is the module of its file.
+        (
+            "src/x/tested.rs",
+            "via_inline_super",
+            vec![
+                "function helper src/x/tested/shared.rs:1",
+                "function tested_helper src/x/tested.rs:3",
+            ],
+        ),
+        // An item the module passes on with a `pub use`, or a glob of one.
+        (
+            "src/walks.rs",
+            "via_reexport",
+            vec!["function make_list src/types/list.rs:1"],
+        ),
+        (
+            "src/walks.rs",
+            "via_glob",
+            vec!["function list src/type_/prelude.rs:1"],
+        ),
+        (
+            "src/walks.rs",
+            "via_macro_reexport",
+            vec!["function open src/plat/unix.rs:1"],
+        ),
+    ] {
+        assert_eq!(
+            calls_from(graph, file, function),
+            strings(&expected),
+            "{file} {function}\n{report}"
+        );
+    }
+    // A use of the function binds to it.
+    assert_eq!(
+        edges_of(graph, "src/importer.rs", "imports", None),
+        [take],
+        "{report}"
+    );
+    // A use never binds an associated type of the module's impl or trait.
+    let dump = edges_of(graph, "src/worker/dump.rs", "imports", None);
+    assert!(
+        !dump.iter().any(|target| target.contains("src/worker.rs")),
+        "{dump:?}\n{report}"
+    );
+    // `super` in an inline module: the use of its file's item.
+    assert_eq!(
+        edges_of(graph, "src/x/tested.rs", "imports", None),
+        ["function tested_helper src/x/tested.rs:3"],
+        "{report}"
+    );
+    // `use crate::{Item}` binds the crate root's item.
+    assert_eq!(
+        edges_of(graph, "src/uses_config.rs", "imports", None),
+        ["struct Config src/lib.rs:21"],
+        "{report}"
+    );
+}
+
+// ----- rust-use-path-module (#2702) -----------------------------------------
+
+const TOKIO_SYNC_MOD: &str = "macro_rules! cfg_sync {
+    ($($item:item)*) => { $( $item )* }
+}
+
+cfg_sync! {
+    mod mutex;
+    pub use mutex::{Mutex, MutexGuard};
+
+    pub(crate) mod notify;
+
+    pub mod broadcast;
+    pub mod watch;
+}
+
+pub mod futures {
+    pub use super::notify::Notified;
+
+    pub struct Ready;
+}
+";
+
+const TOKIO_SYNC_WATCH: &str = "macro_rules! sender {
+    () => { pub struct Sender; }
+}
+
+sender!();
+
+pub struct Receiver<T> {
+    shared: T,
+}
+
+pub fn channel<T>(init: T) -> Receiver<T> {
+    Receiver { shared: init }
+}
+";
+
+const TOKIO_SIGNAL_MOD: &str = "use crate::sync::futures::{Notified, Ready};
+use crate::sync::watch::{channel, Receiver, Sender};
+use crate::sync::Mutex;
+use crate::gen::Thing;
+
+pub fn make(lock: Mutex<u8>) -> Receiver<()> {
+    channel(())
+}
+
+pub fn send(tx: Sender) {}
+
+pub fn wait(n: Notified, r: Ready, t: Thing) {}
+";
+
+const TOKIO_PIPE: &str = "pub struct Receiver {
+    fd: i32,
+}
+
+pub struct Sender {
+    fd: i32,
+}
+
+pub fn channel() -> Receiver {
+    Receiver { fd: 0 }
+}
+";
+
+fn use_path_tokio() -> Indexed {
+    index(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"tokio\", \"tokio-stream\"]\n",
+        ),
+        (
+            "tokio/Cargo.toml",
+            "[package]\nname = \"tokio\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "tokio/src/lib.rs",
+            "pub mod fs;\npub mod net;\npub mod signal;\npub mod sync;\nmod loom;\n",
+        ),
+        // Namesakes in modules that sort ahead of `sync`.
+        (
+            "tokio/src/fs/mod.rs",
+            "pub struct Ready;\n\npub struct Notified;\n",
+        ),
+        ("tokio/src/loom/mod.rs", "pub(crate) struct Mutex<T>(T);\n"),
+        ("tokio/src/net/mod.rs", "pub mod unix;\n"),
+        ("tokio/src/net/unix/mod.rs", "pub mod pipe;\n"),
+        ("tokio/src/net/unix/pipe.rs", TOKIO_PIPE),
+        ("tokio/src/sync/mod.rs", TOKIO_SYNC_MOD),
+        (
+            "tokio/src/sync/mutex.rs",
+            "pub struct Mutex<T> {\n    value: T,\n}\n\npub struct MutexGuard;\n",
+        ),
+        ("tokio/src/sync/notify.rs", "pub struct Notified;\n"),
+        (
+            "tokio/src/sync/broadcast.rs",
+            "use super::Mutex;\n\npub fn tail(lock: Mutex<u64>) {}\n",
+        ),
+        ("tokio/src/sync/watch.rs", TOKIO_SYNC_WATCH),
+        ("tokio/src/signal/mod.rs", TOKIO_SIGNAL_MOD),
+        // Generated at build time: the path's module has no file to read.
+        ("tokio/src/signal/thing.rs", "pub struct Thing;\n"),
+        (
+            "tokio/tests/sync_watch.rs",
+            "use tokio::sync::watch::Receiver;\n\nfn rx(r: Receiver<u8>) -> Receiver<u8> {\n    r\n}\n",
+        ),
+        (
+            "tokio-stream/Cargo.toml",
+            "[package]\nname = \"tokio-stream\"\nversion = \"0.1.0\"\n\n[dependencies]\ntokio = { path = \"../tokio\" }\n",
+        ),
+        ("tokio-stream/src/lib.rs", "pub mod wrappers;\n"),
+        (
+            "tokio-stream/src/wrappers/mod.rs",
+            "mod watch;\npub use watch::stream;\n",
+        ),
+        (
+            "tokio-stream/src/wrappers/watch.rs",
+            "use tokio::sync::watch::Receiver;\n\npub fn stream<T>(rx: Receiver<T>) -> Receiver<T> {\n    rx\n}\n",
+        ),
+    ])
+}
+
+/// Upstream #2702 (`rust-use-path-module.test.ts`, the first fixture's
+/// cases but the sync one): a name a `use` binds is the item of the module
+/// its path walks — its own items, what it re-exports (macro-wrapped too)
+/// and the modules declared inline — from tokio's own files, its tests and
+/// a crate that depends on it; nothing for a module with no such item; name
+/// matching when the path's module has no file.
+#[test]
+fn pr2702_a_name_a_use_binds_is_the_item_of_the_module_its_path_walks() {
+    let project = use_path_tokio();
+    let graph = project.graph();
+    let report = graph.report();
+    let watch = vec!["tokio/src/sync/watch.rs@7"];
+    for (file, name, kinds, expected) in [
+        (
+            "tokio/src/signal/mod.rs",
+            "Receiver",
+            &["references"][..],
+            watch.clone(),
+        ),
+        (
+            "tokio/tests/sync_watch.rs",
+            "Receiver",
+            &["references"][..],
+            watch.clone(),
+        ),
+        (
+            "tokio-stream/src/wrappers/watch.rs",
+            "Receiver",
+            &["references"][..],
+            watch.clone(),
+        ),
+        // What the module re-exports, inside a macro too.
+        (
+            "tokio/src/signal/mod.rs",
+            "Mutex",
+            &["references"][..],
+            vec!["tokio/src/sync/mutex.rs@1"],
+        ),
+        // `use super::Mutex` starts from the parent module.
+        (
+            "tokio/src/sync/broadcast.rs",
+            "Mutex",
+            &["references"][..],
+            vec!["tokio/src/sync/mutex.rs@1"],
+        ),
+        // Into a module declared inline, and what it re-exports.
+        (
+            "tokio/src/signal/mod.rs",
+            "Ready",
+            &["references"][..],
+            vec!["tokio/src/sync/mod.rs@18"],
+        ),
+        (
+            "tokio/src/signal/mod.rs",
+            "Notified",
+            &["references"][..],
+            vec!["tokio/src/sync/notify.rs@1"],
+        ),
+        // A call the same way.
+        (
+            "tokio/src/signal/mod.rs",
+            "channel",
+            &["calls"][..],
+            vec!["tokio/src/sync/watch.rs@11"],
+        ),
+        // Nothing when the module holds no such item the index knows.
+        (
+            "tokio/src/signal/mod.rs",
+            "Sender",
+            &["references"][..],
+            vec![],
+        ),
+        // Name matching when the path's module has no file.
+        (
+            "tokio/src/signal/mod.rs",
+            "Thing",
+            &["references"][..],
+            vec!["tokio/src/signal/thing.rs@1"],
+        ),
+    ] {
+        assert_eq!(
+            targets_of(graph, file, name, kinds),
+            strings(&expected),
+            "{file} {name}\n{report}"
+        );
+    }
+}
+
+/// Upstream #2702 ("reads an edited `use` afresh on sync").
+#[test]
+fn pr2702_an_edited_use_is_read_afresh_on_sync() {
+    let mut project = use_path_tokio();
+    project.write(
+        "tokio/src/sync/broadcast.rs",
+        "use crate::loom::Mutex;\n\npub fn tail(lock: Mutex<u64>) {}\n",
+    );
+    let graph = project.sync();
+    assert_eq!(
+        targets_of(
+            graph,
+            "tokio/src/sync/broadcast.rs",
+            "Mutex",
+            &["references"]
+        ),
+        ["tokio/src/loom/mod.rs@1"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream #2702 (the second fixture, "what a Rust module re-exports, when
+/// its names have more than one meaning"): a name `use`d as a macro still
+/// comes in as a trait through a glob; a re-export of another crate's type
+/// leaves the project's, another cfg's, in scope; a module whose file a
+/// `#[path]` names says nothing about its items.
+#[test]
+fn pr2702_a_reexported_name_with_more_than_one_meaning() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"app\", \"clap\", \"clap_builder\", \"clap_derive\"]\n",
+        ),
+        (
+            "clap/Cargo.toml",
+            "[package]\nname = \"clap\"\nversion = \"0.1.0\"\n\n[dependencies]\nclap_builder = { path = \"../clap_builder\" }\nclap_derive = { path = \"../clap_derive\" }\n",
+        ),
+        (
+            "clap/src/lib.rs",
+            "pub use clap_builder::*;\n\n#[cfg(feature = \"derive\")]\npub use clap_derive::{Parser, ValueEnum};\n",
+        ),
+        (
+            "clap_builder/Cargo.toml",
+            "[package]\nname = \"clap_builder\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "clap_builder/src/lib.rs",
+            "mod derive;\n\npub use crate::derive::{Parser, ValueEnum};\n",
+        ),
+        (
+            "clap_builder/src/derive.rs",
+            "pub trait Parser {}\n\npub trait ValueEnum {}\n",
+        ),
+        (
+            "clap_derive/Cargo.toml",
+            "[package]\nname = \"clap_derive\"\nversion = \"0.1.0\"\n\n[lib]\nproc-macro = true\n",
+        ),
+        (
+            "clap_derive/src/lib.rs",
+            "use proc_macro::TokenStream;\n\n#[proc_macro_derive(ValueEnum)]\npub fn value_enum(input: TokenStream) -> TokenStream {\n    input\n}\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nclap = { path = \"../clap\" }\nglobal-hotkey = \"0.6\"\n",
+        ),
+        (
+            "app/src/lib.rs",
+            "mod desktop;\nmod mobile_shortcut;\nmod shell;\nmod shortcut;\nmod sys;\nmod user;\n",
+        ),
+        (
+            "app/src/shell.rs",
+            "use clap::ValueEnum;\n\npub enum Shell {\n    Bash,\n}\n\nimpl ValueEnum for Shell {}\n",
+        ),
+        // One cfg re-exports another crate's type, the other the project's.
+        (
+            "app/src/shortcut.rs",
+            "#[cfg(not(target_os = \"ios\"))]\npub use global_hotkey::HotKey;\n\n#[cfg(target_os = \"ios\")]\npub use crate::mobile_shortcut::*;\n",
+        ),
+        ("app/src/mobile_shortcut.rs", "pub struct HotKey;\n"),
+        (
+            "app/src/desktop.rs",
+            "use crate::shortcut::HotKey;\n\npub fn register(key: HotKey) {}\n",
+        ),
+        // A module a `#[path]` puts in another file on one target.
+        (
+            "app/src/sys/mod.rs",
+            "#[cfg(target_os = \"ios\")]\n#[path = \"ios.rs\"]\nmod imp;\n\n#[cfg(not(target_os = \"ios\"))]\nmod imp;\n\npub use imp::Handle;\n",
+        ),
+        ("app/src/sys/imp.rs", "pub use std::fs::File as Handle;\n"),
+        ("app/src/sys/ios.rs", "pub struct Handle;\n"),
+        (
+            "app/src/user.rs",
+            "use crate::sys::Handle;\n\npub fn open(handle: Handle) {}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    let report = graph.report();
+    assert_eq!(
+        targets_of(graph, "app/src/shell.rs", "ValueEnum", &["implements"]),
+        ["clap_builder/src/derive.rs@3"],
+        "{report}"
+    );
+    assert_eq!(
+        targets_of(graph, "app/src/desktop.rs", "HotKey", &["references"]),
+        ["app/src/mobile_shortcut.rs@1"],
+        "{report}"
+    );
+    assert_eq!(
+        targets_of(graph, "app/src/user.rs", "Handle", &["references"]),
+        ["app/src/sys/ios.rs@1"],
+        "{report}"
+    );
+}
+
+// ----- rust-path-same-file (#2711, #2713) -----------------------------------
+
+const SAME_FILE_EXHAUSTIVENESS: &str = "use crate::ast;
+
+pub enum Pattern {
+    Variable,
+}
+
+pub fn check(pattern: &ast::Pattern) -> bool {
+    true
+}
+
+pub fn own() -> Pattern {
+    Pattern::Variable
+}
+";
+
+const SAME_FILE_ERROR: &str = "use std::{error, fmt, io};
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+pub struct Error;
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Error
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Ok(())
+    }
+}
+
+impl error::Error for Error {}
+";
+
+const SAME_FILE_POSITION: &str = "pub enum Source {
+    Record { first: bool },
+}
+
+pub enum Builder {
+    Record { fields: usize },
+}
+
+pub fn source() -> Source {
+    Source::Record { first: true }
+}
+
+mod inner {
+    pub struct Cell;
+}
+
+pub fn cell() -> inner::Cell {
+    inner::Cell
+}
+
+mod flat {
+pub struct Flat;
+}
+
+pub fn flat() -> flat::Flat {
+    flat::Flat
+}
+
+mod outer {
+    pub struct Shell;
+    pub mod deep {
+        pub struct Shell;
+    }
+}
+
+pub fn shell() -> outer::Shell {
+    todo!()
+}
+";
+
+/// Upstream #2711 and #2713 (`rust-path-same-file.test.ts`, all seven
+/// cases): a name written through a path is an item of what the path names
+/// — a module, a type or a crate — and an item of the file the path is
+/// written in only when the path leads there: an inline `mod` of the file,
+/// read from its braces, the item's own type, or the file's own module.
+#[test]
+fn pr2711_a_path_names_the_module_type_or_crate_it_writes() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"rt\"\nversion = \"0.1.0\"\n\n[dependencies]\nmio = \"1\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod ast;\npub mod error;\npub mod exhaustiveness;\npub mod interest;\npub mod os_str;\npub mod position;\n",
+        ),
+        (
+            "src/ast.rs",
+            "pub enum Pattern {\n    Int,\n    Discard,\n}\n",
+        ),
+        ("src/exhaustiveness.rs", SAME_FILE_EXHAUSTIVENESS),
+        ("src/error/mod.rs", SAME_FILE_ERROR),
+        (
+            "src/interest.rs",
+            "pub struct Interest(usize);\n\nimpl Interest {\n    pub fn to_mio(self) -> mio::Interest {\n        todo!()\n    }\n}\n",
+        ),
+        (
+            "src/os_str.rs",
+            "pub struct OsStr;\n\nimpl OsStr {\n    pub fn as_os_str(&self) -> &std::ffi::OsStr {\n        todo!()\n    }\n}\n",
+        ),
+        ("src/position.rs", SAME_FILE_POSITION),
+    ]);
+    let graph = project.graph();
+    let report = graph.report();
+    for (file, line, name, expected) in [
+        (
+            "src/exhaustiveness.rs",
+            7,
+            "Pattern",
+            vec!["enum Pattern src/ast.rs@1"],
+        ),
+        (
+            "src/exhaustiveness.rs",
+            11,
+            "Pattern",
+            vec!["enum Pattern src/exhaustiveness.rs@3"],
+        ),
+        // std through `io::`, `fmt::` and `error::`, whatever the file is called.
+        ("src/error/mod.rs", 8, "Error", vec![]),
+        ("src/error/mod.rs", 14, "Result", vec![]),
+        ("src/error/mod.rs", 19, "Error", vec![]),
+        // An outside crate through its own name or `std::`.
+        ("src/interest.rs", 4, "Interest", vec![]),
+        ("src/os_str.rs", 4, "OsStr", vec![]),
+        // The variant of the enum the path writes.
+        (
+            "src/position.rs",
+            10,
+            "Record",
+            vec!["enum_member Source::Record src/position.rs@2"],
+        ),
+        // Still an inline module's item.
+        (
+            "src/position.rs",
+            17,
+            "Cell",
+            vec!["struct Cell src/position.rs@14"],
+        ),
+        // An inline module read from its braces.
+        (
+            "src/position.rs",
+            25,
+            "Flat",
+            vec!["struct Flat src/position.rs@22"],
+        ),
+        (
+            "src/position.rs",
+            36,
+            "Shell",
+            vec!["struct Shell src/position.rs@30"],
+        ),
+    ] {
+        assert_eq!(
+            targets_on(graph, file, line, name),
+            strings(&expected),
+            "{file}:{line} {name}\n{report}"
+        );
+    }
+}
+
+/// Upstream #2711 (the second fixture): through a module a `use` binds, a
+/// path names an item of a crate that `use`'s path can reach — tokio's
+/// `io::Handle` under `use crate::runtime::io` is its own, not tokio-test's.
+#[test]
+fn pr2711_a_path_through_a_used_module_names_an_item_its_crate_reaches() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"rt\", \"rt-test\"]\n",
+        ),
+        (
+            "rt/Cargo.toml",
+            "[package]\nname = \"rt\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\nrt-test = { path = \"../rt-test\" }\n",
+        ),
+        ("rt/src/lib.rs", "pub mod runtime;\n"),
+        ("rt/src/runtime/mod.rs", "pub mod io;\npub mod signal;\n"),
+        ("rt/src/runtime/io/mod.rs", "pub struct Handle;\n"),
+        (
+            "rt/src/runtime/signal.rs",
+            "use crate::runtime::io;\n\npub struct Handle;\n\npub fn new(io_handle: &io::Handle) -> Handle {\n    Handle\n}\n",
+        ),
+        (
+            "rt-test/Cargo.toml",
+            "[package]\nname = \"rt-test\"\nversion = \"0.1.0\"\n\n[dependencies]\nrt = { path = \"../rt\" }\n",
+        ),
+        ("rt-test/src/lib.rs", "pub mod io;\n"),
+        ("rt-test/src/io.rs", "pub struct Handle;\n"),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        targets_on(graph, "rt/src/runtime/signal.rs", 5, "Handle"),
+        [
+            "struct Handle rt/src/runtime/io/mod.rs@1",
+            "struct Handle rt/src/runtime/signal.rs@3",
+        ],
+        "{}",
+        graph.report()
+    );
+}
+
+// ----- rust-glob-use-items (#2714) ------------------------------------------
+
+const GLOB_DIOXUS_LIB: &str = "pub use dioxus_core::Ok;
+pub use dioxus_hooks as hooks;
+
+pub mod error;
+pub mod types;
+
+pub mod prelude {
+    pub use crate::hooks::*;
+    pub use crate::macros::*;
+    pub use dioxus_core::{Element, ScopeId};
+}
+";
+
+const GLOB_APP_MAIN: &str = "mod a;
+mod error;
+mod run;
+mod types;
+
+use dioxus::prelude::*;
+
+fn app(scope: ScopeId) -> Element {
+    let count = use_signal(0);
+    use_effect();
+    None
+}
+
+fn parse() -> Result<u8, ()> {
+    Ok(1)
+}
+
+fn main() {}
+";
+
+/// Upstream #2714 (`rust-glob-use-items.test.ts`, all five cases): a name
+/// only a glob brings in is an item of the module the glob walks to, through
+/// another crate's re-exports and a crate passed on as a module; each
+/// module passes on only what it re-exports; `use super::*` brings in the
+/// parent's items, not a sibling module's; a glob over another crate's
+/// module is that module, not a namesake of this crate's.
+#[test]
+fn pr2714_a_name_a_glob_brings_in_is_an_item_of_the_globbed_module() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"app\", \"core\", \"dioxus\", \"hooks\", \"rsx\"]\n",
+        ),
+        (
+            "dioxus/Cargo.toml",
+            "[package]\nname = \"dioxus\"\nversion = \"0.1.0\"\n\n[dependencies]\ndioxus-core = { path = \"../core\" }\ndioxus-hooks = { path = \"../hooks\" }\n",
+        ),
+        ("dioxus/src/lib.rs", GLOB_DIOXUS_LIB),
+        (
+            "dioxus/src/error.rs",
+            "pub type Result<T> = std::result::Result<T, String>;\n",
+        ),
+        ("dioxus/src/types.rs", "pub struct Config;\n"),
+        (
+            "core/Cargo.toml",
+            "[package]\nname = \"dioxus-core\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "core/src/lib.rs",
+            "pub type Element = Option<u8>;\n\npub struct ScopeId(pub usize);\n\n#[allow(non_snake_case)]\npub fn Ok<T>(value: T) -> Result<T, ()> {\n    Result::Ok(value)\n}\n",
+        ),
+        (
+            "hooks/Cargo.toml",
+            "[package]\nname = \"dioxus-hooks\"\nversion = \"0.1.0\"\n\n[dependencies]\ndioxus-core = { path = \"../core\" }\n",
+        ),
+        (
+            "hooks/src/lib.rs",
+            "mod use_effect;\nmod use_signal;\n\npub use use_effect::*;\npub use use_signal::*;\n",
+        ),
+        (
+            "hooks/src/use_effect.rs",
+            "use dioxus_core::*;\n\npub fn use_effect() {}\n",
+        ),
+        (
+            "hooks/src/use_signal.rs",
+            "pub fn use_signal<T>(init: T) -> T {\n    init\n}\n",
+        ),
+        // Namesakes nothing brings in.
+        (
+            "rsx/Cargo.toml",
+            "[package]\nname = \"dioxus-rsx\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "rsx/src/lib.rs",
+            "pub struct Element;\n\npub struct ScopeId;\n\npub fn use_signal() {}\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndioxus = { path = \"../dioxus\" }\n",
+        ),
+        ("app/src/main.rs", GLOB_APP_MAIN),
+        ("app/src/a/mod.rs", "mod b;\nmod c;\n\npub fn helper() {}\n"),
+        (
+            "app/src/a/b.rs",
+            "use super::*;\n\npub fn run() {\n    helper();\n}\n",
+        ),
+        // A sibling's function: `use super::*` brings in the module `c`, not what it declares.
+        ("app/src/a/c.rs", "pub fn helper() {}\n"),
+        (
+            "app/src/error.rs",
+            "pub type Result<T> = std::result::Result<T, ()>;\n",
+        ),
+        ("app/src/types.rs", "pub struct Config;\n"),
+        (
+            "app/src/run.rs",
+            "use crate::error::*;\nuse dioxus::types::*;\n\npub fn go(config: Config) -> Result<()> {\n    Ok(())\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    let report = graph.report();
+    for (file, name, kinds, expected) in [
+        (
+            "app/src/main.rs",
+            "Element",
+            &["references"][..],
+            vec!["core/src/lib.rs@1"],
+        ),
+        (
+            "app/src/main.rs",
+            "ScopeId",
+            &["references"][..],
+            vec!["core/src/lib.rs@3"],
+        ),
+        (
+            "app/src/main.rs",
+            "use_signal",
+            &["calls"][..],
+            vec!["hooks/src/use_signal.rs@1"],
+        ),
+        (
+            "app/src/main.rs",
+            "use_effect",
+            &["calls"][..],
+            vec!["hooks/src/use_effect.rs@3"],
+        ),
+        // `Ok(1)` is std's: the prelude never re-exports dioxus-core's `Ok`.
+        ("app/src/main.rs", "Ok", &["calls"][..], vec![]),
+        (
+            "app/src/a/b.rs",
+            "helper",
+            &["calls"][..],
+            vec!["app/src/a/mod.rs@4"],
+        ),
+        (
+            "app/src/run.rs",
+            "Config",
+            &["references"][..],
+            vec!["dioxus/src/types.rs@1"],
+        ),
+        (
+            "app/src/run.rs",
+            "Result",
+            &["references"][..],
+            vec!["app/src/error.rs@1"],
+        ),
+    ] {
+        assert_eq!(
+            targets_of(graph, file, name, kinds),
+            strings(&expected),
+            "{file} {name}\n{report}"
+        );
+    }
+}
+
+// ----- rust-private-item-scope (#2692) --------------------------------------
+
+const PRIVATE_PATCH: &str = "mod jump;
+
+type Result<T, E = PatchError> = std::result::Result<T, E>;
+
+pub struct PatchError;
+
+fn checksum(bytes: &[u8]) -> u32 {
+    bytes.len() as u32
+}
+
+pub fn apply(bytes: &[u8]) -> Result<u32> {
+    Ok(checksum(bytes))
+}
+";
+
+const PRIVATE_NOTIFY_TEST: &str = "use facade::Thing;
+use helper::task::spawn;
+
+#[test]
+fn notified() {
+    let _task = spawn(());
+}
+
+fn keep(thing: Thing) -> Thing {
+    thing
+}
+";
+
+/// Upstream #2692 (`rust-private-item-scope.test.ts`, the first fixture's
+/// four cases): a type alias records its visibility, and a private item is
+/// out of scope outside its module and the modules inside it — dioxus's
+/// private `type Result` in `src/codegen/patch.rs` never takes `use
+/// crate::Result`.
+#[test]
+fn pr2692_a_private_item_stays_in_its_module() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "src/main.rs",
+            "mod error;\nmod codegen;\nmod serve;\nmod watch;\n\npub(crate) use error::*;\npub(crate) use codegen::*;\n\nfn main() {}\n",
+        ),
+        (
+            "src/error.rs",
+            "pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;\n\npub struct Error;\n",
+        ),
+        (
+            "src/codegen/mod.rs",
+            "mod patch;\n\npub(crate) use patch::*;\n",
+        ),
+        ("src/codegen/patch.rs", PRIVATE_PATCH),
+        // A module inside `patch` sees its private items.
+        (
+            "src/codegen/patch/jump.rs",
+            "use super::*;\n\npub fn jump(bytes: &[u8]) -> Result<u32> {\n    Ok(checksum(bytes))\n}\n",
+        ),
+        (
+            "src/serve.rs",
+            "use crate::Result;\n\npub fn serve() -> Result<()> {\n    Ok(())\n}\n",
+        ),
+        (
+            "src/watch.rs",
+            "use crate::{Error, Result};\n\npub fn watch() -> Result<(), Error> {\n    Ok(())\n}\n\nfn checksum(bytes: &[u8]) -> u32 {\n    bytes.len() as u32\n}\n\npub fn scan(bytes: &[u8]) -> u32 {\n    checksum(bytes)\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    let report = graph.report();
+    let aliases = |file: &str| -> Vec<Option<String>> {
+        graph
+            .nodes
+            .iter()
+            .filter(|node| node.file_path == file && node.kind == "type_alias")
+            .map(|node| node.visibility.clone())
+            .collect()
+    };
+    assert_eq!(aliases("src/error.rs"), [Some("public".to_string())]);
+    assert_eq!(
+        aliases("src/codegen/patch.rs"),
+        [Some("private".to_string())]
+    );
+    for (file, name, kinds, expected) in [
+        (
+            "src/serve.rs",
+            "Result",
+            &["references"][..],
+            "src/error.rs@1",
+        ),
+        (
+            "src/watch.rs",
+            "Result",
+            &["references"][..],
+            "src/error.rs@1",
+        ),
+        (
+            "src/codegen/patch.rs",
+            "Result",
+            &["references"][..],
+            "src/codegen/patch.rs@3",
+        ),
+        (
+            "src/codegen/patch/jump.rs",
+            "Result",
+            &["references"][..],
+            "src/codegen/patch.rs@3",
+        ),
+        (
+            "src/codegen/patch/jump.rs",
+            "checksum",
+            &["calls"][..],
+            "src/codegen/patch.rs@7",
+        ),
+        ("src/watch.rs", "checksum", &["calls"][..], "src/watch.rs@7"),
+        (
+            "src/codegen/patch.rs",
+            "checksum",
+            &["calls"][..],
+            "src/codegen/patch.rs@7",
+        ),
+    ] {
+        assert_eq!(
+            targets_of(graph, file, name, kinds),
+            [expected],
+            "{file} {name}\n{report}"
+        );
+    }
+}
+
+/// Upstream #2692 (the second fixture, "a name a Rust `use` binds, across a
+/// workspace"): a `use` path's name is an item of the crate the path names,
+/// or one that crate re-exports from a crate it depends on (renamed, outside
+/// the members), and a private item stays in its own module.
+#[test]
+fn pr2692_a_name_a_use_binds_is_an_item_of_the_crate_its_path_names() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"app\", \"examples\", \"facade\", \"helper\"]\n\n[workspace.dependencies]\nhelper = { path = \"helper\" }\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfacade = { path = \"../facade\" }\n\n[dev-dependencies]\nhelper.workspace = true\n",
+        ),
+        ("app/src/lib.rs", "mod io;\n"),
+        ("app/src/io/mod.rs", "mod blocking;\n"),
+        // A private namesake nearer the test than the crate it names.
+        (
+            "app/src/io/blocking.rs",
+            "fn spawn<F: FnOnce()>(f: F) {\n    f()\n}\n\npub(crate) fn run() {\n    spawn(|| {});\n}\n",
+        ),
+        ("app/tests/notify.rs", PRIVATE_NOTIFY_TEST),
+        // Nothing depends on the examples crate: its `pub fn spawn` is no one else's.
+        (
+            "examples/Cargo.toml",
+            "[package]\nname = \"examples\"\nversion = \"0.1.0\"\n\n[dependencies]\napp = { path = \"../app\" }\n",
+        ),
+        (
+            "examples/custom.rs",
+            "mod runtime {\n    pub fn spawn<T>(task: T) -> T {\n        task\n    }\n}\n\nfn main() {\n    runtime::spawn(());\n}\n",
+        ),
+        // A facade re-exports a crate it depends on: renamed, and no member of the workspace.
+        (
+            "facade/Cargo.toml",
+            "[package]\nname = \"facade\"\nversion = \"0.1.0\"\n\n[dependencies]\nshared = { package = \"shared-types\", path = \"../types\" }\n",
+        ),
+        ("facade/src/lib.rs", "pub use shared::Thing;\n"),
+        (
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+        ),
+        ("helper/src/lib.rs", "pub mod task;\n"),
+        (
+            "helper/src/task.rs",
+            "pub fn spawn<T>(task: T) -> T {\n    task\n}\n",
+        ),
+        (
+            "types/Cargo.toml",
+            "[package]\nname = \"shared-types\"\nversion = \"0.1.0\"\n",
+        ),
+        ("types/src/lib.rs", "pub struct Thing;\n"),
+    ]);
+    let graph = project.graph();
+    let report = graph.report();
+    assert_eq!(
+        targets_of(graph, "app/tests/notify.rs", "spawn", &["calls"]),
+        ["helper/src/task.rs@1"],
+        "{report}"
+    );
+    assert_eq!(
+        targets_of(graph, "app/tests/notify.rs", "Thing", &["references"]),
+        ["types/src/lib.rs@1"],
+        "{report}"
+    );
+    assert_eq!(
+        targets_of(graph, "app/src/io/blocking.rs", "spawn", &["calls"]),
+        ["app/src/io/blocking.rs@1"],
+        "{report}"
+    );
+}
+
+// ----- this port's negatives -------------------------------------------------
+
+/// Two globs that both bring in an item of one name don't compile, and leave
+/// the bare name unlinked, whichever module sorts first.
+#[test]
+fn two_globs_bringing_in_one_name_link_neither() {
+    for (first, second) in [("alpha", "beta"), ("beta", "alpha")] {
+        let lib = format!("mod {first};\nmod {second};\nmod run;\n");
+        let run = format!(
+            "use crate::{first}::*;\nuse crate::{second}::*;\n\npub fn run() {{\n    helper();\n}}\n"
+        );
+        let project = index(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", &lib),
+            ("src/alpha.rs", "pub fn helper() {}\n"),
+            ("src/beta.rs", "pub fn helper() {}\n"),
+            ("src/run.rs", &run),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/run.rs", "run"),
+            Vec::<String>::new(),
+            "{first}, {second}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// A path dependency that leaves the project root is an outside crate: a
+/// `use` of it never names the project's namesake, and its manifest is not
+/// read.
+#[test]
+fn a_path_dependency_outside_the_root_is_an_outside_crate() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nshared = { path = \"../shared\" }\n",
+        ),
+        ("src/lib.rs", "mod thing;\nmod run;\n"),
+        ("src/thing.rs", "pub struct Thing;\n"),
+        (
+            "src/run.rs",
+            "use shared::Thing;\n\npub fn keep(thing: Thing) -> Thing {\n    thing\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        targets_of(graph, "src/run.rs", "Thing", &["references"]),
+        Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A private module item is out of reach from outside its module through a
+/// path too: `crate::patch::checksum` from another module names nothing.
+#[test]
+fn a_private_item_is_out_of_reach_from_outside_its_module() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "mod patch;\nmod run;\n"),
+        (
+            "src/patch.rs",
+            "fn checksum() -> u32 {\n    0\n}\n\npub fn apply() -> u32 {\n    checksum()\n}\n",
+        ),
+        (
+            "src/run.rs",
+            "use crate::patch::checksum;\n\npub fn run() -> u32 {\n    checksum()\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        calls(graph, "src/run.rs", "run"),
+        Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        calls(graph, "src/patch.rs", "apply"),
+        ["function checksum src/patch.rs:1"],
+        "{}",
+        graph.report()
+    );
+}

@@ -46,3 +46,347 @@ pub fn rust_turbofish_call_appears() -> Case {
         .no_edge_before("function run", "calls", "function parse")
         .edge_after("function run", "calls", "function parse @src/util.rs")
 }
+
+/// Upstream #3014: a module the crate root gains inline (`mod util { … }`
+/// in `lib.rs`) is the one `crate::util::` names, ahead of `src/util.rs`, so
+/// an unchanged file's path call moves to it.
+pub fn rust_module_path_moves_to_an_inline_module_the_root_gains() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod run;\n")
+        .file("src/util.rs", "pub fn helper() -> u8 {\n    1\n}\n")
+        .file(
+            "src/run.rs",
+            "pub fn run() -> u8 {\n    crate::util::helper()\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "mod run;\n\nmod util {\n    pub fn helper() -> u8 {\n        2\n    }\n}\n",
+        )
+        .edge_before("function run", "calls", "function helper @src/util.rs")
+        .edge_after("function run", "calls", "function helper @src/lib.rs")
+        .no_edge_after("function run", "calls", "function helper @src/util.rs")
+}
+
+/// The inline module leaves the root again: the path call is `src/util.rs`'s.
+pub fn rust_module_path_leaves_an_inline_module_the_root_loses() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod run;\n\nmod util {\n    pub fn helper() -> u8 {\n        2\n    }\n}\n",
+        )
+        .file("src/util.rs", "pub fn helper() -> u8 {\n    1\n}\n")
+        .file(
+            "src/run.rs",
+            "pub fn run() -> u8 {\n    crate::util::helper()\n}\n",
+        )
+        .write("src/lib.rs", "mod run;\n")
+        .edge_before("function run", "calls", "function helper @src/lib.rs")
+        .edge_after("function run", "calls", "function helper @src/util.rs")
+}
+
+/// Upstream #3014: a block's `use` renamed by a sync binds the new name to
+/// the item its path names.
+pub fn rust_block_use_rename_rebinds_its_call() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod util;\nmod run;\n")
+        .file("src/util.rs", "pub fn take() {}\npub fn give() {}\n")
+        .file(
+            "src/run.rs",
+            "pub fn run() {\n    use crate::util::take as consume;\n    consume();\n}\n",
+        )
+        .write(
+            "src/run.rs",
+            "pub fn run() {\n    use crate::util::give as consume;\n    consume();\n}\n",
+        )
+        .edge_before("function run", "calls", "function take")
+        .edge_after("function run", "calls", "function give")
+        .no_edge_after("function run", "calls", "function take")
+}
+
+const RUST_SPAWN_WORKSPACE: &str = "[workspace]\nmembers = [\"app\", \"examples\", \"helper\"]\n";
+const RUST_SPAWN_APP_WITH: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nhelper = { path = \"../helper\" }\n";
+const RUST_SPAWN_APP_WITHOUT: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+
+/// Upstream #2692: a manifest that drops a dependency takes its crate's items
+/// out of the reach of a `use` naming it.
+pub fn rust_use_leaves_a_crate_its_manifest_stops_depending_on() -> Case {
+    Case::new(Change::ControlFile, &[Language::Rust])
+        .file("Cargo.toml", RUST_SPAWN_WORKSPACE)
+        .file("app/Cargo.toml", RUST_SPAWN_APP_WITH)
+        .file("app/src/lib.rs", "pub fn run() {}\n")
+        .file(
+            "app/tests/notify.rs",
+            "use helper::task::spawn;\n\n#[test]\nfn notified() {\n    let _task = spawn(());\n}\n",
+        )
+        .file(
+            "examples/Cargo.toml",
+            "[package]\nname = \"examples\"\nversion = \"0.1.0\"\n",
+        )
+        .file(
+            "examples/src/lib.rs",
+            "pub fn spawn<T>(task: T) -> T {\n    task\n}\n",
+        )
+        .file(
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+        )
+        .file("helper/src/lib.rs", "pub mod task;\n")
+        .file(
+            "helper/src/task.rs",
+            "pub fn spawn<T>(task: T) -> T {\n    task\n}\n",
+        )
+        .write("app/Cargo.toml", RUST_SPAWN_APP_WITHOUT)
+        .edge_before(
+            "function notified",
+            "calls",
+            "function spawn @helper/src/task.rs",
+        )
+        .no_edge_before(
+            "function notified",
+            "calls",
+            "function spawn @examples/src/lib.rs",
+        )
+}
+
+/// And a manifest that gains it brings them back in.
+pub fn rust_use_reaches_a_crate_its_manifest_starts_depending_on() -> Case {
+    Case::new(Change::ControlFile, &[Language::Rust])
+        .file("Cargo.toml", RUST_SPAWN_WORKSPACE)
+        .file("app/Cargo.toml", RUST_SPAWN_APP_WITHOUT)
+        .file("app/src/lib.rs", "pub fn run() {}\n")
+        .file(
+            "app/tests/notify.rs",
+            "use helper::task::spawn;\n\n#[test]\nfn notified() {\n    let _task = spawn(());\n}\n",
+        )
+        .file(
+            "examples/Cargo.toml",
+            "[package]\nname = \"examples\"\nversion = \"0.1.0\"\n",
+        )
+        .file(
+            "examples/src/lib.rs",
+            "pub fn spawn<T>(task: T) -> T {\n    task\n}\n",
+        )
+        .file(
+            "helper/Cargo.toml",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+        )
+        .file("helper/src/lib.rs", "pub mod task;\n")
+        .file(
+            "helper/src/task.rs",
+            "pub fn spawn<T>(task: T) -> T {\n    task\n}\n",
+        )
+        .write("app/Cargo.toml", RUST_SPAWN_APP_WITH)
+        .edge_after(
+            "function notified",
+            "calls",
+            "function spawn @helper/src/task.rs",
+        )
+        .no_edge_after(
+            "function notified",
+            "calls",
+            "function spawn @examples/src/lib.rs",
+        )
+}
+
+const RUST_GLOB_CHAIN_MAIN: &str =
+    "use dioxus::prelude::*;\n\nfn app() {\n    let _count = use_signal(0);\n}\n\nfn main() {}\n";
+const RUST_GLOB_CHAIN_HOOKS_WITH: &str = "mod use_signal;\n\npub use use_signal::*;\n";
+const RUST_GLOB_CHAIN_HOOKS_WITHOUT: &str = "mod use_signal;\n";
+
+fn rust_glob_chain(hooks_before: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"app\", \"dioxus\", \"hooks\", \"rsx\"]\n",
+        )
+        .file(
+            "dioxus/Cargo.toml",
+            "[package]\nname = \"dioxus\"\nversion = \"0.1.0\"\n\n[dependencies]\ndioxus-hooks = { path = \"../hooks\" }\n",
+        )
+        .file(
+            "dioxus/src/lib.rs",
+            "pub use dioxus_hooks as hooks;\n\npub mod prelude {\n    pub use crate::hooks::*;\n}\n",
+        )
+        .file(
+            "hooks/Cargo.toml",
+            "[package]\nname = \"dioxus-hooks\"\nversion = \"0.1.0\"\n",
+        )
+        .file("hooks/src/lib.rs", hooks_before)
+        .file(
+            "hooks/src/use_signal.rs",
+            "pub fn use_signal<T>(init: T) -> T {\n    init\n}\n",
+        )
+        .file(
+            "rsx/Cargo.toml",
+            "[package]\nname = \"dioxus-rsx\"\nversion = \"0.1.0\"\n",
+        )
+        .file("rsx/src/lib.rs", "pub fn use_signal() {}\n")
+        .file(
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndioxus = { path = \"../dioxus\" }\n",
+        )
+        .file("app/src/main.rs", RUST_GLOB_CHAIN_MAIN)
+}
+
+/// Upstream #2714: a module in the middle of a glob chain stops passing a
+/// name on (`pub use use_signal::*` goes), so a file that globs the chain's
+/// head no longer reaches it, though no node of that name changed.
+pub fn rust_glob_chain_middle_module_drops_its_glob() -> Case {
+    rust_glob_chain(RUST_GLOB_CHAIN_HOOKS_WITH)
+        .write("hooks/src/lib.rs", RUST_GLOB_CHAIN_HOOKS_WITHOUT)
+        .edge_before(
+            "function app",
+            "calls",
+            "function use_signal @hooks/src/use_signal.rs",
+        )
+        .no_edge_after(
+            "function app",
+            "calls",
+            "function use_signal @hooks/src/use_signal.rs",
+        )
+        .no_edge_after(
+            "function app",
+            "calls",
+            "function use_signal @rsx/src/lib.rs",
+        )
+}
+
+/// And the middle module starts passing it on again.
+pub fn rust_glob_chain_middle_module_gains_its_glob() -> Case {
+    rust_glob_chain(RUST_GLOB_CHAIN_HOOKS_WITHOUT)
+        .write("hooks/src/lib.rs", RUST_GLOB_CHAIN_HOOKS_WITH)
+        .no_edge_before(
+            "function app",
+            "calls",
+            "function use_signal @hooks/src/use_signal.rs",
+        )
+        .edge_after(
+            "function app",
+            "calls",
+            "function use_signal @hooks/src/use_signal.rs",
+        )
+}
+
+const RUST_NAMED_REEXPORT_MAIN: &str =
+    "use crate::types::make_list;\n\npub fn run() -> usize {\n    make_list()\n}\n";
+
+/// Upstream #2702: a module's named re-export (`pub use self::list::make_list`)
+/// that a sync adds is what an unchanged file's `use` of the name reaches,
+/// ahead of a namesake elsewhere.
+pub fn rust_use_reaches_a_name_its_module_starts_passing_on() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod types;\nmod decoy;\nmod run;\n")
+        .file("src/types/mod.rs", "mod list;\n")
+        .file(
+            "src/types/list.rs",
+            "pub fn make_list() -> usize {\n    6\n}\n",
+        )
+        .file("src/decoy.rs", "pub fn make_list() -> usize {\n    7\n}\n")
+        .file("src/run.rs", RUST_NAMED_REEXPORT_MAIN)
+        .write(
+            "src/types/mod.rs",
+            "mod list;\npub use self::list::make_list;\n",
+        )
+        .no_edge_before(
+            "function run",
+            "calls",
+            "function make_list @src/types/list.rs",
+        )
+        .edge_after(
+            "function run",
+            "calls",
+            "function make_list @src/types/list.rs",
+        )
+        .no_edge_after("function run", "calls", "function make_list @src/decoy.rs")
+}
+
+/// Upstream #2702: a module whose file a `#[path]` names says nothing about
+/// its items, so a sync that adds the attribute leaves the name to name
+/// matching, and one that removes it reads the module's file again.
+pub fn rust_use_through_a_module_that_gains_a_path_attribute() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod sys;\nmod user;\n")
+        .file("src/sys/mod.rs", "mod imp;\n\npub use imp::Handle;\n")
+        .file("src/sys/imp.rs", "pub use std::fs::File as Handle;\n")
+        .file("src/sys/ios.rs", "pub struct Handle;\n")
+        .file(
+            "src/user.rs",
+            "use crate::sys::Handle;\n\npub fn open(handle: Handle) {}\n",
+        )
+        .write(
+            "src/sys/mod.rs",
+            "#[path = \"ios.rs\"]\nmod imp;\n\npub use imp::Handle;\n",
+        )
+        .no_edge_before("function open", "references", "struct Handle")
+        .edge_after(
+            "function open",
+            "references",
+            "struct Handle @src/sys/ios.rs",
+        )
+}
+
+static RUST_PARKED_CONSUME_CALLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut text = String::new();
+    for index in 0..501 {
+        text.push_str(&format!("pub fn n{index}() {{\n    consume();\n}}\n"));
+    }
+    text
+});
+
+/// Upstream #3014: a renamed `use` (`use crate::util::take as consume;`)
+/// whose module gains the item it names reaches it, past the tail ceiling:
+/// 501 parked calls elsewhere share the tail `consume`.
+pub fn rust_renamed_use_reaches_an_item_its_module_gains_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod util;\nmod run;\nmod noise;\n")
+        .file("src/util.rs", "pub fn other() {}\n")
+        .file(
+            "src/run.rs",
+            "use crate::util::take as consume;\n\npub fn run() {\n    consume();\n}\n",
+        )
+        .file("src/noise.rs", RUST_PARKED_CONSUME_CALLS.as_str())
+        .write("src/util.rs", "pub fn other() {}\npub fn take() {}\n")
+        .no_edge_before("function run", "calls", "function take")
+        .edge_after("function run", "calls", "function take @src/util.rs")
+}
+
+static RUST_PARKED_HELPER_CALLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut text = String::new();
+    for index in 0..501 {
+        text.push_str(&format!("pub fn n{index}() {{\n    helper();\n}}\n"));
+    }
+    text
+});
+
+/// Upstream #2714: a name a glob brings in through a module that starts
+/// passing it on (`pub use self::inner::helper;`), past the tail ceiling:
+/// 501 parked calls elsewhere share the tail `helper`, and no node named
+/// `helper` changes.
+pub fn rust_glob_reaches_a_name_its_module_starts_passing_on_past_the_tail_ceiling() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod util;\nmod run;\nmod noise;\n")
+        .file("src/util/mod.rs", "mod inner;\n")
+        .file("src/util/inner.rs", "pub fn helper() {}\n")
+        .file(
+            "src/run.rs",
+            "use crate::util::*;\n\npub fn run() {\n    helper();\n}\n",
+        )
+        .file("src/noise.rs", RUST_PARKED_HELPER_CALLS.as_str())
+        .write(
+            "src/util/mod.rs",
+            "mod inner;\npub use self::inner::helper;\n",
+        )
+        .no_edge_before("function run", "calls", "function helper")
+        .edge_after(
+            "function run",
+            "calls",
+            "function helper @src/util/inner.rs",
+        )
+}
