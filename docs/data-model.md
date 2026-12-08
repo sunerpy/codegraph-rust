@@ -853,6 +853,11 @@ temp_store = MEMORY
 mmap_size = 268435456
 ```
 
+The connection a running daemon opens to fold sidecars back for a refused
+read sets a shorter `busy_timeout`, the rest of its 500 ms bound, and treats a
+lock still held after it as another connection having the database open
+([`architecture.md`](architecture.md#daemon-and-watch-lifecycle)).
+
 A rebuild validates its exclusive `IndexLease` between file-touching PRAGMAs.
 Bulk indexing temporarily uses `synchronous=OFF` and a larger page cache, turns
 memory mapping off (`mmap_size=0`, so database pages are not held twice), and

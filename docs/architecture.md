@@ -1691,8 +1691,17 @@ owner, and relies on what makes the recovery safe in the first place: the
 bounded exclusive lease, which no other request, sync or writer of the project
 holds meanwhile, and the proof that no other connection has the database open.
 Sidecars that a connection still holds are left alone, and the read is refused
-as before. Each refused read makes one attempt at most; when it folded the log,
-the project is opened again and the unchanged read gate decides once more,
+as before. The attempt stops waiting 500 ms after it starts, for the lease and
+for SQLite's locks alike: while its connection is configured, it waits for a
+lock another connection holds only until then, and a lock still held at that
+point, such as the one a connection in SQLite's exclusive locking mode keeps,
+means that connection has the database open, so nothing is changed. (The
+recovery before a daemon starts, `sync` and `index` waits SQLite's ordinary five
+seconds there.) Once it holds the lease, the attempt looks for the sidecars
+again, and so does one whose wait for the lease ran out: when another read's
+attempt has folded them meanwhile, it opens nothing. Each refused read makes
+one attempt at most; when it folded the log, or found the sidecars gone, the
+project is opened again and the unchanged read gate decides once more,
 otherwise the read gets the first refusal, word for word. A fold is logged at
 `info` in `.codegraph/daemon.log`. Only the daemon's own sessions fold, and only
 for the daemon's project: a read of another project through an explicit
