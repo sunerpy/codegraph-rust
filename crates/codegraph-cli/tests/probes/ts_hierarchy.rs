@@ -1229,6 +1229,88 @@ fn a_typescript_value_imported_from_another_module_walks_no_base() {
     );
 }
 
+/// The same when the value's class is declared in the call's own language
+/// (`a.tsx` for a `.tsx` call, a Vue or Svelte script for a Vue or Svelte
+/// call), where the walk by a type's name, which takes only classes of the
+/// call's language, would find it: the imported value still walks no base
+/// and keeps the import of `w`.
+#[test]
+fn a_value_imported_from_another_module_of_a_class_in_the_call_s_language_walks_no_base() {
+    let with = |files: [(&'static str, &'static str); 3]| {
+        let mut project = Project::new()
+            .file("package.json", APP)
+            .file("src/zeta.ts", TS_ZETA);
+        for (path, text) in files {
+            project = project.file(path, text);
+        }
+        project.index()
+    };
+    let cases = [
+        (
+            with([
+                ("src/a.tsx", TS_WIDGET_OVER_ZETA),
+                (
+                    "src/m.ts",
+                    "import { Widget } from './a';\nexport const w = new Widget();\n",
+                ),
+                (
+                    "src/c.tsx",
+                    "import { w } from './m';\nexport function go() {\n  w.render();\n}\n",
+                ),
+            ]),
+            "src/c.tsx",
+        ),
+        (
+            with([
+                (
+                    "src/W.vue",
+                    "<script lang=\"ts\">\nimport { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n</script>\n<template><div /></template>\n",
+                ),
+                (
+                    "src/m.ts",
+                    "import { Widget } from './W.vue';\nexport const w = new Widget();\n",
+                ),
+                (
+                    "src/C.vue",
+                    "<script lang=\"ts\">\nimport { w } from './m';\nexport function go() {\n  w.render();\n}\n</script>\n<template><div /></template>\n",
+                ),
+            ]),
+            "src/C.vue",
+        ),
+        (
+            with([
+                (
+                    "src/W.svelte",
+                    "<script context=\"module\" lang=\"ts\">\nimport { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n</script>\n<div></div>\n",
+                ),
+                (
+                    "src/m.ts",
+                    "import { Widget } from './W.svelte';\nexport const w = new Widget();\n",
+                ),
+                (
+                    "src/C.svelte",
+                    "<script lang=\"ts\">\nimport { w } from './m';\nfunction go() {\n  w.render();\n}\n</script>\n<div></div>\n",
+                ),
+            ]),
+            "src/C.svelte",
+        ),
+    ];
+    let got: Vec<Vec<String>> = cases
+        .iter()
+        .map(|(project, file)| callees(project.graph(), file, "go"))
+        .collect();
+    assert_eq!(
+        got,
+        [["src/m.ts:w"], ["src/m.ts:w"], ["src/m.ts:w"]],
+        "{}",
+        cases
+            .iter()
+            .map(|(project, _)| project.graph().report())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
 /// KEEP-RUST: a TypeScript, TSX, Vue or Svelte value awaited from another
 /// module's function (`await make()`, `make(): Promise<Widget>` with the
 /// `Widget` its module imports from `./a`, over `Zeta`) walks no base, as
