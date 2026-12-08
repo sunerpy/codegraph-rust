@@ -1242,11 +1242,13 @@ creates the index directory or the lock, it creates nothing. Refused while it
 holds the lock, what it created stays in the folder the session checked: a new
 index directory with its lock and `.gitignore`, or the lock it added to an
 index directory that had no lock and no index state. Taking the lock of an
-index directory that already has one still goes by path. If a parent folder is
-replaced by a link after the project was resolved and before the lock is taken,
-and the folder the link leads to already holds a locked index, automatic
-initialization refuses before it writes anything, while an explicit `init`,
-`index` or `sync` works on the index the link leads to.
+index directory that already has one still goes by path. If the project folder,
+or a folder above it, is replaced after the project was resolved and before the
+lock is taken, and the folder the path then leads to already holds a locked
+index, automatic initialization refuses before it writes anything. An explicit
+`init` rebuilds that index, replacing what was there. `index` and `sync` refuse
+it when its index state names that other folder, and work on it only when it
+holds a lock and no index state.
 
 The `initialize` instructions and `tools/list` are the same with the switch on
 or off. The call that starts a build waits for it for up to

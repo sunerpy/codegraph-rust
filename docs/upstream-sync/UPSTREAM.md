@@ -152,11 +152,13 @@
     goes by path (`IndexLease::acquire_exclusive_existing`); creating a new
     index directory, or adding the lock to one that has none, first compares
     the identity of the project folder it opened with the one the paths were
-    resolved for. If a parent folder is replaced by a link after the project
-    was resolved and before the lock is taken, and the folder the link leads
-    to already holds a locked index, automatic initialization refuses before
-    it writes anything, while an explicit `init`, `index` or `sync` works on
-    the index the link leads to. This is Rust's own, with no upstream
+    resolved for. If the project folder, or a folder above it, is replaced
+    after the project was resolved and before the lock is taken, and the
+    folder the path then leads to already holds a locked index, automatic
+    initialization refuses before it writes anything; an explicit `init`
+    rebuilds that index, replacing what was there, while `index` and `sync`
+    refuse it when its index state names that other folder and work on it
+    only when it holds a lock and no index state. This is Rust's own, with no upstream
     counterpart; the next round adds the same check by the opened folder's
     identity to every acquisition of an existing lock (OD-C95);
   - Django's ORM dispatch (`_iterable_class`), which waits for a sync lane that
