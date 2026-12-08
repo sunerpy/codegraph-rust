@@ -1349,3 +1349,44 @@ async fn a_delete_among_saves_is_never_an_internal_error() {
         }
     }
 }
+
+/// A trail write that panicked while it held the viewer's write lock leaves
+/// the lock poisoned. A later save or delete is then an internal error that
+/// says so, not a panic, and writes nothing; reading the list still works.
+#[tokio::test]
+async fn a_write_after_one_that_panicked_is_an_internal_error() {
+    let project = project();
+    let viewer = project.viewer();
+    let hops = walk(&viewer).await;
+    let state = viewer.state.clone();
+    let poisoned = std::thread::spawn(move || {
+        let _writing = state.trail_writes.lock().unwrap();
+        panic!("a trail write that stops partway");
+    })
+    .join();
+    assert!(poisoned.is_err(), "the writer thread was meant to panic");
+    assert!(viewer.state.trail_writes.is_poisoned());
+
+    for reply in [
+        save(&viewer, json!({ "name": "Tour", "hops": hops })).await,
+        viewer.write("DELETE", "/api/trails/tour", None).await,
+    ] {
+        assert_eq!(
+            reply.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            reply.text()
+        );
+        let body = reply.json();
+        assert_eq!(body["code"], "internal", "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("stopped partway")),
+            "{body}"
+        );
+    }
+    assert!(race_files(&trails_dir(&project)).is_empty());
+    assert!(!trails_dir(&project).join("tour.json").exists());
+    assert_eq!(viewer.json("/api/trails").await["trails"], json!([]));
+}

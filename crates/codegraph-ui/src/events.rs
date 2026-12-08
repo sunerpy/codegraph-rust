@@ -675,6 +675,7 @@ mod tests {
             events: EventHub::new(),
             caches: crate::caches::Caches::default(),
             trail_author: std::sync::OnceLock::new(),
+            trail_writes: std::sync::Mutex::new(()),
         }
     }
 
