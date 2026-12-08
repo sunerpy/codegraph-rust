@@ -3763,7 +3763,8 @@ fn method_on_type(
             // call as it was. For these languages only such a value sets
             // `preferred_fqn` (to the file that module says declares the
             // class; no call chain of theirs passes one). An awaited value
-            // walks nothing either ([`Supertypes::Skip`]). Colby walks both.
+            // walks nothing either when another module declares the awaited
+            // function ([`Supertypes::Skip`]). Colby walks both.
             // A context that reads no edges walks by name as before.
             let edge_walk = depth == 0 && context.reads_supertype_nodes();
             if edge_walk && es && preferred_fqn.is_some() {
@@ -6660,18 +6661,24 @@ pub fn match_method_call(
                 crate::awaited::AwaitedInference::Inferred {
                     type_name,
                     file_path,
+                    factory_file,
                 } => {
                     // Resolve on the awaited type from its own file, and accept
                     // only a method that file's type declares (upstream v1.6.1).
-                    // KEEP-RUST: a TS/JS call takes only a method the type
-                    // declares itself: the awaited function's module names the
-                    // type (its return annotation and imports), and a sync of
-                    // the call's file reads neither again, so no walk climbs
-                    // from it (a TS/JS walk starts only at a type the call's
-                    // own file writes).
+                    // KEEP-RUST: a TS/JS call walks the type's supertypes only
+                    // when the call's own file declares the awaited function:
+                    // then its return annotation and that file's imports name
+                    // the type, as for a typed local. A function of another
+                    // module names the type through that module's annotation
+                    // and imports, which a sync of the call's file does not
+                    // read again, so the call takes only a method the type
+                    // declares itself (a TS/JS walk starts only at a type the
+                    // call's own file writes). Colby walks both.
                     let mut at_type = reference.clone();
                     at_type.file_path = file_path.clone();
-                    let supertypes = if is_js_family(reference.language) {
+                    let supertypes = if is_js_family(reference.language)
+                        && factory_file != reference.file_path
+                    {
                         Supertypes::Skip
                     } else {
                         Supertypes::Walk
