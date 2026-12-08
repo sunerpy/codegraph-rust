@@ -1197,10 +1197,16 @@ pipes to close does not see them close until the build ends.
 The session also hands the build the identity of the folder it checked. The
 build checks by file identity that the folder is the one the session checked,
 the same physical directory: before it scans the folder, again just before it
-takes the index lock, and once more while it holds the lock. When it is not, as
-when the folder was replaced by a link to another folder after the session
-checked it, the build writes no database and no index state and ends as a
-failed build (`exit status 1`).
+takes the index lock, when it opens the folder to create the index directory,
+and once more while it holds the lock. When it is not, as when the folder was
+replaced by a link to another folder after the session checked it, the build
+writes no database and no index state and ends as a failed build
+(`exit status 1`). Refused before it creates the index directory, it creates
+nothing. Refused while it holds the lock, a new index directory it created,
+with its lock and `.gitignore`, stays in the folder the session checked. When
+an index directory with no lock and no index state already existed where the
+path led, the build takes it over and adds the lock there without this check,
+and that lock may stay in the other folder after the refusal.
 
 The `initialize` instructions and `tools/list` are the same with the switch on
 or off. The call that starts a build waits for it for up to
