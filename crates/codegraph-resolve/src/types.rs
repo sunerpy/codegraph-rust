@@ -949,6 +949,19 @@ pub trait ResolutionContext {
     ) -> Vec<(String, Arc<crate::frameworks::react_native::BridgeFacts>)> {
         crate::frameworks::react_native::bridge_facts_from_text(self, files)
     }
+
+    /// The view of the graph a reference from `from_file` is resolved in
+    /// when that is not this context (upstream #2790): for code that is no
+    /// test, in a project that indexes Jest or Vitest manual mocks
+    /// (`__mocks__/`), a twin of this context whose lookups by name, lower
+    /// name, qualified name and kind answer as if no mock were indexed. A
+    /// mock re-declares its module's names and stands in for the module only
+    /// while a test runs, so production code means what it would mean were
+    /// the mocks not there. `None`, the default and every twin's answer,
+    /// resolves on this context.
+    fn mockless_view(&self, _from_file: &str) -> Option<&dyn ResolutionContext> {
+        None
+    }
 }
 
 /// Go module info parsed from `go.mod`.

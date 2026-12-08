@@ -35,6 +35,7 @@ use crate::pathutil;
 use crate::source_facts::SourceFacts;
 use crate::types::{GoModule, ImportMapping, ReExport, ResolutionContext};
 use crate::workspace_packages::{WorkspacePackages, load_workspace_packages};
+use codegraph_core::file_class::{is_manual_mock_path, is_test_path};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -237,6 +238,10 @@ struct SnapshotCaches {
     route_tables: OnceLock<Arc<crate::frameworks::route_href::RouteTables>>,
     /// The Cargo workspace's crates for the run (W7-19h).
     cargo_workspace_crates: OnceLock<Arc<crate::frameworks::cargo_workspace::CrateMap>>,
+    /// The lookups of the run's mockless twin
+    /// ([`ResolutionContext::mockless_view`]): `None` when the project
+    /// indexes no manual mock.
+    mockless: OnceLock<Option<Arc<MocklessSnapshot>>>,
     #[cfg(test)]
     counters: SnapshotCacheCounters,
 }
@@ -277,6 +282,7 @@ impl SnapshotCaches {
             solidity_tables: OnceLock::new(),
             route_tables: OnceLock::new(),
             cargo_workspace_crates: OnceLock::new(),
+            mockless: OnceLock::new(),
             #[cfg(test)]
             counters: SnapshotCacheCounters::default(),
         }
@@ -309,6 +315,68 @@ struct NodeSnapshot {
     rust_crates: Arc<crate::rust_scope::RustCrates>,
 }
 
+/// The lookups a mockless twin answers from before its [`NodeSnapshot`]
+/// (upstream #2790): for each name, lower name, qualified name and kind a
+/// node of a manual mock (`__mocks__/`) has, the snapshot's list without the
+/// mocks' nodes, in its order. Every other key has no mock's node, so the
+/// snapshot's own list answers it.
+struct MocklessSnapshot {
+    by_name: HashMap<String, Vec<Arc<Node>>>,
+    by_lower_name: HashMap<String, Vec<Arc<Node>>>,
+    by_qualified_name: HashMap<String, Vec<Arc<Node>>>,
+    by_kind: HashMap<NodeKind, Vec<Arc<Node>>>,
+    /// The twin's run caches: every table it derives reads its lookups, so
+    /// none is shared with the whole graph's.
+    caches: Arc<SnapshotCaches>,
+}
+
+impl MocklessSnapshot {
+    /// The mockless lookups over `snapshot`, `None` when it holds no node of
+    /// a manual mock.
+    fn of(snapshot: &NodeSnapshot) -> Option<Self> {
+        fn without_mocks<K: Clone + Eq + std::hash::Hash>(
+            table: &mut HashMap<K, Vec<Arc<Node>>>,
+            key: &K,
+            source: &HashMap<K, Vec<Arc<Node>>>,
+        ) {
+            if !table.contains_key(key) {
+                let mut nodes = source.get(key).cloned().unwrap_or_default();
+                nodes.retain(|node| !is_manual_mock_path(&node.file_path));
+                table.insert(key.clone(), nodes);
+            }
+        }
+        let mut mockless = Self {
+            by_name: HashMap::new(),
+            by_lower_name: HashMap::new(),
+            by_qualified_name: HashMap::new(),
+            by_kind: HashMap::new(),
+            caches: Arc::new(SnapshotCaches::new()),
+        };
+        let mut any = false;
+        for (file, nodes) in &snapshot.by_file_path {
+            if !is_manual_mock_path(file) {
+                continue;
+            }
+            for node in nodes {
+                any = true;
+                without_mocks(&mut mockless.by_name, &node.name, &snapshot.by_name);
+                without_mocks(
+                    &mut mockless.by_lower_name,
+                    &node.name.to_lowercase(),
+                    &snapshot.by_lower_name,
+                );
+                without_mocks(
+                    &mut mockless.by_qualified_name,
+                    &node.qualified_name,
+                    &snapshot.by_qualified_name,
+                );
+                without_mocks(&mut mockless.by_kind, &node.kind, &snapshot.by_kind);
+            }
+        }
+        any.then_some(mockless)
+    }
+}
+
 /// A `Sync`, immutable [`ResolutionContext`] over a precomputed [`NodeSnapshot`]
 /// plus a per-chunk [`EdgeAdjacency`] map.
 ///
@@ -329,6 +397,12 @@ pub struct SnapshotResolutionContext {
     /// The project's custom Lua module loaders and roots
     /// ([`Self::with_lua_loaders`]); none by default.
     lua_loaders: Arc<codegraph_extract::LuaLoaders>,
+    /// The mockless lookups this context answers from first: a mockless
+    /// twin's ([`ResolutionContext::mockless_view`]), `None` otherwise.
+    hidden: Option<Arc<MocklessSnapshot>>,
+    /// This context's mockless twin, built the first time a reference from
+    /// code that is no test asks for it in a project with manual mocks.
+    twin: OnceLock<Box<SnapshotResolutionContext>>,
 }
 
 impl SnapshotResolutionContext {
@@ -486,7 +560,24 @@ impl SnapshotResolutionContext {
             max_file_size: codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
             edges: Arc::new(HashMap::new()),
             lua_loaders: codegraph_extract::LuaLoaders::empty(),
+            hidden: None,
+            twin: OnceLock::new(),
         })
+    }
+
+    /// The twin [`ResolutionContext::mockless_view`] answers with: this
+    /// context over `hidden`'s lookups and caches. Written out field by
+    /// field: a new setting must say whether the twin keeps it.
+    fn mockless_twin(&self, hidden: &Arc<MocklessSnapshot>) -> Self {
+        Self {
+            snapshot: Arc::clone(&self.snapshot),
+            caches: Arc::clone(&hidden.caches),
+            max_file_size: self.max_file_size,
+            edges: Arc::clone(&self.edges),
+            lua_loaders: Arc::clone(&self.lua_loaders),
+            hidden: Some(Arc::clone(hidden)),
+            twin: OnceLock::new(),
+        }
     }
 
     fn read_file_cached(&self, file_path: &str) -> Option<Arc<str>> {
@@ -509,6 +600,8 @@ impl SnapshotResolutionContext {
     /// it from the live store before each chunk's parallel resolve (T4).
     pub fn set_edge_adjacency(&mut self, edges: EdgeAdjacency) {
         self.edges = edges;
+        // A twin built before holds the old adjacency.
+        self.twin = OnceLock::new();
     }
 
     /// A clone sharing the same WHOLE-RUN node snapshot but carrying `edges` as
@@ -521,6 +614,8 @@ impl SnapshotResolutionContext {
             max_file_size: self.max_file_size,
             edges,
             lua_loaders: Arc::clone(&self.lua_loaders),
+            hidden: self.hidden.clone(),
+            twin: OnceLock::new(),
         }
     }
 
@@ -529,6 +624,7 @@ impl SnapshotResolutionContext {
     /// [`crate::context::StoreResolutionContext::with_lua_loaders`] does.
     #[must_use]
     pub fn with_lua_loaders(mut self, lua_loaders: Arc<codegraph_extract::LuaLoaders>) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.lua_loaders = lua_loaders;
         self
     }
@@ -538,6 +634,7 @@ impl SnapshotResolutionContext {
     /// first read: per-chunk clones share one file cache.
     #[must_use]
     pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.max_file_size = max_file_size;
         self
     }
@@ -579,6 +676,9 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn get_nodes_by_name_shared(&self, name: &str) -> Vec<Arc<Node>> {
+        if let Some(nodes) = self.hidden.as_ref().and_then(|h| h.by_name.get(name)) {
+            return nodes.clone();
+        }
         self.snapshot.by_name.get(name).cloned().unwrap_or_default()
     }
 
@@ -590,6 +690,13 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn get_nodes_by_qualified_name_shared(&self, qualified_name: &str) -> Vec<Arc<Node>> {
+        if let Some(nodes) = self
+            .hidden
+            .as_ref()
+            .and_then(|h| h.by_qualified_name.get(qualified_name))
+        {
+            return nodes.clone();
+        }
         self.snapshot
             .by_qualified_name
             .get(qualified_name)
@@ -605,6 +712,9 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn get_nodes_by_kind_shared(&self, kind: NodeKind) -> Vec<Arc<Node>> {
+        if let Some(nodes) = self.hidden.as_ref().and_then(|h| h.by_kind.get(&kind)) {
+            return nodes.clone();
+        }
         self.snapshot
             .by_kind
             .get(&kind)
@@ -703,6 +813,13 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn get_nodes_by_lower_name_shared(&self, lower_name: &str) -> Vec<Arc<Node>> {
+        if let Some(nodes) = self
+            .hidden
+            .as_ref()
+            .and_then(|h| h.by_lower_name.get(lower_name))
+        {
+            return nodes.clone();
+        }
         self.snapshot
             .by_lower_name
             .get(lower_name)
@@ -1020,6 +1137,25 @@ impl ResolutionContext for SnapshotResolutionContext {
             self.caches
                 .name_matcher_tables
                 .get_or_init(|| Arc::new(crate::name_matcher::NameMatcherTables::new())),
+        )
+    }
+
+    fn mockless_view(&self, from_file: &str) -> Option<&dyn ResolutionContext> {
+        if self.hidden.is_some() {
+            return None;
+        }
+        let hidden = self
+            .caches
+            .mockless
+            .get_or_init(|| MocklessSnapshot::of(&self.snapshot).map(Arc::new))
+            .as_ref()?;
+        if is_test_path(from_file) {
+            return None;
+        }
+        Some(
+            self.twin
+                .get_or_init(|| Box::new(self.mockless_twin(hidden)))
+                .as_ref(),
         )
     }
 

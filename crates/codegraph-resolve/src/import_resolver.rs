@@ -2027,10 +2027,14 @@ pub fn resolve_via_import(
             context,
         )
         && file != reference.file_path
+        // The file's own node, read by its path: an import that names a
+        // manual mock's path (`import x from './__mocks__/uuid'` in a setup
+        // file) links the mock, which the mockless view's lookups by name
+        // leave out (upstream #2790).
         && let Some(file_node) = context
-            .get_nodes_by_name_shared(pathutil::basename(&file))
+            .get_nodes_in_file_shared(&file)
             .into_iter()
-            .find(|n| n.kind == NodeKind::File && n.file_path == file)
+            .find(|n| n.kind == NodeKind::File)
     {
         return Some(ResolvedRef::new(
             reference.clone(),

@@ -13,6 +13,7 @@ use crate::source_facts::SourceFacts;
 use crate::types::{GoModule, ImportMapping, ReExport, ResolutionContext};
 use crate::workspace_packages::{WorkspacePackages, load_workspace_packages};
 use crate::{import_resolver, pathutil};
+use codegraph_core::file_class::{is_manual_mock_path, is_test_path};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 use rayon::prelude::*;
@@ -52,6 +53,13 @@ pub struct StoreResolutionContext<'a> {
     /// The project's custom Lua module loaders and roots
     /// ([`Self::with_lua_loaders`]); none by default.
     lua_loaders: Arc<codegraph_extract::LuaLoaders>,
+    /// Whether this context is a mockless twin
+    /// ([`ResolutionContext::mockless_view`]): its lookups by name, lower
+    /// name, qualified name and kind leave out the nodes of manual mocks.
+    hides_mocks: bool,
+    /// This context's mockless twin, decided the first time a reference
+    /// asks: `None` when the project indexes no manual mock.
+    twin: std::cell::OnceCell<Option<Box<StoreResolutionContext<'a>>>>,
 }
 
 /// Each file's bridge facts as its `rn_bridge_surface:` row records them.
@@ -211,7 +219,37 @@ impl<'a> StoreResolutionContext<'a> {
             recorded_bridge_stale: None,
             bridge_rows: std::cell::OnceCell::new(),
             lua_loaders: codegraph_extract::LuaLoaders::empty(),
+            hides_mocks: false,
+            twin: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The twin [`ResolutionContext::mockless_view`] answers with: this
+    /// context's settings over caches of its own, so every table it derives
+    /// reads the lookups without the mocks. Written out field by field: a
+    /// new setting must say whether the twin keeps it.
+    fn mockless_twin(&self) -> Self {
+        Self {
+            store: self.store,
+            project_root: self.project_root.clone(),
+            max_file_size: self.max_file_size,
+            caches: RefCell::new(Caches::new()),
+            recorded_heads_stale: self.recorded_heads_stale.clone(),
+            recorded_bridge_stale: self.recorded_bridge_stale.clone(),
+            bridge_rows: std::cell::OnceCell::new(),
+            lua_loaders: Arc::clone(&self.lua_loaders),
+            hides_mocks: true,
+            twin: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// `nodes` without the nodes of manual mocks, when this context hides
+    /// them.
+    fn without_mocks<N: Borrow<Node>>(&self, mut nodes: Vec<N>) -> Vec<N> {
+        if self.hides_mocks {
+            nodes.retain(|node| !is_manual_mock_path(&node.borrow().file_path));
+        }
+        nodes
     }
 
     /// Resolve Lua `require`s and loader calls under the addressed
@@ -219,6 +257,7 @@ impl<'a> StoreResolutionContext<'a> {
     /// looked in first, and a literal is read as a file path as written too.
     #[must_use]
     pub fn with_lua_loaders(mut self, lua_loaders: Arc<codegraph_extract::LuaLoaders>) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.lua_loaders = lua_loaders;
         self
     }
@@ -227,6 +266,7 @@ impl<'a> StoreResolutionContext<'a> {
     /// (`indexing.max_file_size`) instead of the default one.
     #[must_use]
     pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.max_file_size = max_file_size;
         self
     }
@@ -240,6 +280,7 @@ impl<'a> StoreResolutionContext<'a> {
         mut self,
         stale: Option<Arc<std::collections::HashSet<String>>>,
     ) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.recorded_heads_stale = stale;
         self
     }
@@ -254,6 +295,7 @@ impl<'a> StoreResolutionContext<'a> {
         mut self,
         stale: Option<Arc<std::collections::HashSet<String>>>,
     ) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.recorded_bridge_stale = stale;
         self
     }
@@ -310,6 +352,10 @@ impl<'a> StoreResolutionContext<'a> {
         c.objc_tables = None;
         c.go_tables = None;
         c.solidity_tables = None;
+        drop(c);
+        if let Some(Some(twin)) = self.twin.get() {
+            twin.clear_caches();
+        }
     }
 
     fn cached_all_files(&self) -> Arc<Vec<String>> {
@@ -392,7 +438,7 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         if let Some(cached) = c.name_cache.get(name) {
             return cached;
         }
-        let mut result = self.store.nodes_by_name(name).unwrap_or_default();
+        let mut result = self.without_mocks(self.store.nodes_by_name(name).unwrap_or_default());
         order_candidates(&mut result);
         let result: Vec<Arc<Node>> = result.into_iter().map(Arc::new).collect();
         c.name_cache.set(name.to_string(), result.clone());
@@ -411,10 +457,11 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         if let Some(cached) = c.qualified_name_cache.get(qualified_name) {
             return cached;
         }
-        let mut result = self
-            .store
-            .nodes_by_qualified_name(qualified_name)
-            .unwrap_or_default();
+        let mut result = self.without_mocks(
+            self.store
+                .nodes_by_qualified_name(qualified_name)
+                .unwrap_or_default(),
+        );
         order_candidates(&mut result);
         let result: Vec<Arc<Node>> = result.into_iter().map(Arc::new).collect();
         c.qualified_name_cache
@@ -423,13 +470,11 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn get_nodes_by_kind(&self, kind: NodeKind) -> Vec<Node> {
-        self.store.nodes_by_kind(kind).unwrap_or_default()
+        self.without_mocks(self.store.nodes_by_kind(kind).unwrap_or_default())
     }
 
     fn get_nodes_by_kind_shared(&self, kind: NodeKind) -> Vec<Arc<Node>> {
-        self.store
-            .nodes_by_kind(kind)
-            .unwrap_or_default()
+        self.without_mocks(self.store.nodes_by_kind(kind).unwrap_or_default())
             .into_iter()
             .map(Arc::new)
             .collect()
@@ -440,12 +485,14 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         kind: NodeKind,
         languages: &[Language],
     ) -> Vec<Arc<Node>> {
-        self.store
-            .nodes_of_kinds_in_languages(&[kind], languages)
-            .unwrap_or_default()
-            .into_iter()
-            .map(Arc::new)
-            .collect()
+        self.without_mocks(
+            self.store
+                .nodes_of_kinds_in_languages(&[kind], languages)
+                .unwrap_or_default(),
+        )
+        .into_iter()
+        .map(Arc::new)
+        .collect()
     }
 
     fn get_methods_named_shared(
@@ -460,8 +507,7 @@ impl ResolutionContext for StoreResolutionContext<'_> {
                 self.store.methods_by_first_keyword(language, names)
             }
         };
-        found
-            .unwrap_or_default()
+        self.without_mocks(found.unwrap_or_default())
             .into_iter()
             .map(Arc::new)
             .collect()
@@ -672,10 +718,11 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         if let Some(cached) = c.lower_name_cache.get(lower_name) {
             return cached;
         }
-        let mut result = self
-            .store
-            .nodes_by_lower_name(lower_name)
-            .unwrap_or_default();
+        let mut result = self.without_mocks(
+            self.store
+                .nodes_by_lower_name(lower_name)
+                .unwrap_or_default(),
+        );
         order_candidates(&mut result);
         let result: Vec<Arc<Node>> = result.into_iter().map(Arc::new).collect();
         c.lower_name_cache
@@ -1150,7 +1197,34 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn has_callable_named(&self, qualified: &str) -> bool {
+        if self.hides_mocks {
+            // The twin answers from its own lookup, which leaves the mocks
+            // out; the store's query reads every node.
+            return self
+                .get_nodes_by_qualified_name_shared(qualified)
+                .iter()
+                .any(|node| matches!(node.kind, NodeKind::Function | NodeKind::Method));
+        }
         self.store.has_callable_named(qualified).unwrap_or(true)
+    }
+
+    fn mockless_view(&self, from_file: &str) -> Option<&dyn ResolutionContext> {
+        if self.hides_mocks {
+            return None;
+        }
+        let twin = self
+            .twin
+            .get_or_init(|| {
+                self.get_all_files_shared()
+                    .iter()
+                    .any(|file| is_manual_mock_path(file))
+                    .then(|| Box::new(self.mockless_twin()))
+            })
+            .as_deref()?;
+        if is_test_path(from_file) {
+            return None;
+        }
+        Some(twin)
     }
 
     fn method_files(&self, name: &str) -> Option<Arc<std::collections::HashSet<String>>> {
@@ -2440,6 +2514,211 @@ mod tests {
             ["swift:run"]
         );
         drop(ctx);
+        drop(store);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Upstream #2790: the mockless twin of the store context and of the
+    /// snapshot answers every lookup by name, lower name, qualified name and
+    /// kind as the whole graph does without the manual mocks' nodes, in the
+    /// whole graph's order; code that is a test, the twin itself, and a
+    /// project without mocks resolve on the whole graph.
+    #[test]
+    fn the_mockless_twins_answer_as_the_graph_without_its_mocks() {
+        use crate::snapshot_context::SnapshotResolutionContext;
+        use crate::types::MethodKey;
+        let root = temp_root("mockless");
+        let mut store = open_store(&root);
+        let method = |id: &str, file: &str, line: i64| Node {
+            qualified_name: "Client::send".to_string(),
+            ..node(id, "send", NodeKind::Method, file, line, 0)
+        };
+        let nodes = vec![
+            node("r1", "fetchUser", NodeKind::Function, "src/api.ts", 1, 0),
+            node("r2", "Widget", NodeKind::Class, "src/widget.ts", 1, 0),
+            method("r3", "src/client.ts", 2),
+            node(
+                "m1",
+                "fetchUser",
+                NodeKind::Function,
+                "src/__mocks__/api.ts",
+                1,
+                0,
+            ),
+            node(
+                "m2",
+                "onlyMock",
+                NodeKind::Function,
+                "src/__mocks__/api.ts",
+                2,
+                0,
+            ),
+            node(
+                "m3",
+                "widget",
+                NodeKind::Function,
+                "src/__MOCKS__/widget.ts",
+                1,
+                0,
+            ),
+            method("m4", "src/__mocks__/client.ts", 2),
+            node(
+                "t1",
+                "fetchUser",
+                NodeKind::Function,
+                "src/api.test.ts",
+                1,
+                0,
+            ),
+        ];
+        for file in [
+            "src/api.ts",
+            "src/widget.ts",
+            "src/client.ts",
+            "src/__mocks__/api.ts",
+            "src/__MOCKS__/widget.ts",
+            "src/__mocks__/client.ts",
+            "src/api.test.ts",
+        ] {
+            store.upsert_file(&file_record(file, 1)).unwrap();
+        }
+        store.upsert_nodes(&nodes).unwrap();
+        let ids = |found: Vec<Arc<Node>>| -> Vec<String> {
+            found.iter().map(|node| node.id.clone()).collect()
+        };
+        let real = |found: Vec<Arc<Node>>| -> Vec<String> {
+            found
+                .iter()
+                .filter(|node| !node.file_path.to_lowercase().contains("__mocks__/"))
+                .map(|node| node.id.clone())
+                .collect()
+        };
+        let names = [
+            "fetchUser",
+            "onlyMock",
+            "widget",
+            "Widget",
+            "send",
+            "absent",
+        ];
+        let qualified = ["fetchUser", "onlyMock", "widget", "Client::send", "absent"];
+        let check = |label: &str, base: &dyn ResolutionContext| {
+            assert!(base.mockless_view("src/page.test.ts").is_none(), "{label}");
+            assert!(
+                base.mockless_view("src/__mocks__/api.ts").is_none(),
+                "{label}"
+            );
+            let view = base.mockless_view("src/page.ts").expect("a twin");
+            assert!(view.mockless_view("src/page.ts").is_none(), "{label}");
+            for name in names {
+                assert_eq!(
+                    ids(view.get_nodes_by_name_shared(name)),
+                    real(base.get_nodes_by_name_shared(name)),
+                    "{label} by name {name}"
+                );
+                let lower = name.to_lowercase();
+                assert_eq!(
+                    ids(view.get_nodes_by_lower_name_shared(&lower)),
+                    real(base.get_nodes_by_lower_name_shared(&lower)),
+                    "{label} by lower name {lower}"
+                );
+                assert_eq!(
+                    view.get_nodes_by_name(name)
+                        .into_iter()
+                        .map(|node| node.id)
+                        .collect::<Vec<_>>(),
+                    real(base.get_nodes_by_name_shared(name)),
+                    "{label} owned by name {name}"
+                );
+            }
+            for name in qualified {
+                assert_eq!(
+                    ids(view.get_nodes_by_qualified_name_shared(name)),
+                    real(base.get_nodes_by_qualified_name_shared(name)),
+                    "{label} by qualified name {name}"
+                );
+                let callable = base
+                    .get_nodes_by_qualified_name_shared(name)
+                    .iter()
+                    .any(|node| {
+                        !node.file_path.to_lowercase().contains("__mocks__/")
+                            && matches!(node.kind, NodeKind::Function | NodeKind::Method)
+                    });
+                assert_eq!(
+                    view.has_callable_named(name),
+                    callable,
+                    "{label} callable {name}"
+                );
+            }
+            assert!(base.has_callable_named("onlyMock"), "{label}");
+            assert!(!view.has_callable_named("onlyMock"), "{label}");
+            for kind in [NodeKind::Function, NodeKind::Method, NodeKind::Class] {
+                assert_eq!(
+                    ids(view.get_nodes_by_kind_shared(kind)),
+                    real(base.get_nodes_by_kind_shared(kind)),
+                    "{label} by kind {kind:?}"
+                );
+                assert_eq!(
+                    view.get_nodes_by_kind(kind)
+                        .into_iter()
+                        .map(|node| node.id)
+                        .collect::<Vec<_>>(),
+                    real(base.get_nodes_by_kind_shared(kind)),
+                    "{label} owned by kind {kind:?}"
+                );
+                assert_eq!(
+                    ids(view.get_nodes_by_kind_in_languages_shared(kind, &[Language::TypeScript])),
+                    real(base.get_nodes_by_kind_in_languages_shared(kind, &[Language::TypeScript])),
+                    "{label} by kind in languages {kind:?}"
+                );
+            }
+            let send = ["send".to_string()];
+            let mut methods =
+                ids(view.get_methods_named_shared(Language::TypeScript, MethodKey::Name, &send));
+            methods.sort();
+            assert_eq!(methods, ["r3"], "{label} methods named send");
+            // What the twin does not filter: a file's nodes and a node by id.
+            assert_eq!(
+                ids(view.get_nodes_in_file_shared("src/__mocks__/api.ts")),
+                ids(base.get_nodes_in_file_shared("src/__mocks__/api.ts")),
+                "{label}"
+            );
+            assert!(view.get_node_by_id("m2").is_some(), "{label}");
+        };
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        check("store", &ctx);
+        let snapshot =
+            SnapshotResolutionContext::from_store(&store, root.to_str().unwrap()).unwrap();
+        check("snapshot", &snapshot);
+        let chunk = snapshot.with_edge_adjacency(Arc::new(HashMap::new()));
+        check("snapshot chunk", &chunk);
+        drop(ctx);
+        drop(snapshot);
+        drop(chunk);
+        drop(store);
+        std::fs::remove_dir_all(&root).ok();
+
+        // A project without a manual mock resolves on the whole graph.
+        let root = temp_root("no-mocks");
+        let mut store = open_store(&root);
+        store.upsert_file(&file_record("src/api.ts", 1)).unwrap();
+        store
+            .upsert_nodes(&[node(
+                "r1",
+                "fetchUser",
+                NodeKind::Function,
+                "src/api.ts",
+                1,
+                0,
+            )])
+            .unwrap();
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        assert!(ctx.mockless_view("src/page.ts").is_none());
+        let snapshot =
+            SnapshotResolutionContext::from_store(&store, root.to_str().unwrap()).unwrap();
+        assert!(snapshot.mockless_view("src/page.ts").is_none());
+        drop(ctx);
+        drop(snapshot);
         drop(store);
         std::fs::remove_dir_all(&root).ok();
     }

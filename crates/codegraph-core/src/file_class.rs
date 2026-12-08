@@ -132,6 +132,22 @@ pub fn is_test_suite_path(path: &str) -> bool {
         || directories(path).any(is_unit_test_directory)
 }
 
+/// Whether `path` is a Jest or Vitest manual mock: a file under a
+/// `__mocks__/` directory, in any case (upstream #2790 `isManualMockPath`).
+/// A mock stands in for a module only while a test runs.
+pub fn is_manual_mock_path(path: &str) -> bool {
+    directories(path).any(|dir| dir.eq_ignore_ascii_case("__mocks__"))
+}
+
+/// Whether a declaration in `candidate` is a manual mock that a reference
+/// from `from`, which is no test, cannot mean (upstream #2790
+/// `isManualMockHiddenFrom`): production code means what it would mean were
+/// the mocks not indexed. Test code, a mock included ([`is_test_path`] reads
+/// a `__mocks__/` file as test support), still reaches a mock.
+pub fn is_manual_mock_hidden_from(candidate: &str, from: &str) -> bool {
+    is_manual_mock_path(candidate) && !is_test_path(from)
+}
+
 /// A unit-test tree by its name, in any case (upstream #2484): LLVM's and
 /// Breakpad's `unittests/`, or glog's `dcheck_unittest/` and a
 /// `net-unittests/`, whose name before the `_` or `-` is made of letters,
@@ -449,6 +465,43 @@ mod tests {
             assert!(!is_test_path(file), "{file}");
             assert!(!is_test_suite_path(file), "{file}");
             assert!(!is_test_file(file), "{file}");
+        }
+    }
+
+    /// Upstream #2790: a manual mock is a file under a `__mocks__/`
+    /// directory in any case, and only code that is no test is kept from it.
+    #[test]
+    fn manual_mocks_are_files_under_a_mocks_directory() {
+        for mock in [
+            "__mocks__/fs.ts",
+            "src/__mocks__/api.ts",
+            "packages/api/__mocks__/acme-shared.tsx",
+            "src/components/__mocks__/Badge.vue",
+            "src/__MOCKS__/api.ts",
+            "src/__mocks__/nested/deep.ts",
+        ] {
+            assert!(is_manual_mock_path(mock), "{mock}");
+            assert!(is_manual_mock_hidden_from(mock, "src/page.ts"), "{mock}");
+            assert!(
+                !is_manual_mock_hidden_from(mock, "src/page.test.ts"),
+                "{mock}"
+            );
+            assert!(!is_manual_mock_hidden_from(mock, mock), "{mock}");
+        }
+        for not_a_mock in [
+            "src/__mocks__.ts",
+            "src/mocks/api.ts",
+            "src/mock/api.ts",
+            "src/__mock__/api.ts",
+            "src/x__mocks__/api.ts",
+            "src/__mocks__x/api.ts",
+            "src/api.ts",
+        ] {
+            assert!(!is_manual_mock_path(not_a_mock), "{not_a_mock}");
+            assert!(
+                !is_manual_mock_hidden_from(not_a_mock, "src/page.ts"),
+                "{not_a_mock}"
+            );
         }
     }
 

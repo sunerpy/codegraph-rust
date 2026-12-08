@@ -2271,6 +2271,13 @@ impl ReferenceResolver {
         reference: &RefView,
         context: &dyn ResolutionContext,
     ) -> (Option<ResolvedRef>, Option<DeferredIntent>) {
+        // Code that is no test resolves as if the project's manual mocks
+        // were not indexed (upstream #2790 `resolveOne`): every strategy
+        // below reads the graph through the view. A view answers `None`
+        // itself, so this recurses once at most.
+        if let Some(view) = context.mockless_view(&reference.file_path) {
+            return self.resolve_one_pure(reference, view);
+        }
         // A PHP function called from the global namespace (`\helper()`) is
         // `helper` (upstream #2103's form). KEEP-RUST: the extractor keeps
         // the `\` in the name, upstream's records the name without it.
