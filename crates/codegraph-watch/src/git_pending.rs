@@ -49,15 +49,17 @@
 //!   source or not (W4-LIQ-01);
 //! - a folder's `.git` pointer came or went, making it a linked worktree the
 //!   scan leaves out or one no more: a folder on the way to an indexed file
-//!   is now one, or one the record's scan left out is still there and is no
-//!   longer one. Git never lists a path named `.git`, so the folder's
-//!   unchanged files have no candidate.
+//!   is now one, one the record's scan left out is still there and is no
+//!   longer one, or a `.git` below the root is among the candidates. Git
+//!   never lists a path named `.git`, so the folder's unchanged files have no
+//!   candidate; an incremental sync handed the `.git` keeps or drops them but
+//!   records no folder, so its path stays in the record until a full sync.
 //!
-//! One change gets past it. A file that became unreadable with its size and
-//! modification time unchanged is a candidate only when git lists its mode
-//! change, which git misses under `core.trustctime=false` and can miss within
-//! the second of the change time it recorded for the file. The next sync
-//! still records it.
+//! One change is known to get past it. A file that became unreadable with
+//! its size and modification time unchanged is a candidate only when git
+//! lists its mode change, which git misses under `core.trustctime=false` and
+//! can miss within the second of the change time it recorded for the file.
+//! The next sync still records it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -596,6 +598,16 @@ fn moves_godot_addons(options: &ExtractOptions, candidates: &BTreeSet<String>) -
             .any(|path| path.rsplit('/').next() == Some(codegraph_core::config::GODOT_PROJECT_FILE))
 }
 
+/// Whether a candidate is a `.git` below the root. Git never lists one, so
+/// it comes from the record: an incremental sync was handed it, and may have
+/// moved the files of the folder holding it out of or into scope, while only
+/// a full sync records the folder the scan leaves out as a linked worktree.
+/// The pointer's later change then has no other candidate. The record keeps
+/// the path until the next full sync, which records the folder.
+fn moves_a_nested_worktree_pointer(candidates: &BTreeSet<String>) -> bool {
+    candidates.iter().any(|path| path.ends_with("/.git"))
+}
+
 /// What one entry under the project is, read without following a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry {
@@ -985,6 +997,7 @@ pub(crate) fn git_fast_pending(
         .any(|path| codegraph_extract::embedded::shopify::is_shopify_theme_marker(path))
         || crate::shopify_themes::a_recorded_theme_lost_its_marker(store, root)?
         || moves_godot_addons(options, &candidates)
+        || moves_a_nested_worktree_pointer(&candidates)
         || a_worktree_pointer_moved(root, store, &record.worktrees)?
     {
         return Ok(None);
