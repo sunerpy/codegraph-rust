@@ -348,6 +348,31 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-09 — the temp-file mode of `a565f215` PORTED: a saved trail is readable by its owner only
+
+The 2026-12-04 entry below ported `a565f215`'s trail format and temp name and
+left one difference: upstream creates the trail's temp file with mode `0600`,
+and the Rust viewer gave it the default permissions. This change ports the
+mode; the 2026-12-04 entry stays as recorded. It is on the branch and
+unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `a565f215` trail temp file mode | **PORT** | `writeStoredTrail` (`src/ui-server/api/trail-store.ts` @ `461a5d87`) writes the temp file with `{ flag: 'wx', mode: 0o600 }`, then `renameSync` | `create_temp_file` (`crates/codegraph-ui/src/api/trails.rs`) sets `OpenOptionsExt::mode(0o600)` on Unix; Windows unchanged | a new trail and one a save replaces are `0600` on Unix; the index files beside them keep the default permissions; no graph or schema change ([`ui.md`](../ui.md#what-it-reads-and-what-it-writes)) | `crates/codegraph-ui/tests/trails.rs` (Unix `a_saved_trail_is_readable_by_its_owner_only`) |
+
+The same branch changes four viewer behaviours that no upstream commit
+changes, so the viewer now differs from upstream there
+([`ui.md`](../ui.md#differences-from-upstream)). `/api/source` answers a file
+the index names but cannot read with `showing: "none"` and a reason, where
+upstream answers `internal`. A path whose real location cannot be resolved for
+a reason other than its absence is refused saying its place could not be
+checked, where upstream's `validatePathWithinRoot` calls it outside the
+project; both refuse it. Saves and deletes in one viewer take a lock, so saves
+that arrive together and choose the same new id no longer keep only the last;
+upstream's save takes none. The trail bar's toast follows the save answer's
+`replaced`, which matters only for the Rust rule that a save replaces a trail
+of its name past the 200 the list reads.
+
 ### 2026-12-08 — `760e31f2` (#2939) PORTED: both installers read the latest release from the releases/latest redirect before the API
 
 The v1.6.4 audit recorded `760e31f2` (row 80) as `PARTIAL`, in
