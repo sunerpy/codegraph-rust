@@ -2010,7 +2010,6 @@ impl WalHolder {
     }
 
     /// A holder that only closes (`q`).
-    #[cfg(unix)]
     fn spawn_exclusive_mode_reader(project: &Path) -> Self {
         Self::spawn_as(project, "hold-exclusive-mode-reader")
     }
@@ -2194,9 +2193,7 @@ fn stale_sidecar_recovery_leaves_a_database_another_process_has_open() {
 /// daemon makes for a refused read stops waiting for that lock when its
 /// deadline ends, [`codegraph_store::STALE_SIDECAR_RECOVERY_WAIT`] after it
 /// starts: it reports that it declined and touches nothing, well before
-/// SQLite's ordinary five-second wait would have ended. Unix only until the
-/// lock behaviour of the exclusive locking mode is checked on Windows.
-#[cfg(unix)]
+/// SQLite's ordinary five-second wait would have ended.
 #[test]
 fn a_refused_reads_recovery_stops_waiting_for_an_exclusive_mode_connection_at_its_deadline() {
     let project = TempProject::new("recovery-exclusive-mode");
