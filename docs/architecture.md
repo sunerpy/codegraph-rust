@@ -1702,12 +1702,15 @@ again, and so does one whose wait for the lease ran out: when another read's
 attempt has folded them meanwhile, it opens nothing. Each refused read makes
 one attempt at most; when it folded the log, or found the sidecars gone, the
 project is opened again and the unchanged read gate decides once more,
-otherwise the read gets the first refusal, word for word. A fold is logged at
-`info` in `.codegraph/daemon.log`. Only the daemon's own sessions fold, and only
-for the daemon's project: a read of another project through an explicit
-`projectPath`, direct sessions, the HTTP server, CLI read commands and `status`
-stay read-only and keep refusing until the daemon answers one of its reads or a
-sync runs.
+otherwise the read gets the first refusal, word for word. No refused read waits
+longer than its 500 ms bound, even for another read's fold: when a fold takes
+longer than that, as one can on a large index, the reads refused while it runs
+still get the sidecar refusal, and the reads after it has finished are answered
+as usual. A fold is logged at `info` in `.codegraph/daemon.log`. Only the
+daemon's own sessions fold, and only for the daemon's project: a read of another
+project through an explicit `projectPath`, direct sessions, the HTTP server, CLI
+read commands and `status` stay read-only and keep refusing until the daemon
+answers one of its reads or a sync runs.
 
 Streamable HTTP is different: a server is keyed by bind address and can be pinned
 to one project or globally accept explicit per-call projects. Detached HTTP and
