@@ -844,6 +844,21 @@ failures do not end a session. A host that reads slowly only holds replies
 back, and one that stops reading while the session is idle is noticed at the
 next reply.
 
+A session proxied to the shared daemon also ends when its connection to the
+daemon closes while the host still talks to it: the daemon drained because
+another install replaced it or it gave up the writer slot, its sweep closed the
+session, or the daemon exited. The session answers each request it forwarded
+that the daemon had not answered with the JSON-RPC error `-32603`
+`The connection to the CodeGraph daemon closed before this request was answered; the session ends. Restart the MCP server to attach again.`,
+writes
+`[CodeGraph MCP] The connection to this project's CodeGraph daemon closed while this session was attached to it; the session ends with status 1. Restart the MCP server to attach again.`
+to stderr, and exits with status 1. A notification gets no answer. The next
+session for the project attaches to its daemon or starts one. Only a session
+that fails to attach, before it reads the host's first message, serves the host
+in its own process instead. A cold-start session, which serves in its own
+process from the start, keeps serving and starts or re-attaches a daemon (see
+[Daemon & live watch](#daemon--live-watch)).
+
 A session launched at a root no index may be built in (see above) holds no
 writer slot. Until it adopts a project, the first reply it cannot write ends it
 with status 1. Once it serves an adopted project in this process, or answers a
@@ -974,8 +989,9 @@ cold-start session, which serves in its own process, reports its own pid, and
 the max-idle backstop leaves the daemon running while that session is alive.
 Otherwise the daemon may exit 30 minutes after the last session connected or
 disconnected (`CODEGRAPH_DAEMON_MAX_IDLE_MS`) while a session is still
-attached, and that session then gets no answer to its next request and answers
-each later one with the JSON-RPC error `-32602` until its host restarts it.
+attached, and that session then ends as
+[When a stdio session ends](#when-a-stdio-session-ends) describes: it answers a
+request in hand with an error and exits with status 1.
 
 To disable the daemon entirely and run the MCP server in the foreground, set
 `CODEGRAPH_NO_DAEMON=1`. Run only one such writer per indexed project; additional
