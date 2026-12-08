@@ -472,11 +472,20 @@ export function draw(widget: IWidget): void {
 }
 
 /// Upstream `ts-interface-extends.test.ts`, "a call through an interface
-/// reaches the method its supertype declares": through `extends IDisposable`, the
-/// `IDisposable` the file imports, not another app's; a type from outside
-/// the project reaches none of a project namesake's supertypes; and the
+/// reaches the method its supertype declares": a type from outside the
+/// project reaches none of a project namesake's supertypes; and the
 /// supertypes are searched each and then its own supertypes, in the order
-/// they are written.
+/// they are written. KEEP-RUST: upstream's "the supertype the interface
+/// extends, not a same-named one elsewhere", `receiver.dispose()` on the
+/// value awaited from `startReceiver` (`Promise<ILocalReceiver>`,
+/// `ILocalReceiver extends IDisposable`), reaches the imported
+/// `IDisposable::dispose` there; here an awaited value takes only a method
+/// its type declares and walks no supertype, because the awaited
+/// function's module names that type and a sync of the call's file does
+/// not read it again, so the call links `startReceiver` alone. The
+/// imported `IDisposable` over another app's is pinned through a typed
+/// parameter by
+/// `a_call_through_an_interface_takes_the_imported_supertype_in_either_folder_order`.
 #[test]
 fn a_call_through_an_interface_reaches_the_method_its_supertype_declares() {
     let project = interface_calls_project();
@@ -485,10 +494,7 @@ fn a_call_through_an_interface_reaches_the_method_its_supertype_declares() {
 
     assert_eq!(
         callees(graph, "src/otel/run.ts", "run"),
-        [
-            "src/base/lifecycle.ts:IDisposable::dispose",
-            "src/otel/receiver.ts:startReceiver"
-        ],
+        ["src/otel/receiver.ts:startReceiver"],
         "{report}"
     );
     assert_eq!(
@@ -994,8 +1000,9 @@ fn a_javascript_value_imported_through_a_cycle_walks_no_base() {
 /// `Promise<Widget>` names the `Widget` its own module imports, `./a`'s,
 /// which extends `Zeta`, and the call's file names no type. The call keeps
 /// `make` alone. A method the awaited class declares itself is still
-/// reached, and a TypeScript call of the walking shape still climbs to
-/// `Zeta::render`.
+/// reached, and a TypeScript call of the walking shape walks no base
+/// either (KEEP-RUST, as `a_typescript_awaited_value_walks_no_base`:
+/// colby climbs to `Zeta::render`).
 #[test]
 fn a_javascript_awaited_value_walks_no_base() {
     const FACTORY: &str = "import { Widget } from './a';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n";
@@ -1060,7 +1067,7 @@ fn a_javascript_awaited_value_walks_no_base() {
         [
             vec!["src/factory.ts:make"],
             vec!["src/a.js:Widget::render", "src/factory.ts:make"],
-            vec!["src/factory.ts:make", "src/zeta.ts:Zeta::render"],
+            vec!["src/factory.ts:make"],
         ],
         "{}\n{}\n{}",
         walking.graph().report(),

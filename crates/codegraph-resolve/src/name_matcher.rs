@@ -3748,34 +3748,39 @@ fn method_on_type(
     if matches.is_empty() {
         // Conformance fallback via supertypes (name-matcher.ts:289-305).
         if supertypes == Supertypes::Walk && depth < 4 {
-            // A TS/JS type whose declaration is known (the file `preferred_fqn`
-            // names, or else the call's own) takes the member its own
-            // supertypes declare before any type of the same name elsewhere
-            // is asked; the walk by name then follows classes' supertypes
-            // only (upstream #2726).
+            // A TS/JS type the call's own file declares takes the member its
+            // own supertypes declare before any type of the same name
+            // elsewhere is asked; the walk by name then follows classes'
+            // supertypes only (upstream #2726).
             let es = is_js_family(reference.language);
-            let declared_in = preferred_fqn.unwrap_or(&reference.file_path);
-            // A JavaScript or JSX walk climbs edges only, and only for a type
-            // the call's own file writes (a typed local, a field, a `new`
+            // KEEP-RUST: a TS/JS walk (JavaScript, TypeScript, their JSX
+            // forms and the components' scripts) is only for a type the
+            // call's own file writes (a typed local, a field, a `new`
             // expression). A value imported from another module walks
             // nothing, whichever file its module's import of the class leads
             // to, the call's own included through a cycle: a sync that edits
             // only that module or what its import reaches would leave the
-            // call as it was. For a JavaScript call only such a value sets
+            // call as it was. For these languages only such a value sets
             // `preferred_fqn` (to the file that module says declares the
-            // class; a call chain's import specifier needs a return type,
-            // which JavaScript never records). An awaited value walks
-            // nothing either ([`Supertypes::Skip`]).
-            let js_walk = depth == 0
-                && matches!(reference.language, Language::JavaScript | Language::Jsx)
-                && context.reads_supertype_nodes();
-            if js_walk && preferred_fqn.is_some() {
+            // class; no call chain of theirs passes one). An awaited value
+            // walks nothing either ([`Supertypes::Skip`]). Colby walks both.
+            // A context that reads no edges walks by name as before.
+            let edge_walk = depth == 0 && context.reads_supertype_nodes();
+            if edge_walk && es && preferred_fqn.is_some() {
                 return None;
             }
+            // A JavaScript or JSX walk climbs edges only.
+            let js_walk =
+                edge_walk && matches!(reference.language, Language::JavaScript | Language::Jsx);
             if depth == 0
                 && es
-                && let Some(inherited) =
-                    es_inherited_method(type_name, method_name, declared_in, reference, context)
+                && let Some(inherited) = es_inherited_method(
+                    type_name,
+                    method_name,
+                    &reference.file_path,
+                    reference,
+                    context,
+                )
             {
                 return Some(ResolvedRef::new(
                     reference.clone(),
@@ -6658,20 +6663,19 @@ pub fn match_method_call(
                 } => {
                     // Resolve on the awaited type from its own file, and accept
                     // only a method that file's type declares (upstream v1.6.1).
-                    // A JavaScript or JSX call takes only a method the type
+                    // KEEP-RUST: a TS/JS call takes only a method the type
                     // declares itself: the awaited function's module names the
                     // type (its return annotation and imports), and a sync of
                     // the call's file reads neither again, so no walk climbs
-                    // from it (a JavaScript walk starts only at a type the
-                    // call's own file writes).
+                    // from it (a TS/JS walk starts only at a type the call's
+                    // own file writes).
                     let mut at_type = reference.clone();
                     at_type.file_path = file_path.clone();
-                    let supertypes =
-                        if matches!(reference.language, Language::JavaScript | Language::Jsx) {
-                            Supertypes::Skip
-                        } else {
-                            Supertypes::Walk
-                        };
+                    let supertypes = if is_js_family(reference.language) {
+                        Supertypes::Skip
+                    } else {
+                        Supertypes::Walk
+                    };
                     let typed = method_on_type(
                         &type_name,
                         &method_name,
