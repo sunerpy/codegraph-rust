@@ -1100,7 +1100,7 @@ to match.
   module's `-type config()` (`name_matcher.rs`).
 - **A JavaScript walk by a type's name (#2726).** A JavaScript or JSX
   typed call whose type lacks the method climbs only edges, and only for a
-  type the call's own file names: a typed local, a field or a `new`
+  type the call's own file writes: a typed local, a field or a `new`
   expression. When that file declares a class or interface of the name, the
   walk is that declaration's own (`esInheritedMethod`) and nothing else.
   Otherwise it starts from the one class the file can see. A file that
@@ -1114,12 +1114,19 @@ to match.
   the name in the call's language, and none among several. From there it
   climbs each class's own `extends` edge, and a class whose `extends`
   resolves to nothing ends the walk. A value imported from another module
-  (`w.render()` on the `new Widget()` of `./m`) climbs no edge, and when its
+  (`w.render()` on the `new Widget()` of `./m`) climbs no edge, even when
+  that module imports the class back from the call's own file, and when its
   class lacks the method the call keeps its import edge, where colby walks
   the class that module names: which class that is depends on the value's
   module, which the call does not point to, so an incremental sync that
-  edits only that module (a function `Widget` added, a barrel appearing that
-  answers its import of `Widget`) cannot be kept equal to a fresh index.
+  edits only that module or what its import reaches (a function `Widget`
+  added, a barrel appearing that answers its import of `Widget`, the call
+  file's own `Widget` among them) cannot be kept equal to a fresh index. A
+  value awaited from a function (`const w = await make()`, `make` imported
+  from a TypeScript module by its `.ts` name) climbs none either and takes
+  only a method its class declares, where colby walks from the class
+  `make`'s return annotation names: that annotation and its module's
+  imports are no part of the call's file either.
   colby falls back to `esClassSupertypes`, which unions the supertypes of
   every class of the name at every level: a value of an imported `Widget`
   reached another module's `Widget` base, the first by name, a `Widget`
