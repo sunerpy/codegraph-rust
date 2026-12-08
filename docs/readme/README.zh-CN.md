@@ -49,7 +49,7 @@ CodeGraph 把源码树转换成本地知识图谱：符号成为节点，调用�
 
 ### 带校验的 Release 安装器
 
-安装器会选择当前平台归档，要求它出现在 `SHA256SUMS` 中，校验 checksum 后才安装。
+安装器会选择当前平台归档，要求它出现在 `SHA256SUMS` 中，校验 checksum 后才安装。未设置 `CODEGRAPH_VERSION` 时安装最新 Release，版本从 `github.com/sunerpy/codegraph-rust/releases/latest` 的跳转读取；有频率限制的 GitHub API 只作后备，两者都取不到时会提示设置 `CODEGRAPH_VERSION`。
 
 ```sh
 # Linux / macOS
