@@ -404,12 +404,18 @@ fn temp_name(target: &Path) -> PathBuf {
 /// A new temp file under the first name from `names` that nothing holds,
 /// created exclusively, so the create neither follows a link nor reuses a
 /// file. A name already taken is left as it is and the next one is tried, up
-/// to [`TEMP_NAME_RETRIES`] times; any other failure is the answer.
+/// to [`TEMP_NAME_RETRIES`] times; any other failure is the answer. On Unix
+/// it is created with mode `0600`, as upstream (`a565f215`) creates it: a
+/// trail names its author, and the rename keeps the mode.
 fn create_temp_file(mut names: impl FnMut() -> PathBuf) -> std::io::Result<(PathBuf, File)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut retries = 0;
     loop {
         let temp = names();
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        match options.open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(err)
                 if err.kind() == std::io::ErrorKind::AlreadyExists
