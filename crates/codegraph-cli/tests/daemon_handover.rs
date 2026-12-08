@@ -12,6 +12,11 @@
 //!
 //! In the last two cases the session serves reads without auto-sync and says
 //! so on stderr. In every case exactly one daemon holds the writer slot.
+//!
+//! One more test stands up a daemon that announces this build's own version,
+//! so the session attaches to it through the proxy, and checks that the
+//! session still answers after a quiet spell longer than the proxy's
+//! supervision checks.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -505,4 +510,35 @@ fn a_daemon_exits_once_its_copied_install_is_replaced() {
         None,
         "the exiting daemon removed its own pid record"
     );
+}
+
+/// A session that attaches to a running daemon of this build serves through
+/// the proxy, whose watchdog checks every 500 ms that the session's host is
+/// still there. A request sent after several of those checks is answered, and
+/// the session stays attached.
+#[test]
+fn a_session_attached_to_a_running_daemon_answers_after_a_quiet_spell() {
+    let dir = TestDir::new("quiet");
+    let project = indexed_project(&dir);
+    let mut daemon = StandInDaemon::start(&project, dir.path(), env!("CARGO_PKG_VERSION"), false);
+
+    let mut session = Session::start(&project, dir.path());
+    // Four of the proxy's supervision checks pass with no request in flight.
+    std::thread::sleep(Duration::from_secs(2));
+    let text = session.search("handoverInitialSymbol");
+    assert!(
+        text.contains("handoverInitialSymbol") && text.contains("src/live.ts"),
+        "the attached session answered: {text}\nstderr:\n{}",
+        session.stderr()
+    );
+    assert!(
+        daemon.running(),
+        "the daemon the session attached to keeps running"
+    );
+    assert!(
+        !session.stderr().contains(READ_ONLY_NOTICE),
+        "a daemon of this build is attached to, not served around: {}",
+        session.stderr()
+    );
+    session.close();
 }

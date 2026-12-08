@@ -165,23 +165,27 @@ impl SessionRegistry {
 
     /// Return the ids of sessions whose host pid is KNOWN and NOT alive,
     /// per `is_alive`. Sessions with no announced pid are never returned (never
-    /// swept).
+    /// swept), and neither are sessions that announced host pid 0: 0 names no
+    /// host, the same rule as `supervision_lost_reason`. A proxy whose parent
+    /// pid reads 0 sends it (every Windows proxy, and a unix proxy started from
+    /// outside its pid namespace, as by `docker exec`); probed, it reads as dead.
     pub(crate) fn dead_session_ids(&self, is_alive: impl Fn(u32) -> bool) -> Vec<u64> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter_map(|(id, entry)| match entry.pid {
-                Some(pid) if !is_alive(pid) => Some(*id),
+                Some(pid) if pid != 0 && !is_alive(pid) => Some(*id),
                 _ => None,
             })
             .collect()
     }
 
     /// Whether ANY connected session's host pid is KNOWN and provably alive per
-    /// `is_alive`. A session with no announced pid is the sole class the sweep
-    /// cannot verify (a phantom client whose socket-close was never delivered),
-    /// so it never counts as provably alive. Backs the #1200 inactivity-backstop
+    /// `is_alive`. A session with no announced pid, or one that announced host
+    /// pid 0, is a class the sweep cannot verify (it could be a phantom client
+    /// whose socket-close was never delivered), so it never counts as provably
+    /// alive. Backs the #1200 inactivity-backstop
     /// gate: the daemon must keep running while at least one client is provably
     /// alive, no matter how long that client has been quiet.
     pub(crate) fn has_provably_alive_client(&self, is_alive: impl Fn(u32) -> bool) -> bool {
@@ -871,6 +875,25 @@ mod tests {
         assert!(registry.has_provably_alive_client(|pid| pid == 1234));
 
         drop((no_pid, dead, alive));
+    }
+
+    #[test]
+    fn a_host_pid_of_zero_is_never_swept() {
+        // A proxy whose parent pid reads 0 (every Windows proxy, and a unix
+        // proxy started from outside its pid namespace) announces `hostPid: 0`.
+        // 0 names no host, so the sweep must never take it for one that died.
+        let registry = SessionRegistry::default();
+        let session = registry.start_session();
+        let id = session.session_id();
+        registry.set_pid(id, 0);
+        assert_eq!(
+            registry.dead_session_ids(|_| false),
+            Vec::<u64>::new(),
+            "the sweep took host pid 0 for a host that exited"
+        );
+        // Nor does it prove a live client: the real probe finds no process 0.
+        assert!(!registry.has_provably_alive_client(crate::process::is_process_alive));
+        drop(session);
     }
 
     #[test]

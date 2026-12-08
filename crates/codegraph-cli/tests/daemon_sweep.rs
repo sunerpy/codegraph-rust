@@ -3,9 +3,10 @@
 //! A client that announces a host pid via the optional `{"hostPid":N}` hello is
 //! reaped by the daemon's periodic sweep once that pid dies — its session is
 //! force-closed (socket shutdown → reader EOF → `SessionGuard` drop →
-//! `active_count` decrements). A client that sends NO hello is never swept and
-//! keeps being served. With `CODEGRAPH_DAEMON_CLIENT_SWEEP_MS=200` the sweep
-//! fires fast; we poll pid liveness / daemon exit against a clear deadline.
+//! `active_count` decrements). A client that sends NO hello, or one that
+//! announces host pid 0 (which names no host), is never swept and keeps being
+//! served. With `CODEGRAPH_DAEMON_CLIENT_SWEEP_MS=200` the sweep fires fast; we
+//! poll pid liveness / daemon exit against a clear deadline.
 //!
 //! The daemon is detached + logs to its v2 `daemon.log`, so lifecycle is
 //! asserted via the daemon pid (idle-exit once no live clients remain) — exactly
@@ -101,7 +102,7 @@ fn indexed_project(label: &str) -> (TestDir, PathBuf) {
     (dir, project)
 }
 
-/// Same process-global-env hazard as `daemon_idle.rs`: both tests here spawn a
+/// Same process-global-env hazard as `daemon_idle.rs`: every test here spawns a
 /// daemon through the set → spawn → remove sequence below, and `Command`
 /// snapshots env INSIDE `spawn_detached_daemon`. A sibling's `remove_var`
 /// landing in that window hands the daemon no sweep/idle vars, so it falls back
@@ -278,6 +279,40 @@ fn client_without_hello_is_never_swept() {
     assert!(
         alive,
         "daemon pid {daemon_pid} must stay alive while a no-hello client is connected (never swept)"
+    );
+    assert!(gone, "daemon pid {daemon_pid} must be dead after teardown");
+}
+
+/// FAILURE-GUARD: a client that announces host pid 0 is never swept either. A
+/// proxy whose parent pid reads 0 (started from outside its pid namespace, as
+/// by `docker exec`) sends that value; it names no host, so it must not be taken
+/// for one that exited. Held open across several sweep windows, the daemon must
+/// stay alive.
+#[test]
+fn client_announcing_host_pid_zero_is_never_swept() {
+    let (_dir, project) = indexed_project("pidzero");
+    let socket = daemon_socket_path(&project).expect("resolve the v2 rendezvous socket identity");
+
+    spawn_sweep_daemon(&project);
+    let daemon_pid = poll_for_daemon_pid(&socket, Duration::from_millis(3000))
+        .expect("daemon socket + hello pid within poll window");
+
+    let client = connect_with_hello(&socket, 0).expect("client connects + sends hello");
+
+    // Well past several sweep windows (200ms) + the idle window (500ms): the
+    // daemon must NOT exit because this active client is never swept.
+    std::thread::sleep(Duration::from_millis(1500));
+    let alive = is_process_alive(daemon_pid);
+
+    // TEARDOWN.
+    drop(client);
+    kill_pid(daemon_pid);
+    let gone = wait_until_gone(daemon_pid, Duration::from_secs(5));
+    unlock_project(&project);
+
+    assert!(
+        alive,
+        "daemon pid {daemon_pid} must stay alive while a client that announced host pid 0 is connected (never swept)"
     );
     assert!(gone, "daemon pid {daemon_pid} must be dead after teardown");
 }
