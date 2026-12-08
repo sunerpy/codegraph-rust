@@ -35,7 +35,13 @@ where
             state.original_ppid, state.current_ppid
         ));
     }
-    if let Some(host_pid) = state.host_pid
+    // A host pid of 0 names no host, so it never proves one exited: no process
+    // has pid 0 on unix, and on Windows `current_ppid()` returns 0 when there is
+    // no parent pid to report. A Windows proxy passes that 0 as its host pid; read
+    // as a dead host, it ended every proxied session at its first 500 ms check
+    // and dropped the next request. Such a session ends when its host closes
+    // stdin, which also happens when the host dies.
+    if let Some(host_pid) = state.host_pid.filter(|&pid| pid != 0)
         && !is_alive(host_pid)
     {
         return Some(format!("host pid {host_pid} exited"));
