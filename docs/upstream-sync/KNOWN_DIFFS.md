@@ -1705,6 +1705,16 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   `codegraph init` (`auto_init.rs` in `codegraph-mcp` and in the CLI; the
   [MCP reference](../mcp.md#automatic-initialization-opt-in)). It is off by
   default, and while it is off no session builds an index.
+- **A proxied session that loses its daemon (OD-C98).** colby's
+  local-handshake proxy keeps such a session (#662): it serves the rest in an
+  in-process engine, serves there again the requests the daemon never
+  answered, and retries the daemon with backoff (`onDaemonLost`,
+  `src/mcp/proxy.ts` at `1e09f1e9`). The port answers each of those requests
+  with `-32603` and ends the session with status 1 (`end_after_daemon_lost`,
+  `proxy.rs` in `codegraph-daemon`), so the host starts a session that
+  attaches to the daemon or starts one; a server in the session's own process
+  would meet the host's requests without the `initialize` the proxy answered
+  ([MCP reference](../mcp.md#when-a-stdio-session-ends)).
 
 ### Reads while the index is written
 

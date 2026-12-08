@@ -65,7 +65,10 @@ pub use project_service::{
     ProjectDaemonLease, attach_project_daemon_passive, project_service_broker,
     retain_project_daemon, retain_project_daemon_passive,
 };
-pub use proxy::{DaemonPeer, ProxyOutcome, classify_daemon_hello, run_proxy, verify_daemon_hello};
+pub use proxy::{
+    DaemonPeer, ProxyOutcome, ProxySessionFailed, classify_daemon_hello, proxy_session_failed,
+    run_proxy, verify_daemon_hello,
+};
 pub use session::{SessionRegistry, read_daemon_hello, run_session_recv};
 pub use spawn::{
     CODEGRAPH_AUTO_INIT_INTERNAL, CODEGRAPH_AUTO_INIT_PROJECT_IDENTITY,

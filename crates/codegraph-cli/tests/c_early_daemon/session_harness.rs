@@ -1,6 +1,6 @@
 //! What the MCP session tests of this target share: a scratch directory, an
 //! indexed copy of the mini fixture, a `codegraph serve` process driven one
-//! JSON-RPC line at a time, and (Unix) the daemon a test runs for a project.
+//! JSON-RPC line at a time, and the daemon a test runs for a project.
 //!
 //! Every wait is bounded, stderr goes to a file (a pipe the test drained late
 //! could park the child), and a process a test started is killed and reaped
@@ -356,6 +356,33 @@ impl Session {
         exit_within(&mut self.child, within)
     }
 
+    /// Every line the session writes to stdout from here until it closes it,
+    /// each checked to be JSON-RPC. Call it once the session exited; panics
+    /// when stdout stays open for [`ANSWER_WITHIN`].
+    pub fn rest(&mut self) -> Vec<Value> {
+        let deadline = Instant::now() + ANSWER_WITHIN;
+        let mut rest = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = match self.lines.recv_timeout(left) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Disconnected) => return rest,
+                Err(RecvTimeoutError::Timeout) => panic!(
+                    "the session's stdout stayed open {ANSWER_WITHIN:?}; stderr:\n{}",
+                    self.report()
+                ),
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(line.trim())
+                .unwrap_or_else(|_| panic!("non-JSON line on the session's stdout: {line:?}"));
+            assert_eq!(value["jsonrpc"], "2.0", "not JSON-RPC: {line}");
+            self.seen.push(value.clone());
+            rest.push(value);
+        }
+    }
+
     /// Close stdin and return the exit status; panics when the session does
     /// not exit within [`ANSWER_WITHIN`].
     pub fn finish(mut self) -> ExitStatus {
@@ -402,16 +429,22 @@ pub fn writer_holder(project: &Path) -> Option<u32> {
 
 /// This user's daemon for a project, run in the foreground as the test's
 /// child, so the test kills and reaps it.
-#[cfg(unix)]
 pub struct ProjectDaemon {
     child: Child,
     log: PathBuf,
 }
 
-#[cfg(unix)]
 impl ProjectDaemon {
     /// Start it; ready once its record names it and its rendezvous accepts.
     pub fn start(project: &Path, scratch: &Scratch) -> Self {
+        let mut daemon = Self::spawn(project, scratch, |_| {});
+        daemon.wait_ready(project);
+        daemon
+    }
+
+    /// Start it with `configure` applied to its command, without waiting for
+    /// it to come up ([`ProjectDaemon::wait_ready`]).
+    pub fn spawn(project: &Path, scratch: &Scratch, configure: impl FnOnce(&mut Command)) -> Self {
         let log = scratch.path().join("daemon.log");
         let mut command = command(scratch);
         command
@@ -424,30 +457,42 @@ impl ProjectDaemon {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(&log).unwrap());
-        let mut daemon = Self {
+        configure(&mut command);
+        Self {
             child: command.spawn().expect("spawn the daemon"),
             log,
-        };
+        }
+    }
+
+    /// Wait until its record names it and its rendezvous accepts.
+    pub fn wait_ready(&mut self, project: &Path) {
         let deadline = Instant::now() + ANSWER_WITHIN;
         loop {
-            if daemon_pid(project) == Some(daemon.pid())
+            if daemon_pid(project) == Some(self.pid())
                 && codegraph_daemon::recorded_socket_path(project)
                     .is_ok_and(|socket| codegraph_daemon::rendezvous_accepts(&socket))
             {
-                return daemon;
+                return;
             }
-            assert!(
-                daemon.running(),
-                "the daemon exited; log:\n{}",
-                daemon.log()
-            );
+            assert!(self.running(), "the daemon exited; log:\n{}", self.log());
             assert!(
                 Instant::now() < deadline,
                 "the daemon did not come up within {ANSWER_WITHIN:?}; log:\n{}",
-                daemon.log()
+                self.log()
             );
             thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    /// Kill it, as a crash or a task manager would, and reap it.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Wait until it exits, at most `within`.
+    pub fn exit_within(&mut self, within: Duration) -> Option<ExitStatus> {
+        exit_within(&mut self.child, within)
     }
 
     pub fn pid(&self) -> u32 {
@@ -463,7 +508,6 @@ impl ProjectDaemon {
     }
 }
 
-#[cfg(unix)]
 impl Drop for ProjectDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
