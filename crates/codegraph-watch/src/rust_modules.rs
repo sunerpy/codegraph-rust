@@ -26,9 +26,10 @@
 //! - an inline module that came or went, or braces that stopped closing or a
 //!   `use` that stopped reading:
 //!   the file's own items, and those of the file the module shadows; for
-//!   the braces or the `use`, the names its `use`s bind and what its globs'
-//!   modules pass on, which a path through it, or through a module that
-//!   globs it, reaches only while the walk follows it;
+//!   the braces or the `use`, the names its `use`s bind, the items they
+//!   rename and what its globs' modules pass on, which a path through it,
+//!   or through a module that globs it, reaches only while the walk follows
+//!   it;
 //! - a Rust file that came or went, which a module path walks through or
 //!   no longer can (`crate::a::b::take` and `src/a.rs`): what each Rust
 //!   file below its module's directory passes on.
@@ -624,7 +625,8 @@ fn walks_other_rows(old: &ModuleRow, new: &ModuleRow) -> bool {
 /// The names one changed file's rows move by themselves: for an inline
 /// module that came or went, or braces that stopped closing or a `use` that
 /// stopped reading, the file's own items (and, for the braces or the `use`,
-/// the names its `use`s bind).
+/// the names its `use`s bind and the items they rename, which a path
+/// through a rename links by their own names).
 fn own_seeds(old: &ModuleRow, new: &ModuleRow, names: &mut BTreeSet<String>) {
     if old.blocks != new.blocks || old.balanced != new.balanced {
         names.extend(old.items.iter().cloned());
@@ -635,6 +637,7 @@ fn own_seeds(old: &ModuleRow, new: &ModuleRow, names: &mut BTreeSet<String>) {
                     row.use_entries()
                         .filter_map(|(_, _, _, local)| local.map(str::to_string)),
                 );
+                names.extend(row.renames.iter().map(|(leaf, _)| leaf.clone()));
             }
         }
     }
@@ -793,8 +796,8 @@ mod tests {
 
     /// A change of `mod` lines or of the braces alone takes no other row to
     /// tell what it moves; a `use`, a `#[path]` or an inline module that
-    /// came or went does. The braces move the file's items and the names
-    /// its `use`s bind.
+    /// came or went does. The braces move the file's items, the names its
+    /// `use`s bind and the items they rename.
     #[test]
     fn only_a_use_a_path_or_an_inline_module_takes_the_other_rows() {
         let row = |text: &str| ModuleRow::of(text, &[]);
@@ -826,6 +829,16 @@ mod tests {
         assert!(names.is_empty(), "{names:?}");
         own_seeds(&base, &unclosed, &mut names);
         assert_eq!(names.into_iter().collect::<Vec<_>>(), ["take"]);
+        let mut names = BTreeSet::new();
+        own_seeds(
+            &row("pub(crate) use crate::blocking::spawn_blocking as run;\n"),
+            &row("pub(crate) use crate::blocking::spawn_blocking as run;\nfn broken() {\n"),
+            &mut names,
+        );
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            ["run", "spawn_blocking"]
+        );
     }
 
     /// Braces that stop closing in a file with a glob, `pub` or not, take
