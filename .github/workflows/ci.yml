@@ -385,7 +385,8 @@ jobs:
             echo "::error title=CI gate::the needs context was not a non-empty object; failing closed"
             exit 1
           fi
-          mapfile -t rows < <(
+          rows=()
+          while IFS= read -r row; do rows+=("$row"); done < <(
             printf '%s' "$NEEDS_JSON" \
               | jq -r 'to_entries | sort_by(.key)[] | "\(.key)\t\(.value.result // "<missing>")"'
           )
