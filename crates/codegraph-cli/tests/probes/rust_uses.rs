@@ -375,11 +375,9 @@ fn pr3014_a_bare_call_a_use_binds_reaches_what_the_use_names() {
             "uses",
             vec!["function tested_helper src/tests_mod.rs:1"],
         ),
-        (
-            "tests/bad_inline.rs",
-            "bad_inline",
-            vec!["function test_panic tests/support/panic.rs:1"],
-        ),
+        // Links nothing through a module its crate does not hold where the
+        // `use` is written: `support` is declared only inside `hidden`.
+        ("tests/bad_inline.rs", "bad_inline", vec![]),
         // Reaches an inline module's function through the module's re-export.
         (
             "src/inline_reexport.rs",
@@ -1197,8 +1195,8 @@ fn use_path_tokio() -> Indexed {
 /// cases but the sync one): a name a `use` binds is the item of the module
 /// its path walks — its own items, what it re-exports (macro-wrapped too)
 /// and the modules declared inline — from tokio's own files, its tests and
-/// a crate that depends on it; nothing for a module with no such item; name
-/// matching when the path's module has no file.
+/// a crate that depends on it; nothing for a module with no such item, or
+/// for a module the project does not hold.
 #[test]
 fn pr2702_a_name_a_use_binds_is_the_item_of_the_module_its_path_walks() {
     let project = use_path_tokio();
@@ -1265,12 +1263,14 @@ fn pr2702_a_name_a_use_binds_is_the_item_of_the_module_its_path_walks() {
             &["references"][..],
             vec![],
         ),
-        // Name matching when the path's module has no file.
+        // Nothing when the path's module is none the project holds: no
+        // file, declaration or `use` gives `crate::gen`, and `signal`'s
+        // own `thing.rs` is no item of it.
         (
             "tokio/src/signal/mod.rs",
             "Thing",
             &["references"][..],
-            vec!["tokio/src/signal/thing.rs@1"],
+            vec![],
         ),
     ] {
         assert_eq!(
@@ -2185,9 +2185,10 @@ fn an_import_a_use_records_is_no_item_of_its_module() {
     );
 }
 
-/// Upstream #3014: a `use` path the module it is written in can't walk is
-/// read as a 2015 path, from the crate's root: `use util::helper;` in
-/// `src/other/a.rs` is the root's `util`, not `src/other/util.rs`.
+/// Upstream #3014: a `use` path read as a 2015 path, from the crate's root
+/// (here, as the manifest writes no `edition`, every bare one is):
+/// `use util::helper;` in `src/other/a.rs` is the root's `util`, not
+/// `src/other/util.rs`.
 #[test]
 fn a_use_path_the_module_cant_walk_starts_from_the_crate_root() {
     let project = index(&[
@@ -2208,6 +2209,238 @@ fn a_use_path_the_module_cant_walk_starts_from_the_crate_root() {
         "{}",
         graph.report()
     );
+}
+
+/// [`APP_MANIFEST`] with the 2015 edition written.
+const APP_2015_MANIFEST: &str =
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2015\"\n";
+
+/// A bare path to `util::helper` written in `src/other.rs`, the root's
+/// `util` beside it: a module's `use`, a block's, a block's `use` of the
+/// path's head, a glob, and a call through the path itself.
+const OTHER_USE: &str = "use util::helper;\n\npub fn go() {\n    helper();\n}\n";
+const OTHER_BLOCK_USE: &str = "pub fn go() {\n    use util::helper;\n    helper();\n}\n";
+const OTHER_BLOCK_HEAD_USE: &str = "pub fn go() {\n    use util;\n    util::helper();\n}\n";
+const OTHER_GLOB: &str = "use util::*;\n\npub fn go() {\n    helper();\n}\n";
+const OTHER_PATH: &str = "pub fn go() {\n    util::helper();\n}\n";
+
+/// A crate whose root declares `util` and `other`, `src/other.rs` being
+/// `other` (and declaring a `util` of its own with `own`), under
+/// `manifest` (none for a tree no manifest covers).
+fn edition_project(manifest: Option<&str>, other: &str, own: bool) -> Indexed {
+    let other = if own {
+        format!("pub mod util;\n{other}")
+    } else {
+        other.to_string()
+    };
+    let mut files = vec![
+        ("src/lib.rs", "mod util;\nmod other;\n".to_string()),
+        ("src/util.rs", "pub fn helper() {}\n".to_string()),
+        ("src/other.rs", other),
+    ];
+    if let Some(manifest) = manifest {
+        files.push(("Cargo.toml", manifest.to_string()));
+    }
+    if own {
+        files.push(("src/other/util.rs", "pub fn helper() {}\n".to_string()));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
+    index(&files)
+}
+
+const ROOT_HELPER: &str = "function helper src/util.rs:1";
+const OWN_HELPER: &str = "function helper src/other/util.rs:1";
+
+/// Rust 2015 reads every bare `use` path from the crate's root, a block's
+/// and a glob's too, so in a crate whose manifest writes no `edition`, or
+/// `"2015"`, `use util::helper;` in `src/other.rs` is the root's `util`
+/// though `other` declares one of its own.
+#[test]
+fn a_bare_use_path_of_a_2015_crate_starts_from_the_crates_root() {
+    for manifest in [APP_MANIFEST, APP_2015_MANIFEST] {
+        for (other, own) in [
+            (OTHER_USE, true),
+            (OTHER_BLOCK_USE, true),
+            (OTHER_BLOCK_HEAD_USE, true),
+            (OTHER_GLOB, true),
+            (OTHER_USE, false),
+        ] {
+            let project = edition_project(Some(manifest), other, own);
+            let graph = project.graph();
+            assert_eq!(
+                calls(graph, "src/other.rs", "go"),
+                [ROOT_HELPER],
+                "{manifest:?} {other:?} own util: {own}\n{}",
+                graph.report()
+            );
+        }
+    }
+}
+
+/// From the 2018 edition on, and in a tree no manifest covers, a bare
+/// `use` path starts from the module it is written in, and only there:
+/// `use util::helper;` in `src/other.rs` is `other`'s own `util`, and
+/// nothing where `other` declares none. An `edition` no Rust release names
+/// reads as a later one. Nor is a `use` the module can't follow (beside an
+/// outside crate's glob) read again from the root.
+#[test]
+fn a_bare_use_path_of_a_later_crate_starts_from_its_module() {
+    let manifests = [
+        Some("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n"),
+        Some(APP_2021_MANIFEST),
+        Some("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition= \"2024\"\n"),
+        Some("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"),
+        None,
+    ];
+    for manifest in manifests {
+        for (other, own, expected) in [
+            (OTHER_USE, true, vec![OWN_HELPER]),
+            (OTHER_BLOCK_USE, true, vec![OWN_HELPER]),
+            (OTHER_BLOCK_HEAD_USE, true, vec![OWN_HELPER]),
+            (OTHER_GLOB, true, vec![OWN_HELPER]),
+            (OTHER_USE, false, vec![]),
+            (OTHER_BLOCK_USE, false, vec![]),
+        ] {
+            let project = edition_project(manifest, other, own);
+            let graph = project.graph();
+            assert_eq!(
+                calls(graph, "src/other.rs", "go"),
+                strings(&expected),
+                "{manifest:?} {other:?} own util: {own}\n{}",
+                graph.report()
+            );
+        }
+    }
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n",
+        ),
+        ("src/lib.rs", "mod util;\nmod other;\n"),
+        ("src/util.rs", "pub fn helper() {}\n"),
+        (
+            "src/other.rs",
+            "use serde::*;\nuse util::helper;\n\npub fn go() {\n    helper();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        targets_of(graph, "src/other.rs", "helper", &["imports"]),
+        Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+}
+
+/// What a module passes on by a `use`, of an item or of a module, is where
+/// that `use`'s path starts: `crate::other::helper()` through `other`'s
+/// `pub use util::helper;`, and `u::helper()` through its `use util as u;`,
+/// are the root's `helper` in a 2015 crate and `other`'s own from 2018 on.
+#[test]
+fn what_a_use_passes_on_is_where_its_path_starts_by_the_edition() {
+    for (manifest, expected) in [
+        (APP_MANIFEST, ROOT_HELPER),
+        (APP_2021_MANIFEST, OWN_HELPER),
+    ] {
+        let project = index(&[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", "mod util;\nmod other;\nmod run;\n"),
+            ("src/util.rs", "pub fn helper() {}\n"),
+            (
+                "src/other.rs",
+                "pub mod util;\npub use util::helper;\nuse util as u;\n\npub fn go() {\n    \
+                 u::helper();\n}\n",
+            ),
+            ("src/other/util.rs", "pub fn helper() {}\n"),
+            ("src/run.rs", "pub fn run() {\n    crate::other::helper();\n}\n"),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            (
+                calls(graph, "src/run.rs", "run"),
+                calls(graph, "src/other.rs", "go"),
+            ),
+            (strings(&[expected]), strings(&[expected])),
+            "{manifest:?}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// A path written outside a `use` starts from the module it is written in
+/// in every edition: `util::helper()` in `src/other.rs` is `other`'s own
+/// `util`, and nothing where `other` declares none, 2015 included.
+#[test]
+fn a_path_outside_a_use_starts_from_its_module_in_every_edition() {
+    for manifest in [APP_MANIFEST, APP_2021_MANIFEST] {
+        for (own, expected) in [(true, vec![OWN_HELPER]), (false, vec![])] {
+            let project = edition_project(Some(manifest), OTHER_PATH, own);
+            let graph = project.graph();
+            assert_eq!(
+                calls(graph, "src/other.rs", "go"),
+                strings(&expected),
+                "{manifest:?} own util: {own}\n{}",
+                graph.report()
+            );
+        }
+    }
+}
+
+/// A member that inherits its edition (`edition.workspace = true`, or
+/// `edition = { workspace = true }`) reads it from its workspace root's
+/// `[workspace.package]`; one the root does not write reads as 2018 or
+/// later, and a member that writes no `edition` is a 2015 crate whatever
+/// its workspace says.
+#[test]
+fn a_crate_that_inherits_its_edition_reads_its_workspaces() {
+    let workspace =
+        |edition: &str| format!("[workspace]\nmembers = [\"app\"]\n{edition}");
+    let package = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+    let root = "function helper app/src/util.rs:1";
+    let own = "function helper app/src/other/util.rs:1";
+    for (root_manifest, member, expected) in [
+        (
+            workspace("\n[workspace.package]\nedition = \"2015\"\n"),
+            format!("{package}edition.workspace = true\n"),
+            root,
+        ),
+        (
+            workspace("\n[workspace.package]\nedition = \"2015\"\n"),
+            format!("{package}edition = {{ workspace = true }}\n"),
+            root,
+        ),
+        (
+            workspace("\n[workspace.package]\nedition = \"2021\"\n"),
+            format!("{package}edition.workspace = true\n"),
+            own,
+        ),
+        (
+            workspace(""),
+            format!("{package}edition.workspace = true\n"),
+            own,
+        ),
+        (
+            workspace("\n[workspace.package]\nedition = \"2021\"\n"),
+            package.to_string(),
+            root,
+        ),
+    ] {
+        let project = index(&[
+            ("Cargo.toml", &root_manifest),
+            ("app/Cargo.toml", &member),
+            ("app/src/lib.rs", "mod util;\nmod other;\n"),
+            ("app/src/util.rs", "pub fn helper() {}\n"),
+            ("app/src/other.rs", &format!("pub mod util;\n{OTHER_USE}")),
+            ("app/src/other/util.rs", "pub fn helper() {}\n"),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "app/src/other.rs", "go"),
+            [expected],
+            "{root_manifest:?} {member:?}\n{}",
+            graph.report()
+        );
+    }
 }
 
 /// Upstream #3014: a `use` in the function binds a path's head there, ahead
@@ -2845,7 +3078,7 @@ fn a_glob_of_a_module_the_project_does_not_hold_brings_in_nothing() {
         );
         let sys = format!("pub(crate) use sys::io::*;\n{open}");
         let project = index(&[
-            ("Cargo.toml", APP_MANIFEST),
+            ("Cargo.toml", APP_2021_MANIFEST),
             ("src/sys.rs", &sys),
             (
                 "src/sys/sync/mod.rs",

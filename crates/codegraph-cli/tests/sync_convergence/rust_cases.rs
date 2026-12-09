@@ -1881,7 +1881,7 @@ const RUST_SYS_GLOB_OPEN: &str = "pub(crate) use sys::io::*;\nfn broken() {";
 
 fn rust_block_use_of_super_beside_a_glob_that_cant_be_followed(sys: &'static str) -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
-        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
         .file("src/sys.rs", sys)
         .file(
             "src/sys/sync/mod.rs",
@@ -1998,4 +1998,119 @@ pub fn rust_module_path_through_a_glob_that_cant_be_followed_converges_as_it_clo
     rust_module_path_through_a_glob_that_cant_be_followed(RUST_A_SYNC_GLOB_OPEN)
         .write("src/a/sync.rs", RUST_A_SYNC_GLOB)
         .no_edge_before("function go", "calls", "function take")
+}
+
+// The edition a manifest gives its crate decides where a bare `use` path
+// starts: a 2015 crate's (no `edition`, or `"2015"`) from its root, a later
+// one's from the module it is written in. `src/other.rs` declares a `util`
+// of its own beside the root's, and `use util::helper;` there names the
+// root's `helper` in the first and `other`'s in the second. A manifest's
+// change re-resolves the project's Rust files (W5-06). Each pair is a change
+// and its cold restore.
+
+/// The crate's files, at the project's root or in `app/`.
+const RUST_EDITION_FILES: [&str; 4] = [
+    "src/lib.rs",
+    "src/util.rs",
+    "src/other.rs",
+    "src/other/util.rs",
+];
+const RUST_EDITION_MEMBER_FILES: [&str; 4] = [
+    "app/src/lib.rs",
+    "app/src/util.rs",
+    "app/src/other.rs",
+    "app/src/other/util.rs",
+];
+
+/// The crate under `manifest`, a workspace root's `root` beside it when
+/// given.
+fn rust_edition_crate(manifest: &'static str, root: Option<&'static str>) -> Case {
+    let case = Case::new(Change::ControlFile, &[Language::Rust]);
+    let (case, [lib, util, other, own]) = match root {
+        Some(root) => (
+            case.file("Cargo.toml", root)
+                .file("app/Cargo.toml", manifest),
+            RUST_EDITION_MEMBER_FILES,
+        ),
+        None => (case.file("Cargo.toml", manifest), RUST_EDITION_FILES),
+    };
+    case.file(lib, "mod util;\nmod other;\n")
+        .file(util, "pub fn helper() {}\n")
+        .file(
+            other,
+            "pub mod util;\nuse util::helper;\n\npub fn go() {\n    helper();\n}\n",
+        )
+        .file(own, "pub fn helper() {}\n")
+}
+
+const RUST_EDITION_2015: &str =
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2015\"\n";
+const RUST_EDITION_INHERITED: &str =
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition.workspace = true\n";
+const RUST_WORKSPACE_2015: &str =
+    "[workspace]\nmembers = [\"app\"]\n\n[workspace.package]\nedition = \"2015\"\n";
+const RUST_WORKSPACE_2021: &str =
+    "[workspace]\nmembers = [\"app\"]\n\n[workspace.package]\nedition = \"2021\"\n";
+
+/// The manifest gains `edition = "2021"`: the `use` leaves the root's
+/// `helper` for `other`'s own.
+pub fn rust_use_path_starts_from_its_module_as_the_manifest_gains_an_edition() -> Case {
+    rust_edition_crate(RUST_APP_MANIFEST, None)
+        .write("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .edge_before("function go", "calls", "function helper @src/util.rs")
+        .no_edge_before("function go", "calls", "function helper @src/other/util.rs")
+        .edge_after("function go", "calls", "function helper @src/other/util.rs")
+        .no_edge_after("function go", "calls", "function helper @src/util.rs")
+}
+
+/// It loses the `edition` again: the `use` is the root's once more.
+pub fn rust_use_path_starts_from_the_root_as_the_manifest_loses_its_edition() -> Case {
+    rust_edition_crate(RUST_APP_2021_MANIFEST, None)
+        .write("Cargo.toml", RUST_APP_MANIFEST)
+        .edge_before("function go", "calls", "function helper @src/other/util.rs")
+        .no_edge_before("function go", "calls", "function helper @src/util.rs")
+        .edge_after("function go", "calls", "function helper @src/util.rs")
+        .no_edge_after("function go", "calls", "function helper @src/other/util.rs")
+}
+
+/// `edition = "2015"` becomes `"2021"`.
+pub fn rust_use_path_starts_from_its_module_as_the_edition_moves_from_2015_to_2021() -> Case {
+    rust_edition_crate(RUST_EDITION_2015, None)
+        .write("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .edge_before("function go", "calls", "function helper @src/util.rs")
+        .no_edge_before("function go", "calls", "function helper @src/other/util.rs")
+        .edge_after("function go", "calls", "function helper @src/other/util.rs")
+        .no_edge_after("function go", "calls", "function helper @src/util.rs")
+}
+
+/// And `"2021"` becomes `"2015"`.
+pub fn rust_use_path_starts_from_the_root_as_the_edition_moves_from_2021_to_2015() -> Case {
+    rust_edition_crate(RUST_APP_2021_MANIFEST, None)
+        .write("Cargo.toml", RUST_EDITION_2015)
+        .edge_before("function go", "calls", "function helper @src/other/util.rs")
+        .no_edge_before("function go", "calls", "function helper @src/util.rs")
+        .edge_after("function go", "calls", "function helper @src/util.rs")
+        .no_edge_after("function go", "calls", "function helper @src/other/util.rs")
+}
+
+/// A member inheriting its edition (`edition.workspace = true`): the
+/// workspace root's `[workspace.package]` moves from `"2015"` to `"2021"`,
+/// and only the root's manifest changes.
+pub fn rust_use_path_starts_from_its_module_as_the_inherited_edition_moves_to_2021() -> Case {
+    rust_edition_crate(RUST_EDITION_INHERITED, Some(RUST_WORKSPACE_2015))
+        .write("Cargo.toml", RUST_WORKSPACE_2021)
+        .edge_before("function go", "calls", "function helper @app/src/util.rs")
+        .no_edge_before("function go", "calls", "function helper @app/src/other/util.rs")
+        .edge_after("function go", "calls", "function helper @app/src/other/util.rs")
+        .no_edge_after("function go", "calls", "function helper @app/src/util.rs")
+}
+
+/// And from `"2021"` back to `"2015"`.
+pub fn rust_use_path_starts_from_the_root_as_the_inherited_edition_moves_to_2015() -> Case {
+    rust_edition_crate(RUST_EDITION_INHERITED, Some(RUST_WORKSPACE_2021))
+        .write("Cargo.toml", RUST_WORKSPACE_2015)
+        .edge_before("function go", "calls", "function helper @app/src/other/util.rs")
+        .no_edge_before("function go", "calls", "function helper @app/src/util.rs")
+        .edge_after("function go", "calls", "function helper @app/src/util.rs")
+        .no_edge_after("function go", "calls", "function helper @app/src/other/util.rs")
 }

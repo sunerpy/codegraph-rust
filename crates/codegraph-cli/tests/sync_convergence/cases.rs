@@ -10354,49 +10354,46 @@ pub fn rust_alias_receiver_leaves_the_method_when_the_alias_goes() -> Case {
         .no_edge_after("function run", "calls", "method Widget::fresh")
 }
 
+/// The crate of the W5-06 and X08 cases below, in the 2021 edition:
+/// `src/source.rs` binds `sync` by `use futures::sync;`, then `Take` through
+/// it by `use sync::Take;`, beside the project's own `src/sync.rs` `Take`.
+/// While `futures` is no dependency and no module the project holds, the
+/// walk through `sync` reaches nothing, and `Take` links nothing; once a
+/// manifest the project reads makes `futures` an outside crate, the walk
+/// leaves the project, and `Take` is left to name matching, which takes the
+/// project's (a fallback kept for paths that leave the project).
+const RUST_FUTURES_MANIFEST: &str =
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+const RUST_FUTURES_MANIFEST_DEPENDING: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfutures = \"0.3\"\n";
+const RUST_FUTURES_SOURCE: &str =
+    "use futures::sync;\nuse sync::Take;\n\npub fn drain(t: Take) {\n    let _ = t;\n}\n";
+
 /// Upstream #2214 (W4-RS-01): a crate the manifest comes to depend on is
-/// outside the project, so a name the file imports from it is no project
-/// item. `Cargo.toml` is not a source file; W5-06 makes its change
-/// re-resolve the project's Rust files.
+/// outside the project, so the walk through a module a `use` takes from it
+/// leaves the project. `Cargo.toml` is not a source file; W5-06 makes its
+/// change re-resolve the project's Rust files.
 pub fn rust_cargo_dependency_appears() -> Case {
     Case::new(Change::ControlFile, &[Language::Rust])
-        .file(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
-        .file("src/lib.rs", "mod stream;\nmod source;\n")
-        .file("src/stream.rs", "pub trait Stream {}\n")
-        .file(
-            "src/source.rs",
-            "use futures::Stream;\n\npub fn drain(s: impl Stream) {\n    let _ = s;\n}\n",
-        )
-        .write(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfutures = \"0.3\"\n",
-        )
-        .edge_before("function drain", "references", "trait Stream")
-        .no_edge_after("function drain", "references", "trait Stream")
+        .file("Cargo.toml", RUST_FUTURES_MANIFEST)
+        .file("src/lib.rs", "mod sync;\nmod source;\n")
+        .file("src/sync.rs", "pub struct Take;\n")
+        .file("src/source.rs", RUST_FUTURES_SOURCE)
+        .write("Cargo.toml", RUST_FUTURES_MANIFEST_DEPENDING)
+        .no_edge_before("function drain", "references", "struct Take")
+        .edge_after("function drain", "references", "struct Take")
 }
 
-/// W5-06: the dependency leaving the manifest, the name is the project's
-/// item again.
+/// W5-06: the dependency leaving the manifest, the walk reaches nothing
+/// again.
 pub fn rust_cargo_dependency_leaves() -> Case {
     Case::new(Change::ControlFile, &[Language::Rust])
-        .file(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfutures = \"0.3\"\n",
-        )
-        .file("src/lib.rs", "mod stream;\nmod source;\n")
-        .file("src/stream.rs", "pub trait Stream {}\n")
-        .file(
-            "src/source.rs",
-            "use futures::Stream;\n\npub fn drain(s: impl Stream) {\n    let _ = s;\n}\n",
-        )
-        .write(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
-        .edge_after("function drain", "references", "trait Stream")
+        .file("Cargo.toml", RUST_FUTURES_MANIFEST_DEPENDING)
+        .file("src/lib.rs", "mod sync;\nmod source;\n")
+        .file("src/sync.rs", "pub struct Take;\n")
+        .file("src/source.rs", RUST_FUTURES_SOURCE)
+        .write("Cargo.toml", RUST_FUTURES_MANIFEST)
+        .edge_before("function drain", "references", "struct Take")
+        .no_edge_after("function drain", "references", "struct Take")
 }
 
 /// W5-06: a workspace member's manifest appearing makes its crate the
@@ -10482,25 +10479,21 @@ const DRIVE_NAMED_MANIFEST: &str =
 /// On Unix `C:outside` is an ordinary directory name, but a path that starts
 /// with a Windows drive's name is never probed for a `Cargo.toml`, as none is
 /// for a `go.mod`: an intentional over-rejection. The first `.rs` file there
-/// leaves its manifest unread, so the dependency it declares never makes the
-/// imported name an outside item, and each sync, its control-input rows
-/// included, equals a fresh index.
+/// leaves its manifest unread, so the dependency it declares never makes
+/// `futures` an outside crate: the walk through `use futures::sync;` keeps
+/// reaching nothing, `Take` links nothing, and each sync, its control-input
+/// rows included, equals a fresh index.
 #[cfg(unix)]
 pub fn rust_cargo_drive_letter_directory_source_appears() -> Case {
     Case::new(Change::AddImportTarget, &[Language::Rust])
-        .file(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
+        .file("Cargo.toml", RUST_FUTURES_MANIFEST)
         .file("C:outside/Cargo.toml", DRIVE_NAMED_MANIFEST)
-        .file("src/lib.rs", "mod stream;\nmod source;\n")
-        .file("src/stream.rs", "pub trait Stream {}\n")
-        .file(
-            "src/source.rs",
-            "use futures::Stream;\n\npub fn drain(s: impl Stream) {\n    let _ = s;\n}\n",
-        )
+        .file("src/lib.rs", "mod sync;\nmod source;\n")
+        .file("src/sync.rs", "pub struct Take;\n")
+        .file("src/source.rs", RUST_FUTURES_SOURCE)
         .write("C:outside/x.rs", "pub fn outside() {}\n")
-        .edge_throughout("function drain", "references", "trait Stream")
+        .no_edge_before("function drain", "references", "struct Take")
+        .no_edge_after("function drain", "references", "struct Take")
 }
 
 /// X08 (OD-B15): the last `.rs` file under the drive-named directory
@@ -10508,20 +10501,15 @@ pub fn rust_cargo_drive_letter_directory_source_appears() -> Case {
 #[cfg(unix)]
 pub fn rust_cargo_drive_letter_directory_source_leaves() -> Case {
     Case::new(Change::DeleteImportedModule, &[Language::Rust])
-        .file(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
+        .file("Cargo.toml", RUST_FUTURES_MANIFEST)
         .file("C:outside/Cargo.toml", DRIVE_NAMED_MANIFEST)
         .file("C:outside/x.rs", "pub fn outside() {}\n")
-        .file("src/lib.rs", "mod stream;\nmod source;\n")
-        .file("src/stream.rs", "pub trait Stream {}\n")
-        .file(
-            "src/source.rs",
-            "use futures::Stream;\n\npub fn drain(s: impl Stream) {\n    let _ = s;\n}\n",
-        )
+        .file("src/lib.rs", "mod sync;\nmod source;\n")
+        .file("src/sync.rs", "pub struct Take;\n")
+        .file("src/source.rs", RUST_FUTURES_SOURCE)
         .remove("C:outside/x.rs")
-        .edge_throughout("function drain", "references", "trait Stream")
+        .no_edge_before("function drain", "references", "struct Take")
+        .no_edge_after("function drain", "references", "struct Take")
 }
 
 // ----- names the index cannot store (#363) --------------------------------
