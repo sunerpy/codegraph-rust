@@ -550,7 +550,7 @@ pub(crate) fn is_rust_name_in_scope(
     // project holds the modules the path walks, the item of that module: the
     // `use` that binds the name where the reference is (a block's own, else
     // its module's), else those of the whole file (upstream #3014, #2692,
-    // #2702).
+    // #2702); none through a module that can't be told.
     let from = if module_item {
         crate::rust_modules::bound_from(name, &reference.file_path, context)
     } else {

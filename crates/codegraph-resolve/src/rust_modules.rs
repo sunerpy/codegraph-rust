@@ -1805,15 +1805,19 @@ impl Modules<'_> {
     }
 
     /// The ids of what `paths` of `file` name, each walked from the module
-    /// it is written in; `None` if one can't be followed.
+    /// it is written in: none for one that reaches a module that can't be
+    /// told, as for a module that holds no such item; `None` if one can't
+    /// be followed.
     fn paths_items(&self, paths: &[UsePath], file: &str) -> Option<Ids> {
         let mut ids: Vec<String> = Vec::new();
         for path in paths {
             let from = self.module_at(file, path.at);
-            for node in self
-                .use_path_items(&path.segs, &from, &mut HashSet::new())
-                .found()?
-            {
+            let items = match self.use_path_items(&path.segs, &from, &mut HashSet::new()) {
+                Lookup::Found(items) => items,
+                Lookup::Untold => Vec::new(),
+                Lookup::Unfollowed => return None,
+            };
+            for node in items {
                 if !ids.contains(&node.id) {
                     ids.push(node.id.clone());
                 }
@@ -1826,8 +1830,9 @@ impl Modules<'_> {
     /// `use`s of `file`'s modules (any of them) that bind it name, else,
     /// where only a block's `use` binds it (a function's, which binds
     /// nothing outside its block), what the file's globs bring in, none
-    /// without a glob. `None` when the file binds no such name, or a path
-    /// or a glob can't be followed.
+    /// without a glob, and none through a module that can't be told.
+    /// `None` when the file binds no such name, or a path or a glob can't
+    /// be followed.
     fn use_items(&self, name: &str, file: &str) -> Option<Ids> {
         let key = (file.to_string(), name.to_string());
         if let Some(hit) = lock(&self.tables.use_items).get(&key) {
@@ -1849,7 +1854,11 @@ impl Modules<'_> {
                 if layout.globs().next().is_none() {
                     return Some(Arc::new(Vec::new()));
                 }
-                self.glob_items(name, file).found()
+                match self.glob_items(name, file) {
+                    Lookup::Found(ids) => Some(ids),
+                    Lookup::Untold => Some(Arc::new(Vec::new())),
+                    Lookup::Unfollowed => None,
+                }
             });
         lock(&self.tables.use_items).insert(key, ids.clone());
         ids
@@ -2303,7 +2312,8 @@ fn renamed_kind_fits(reference: &RefView, kind: NodeKind) -> Option<bool> {
 ///   its path, which is that function;
 /// - a name a `use` renames (`use crate::util::take as consume; consume()`)
 ///   is the item its path names, which no declaration carries by that name,
-///   or nothing: a rename of a std item, or of one the walk can't follow.
+///   or nothing: a rename of a std item, or of one in a module that holds
+///   no such item or can't be told.
 ///
 /// `None` otherwise.
 pub(crate) fn match_use_bound_name(
