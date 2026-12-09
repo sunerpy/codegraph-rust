@@ -2736,3 +2736,176 @@ fn a_use_into_a_module_that_cant_be_told_leaves_its_sibling_uses_item() {
         }
     }
 }
+
+/// A walk through a module the project does not hold, or one whose file is
+/// empty, finds nothing, so neither falls back to matching the name: `src/
+/// sync.rs` empty or gone, `use crate::sync::LIMIT;` in `go`'s block shadows
+/// the file's own `LIMIT`; `src/sys.rs` empty or gone, the `Widget` that
+/// `use super::Widget;` names is no item of `prelude`'s; `src/io.rs` empty or
+/// gone, the root's `helper` that its inline `util` passes on is none.
+#[test]
+fn a_lookup_through_a_module_the_project_does_not_hold_links_nothing() {
+    for gone in [false, true] {
+        let with = |files: &[(&'static str, &'static str)], module: &'static str| {
+            let mut files = files.to_vec();
+            if !gone {
+                files.push((module, ""));
+            }
+            index(&files)
+        };
+        let project = with(
+            &[
+                ("Cargo.toml", APP_MANIFEST),
+                ("src/lib.rs", ""),
+                (
+                    "src/prelude/mod.rs",
+                    "const LIMIT: u8 = 1;\nfn go() {\n    use crate::sync::LIMIT;\n    LIMIT();\n}\n",
+                ),
+            ],
+            "src/sync.rs",
+        );
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/prelude/mod.rs", "go"),
+            Vec::<String>::new(),
+            "src/sync.rs gone: {gone}\n{}",
+            graph.report()
+        );
+        let project = with(
+            &[
+                ("Cargo.toml", APP_MANIFEST),
+                ("src/lib.rs", ""),
+                (
+                    "src/prelude/mod.rs",
+                    "pub use crate::sys::*;\npub mod util {\n    pub(crate) struct Widget;\n    \
+                     fn go() {\n        use super::Widget;\n        Widget();\n    }\n}\n",
+                ),
+            ],
+            "src/sys.rs",
+        );
+        let graph = project.graph();
+        assert_eq!(
+            edges_of(graph, "src/prelude/mod.rs", "instantiates", Some("go")),
+            Vec::<String>::new(),
+            "src/sys.rs gone: {gone}\n{}",
+            graph.report()
+        );
+        let project = with(
+            &[
+                ("Cargo.toml", APP_MANIFEST),
+                (
+                    "src/lib.rs",
+                    "use io::*;\nmod util {\n    pub use super::helper;\n    pub fn work() {\n        \
+                     helper();\n    }\n}\n",
+                ),
+                ("src/prelude.rs", "pub(crate) fn helper() {}\n"),
+            ],
+            "src/io.rs",
+        );
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/lib.rs", "work"),
+            Vec::<String>::new(),
+            "src/io.rs gone: {gone}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// A glob of a module the project does not hold brings in nothing, whether
+/// the module that writes it can be told or not: `sync::take()` in `src/a.rs`
+/// walks to its own `sync`, which globs `nowhere`, and is no 2015 path to the
+/// root's `sync`; `use super::spawn;` below `sys`, which globs `sys::io`,
+/// links no `spawn` of its own file.
+#[test]
+fn a_glob_of_a_module_the_project_does_not_hold_brings_in_nothing() {
+    for open in ["", "\nfn broken() {\n"] {
+        let a_sync = format!("pub use nowhere::*;\n{open}");
+        let project = index(&[
+            ("Cargo.toml", APP_MANIFEST),
+            ("src/lib.rs", "mod a;\nmod sync;\n"),
+            ("src/sync.rs", "pub fn take() {}\n"),
+            (
+                "src/a.rs",
+                "mod sync;\n\npub fn go() {\n    sync::take();\n}\n",
+            ),
+            ("src/a/sync.rs", &a_sync),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/a.rs", "go"),
+            Vec::<String>::new(),
+            "src/a/sync.rs = {a_sync:?}\n{}",
+            graph.report()
+        );
+        let sys = format!("pub(crate) use sys::io::*;\n{open}");
+        let project = index(&[
+            ("Cargo.toml", APP_MANIFEST),
+            ("src/sys.rs", &sys),
+            (
+                "src/sys/sync/mod.rs",
+                "fn spawn() {}\npub fn work() {\n    use super::spawn;\n    spawn();\n}\n",
+            ),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/sys/sync/mod.rs", "work"),
+            Vec::<String>::new(),
+            "src/sys.rs = {sys:?}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// A module a `use` binds through a module the project does not hold is
+/// none: `util::take()` in `src/a.rs`, under `use crate::sync::util;` with
+/// `src/sync.rs` empty or gone, is no 2015 path to the root's `util`.
+#[test]
+fn a_module_a_use_binds_through_a_module_the_project_does_not_hold_is_none() {
+    for gone in [false, true] {
+        let mut files = vec![
+            ("Cargo.toml", APP_MANIFEST),
+            ("src/lib.rs", "mod a;\nmod util;\n"),
+            ("src/util.rs", "pub fn take() {}\n"),
+            (
+                "src/a.rs",
+                "use crate::sync::util;\n\npub fn go() {\n    util::take();\n}\n",
+            ),
+        ];
+        if !gone {
+            files.push(("src/sync.rs", ""));
+        }
+        let project = index(&files);
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/a.rs", "go"),
+            Vec::<String>::new(),
+            "src/sync.rs gone: {gone}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// Two globs of modules the project does not hold, each walked through the
+/// other's step, bring in nothing: the root's `Guard` that `use
+/// crate::Guard;` names is none, and no other module's `Guard` is matched.
+#[test]
+fn globs_of_modules_the_project_does_not_hold_that_lead_to_each_other_bring_in_nothing() {
+    let project = index(&[
+        ("Cargo.toml", APP_MANIFEST),
+        ("src/lib.rs", "pub use sync::*;\npub use task::*;\n"),
+        ("src/b/mod.rs", "struct Guard;\n"),
+        (
+            "src/b/task/mod.rs",
+            "mod inner {\n    pub(crate) use crate::{helper, Guard};\n    \
+             pub(crate) fn go() {\n        Guard();\n    }\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        edges_of(graph, "src/b/task/mod.rs", "instantiates", Some("go")),
+        Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+}
