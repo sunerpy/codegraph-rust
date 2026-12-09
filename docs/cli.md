@@ -401,9 +401,12 @@ the links in each link's own path, and one the system can't follow has too many
 links. When uninstall empties a file that is a link, it keeps the link and
 writes the emptied content through it; a regular file it empties is deleted. A
 stale Cursor rules file or Kiro steering file is CodeGraph's own and is deleted
-even when it is a link. On Linux and macOS a file these commands rewrite,
-through a link or not, keeps its permission bits, so a `0600` config stays
-`0600`; a file they make for the first time gets the default permissions. A
+even when it is a link, and so are the skill's `SKILL.md` and its
+`.codegraph-skill.json` marker: the link is deleted, not the file it leads to,
+and in a project only a link to a regular file or a folder there is deleted. On
+Linux and macOS a file these commands rewrite, through a link or not, keeps its
+permission bits, so a `0600` config stays `0600`; a file they make for the
+first time gets the default permissions. A
 file that a change can't be written to, such as a link to a file in a read-only
 folder or a link into a folder that does not exist, is reported
 `Failed (left unchanged)` with a note that names the link and the file it leads
@@ -426,26 +429,27 @@ made beside it, with a note that says it is a folder or that its link, or the
 folder link on the way, can't be followed, and the command exits 1.
 
 A local install, uninstall, skill install, skill uninstall, refresh or
-`skill status` (`--local`, or `codegraph init --target`) neither reads nor
-changes a file whose real location is outside the project or in git metadata
-in it: a path with a part named `.git` in any case, which covers the `.git`
-folder, the `.git` file of a linked worktree or a submodule, and a nested
-repository's `.git`. For a link into a folder that is not made yet, where the
-link would lead decides: its links, a folder link on the way included, are
-followed as far as they are there, within the same 40 links counted the same
-way, and the rest of the path is taken as written. In the project it reads only
-a regular file. A file that is a link, or sits in a folder that is a link,
-leading out of the project or into git metadata, and one that is or leads to a
-FIFO, a socket or a device, is left unread and unchanged: a command that would
-read or change such a file reports it `Skipped (left unchanged)` with a note
-that names it and where it leads, and exits 0, as for a file install can't
-read; `skill status` prints the agent's line as `left unread —` followed by
-that note. These checks are made before each read and write. They do not cover
-another process that replaces a folder or a link in the project while the
-command runs, nor hard links: a file in the project that is a hard link to a
-file elsewhere is read as the project's own, and a write gives the project a
-new file and leaves the other name as it was. A global install reads and writes
-through links wherever they lead.
+`skill status` (`--local`, or `codegraph init --target`) neither reads,
+changes nor deletes a file whose real location is outside the project or in
+git metadata in it: a path with a part named `.git` in any case, which covers
+the `.git` folder, the `.git` file of a linked worktree or a submodule, and a
+nested repository's `.git`. For a link into a folder that is not made yet,
+where the link would lead decides: its links, a folder link on the way
+included, are followed as far as they are there, within the same 40 links
+counted the same way, and the rest of the path is taken as written. In the
+project it reads only a regular file. A file that is a link, or sits in a
+folder that is a link, leading out of the project or into git metadata, and
+one that is or leads to a FIFO, a socket or a device, is left unread and
+unchanged: a command that would read, change or delete such a file reports it
+`Skipped (left unchanged)` with a note that names it and where it leads, and
+exits 0, as for a file install can't read; `skill status` prints the agent's
+line as `left unread —` followed by that note. These checks are made before
+each read, write and deletion. They do not cover another process that replaces
+a folder or a link in the project while the command runs, nor hard links: a
+file in the project that is a hard link to a file elsewhere is read as the
+project's own, and a write gives the project a new file and leaves the other
+name as it was. A global install reads and writes through links wherever they
+lead.
 
 **Instructions files.** Claude Code's `CLAUDE.md`, the `AGENTS.md` of Codex CLI,
 opencode and Zuno, and Gemini CLI's `GEMINI.md` hold CodeGraph's instructions in

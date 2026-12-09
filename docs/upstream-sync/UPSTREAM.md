@@ -348,6 +348,36 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-09 — A project uninstall deletes an agent file only where it would read it
+
+Not an upstream port: a fix to the project fence that the 2026-12-06 entry
+below added with `0abae119`; that entry stays as recorded. A project
+uninstall or `skill uninstall` deleted the skill's `SKILL.md` and its
+`.codegraph-skill.json` marker, and a project install or uninstall Kiro's old
+steering file, without reading them. A link there was checked only at the
+folder that holds it, and a file of another type only for its place, so a
+link out of the project or into git metadata, a FIFO and a socket there were
+deleted. `delete_file` now checks a deletion as a read is checked, on the path
+itself and where a link leads (`check_within_project`, then `check_readable`):
+such a file is left in place and reported `Skipped (left unchanged)` with the
+note a read gives for it, and the command exits 0. A regular file in the
+project is still deleted, and so is a link to one, itself; a global uninstall
+deletes as before. Colby deletes Kiro's steering file unread at both
+locations and has no skill command; the difference is listed under
+[Installer in `KNOWN_DIFFS.md`](KNOWN_DIFFS.md#installer). There is no graph
+or schema change. It is on the branch and unreleased.
+
+The tests are in `crates/codegraph-cli/tests/installer.rs`
+(`a_local_deletion_leaves_a_project_file_that_links_out_of_the_project_or_into_git_metadata`,
+`a_local_deletion_still_deletes_a_project_file_and_a_link_to_a_file_in_the_project_itself`
+and, on Unix,
+`a_local_deletion_leaves_a_project_file_that_is_or_leads_to_a_fifo_a_socket_or_a_device`;
+`a_project_file_that_leads_to_a_fifo_is_left_unread_and_unchanged` now checks
+the skill's link on uninstall too) and in the `shared.rs` unit tests
+`a_fenced_project_keeps_every_change_inside_it`,
+`a_fenced_link_into_a_folder_not_made_yet_is_judged_by_where_it_would_lead`
+and `a_fenced_project_reads_only_regular_files_and_says_why`.
+
 ### 2026-12-09 — the temp-file mode of `a565f215` PORTED: a saved trail is readable by its owner only
 
 The 2026-12-04 entry below ported `a565f215`'s trail format and temp name and
