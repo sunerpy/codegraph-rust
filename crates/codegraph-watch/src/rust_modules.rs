@@ -17,7 +17,8 @@
 //!   its path ends in; for a glob, and for a `use` that binds a module
 //!   (`pub use crate::a as m;`), whose paths end in the module's items, the
 //!   items (and what they pass on) of the modules named like the path's
-//!   last segment or like a name a `use` renames to it, transitively
+//!   last segment or like a name a `use` renames to it, a file's own or an
+//!   inline module of any file (whose file's items all count), transitively
 //!   through their own globs (`pub` ones, and private ones too for a glob
 //!   from a module inside, as `use super::*;` sees what its parent's
 //!   private `use`s bind);
@@ -241,6 +242,34 @@ fn is_within(inner: &str, outer: &str) -> bool {
     inner == outer || dir.is_empty() || inner.starts_with(&format!("{dir}/"))
 }
 
+/// A module a `use` path may name: a file's own (`block` empty), or an
+/// inline module of the file, by its path of names from the file's top
+/// level (`outer/inner`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    file: String,
+    block: String,
+}
+
+impl Target {
+    fn file(file: String) -> Self {
+        Self {
+            file,
+            block: String::new(),
+        }
+    }
+
+    /// Whether a glob written in the file `path` sees all of this module:
+    /// `path` is its file, or a file of a module inside it.
+    fn holds(&self, path: &str) -> bool {
+        if self.block.is_empty() {
+            return is_within(path, &self.file);
+        }
+        path == self.file
+            || path.starts_with(&format!("{}/", join(&module_dir(&self.file), &self.block)))
+    }
+}
+
 /// Whether `name` is a reference written through a module path
 /// (`crate::util::take`, `util::take`): one the resolver's module walk
 /// parks, never a type's member (`Widget::new`).
@@ -262,6 +291,8 @@ struct Rows {
     graph: Option<RustCrateGraph>,
     /// Each name a `use` renames something to → the names it renames.
     renamed: Option<BTreeMap<String, BTreeSet<String>>>,
+    /// Each name an inline module is declared by → those modules.
+    inline: Option<BTreeMap<String, Vec<Target>>>,
 }
 
 impl Rows {
@@ -306,6 +337,7 @@ impl Rows {
             files,
             graph: None,
             renamed: None,
+            inline: None,
         })
     }
 
@@ -365,7 +397,7 @@ impl Rows {
         }
         for segs in globs {
             for target in self.glob_targets(path, &segs, project_root) {
-                self.passed_on(&target, project_root, depth + 1, seen, out);
+                self.passed_on(&target.file, project_root, depth + 1, seen, out);
             }
         }
     }
@@ -381,7 +413,7 @@ impl Rows {
         out: &mut BTreeSet<String>,
     ) {
         for target in self.glob_targets(path, segs, project_root) {
-            let public_only = !is_within(path, &target);
+            let public_only = !target.holds(path);
             self.glob_view(
                 &target,
                 public_only,
@@ -393,29 +425,33 @@ impl Rows {
         }
     }
 
-    /// The names a glob over the module of the file `path` finds there: its
-    /// items, the names its `use`s bind and, through its globs, in turn,
+    /// The names a glob over the module `target` finds there: the items of
+    /// its file, the names its `use`s bind and, through its globs, in turn,
     /// what their modules give; with `public_only` (a glob from outside the
-    /// module), its `pub` `use`s and globs only. The `use`s and globs of an
-    /// inline module give nothing: a lookup through a glob reads the file's
-    /// own level.
+    /// module), its `pub` `use`s and globs only. Only the module's own
+    /// `use`s and globs give names, not those of an inline module inside
+    /// it or around it: a lookup through a glob reads the module's own
+    /// level.
     fn glob_view(
         &mut self,
-        path: &str,
+        target: &Target,
         public_only: bool,
         project_root: &Path,
         depth: usize,
-        seen: &mut BTreeSet<(String, bool)>,
+        seen: &mut BTreeSet<(String, String, bool)>,
         out: &mut BTreeSet<String>,
     ) {
-        if depth > MAX_GLOB_DEPTH || !seen.insert((path.to_string(), public_only)) {
+        if depth > MAX_GLOB_DEPTH
+            || !seen.insert((target.file.clone(), target.block.clone(), public_only))
+        {
             return;
         }
+        let path = target.file.clone();
         let mut globs = Vec::new();
-        for row in self.of(path) {
+        for row in self.of(&path) {
             out.extend(row.items.iter().cloned());
             for (is_pub, block, segs, local) in row.use_entries() {
-                if !block.is_empty() || (public_only && !is_pub) {
+                if block != target.block || (public_only && !is_pub) {
                     continue;
                 }
                 match local {
@@ -431,20 +467,21 @@ impl Rows {
             }
         }
         for segs in globs {
-            for target in self.glob_targets(path, &segs, project_root) {
-                let public_only = !is_within(path, &target);
-                self.glob_view(&target, public_only, project_root, depth + 1, seen, out);
+            for next in self.glob_targets(&path, &segs, project_root) {
+                let public_only = !next.holds(&path);
+                self.glob_view(&next, public_only, project_root, depth + 1, seen, out);
             }
         }
     }
 
-    /// The files of the modules a `use` path `segs` written in `path` may
-    /// name, so a glob over it may bring names in from: the module named
-    /// like its last segment, or like a name a `use` renames to that one
-    /// (`a` for `m` under `pub use crate::a as m;`, in turn), wherever it
-    /// is, and the library of a crate of that name. None for a path from
-    /// the standard library, which walks no module of the project.
-    fn glob_targets(&mut self, path: &str, segs: &[String], project_root: &Path) -> Vec<String> {
+    /// The modules a `use` path `segs` written in `path` may name, so a glob
+    /// over it may bring names in from: the modules named like its last
+    /// segment, or like a name a `use` renames to that one (`a` for `m`
+    /// under `pub use crate::a as m;`, in turn), wherever they are, a
+    /// file's own or an inline module of a file, and the library of a
+    /// crate of that name. None for a path from the standard library, which
+    /// walks no module of the project.
+    fn glob_targets(&mut self, path: &str, segs: &[String], project_root: &Path) -> Vec<Target> {
         if segs
             .first()
             .is_some_and(|root| STD_ROOTS.contains(&root.as_str()))
@@ -455,7 +492,7 @@ impl Rows {
             return Vec::new();
         };
         match last.as_str() {
-            "self" => return vec![path.to_string()],
+            "self" => return vec![Target::file(path.to_string())],
             "super" => {
                 let dir = module_dir(path);
                 let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
@@ -467,6 +504,7 @@ impl Rows {
                 ]
                 .into_iter()
                 .filter(|file| self.files.binary_search(file).is_ok())
+                .map(Target::file)
                 .collect();
             }
             "crate" => {
@@ -474,24 +512,62 @@ impl Rows {
                 return roots
                     .into_iter()
                     .filter(|file| self.files.binary_search(file).is_ok())
+                    .map(Target::file)
                     .collect();
             }
             _ => {}
         }
-        let mut targets: Vec<String> = Vec::new();
+        let mut targets: Vec<Target> = Vec::new();
         for name in self.module_names(last) {
             for file in &self.files {
-                if module_name(file) == Some(name.as_str()) && !targets.contains(file) {
-                    targets.push(file.clone());
+                let target = Target::file(file.clone());
+                if module_name(file) == Some(name.as_str()) && !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+            for target in self.inline_named(&name) {
+                if !targets.contains(&target) {
+                    targets.push(target);
                 }
             }
             for root in self.graph(project_root).lib_roots_named(&name) {
-                if self.files.binary_search(&root).is_ok() && !targets.contains(&root) {
-                    targets.push(root);
+                let target = Target::file(root);
+                if self.files.binary_search(&target.file).is_ok() && !targets.contains(&target) {
+                    targets.push(target);
                 }
             }
         }
         targets
+    }
+
+    /// The inline modules declared by `name`, in any file, before or after
+    /// this sync.
+    fn inline_named(&mut self, name: &str) -> Vec<Target> {
+        if self.inline.is_none() {
+            let mut inline: BTreeMap<String, Vec<Target>> = BTreeMap::new();
+            for path in &self.files {
+                for row in self.of(path) {
+                    for block in &row.blocks {
+                        let target = Target {
+                            file: path.clone(),
+                            block: block.clone(),
+                        };
+                        let named = block.rsplit('/').next().unwrap_or(block);
+                        let entry = inline.entry(named.to_string()).or_default();
+                        if !entry.contains(&target) {
+                            entry.push(target);
+                        }
+                    }
+                }
+            }
+            self.inline = Some(inline);
+        }
+        self.inline
+            .as_ref()
+            .expect("the inline modules are read")
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// `name`, and the names a `use` renames to it, in turn (any file's,
@@ -564,7 +640,7 @@ fn seeds(
             // A `use` that binds a module (`pub use crate::a as m;`): a
             // path written through it ends in what the module passes on.
             for target in rows.glob_targets(path, &segs, project_root) {
-                rows.passed_on(&target, project_root, 0, &mut BTreeSet::new(), names);
+                rows.passed_on(&target.file, project_root, 0, &mut BTreeSet::new(), names);
             }
         }
     }
@@ -860,6 +936,24 @@ mod tests {
         ));
         let in_block = row("mod mutex;\nfn f() {\n    use mutex::*;\n}\n");
         assert!(!has_glob(&in_block));
+    }
+
+    /// A glob sees all of an inline module from its own file and from a
+    /// file of a module declared inside it, the `pub` part from anywhere
+    /// else.
+    #[test]
+    fn an_inline_module_holds_its_file_and_the_files_below_it() {
+        let inner = Target {
+            file: "src/a.rs".to_string(),
+            block: "outer/inner".to_string(),
+        };
+        assert!(inner.holds("src/a.rs"));
+        assert!(inner.holds("src/a/outer/inner/child.rs"));
+        assert!(!inner.holds("src/a/outer.rs"));
+        assert!(!inner.holds("src/prelude.rs"));
+        let own = Target::file("src/sync/mod.rs".to_string());
+        assert!(own.holds("src/sync/child.rs"));
+        assert!(!own.holds("src/run.rs"));
     }
 
     #[test]
