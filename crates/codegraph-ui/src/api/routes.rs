@@ -489,6 +489,8 @@ mod tests {
         assert_eq!(split_route_name(" GET /x"), (None, " GET /x".into()));
     }
 
+    /// Upstream #2557: the engine's tests and examples, a singular
+    /// `__test__/` directory, and generated files.
     #[test]
     fn test_suites_and_generated_handlers_are_low_value() {
         let none = HashSet::new();
@@ -505,14 +507,30 @@ mod tests {
             "Sources/RouterTests.swift",
             "lib/router_test.dart",
             "src/api.pb.go",
+            // The engine's test predicate: an example app, a sample, a
+            // fixture, an end-to-end suite's mock server, test doubles.
+            "examples/express/routes.js",
+            "samples/app/urls.py",
+            "fixtures/app/routes.rb",
+            "e2e/mock-server.js",
+            "src/__mocks__/server.ts",
+            "server/routes_unittest.cc",
+            // `python test_.py` is a test file to the engine too.
+            "test_.py",
+            // The singular `__test__/`, in any case.
+            "src/__test__/app.js",
+            "Src/__Test__/App.js",
         ] {
             assert!(is_low_value_file(path, &none), "{path}");
         }
         for path in [
             "app/controllers/users_controller.rb",
             "src/server.ts",
-            "test_.py",
             "contest/app.ts",
+            // The old list's suffixes read these as tests.
+            "src/Latest.java",
+            "src/contest.cs",
+            "src/main/java/com/acme/samples/Routes.java",
         ] {
             assert!(!is_low_value_file(path, &none), "{path}");
         }

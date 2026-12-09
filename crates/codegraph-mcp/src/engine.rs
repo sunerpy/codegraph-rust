@@ -10963,17 +10963,48 @@ mod tests {
         assert!(!is_low_value_file("src/lib.rs"));
     }
 
-    /// Explore's low-value files are upstream `b635dd46`'s `isLowValue`
-    /// (OD-B23): each pattern on the lowercased path, `icon` and `i18n` as
-    /// whole ASCII words.
+    /// Explore's low-value files are upstream #2557's `isLowValue`: the
+    /// engine's wide test predicate (`scoring::is_test_file`: tests, and the
+    /// examples, samples, fixtures and benchmarks of a project's layout), a
+    /// singular `__test__/` directory, and `icon`/`icons`/`i18n` as whole ASCII
+    /// words, on the lowercased path.
     #[test]
-    fn ext_is_low_value_file_is_b635dd46s_is_low_value() {
+    fn ext_is_low_value_file_is_the_engine_test_predicate_with_icons_and_i18n() {
         for (path, low) in [
+            // The conventions upstream's #2557 names: C++ and Google test
+            // files, test-support folders, examples, and the singular
+            // `__test__/` the old list matched.
+            ("FooTest.cpp", true),
+            ("foo_unittest.cc", true),
+            ("pkg/testing/x.go", true),
+            ("__mocks__/x.ts", true),
+            ("examples/a/src/x.ts", true),
+            ("__test__/x.ts", true),
+            ("lib/__Test__/x.ts", true),
+            ("e2e/checkout.ts", true),
+            ("a_test.c", true),
+            ("core/data-test/src/x.kt", true),
+            ("src/jvmTest/kotlin/X.kt", true),
+            ("samples/x.ts", true),
+            ("fixtures/x.ts", true),
+            ("benchmarks/x.ts", true),
+            // Upstream's false positives of the old list are gone.
+            ("Latest.java", false),
+            ("contest.cs", false),
+            ("lexicon.ts", false),
+            // A sample by name below `src/` is production code by layout.
+            ("src/main/kotlin/com/google/samples/apps/x.kt", false),
+            // Upstream's `isTestPath` reads `unittests/` as a test tree; the
+            // Rust predicate does not yet, so this one stays.
+            ("unittests/x.cc", false),
+            // Neither predicate reads a repo-root `testing/` or `__tests__/`
+            // as a test directory; one under another segment is.
+            ("testing/x.go", false),
+            ("__tests__/a.ts", false),
+            ("src/__tests__/a.ts", true),
             // A test directory, at the root or under another segment.
             ("test/a.ts", true),
             ("src/tests/a.ts", true),
-            ("__tests__/a.ts", true),
-            ("__test__/a.ts", true),
             ("specs/a.ts", true),
             ("spec/a.rb", true),
             ("contest/a.ts", false),
@@ -10987,34 +11018,33 @@ mod tests {
             ("foo_test.py", true),
             ("foo_testing.py", false),
             ("user_spec.rb", true),
-            ("user_specs.rb", false),
+            ("user_specs.rb", true),
             ("user_test.rb", true),
-            ("user_tests.rb", false),
+            ("user_tests.rb", true),
             ("baz_test.dart", true),
-            ("baz_tests.dart", false),
-            // JavaScript and TypeScript.
+            ("baz_tests.dart", true),
+            // JavaScript and TypeScript, any extension.
             ("src/a.test.ts", true),
             ("src/a.spec.jsx", true),
-            ("src/a.test.mjs", false),
-            ("foo.test.go", false),
-            // JVM, .NET and Swift class names.
+            ("src/a.test.mjs", true),
+            ("foo.test.go", true),
+            // JVM, .NET and Swift class names, capital-led.
             ("FooTest.java", true),
             ("BarSpec.scala", true),
             ("BazTests.kt", true),
-            // Upstream's own false positive, kept as it was (#2557 is next).
-            ("Latest.java", true),
-            ("FooTester.java", false),
+            ("FooTester.java", true),
             ("FooTests.cs", true),
             ("FooSpec.cs", true),
-            ("FooSpecs.cs", false),
+            ("FooSpecs.cs", true),
             ("BarTests.swift", true),
-            ("BarSpec.swift", false),
+            ("BarSpec.swift", true),
+            ("FOOTEST.JAVA", false),
+            ("Specs/A.ts", true),
             // Icons and translations, as whole ASCII words.
             ("icons/x.svg", true),
             ("assets/icon.svg", true),
             ("src/icon-button.ts", true),
             ("éicon.svg", true),
-            ("lexicon.ts", false),
             ("silicon.ts", false),
             ("iconic.ts", false),
             ("i18n/en.json", true),
@@ -11022,15 +11052,7 @@ mod tests {
             ("éi18n.json", true),
             ("i18next.ts", false),
             ("xi18n.ts", false),
-            // Lowercased first.
-            ("Specs/A.ts", true),
-            ("FOOTEST.JAVA", true),
             ("SRC/ICONS/X.SVG", true),
-            // The engine's test predicate reads these as tests; upstream's
-            // explore here did not.
-            ("e2e/checkout.ts", false),
-            ("foo_unittest.cc", false),
-            ("a_test.c", false),
             ("src/lib.rs", false),
         ] {
             assert_eq!(is_low_value_file(path), low, "{path}");
@@ -11053,11 +11075,9 @@ mod tests {
             is_test_file("apps/web/e2e/login.ts"),
             "a nested e2e/ tree is a test tree"
         );
-        // Explore's low-value files are upstream `b635dd46`'s own patterns
-        // (OD-B23), which have no `e2e/`: an e2e tree is a test tree for the
-        // blast radius and the indirect-test note, not a file explore's hard
-        // filter drops.
-        assert!(!is_low_value_file("e2e/checkout.ts"));
+        // Explore's low-value files read the engine's test predicate
+        // (upstream #2557), so its hard filter drops an e2e tree too.
+        assert!(is_low_value_file("e2e/checkout.ts"));
         // Negative: `e2e` must be a whole path SEGMENT, never a substring.
         assert!(
             !is_test_file("src/route2e2e.ts"),

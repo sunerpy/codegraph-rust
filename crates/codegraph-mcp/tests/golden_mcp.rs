@@ -876,6 +876,282 @@ fn explore_surfaces_dynamic_boundary_section() {
     );
 }
 
+/// Write `files` under a fresh temp project and return its root.
+fn write_fixture_tree(files: &[(&str, &str)]) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base =
+        std::env::temp_dir().join(format!("cg-mcp-res-{}-{nanos}-{seq}", std::process::id()));
+    for (rel, src) in files {
+        let dst = base.join(rel);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&dst, src).unwrap();
+    }
+    base
+}
+
+/// [`index_fixture`] plus the resolver, so a call into another file has its
+/// edge.
+fn index_resolved_fixture(files: &[(&str, &str)]) -> TestProject {
+    let project = TestProject {
+        path: write_fixture_tree(files),
+    };
+    let rels: Vec<&str> = files.iter().map(|(rel, _)| *rel).collect();
+    index_resolved_tree(project.path(), &rels);
+    project
+}
+
+/// Index the files `rels` names under `base`, as they are on disk, and resolve
+/// the references between them. A file without a language is left out.
+fn index_resolved_tree(base: &Path, rels: &[&str]) {
+    use codegraph_core::node_id::hash_content;
+    use codegraph_core::types::{FileRecord, Language};
+    use codegraph_extract::engine::{detect_language, extract_file};
+    use codegraph_resolve::{ReferenceResolver, StoreResolutionContext};
+    use codegraph_store::Store;
+
+    let mut store = Store::open(&base.join(".codegraph").join("codegraph.db")).unwrap();
+    let mut indexed = Vec::new();
+    for rel in rels {
+        if detect_language(rel) == Language::Unknown {
+            continue;
+        }
+        let source = fs::read_to_string(base.join(rel)).unwrap();
+        let metadata = fs::metadata(base.join(rel)).unwrap();
+        let modified_at = metadata
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let result = extract_file(base, rel).unwrap();
+        store
+            .upsert_file(&FileRecord {
+                path: (*rel).to_string(),
+                content_hash: hash_content(&source),
+                language: detect_language(rel),
+                size: metadata.len() as i64,
+                modified_at,
+                indexed_at: 0,
+                node_count: result.nodes.len() as i64,
+                errors: Vec::new(),
+                generated: false,
+            })
+            .unwrap();
+        store.upsert_nodes(&result.nodes).unwrap();
+        store.insert_edges(&result.edges).unwrap();
+        store
+            .insert_unresolved_refs(&result.unresolved_references)
+            .unwrap();
+        indexed.push((*rel).to_string());
+    }
+    let mut resolver = ReferenceResolver::new(base.to_string_lossy().to_string());
+    resolver.initialize(&StoreResolutionContext::new(&store, base.to_string_lossy()));
+    resolver
+        .extract_and_persist_frameworks(&mut store, &indexed)
+        .unwrap();
+    resolver.run_post_extract(&mut store).unwrap();
+    resolver.resolve_and_persist(&mut store).unwrap();
+    drop(store);
+    let paths = codegraph_core::IndexPaths::resolve(base, None).unwrap();
+    codegraph_store::test_support::finalize_current_test_fixture(&paths).unwrap();
+}
+
+/// The blast-radius entry `explore` prints for `name`, or `""`.
+fn blast_radius_line(text: &str, name: &str) -> String {
+    let lead = format!("- `{name}`");
+    text.lines()
+        .find(|line| line.starts_with(&lead))
+        .unwrap_or_default()
+        .to_string()
+}
+
+const RUST_UNIT_TESTS_CARGO: &str =
+    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+const RUST_UNIT_TESTS_STORE: &str = concat!(
+    "pub fn create_note() -> u32 { 1 }\n",
+    "pub fn inline_target() -> u32 { 2 }\n",
+    "pub fn prod_only_target() -> u32 { 3 }\n",
+    "pub fn not_test_target() -> u32 { 4 }\n",
+    "\n",
+    "#[cfg(test)]\n",
+    "mod tests;\n",
+    "\n",
+    "#[cfg(test)]\n",
+    "mod inline_tests {\n",
+    "    use super::*;\n",
+    "    #[test]\n",
+    "    fn checks_inline() { let n = inline_target(); assert_eq!(n, 2); }\n",
+    "}\n",
+    "\n",
+    "#[cfg(not(test))]\n",
+    "mod real {\n",
+    "    use super::*;\n",
+    "    pub fn uses_not_test() -> u32 { not_test_target() }\n",
+    "}\n",
+);
+
+const RUST_UNIT_TESTS_STORE_TESTS: &str = concat!(
+    "use super::*;\n",
+    "#[test]\n",
+    "fn checks_create_note() { let n = create_note(); assert_eq!(n, 1); }\n",
+);
+
+const RUST_UNIT_TESTS_API: &str = concat!(
+    "use crate::store::{create_note, prod_only_target};\n",
+    "pub fn handler() -> u32 { create_note() + prod_only_target() }\n",
+);
+
+/// Upstream `explore-blast-radius.test.ts`'s Rust project (#3265): a store
+/// with an out-of-line `#[cfg(test)] mod tests;`, an inline
+/// `#[cfg(test)] mod inline_tests`, a `#[cfg(not(test))] mod real`, and an
+/// API module calling into it.
+fn index_rust_unit_tests_fixture() -> TestProject {
+    index_resolved_fixture(&[
+        ("Cargo.toml", RUST_UNIT_TESTS_CARGO),
+        ("src/lib.rs", "pub mod store;\npub mod api;\n"),
+        ("src/store.rs", RUST_UNIT_TESTS_STORE),
+        ("src/store/tests.rs", RUST_UNIT_TESTS_STORE_TESTS),
+        ("src/api.rs", RUST_UNIT_TESTS_API),
+    ])
+}
+
+/// Upstream #3265: a `tests.rs` that the parent's `#[cfg(test)] mod tests;`
+/// loads is a test file in the blast radius, though its path is no test path.
+#[test]
+fn explore_blast_radius_counts_a_cfg_test_module_file_as_a_test() {
+    let project = index_rust_unit_tests_fixture();
+    let text = explore_text(project.path(), "create_note");
+    let line = blast_radius_line(&text, "create_note");
+    assert!(line.contains("in `src/api.rs`"), "{line}\n{text}");
+    assert!(
+        line.contains("tests: `src/store/tests.rs`"),
+        "the #[cfg(test)] mod tests; file must read as a test: {line}\n{text}"
+    );
+}
+
+/// Upstream #3265: a caller inside an inline `#[cfg(test)]` module is a test.
+/// Callers are judged one by one, so the file counts as a test file while the
+/// production code beside the module stays production code.
+#[test]
+fn explore_blast_radius_counts_an_inline_cfg_test_caller_as_a_test() {
+    let project = index_rust_unit_tests_fixture();
+    let text = explore_text(project.path(), "inline_target");
+    let line = blast_radius_line(&text, "inline_target");
+    assert!(
+        line.contains("tests: `src/store.rs`"),
+        "a caller inside #[cfg(test)] mod inline_tests must read as a test: {line}\n{text}"
+    );
+    assert!(!line.contains("no tests found"), "{line}");
+}
+
+/// Upstream #3265's negatives: a production caller and a caller inside a
+/// `#[cfg(not(test))]` module are no tests.
+#[test]
+fn explore_blast_radius_keeps_production_and_cfg_not_test_callers_out_of_the_tests() {
+    let project = index_rust_unit_tests_fixture();
+    let prod = blast_radius_line(
+        &explore_text(project.path(), "prod_only_target"),
+        "prod_only_target",
+    );
+    assert!(prod.contains("in `src/api.rs`"), "{prod}");
+    assert!(!prod.contains("tests:"), "{prod}");
+    let not_test = blast_radius_line(
+        &explore_text(project.path(), "not_test_target"),
+        "not_test_target",
+    );
+    assert!(not_test.contains("in `src/store.rs`"), "{not_test}");
+    assert!(!not_test.contains("tests:"), "{not_test}");
+}
+
+/// Upstream #3343: a Rust file named like no identifier is no module a parent
+/// declares. Explore still answers, and the `tests.rs` beside it is a test.
+#[test]
+fn explore_blast_radius_reads_past_a_rust_file_named_like_no_identifier() {
+    let project = index_resolved_fixture(&[
+        ("Cargo.toml", RUST_UNIT_TESTS_CARGO),
+        ("src/lib.rs", "pub mod store;\n"),
+        (
+            "src/store.rs",
+            "pub fn create_note() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests;\n",
+        ),
+        ("src/store/tests.rs", RUST_UNIT_TESTS_STORE_TESTS),
+        (
+            "src/store/odd(name.rs",
+            "use crate::store::create_note;\npub fn odd_caller() -> u32 { create_note() }\n",
+        ),
+    ]);
+    let text = explore_text(project.path(), "create_note");
+    let line = blast_radius_line(&text, "create_note");
+    assert!(line.contains("`src/store/odd(name.rs`"), "{line}\n{text}");
+    assert!(
+        line.contains("tests: `src/store/tests.rs`"),
+        "{line}\n{text}"
+    );
+}
+
+/// Guard: a caller file edited since the last sync is judged by its path
+/// alone, and so is a file whose parent module file was edited: neither
+/// drifted source is read for its `#[cfg(test)]` modules.
+#[test]
+fn explore_blast_radius_judges_a_drifted_caller_file_by_its_path() {
+    let project = index_rust_unit_tests_fixture();
+    let store = project.path().join("src/store.rs");
+    fs::write(&store, format!("{RUST_UNIT_TESTS_STORE}// edited\n")).unwrap();
+    let inline = blast_radius_line(
+        &explore_text(project.path(), "inline_target"),
+        "inline_target",
+    );
+    assert!(inline.contains("in `src/store.rs`"), "{inline}");
+    assert!(!inline.contains("tests:"), "{inline}");
+    let create = blast_radius_line(&explore_text(project.path(), "create_note"), "create_note");
+    assert!(create.contains("`src/store/tests.rs`"), "{create}");
+    assert!(!create.contains("tests:"), "{create}");
+}
+
+/// Guard: a parent module file that links outside the project is not read,
+/// though its record matches what the link leads to, so the file it declares
+/// under `#[cfg(test)]` stays a production caller.
+#[cfg(unix)]
+#[test]
+fn explore_blast_radius_does_not_read_a_parent_module_outside_the_project() {
+    struct Outside(PathBuf);
+    impl Drop for Outside {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let project = TestProject {
+        path: write_fixture_tree(&[
+            ("Cargo.toml", RUST_UNIT_TESTS_CARGO),
+            ("src/lib.rs", "pub mod store;\npub mod api;\n"),
+            ("src/store/tests.rs", RUST_UNIT_TESTS_STORE_TESTS),
+            ("src/api.rs", RUST_UNIT_TESTS_API),
+        ]),
+    };
+    let outside = Outside(project.path().with_extension("outside"));
+    fs::create_dir_all(&outside.0).unwrap();
+    let target = outside.0.join("store.rs");
+    fs::write(&target, RUST_UNIT_TESTS_STORE).unwrap();
+    std::os::unix::fs::symlink(&target, project.path().join("src/store.rs")).unwrap();
+    index_resolved_tree(
+        project.path(),
+        &[
+            "src/lib.rs",
+            "src/store.rs",
+            "src/store/tests.rs",
+            "src/api.rs",
+        ],
+    );
+    let line = blast_radius_line(&explore_text(project.path(), "create_note"), "create_note");
+    assert!(line.contains("`src/store/tests.rs`"), "{line}");
+    assert!(!line.contains("tests:"), "{line}");
+}
+
 #[test]
 fn check_tool_reports_no_cycles_on_acyclic_mini_corpus() {
     let project = setup_mini_project();
