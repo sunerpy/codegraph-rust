@@ -98,6 +98,12 @@ build, formatting, workflow/shell lint, repository guardrails, and script
 fixtures. Coverage is informational; never delete or weaken tests to move a
 percentage.
 
+The script fixtures (`make script-tests`) must also pass on macOS with the
+system `/bin/bash` 3.2 and BSD tools, and CI's macOS job runs them there. The
+scripts they execute, including the workflow steps a harness runs, therefore
+do not use bash 4 builtins such as `mapfile`, do not expand an array that can
+be empty under `set -u`, and do not use GNU-only options such as `sed -i`.
+
 ## Releases
 
 Do not edit workspace versions, the release manifest, the scaffold version

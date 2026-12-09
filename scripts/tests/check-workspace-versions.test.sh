@@ -168,7 +168,9 @@ printf '=== workspace-version gate fixture harness ===\n'
 DIR_A="$WORK/drift"
 make_base_workspace "$DIR_A" "$V"
 # Rewrite ONLY the lock member versions to 0.40.3 (manifests stay 0.40.4).
-sed -i 's/^version = "0.40.4"$/version = "0.40.3"/' "$DIR_A/Cargo.lock"
+sed 's/^version = "0.40.4"$/version = "0.40.3"/' "$DIR_A/Cargo.lock" \
+    > "$DIR_A/Cargo.lock.next"
+mv "$DIR_A/Cargo.lock.next" "$DIR_A/Cargo.lock"
 run_scenario "A_manifest_lock_drift" "$DIR_A" 1 "out of date|MISMATCH|0\.40\.3"
 
 # Scenario B — package-set mismatch: a source-less vendored crate is listed in

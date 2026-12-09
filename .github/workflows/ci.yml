@@ -267,6 +267,18 @@ jobs:
       - name: Run the daemon tests
         run: cargo test -p codegraph-daemon --locked
 
+      - name: Require the fixture parser
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' \
+            || python3 -m pip install --break-system-packages PyYAML==6.0.3 \
+            || python3 -m pip install PyYAML==6.0.3
+
+      # The script fixtures on macOS: the system /bin/bash 3.2 and BSD sed,
+      # grep and awk run the scripts and the workflow steps they execute.
+      - name: Run the script fixtures
+        run: make --no-print-directory script-tests
+
   ui:
     name: UI
     runs-on: ubuntu-24.04
@@ -385,7 +397,8 @@ jobs:
             echo "::error title=CI gate::the needs context was not a non-empty object; failing closed"
             exit 1
           fi
-          mapfile -t rows < <(
+          rows=()
+          while IFS= read -r row || [ -n "$row" ]; do rows+=("$row"); done < <(
             printf '%s' "$NEEDS_JSON" \
               | jq -r 'to_entries | sort_by(.key)[] | "\(.key)\t\(.value.result // "<missing>")"'
           )
