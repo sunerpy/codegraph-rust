@@ -374,6 +374,30 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-09 — `f4c4dae9` (#3095) PORTED: `initialize` gives hosts the server's title and icon; the icon is this repository's mark
+
+The v1.6.4 audit recorded `f4c4dae9` (row 146) as `PORT`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md): every
+`initialize` answer's `serverInfo` had only `name` and `version`, on the
+direct path, the hand-rolled server and the daemon proxy alike. This change
+ports the title and the embedded icon; the audit row stays as recorded. It is
+on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `f4c4dae9` `serverInfo` title and one embedded SVG icon | **PORT** | `SERVER_INFO` (`src/mcp/session.ts` @ `f4c4dae9`): `title: 'CodeGraph'`, `icons: [{ src: 'data:image/svg+xml;base64,…', mimeType: 'image/svg+xml' }]`, no `sizes` (`@modelcontextprotocol/sdk` 1.18 typed it as a string), no `_meta.icons` and no icon on any tool; the daemon proxy answers with the same object; `__tests__/mcp-initialize.test.ts`, `__tests__/mcp-daemon.test.ts` | `server_info` (`crates/codegraph-mcp/src/server_info.rs`), which the rmcp handler's `get_info` and `initialize_result` both use; the hand-rolled server and the daemon proxy (`initialize_result_for`) answer with `initialize_result`. The SVG is a string constant, encoded once with `base64` 0.23, the version rmcp already uses (Cargo.lock gains no package) | `initialize` answers gain `serverInfo.title` and `serverInfo.icons`; `name`, `version`, `capabilities` and `instructions` unchanged; MCP golden `initialize.json` re-captured ([`equivalence.md`](../equivalence.md#v0580-regeneration-log)); no graph or schema change ([`mcp.md`](../mcp.md)) | `crates/codegraph-mcp/tests/golden_mcp.rs` (`initialize_matches_golden`) and `rmcp_parity.rs` (the initialize fixture) assert the title, the single icon and its keys `mimeType` and `src`; the `server.rs` unit tests `initialize_icon_is_svg_shapes_with_nothing_to_run_or_fetch` and `initialize_icon_is_the_site_logo_without_its_comment`; `crates/codegraph-cli/tests/rmcp_serve_direct.rs` requires the direct server's `serverInfo` to equal the proxy's; `proxy_e2e.rs` and the proxy unit test compare the proxy's answer with `initialize_result` |
+| `f4c4dae9` the icon's image | **KEEP-RUST** | upstream's icon is its website's favicon (`site/public/favicon.svg`) on a light tile: three lines and three circles | the viewer's BrandMark (`ui/src/components/BrandMark.svelte`) as `docs/site/public/codegraph-logo.svg` serves it, without its comment: an outlined node, a filled node and the edge between them on a navy tile | the image differs from upstream's; the fields and their shape are the same | `initialize_icon_is_the_site_logo_without_its_comment` keeps the constant equal to the website's file |
+
+The icon is KEEP-RUST because CodeGraph Rust is a separate product with its
+own mark: its website and its viewer already show the BrandMark, and a host
+that draws the server's icon should show that mark, not the upstream site's.
+The unit test ports upstream's "nothing but shapes" check to this mark: only
+`svg`, `rect` and `path` elements, and no `href`, `url(`, `<script`, `style` or
+`on…` attribute. Which hosts show the title and the icon comes from upstream's
+commit message (Codex keeps both for its app, opencode reads the title, and
+Claude Code connects with them and keeps showing the configured name); it was
+not checked here.
+
 ### 2026-12-09 — `v0.57.1` RELEASED: the 2026-12-05 to 2026-12-09 changes shipped
 
 Release-please PR [#406](https://github.com/sunerpy/codegraph-rust/pull/406)

@@ -3,10 +3,19 @@
 `codegraph serve --mcp` runs a newline-delimited JSON-RPC MCP server over
 stdin/stdout. It does **not** use LSP `Content-Length` framing.
 
-Protocol handshake: `initialize` returns `serverInfo.name: "codegraph"`.
-`serverInfo.version` reports the running binary's crate version (from
+Protocol handshake: `initialize` returns `serverInfo.name: "codegraph"`, the
+name hosts key on, and `serverInfo.title: "CodeGraph"`, the name a host may show
+instead. `serverInfo.version` reports the running binary's crate version (from
 `CARGO_PKG_VERSION`), so it tracks releases automatically rather than being
-hardcoded.
+hardcoded. `serverInfo.icons` holds one icon: the CodeGraph mark (the viewer's
+BrandMark, the website's `codegraph-logo.svg` without its comment) as an
+embedded `data:image/svg+xml;base64,` URI with `mimeType: "image/svg+xml"`, so
+no host has to fetch it. The icon has no `sizes`: the field says nothing about
+an SVG, and an SDK that typed it as a string, as `@modelcontextprotocol/sdk` 1.18
+did, fails the handshake on the array form. `title` and `icons` are optional
+fields of the MCP schema, and whether a host shows them is up to the host. The
+direct server and the daemon proxy, which answers `initialize` itself, send the
+same `serverInfo`.
 
 `protocolVersion` is negotiated, not fixed. The server is built on `rmcp`, with
 its default features off.

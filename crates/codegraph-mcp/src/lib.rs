@@ -34,6 +34,7 @@ pub mod rmcp_session;
 pub(crate) mod roots;
 pub mod schemas;
 pub mod server;
+pub(crate) mod server_info;
 
 pub use auto_init::{AutoInit, AutoInitPolicy, AutoInitializer, BuildExit, BuildWaiter};
 pub use engine::CodeGraphEngine;

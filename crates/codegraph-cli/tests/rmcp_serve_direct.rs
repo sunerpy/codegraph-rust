@@ -172,6 +172,13 @@ fn serve_mcp_direct_routes_through_rmcp_handler() {
         json!("codegraph"),
         "the rmcp handler must identify as codegraph"
     );
+    // The daemon proxy answers `initialize` from `initialize_result_for`, so a
+    // host sees the same serverInfo whichever way it reaches the server.
+    assert_eq!(
+        init_resp["result"]["serverInfo"],
+        codegraph_mcp::initialize_result()["serverInfo"],
+        "the direct and proxied serverInfo must be the same"
+    );
 
     // The MCP spec requires the `initialized` notification after initialize.
     let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
