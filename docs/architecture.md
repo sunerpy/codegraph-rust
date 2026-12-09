@@ -1320,13 +1320,14 @@ file's row before and after the change and touches only the names whose reach mo
 and item of a module-level `use` that came or went; for a glob, and for a `use` that binds a
 module (`pub use crate::a as m;`, whose paths end in the module's items), the items (and what
 they pass on, through their own globs) of the modules named like the path's last segment,
-or like a name a `use` renames to it, and of a crate of that name (none for a path from `std`,
+or like a name a `use` renames to it, a file's own or one declared inline in any file (all of
+that file's items count), and of a crate of that name (none for a path from `std`,
 `core`, `alloc` or `proc_macro`), a glob's read as the resolver's lookup reads them: at each
 module's own level, all of a module the glob's file is inside (`use super::*;` sees its parent's
 private `use`s), the `pub` part of any other; for a `#[path]` attribute that came or went, the items of the files the
 module's name gives; for an inline module that came or went, or braces that stopped closing or a `use` that stopped reading, the
 file's own items and those of the file the module shadows, and for the braces or the `use`, the names
-its `use`s bind and what its globs bring in, which a path through it, or through a module that
+its `use`s bind, the items they rename and what its globs bring in, which a path through it, or through a module that
 globs it, reaches only while the walk follows it; for a Rust file that came or went, which
 a module path walks through or no longer can whatever the file declares, what each Rust file below
 its module's directory passes on — never a whole language; a name a
