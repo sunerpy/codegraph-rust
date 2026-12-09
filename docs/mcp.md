@@ -17,6 +17,24 @@ fields of the MCP schema, and whether a host shows them is up to the host. The
 direct server and the daemon proxy, which answers `initialize` itself, send the
 same `serverInfo`.
 
+An OpenCode client reads the tool names the way OpenCode lists them. OpenCode
+registers a direct MCP tool as `<server key>_<tool name>`, so under the key
+`codegraph` that `codegraph install` writes, its model sees `codegraph_explore`
+as `codegraph_codegraph_explore`. When the client's `clientInfo.name` is
+`opencode` (in any case, with white space around it ignored), the `initialize`
+instructions and the `tools/list` descriptions name every tool
+`codegraph_codegraph_<tool>`, and a sentence under the instructions' title says
+that a server registered under another key has that key in place of the first
+`codegraph_`. Each tool keeps its `name`, since OpenCode adds the prefix
+itself, and nothing else in the text changes: the `codegraph` CLI commands and
+the `CODEGRAPH_*` variables read as they do for every other client. A
+2026-07-28 client names itself in each request's `_meta`
+(`io.modelcontextprotocol/clientInfo`), and `server/discover`, which carries
+the instructions there, and `tools/list` follow the same rule. The direct
+server and the daemon proxy, the `tools/list` it answers itself and the ones it
+forwards, give the same client the same text. Every other client, and one that
+gives no name, gets the plain text byte for byte.
+
 `protocolVersion` is negotiated, not fixed. The server is built on `rmcp`, with
 its default features off.
 
@@ -397,6 +415,12 @@ slightly longer than 50,000 bytes.
 returns the symbols relevant to a query, their verbatim source grouped by file,
 plus the call/impact graph around them. Prefer it over individual `callers`/
 `callees` chains when surveying an unfamiliar area.
+
+`maxFiles` caps how many files an answer shows source from, between 1 and 20.
+Its schema has no `default`: left out, it is sized to the project, 4 files
+below 150 indexed files, 5 below 500 and 8 otherwise. The answer is also capped
+in characters by project size, from 13,000 to 24,000, so a higher `maxFiles`
+spreads that budget over more files rather than returning more text.
 
 When the query names two or more callables that a call chain of three or more
 connects, the response opens with a **Flow** section: the longest chain among

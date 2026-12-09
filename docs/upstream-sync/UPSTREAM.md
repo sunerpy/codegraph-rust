@@ -374,6 +374,28 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-10 — `0b238452` and the MCP half of `c4ecf345` (#3403) PORTED: explore's `maxFiles` states the real default, and an OpenCode client reads the tool names the way OpenCode lists them
+
+The v1.6.4 audit recorded `0b238452` (row 57) and `c4ecf345` (row 311) as
+`PORT`, in [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). The
+installer half of `c4ecf345` landed on 2026-12-05 (#407, the entry below). This
+change ports `0b238452`'s `maxFiles` text and the MCP half of `c4ecf345`; the
+audit rows stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `0b238452` explore `maxFiles` | **PORT** | `codegraph_explore`'s `maxFiles` in `src/mcp/tools.ts` @ `0b238452`: no `default`, and the description gives the size-based default (4 files below 150 indexed files, 5 below 500, 8 otherwise, 1–20) and the 13K–24K character cap | `crates/codegraph-mcp/src/tools_list.json`, upstream's description verbatim; the numbers are `get_explore_output_budget`'s (`explore_budget.rs`) and the handler's clamp (`engine.rs`) | `tools/list` drops `maxFiles.default` (12) and changes its description; MCP golden `tools_list.json` ([`equivalence.md`](../equivalence.md#v0580-regeneration-log)); no graph or schema change ([`mcp.md`](../mcp.md#tool-usage-notes)) | `schemas.rs` `explore_max_files_states_the_size_based_default` (no `default`; the counts, tier bounds and caps derived from the budget); `golden_mcp.rs` `tools_list_matches_upstream_names_and_schemas` and `rmcp_parity.rs` require the input schemas to equal the golden |
+| `0b238452` explore `query` text | **N/A** | the same commit drops "no prior codegraph_search needed" because upstream's default tool list leaves `codegraph_search` out | Rust's `query` description has no such sentence, and its default tool list includes `codegraph_search` | none | none |
+| `c4ecf345` MCP half | **PORT** | `isOpenCodeClient`, `withOpenCodeToolNames` (`src/mcp/opencode-tool-names.ts`), `OPENCODE_SERVER_KEY_NOTE` and `openCodeInstructions` (`src/mcp/server-instructions.ts`), `instructionsForClient` and `toolsForClient` (`src/mcp/session.ts`), and the proxy's local handshake (`src/mcp/proxy.ts`) | `is_opencode_client`, `OPENCODE_SERVER_KEY_NOTE`, `opencode_instructions` and `tools_for_client` (`crates/codegraph-mcp/src/opencode.rs`), `instructions_for_client` (`instructions.rs`); the rmcp handler's `initialize`, `discover` and `list_tools` (`rmcp_handler.rs`), the hand-rolled server's `initialize` and `tools/list` with `initialize_result_for(requested, client)` (`server.rs`), and the daemon proxy's local `initialize` and `tools/list` (`crates/codegraph-daemon/src/proxy.rs`) | a client whose `clientInfo.name` is `opencode` (any case, white space around it ignored) reads every tool name as `codegraph_codegraph_<tool>` in the instructions and the tool and parameter descriptions, with the server-key sentence under the title; tool names and every other client's bytes unchanged; new MCP golden `initialize_opencode.json`; no graph or schema change ([`mcp.md`](../mcp.md)) | `opencode.rs` and `instructions.rs` unit tests; `golden_mcp.rs` (`an_opencode_client_reads_the_tool_names_the_way_opencode_lists_them`, `other_clients_read_the_golden_handshake`, `initialize_opencode_matches_golden`); `rmcp_parity.rs` (the `initialize_opencode` fixture, `an_opencode_client_of_an_rmcp_session_reads_the_tool_names_the_way_opencode_lists_them`, `an_opencode_client_of_the_per_request_lifecycle_reads_the_tool_names_the_way_opencode_lists_them`); the proxy unit test `pump_host_to_daemon_names_the_tools_the_way_opencode_lists_them`; `crates/codegraph-cli/tests/proxy_e2e.rs` `an_opencode_client_reads_the_same_handshake_through_the_proxy_as_direct` |
+
+The rewrite covers every name in `schemas::TOOL_NAMES`, as upstream's covers
+every tool it defines. Upstream picks the text by the name the `initialize`
+gave; the Rust handler also reads the name a 2026-07-28 request gives in its
+`_meta`, so a client of that revision gets the same text from
+`server/discover`, which carries the instructions there, and from `tools/list`.
+The proxied `tools/list` the daemon answers is picked by the `initialize` the
+proxy primed the daemon's session with, which is the host's own.
+
 ### 2026-12-09 — `f4c4dae9` (#3095) PORTED: `initialize` gives hosts the server's title and icon; the icon is this repository's mark
 
 The v1.6.4 audit recorded `f4c4dae9` (row 146) as `PORT`, in
