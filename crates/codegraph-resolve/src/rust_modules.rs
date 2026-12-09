@@ -881,6 +881,95 @@ fn package_name(text: &str) -> Option<String> {
     None
 }
 
+/// What a manifest's `edition` field says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditionField {
+    /// `edition = "2021"`: the value as written.
+    Written(String),
+    /// `edition.workspace = true` (or `edition = { workspace = true }`): the
+    /// workspace root's `[workspace.package] edition`.
+    Inherited,
+}
+
+/// The `edition` field of a manifest's `[table]` (`package`, or
+/// `workspace.package`), `None` when the table writes none.
+fn edition_field(text: &str, table: &str) -> Option<EditionField> {
+    let header = format!("[{table}]");
+    let mut inside = false;
+    for raw in text.lines() {
+        let line = manifest_line(raw);
+        if line.starts_with('[') {
+            inside = line == header;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("edition") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if let Some(dotted) = rest.strip_prefix('.') {
+            if workspace_field().is_match(dotted) && dotted.trim_start().starts_with("workspace") {
+                return Some(EditionField::Inherited);
+            }
+            continue;
+        }
+        let Some(value) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.starts_with('{') {
+            return Some(if workspace_field().is_match(value) {
+                EditionField::Inherited
+            } else {
+                EditionField::Written(value.to_string())
+            });
+        }
+        return Some(EditionField::Written(
+            value.trim_matches(['"', '\'']).trim().to_string(),
+        ));
+    }
+    None
+}
+
+/// Whether a manifest makes its directory a workspace's root: it writes a
+/// `[workspace]` table (or a `[workspace.…]` one, which implies it).
+fn is_workspace_manifest(text: &str) -> bool {
+    text.lines()
+        .map(manifest_line)
+        .any(|line| line == "[workspace]" || line.starts_with("[workspace."))
+}
+
+/// Whether the package of the manifest in `dir` is a Rust 2015 crate: its
+/// `[package]` writes no `edition`, or `"2015"`, or inherits `"2015"` from
+/// the `[workspace.package]` of its workspace's root (the nearest manifest
+/// at or above `dir` that is one). Any other value, one not recognized, and
+/// an inherited one the root does not write (or no root) read as 2018 or
+/// later.
+fn is_edition_2015(manifests: &BTreeMap<String, String>, dir: &str) -> bool {
+    let Some(text) = manifests.get(dir) else {
+        return false;
+    };
+    match edition_field(text, "package") {
+        None => true,
+        Some(EditionField::Written(value)) => value == "2015",
+        Some(EditionField::Inherited) => {
+            let mut at = dir.to_string();
+            loop {
+                if let Some(root) = manifests.get(&at).filter(|text| is_workspace_manifest(text)) {
+                    return edition_field(root, "workspace.package")
+                        == Some(EditionField::Written("2015".to_string()));
+                }
+                if at.is_empty() {
+                    return false;
+                }
+                at = parent_dir(&at);
+            }
+        }
+    }
+}
+
 /// The target roots a manifest names with a `path` of their own: `[lib]`,
 /// each `[[bin]]`, and each `[[example]]`, `[[test]]` and `[[bench]]`, as
 /// written.
@@ -957,6 +1046,9 @@ pub(crate) struct RustCrate {
     pub(crate) bins: Vec<String>,
     /// The examples', tests' and benches' roots its manifest gives a `path`.
     pub(crate) others: Vec<String>,
+    /// Whether it is a Rust 2015 crate ([`is_edition_2015`]), whose `use`
+    /// paths start from its root.
+    pub(crate) edition_2015: bool,
 }
 
 /// The project's crates and which of them each depends on.
@@ -1014,6 +1106,7 @@ impl RustCrateGraph {
                     lib: lib.and_then(|lib| manifest_join(dir, &lib)),
                     bins: files(bins),
                     others: files(others),
+                    edition_2015: is_edition_2015(manifests, dir),
                     ..RustCrate::default()
                 },
             );
@@ -1117,13 +1210,35 @@ pub(crate) enum Walked {
     Outside,
 }
 
+/// Why a walk stops short of a module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stopped {
+    /// A step names a module the project does not hold: the module it is
+    /// looked up in declares none by that name, binds none by a `use`, and
+    /// brings none in by a glob, and the name is no crate's. Nothing is
+    /// behind it.
+    Nowhere,
+    /// A step can't be followed: a module a `#[path]` puts elsewhere, a
+    /// name a `use` takes from outside the project or binds through a
+    /// module that can't be followed, a glob that may bring it in, a head
+    /// that names a project crate the file's manifest does not depend on, no
+    /// single crate root, nothing above a root, or too deep a walk.
+    Unfollowed,
+}
+
+/// The steps of a walk under way, as module and name, against `use`s and
+/// globs that lead back to one.
+type StepsOpen = Vec<(String, Option<usize>, String)>;
+
 /// What a lookup of a name in the project's modules comes to.
 #[derive(Debug, Clone)]
 enum Lookup<T> {
     /// What it found: nothing when the modules hold no such name.
     Found(T),
-    /// It can't be followed: a path names no module the project holds, a
-    /// `use` has one segment, or too many lookups are open at once.
+    /// It can't be followed: a step of a path can't be followed
+    /// ([`Stopped::Unfollowed`]), a `use` has one segment, or too many
+    /// lookups are open at once. A step that names a module the project does
+    /// not hold ([`Stopped::Nowhere`]) finds nothing instead.
     Unfollowed,
     /// It reached a module whose contents can't be told — its braces don't
     /// close, or one of its `use`s can't be read — and nothing else stopped
@@ -1455,22 +1570,64 @@ impl Modules<'_> {
         self.exists(&file).then(|| Self::root_module(file))
     }
 
+    /// The module a `use` path `segs` written in `written_in` walks from:
+    /// in a Rust 2015 crate, its root for a path whose head is no `crate`,
+    /// `self` or `super` (Rust 2015 reads every `use` path from there, a
+    /// function's too); elsewhere, and in a file of no crate the manifests
+    /// name, the module it is written in. [`Stopped::Unfollowed`] for a 2015
+    /// crate with no single root.
+    fn use_origin(&self, segs: &[String], written_in: &RustModule) -> Result<RustModule, Stopped> {
+        let from_root = segs
+            .first()
+            .is_some_and(|head| !matches!(head.as_str(), "crate" | "self" | "super"))
+            && self
+            .crate_of(&written_in.file)
+            .is_some_and(|(_, krate)| krate.edition_2015);
+        if !from_root {
+            return Ok(written_in.clone());
+        }
+        self.crate_root_module(&written_in.file)
+            .ok_or(Stopped::Unfollowed)
+    }
+
+    /// The items a `use` path written in `written_in` names
+    /// ([`Self::use_path_items`] from its [`Self::use_origin`]).
+    fn use_items_from(
+        &self,
+        segs: &[String],
+        written_in: &RustModule,
+        seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+    ) -> Lookup<Vec<Arc<Node>>> {
+        match self.use_origin(segs, written_in) {
+            Ok(from) => self.use_path_items(segs, &from, seen),
+            Err(_) => Lookup::Unfollowed,
+        }
+    }
+
     /// The module `name` that `m` declares: inline (`mod name { … }`), else
     /// `<name>.rs` or `<name>/mod.rs` in its directory, else one it passes on
-    /// under that name. `None` for one a `#[path]` puts elsewhere, whose
-    /// file cannot be told from its name.
-    fn submodule(&self, m: &RustModule, name: &str, depth: usize) -> Option<RustModule> {
+    /// under that name ([`Self::passed_on`]). [`Stopped::Unfollowed`] for one
+    /// a `#[path]` puts elsewhere, whose file cannot be told from its name.
+    fn submodule(
+        &self,
+        m: &RustModule,
+        name: &str,
+        depth: usize,
+        open: &mut StepsOpen,
+    ) -> Result<RustModule, Stopped> {
         let dir = join(&m.dir, name);
-        let layout = self.layout(&m.file)?;
+        let Some(layout) = self.layout(&m.file) else {
+            return Err(Stopped::Unfollowed);
+        };
         if layout.path_mods.contains(name) {
-            return None;
+            return Err(Stopped::Unfollowed);
         }
         if let Some(block) = layout
             .blocks
             .iter()
             .find(|block| block.name == name && block.parent == m.block)
         {
-            return Some(RustModule {
+            return Ok(RustModule {
                 file: m.file.clone(),
                 dir,
                 block: Some(block.open),
@@ -1480,7 +1637,7 @@ impl Modules<'_> {
         }
         for file in [format!("{dir}.rs"), format!("{dir}/mod.rs")] {
             if self.exists(&file) {
-                return Some(RustModule {
+                return Ok(RustModule {
                     file,
                     dir,
                     block: None,
@@ -1490,17 +1647,64 @@ impl Modules<'_> {
             }
         }
         if depth >= MAX_DEPTH {
-            return None;
+            return Err(Stopped::Unfollowed);
         }
-        for path in layout.named(name) {
-            if path.scope.is_some() || block_at(&layout.blocks, path.at) != m.block {
-                continue;
-            }
-            if let Some(Walked::Module(passed)) = self.walk(&path.segs, m, depth + 1) {
-                return Some(passed);
+        let key = (m.file.clone(), m.block, name.to_string());
+        if open.contains(&key) {
+            // A `use` or a glob that leads back to this step binds nothing
+            // the step doesn't.
+            return Err(Stopped::Nowhere);
+        }
+        open.push(key);
+        let found = self.passed_on(m, name, &layout, depth, open);
+        open.pop();
+        found
+    }
+
+    /// The module `name` that `m` passes on by a `use` of its own level.
+    /// [`Stopped::Nowhere`] when no such `use` reaches a module and no glob
+    /// of that level reaches one either. [`Stopped::Unfollowed`] when a `use`
+    /// takes the name from outside the project (the standard library's
+    /// too) or through a step that can't be followed, and when a glob
+    /// reaches a module or an outside crate: which modules a glob of
+    /// another module brings in is not read.
+    fn passed_on(
+        &self,
+        m: &RustModule,
+        name: &str,
+        layout: &RustLayout,
+        depth: usize,
+        open: &mut StepsOpen,
+    ) -> Result<RustModule, Stopped> {
+        let here =
+            |path: &UsePath| path.scope.is_none() && block_at(&layout.blocks, path.at) == m.block;
+        let mut stopped = Stopped::Nowhere;
+        for path in layout.named(name).filter(|path| here(path)) {
+            let walked = self
+                .use_origin(&path.segs, m)
+                .and_then(|from| self.walk_open(&path.segs, &from, depth + 1, open));
+            match walked {
+                Ok(Walked::Module(passed)) => return Ok(passed),
+                Ok(Walked::Outside) | Err(Stopped::Unfollowed) => stopped = Stopped::Unfollowed,
+                Err(Stopped::Nowhere) => {}
             }
         }
-        None
+        // A name the standard library's `use` binds leaves the project too.
+        if stopped == Stopped::Unfollowed || layout.std_named(name).any(&here) {
+            return Err(Stopped::Unfollowed);
+        }
+        // `use sync::*;` walks through this very step, which is open, and
+        // brings in nothing.
+        for glob in layout.globs().filter(|path| here(path)) {
+            let walked = self
+                .use_origin(&glob.segs, m)
+                .and_then(|from| self.walk_open(&glob.segs, &from, depth + 1, open));
+            match walked {
+                Err(Stopped::Nowhere) => {}
+                Ok(_) | Err(Stopped::Unfollowed) => return Err(Stopped::Unfollowed),
+            }
+        }
+        Err(Stopped::Nowhere)
     }
 
     /// The module `m` is declared in — what `super::` names — or `None`
@@ -1541,20 +1745,33 @@ impl Modules<'_> {
     /// reads them; a module `from` declares (2018 paths start from the
     /// current module); a project crate by the name its manifest gives the
     /// file's crate, or by its own. [`Walked::Outside`] for the standard
-    /// library and every other crate; `None` when a step finds no module
-    /// the project holds.
-    fn walk(&self, segs: &[String], from: &RustModule, depth: usize) -> Option<Walked> {
+    /// library and every other crate; [`Stopped::Nowhere`] when a step names
+    /// a module the project does not hold, [`Stopped::Unfollowed`] when one
+    /// can't be followed.
+    fn walk(&self, segs: &[String], from: &RustModule, depth: usize) -> Result<Walked, Stopped> {
+        self.walk_open(segs, from, depth, &mut Vec::new())
+    }
+
+    fn walk_open(
+        &self,
+        segs: &[String],
+        from: &RustModule,
+        depth: usize,
+        open: &mut StepsOpen,
+    ) -> Result<Walked, Stopped> {
         let Some((first, rest)) = segs.split_first() else {
-            return Some(Walked::Module(from.clone()));
+            return Ok(Walked::Module(from.clone()));
         };
         let mut at = match first.as_str() {
-            "crate" => self.crate_root_module(&from.file),
-            "self" => Some(from.clone()),
-            "super" => self.super_module(from),
-            root if STD_ROOTS.contains(&root) => return Some(Walked::Outside),
-            head => match self.submodule(from, head, depth) {
-                Some(module) => Some(module),
-                None => {
+            "crate" => self
+                .crate_root_module(&from.file)
+                .ok_or(Stopped::Unfollowed),
+            "self" => Ok(from.clone()),
+            "super" => self.super_module(from).ok_or(Stopped::Unfollowed),
+            root if STD_ROOTS.contains(&root) => return Ok(Walked::Outside),
+            head => match self.submodule(from, head, depth, open) {
+                Ok(module) => Ok(module),
+                Err(stopped) => {
                     let own = self.crate_of(&from.file);
                     let dep = own.and_then(|(dir, krate)| {
                         if krate.name == head {
@@ -1564,11 +1781,16 @@ impl Modules<'_> {
                         }
                     });
                     match dep {
-                        Some(dep) => self.lib_module(&dep),
+                        Some(dep) => self.lib_module(&dep).ok_or(Stopped::Unfollowed),
                         None if self.outside.dependencies.contains(head) => {
-                            return Some(Walked::Outside);
+                            return Ok(Walked::Outside);
                         }
-                        None => None,
+                        // A project crate the file's manifest does not
+                        // depend on: the path leaves its crate.
+                        None if self.graph.crates.values().any(|krate| krate.name == head) => {
+                            Err(Stopped::Unfollowed)
+                        }
+                        None => Err(stopped),
                     }
                 }
             },
@@ -1576,9 +1798,9 @@ impl Modules<'_> {
         for seg in rest {
             let module = at?;
             at = match seg.as_str() {
-                "self" => Some(module),
-                "super" => self.super_module(&module),
-                name => self.submodule(&module, name, depth),
+                "self" => Ok(module),
+                "super" => self.super_module(&module).ok_or(Stopped::Unfollowed),
+                name => self.submodule(&module, name, depth, open),
             };
         }
         at.map(Walked::Module)
@@ -1656,7 +1878,7 @@ impl Modules<'_> {
             let mut found = Vec::new();
             let mut untold = false;
             for path in layout.named(name).filter(|path| here(path)) {
-                match self.use_path_items(&path.segs, m, seen) {
+                match self.use_items_from(&path.segs, m, seen) {
                     Lookup::Found(items) => found.extend(items),
                     Lookup::Unfollowed => return Lookup::Unfollowed,
                     Lookup::Untold => untold = true,
@@ -1693,10 +1915,15 @@ impl Modules<'_> {
         let mut untold = false;
         for glob in globs {
             let from = from_of(glob);
-            match self.walk(&glob.segs, &from, 0) {
-                Some(Walked::Outside) => {}
-                None => unfollowed = true,
-                Some(Walked::Module(module)) => {
+            let walked = self
+                .use_origin(&glob.segs, &from)
+                .and_then(|origin| self.walk(&glob.segs, &origin, 0));
+            match walked {
+                // A glob of a module the project does not hold brings in
+                // nothing.
+                Ok(Walked::Outside) | Err(Stopped::Nowhere) => {}
+                Err(Stopped::Unfollowed) => unfollowed = true,
+                Ok(Walked::Module(module)) => {
                     let public_only = !self.module_within(&from, &module);
                     match self.module_items(&module, name, seen, public_only) {
                         Lookup::Found(items) => found.extend(items),
@@ -1756,16 +1983,19 @@ impl Modules<'_> {
         let Some((last, prefix)) = segs.split_last() else {
             return Lookup::Unfollowed;
         };
-        match self.walk(prefix, from, 0) {
-            Some(Walked::Outside) => return Lookup::Found(Vec::new()),
-            Some(Walked::Module(module)) => return self.module_items(&module, last, seen, false),
-            None => {}
-        }
+        // Through a module the project does not hold, nothing.
+        let nothing = match self.walk(prefix, from, 0) {
+            Ok(Walked::Outside) => return Lookup::Found(Vec::new()),
+            Ok(Walked::Module(module)) => return self.module_items(&module, last, seen, false),
+            Err(Stopped::Nowhere) => Lookup::Found(Vec::new()),
+            Err(Stopped::Unfollowed) => Lookup::Unfollowed,
+        };
         let owner = if segs.len() > 2 {
             match self.walk(&segs[..segs.len() - 2], from, 0) {
-                Some(Walked::Module(module)) => module,
-                Some(Walked::Outside) => return Lookup::Found(Vec::new()),
-                None => return Lookup::Unfollowed,
+                Ok(Walked::Module(module)) => module,
+                Ok(Walked::Outside) => return Lookup::Found(Vec::new()),
+                // The step that stopped the whole prefix.
+                Err(_) => return nothing,
             }
         } else {
             from.clone()
@@ -1780,7 +2010,7 @@ impl Modules<'_> {
             .filter(|node| node.kind == NodeKind::Enum)
             .collect();
         if enums.is_empty() {
-            return Lookup::Unfollowed;
+            return nothing;
         }
         Lookup::Found(
             enums
@@ -1813,7 +2043,7 @@ impl Modules<'_> {
         let mut ids: Vec<String> = Vec::new();
         for path in paths {
             let from = self.module_at(file, path.at);
-            let items = match self.use_path_items(&path.segs, &from, &mut HashSet::new()) {
+            let items = match self.use_items_from(&path.segs, &from, &mut HashSet::new()) {
                 Lookup::Found(items) => items,
                 Lookup::Untold => Vec::new(),
                 Lookup::Unfollowed => return None,
@@ -2184,14 +2414,14 @@ fn scoped_key(reference: &RefView) -> ScopedKey {
 /// `rustPathTarget`, #3014): `crate::util::take`, `super::Item` (from an
 /// inline `mod tests { }` too), `util::take` through a module a `use` binds
 /// (one in the function first), a project crate's by its name — walking the
-/// modules from the one the path is written in, else, as a 2015 path, from
-/// its crate's root, to what the last module declares, passes on or globs
-/// in; in a `use`, an enum's variant too. Never a method, an associated item
-/// or a function's local item. `None` when the path names no module the
-/// project holds, or one that holds nothing by that name or can't be told
-/// (its braces don't close, a `use` of it can't be read), and for one whose
-/// head a `use` takes from the standard library. A path through a type
-/// (`Widget::new`) is left to the rest of resolution.
+/// modules from the one the path is written in (a `use` path of a Rust 2015
+/// crate from its root, [`Modules::use_origin`]) to what the last module
+/// declares, passes on or globs in; in a `use`, an enum's variant too. Never
+/// a method, an associated item or a function's local item. `None` when the
+/// path names no module the project holds, or one that holds nothing by that
+/// name or can't be told (its braces don't close, a `use` of it can't be
+/// read), and for one whose head a `use` takes from the standard library. A
+/// path through a type (`Widget::new`) is left to the rest of resolution.
 pub(crate) fn path_target(
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -2245,7 +2475,7 @@ pub(crate) fn path_target(
                 walked.extend(segs[1..].iter().cloned());
                 let from = modules.module_at(&reference.file_path, path.at);
                 match modules
-                    .use_path_items(&walked, &from, &mut HashSet::new())
+                    .use_items_from(&walked, &from, &mut HashSet::new())
                     .found()
                 {
                     Some(items) => found.extend(items),
@@ -2254,26 +2484,14 @@ pub(crate) fn path_target(
             }
             (!failed).then_some(found)
         }
-        None => {
-            let items = modules.use_path_items(&segs, &from, &mut HashSet::new());
-            // As a 2015 path, from the crate's root — unless the module
-            // declares the head itself where a `#[path]` puts it, or the walk
-            // reached a module that can't be told: the answer is that
-            // module's, not a namesake's at the root.
-            if matches!(items, Lookup::Unfollowed)
-                && bare
-                && !modules
-                    .layout(&from.file)
-                    .is_some_and(|layout| layout.path_mods.contains(head.as_str()))
-                && let Some(root) = modules.crate_root_module(&reference.file_path)
-            {
-                modules
-                    .use_path_items(&segs, &root, &mut HashSet::new())
-                    .found()
-            } else {
-                items.found()
-            }
-        }
+        // A `use` path from where Rust reads it (a 2015 crate's root);
+        // any other path from the module it is written in.
+        None if variants => modules
+            .use_items_from(&segs, &from, &mut HashSet::new())
+            .found(),
+        None => modules
+            .use_path_items(&segs, &from, &mut HashSet::new())
+            .found(),
     };
     let target = items.and_then(|items| {
         items.into_iter().find(|node| {
