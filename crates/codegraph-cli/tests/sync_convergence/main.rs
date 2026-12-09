@@ -2740,6 +2740,8 @@ matrix! {
     rust_module_path_leaves_an_item_below_a_module_file_that_goes,
     rust_module_path_reaches_a_module_the_root_starts_declaring,
     rust_module_path_leaves_a_module_the_root_stops_declaring,
+    rust_module_path_leaves_a_module_whose_braces_stop_closing,
+    rust_module_path_returns_to_a_module_whose_braces_close_again,
     go_router_gains_a_route_line,
     go_router_loses_a_route_line,
     go_route_path_loses_its_leading_slash,

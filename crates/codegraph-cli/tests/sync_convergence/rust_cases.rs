@@ -605,3 +605,48 @@ pub fn rust_module_path_leaves_a_module_the_root_stops_declaring() -> Case {
         .edge_before("function go", "calls", "function take @src/x/y.rs")
         .no_edge_after("function go", "calls", "function take")
 }
+
+/// A module that re-exports an item from inside a macro's braces, as tokio's
+/// `src/sync/mod.rs` writes its `cfg_sync! { … }`: the file has no node
+/// that names the item.
+const RUST_SYNC_MODULE: &str = "cfg_sync! {\n    mod mutex;\n    pub use mutex::take;\n}\n";
+const RUST_SYNC_MODULE_UNCLOSED: &str =
+    "cfg_sync! {\n    mod mutex;\n    pub use mutex::take;\n}\n\nfn broken() {\n";
+
+/// Upstream #3014: a module that re-exports an item and declares none of
+/// its own stops closing its braces (an unclosed `fn broken() {` at its
+/// end): its `use`s can't be followed, so a module path through it
+/// (`crate::sync::take()`) names nothing, as on a fresh index, though no
+/// node named `take` changes.
+pub fn rust_module_path_leaves_a_module_whose_braces_stop_closing() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod sync;\nmod run;\n")
+        .file("src/sync/mod.rs", RUST_SYNC_MODULE)
+        .file("src/sync/mutex.rs", "pub fn take() {}\n")
+        .file("src/run.rs", "pub fn go() {\n    crate::sync::take();\n}\n")
+        .write("src/sync/mod.rs", RUST_SYNC_MODULE_UNCLOSED)
+        .edge_before("function go", "calls", "function take @src/sync/mutex.rs")
+        .no_edge_after("function go", "calls", "function take")
+}
+
+/// The braces close again: the path through the module, and a name a `use`
+/// takes through it (`use crate::sync::take;`), reach the item it
+/// re-exports as before.
+pub fn rust_module_path_returns_to_a_module_whose_braces_close_again() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod sync;\nmod run;\nmod import;\n")
+        .file("src/sync/mod.rs", RUST_SYNC_MODULE)
+        .file("src/sync/mutex.rs", "pub fn take() {}\n")
+        .file("src/run.rs", "pub fn go() {\n    crate::sync::take();\n}\n")
+        .file(
+            "src/import.rs",
+            "use crate::sync::take;\n\npub fn call() {\n    take();\n}\n",
+        )
+        .write("src/sync/mod.rs", RUST_SYNC_MODULE_UNCLOSED)
+        .then()
+        .write("src/sync/mod.rs", RUST_SYNC_MODULE)
+        .edge_throughout("function go", "calls", "function take @src/sync/mutex.rs")
+        .edge_throughout("function call", "calls", "function take @src/sync/mutex.rs")
+}
