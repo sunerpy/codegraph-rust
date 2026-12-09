@@ -28,6 +28,7 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 
 use crate::pathutil;
+use crate::source_facts::LineIndex;
 use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
 
 /// Roots that name a crate of the standard library.
@@ -136,8 +137,6 @@ impl UsePath {
 /// declares inline, and the out-of-line modules it declares.
 #[derive(Debug, Default)]
 pub(crate) struct RustLayout {
-    /// The offset each line starts at.
-    pub(crate) line_starts: Vec<usize>,
     pub(crate) uses: Vec<UsePath>,
     /// The inline modules, in source order.
     pub(crate) blocks: Vec<ModBlock>,
@@ -389,15 +388,6 @@ impl RustLayout {
         let code = blank_rust_code(source);
         let bytes = code.as_bytes();
         let mut layout = Self {
-            line_starts: std::iter::once(0)
-                .chain(
-                    bytes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, b)| **b == b'\n')
-                        .map(|(at, _)| at + 1),
-                )
-                .collect(),
             balanced: true,
             uses_read: true,
             ..Self::default()
@@ -549,13 +539,6 @@ impl RustLayout {
         self.balanced && self.uses_read
     }
 
-    /// The offset of 1-based `line`, `column` (bytes).
-    pub(crate) fn offset(&self, line: i64, column: i64) -> usize {
-        let line = usize::try_from(line.max(1) - 1).unwrap_or(0);
-        self.line_starts.get(line).copied().unwrap_or(0)
-            + usize::try_from(column.max(0)).unwrap_or(0)
-    }
-
     fn block(&self, open: usize) -> Option<&ModBlock> {
         self.blocks.iter().find(|block| block.open == open)
     }
@@ -566,6 +549,17 @@ impl RustLayout {
             .iter()
             .any(|(open, close)| *open < offset && offset < *close)
     }
+}
+
+/// The offset of 1-based `line`, `column` (bytes) in the text `lines`
+/// indexes; a text that can't be read is an empty one. Blanking keeps every
+/// newline where it is, so the offset is the same in the blanked text.
+pub(crate) fn line_offset(lines: Option<&LineIndex>, line: i64, column: i64) -> usize {
+    let line = usize::try_from(line.max(1) - 1).unwrap_or(0);
+    lines
+        .and_then(|lines| lines.raw_line_start(line))
+        .unwrap_or(0)
+        + usize::try_from(column.max(0)).unwrap_or(0)
 }
 
 /// The bodies of the `impl` and `trait` items of blanked `code`: `impl<T>
@@ -1185,6 +1179,12 @@ impl Modules<'_> {
         )
     }
 
+    /// The offset of 1-based `line`, `column` of `file`.
+    fn offset(&self, file: &str, line: i64, column: i64) -> usize {
+        let facts = self.context.source_facts(file);
+        line_offset(facts.as_deref().map(|facts| facts.lines()), line, column)
+    }
+
     fn exists(&self, file: &str) -> bool {
         self.context.is_indexed_file(file)
     }
@@ -1553,6 +1553,8 @@ impl Modules<'_> {
             let Some(layout) = self.layout(file) else {
                 continue;
             };
+            let facts = self.context.source_facts(file);
+            let lines = facts.as_deref().map(|facts| facts.lines());
             let block = if *file == m.file { m.block } else { None };
             for node in self.nodes_named(file, name) {
                 if node.language != Language::Rust
@@ -1562,7 +1564,7 @@ impl Modules<'_> {
                 {
                     continue;
                 }
-                let at = layout.offset(node.start_line, node.start_column);
+                let at = line_offset(lines, node.start_line, node.start_column);
                 // An `impl`'s or a trait's associated item is the type's.
                 if block_at(&layout.blocks, at) == block && !layout.in_impl_body(at) {
                     out.push(node);
@@ -1857,10 +1859,7 @@ impl Modules<'_> {
     }
 
     fn ref_offset(&self, reference: &RefView) -> Option<usize> {
-        Some(
-            self.layout(&reference.file_path)?
-                .offset(reference.line, reference.column),
-        )
+        Some(self.offset(&reference.file_path, reference.line, reference.column))
     }
 
     /// The ids of the items named `name` that the globs of `file` bring in.
@@ -2051,13 +2050,18 @@ pub(crate) fn is_in_inline_module(
     name: &str,
     context: &dyn ResolutionContext,
 ) -> bool {
-    let Some(layout) = modules(context)
+    let modules = modules(context);
+    let Some(layout) = modules
         .layout(&candidate.file_path)
         .filter(|layout| layout.balanced)
     else {
         return false;
     };
-    let at = layout.offset(candidate.start_line, candidate.start_column);
+    let at = modules.offset(
+        &candidate.file_path,
+        candidate.start_line,
+        candidate.start_column,
+    );
     block_at(&layout.blocks, at)
         .and_then(|open| layout.block(open))
         .is_some_and(|block| block.name == name)
@@ -2383,12 +2387,11 @@ fn shadowing_local(
         return None;
     }
     // `fn f(take: fn()) { fn take() {} take() }`: the block's own item.
-    let layout = facts.rust_layout();
     for node in context.get_nodes_in_file_shared(&reference.file_path) {
         if node.name != name || node.kind != NodeKind::Function || node.qualified_name == name {
             continue;
         }
-        let at = layout.offset(node.start_line, node.start_column);
+        let at = line_offset(Some(facts.lines()), node.start_line, node.start_column);
         if let Some((open, close)) = scopes.inner_block_at(at)
             && open >= local.from
             && open < offset
@@ -2441,6 +2444,7 @@ impl ModuleRow {
     /// The row of `text`, a Rust file whose extraction gave `nodes`.
     pub fn of(text: &str, nodes: &[Node]) -> Self {
         let layout = RustLayout::read(text);
+        let lines = LineIndex::new(text);
         let block_path = |open: Option<usize>| -> String {
             let mut names = Vec::new();
             let mut at = open;
@@ -2481,7 +2485,11 @@ impl ModuleRow {
             if node.language == Language::Rust
                 && node.qualified_name == node.name
                 && is_module_item_kind(node.kind)
-                && !layout.in_impl_body(layout.offset(node.start_line, node.start_column))
+                && !layout.in_impl_body(line_offset(
+                    Some(&lines),
+                    node.start_line,
+                    node.start_column,
+                ))
             {
                 row.items.insert(node.name.clone());
             }
@@ -2712,6 +2720,26 @@ fn reuse() {}
         assert_eq!(graph.crates["bin"].bins, ["bin/crates/core/main.rs"]);
         assert_eq!(graph.crate_dir_of("app/tests/x.rs"), Some("app"));
         assert_eq!(graph.crate_dir_of("appx/src/x.rs"), None);
+    }
+
+    /// An offset read from the source's line index is the one the blanked
+    /// text has: blanking keeps every newline, in strings and comments too.
+    #[test]
+    fn a_line_offset_is_the_same_in_the_blanked_text() {
+        let source =
+            "/* a\r\n b */ fn f() {\r\n    let s = \"x\ny\";\n    let r = r#\"é\n\"#; // ü\n}\n";
+        let code = blank_rust_code(source);
+        let starts: Vec<usize> = std::iter::once(0)
+            .chain(code.match_indices('\n').map(|(at, _)| at + 1))
+            .collect();
+        let lines = LineIndex::new(source);
+        for (index, start) in starts.iter().enumerate() {
+            let line = i64::try_from(index).unwrap() + 1;
+            assert_eq!(line_offset(Some(&lines), line, 2), start + 2, "line {line}");
+        }
+        let past = i64::try_from(starts.len()).unwrap() + 1;
+        assert_eq!(line_offset(Some(&lines), past, 3), 3);
+        assert_eq!(line_offset(None, 4, 5), 5);
     }
 
     #[test]
