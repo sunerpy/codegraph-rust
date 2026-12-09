@@ -2463,11 +2463,11 @@ fn a_use_tree_past_two_thousand_bytes_is_read_whole() {
     );
 }
 
-/// A `use` whose `;` never comes leaves its file's modules unread, so a
-/// name walked through them is left to name matching: the one `Widget`
-/// the project declares.
+/// A `use` whose `;` never comes leaves its file's modules unread: what
+/// they hold can't be told, so a name a `use` binds through them links
+/// nothing, not even the one `Widget` the project declares.
 #[test]
-fn a_use_cut_short_leaves_its_module_to_name_matching() {
+fn a_use_cut_short_leaves_a_name_bound_through_its_module_unlinked() {
     let project = index(&[
         (
             "Cargo.toml",
@@ -2484,22 +2484,23 @@ fn a_use_cut_short_leaves_its_module_to_name_matching() {
     let graph = project.graph();
     assert_eq!(
         targets_of(graph, "src/run.rs", "Widget", &["references"]),
-        strings(&["src/types.rs@1"]),
+        strings(&[]),
         "{}",
         graph.report()
     );
 }
 
 /// A `use` tree whose braces don't pair before its `;` can't be read: its
-/// file's modules are left unread, and the name to name matching, never
-/// to what the half-read path walks to.
+/// file's modules are left unread, and a name bound through them links
+/// nothing, neither what the half-read path walks to nor a namesake by name
+/// matching (`src/decoy.rs`).
 #[test]
-fn a_use_tree_whose_braces_dont_pair_leaves_its_module_to_name_matching() {
+fn a_use_tree_whose_braces_dont_pair_leaves_a_name_bound_through_its_module_unlinked() {
     let project = long_use_project("pub use crate::types::{Widget; }\n", "pub struct Gadget;\n");
     let graph = project.graph();
     assert_eq!(
         targets_of(graph, "src/run.rs", "Widget", &["references"]),
-        strings(&["src/decoy.rs@1"]),
+        strings(&[]),
         "{}",
         graph.report()
     );
@@ -2567,6 +2568,136 @@ fn a_glob_over_a_module_that_cant_be_told_brings_in_no_namesake_by_its_name() {
             calls(graph, "src/run.rs", "go"),
             Vec::<String>::new(),
             "src/sync/mod.rs = {sync:?}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// A name a `use` binds through a module whose braces don't close, or one
+/// of whose `use`s can't be read, links nothing: what the module holds
+/// can't be told, and the name is not left to name matching, which would
+/// reach a namesake elsewhere (`src/sync.rs`, `src/decoy.rs`,
+/// `src/z.rs`, `src/other.rs`). The answer is the one the module gives
+/// when it can be told and holds no such item: a `use` at the module's
+/// level or in the function, a rename, a type, a bare name a glob over the
+/// module would bring in beside another function's `use` of it, and a
+/// `use` of an item written inside a macro's braces.
+#[test]
+fn a_name_a_use_binds_through_a_module_that_cant_be_told_links_nothing() {
+    const SYNC: &str = "mod inner;\npub use inner::*;\n";
+    const SYNC_UNCLOSED: &str = "mod inner;\npub use inner::*;\n\nfn broken() {\n";
+    const CUT: [&str; 2] = [
+        "mod inner;\npub use inner::y;\n",
+        "mod inner;\npub use inner::y\n",
+    ];
+    let sync_shapes = [
+        (
+            "use crate::a::sync::x;\n\npub fn go() {\n    x();\n}\n",
+            [SYNC, SYNC_UNCLOSED],
+        ),
+        (
+            "pub fn go() {\n    use crate::a::sync::x;\n    x();\n}\n",
+            [SYNC, SYNC_UNCLOSED],
+        ),
+        (
+            "use crate::a::sync::x as consume;\n\npub fn go() {\n    consume();\n}\n",
+            [SYNC, SYNC_UNCLOSED],
+        ),
+        (
+            "use crate::a::sync::x;\n\npub fn go() {\n    x();\n}\n",
+            CUT,
+        ),
+    ];
+    for (run, states) in sync_shapes {
+        for sync in states {
+            let project = index(&[
+                ("Cargo.toml", APP_MANIFEST),
+                ("src/lib.rs", "mod sync;\nmod a;\nmod run;\n"),
+                ("src/sync.rs", "pub fn x() {}\npub fn consume() {}\n"),
+                ("src/a.rs", "pub mod sync;\n"),
+                ("src/a/sync.rs", sync),
+                ("src/a/sync/inner.rs", "pub fn y() {}\n"),
+                ("src/run.rs", run),
+            ]);
+            let graph = project.graph();
+            assert_eq!(
+                calls(graph, "src/run.rs", "go"),
+                Vec::<String>::new(),
+                "src/a/sync.rs = {sync:?}, src/run.rs = {run:?}\n{}",
+                graph.report()
+            );
+        }
+    }
+    for sync in [SYNC, SYNC_UNCLOSED] {
+        let project = index(&[
+            ("Cargo.toml", APP_MANIFEST),
+            ("src/lib.rs", "mod decoy;\nmod a;\nmod run;\n"),
+            ("src/decoy.rs", "pub struct Widget;\n"),
+            ("src/a.rs", "pub mod sync;\n"),
+            ("src/a/sync.rs", sync),
+            ("src/a/sync/inner.rs", "pub struct Gadget;\n"),
+            (
+                "src/run.rs",
+                "use crate::a::sync::Widget;\n\npub fn go() -> Option<Widget> {\n    None\n}\n",
+            ),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            targets_of(graph, "src/run.rs", "Widget", &["references"]),
+            strings(&[]),
+            "src/a/sync.rs = {sync:?}\n{}",
+            graph.report()
+        );
+    }
+    for sync in [
+        "mod mutex;\npub use mutex::*;\n",
+        "mod mutex;\npub use mutex::*;\n\nfn broken() {\n",
+    ] {
+        let project = index(&[
+            ("Cargo.toml", APP_MANIFEST),
+            ("src/lib.rs", "mod sync;\nmod z;\nmod run;\n"),
+            ("src/sync/mod.rs", sync),
+            ("src/sync/mutex.rs", "pub fn take() {}\n"),
+            ("src/z.rs", "pub fn helper() {}\n"),
+            (
+                "src/run.rs",
+                "use crate::sync::*;\n\nfn other() {\n    use crate::z::helper;\n    helper();\n}\n\n\
+                 pub fn go() {\n    helper();\n}\n",
+            ),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/run.rs", "go"),
+            Vec::<String>::new(),
+            "src/sync/mod.rs = {sync:?}\n{}",
+            graph.report()
+        );
+        assert_eq!(
+            calls(graph, "src/run.rs", "other"),
+            strings(&["function helper src/z.rs:1"]),
+            "src/sync/mod.rs = {sync:?}\n{}",
+            graph.report()
+        );
+    }
+    for rt in [
+        "cfg_rt! {\n    pub fn spawn() {}\n}\n\npub fn block_on() {}\n",
+        "cfg_rt! {\n    pub fn spawn() {}\n}\n\npub fn block_on() {}\n\nfn broken() {\n",
+    ] {
+        let project = index(&[
+            ("Cargo.toml", APP_MANIFEST),
+            ("src/lib.rs", "mod rt;\nmod other;\nmod run;\n"),
+            ("src/rt.rs", rt),
+            ("src/other.rs", "pub fn spawn() {}\n"),
+            (
+                "src/run.rs",
+                "use crate::rt::spawn;\n\npub fn go() {\n    spawn();\n}\n",
+            ),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/run.rs", "go"),
+            Vec::<String>::new(),
+            "src/rt.rs = {rt:?}\n{}",
             graph.report()
         );
     }

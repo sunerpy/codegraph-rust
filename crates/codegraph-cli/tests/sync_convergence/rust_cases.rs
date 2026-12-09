@@ -966,3 +966,190 @@ pub fn rust_glob_beside_an_unfollowed_one_keeps_its_namesake_module_as_braces_cl
         .edge_before("function go", "calls", "function helper @src/other/sync.rs")
         .edge_after("function go", "calls", "function helper @src/other/sync.rs")
 }
+
+/// A module (`src/a/sync.rs`) that holds no `x` and globs a module that
+/// holds none either, beside a crate-root module that does (`src/sync.rs`):
+/// a `x` a `use` binds through the first (`use crate::a::sync::x;`) is
+/// neither.
+fn rust_untold_use_binding(sync_module: &'static str, run: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod sync;\nmod a;\nmod run;\n")
+        .file("src/sync.rs", "pub fn x() {}\npub fn consume() {}\n")
+        .file("src/a.rs", "pub mod sync;\n")
+        .file("src/a/sync.rs", sync_module)
+        .file("src/a/sync/inner.rs", "pub fn y() {}\n")
+        .file("src/run.rs", run)
+}
+
+const RUST_UNTOLD_USE_RUN: &str = "use crate::a::sync::x;\n\npub fn go() {\n    x();\n}\n";
+const RUST_UNTOLD_BLOCK_USE_RUN: &str = "pub fn go() {\n    use crate::a::sync::x;\n    x();\n}\n";
+const RUST_UNTOLD_RENAMED_USE_RUN: &str =
+    "use crate::a::sync::x as consume;\n\npub fn go() {\n    consume();\n}\n";
+
+/// Upstream #3014: the module a `use` walks through stops closing its
+/// braces, so what it holds can't be told; the name the `use` binds still
+/// links nothing, as it did before, and as on a fresh index, rather than a
+/// namesake elsewhere by name matching.
+pub fn rust_use_through_a_module_that_stops_closing_its_braces_takes_no_namesake() -> Case {
+    rust_untold_use_binding(RUST_UNTOLD_PATH_SYNC, RUST_UNTOLD_USE_RUN)
+        .write("src/a/sync.rs", RUST_UNTOLD_PATH_SYNC_UNCLOSED)
+        .no_edge_before("function go", "calls", "function x @src/sync.rs")
+}
+
+/// The braces close again: the module holds no `x`, and the name links
+/// nothing.
+pub fn rust_use_through_a_module_that_closes_its_braces_again_takes_no_namesake() -> Case {
+    rust_untold_use_binding(RUST_UNTOLD_PATH_SYNC_UNCLOSED, RUST_UNTOLD_USE_RUN)
+        .write("src/a/sync.rs", RUST_UNTOLD_PATH_SYNC)
+        .no_edge_after("function go", "calls", "function x @src/sync.rs")
+}
+
+/// The same `use` written in the function's body.
+pub fn rust_block_use_through_a_module_that_stops_closing_its_braces_takes_no_namesake() -> Case {
+    rust_untold_use_binding(RUST_UNTOLD_PATH_SYNC, RUST_UNTOLD_BLOCK_USE_RUN)
+        .write("src/a/sync.rs", RUST_UNTOLD_PATH_SYNC_UNCLOSED)
+        .no_edge_before("function go", "calls", "function x @src/sync.rs")
+}
+
+/// And its braces close again.
+pub fn rust_block_use_through_a_module_that_closes_its_braces_again_takes_no_namesake() -> Case {
+    rust_untold_use_binding(RUST_UNTOLD_PATH_SYNC_UNCLOSED, RUST_UNTOLD_BLOCK_USE_RUN)
+        .write("src/a/sync.rs", RUST_UNTOLD_PATH_SYNC)
+        .no_edge_after("function go", "calls", "function x @src/sync.rs")
+}
+
+/// A rename of the item (`use crate::a::sync::x as consume;`): the
+/// renamed call links nothing, never the crate root's `consume`.
+pub fn rust_renamed_use_through_a_module_that_stops_closing_its_braces_takes_no_namesake() -> Case {
+    rust_untold_use_binding(RUST_UNTOLD_PATH_SYNC, RUST_UNTOLD_RENAMED_USE_RUN)
+        .write("src/a/sync.rs", RUST_UNTOLD_PATH_SYNC_UNCLOSED)
+        .no_edge_before("function go", "calls", "function consume @src/sync.rs")
+}
+
+/// And its braces close again.
+pub fn rust_renamed_use_through_a_module_that_closes_its_braces_again_takes_no_namesake() -> Case {
+    rust_untold_use_binding(RUST_UNTOLD_PATH_SYNC_UNCLOSED, RUST_UNTOLD_RENAMED_USE_RUN)
+        .write("src/a/sync.rs", RUST_UNTOLD_PATH_SYNC)
+        .no_edge_after("function go", "calls", "function consume @src/sync.rs")
+}
+
+/// A type a `use` binds through the same module (`use
+/// crate::a::sync::Widget;`), beside a project namesake (`src/decoy.rs`).
+fn rust_untold_type_use(sync_module: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod decoy;\nmod a;\nmod run;\n")
+        .file("src/decoy.rs", "pub struct Widget;\n")
+        .file("src/a.rs", "pub mod sync;\n")
+        .file("src/a/sync.rs", sync_module)
+        .file("src/a/sync/inner.rs", "pub struct Gadget;\n")
+        .file(
+            "src/run.rs",
+            "use crate::a::sync::Widget;\n\npub fn go() -> Option<Widget> {\n    None\n}\n",
+        )
+}
+
+/// The module stops closing its braces: the type the `use` binds is no
+/// namesake's.
+pub fn rust_type_use_through_a_module_that_stops_closing_its_braces_takes_no_namesake() -> Case {
+    rust_untold_type_use(RUST_UNTOLD_PATH_SYNC)
+        .write("src/a/sync.rs", RUST_UNTOLD_PATH_SYNC_UNCLOSED)
+        .no_edge_before("function go", "references", "struct Widget @src/decoy.rs")
+}
+
+/// And its braces close again.
+pub fn rust_type_use_through_a_module_that_closes_its_braces_again_takes_no_namesake() -> Case {
+    rust_untold_type_use(RUST_UNTOLD_PATH_SYNC_UNCLOSED)
+        .write("src/a/sync.rs", RUST_UNTOLD_PATH_SYNC)
+        .no_edge_after("function go", "references", "struct Widget @src/decoy.rs")
+}
+
+/// A file that globs `crate::sync` and binds `helper` only in another
+/// function's `use`: a bare `helper()` outside that block is what the glob
+/// brings in, which is none, never the `use`'s item by name matching.
+fn rust_untold_glob_beside_a_block_use(sync_module: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod sync;\nmod z;\nmod run;\n")
+        .file("src/sync/mod.rs", sync_module)
+        .file("src/sync/mutex.rs", "pub fn take() {}\n")
+        .file("src/z.rs", "pub fn helper() {}\n")
+        .file(
+            "src/run.rs",
+            "use crate::sync::*;\n\nfn other() {\n    use crate::z::helper;\n    helper();\n}\n\n\
+             pub fn go() {\n    helper();\n}\n",
+        )
+}
+
+/// Upstream #2714: the globbed module stops closing its braces, so what
+/// the glob brings in can't be told; the bare name still links nothing.
+pub fn rust_glob_beside_a_block_use_over_a_module_that_stops_closing_its_braces_takes_no_namesake()
+-> Case {
+    rust_untold_glob_beside_a_block_use(RUST_UNTOLD_GLOB_SYNC)
+        .write("src/sync/mod.rs", RUST_UNTOLD_GLOB_SYNC_UNCLOSED)
+        .no_edge_before("function go", "calls", "function helper @src/z.rs")
+}
+
+/// And its braces close again.
+pub fn rust_glob_beside_a_block_use_over_a_module_that_closes_its_braces_again_takes_no_namesake()
+-> Case {
+    rust_untold_glob_beside_a_block_use(RUST_UNTOLD_GLOB_SYNC_UNCLOSED)
+        .write("src/sync/mod.rs", RUST_UNTOLD_GLOB_SYNC)
+        .no_edge_after("function go", "calls", "function helper @src/z.rs")
+}
+
+/// A module that writes its item inside a macro's braces (`cfg_rt! { pub
+/// fn spawn() {} }`, which no node names), beside a project namesake
+/// (`src/other.rs`): `use crate::rt::spawn;` binds neither.
+const RUST_MACRO_ITEM_RT: &str = "cfg_rt! {\n    pub fn spawn() {}\n}\n\npub fn block_on() {}\n";
+const RUST_MACRO_ITEM_RT_UNCLOSED: &str =
+    "cfg_rt! {\n    pub fn spawn() {}\n}\n\npub fn block_on() {}\n\nfn broken() {\n";
+
+fn rust_untold_macro_item_use(rt_module: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod rt;\nmod other;\nmod run;\n")
+        .file("src/rt.rs", rt_module)
+        .file("src/other.rs", "pub fn spawn() {}\n")
+        .file(
+            "src/run.rs",
+            "use crate::rt::spawn;\n\npub fn go() {\n    spawn();\n}\n",
+        )
+}
+
+/// The module stops closing its braces: the call still links nothing.
+pub fn rust_use_of_a_macro_item_through_a_module_that_stops_closing_its_braces_takes_no_namesake()
+-> Case {
+    rust_untold_macro_item_use(RUST_MACRO_ITEM_RT)
+        .write("src/rt.rs", RUST_MACRO_ITEM_RT_UNCLOSED)
+        .no_edge_before("function go", "calls", "function spawn @src/other.rs")
+}
+
+/// And its braces close again.
+pub fn rust_use_of_a_macro_item_through_a_module_that_closes_its_braces_again_takes_no_namesake()
+-> Case {
+    rust_untold_macro_item_use(RUST_MACRO_ITEM_RT_UNCLOSED)
+        .write("src/rt.rs", RUST_MACRO_ITEM_RT)
+        .no_edge_after("function go", "calls", "function spawn @src/other.rs")
+}
+
+/// A walked module whose `use` loses its `;` (`pub use inner::y`) can't be
+/// told either.
+const RUST_USE_READ_SYNC: &str = "mod inner;\npub use inner::y;\n";
+const RUST_USE_CUT_SYNC: &str = "mod inner;\npub use inner::y\n";
+
+/// The walked module's `use` stops reading: the name the `use` binds
+/// through it links nothing.
+pub fn rust_use_through_a_module_whose_use_stops_reading_takes_no_namesake() -> Case {
+    rust_untold_use_binding(RUST_USE_READ_SYNC, RUST_UNTOLD_USE_RUN)
+        .write("src/a/sync.rs", RUST_USE_CUT_SYNC)
+        .no_edge_before("function go", "calls", "function x @src/sync.rs")
+}
+
+/// And the `use` reads again.
+pub fn rust_use_through_a_module_whose_use_reads_again_takes_no_namesake() -> Case {
+    rust_untold_use_binding(RUST_USE_CUT_SYNC, RUST_UNTOLD_USE_RUN)
+        .write("src/a/sync.rs", RUST_USE_READ_SYNC)
+        .no_edge_after("function go", "calls", "function x @src/sync.rs")
+}
