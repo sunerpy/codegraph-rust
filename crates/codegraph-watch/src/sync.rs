@@ -13987,6 +13987,69 @@ pub(crate) mod tests {
         assert_eq!(parked(&db), before, "src/b.rs was re-resolved");
     }
 
+    /// A `use` from the standard library walks no module of the project:
+    /// one a sync adds (`use std::io;`) touches nothing a project module of
+    /// that name (`src/io.rs`) passes on, so the module paths parked on
+    /// those names stay as they are.
+    #[test]
+    fn rust_module_lane_leaves_a_project_namesake_of_a_std_module_alone() {
+        let dir = TestDir::new("watch-rust-modules-std");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "mod io;\nmod b;\nmod c;\n").unwrap();
+        let mut io = String::new();
+        let mut b = String::from("pub fn consume() {\n");
+        for index in 0..200 {
+            io.push_str(&format!("pub fn helper_{index:03}() {{}}\n"));
+            b.push_str(&format!("    crate::nowhere::helper_{index:03}();\n"));
+        }
+        b.push_str("}\n");
+        fs::write(dir.path().join("src/io.rs"), io).unwrap();
+        fs::write(dir.path().join("src/b.rs"), b).unwrap();
+        fs::write(dir.path().join("src/c.rs"), "pub fn run() {}\n").unwrap();
+        let db = default_db_path(dir.path()).unwrap();
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            [
+                "Cargo.toml",
+                "src/lib.rs",
+                "src/io.rs",
+                "src/b.rs",
+                "src/c.rs",
+            ],
+        )
+        .unwrap();
+        let parked = |db: &Path| -> Vec<(String, i64)> {
+            let store = Store::open(db).unwrap();
+            let mut stmt = store
+                .connection()
+                .prepare(
+                    "SELECT reference_name, id FROM unresolved_refs \
+                     WHERE file_path = 'src/b.rs' AND reference_name LIKE 'crate::nowhere::%' \
+                     ORDER BY reference_name, id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = parked(&db);
+        assert_eq!(before.len(), 200, "the fixture parks 200 module paths");
+        fs::write(
+            dir.path().join("src/c.rs"),
+            "use std::io;\n\npub fn run() {}\n",
+        )
+        .unwrap();
+        sync_changed_paths(dir.path(), &db, ["src/c.rs"]).unwrap();
+        assert_eq!(parked(&db), before, "src/b.rs was re-resolved");
+    }
+
     #[test]
     fn dependent_ref_narrowing_tail_edit_rebuilds_only_relevant_sites() {
         let (dir, db, hub_source) = dependent_ref_narrowing_fixture("watch-ref-narrow-tail");
