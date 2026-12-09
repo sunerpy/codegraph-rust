@@ -823,6 +823,21 @@ pub(crate) fn rust_module_refresh(
             }
         }
         names.extend(renamed);
+        // A reference that reaches an item of its own file through another
+        // module (`crate::helper()` in the file that holds `helper`, through
+        // the root's glob) moves with the names this lane touches, though
+        // its edge stays inside one unchanged file, which the name lane's
+        // edges into other files leave alone.
+        if !names.is_empty() {
+            let list: Vec<String> = names.iter().cloned().collect();
+            for affected in store.reference_sites_of_same_file_edges_to_named_targets(&list)? {
+                if unchanged(&affected.file_path)
+                    && rows.files.binary_search(&affected.file_path).is_ok()
+                {
+                    refresh.sites.push(affected);
+                }
+            }
+        }
     }
     // A module-path reference waits on its tail, which the name lane
     // retries only up to a per-tail ceiling: those of the unchanged files
