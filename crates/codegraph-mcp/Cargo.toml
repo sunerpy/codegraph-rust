@@ -24,6 +24,9 @@ codegraph-graph = { path = "../codegraph-graph" }
 codegraph-resolve = { path = "../codegraph-resolve" }
 codegraph-watch = { path = "../codegraph-watch" }
 regex = "1.10"
+# base64: the data: URI of the server's icon (`server_info.rs`). The same 0.23
+# rmcp already depends on, so Cargo.lock gains no package.
+base64 = "0.23"
 # rmcp is now the SOLE MCP transport (Phase E): a regular dependency, no longer
 # feature-gated. The shipped binary links rmcp + tokio + axum unconditionally.
 # Default features stay off: they add chrono (unmaintained) and the tool macros,

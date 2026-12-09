@@ -27,9 +27,9 @@ use std::time::Duration;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest,
-    ContentBlock, CustomRequest, CustomResult, ErrorCode, ErrorData, Implementation,
-    InitializeResult, JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams,
-    ProtocolVersion, RequestMetaObject, ServerCapabilities, ServerConfig, ServerResult, Tool,
+    ContentBlock, CustomRequest, CustomResult, ErrorCode, ErrorData, InitializeResult, JsonObject,
+    ListToolsResult, MetaObject, PaginatedRequestParams, ProtocolVersion, RequestMetaObject,
+    ServerCapabilities, ServerConfig, ServerResult, Tool,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use serde_json::{Value, json};
@@ -51,9 +51,7 @@ use crate::roots::{
     reported_root_paths,
 };
 use crate::schemas;
-
-const SERVER_NAME: &str = "codegraph";
-const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+use crate::server_info::server_info;
 
 /// Test-only tool name that forces the `spawn_blocking` closure to panic, so
 /// the Q5-unwind panic→error mapping can be exercised (see `tests/rmcp_l3.rs`).
@@ -1016,10 +1014,11 @@ impl ServerHandler for CodeGraphHandler {
         // version that has an `initialize` handshake (2024-11-05 … 2025-11-25)
         // verbatim; 2026-07-28 has none — it is served statelessly per request
         // — so an `initialize` asking for it gets this fallback too.
-        // serverInfo{name,version=crate}; instructions reused verbatim.
+        // serverInfo{name,title,version=crate,icons} is the hand-rolled
+        // server's and the daemon proxy's too; instructions reused verbatim.
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(FALLBACK_PROTOCOL_VERSION)
-            .with_server_info(Implementation::new(SERVER_NAME, SERVER_VERSION))
+            .with_server_info(server_info())
             .with_instructions(server_instructions())
     }
 
@@ -2635,7 +2634,7 @@ mod handler_tests {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
-    use rmcp::model::{ClientCapabilities, InitializeRequestParams};
+    use rmcp::model::{ClientCapabilities, Implementation, InitializeRequestParams};
 
     /// The version rule the daemon proxy answers `initialize` with is the one
     /// rmcp's own negotiation applies to this handler, case for case.

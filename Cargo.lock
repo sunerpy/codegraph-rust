@@ -571,6 +571,7 @@ version = "0.57.1"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "codegraph-core",
  "codegraph-extract",
  "codegraph-graph",

@@ -30,14 +30,10 @@ use crate::roots::{
     has_indexed_default, not_indexed_message, refusal_message, roots_list_request,
 };
 use crate::schemas;
+use crate::server_info::server_info;
 
 /// `PROTOCOL_VERSION` (`session.ts:34`).
 const PROTOCOL_VERSION: &str = "2024-11-05";
-/// `SERVER_INFO.name` (`session.ts:28-31`).
-const SERVER_NAME: &str = "codegraph";
-/// `SERVER_INFO.version` — follows the real crate version (`CARGO_PKG_VERSION`),
-/// so it auto-tracks release-please bumps instead of drifting.
-const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Test-only tool name whose call panics inside the tool handler, so a
 /// handler panic on this server can be exercised (see `tests/golden_mcp.rs`);
@@ -886,13 +882,14 @@ pub fn initialize_result_for(requested: Option<&str>) -> Value {
     result
 }
 
-/// The `initialize` result (`session.ts:182-187`).
+/// The `initialize` result (`session.ts:182-187`); its `serverInfo` is the
+/// rmcp handler's (`server_info`).
 pub fn initialize_result() -> Value {
     // NB: `roots` is a CLIENT capability (MCP spec) — never declared here.
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
-        "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
+        "serverInfo": server_info(),
         "instructions": server_instructions(),
     })
 }
@@ -900,6 +897,7 @@ pub fn initialize_result() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_info::SERVER_NAME;
     use std::io::{Cursor, Read};
     use std::sync::atomic::{AtomicU64, Ordering};
 
