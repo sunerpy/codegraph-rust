@@ -1368,3 +1368,66 @@ pub fn rust_module_path_through_a_module_whose_other_use_is_told_again_keeps_its
         .write("src/q.rs", RUST_CFG_REEXPORTS_Q)
         .edge_after("function go", "calls", "function x @src/p.rs")
 }
+
+/// `src/task.rs` holds `helper` and reaches it through the crate root
+/// (`crate::helper()`): what the root brings in decides the edge, which
+/// stays inside the one file no edit touches.
+const RUST_SAME_FILE_TASK: &str = "pub fn helper() {}\n\npub fn go() {\n    crate::helper();\n}\n";
+
+fn rust_path_back_into_its_own_file(root: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", root)
+        .file("src/task.rs", RUST_SAME_FILE_TASK)
+}
+
+/// Upstream #3014: the root's glob over `task` goes, so `crate::helper()`
+/// in `task` itself names nothing, as on a fresh index.
+pub fn rust_module_path_back_into_its_own_file_leaves_its_item_as_the_roots_glob_goes() -> Case {
+    rust_path_back_into_its_own_file("mod task;\nuse crate::task::*;\n")
+        .write("src/lib.rs", "mod task;\n")
+        .edge_before("function go", "calls", "function helper @src/task.rs")
+        .no_edge_after("function go", "calls", "function helper")
+}
+
+/// The same through the root's `use crate::task::helper;`.
+pub fn rust_module_path_back_into_its_own_file_leaves_its_item_as_the_roots_use_goes() -> Case {
+    rust_path_back_into_its_own_file("mod task;\nuse crate::task::helper;\n")
+        .write("src/lib.rs", "mod task;\n")
+        .edge_before("function go", "calls", "function helper @src/task.rs")
+        .no_edge_after("function go", "calls", "function helper")
+}
+
+/// A `use` back into its own file (`use crate::x;` in `src/b.rs`, which
+/// holds `x`) through the root's `use b::x;`, which goes.
+pub fn rust_use_back_into_its_own_file_leaves_its_item_as_the_roots_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod b;\nuse b::x;\n")
+        .file("src/b.rs", "use crate::x;\n\npub(crate) fn x() {}\n")
+        .write("src/lib.rs", "mod b;\n")
+        .edge_before("file:src/b.rs", "imports", "function x @src/b.rs")
+        .no_edge_after("file:src/b.rs", "imports", "function x")
+}
+
+/// The root stops closing its braces, so its glob over another file's
+/// inline module (`inner::prelude`) is no longer followed: `crate::x()`
+/// in that module links nothing, as on a fresh index.
+pub fn rust_module_path_back_into_its_own_file_leaves_its_item_as_the_root_stops_closing() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod inner;\npub use crate::inner::prelude::*;\n",
+        )
+        .file(
+            "src/inner.rs",
+            "pub mod prelude {\n    pub fn x() {}\n\n    pub fn go() {\n        crate::x();\n    }\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "mod inner;\npub use crate::inner::prelude::*;\n\nfn broken() {\n",
+        )
+        .edge_before("function go", "calls", "function x @src/inner.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
