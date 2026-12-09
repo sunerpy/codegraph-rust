@@ -1123,8 +1123,9 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
 /// live daemon publishes its record again: the test holds the daemon stopped
 /// meanwhile, the way a busy daemon misses its republishing tick. Neither
 /// removes the sidecars: `-shm` keeps its inode, afterwards the open
-/// connection reads what the live daemon synced, and once it closes the
-/// session finds the edit.
+/// connection reads what the live daemon synced, and once it closes, after
+/// the daemon's sync connection, no `-wal` or `-shm` is left and the session
+/// finds the edit.
 #[cfg(unix)]
 #[rstest]
 #[case::second_daemon(Starter::SecondDaemon)]
@@ -1201,7 +1202,41 @@ fn startup_recovery_never_removes_sidecars_under_a_live_daemon(#[case] starter: 
         synced,
         "the open connection does not read what the live daemon synced"
     );
+
+    // The open connection closes after the daemon's sync connection, as the
+    // last one. SQLite removes `-wal` and `-shm` only in a close that takes
+    // the exclusive lock, and two connections that close at once each see the
+    // other and leave both behind with no connection holding them. A sync
+    // holds the exclusive index lease while its connection is open, and
+    // closes that connection before it releases the lease: a shared lock on
+    // the index lock file means the sync connection has closed, and while the
+    // test holds it no sync opens another.
+    let lock = File::open(
+        codegraph_core::IndexPaths::resolve(&project, None)
+            .unwrap()
+            .permanent_lock(),
+    )
+    .unwrap();
+    assert!(
+        poll_until(EDIT_VISIBLE_WITHIN, || match lock.try_lock_shared() {
+            Ok(()) => true,
+            Err(fs::TryLockError::WouldBlock) => false,
+            Err(fs::TryLockError::Error(error)) => panic!("probe the index lock: {error}"),
+        }),
+        "the live daemon held the index lease for {EDIT_VISIBLE_WITHIN:?} after its sync"
+    );
     drop(reader);
+    let left: Vec<String> = ["-wal", "-shm"]
+        .into_iter()
+        .map(|suffix| sidecar(&db, suffix))
+        .filter(|path| path.exists())
+        .map(|path| path.display().to_string())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "the last connection to close left {left:?} behind"
+    );
+    lock.unlock().unwrap();
     session.wait_for_symbol(edited);
     session.close();
 }
@@ -1440,6 +1475,14 @@ fn a_live_daemon_refuses_at_once_while_an_exclusive_connection_holds() {
 
 /// A daemon whose project folder is deleted exits once the project has stayed
 /// gone for the grace period (one second here), long before its idle timeout.
+///
+/// The project goes away in one rename, and the moved folder is deleted only
+/// once the daemon has exited. On every lifecycle tick the daemon writes its
+/// record back at the project path when it is missing, and a recursive delete
+/// empties `.codegraph/` before it removes the folder itself: a record written
+/// in between fails that last step with `DirectoryNotEmpty`. A rename cannot
+/// fail that way, and after it those writes find no folder. The daemon judges
+/// the project by its path, so it sees the same as after a delete.
 /// Unix only: on Windows the daemon's open files keep the folder from going.
 #[cfg(unix)]
 #[test]
@@ -1447,12 +1490,14 @@ fn a_daemon_leaves_once_its_project_is_gone() {
     let dir = TestDir::new("gone");
     let project = indexed_project(&dir);
     let mut daemon = Daemon::start(&project, dir.path(), "daemon", &[(GONE_GRACE_ENV, "1000")]);
-    fs::remove_dir_all(&project).unwrap();
+    let gone = dir.path().join("project-gone");
+    fs::rename(&project, &gone).unwrap();
     assert!(
         daemon.exits_within(Duration::from_secs(5)),
-        "the daemon still runs 5 s after its project was deleted (grace 1 s); its log:\n{}",
+        "the daemon still runs 5 s after its project went away (grace 1 s); its log:\n{}",
         daemon.log()
     );
+    fs::remove_dir_all(&gone).unwrap();
 }
 
 /// A project that comes back within the grace period, as a network share that
