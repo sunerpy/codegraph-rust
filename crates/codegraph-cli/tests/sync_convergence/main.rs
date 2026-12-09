@@ -2755,6 +2755,8 @@ matrix! {
     rust_module_path_into_a_module_that_closes_its_braces_again_takes_no_root_namesake,
     rust_glob_over_a_module_that_stops_closing_its_braces_takes_no_namesake_module,
     rust_glob_over_a_module_that_closes_its_braces_again_takes_no_namesake_module,
+    rust_module_use_from_a_module_that_stops_closing_its_braces_takes_no_root_namesake,
+    rust_module_use_from_a_module_that_closes_its_braces_again_takes_no_root_namesake,
     go_router_gains_a_route_line,
     go_router_loses_a_route_line,
     go_route_path_loses_its_leading_slash,

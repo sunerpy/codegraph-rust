@@ -892,3 +892,41 @@ pub fn rust_glob_over_a_module_that_closes_its_braces_again_takes_no_namesake_mo
         .write("src/sync/mod.rs", RUST_UNTOLD_GLOB_SYNC)
         .no_edge_after("function go", "calls", "function helper @src/other/sync.rs")
 }
+
+/// A module (`src/a/sync.rs`) that passes `x` on by a `use` from a module
+/// that holds none (`src/a/sync/inner.rs`), beside a crate-root module of
+/// the head's name that does (`src/sync.rs`): `sync::x()` in `src/a.rs`
+/// names neither.
+const RUST_UNTOLD_USE_INNER: &str = "pub fn y() {}\n";
+const RUST_UNTOLD_USE_INNER_UNCLOSED: &str = "pub fn y() {}\n\nfn broken() {\n";
+
+fn rust_untold_use(inner_module: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod sync;\nmod a;\n")
+        .file("src/sync.rs", "pub fn x() {}\n")
+        .file(
+            "src/a.rs",
+            "mod sync;\n\npub fn go() {\n    sync::x();\n}\n",
+        )
+        .file("src/a/sync.rs", "mod inner;\npub use inner::x;\n")
+        .file("src/a/sync/inner.rs", inner_module)
+}
+
+/// Upstream #3014: the module a `use` of the walked module passes the name
+/// on from stops closing its braces; the path still names nothing, as on a
+/// fresh index, rather than a crate-root module of the head's name.
+pub fn rust_module_use_from_a_module_that_stops_closing_its_braces_takes_no_root_namesake() -> Case
+{
+    rust_untold_use(RUST_UNTOLD_USE_INNER)
+        .write("src/a/sync/inner.rs", RUST_UNTOLD_USE_INNER_UNCLOSED)
+        .no_edge_before("function go", "calls", "function x @src/sync.rs")
+}
+
+/// The braces close again: the `use` passes on nothing, and the path names
+/// nothing.
+pub fn rust_module_use_from_a_module_that_closes_its_braces_again_takes_no_root_namesake() -> Case {
+    rust_untold_use(RUST_UNTOLD_USE_INNER_UNCLOSED)
+        .write("src/a/sync/inner.rs", RUST_UNTOLD_USE_INNER)
+        .no_edge_after("function go", "calls", "function x @src/sync.rs")
+}
