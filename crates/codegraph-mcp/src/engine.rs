@@ -28,7 +28,7 @@ use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::segment_match::get_segment_matches;
 use codegraph_graph::segments::extract_segment_search_words;
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
-use codegraph_graph::test_code::TestCode;
+use codegraph_graph::testcode::TestCode;
 use codegraph_store::Store;
 use serde_json::Value;
 

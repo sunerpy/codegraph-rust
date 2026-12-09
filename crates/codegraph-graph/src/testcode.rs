@@ -625,4 +625,20 @@ mod tests {
         reads.dedup();
         assert_eq!(all, reads.len(), "a file read twice: {reads:?}");
     }
+
+    /// This module is production code, so the engine's test predicates must
+    /// not read its file as a test. A file they match is ranked down and left
+    /// out of explore, and the resolver's test-suite rule, which needs
+    /// `is_test_path`, drops a production file's references into it, so
+    /// `callers TestCode` would find none.
+    #[test]
+    fn this_module_file_is_no_test_to_the_engine() {
+        let own = file!().replace('\\', "/");
+        assert!(own.ends_with(".rs"), "{own}");
+        assert!(!is_test_file(&own), "scoring::is_test_file({own})");
+        assert!(
+            !codegraph_core::file_class::is_test_path(&own),
+            "file_class::is_test_path({own})"
+        );
+    }
 }
