@@ -403,8 +403,8 @@ writes the emptied content through it; a regular file it empties is deleted. A
 stale Cursor rules file or Kiro steering file is CodeGraph's own and is deleted
 even when it is a link, and so are the skill's `SKILL.md` and its
 `.codegraph-skill.json` marker: the link is deleted, not the file it leads to,
-and in a project only a link to a regular file there is deleted. On Linux and
-macOS a file these commands rewrite, through a link or not, keeps its
+and in a project only a link to a regular file or a folder there is deleted. On
+Linux and macOS a file these commands rewrite, through a link or not, keeps its
 permission bits, so a `0600` config stays `0600`; a file they make for the
 first time gets the default permissions. A
 file that a change can't be written to, such as a link to a file in a read-only

@@ -1774,7 +1774,8 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   (a part of the path named `.git`, in any case, as git takes the name), a
   link into a folder not made yet counting as leading where it would lead,
   through any folder link on the way, and reads or deletes a file in the
-  project only when it is a regular file, not a FIFO, a socket or a device,
+  project only when it is a regular file (or, for a delete, a link to a
+  folder there), not a FIFO, a socket or a device,
   Kiro's old steering file included, which colby deletes unread
   (`removeSteeringEntry`, `src/installer/targets/kiro.ts`): such a file is
   reported `Skipped (left unchanged)` with a note that names it and where it
