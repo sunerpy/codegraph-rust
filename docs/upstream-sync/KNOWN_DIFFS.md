@@ -1347,9 +1347,69 @@ to match.
   nothing, as through a module that holds no such item, so no fallback links a
   name the module never held while its braces close: a sync after the braces
   stop or start closing touches no name that reaches those references, and
-  would keep what a fresh index drops. The fallbacks stay where a path or a
-  `use` names no module the project holds or one of a file's globs can't be
-  followed (`rust_modules.rs`, `rust_scope.rs`).
+  would keep what a fresh index drops. The fallbacks stay only where the walk
+  leaves the project or can't be followed (next entry; `rust_modules.rs`,
+  `rust_scope.rs`).
+- **A Rust walk into a module the project does not hold (#3014, #2714).**
+  colby's walk gives no module where a step names one the project does not
+  hold (`rustSubmodule` and `rustWalkModules` return `null`, name-matcher.ts
+  11684 and 11782 at `461a5d87`), and a lookup through it falls back as
+  through a module that can't be told: `rustUsePathItems` answers `null`
+  (11928, 11930), so `rustPathsItems` and `rustUseItemsAt` give no ids and
+  name matching picks the name; `rustGlobbedItems` counts a glob of such a
+  module as unknown (11895), so `rustGlobScope` goes to `rustGlobCovers`
+  (12068); and `rustPathTarget` reads the path again as a 2015 path from the
+  crate's root (12516). Here a step names nothing when its module declares no
+  module of that name (inline, as `name.rs` or `name/mod.rs`), binds none by
+  a `use` of its own level, and no glob of its own level brings one in, and
+  no crate has the name; a lookup through it finds nothing, as through an
+  empty module. For a path's head, a glob of a module the path's module is
+  inside (`use super::*;`) brings in what that module declares or passes on,
+  as Rust's does (tokio's `task::yield_now()` in an inline `mod group_a`
+  under `use super::*;`). `use crate::sync::LIMIT;` with no `src/sync.rs`
+  shadows the file's own `LIMIT` and links nothing, a glob of a `sync` the
+  project does not hold brings nothing in, and `util::take()` under `use
+  crate::sync::util;` is no 2015 path to the root's `util`. So an empty
+  module file that comes or goes, a glob of a missing module that comes or
+  goes, and a module with such a glob that stops or starts closing its
+  braces change no answer for a name the module does not hold, which a sync
+  does not touch. The fallbacks stay where the walk leaves the project or
+  can't be followed: a name a `use` takes from the standard library or an
+  outside crate, a module a `#[path]` attribute names, a module that an
+  outside crate's glob, or a glob of a module the path's own is not inside,
+  may bring in, and any module a glob may bring in past the path's head
+  (which modules such a glob brings in is not read here; colby's
+  `rustGlobbedSubmodule`, 11696, which `rustWalkModules` asks for a path's
+  head, 11771, also reads the modules any glob's module makes public), a
+  `crate::` with no single root (in a 2015 crate, the root a bare `use`
+  path starts from too), a `super::` above one, and a walk deeper than eight
+  steps. A file under no manifest knows no outside crate, so there a path
+  from one (`use mio::Registry;` in a copy of tokio's `src/` alone) names
+  nothing too, and its name stays unresolved rather than matched to the
+  project's own `Registry` (`rust_modules.rs`).
+- **Where a Rust `use` path starts, by its crate's edition (#3014).** colby
+  reads no manifest's `edition` (name-matcher.ts at `461a5d87` reads none):
+  `rustUsePathItems` walks a `use`'s path from the module the `use` is
+  written in (for the name it binds, `rustPathsItems` and `rustUseItemsAt`;
+  for a module it passes on, `rustSubmodule`; for a glob,
+  `rustGlobbedItems`), and `rustPathTarget` alone, for any path, a `use`'s
+  or not, in every edition, reads the path again from the crate's root as a
+  2015 path when that walk finds no module (12513–12518), unless the module
+  declares the head with a `#[path]`. Here the manifest decides, as Rust
+  does: in a 2015 crate (its `[package]` writes no `edition`, or `"2015"`, or
+  inherits `"2015"` from its workspace root's `[workspace.package]` through
+  `edition.workspace = true`) every bare `use` path, a binding's, a block's,
+  a glob's, a re-export's and the `use`'s own import, starts from the crate's
+  root; from 2018 on, for an `edition` no release names, for one inherited
+  from a root that writes none, and in a tree no manifest covers, it starts
+  from its module and nowhere else; a path outside a `use` starts from its
+  module in every edition; `crate::`, `self::`, `super::` and the standard
+  library's roots read as before, and a head that names an outside crate is
+  that crate's from the root too. So `use util::helper;` in `src/other.rs`
+  of a 2015 crate is the root's `util` though `other` declares one (colby
+  takes `other`'s), and in a 2021 crate whose `other` declares none it links
+  nothing (colby links the root's). A manifest's change re-resolves the
+  project's Rust files (W5-06), its `edition` included (`rust_modules.rs`).
 - **The bridge a name means (W7-21).** Where colby takes the first of the
   sorted candidates, the bridges answer only through the sole one and nothing
   when there are several, without trying the next: the Swift–Objective-C

@@ -1332,7 +1332,14 @@ globs it, reaches only while the walk follows it; for a Rust file that came or w
 a module path walks through or no longer can whatever the file declares, what each Rust file below
 its module's directory passes on, and those files re-resolve whole, since a walk up out of them
 (`super::super`) climbs through it; for an item that moved into or out of an inline module, its
-name — never a whole language; a glob of `self`s and `super`s alone names the module that many
+name — never a whole language; a name a module neither holds nor passes on needs no touch when
+the module's file comes or goes or its braces flip, since a walk through a module the project
+does not hold finds nothing, as through an empty one or one that can't be told; what a glob of
+an outer module brings in for a path's head (`use super::*;`) is reached as a `super::` path
+reaches it; where a crate's bare `use` paths start (its root in a Rust 2015 crate, the `use`'s
+module from 2018 on) is its manifest's `edition`, or its workspace root's for one that inherits
+it, and a manifest is a Rust control input, whose change re-resolves every Rust file (below);
+a glob of `self`s and `super`s alone names the module that many
 levels up from the one its `use` is written in, an inline module's parent being the module around
 it; a name a `use` renames, or a local a `let` binds to an item's path, is touched with its
 path's item, by this lane or by a node that came or went; the edges inside one unchanged Rust
