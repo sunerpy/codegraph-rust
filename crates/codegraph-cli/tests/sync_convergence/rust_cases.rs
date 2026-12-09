@@ -1479,3 +1479,60 @@ pub fn rust_let_held_path_links_an_item_whose_file_appears() -> Case {
         .write("src/a.rs", "pub fn take() {}\n")
         .edge_after("function go", "calls", "function take @src/a.rs")
 }
+
+/// Upstream #3014: an inline module of the root gains `pub use super::*;`,
+/// which is the root's own module, so `use crate::prelude::x;` in
+/// `src/run.rs` links the root's `x`, as on a fresh index.
+pub fn rust_use_through_a_glob_of_super_in_an_inline_module_links_its_item_as_the_glob_appears()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod run;\n\npub fn x() {}\n\npub mod prelude {\n}\n",
+        )
+        .file(
+            "src/run.rs",
+            "use crate::prelude::x;\n\npub fn go() {\n    x();\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "mod run;\n\npub fn x() {}\n\npub mod prelude {\n    pub use super::*;\n}\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+        .edge_after("function go", "calls", "function x @src/lib.rs")
+}
+
+/// `src/sys/prelude.rs` globs `super::super`, the crate root two levels
+/// up; `crate::sys::prelude::spawn()` in `src/run.rs` reaches the root's
+/// `spawn` through it.
+fn rust_glob_of_super_super(prelude: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod run;\nmod sys;\n\npub(crate) fn spawn() {}\n",
+        )
+        .file("src/sys.rs", "pub mod prelude;\n")
+        .file("src/sys/prelude.rs", prelude)
+        .file(
+            "src/run.rs",
+            "pub fn go() {\n    crate::sys::prelude::spawn();\n}\n",
+        )
+}
+
+/// The glob goes: the path links nothing, as on a fresh index.
+pub fn rust_module_path_through_a_glob_of_super_super_leaves_its_item_as_the_glob_goes() -> Case {
+    rust_glob_of_super_super("pub use super::super::*;\n")
+        .write("src/sys/prelude.rs", "pub fn other() {}\n")
+        .edge_before("function go", "calls", "function spawn @src/lib.rs")
+        .no_edge_after("function go", "calls", "function spawn")
+}
+
+/// The glob comes: the path links the root's `spawn`.
+pub fn rust_module_path_through_a_glob_of_super_super_links_its_item_as_the_glob_appears() -> Case {
+    rust_glob_of_super_super("pub fn other() {}\n")
+        .write("src/sys/prelude.rs", "pub use super::super::*;\n")
+        .no_edge_before("function go", "calls", "function spawn")
+        .edge_after("function go", "calls", "function spawn @src/lib.rs")
+}
