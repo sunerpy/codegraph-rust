@@ -862,6 +862,13 @@ const RUST_UNTOLD_GLOB_SYNC: &str = "mod mutex;\npub use mutex::*;\n";
 const RUST_UNTOLD_GLOB_SYNC_UNCLOSED: &str = "mod mutex;\npub use mutex::*;\n\nfn broken() {\n";
 
 fn rust_untold_glob(sync_module: &'static str) -> Case {
+    rust_untold_glob_with(
+        sync_module,
+        "use crate::sync::*;\n\npub fn go() {\n    helper();\n}\n",
+    )
+}
+
+fn rust_untold_glob_with(sync_module: &'static str, run: &'static str) -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_MANIFEST)
         .file("src/lib.rs", "mod sync;\nmod other;\nmod run;\n")
@@ -869,10 +876,7 @@ fn rust_untold_glob(sync_module: &'static str) -> Case {
         .file("src/sync/mutex.rs", "pub fn take() {}\n")
         .file("src/other/mod.rs", "pub mod sync;\n")
         .file("src/other/sync.rs", "pub fn helper() {}\n")
-        .file(
-            "src/run.rs",
-            "use crate::sync::*;\n\npub fn go() {\n    helper();\n}\n",
-        )
+        .file("src/run.rs", run)
 }
 
 /// Upstream #2714: the globbed module stops closing its braces, so what
@@ -929,4 +933,36 @@ pub fn rust_module_use_from_a_module_that_closes_its_braces_again_takes_no_root_
     rust_untold_use(RUST_UNTOLD_USE_INNER_UNCLOSED)
         .write("src/a/sync/inner.rs", RUST_UNTOLD_USE_INNER)
         .no_edge_after("function go", "calls", "function x @src/sync.rs")
+}
+
+/// The glob over `crate::sync` beside a second glob that names no module
+/// the project holds (`use nowhere::*;`): what the globs bring in can't be
+/// followed whatever `sync` holds, so the bare name is left to the module
+/// names the globs end in, `src/other/sync.rs`'s `helper`, with the braces
+/// of `sync` closing or not.
+fn rust_untold_glob_beside_an_unfollowed_one(sync_module: &'static str) -> Case {
+    rust_untold_glob_with(
+        sync_module,
+        "use crate::sync::*;\nuse nowhere::*;\n\npub fn go() {\n    helper();\n}\n",
+    )
+}
+
+/// Upstream #2714: the globbed module stops closing its braces beside a
+/// glob that can't be followed: the name keeps the module-name fallback,
+/// as on a fresh index.
+pub fn rust_glob_beside_an_unfollowed_one_keeps_its_namesake_module_as_braces_stop_closing() -> Case
+{
+    rust_untold_glob_beside_an_unfollowed_one(RUST_UNTOLD_GLOB_SYNC)
+        .write("src/sync/mod.rs", RUST_UNTOLD_GLOB_SYNC_UNCLOSED)
+        .edge_before("function go", "calls", "function helper @src/other/sync.rs")
+        .edge_after("function go", "calls", "function helper @src/other/sync.rs")
+}
+
+/// And the braces close again: the fallback is the same.
+pub fn rust_glob_beside_an_unfollowed_one_keeps_its_namesake_module_as_braces_close_again() -> Case
+{
+    rust_untold_glob_beside_an_unfollowed_one(RUST_UNTOLD_GLOB_SYNC_UNCLOSED)
+        .write("src/sync/mod.rs", RUST_UNTOLD_GLOB_SYNC)
+        .edge_before("function go", "calls", "function helper @src/other/sync.rs")
+        .edge_after("function go", "calls", "function helper @src/other/sync.rs")
 }
