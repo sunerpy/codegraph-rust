@@ -667,3 +667,93 @@ pub fn rust_renamed_call_links_once_its_item_becomes_a_function() -> Case {
         .write("src/util.rs", "pub fn take() {}\n")
         .edge_after("function go", "calls", "function take @src/util.rs")
 }
+
+/// A module that passes on what its globs bring in: `mutex`'s items through
+/// a `pub` glob, to a path from anywhere, and `lock`'s through a private
+/// one, to a path from a module inside it (`super::hold()`).
+const RUST_GLOB_SYNC_MODULE: &str =
+    "mod mutex;\nmod lock;\nmod child;\npub use mutex::*;\nuse lock::*;\n";
+const RUST_GLOB_SYNC_MODULE_UNCLOSED: &str =
+    "mod mutex;\nmod lock;\nmod child;\npub use mutex::*;\nuse lock::*;\n\nfn broken() {\n";
+
+fn rust_glob_sync_module(sync_module: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod sync;\nmod run;\n")
+        .file("src/sync/mod.rs", sync_module)
+        .file("src/sync/mutex.rs", "pub fn take() {}\n")
+        .file("src/sync/lock.rs", "pub fn hold() {}\n")
+        .file(
+            "src/sync/child.rs",
+            "pub fn wait() {\n    super::hold();\n}\n",
+        )
+        .file("src/run.rs", "pub fn go() {\n    crate::sync::take();\n}\n")
+}
+
+/// Upstream #3014: a module whose globs bring an item in stops closing its
+/// braces: its globs can't be followed, so the paths through it name
+/// nothing, as on a fresh index, though no node of the items' names
+/// changes and the module's own items and `use` names are not theirs.
+pub fn rust_module_path_leaves_a_glob_whose_module_stops_closing_its_braces() -> Case {
+    rust_glob_sync_module(RUST_GLOB_SYNC_MODULE)
+        .write("src/sync/mod.rs", RUST_GLOB_SYNC_MODULE_UNCLOSED)
+        .edge_before("function go", "calls", "function take @src/sync/mutex.rs")
+        .edge_before("function wait", "calls", "function hold @src/sync/lock.rs")
+        .no_edge_after("function go", "calls", "function take")
+        .no_edge_after("function wait", "calls", "function hold")
+}
+
+/// The braces close again: the paths reach what the globs bring in.
+pub fn rust_module_path_returns_to_a_glob_whose_module_closes_its_braces_again() -> Case {
+    rust_glob_sync_module(RUST_GLOB_SYNC_MODULE_UNCLOSED)
+        .write("src/sync/mod.rs", RUST_GLOB_SYNC_MODULE)
+        .no_edge_before("function go", "calls", "function take")
+        .no_edge_before("function wait", "calls", "function hold")
+        .edge_after("function go", "calls", "function take @src/sync/mutex.rs")
+        .edge_after("function wait", "calls", "function hold @src/sync/lock.rs")
+}
+
+/// A chain of `pub` globs, `prelude` → `sync` → `mutex` → `guard`, whose
+/// middle module `sync` holds nothing but its glob.
+const RUST_GLOB_CHAIN_SYNC: &str = "mod mutex;\npub use mutex::*;\n";
+const RUST_GLOB_CHAIN_SYNC_UNCLOSED: &str = "mod mutex;\npub use mutex::*;\n\nfn broken() {\n";
+
+fn rust_glob_chain_through_sync(sync_module: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod prelude;\nmod sync;\nmod run;\n")
+        .file("src/prelude.rs", "pub use crate::sync::*;\n")
+        .file("src/sync/mod.rs", sync_module)
+        .file("src/sync/mutex.rs", "mod guard;\npub use guard::*;\n")
+        .file("src/sync/mutex/guard.rs", "pub fn take() {}\n")
+        .file(
+            "src/run.rs",
+            "pub fn go() {\n    crate::prelude::take();\n}\n",
+        )
+}
+
+/// Upstream #3014: the middle module of a glob chain stops closing its
+/// braces: a path through the module that globs it, to an item two globs
+/// below it, names nothing, as on a fresh index.
+pub fn rust_glob_chain_middle_module_stops_closing_its_braces() -> Case {
+    rust_glob_chain_through_sync(RUST_GLOB_CHAIN_SYNC)
+        .write("src/sync/mod.rs", RUST_GLOB_CHAIN_SYNC_UNCLOSED)
+        .edge_before(
+            "function go",
+            "calls",
+            "function take @src/sync/mutex/guard.rs",
+        )
+        .no_edge_after("function go", "calls", "function take")
+}
+
+/// And its braces close again: the path reaches the item down the chain.
+pub fn rust_glob_chain_middle_module_closes_its_braces_again() -> Case {
+    rust_glob_chain_through_sync(RUST_GLOB_CHAIN_SYNC_UNCLOSED)
+        .write("src/sync/mod.rs", RUST_GLOB_CHAIN_SYNC)
+        .no_edge_before("function go", "calls", "function take")
+        .edge_after(
+            "function go",
+            "calls",
+            "function take @src/sync/mutex/guard.rs",
+        )
+}
