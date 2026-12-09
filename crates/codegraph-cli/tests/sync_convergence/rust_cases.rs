@@ -1239,3 +1239,80 @@ pub fn rust_inline_module_rename_leaves_its_item_as_the_braces_stop_closing() ->
             "function spawn_blocking",
         )
 }
+
+/// Two modules that each declare an inline module `inner` holding a
+/// `take` (`src/a.rs`, `src/b.rs`), one of which `src/prelude.rs`
+/// re-exports by name; `src/run.rs` calls `crate::prelude::inner::take()`.
+fn rust_reexported_inline_module(prelude: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod a;\nmod b;\nmod prelude;\nmod run;\n")
+        .file("src/a.rs", "pub mod inner {\n    pub fn take() {}\n}\n")
+        .file("src/b.rs", "pub mod inner {\n    pub fn take() {}\n}\n")
+        .file(
+            "src/run.rs",
+            "pub fn go() {\n    crate::prelude::inner::take();\n}\n",
+        )
+        .file("src/prelude.rs", prelude)
+}
+
+/// Upstream #3014: the re-export moves from `a`'s inline module to `b`'s;
+/// the path through it follows, as on a fresh index, though no file is
+/// named like the module.
+pub fn rust_module_path_follows_a_reexported_inline_module_to_its_new_module() -> Case {
+    rust_reexported_inline_module("pub use crate::a::inner;\n")
+        .write("src/prelude.rs", "pub use crate::b::inner;\n")
+        .edge_before("function go", "calls", "function take @src/a.rs")
+        .edge_after("function go", "calls", "function take @src/b.rs")
+}
+
+/// A module (`src/prelude.rs`) that starts or stops globbing another
+/// file's inline module (`pub use crate::a::inner::*;`, `inner` declared in
+/// `src/a.rs`), which a file that globs the first in turn reads: its bare
+/// `take()` is what the chain brings in.
+const RUST_INLINE_GLOB_PRELUDE: &str = "pub fn other() {}\n";
+const RUST_INLINE_GLOB_PRELUDE_GLOBBING: &str = "pub fn other() {}\npub use crate::a::inner::*;\n";
+
+fn rust_glob_over_an_inline_module(a: &'static str, prelude: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod a;\nmod z;\nmod prelude;\nmod run;\n")
+        .file("src/a.rs", a)
+        .file("src/z.rs", "pub fn take() {}\n")
+        .file(
+            "src/run.rs",
+            "use crate::prelude::*;\n\npub fn go() {\n    take();\n}\n",
+        )
+        .file("src/prelude.rs", prelude)
+}
+
+const RUST_INLINE_MODULE_ITEM: &str = "pub mod inner {\n    pub fn take() {}\n}\n";
+const RUST_INLINE_MODULE_USE: &str = "pub mod inner {\n    pub use crate::z::take;\n}\n";
+
+/// Upstream #2714: the glob over the inline module appears; the bare name
+/// reaches the inline module's item, as on a fresh index.
+pub fn rust_glob_reaches_an_inline_module_of_another_file_that_it_starts_globbing() -> Case {
+    rust_glob_over_an_inline_module(RUST_INLINE_MODULE_ITEM, RUST_INLINE_GLOB_PRELUDE)
+        .write("src/prelude.rs", RUST_INLINE_GLOB_PRELUDE_GLOBBING)
+        .no_edge_before("function go", "calls", "function take @src/a.rs")
+        .edge_after("function go", "calls", "function take @src/a.rs")
+}
+
+/// The glob goes: the bare name links nothing.
+pub fn rust_glob_leaves_an_inline_module_of_another_file_that_it_stops_globbing() -> Case {
+    rust_glob_over_an_inline_module(RUST_INLINE_MODULE_ITEM, RUST_INLINE_GLOB_PRELUDE_GLOBBING)
+        .write("src/prelude.rs", RUST_INLINE_GLOB_PRELUDE)
+        .edge_before("function go", "calls", "function take @src/a.rs")
+        .no_edge_after("function go", "calls", "function take @src/a.rs")
+}
+
+/// The inline module passes `take` on by a `use` of its own (`pub use
+/// crate::z::take;` inside `mod inner`): what the glob brings in is read at
+/// the inline module's level, not the file's.
+pub fn rust_glob_reaches_a_use_of_an_inline_module_of_another_file_that_it_starts_globbing() -> Case
+{
+    rust_glob_over_an_inline_module(RUST_INLINE_MODULE_USE, RUST_INLINE_GLOB_PRELUDE)
+        .write("src/prelude.rs", RUST_INLINE_GLOB_PRELUDE_GLOBBING)
+        .no_edge_before("function go", "calls", "function take @src/z.rs")
+        .edge_after("function go", "calls", "function take @src/z.rs")
+}
