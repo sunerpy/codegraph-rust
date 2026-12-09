@@ -1181,7 +1181,11 @@ fn explore_blast_radius_reads_a_root_tests_folder_and_a_two_extension_test_name_
     let text = explore_text(project.path(), "formatDate");
     let line = blast_radius_line(&text, "formatDate");
     let (callers, tests) = line.split_once("; tests: ").unwrap_or((&line, ""));
-    for file in ["`src/app.ts`", "`__tests__/helpers.ts`", "`src/util.test.d.ts`"] {
+    for file in [
+        "`src/app.ts`",
+        "`__tests__/helpers.ts`",
+        "`src/util.test.d.ts`",
+    ] {
         assert!(callers.contains(file), "{file} as a caller: {line}\n{text}");
     }
     for file in ["`__tests__/helpers.ts`", "`src/util.test.d.ts`"] {
