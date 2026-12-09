@@ -583,6 +583,101 @@ fn tools_list_honors_codegraph_mcp_tools_allowlist() {
     );
 }
 
+/// `initialize` as a client named `client` sends it, at the golden's version.
+fn initialize_as(client: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2024-11-05", "capabilities": {},
+        "clientInfo": {"name": client, "version": "0"}}})
+}
+
+/// The hand-rolled server's `initialize` and `tools/list` results for a
+/// session a client named `client` opens.
+fn hand_rolled_handshake(project: &Path, client: &str) -> (Value, Value) {
+    let frames: String = [
+        initialize_as(client),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    ]
+    .iter()
+    .map(|frame| format!("{frame}\n"))
+    .collect();
+    let mut output = Vec::new();
+    McpServer::new(Some(project.to_path_buf()))
+        .run_until_adoption(Cursor::new(frames.into_bytes()), &mut output)
+        .expect("server run");
+    let replies: Vec<Value> = String::from_utf8(output)
+        .expect("utf8 output")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("response json"))
+        .collect();
+    let result_of = |id: i64| -> Value {
+        replies
+            .iter()
+            .find(|reply| reply["id"] == json!(id))
+            .unwrap_or_else(|| panic!("no reply to {id}: {replies:?}"))["result"]
+            .clone()
+    };
+    (result_of(1), result_of(2))
+}
+
+/// OpenCode lists a direct MCP tool as `<server key>_<tool>`, so under the key
+/// `codegraph install` writes its model sees `codegraph_codegraph_explore`. An
+/// OpenCode client reads every tool name that way, in the instructions and in
+/// the tool descriptions, with one sentence for another server key; each tool
+/// keeps its name, and the rest of the text is the plain one.
+#[test]
+fn an_opencode_client_reads_the_tool_names_the_way_opencode_lists_them() {
+    let _env = lock_env();
+    let project = setup_mini_project();
+    let plain_instructions = codegraph_mcp::initialize_result()["instructions"]
+        .as_str()
+        .expect("plain instructions")
+        .to_string();
+    let plain_tools = codegraph_mcp::schemas::visible_tool_definitions();
+    for client in parity::OPENCODE_CLIENT_NAMES {
+        let (initialize, tools) = hand_rolled_handshake(project.path(), client);
+        let ctx = format!("hand-rolled server, clientInfo.name {client:?}");
+        parity::assert_opencode_instructions(
+            &plain_instructions,
+            initialize["instructions"].as_str().expect("instructions"),
+            &ctx,
+        );
+        parity::assert_opencode_tools(&plain_tools, &tools["tools"], &ctx);
+    }
+}
+
+/// Every other client reads the golden handshake: the instructions byte for
+/// byte, and the tools with their golden schemas and descriptions.
+#[test]
+fn other_clients_read_the_golden_handshake() {
+    let _env = lock_env();
+    let project = setup_mini_project();
+    let (_, golden_initialize) = load_golden("initialize");
+    let (_, golden_tools) = load_golden("tools_list");
+    for client in parity::OTHER_CLIENT_NAMES {
+        let (initialize, tools) = hand_rolled_handshake(project.path(), client);
+        assert_eq!(
+            initialize["instructions"], golden_initialize["result"]["instructions"],
+            "{client}: instructions"
+        );
+        assert_eq!(
+            tools["tools"],
+            codegraph_mcp::schemas::visible_tool_definitions(),
+            "{client}: tools"
+        );
+        for (golden, actual) in golden_tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(tools["tools"].as_array().unwrap())
+        {
+            for field in ["name", "description", "inputSchema"] {
+                assert_eq!(golden[field], actual[field], "{client}: {field}");
+            }
+        }
+    }
+}
+
 #[test]
 fn search_matches_golden() {
     run_tool_case("codegraph_search");

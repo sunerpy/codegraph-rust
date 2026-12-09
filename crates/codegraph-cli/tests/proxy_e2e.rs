@@ -291,3 +291,150 @@ fn proxy_local_handshake_and_forwarded_tool_call() {
     wait_until_gone(pid, Duration::from_secs(5));
     unlock_project(&project);
 }
+
+/// Send `requests` to a direct `serve --mcp` session (no daemon) of `project`
+/// and return its reply to each request with an id, in the order sent.
+fn direct_replies(project: &Path, registry: &Path, requests: &[Value]) -> Vec<Value> {
+    use std::process::Stdio;
+
+    struct Killed(std::process::Child);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut child = Killed(
+        Command::new(bin())
+            .args(["serve", "--mcp", "--path", project.to_str().unwrap()])
+            .env("CODEGRAPH_NO_DAEMON", "1")
+            .env("CODEGRAPH_NO_WATCH", "1")
+            .env("CODEGRAPH_MCP_REGISTRY_DIR", registry)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a direct serve --mcp"),
+    );
+    let mut stdin = child.0.stdin.take().expect("child stdin");
+    let stdout = child.0.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if tx.send(value).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut replies = Vec::new();
+    for request in requests {
+        writeln!(stdin, "{request}").unwrap();
+        stdin.flush().unwrap();
+        let Some(id) = request.get("id") else {
+            continue;
+        };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let reply = rx
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no direct reply to {request}"));
+            if reply.get("method").is_none() && reply.get("id") == Some(id) {
+                replies.push(reply);
+                break;
+            }
+        }
+    }
+    drop(stdin);
+    replies
+}
+
+/// An OpenCode client gets the same `initialize` and `tools/list` through the
+/// proxy as from a direct session, and in both they name the tools the way
+/// OpenCode lists them (`codegraph_codegraph_explore`): the `tools/list` the
+/// proxy answers itself and the one it forwards to the daemon, whose session
+/// knows the client from the `initialize` the proxy primed it with.
+#[test]
+fn an_opencode_client_reads_the_same_handshake_through_the_proxy_as_direct() {
+    let (dir, project) = indexed_project("opencode");
+    let direct_project = dir.path().join("mini-direct");
+    copy_tree(&mini_fixture(), &direct_project);
+    let status = Command::new(bin())
+        .args(["init", direct_project.to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("run codegraph init");
+    assert!(status.success(), "init {}", direct_project.display());
+    let registry = dir.path().join("mcp-registry");
+    fs::create_dir_all(&registry).unwrap();
+
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "opencode", "version": "1.4.0"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {
+            "_meta": {"io.modelcontextprotocol/protocolVersion": "2025-06-18"}}}),
+    ];
+    let direct = direct_replies(&direct_project, &registry, &requests);
+
+    let socket = daemon_socket_path(&project).expect("resolve the v2 rendezvous socket identity");
+    spawn_detached_daemon(&bin(), &project, false).expect("spawn detached daemon");
+    let pid =
+        poll_for_daemon_pid(&socket, Duration::from_millis(3000)).expect("daemon up with hello");
+    let framed: String = requests
+        .iter()
+        .map(|request| format!("{request}\n"))
+        .collect();
+    let (outcome, lines) = run_proxy_oneshot(&socket, &project, &framed, Duration::from_secs(20));
+    kill_pid(pid);
+    wait_until_gone(pid, Duration::from_secs(5));
+    unlock_project(&project);
+    assert_eq!(outcome, ProxyOutcome::Proxied);
+
+    let proxied: Vec<Value> = [1, 2, 3]
+        .iter()
+        .map(|id| {
+            lines
+                .iter()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|reply| reply["id"] == json!(id))
+                .unwrap_or_else(|| panic!("no proxied reply to {id}: {lines:?}"))
+        })
+        .collect();
+    for (proxied, direct) in proxied.iter().zip(&direct) {
+        assert_eq!(
+            serde_json::to_string(&proxied["result"]).unwrap(),
+            serde_json::to_string(&direct["result"]).unwrap(),
+            "reply {} through the proxy and direct",
+            direct["id"]
+        );
+    }
+
+    let instructions = direct[0]["result"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("codegraph_codegraph_explore"),
+        "{instructions}"
+    );
+    for reply in &direct[1..] {
+        let search = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "codegraph_search")
+            .expect("search is listed");
+        assert!(
+            search["description"]
+                .as_str()
+                .unwrap()
+                .contains("codegraph_codegraph_explore"),
+            "{search}"
+        );
+    }
+}

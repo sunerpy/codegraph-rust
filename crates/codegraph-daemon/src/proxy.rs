@@ -2020,6 +2020,56 @@ mod tests {
         }
     }
 
+    /// An OpenCode client lists our tools as `codegraph_codegraph_<tool>`, and
+    /// the `initialize` and `tools/list` answered here name them that way, as
+    /// the direct server does; each tool keeps its name. The `initialize` the
+    /// daemon is primed with is the host's own, so the daemon's session knows
+    /// the client too.
+    #[test]
+    fn pump_host_to_daemon_names_the_tools_the_way_opencode_lists_them() {
+        let opencode_initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "OpenCode", "version": "1.4.0"}}});
+        let (to_host, to_daemon, _) = pump(&[
+            opencode_initialize.clone(),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        ]);
+        let instructions = to_host[0]["result"]["instructions"]
+            .as_str()
+            .expect("instructions");
+        assert!(
+            instructions.contains("codegraph_codegraph_explore"),
+            "{instructions}"
+        );
+        assert!(
+            !instructions.contains(" `codegraph_explore`"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("the tool names below begin with `codegraph_codegraph_`"),
+            "{instructions}"
+        );
+        let plain = codegraph_mcp::schemas::visible_tool_definitions();
+        let tools = to_host[1]["result"]["tools"].as_array().expect("tools");
+        let names = |tools: &[Value]| -> Vec<Value> {
+            tools.iter().map(|tool| tool["name"].clone()).collect()
+        };
+        assert_eq!(names(tools), names(plain.as_array().unwrap()));
+        let search = tools
+            .iter()
+            .find(|tool| tool["name"] == "codegraph_search")
+            .expect("search is listed");
+        assert!(
+            search["description"]
+                .as_str()
+                .unwrap()
+                .contains("codegraph_codegraph_explore"),
+            "{search}"
+        );
+        assert_eq!(to_daemon[0], opencode_initialize, "forwarded as sent");
+    }
+
     #[test]
     fn pump_host_to_daemon_stops_when_shutdown_flagged() {
         let host_in = std::io::Cursor::new(
