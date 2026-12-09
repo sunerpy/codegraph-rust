@@ -757,3 +757,59 @@ pub fn rust_glob_chain_middle_module_closes_its_braces_again() -> Case {
             "function take @src/sync/mutex/guard.rs",
         )
 }
+
+/// A module that globs its parent (`use super::*;`), which binds an item by
+/// a private `use` (`use util::take;` in the crate root): a module inside
+/// it names the item through it (`super::take()`), as Rust lets a module
+/// inside another name what that one imports.
+const RUST_PARENT_GLOB_SYNC: &str = "mod child;\nuse super::*;\n";
+const RUST_PARENT_GLOB_SYNC_UNCLOSED: &str = "mod child;\nuse super::*;\n\nfn broken() {\n";
+const RUST_PARENT_GLOB_SYNC_WITHOUT: &str = "mod child;\n";
+
+fn rust_parent_glob(sync_module: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod util;\nmod sync;\nuse util::take;\n")
+        .file("src/util.rs", "pub fn take() {}\n")
+        .file("src/sync/mod.rs", sync_module)
+        .file(
+            "src/sync/child.rs",
+            "pub fn wait() {\n    super::take();\n}\n",
+        )
+}
+
+/// Upstream #3014: the module that globs its parent stops closing its
+/// braces: the name its glob takes from the parent's private `use` is gone
+/// from the path through it.
+pub fn rust_module_path_leaves_a_parent_glob_whose_module_stops_closing_its_braces() -> Case {
+    rust_parent_glob(RUST_PARENT_GLOB_SYNC)
+        .write("src/sync/mod.rs", RUST_PARENT_GLOB_SYNC_UNCLOSED)
+        .edge_before("function wait", "calls", "function take @src/util.rs")
+        .no_edge_after("function wait", "calls", "function take")
+}
+
+/// The braces close again: the path reaches the item the parent's private
+/// `use` binds.
+pub fn rust_module_path_returns_to_a_parent_glob_whose_module_closes_its_braces_again() -> Case {
+    rust_parent_glob(RUST_PARENT_GLOB_SYNC_UNCLOSED)
+        .write("src/sync/mod.rs", RUST_PARENT_GLOB_SYNC)
+        .no_edge_before("function wait", "calls", "function take")
+        .edge_after("function wait", "calls", "function take @src/util.rs")
+}
+
+/// The module gains the glob of its parent: the path through it reaches
+/// the item the parent's private `use` binds.
+pub fn rust_module_path_reaches_a_private_use_through_a_parent_glob_that_comes() -> Case {
+    rust_parent_glob(RUST_PARENT_GLOB_SYNC_WITHOUT)
+        .write("src/sync/mod.rs", RUST_PARENT_GLOB_SYNC)
+        .no_edge_before("function wait", "calls", "function take")
+        .edge_after("function wait", "calls", "function take @src/util.rs")
+}
+
+/// And the glob goes: the path names nothing.
+pub fn rust_module_path_leaves_a_private_use_through_a_parent_glob_that_goes() -> Case {
+    rust_parent_glob(RUST_PARENT_GLOB_SYNC)
+        .write("src/sync/mod.rs", RUST_PARENT_GLOB_SYNC_WITHOUT)
+        .edge_before("function wait", "calls", "function take @src/util.rs")
+        .no_edge_after("function wait", "calls", "function take")
+}
