@@ -210,10 +210,22 @@ confined to `codegraph_explore` and `codegraph_status`.
     announcements are not ported; the port's boundary scan over the explore
     seeds runs instead.
   - The low-value files (the hard filter drops them, and a link into one
-    through an end the query did not name goes last) are `b635dd46`'s
-    `isLowValue` patterns; colby has since moved explore onto its engine-wide
-    test predicate (#2557, `PARTIAL` in the 2026-10-22 audit).
-  - Left for the next round: #2557, #2655, #2783, #2750 and #2789, and the
+    through an end the query did not name goes last) are colby's #2557
+    reading, ported: the engine's wide test predicate, a singular
+    `__test__/`, and `icon`, `icons` and `i18n` as whole words. Where the
+    port's narrow half of that predicate (`is_test_path`) still differs from
+    colby's `isTestPath`, explore differs with it: the port has no rule for
+    LLVM's `unittests/` trees, so a harness there with no test-like name
+    stays in the answer.
+  - The blast radius's Rust test reading (#3265, #3343) parses a caller's
+    file, and the parent module files that declare it, only when the file is
+    inside the project and matches the index. colby reads the current disk,
+    so for a file edited since the last sync, or one a link takes outside the
+    project, colby can count a `#[cfg(test)]` caller as a test where the port
+    judges it by path and qualified name alone. The port reads the module and
+    its `cfg` from the syntax tree, so it also finds a `#[cfg(test)] mod t {`
+    written on one line, which colby's line reading misses.
+  - Left for the next round: #2655, #2783, #2750 and #2789, and the
     dominant file's directory boost (#2575, #2785). `getTopRouteFile` is N/A:
     nothing in explore reads it.
   - Within a `#### <file> — <symbols>` source header, the symbol list ordering

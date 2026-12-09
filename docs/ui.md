@@ -279,8 +279,13 @@ file.
 The routes list's `limit` counts routes. It reads a window of four routes for
 each one it shows, plus one, in file and line order with the node id breaking
 a tie, and every row of each, so an inline handler with dozens of calls takes
-one place. A route dropped only once it is read (a test's or a generated
-file's handler, or an inline handler written in a test) still takes a place in
+one place. A route is dropped once it is read when its handler is in a test or
+example file, under a `__test__/` folder or in a generated file, or when its
+inline handler is written in a test or example file. Tests and examples are
+the engine's wide reading of a path, the one explore ranks with: any
+ecosystem's test file names and folders, and the `examples/`, `samples/`,
+`fixtures/`, `benchmarks/`, `demos/` and `integration/` folders above a path's
+first `src/`. A dropped route still takes a place in
 the window, so a full window that is mostly such routes lists fewer than
 `limit` routes, or none, and says `truncated`; with fewer than three
 production rows left in it, the answer is `routed: false` instead. `truncated`
