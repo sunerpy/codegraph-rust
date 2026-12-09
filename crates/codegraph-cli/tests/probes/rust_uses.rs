@@ -2338,10 +2338,7 @@ fn a_bare_use_path_of_a_later_crate_starts_from_its_module() {
 /// are the root's `helper` in a 2015 crate and `other`'s own from 2018 on.
 #[test]
 fn what_a_use_passes_on_is_where_its_path_starts_by_the_edition() {
-    for (manifest, expected) in [
-        (APP_MANIFEST, ROOT_HELPER),
-        (APP_2021_MANIFEST, OWN_HELPER),
-    ] {
+    for (manifest, expected) in [(APP_MANIFEST, ROOT_HELPER), (APP_2021_MANIFEST, OWN_HELPER)] {
         let project = index(&[
             ("Cargo.toml", manifest),
             ("src/lib.rs", "mod util;\nmod other;\nmod run;\n"),
@@ -2352,7 +2349,10 @@ fn what_a_use_passes_on_is_where_its_path_starts_by_the_edition() {
                  u::helper();\n}\n",
             ),
             ("src/other/util.rs", "pub fn helper() {}\n"),
-            ("src/run.rs", "pub fn run() {\n    crate::other::helper();\n}\n"),
+            (
+                "src/run.rs",
+                "pub fn run() {\n    crate::other::helper();\n}\n",
+            ),
         ]);
         let graph = project.graph();
         assert_eq!(
@@ -2393,8 +2393,7 @@ fn a_path_outside_a_use_starts_from_its_module_in_every_edition() {
 /// its workspace says.
 #[test]
 fn a_crate_that_inherits_its_edition_reads_its_workspaces() {
-    let workspace =
-        |edition: &str| format!("[workspace]\nmembers = [\"app\"]\n{edition}");
+    let workspace = |edition: &str| format!("[workspace]\nmembers = [\"app\"]\n{edition}");
     let package = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
     let root = "function helper app/src/util.rs:1";
     let own = "function helper app/src/other/util.rs:1";
@@ -3186,13 +3185,19 @@ fn a_path_through_a_name_the_standard_librarys_use_binds_keeps_name_matching() {
 fn a_module_a_glob_of_an_outer_module_brings_in_is_the_one_that_module_holds() {
     let project = index(&[
         ("Cargo.toml", APP_2021_MANIFEST),
-        ("src/lib.rs", "mod a;\nmod b;\nmod prelude;\nmod run;\nmod util;\n"),
+        (
+            "src/lib.rs",
+            "mod a;\nmod b;\nmod prelude;\nmod run;\nmod util;\n",
+        ),
         ("src/util.rs", "pub fn take() {}\n"),
         (
             "src/a.rs",
             "use super::*;\n\npub fn go() {\n    util::take();\n}\n",
         ),
-        ("src/run.rs", "pub fn run() {\n    crate::a::util::take();\n}\n"),
+        (
+            "src/run.rs",
+            "pub fn run() {\n    crate::a::util::take();\n}\n",
+        ),
         ("src/prelude/mod.rs", "mod util;\n"),
         ("src/prelude/util.rs", "pub fn take() {}\n"),
         (
@@ -3218,7 +3223,10 @@ fn a_module_a_glob_of_an_outer_module_brings_in_is_the_one_that_module_holds() {
     let project = index(&[
         ("Cargo.toml", APP_2021_MANIFEST),
         ("src/lib.rs", "mod runtime;\nmod task;\n"),
-        ("src/task/mod.rs", "mod yield_now;\npub use yield_now::yield_now;\n"),
+        (
+            "src/task/mod.rs",
+            "mod yield_now;\npub use yield_now::yield_now;\n",
+        ),
         ("src/task/yield_now.rs", "pub fn yield_now() {}\n"),
         ("src/runtime/mod.rs", "mod task;\nmod tests;\n"),
         ("src/runtime/task.rs", "pub fn yield_now() {}\n"),

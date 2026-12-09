@@ -2100,8 +2100,16 @@ pub fn rust_use_path_starts_from_its_module_as_the_inherited_edition_moves_to_20
     rust_edition_crate(RUST_EDITION_INHERITED, Some(RUST_WORKSPACE_2015))
         .write("Cargo.toml", RUST_WORKSPACE_2021)
         .edge_before("function go", "calls", "function helper @app/src/util.rs")
-        .no_edge_before("function go", "calls", "function helper @app/src/other/util.rs")
-        .edge_after("function go", "calls", "function helper @app/src/other/util.rs")
+        .no_edge_before(
+            "function go",
+            "calls",
+            "function helper @app/src/other/util.rs",
+        )
+        .edge_after(
+            "function go",
+            "calls",
+            "function helper @app/src/other/util.rs",
+        )
         .no_edge_after("function go", "calls", "function helper @app/src/util.rs")
 }
 
@@ -2109,8 +2117,16 @@ pub fn rust_use_path_starts_from_its_module_as_the_inherited_edition_moves_to_20
 pub fn rust_use_path_starts_from_the_root_as_the_inherited_edition_moves_to_2015() -> Case {
     rust_edition_crate(RUST_EDITION_INHERITED, Some(RUST_WORKSPACE_2021))
         .write("Cargo.toml", RUST_WORKSPACE_2015)
-        .edge_before("function go", "calls", "function helper @app/src/other/util.rs")
+        .edge_before(
+            "function go",
+            "calls",
+            "function helper @app/src/other/util.rs",
+        )
         .no_edge_before("function go", "calls", "function helper @app/src/util.rs")
         .edge_after("function go", "calls", "function helper @app/src/util.rs")
-        .no_edge_after("function go", "calls", "function helper @app/src/other/util.rs")
+        .no_edge_after(
+            "function go",
+            "calls",
+            "function helper @app/src/other/util.rs",
+        )
 }

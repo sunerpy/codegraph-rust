@@ -957,7 +957,10 @@ fn is_edition_2015(manifests: &BTreeMap<String, String>, dir: &str) -> bool {
         Some(EditionField::Inherited) => {
             let mut at = dir.to_string();
             loop {
-                if let Some(root) = manifests.get(&at).filter(|text| is_workspace_manifest(text)) {
+                if let Some(root) = manifests
+                    .get(&at)
+                    .filter(|text| is_workspace_manifest(text))
+                {
                     return edition_field(root, "workspace.package")
                         == Some(EditionField::Written("2015".to_string()));
                 }
@@ -1581,8 +1584,8 @@ impl Modules<'_> {
             .first()
             .is_some_and(|head| !matches!(head.as_str(), "crate" | "self" | "super"))
             && self
-            .crate_of(&written_in.file)
-            .is_some_and(|(_, krate)| krate.edition_2015);
+                .crate_of(&written_in.file)
+                .is_some_and(|(_, krate)| krate.edition_2015);
         if !from_root {
             return Ok(written_in.clone());
         }
