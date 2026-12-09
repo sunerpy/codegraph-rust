@@ -3171,3 +3171,87 @@ fn a_path_through_a_name_the_standard_librarys_use_binds_keeps_name_matching() {
         graph.report()
     );
 }
+
+/// A glob of a module the path's module is inside (`use super::*;`) brings
+/// in every module that one declares or passes on, as Rust's does:
+/// `util::take()` under `use super::*;` in `src/a.rs` is the root's `util`;
+/// `task::yield_now()` in an inline `mod group` of tokio's
+/// `runtime/tests/loom_multi_thread.rs`, under `use super::*;`, is the
+/// `task` its file's `use crate::task;` names, not `runtime`'s own `task`.
+/// The glob's import is private to `a`: `crate::a::util::take()` in
+/// `src/run.rs` reads no glob past the path's head, and links nothing; nor
+/// does a glob of a module the path's module is not inside bring in that
+/// module's private `mod util;` (`use crate::prelude::*;` in `src/b.rs`).
+#[test]
+fn a_module_a_glob_of_an_outer_module_brings_in_is_the_one_that_module_holds() {
+    let project = index(&[
+        ("Cargo.toml", APP_2021_MANIFEST),
+        ("src/lib.rs", "mod a;\nmod b;\nmod prelude;\nmod run;\nmod util;\n"),
+        ("src/util.rs", "pub fn take() {}\n"),
+        (
+            "src/a.rs",
+            "use super::*;\n\npub fn go() {\n    util::take();\n}\n",
+        ),
+        ("src/run.rs", "pub fn run() {\n    crate::a::util::take();\n}\n"),
+        ("src/prelude/mod.rs", "mod util;\n"),
+        ("src/prelude/util.rs", "pub fn take() {}\n"),
+        (
+            "src/b.rs",
+            "use crate::prelude::*;\n\npub fn work() {\n    util::take();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            calls(graph, "src/a.rs", "go"),
+            calls(graph, "src/run.rs", "run"),
+            calls(graph, "src/b.rs", "work"),
+        ),
+        (
+            strings(&["function take src/util.rs:1"]),
+            Vec::<String>::new(),
+            Vec::<String>::new()
+        ),
+        "{}",
+        graph.report()
+    );
+    let project = index(&[
+        ("Cargo.toml", APP_2021_MANIFEST),
+        ("src/lib.rs", "mod runtime;\nmod task;\n"),
+        ("src/task/mod.rs", "mod yield_now;\npub use yield_now::yield_now;\n"),
+        ("src/task/yield_now.rs", "pub fn yield_now() {}\n"),
+        ("src/runtime/mod.rs", "mod task;\nmod tests;\n"),
+        ("src/runtime/task.rs", "pub fn yield_now() {}\n"),
+        (
+            "src/runtime/tests.rs",
+            "use crate::task;\n\nmod group {\n    use super::*;\n\n    pub fn go() {\n        \
+             task::yield_now();\n    }\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        calls(graph, "src/runtime/tests.rs", "go"),
+        strings(&["function yield_now src/task/yield_now.rs:1"]),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A 2015 crate reads a bare glob's path from its root too: `use other::*;`
+/// in an inline `mod tests` of `src/other.rs` is `crate::other`, the module
+/// around it, which brings in `other`'s own `util` for `util::helper()`.
+#[test]
+fn a_2015_glob_of_the_module_around_brings_in_its_modules() {
+    let project = edition_project(
+        Some(APP_MANIFEST),
+        "pub mod tests {\n    use other::*;\n\n    pub fn go() {\n        util::helper();\n    }\n}\n",
+        true,
+    );
+    let graph = project.graph();
+    assert_eq!(
+        calls(graph, "src/other.rs", "go"),
+        [OWN_HELPER],
+        "{}",
+        graph.report()
+    );
+}
