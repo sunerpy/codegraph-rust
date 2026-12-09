@@ -2130,3 +2130,39 @@ pub fn rust_use_path_starts_from_the_root_as_the_inherited_edition_moves_to_2015
             "function helper @app/src/other/util.rs",
         )
 }
+
+// A path's head finds a module through a glob of a module it is inside
+// (`use super::*;`), and that module's own glob of the module around it
+// reaches further out: when the outer glob comes or goes, the paths written
+// below it find another module at their head, though no file of theirs
+// changes.
+
+/// `sys::take()` in `src/util/task/mod.rs`, whose `use super::*;` reads
+/// `util`; `util` globs the crate root, which declares `sys`, or does not.
+fn rust_module_path_through_a_glob_of_super(change: Change, util: &'static str) -> Case {
+    Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "mod sys;\nmod util;\n")
+        .file("src/sys/mod.rs", "pub(crate) fn take() {}\n")
+        .file("src/util/mod.rs", util)
+        .file(
+            "src/util/task/mod.rs",
+            "use super::*;\n\npub fn work() {\n    sys::take();\n}\n",
+        )
+}
+
+/// `util` gains `use super::*;`: the head `sys` is the root's module.
+pub fn rust_glob_of_super_links_the_roots_module_as_the_parent_globs_the_root() -> Case {
+    rust_module_path_through_a_glob_of_super(Change::ReexportEdit, "mod task;\n")
+        .write("src/util/mod.rs", "mod task;\n\nuse super::*;\n")
+        .no_edge_before("function work", "calls", "function take")
+        .edge_after("function work", "calls", "function take @src/sys/mod.rs")
+}
+
+/// And loses it.
+pub fn rust_glob_of_super_leaves_the_roots_module_as_the_parent_stops_globbing_it() -> Case {
+    rust_module_path_through_a_glob_of_super(Change::ReexportEdit, "mod task;\n\nuse super::*;\n")
+        .write("src/util/mod.rs", "mod task;\n")
+        .edge_before("function work", "calls", "function take @src/sys/mod.rs")
+        .no_edge_after("function work", "calls", "function take")
+}

@@ -2827,6 +2827,8 @@ matrix! {
     rust_use_path_starts_from_the_root_as_the_edition_moves_from_2021_to_2015,
     rust_use_path_starts_from_its_module_as_the_inherited_edition_moves_to_2021,
     rust_use_path_starts_from_the_root_as_the_inherited_edition_moves_to_2015,
+    rust_glob_of_super_links_the_roots_module_as_the_parent_globs_the_root,
+    rust_glob_of_super_leaves_the_roots_module_as_the_parent_stops_globbing_it,
     go_router_gains_a_route_line,
     go_router_loses_a_route_line,
     go_route_path_loses_its_leading_slash,
