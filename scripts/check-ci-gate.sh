@@ -131,7 +131,8 @@ print('  excluded            : coverage (informational)')
 print('  release topology    : source-gate + exact-SHA CI -> verify/build -> upload -> exact publish')
 print(f'  release wait        : CI_WAIT_MINUTES {wait} >= {chain_text}; verify-ci {verify_ci_limit} >= {wait} + 15; verify {verify_limit} >= make check {max(make_check.values())}')
 PY
-mapfile -t required <"$jobs_out"
+required=()
+while IFS= read -r job; do required+=("$job"); done <"$jobs_out"
 needs_json() {
   local base=$1 override=${2:-} value=${3:-} out='{}' job result
   for job in "${required[@]}"; do
