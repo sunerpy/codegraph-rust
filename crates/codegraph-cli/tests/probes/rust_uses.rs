@@ -903,7 +903,7 @@ fn pr3014_a_module_path_reaches_the_item_its_module_holds() {
     let project = index(&[
         (
             "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         ),
         ("src/lib.rs", MODULE_PATH_LIB),
         (
@@ -1144,7 +1144,7 @@ fn use_path_tokio() -> Indexed {
         ),
         (
             "tokio/Cargo.toml",
-            "[package]\nname = \"tokio\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"tokio\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         ),
         (
             "tokio/src/lib.rs",
@@ -1179,7 +1179,7 @@ fn use_path_tokio() -> Indexed {
         ),
         (
             "tokio-stream/Cargo.toml",
-            "[package]\nname = \"tokio-stream\"\nversion = \"0.1.0\"\n\n[dependencies]\ntokio = { path = \"../tokio\" }\n",
+            "[package]\nname = \"tokio-stream\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntokio = { path = \"../tokio\" }\n",
         ),
         ("tokio-stream/src/lib.rs", "pub mod wrappers;\n"),
         (
@@ -1345,7 +1345,7 @@ fn pr2702_a_reexported_name_with_more_than_one_meaning() {
         ),
         (
             "app/Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nclap = { path = \"../clap\" }\nglobal-hotkey = \"0.6\"\n",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nclap = { path = \"../clap\" }\nglobal-hotkey = \"0.6\"\n",
         ),
         (
             "app/src/lib.rs",
@@ -2068,6 +2068,11 @@ fn a_private_item_is_out_of_reach_from_outside_its_module() {
 }
 
 const APP_MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+
+/// [`APP_MANIFEST`] in the 2021 edition, whose `use` paths start from the
+/// module they are written in.
+const APP_2021_MANIFEST: &str =
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 
 /// Upstream #2711, #3014: a path from `std` or `core` is the standard
 /// library's, beside a project module of the name its head or its next
@@ -2905,6 +2910,30 @@ fn globs_of_modules_the_project_does_not_hold_that_lead_to_each_other_bring_in_n
     assert_eq!(
         edges_of(graph, "src/b/task/mod.rs", "instantiates", Some("go")),
         Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A path whose head a `use` takes from the standard library leaves the
+/// project, and keeps name matching: `use Poll::Ready;` under `use
+/// std::task::Poll;` reaches no module the project holds, and `Ready(1)` is
+/// matched by its name, as before.
+#[test]
+fn a_path_through_a_name_the_standard_librarys_use_binds_keeps_name_matching() {
+    let project = index(&[
+        ("Cargo.toml", APP_2021_MANIFEST),
+        ("src/lib.rs", "mod ready;\nmod run;\n"),
+        ("src/ready.rs", "pub struct Ready(pub u8);\n"),
+        (
+            "src/run.rs",
+            "use std::task::Poll;\n\npub fn go() {\n    use Poll::Ready;\n    Ready(1);\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        edges_of(graph, "src/run.rs", "instantiates", Some("go")),
+        strings(&["struct Ready src/ready.rs:1"]),
         "{}",
         graph.report()
     );

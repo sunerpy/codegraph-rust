@@ -9,6 +9,12 @@ use crate::{Case, Change};
 
 const RUST_APP_MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
 
+/// [`RUST_APP_MANIFEST`] in the 2021 edition, whose `use` paths start from
+/// the module they are written in, as the cases written in that edition's
+/// paths read them.
+const RUST_APP_2021_MANIFEST: &str =
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
 /// Upstream #3384: a call a sync writes into an expression macro's
 /// arguments links as a fresh index links it.
 pub fn rust_call_appears_in_a_macros_arguments() -> Case {
@@ -309,7 +315,7 @@ pub fn rust_use_reaches_a_name_its_module_starts_passing_on() -> Case {
 /// matching, and one that removes it reads the module's file again.
 pub fn rust_use_through_a_module_that_gains_a_path_attribute() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
-        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
         .file("src/lib.rs", "mod sys;\nmod user;\n")
         .file("src/sys/mod.rs", "mod imp;\n\npub use imp::Handle;\n")
         .file("src/sys/imp.rs", "pub use std::fs::File as Handle;\n")
@@ -620,7 +626,7 @@ const RUST_SYNC_MODULE_UNCLOSED: &str =
 /// node named `take` changes.
 pub fn rust_module_path_leaves_a_module_whose_braces_stop_closing() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
-        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
         .file("src/lib.rs", "mod sync;\nmod run;\n")
         .file("src/sync/mod.rs", RUST_SYNC_MODULE)
         .file("src/sync/mutex.rs", "pub fn take() {}\n")
@@ -635,7 +641,7 @@ pub fn rust_module_path_leaves_a_module_whose_braces_stop_closing() -> Case {
 /// re-exports as before.
 pub fn rust_module_path_returns_to_a_module_whose_braces_close_again() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
-        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
         .file("src/lib.rs", "mod sync;\nmod run;\nmod import;\n")
         .file("src/sync/mod.rs", RUST_SYNC_MODULE)
         .file("src/sync/mutex.rs", "pub fn take() {}\n")
@@ -678,7 +684,7 @@ const RUST_GLOB_SYNC_MODULE_UNCLOSED: &str =
 
 fn rust_glob_sync_module(sync_module: &'static str) -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
-        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
         .file("src/lib.rs", "mod sync;\nmod run;\n")
         .file("src/sync/mod.rs", sync_module)
         .file("src/sync/mutex.rs", "pub fn take() {}\n")
@@ -720,7 +726,7 @@ const RUST_GLOB_CHAIN_SYNC_UNCLOSED: &str = "mod mutex;\npub use mutex::*;\n\nfn
 
 fn rust_glob_chain_through_sync(sync_module: &'static str) -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
-        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
         .file("src/lib.rs", "mod prelude;\nmod sync;\nmod run;\n")
         .file("src/prelude.rs", "pub use crate::sync::*;\n")
         .file("src/sync/mod.rs", sync_module)
@@ -870,7 +876,7 @@ fn rust_untold_glob(sync_module: &'static str) -> Case {
 
 fn rust_untold_glob_with(sync_module: &'static str, run: &'static str) -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
-        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
         .file("src/lib.rs", "mod sync;\nmod other;\nmod run;\n")
         .file("src/sync/mod.rs", sync_module)
         .file("src/sync/mutex.rs", "pub fn take() {}\n")
@@ -1199,7 +1205,7 @@ const RUST_RENAMED_REEXPORT_SYS_IO_UNCLOSED: &str = "pub(crate) mod blocking;\n\
 /// method's call through the rename links nothing, as on a fresh index.
 pub fn rust_inline_module_rename_leaves_its_item_as_the_braces_stop_closing() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
-        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
         .file(
             "src/lib.rs",
             "mod io;\nmod blocking;\nmod runtime;\nmod scheduler;\n",
