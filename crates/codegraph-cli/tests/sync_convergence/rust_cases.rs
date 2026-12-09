@@ -2166,3 +2166,70 @@ pub fn rust_glob_of_super_leaves_the_roots_module_as_the_parent_stops_globbing_i
         .edge_before("function work", "calls", "function take @src/sys/mod.rs")
         .no_edge_after("function work", "calls", "function take")
 }
+
+// A lookup through a module that a `#[path]` attribute, or a `cfg_attr`
+// that sets one, declares: the walk can't tell the module's file, so a
+// fresh index falls back to matching the name; without the attribute the
+// walk reads the file, which holds no such item, and the name links
+// nothing. A sync touches the items of the files the module's name gives,
+// not the names looked up through it. The assertions pin only the state the
+// walk follows.
+
+/// `use super::task::x;` in a block of `src/util.rs`, whose inline `sync`
+/// holds an `x`; the root declares `task` as `lib` writes it.
+fn rust_block_use_through_a_path_module(change: Change, lib: &'static str) -> Case {
+    Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", lib)
+        .file(
+            "src/util.rs",
+            "pub(crate) fn go() {\n    use super::task::x;\n    x();\n}\n\n\
+             pub(crate) mod sync {\n    pub fn x() {}\n}\n",
+        )
+}
+
+/// The `#[path]` goes and the module's file moves to `src/task.rs`.
+pub fn rust_block_use_through_a_path_module_converges_as_its_path_attribute_goes() -> Case {
+    rust_block_use_through_a_path_module(
+        Change::ReexportEdit,
+        "mod util;\n#[path = \"task_imp.rs\"]\nmod task;\n",
+    )
+    .file("src/task_imp.rs", "pub fn other() {}\n")
+    .write("src/lib.rs", "mod util;\nmod task;\n")
+    .rename("src/task_imp.rs", "src/task.rs")
+    .no_edge_after("function go", "calls", "function x")
+}
+
+/// And comes back.
+pub fn rust_block_use_through_a_path_module_converges_as_its_path_attribute_comes() -> Case {
+    rust_block_use_through_a_path_module(Change::ReexportEdit, "mod util;\nmod task;\n")
+        .file("src/task.rs", "pub fn other() {}\n")
+        .write(
+            "src/lib.rs",
+            "mod util;\n#[path = \"task_imp.rs\"]\nmod task;\n",
+        )
+        .rename("src/task.rs", "src/task_imp.rs")
+        .no_edge_before("function go", "calls", "function x")
+}
+
+/// A `cfg_attr` that sets the module's path goes; `src/task.rs` stays.
+pub fn rust_block_use_through_a_path_module_converges_as_a_cfg_attr_path_goes() -> Case {
+    rust_block_use_through_a_path_module(
+        Change::ReexportEdit,
+        "mod util;\n#[cfg_attr(windows, path = \"task_win.rs\")]\nmod task;\n",
+    )
+    .file("src/task.rs", "pub fn other() {}\n")
+    .write("src/lib.rs", "mod util;\nmod task;\n")
+    .no_edge_after("function go", "calls", "function x")
+}
+
+/// And comes back.
+pub fn rust_block_use_through_a_path_module_converges_as_a_cfg_attr_path_comes() -> Case {
+    rust_block_use_through_a_path_module(Change::ReexportEdit, "mod util;\nmod task;\n")
+        .file("src/task.rs", "pub fn other() {}\n")
+        .write(
+            "src/lib.rs",
+            "mod util;\n#[cfg_attr(windows, path = \"task_win.rs\")]\nmod task;\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+}
