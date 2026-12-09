@@ -31,7 +31,7 @@ use crate::pathutil;
 use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
 
 /// Roots that name a crate of the standard library.
-pub(crate) const STD_ROOTS: [&str; 4] = ["std", "core", "alloc", "proc_macro"];
+pub const STD_ROOTS: [&str; 4] = ["std", "core", "alloc", "proc_macro"];
 
 /// How deep a walk through re-exports and globs goes.
 const MAX_DEPTH: usize = 8;

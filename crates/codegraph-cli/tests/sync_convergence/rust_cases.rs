@@ -527,7 +527,10 @@ pub fn rust_glob_follows_a_renamed_module_use_to_its_new_module() -> Case {
 pub fn rust_module_path_follows_a_rename_of_a_renamed_module_to_its_new_module() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_MANIFEST)
-        .file("src/lib.rs", "mod a;\nmod b;\nmod facade;\nmod prelude;\nmod run;\n")
+        .file(
+            "src/lib.rs",
+            "mod a;\nmod b;\nmod facade;\nmod prelude;\nmod run;\n",
+        )
         .file("src/a.rs", "pub fn take() {}\n")
         .file("src/b.rs", "pub fn take() {}\n")
         .file(

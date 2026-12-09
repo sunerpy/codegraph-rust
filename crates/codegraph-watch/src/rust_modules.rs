@@ -13,9 +13,11 @@
 //! the names whose reach moved, never a whole language:
 //!
 //! - a module-level `use` that came or went: the name it binds and the item
-//!   its path ends in; for a glob, the items (and what they pass on) of the
-//!   modules named like the glob's last segment, transitively through their
-//!   own `pub` globs;
+//!   its path ends in; for a glob, and for a `use` that binds a module
+//!   (`pub use crate::a as m;`), whose paths end in the module's items, the
+//!   items (and what they pass on) of the modules named like the path's
+//!   last segment or like a name a `use` renames to it, transitively
+//!   through their own `pub` globs;
 //! - a `#[path]` attribute that came or went on a `mod` declaration: the
 //!   items of the files the module's name gives;
 //! - an inline module that came or went, or braces that stopped closing:
@@ -36,7 +38,7 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node};
 use codegraph_resolve::rust_modules::{
-    MODULE_ROW_KEY_PREFIX, ModuleRow, RustCrateGraph, module_row_key,
+    MODULE_ROW_KEY_PREFIX, ModuleRow, RustCrateGraph, STD_ROOTS, module_row_key,
 };
 use codegraph_store::Store;
 use codegraph_store::queries::{FileReferenceSite, ReferenceSite};
@@ -239,6 +241,8 @@ struct Rows {
     changed: BTreeMap<String, Vec<ModuleRow>>,
     files: Vec<String>,
     graph: Option<RustCrateGraph>,
+    /// Each name a `use` renames something to → the names it renames.
+    renamed: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl Rows {
@@ -282,6 +286,7 @@ impl Rows {
             changed,
             files,
             graph: None,
+            renamed: None,
         })
     }
 
@@ -331,10 +336,19 @@ impl Rows {
         }
     }
 
-    /// The files a glob `segs` written in `path` may bring names in from:
-    /// the module named like its last segment, wherever it is, and the
-    /// library of a crate of that name.
+    /// The files of the modules a `use` path `segs` written in `path` may
+    /// name, so a glob over it may bring names in from: the module named
+    /// like its last segment, or like a name a `use` renames to that one
+    /// (`a` for `m` under `pub use crate::a as m;`, in turn), wherever it
+    /// is, and the library of a crate of that name. None for a path from
+    /// the standard library, which walks no module of the project.
     fn glob_targets(&mut self, path: &str, segs: &[String], project_root: &Path) -> Vec<String> {
+        if segs
+            .first()
+            .is_some_and(|root| STD_ROOTS.contains(&root.as_str()))
+        {
+            return Vec::new();
+        }
         let Some(last) = segs.last() else {
             return Vec::new();
         };
@@ -362,18 +376,52 @@ impl Rows {
             }
             _ => {}
         }
-        let mut targets: Vec<String> = self
-            .files
-            .iter()
-            .filter(|file| module_name(file) == Some(last.as_str()))
-            .cloned()
-            .collect();
-        for root in self.graph(project_root).lib_roots_named(last) {
-            if self.files.binary_search(&root).is_ok() && !targets.contains(&root) {
-                targets.push(root);
+        let mut targets: Vec<String> = Vec::new();
+        for name in self.module_names(last) {
+            for file in &self.files {
+                if module_name(file) == Some(name.as_str()) && !targets.contains(file) {
+                    targets.push(file.clone());
+                }
+            }
+            for root in self.graph(project_root).lib_roots_named(&name) {
+                if self.files.binary_search(&root).is_ok() && !targets.contains(&root) {
+                    targets.push(root);
+                }
             }
         }
         targets
+    }
+
+    /// `name`, and the names a `use` renames to it, in turn (any file's,
+    /// before or after this sync): what a module bound as `name` may be
+    /// known by in its own path.
+    fn module_names(&mut self, name: &str) -> Vec<String> {
+        if self.renamed.is_none() {
+            let mut renamed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for path in &self.files {
+                for row in self.of(path) {
+                    for (leaf, local) in &row.renames {
+                        renamed
+                            .entry(local.clone())
+                            .or_default()
+                            .insert(leaf.clone());
+                    }
+                }
+            }
+            self.renamed = Some(renamed);
+        }
+        let renamed = self.renamed.as_ref().expect("the renames are read");
+        let mut out = vec![name.to_string()];
+        let mut at = 0;
+        while at < out.len() && at <= MAX_GLOB_DEPTH {
+            for leaf in renamed.get(&out[at]).into_iter().flatten() {
+                if !out.contains(leaf) {
+                    out.push(leaf.clone());
+                }
+            }
+            at += 1;
+        }
+        out
     }
 
     fn graph(&mut self, project_root: &Path) -> &RustCrateGraph {
@@ -393,8 +441,9 @@ fn seeds(
     names: &mut BTreeSet<String>,
 ) {
     let dir = module_dir(path);
-    // A module-level `use` that came or went: the name it binds and the item
-    // its path ends in; a glob, what its modules pass on.
+    // A module-level `use` that came or went: the name it binds, the item
+    // its path ends in and, for one that binds a module, what that module
+    // passes on; a glob, what its modules pass on.
     for entry in old.uses.symmetric_difference(&new.uses) {
         let mut parts = entry.splitn(4, '|');
         let (Some(_), Some(_), Some(segs), Some(local)) =
@@ -411,6 +460,11 @@ fn seeds(
             names.insert(local.to_string());
             if let Some(last) = segs.last() {
                 names.insert(last.clone());
+            }
+            // A `use` that binds a module (`pub use crate::a as m;`): a
+            // path written through it ends in what the module passes on.
+            for target in rows.glob_targets(path, &segs, project_root) {
+                rows.passed_on(&target, project_root, 0, &mut BTreeSet::new(), names);
             }
         }
     }
