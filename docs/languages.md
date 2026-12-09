@@ -57,21 +57,22 @@ its own (`export {…}`, `export =`, `export default x`) exports only what that 
 namespace nested in an ambient body is ambient too, and `declare namespace X` stays the
 file's.
 
-A Jest or Vitest manual mock, a file under a `__mocks__/` directory (in any case), stands
-in for its module only while a test runs. Code that is no test resolves as if no mock were
+A Jest or Vitest manual mock, a file under a `__mocks__/` directory (in any case), stands in
+for its module only while a test runs. Code that is no test resolves as if no mock were
 indexed: a name a mock re-declares means the module's own declaration, and a name only a
-mock declares means nothing, for a call, an import's name, a type reference, a
-construction, an `extends`, a JSX or Vue template tag and an event-bus handler alike, and
-no synthesized edge leads from such code into a mock. Test code, a mock included, still
-reaches it, and so does an import that names the mock's own path (a setup file's
-`import x from './__mocks__/uuid'`). Jest's `moduleNameMapper` and `automock` are not
-read: they act only while Jest runs. The other synthesis passes that pick a target by name,
-such as the object registry and the cross-tier, link and framework passes, keep a mock among
-a name's candidates, as upstream does. A mock that re-declares the name leaves such a pass
-with several candidates, which draws no edge, so production code lacks the edge an index
-without the mock has. Upstream takes the first candidate by path instead: its edge reaches
-the mock and is dropped when the mock sorts first, and reaches the module when the module
-sorts first.
+mock declares means nothing, for a call, an import's name, a type reference, a construction,
+an `extends`, a JSX or Vue template tag and an event-bus handler alike, and no synthesized
+edge leads from such code into a mock. Test code, a mock included, still reaches it, and so
+does an import that names the mock's own path (a setup file's `import x from
+'./__mocks__/uuid'`). Jest's `moduleNameMapper` and `automock` are not read: they act only
+while Jest runs. The other synthesis passes that pick a target by name, such as the object
+registry and the cross-tier, link and framework passes, keep a mock among a name's
+candidates, as upstream does. When a mock re-declares the name and no candidate in the same
+file or imported by it decides, a pass that needs a single candidate draws no edge, so
+production code lacks the edge an index without the mock has. Upstream's cross-tier and link
+lookups need a single candidate too; its object registry and framework passes take the first
+candidate by path instead, so their edge reaches the mock and is dropped when the mock sorts
+first, and reaches the module when the module sorts first.
 
 In Python, a call written as a bare name (`get(1)`) never means a method, as Python has no
 implicit `self`. It takes another file's function or class only when its own file neither

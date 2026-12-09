@@ -1189,20 +1189,23 @@ to match.
   emitter's handler lookup and the merge leave a mock out for it, as colby's
   `e69546e4` does. colby's `jsxChild` filters mocks in a lookup of its own;
   the JSX pass here draws `jsx-render` only along a `references` edge
-  resolution drew, which the mockless view already decided, so it has no
-  rule of its own. The React Native event channel shares the emitter's
-  handler lookup here (`named_handler`), so a handler name only a mock
-  declares falls back to the enclosing function, as a name no callable has
-  does, where colby's channel names the mock and its merge then drops the
-  edge. The other passes that pick a target by name (the object registry and
-  the cross-tier, link and framework passes among them) have no mock filter,
-  here as in colby, so a mock stays among a name's candidates, and the merge
-  can drop an edge but not supply one: when a mock re-declares the name
-  (`src/__mocks__/commands.ts` beside `src/commands.ts`), the port's rule for
-  several candidates draws no edge from production code, where the tree
-  without the mock has one. colby takes the first candidate by path: its
-  edge reaches the mock, which its merge then drops, when the mock sorts
-  first, and reaches the module when the module sorts first.
+  resolution drew, which the mockless view already decided, so it has no rule
+  of its own. The React Native event channel shares the emitter's handler
+  lookup here (`named_handler`), so a handler name only a mock declares falls
+  back to the enclosing function, as a name no callable has does, where
+  colby's channel names the mock and its merge then drops the edge. The other
+  passes that pick a target by name (the object registry, the cross-tier and
+  link passes, and the framework passes) have no mock filter, here as in
+  colby, so a mock stays among a name's candidates, and the merge can drop an
+  edge but not supply one. When a mock re-declares a name
+  (`src/__mocks__/commands.ts` beside `src/commands.ts`) and no candidate in
+  the same file or imported by it decides, a pass that needs a single
+  candidate draws no edge from production code, where the tree without the
+  mock has one. colby's cross-tier handler lookup and Expo link helper need a
+  single candidate too, so colby draws none there either; its object registry
+  and the framework passes marked KEEP-RUST take the first candidate by path
+  instead: the edge reaches the mock, which its merge then drops, when the
+  mock sorts first, and reaches the module when the module sorts first.
   As in colby, the view covers the lookups by name, lower name,
   qualified name and kind (and the method and callable lookups built on
   them), not those by file, id, file list or basename, so a Vue component
