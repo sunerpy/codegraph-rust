@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.57.1](https://github.com/sunerpy/codegraph-rust/compare/v0.57.0...v0.57.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cli:** refuse a two-separator path that names no share instead of reading it on the current drive ([#421](https://github.com/sunerpy/codegraph-rust/issues/421)) ([c3db60e](https://github.com/sunerpy/codegraph-rust/commit/c3db60e76a0923bf160d088e28cd21d87eb7cbc3))
+* **cli:** status and read commands say which writer holds the index, and status --json takes a non-UTF-8 folder ([#415](https://github.com/sunerpy/codegraph-rust/issues/415)) ([bb30363](https://github.com/sunerpy/codegraph-rust/commit/bb30363c4386cdf37270efe46f80b85eb7f3007e))
+* **cli:** the prompt hook skips system reminders and stays out while another process writes the index ([#413](https://github.com/sunerpy/codegraph-rust/issues/413)) ([f10667e](https://github.com/sunerpy/codegraph-rust/commit/f10667e40508e29e979919c7dc5b339982cd8ea6))
+* **core:** ignore a deprioritize rule that globset can't compile instead of panicking ([#412](https://github.com/sunerpy/codegraph-rust/issues/412)) ([38c04de](https://github.com/sunerpy/codegraph-rust/commit/38c04de3fd41e14290360b512aba84d58a0af287))
+* **daemon:** answer what a proxied session owes and exit with status 1 when its daemon goes away ([#425](https://github.com/sunerpy/codegraph-rust/issues/425)) ([8fe34ef](https://github.com/sunerpy/codegraph-rust/commit/8fe34ef90393c11dbc358597a71dd3a53dc44751))
+* **daemon:** fold sidecars no connection holds when a read of the daemon's own index meets them ([#427](https://github.com/sunerpy/codegraph-rust/issues/427)) ([76aa05f](https://github.com/sunerpy/codegraph-rust/commit/76aa05fadd2fe11e3dbe43d129fd296b7b9075d4))
+* **daemon:** keep a Windows session attached to its daemon past the first supervision check ([#424](https://github.com/sunerpy/codegraph-rust/issues/424)) ([caa0dd7](https://github.com/sunerpy/codegraph-rust/commit/caa0dd747a21056656061e2a8709293b0e674d39))
+* **deps:** bump serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 ([#416](https://github.com/sunerpy/codegraph-rust/issues/416)) ([5237002](https://github.com/sunerpy/codegraph-rust/commit/523700292cc1ac597dc14455dc56fa16bfebfbab))
+* **installer:** keep the user's text and entries in instructions files and the Codex and Hermes configs ([#407](https://github.com/sunerpy/codegraph-rust/issues/407)) ([1c9a18e](https://github.com/sunerpy/codegraph-rust/commit/1c9a18edb21b40e5017fae0dae00ee3f1e168b56))
+* **installer:** leave a linked or special agent file in place when a project uninstall would delete it ([#431](https://github.com/sunerpy/codegraph-rust/issues/431)) ([7e6c0e8](https://github.com/sunerpy/codegraph-rust/commit/7e6c0e8914c4c236abb1c2dd4328a2425f097c0a))
+* **installer:** write through a linked instructions or config file instead of replacing the link ([#409](https://github.com/sunerpy/codegraph-rust/issues/409)) ([ea8e494](https://github.com/sunerpy/codegraph-rust/commit/ea8e4944f7062668fa53f52518a073ba83ddcf73))
+* **install:** resolve the latest release from the releases/latest redirect before the API ([#423](https://github.com/sunerpy/codegraph-rust/issues/423)) ([2559012](https://github.com/sunerpy/codegraph-rust/commit/25590125764969ddaaad9aa3473f9e35794b0f1b))
+* **mcp:** cut a long tool answer on a character boundary ([#405](https://github.com/sunerpy/codegraph-rust/issues/405)) ([11517ca](https://github.com/sunerpy/codegraph-rust/commit/11517cacf76f9625234e1e804b041660b55fee7b))
+* **store:** create a new index folder only in the project folder the paths were resolved for ([#422](https://github.com/sunerpy/codegraph-rust/issues/422)) ([d85131f](https://github.com/sunerpy/codegraph-rust/commit/d85131f4cbaecf6d39c60a5b37e7b9ce0240f3d6))
+* **store:** say what to check when SQLite cannot open the index ([#418](https://github.com/sunerpy/codegraph-rust/issues/418)) ([ec46dc6](https://github.com/sunerpy/codegraph-rust/commit/ec46dc6d5854c61272d5f458343c11a80710c8ea))
+* **store:** take over a lockless index folder only in the resolved project folder ([#426](https://github.com/sunerpy/codegraph-rust/issues/426)) ([551e736](https://github.com/sunerpy/codegraph-rust/commit/551e736624e50a18d69b94312e4313ac91c72a9d))
+* **sync:** converge with a fresh index when a framework or Lua loader change finds an indexed file gone ([#411](https://github.com/sunerpy/codegraph-rust/issues/411)) ([83220a5](https://github.com/sunerpy/codegraph-rust/commit/83220a5512bf430ad9b7a2f29d58a1551f49d477))
+* **ui:** answer unreadable and unreachable files plainly, keep both of two concurrent saves, and say when a save replaced a trail ([#428](https://github.com/sunerpy/codegraph-rust/issues/428)) ([5b7b9af](https://github.com/sunerpy/codegraph-rust/commit/5b7b9af04209560a122bed6ccb3263b5b3f97953))
+* **watch:** keep a pending sync on time and watch coverage honest after failed starts, read failures, mounts and permission changes ([#417](https://github.com/sunerpy/codegraph-rust/issues/417)) ([179d1c3](https://github.com/sunerpy/codegraph-rust/commit/179d1c3f5cbdb32daf59b2ece916855b86327a32))
+* **watch:** take the full inventory when git status warns, and see a deleted indexed file git ignores ([#419](https://github.com/sunerpy/codegraph-rust/issues/419)) ([d776aa5](https://github.com/sunerpy/codegraph-rust/commit/d776aa5d82926b794633623c6c3ab05f60005f63))
+
+
+### Performance Improvements
+
+* **extract:** find a declaration's decorators without re-walking its siblings ([#408](https://github.com/sunerpy/codegraph-rust/issues/408)) ([60af4c6](https://github.com/sunerpy/codegraph-rust/commit/60af4c66382d3e27507ee19da44d194665259862))
+* **store:** scan node names for an infix once per read-only open ([#410](https://github.com/sunerpy/codegraph-rust/issues/410)) ([1f10c68](https://github.com/sunerpy/codegraph-rust/commit/1f10c68fc3d580a5eb45e52ae54a8f0e2e5cc726))
+* **watch:** probe unchanged files in parallel in a full inventory ([#414](https://github.com/sunerpy/codegraph-rust/issues/414)) ([48869df](https://github.com/sunerpy/codegraph-rust/commit/48869dfbf32b078fb6d53d78b2a180dff1ccf8d7))
+
 ## [0.57.0](https://github.com/sunerpy/codegraph-rust/compare/v0.56.3...v0.57.0) (2026-12-04)
 
 
