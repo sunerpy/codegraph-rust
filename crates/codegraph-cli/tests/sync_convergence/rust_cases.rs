@@ -650,3 +650,20 @@ pub fn rust_module_path_returns_to_a_module_whose_braces_close_again() -> Case {
         .edge_throughout("function go", "calls", "function take @src/sync/mutex.rs")
         .edge_throughout("function call", "calls", "function take @src/sync/mutex.rs")
 }
+
+/// Upstream #3014: an item a `use` renames (`use crate::util::take as
+/// consume;`) becomes a function in place (`pub type take` → `pub fn take`):
+/// the file's row names the same items before and after, so only the node
+/// that came takes the rename's call with it, which then links.
+pub fn rust_renamed_call_links_once_its_item_becomes_a_function() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod util;\nmod run;\n")
+        .file("src/util.rs", "pub type take = u8;\n")
+        .file(
+            "src/run.rs",
+            "use crate::util::take as consume;\n\npub fn go() {\n    consume();\n}\n",
+        )
+        .write("src/util.rs", "pub fn take() {}\n")
+        .edge_after("function go", "calls", "function take @src/util.rs")
+}

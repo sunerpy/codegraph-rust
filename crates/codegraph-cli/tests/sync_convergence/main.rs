@@ -2742,6 +2742,7 @@ matrix! {
     rust_module_path_leaves_a_module_the_root_stops_declaring,
     rust_module_path_leaves_a_module_whose_braces_stop_closing,
     rust_module_path_returns_to_a_module_whose_braces_close_again,
+    rust_renamed_call_links_once_its_item_becomes_a_function,
     go_router_gains_a_route_line,
     go_router_loses_a_route_line,
     go_route_path_loses_its_leading_slash,
