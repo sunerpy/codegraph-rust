@@ -1336,7 +1336,8 @@ name — never a whole language; a name a module neither holds nor passes on nee
 the module's file comes or goes or its braces flip, since a walk through a module the project
 does not hold finds nothing, as through an empty one or one that can't be told; what a glob of
 an outer module brings in for a path's head (`use super::*;`) is reached as a `super::` path
-reaches it; where a crate's bare `use` paths start (its root in a Rust 2015 crate, the `use`'s
+reaches it, and when such a glob comes or goes the files below the module it is written in
+re-resolve whole, since a path's head there may find another module through it; where a crate's bare `use` paths start (its root in a Rust 2015 crate, the `use`'s
 module from 2018 on) is its manifest's `edition`, or its workspace root's for one that inherits
 it, and a manifest is a Rust control input, whose change re-resolves every Rust file (below);
 a glob of `self`s and `super`s alone names the module that many
