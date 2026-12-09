@@ -628,8 +628,9 @@ module-level `use` binding as `pub|block path|segments|local` (a glob's local
 `*`), each `[leaf, local]` pair a `use` anywhere in the file renames, the
 modules its `mod name;` lines declare without and with a `#[path]` attribute,
 its inline modules by their path of names, the names of the items it declares
-at module level (never an `impl`'s or a function's), and whether its braces
-close, every list sorted. A Rust file with none of these and balanced braces
+at module level (never an `impl`'s or a function's), and whether a walk can
+follow it (its braces close and every `use` reads to its `;` with its braces
+paired), every list sorted. A Rust file with none of these and balanced braces
 has no row. They are written, withdrawn and checked like the head rows under
 `rust_modules_version` (1); a sync that finds it missing or at another version
 re-resolves every Rust file and rebuilds the rows. Neither is a canonical

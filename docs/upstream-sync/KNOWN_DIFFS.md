@@ -1327,6 +1327,13 @@ to match.
   block's `use` binds nothing outside its block), and where only a block's
   `use` binds the name, the name is what the file's globs bring in, no other
   file's item when the file has no glob (`rust_modules.rs`).
+- **A Rust `use` tree of any length (#3014).** colby's `use` pattern reads a
+  tree of at most 2,000 bytes, so a longer one (a re-export listing a hundred
+  names) binds nothing, and a module path through its module finds no item of
+  the names it lists. Here a tree is read to its `;` however long it is. A
+  `use` whose `;` never comes, or whose braces don't pair before it, leaves its
+  file's modules unread, so a name walked through them is left to name
+  matching (`rust_modules.rs`).
 - **The bridge a name means (W7-21).** Where colby takes the first of the
   sorted candidates, the bridges answer only through the sole one and nothing
   when there are several, without trying the next: the Swift–Objective-C

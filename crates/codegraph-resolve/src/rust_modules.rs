@@ -144,6 +144,9 @@ pub(crate) struct RustLayout {
     /// Whether every brace closes, so `blocks` and the scopes can be
     /// trusted.
     pub(crate) balanced: bool,
+    /// Whether every `use` reads to its `;` with its braces paired, so
+    /// `uses` holds all the file binds.
+    pub(crate) uses_read: bool,
     /// `mod name;` with no `#[path]` of its own.
     pub(crate) mods: BTreeSet<String>,
     /// Modules declared with a `#[path = "…"]` of their own, whose file
@@ -161,11 +164,33 @@ pub(crate) struct RustLayout {
     globs: Vec<usize>,
 }
 
+/// A `use` item: its tree runs to its `;`, however long it is.
 fn use_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"(?:^|[;{}\s])use\s+([^;]{1,2000});").expect("Rust use pattern")
-    })
+    PATTERN.get_or_init(|| Regex::new(r"(?:^|[;{}\s])use\s+([^;]+);").expect("Rust use pattern"))
+}
+
+/// The start of a `use` item, whether or not its `;` comes.
+fn use_keyword_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r"(?:^|[;{}\s])use\s").expect("Rust use keyword"))
+}
+
+/// Whether the braces of a `use` tree pair: none closes before it opens,
+/// and all close.
+fn use_tree_braces_pair(tree: &str) -> bool {
+    let mut depth = 0usize;
+    for byte in tree.bytes() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => match depth.checked_sub(1) {
+                Some(rest) => depth = rest,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
 fn pub_before_pattern() -> &'static Regex {
@@ -374,6 +399,7 @@ impl RustLayout {
                 )
                 .collect(),
             balanced: true,
+            uses_read: true,
             ..Self::default()
         };
         let braces: Vec<usize> = bytes
@@ -431,7 +457,16 @@ impl RustLayout {
             };
             let keyword = whole.start() + whole.as_str().find("use").unwrap_or(0);
             let is_pub = pub_before_pattern().is_match(tail_before(&code, keyword, 48));
+            // A tree whose braces don't pair before its `;` can't be read.
+            if !use_tree_braces_pair(tree.as_str()) {
+                layout.uses_read = false;
+            }
             items.push((whole.start(), keyword, tree.as_str().to_string(), is_pub));
+        }
+        // A `use` after the file's last `;` never ends.
+        let last = code.rfind(';').map_or(0, |at| at + 1);
+        if use_keyword_pattern().is_match(&code[last..]) {
+            layout.uses_read = false;
         }
         let module_opens: HashSet<usize> = layout.blocks.iter().map(|b| b.open).collect();
         let scopes = use_scopes(bytes, &items, &braces, &module_opens);
@@ -506,6 +541,12 @@ impl RustLayout {
     /// The project's globs.
     pub(crate) fn globs(&self) -> impl Iterator<Item = &UsePath> {
         self.globs.iter().map(|index| &self.uses[*index])
+    }
+
+    /// Whether a walk can follow this file: its braces close and every
+    /// `use` reads.
+    pub(crate) fn followable(&self) -> bool {
+        self.balanced && self.uses_read
     }
 
     /// The offset of 1-based `line`, `column` (bytes).
@@ -1551,7 +1592,7 @@ impl Modules<'_> {
             return None;
         }
         let layout = self.layout(&m.file)?;
-        if !layout.balanced {
+        if !layout.followable() {
             return None;
         }
         seen.insert(key.clone());
@@ -1722,21 +1763,23 @@ impl Modules<'_> {
             return hit.clone();
         }
         let layout = self.layout(file);
-        let ids = layout.filter(|layout| layout.balanced).and_then(|layout| {
-            let paths: Vec<UsePath> = layout
-                .named(name)
-                .filter(|path| path.scope.is_none())
-                .cloned()
-                .collect();
-            if !paths.is_empty() {
-                return self.paths_items(&paths, file);
-            }
-            layout.named(name).next()?;
-            if layout.globs().next().is_none() {
-                return Some(Arc::new(Vec::new()));
-            }
-            self.glob_items(name, file)
-        });
+        let ids = layout
+            .filter(|layout| layout.followable())
+            .and_then(|layout| {
+                let paths: Vec<UsePath> = layout
+                    .named(name)
+                    .filter(|path| path.scope.is_none())
+                    .cloned()
+                    .collect();
+                if !paths.is_empty() {
+                    return self.paths_items(&paths, file);
+                }
+                layout.named(name).next()?;
+                if layout.globs().next().is_none() {
+                    return Some(Arc::new(Vec::new()));
+                }
+                self.glob_items(name, file)
+            });
         lock(&self.tables.use_items).insert(key, ids.clone());
         ids
     }
@@ -1747,7 +1790,7 @@ impl Modules<'_> {
     /// file's braces don't close.
     fn visible_use(&self, name: &str, file: &str, offset: usize) -> Option<VisibleUse> {
         let layout = self.layout(file)?;
-        if !layout.balanced {
+        if !layout.followable() {
             return None;
         }
         let module = block_at(&layout.blocks, offset);
@@ -1829,7 +1872,7 @@ impl Modules<'_> {
         }
         let ids = self.layout(file).and_then(|layout| {
             let globs: Vec<UsePath> = layout.globs().cloned().collect();
-            if !layout.balanced || globs.is_empty() {
+            if !layout.followable() || globs.is_empty() {
                 return None;
             }
             let items = self.globbed_items(
@@ -2371,7 +2414,8 @@ pub fn module_row_key(path: &str) -> String {
 /// compares before and after a change (`codegraph_watch::rust_modules`):
 /// its module-level `use`s, the names its `use`s rename, its `mod`
 /// declarations (with or without a `#[path]`), its inline modules, the items
-/// it declares at module level, and whether its braces close.
+/// it declares at module level, and whether a walk can follow it (its braces
+/// close and every `use` reads).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModuleRow {
     /// Each module-level `use` binding: `pub|block path|segments|local`, a
@@ -2388,6 +2432,8 @@ pub struct ModuleRow {
     /// The names of the items the file declares at module level (in an
     /// inline module too), never an `impl`'s or a function's.
     pub items: BTreeSet<String>,
+    /// Whether its braces close and every `use` reads to its `;` with its
+    /// braces paired.
     pub balanced: bool,
 }
 
@@ -2408,7 +2454,7 @@ impl ModuleRow {
         let mut row = Self {
             mods: layout.mods.clone(),
             path_mods: layout.path_mods.clone(),
-            balanced: layout.balanced,
+            balanced: layout.followable(),
             ..Self::default()
         };
         for path in &layout.uses {
@@ -2569,6 +2615,51 @@ mod tests {
             Some(layout.blocks[0].open)
         );
         assert!(!layout.uses[0].is_pub && inline_use.is_pub);
+    }
+
+    #[test]
+    fn a_use_tree_reads_to_its_semicolon_however_long() {
+        let names: Vec<String> = (0..300).map(|index| format!("Name{index:03}")).collect();
+        let source = format!(
+            "pub use crate::types::{{{}}};
+use crate::b::Last;
+",
+            names.join(", ")
+        );
+        assert!(source.len() > 2_000);
+        let layout = RustLayout::read(&source);
+        assert!(layout.followable());
+        assert_eq!(layout.uses.len(), names.len() + 1);
+        assert_eq!(layout.uses[299].segs, ["crate", "types", "Name299"]);
+        assert_eq!(layout.uses[300].local.as_deref(), Some("Last"));
+    }
+
+    #[test]
+    fn a_use_that_cant_be_read_leaves_the_file_unfollowed() {
+        for source in [
+            "pub use crate::types::Widget
+",
+            "use crate::a::b;
+fn f() {}
+use crate::c::d",
+            "pub use crate::types::{Widget; }
+",
+            "pub use crate::types::Widget}; fn f() {
+",
+        ] {
+            assert!(!RustLayout::read(source).followable(), "{source:?}");
+        }
+        for source in [
+            "use crate::a::{b, c::{d, e}};
+fn reuse() {}
+",
+            "fn f() { let used = 1; }
+// use crate::a
+",
+            "",
+        ] {
+            assert!(RustLayout::read(source).followable(), "{source:?}");
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! means, though no node of that name changes. Every full index and
 //! migration writes a row per Rust file ([`ModuleRow`]: its module-level
 //! `use`s, the names its `use`s rename, its `mod` declarations, its inline
-//! modules, its module-level items, whether its braces close). A sync
+//! modules, its module-level items, whether its braces close and its `use`s
+//! read). A sync
 //! compares a changed file's row before and after the change and touches
 //! the names whose reach moved, never a whole language:
 //!
@@ -20,7 +21,8 @@
 //!   through their own `pub` globs;
 //! - a `#[path]` attribute that came or went on a `mod` declaration: the
 //!   items of the files the module's name gives;
-//! - an inline module that came or went, or braces that stopped closing:
+//! - an inline module that came or went, or braces that stopped closing or a
+//!   `use` that stopped reading:
 //!   the file's own items, and those of the file the module shadows;
 //! - a Rust file that came or went, which a module path walks through or
 //!   no longer can (`crate::a::b::take` and `src/a.rs`): what each Rust
@@ -507,7 +509,8 @@ fn seeds(
             }
         }
     }
-    // An inline module that came or went, or braces that stopped closing:
+    // An inline module that came or went, or braces that stopped closing or a
+    // `use` that stopped reading:
     // the file's own items.
     if !blocks_moved.is_empty() || old.balanced != new.balanced {
         names.extend(old.items.iter().cloned());
