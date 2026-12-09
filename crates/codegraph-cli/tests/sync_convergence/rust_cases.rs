@@ -1536,3 +1536,30 @@ pub fn rust_module_path_through_a_glob_of_super_super_links_its_item_as_the_glob
         .no_edge_before("function go", "calls", "function spawn")
         .edge_after("function go", "calls", "function spawn @src/lib.rs")
 }
+
+/// `crate::prelude::sync::x()` in `src/run.rs`, which holds an `x` of its
+/// own: `prelude`'s inline `sync` globs `crate::run`, so the path links
+/// `run`'s `x` while `sync` declares none.
+const RUST_ITEM_INTO_AN_INLINE_MODULE_RUN: &str =
+    "pub fn x() {}\n\npub fn go() {\n    crate::prelude::sync::x();\n}\n";
+
+/// Upstream #3014: `prelude`'s `x` moves into its inline `sync`, whose own
+/// item comes ahead of what its glob brings in, so the path moves to it,
+/// as on a fresh index; the file's row of items and modules is the same
+/// before and after.
+pub fn rust_module_path_follows_an_item_into_an_inline_module_ahead_of_its_glob() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod prelude;\nmod run;\n")
+        .file("src/run.rs", RUST_ITEM_INTO_AN_INLINE_MODULE_RUN)
+        .file(
+            "src/prelude.rs",
+            "pub fn x() {}\n\npub mod sync {\n    pub use crate::run::*;\n}\n",
+        )
+        .write(
+            "src/prelude.rs",
+            "pub mod sync {\n    pub use crate::run::*;\n\n    pub fn x() {}\n}\n",
+        )
+        .edge_before("function go", "calls", "function x @src/run.rs")
+        .edge_after("function go", "calls", "function x @src/prelude.rs")
+}

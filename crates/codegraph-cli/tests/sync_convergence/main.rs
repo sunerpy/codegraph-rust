@@ -2794,6 +2794,7 @@ matrix! {
     rust_use_through_a_glob_of_super_in_an_inline_module_links_its_item_as_the_glob_appears,
     rust_module_path_through_a_glob_of_super_super_leaves_its_item_as_the_glob_goes,
     rust_module_path_through_a_glob_of_super_super_links_its_item_as_the_glob_appears,
+    rust_module_path_follows_an_item_into_an_inline_module_ahead_of_its_glob,
     go_router_gains_a_route_line,
     go_router_loses_a_route_line,
     go_route_path_loses_its_leading_slash,
