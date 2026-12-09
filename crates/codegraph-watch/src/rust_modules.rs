@@ -33,7 +33,8 @@
 //!   it;
 //! - a Rust file that came or went, which a module path walks through or
 //!   no longer can (`crate::a::b::take` and `src/a.rs`): what each Rust
-//!   file below its module's directory passes on.
+//!   file below its module's directory passes on; those files re-resolve
+//!   whole, since a walk up out of them (`super::super`) climbs through it.
 //!
 //! A name a `use` renames (`use crate::util::take as consume`), or a local
 //! that holds an item by its path (`let f = crate::util::take;`), waits on
@@ -164,7 +165,7 @@ impl RustModuleChanges {
 #[derive(Debug, Default)]
 pub(crate) struct RustModuleRefresh {
     /// Unchanged files to re-resolve whole: every Rust file, for a
-    /// bootstrap.
+    /// bootstrap; the files below a Rust file that came or went.
     pub(crate) files: BTreeSet<String>,
     /// Unresolved module-path references to re-resolve at their sites.
     pub(crate) sites: Vec<FileReferenceSite>,
@@ -836,12 +837,17 @@ pub(crate) fn rust_module_refresh(
     }
     // A Rust file that came or went is a step a module path walks through,
     // or no longer can, whatever it declares: what the files below its
-    // module's directory pass on.
+    // module's directory pass on. A walk up out of one of those files
+    // (`super::super::helper`) climbs through it too, so they re-resolve
+    // whole.
     if let Some(rows) = rows.as_mut() {
         for file in came_or_went {
             for below in rows.below(&module_dir(file)) {
                 if below != *file {
                     rows.passed_on(&below, project_root, 0, &mut BTreeSet::new(), &mut names);
+                    if unchanged(&below) {
+                        refresh.files.insert(below);
+                    }
                 }
             }
         }
