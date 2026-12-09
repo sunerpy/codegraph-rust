@@ -1094,6 +1094,62 @@ fn explore_blast_radius_reads_past_a_rust_file_named_like_no_identifier() {
     );
 }
 
+/// Upstream #3265 in the indirect-test note: a caller two hops up inside a
+/// `#[cfg(test)]` module file is the test the note reports.
+#[test]
+fn explore_indirect_test_note_counts_a_cfg_test_caller_two_hops_up() {
+    let project = index_resolved_fixture(&[
+        ("Cargo.toml", RUST_UNIT_TESTS_CARGO),
+        ("src/lib.rs", "pub mod store;\npub mod api;\n"),
+        (
+            "src/store.rs",
+            "pub fn deep_target() -> u32 { 5 }\n\n#[cfg(test)]\nmod tests;\n",
+        ),
+        (
+            "src/api.rs",
+            "use crate::store::deep_target;\npub fn wrapper() -> u32 { deep_target() }\n",
+        ),
+        (
+            "src/store/tests.rs",
+            "use crate::api::wrapper;\n#[test]\nfn checks_wrapper() { assert_eq!(wrapper(), 5); }\n",
+        ),
+    ]);
+    let text = explore_text(project.path(), "deep_target");
+    let line = blast_radius_line(&text, "deep_target");
+    assert!(line.contains("in `src/api.rs`"), "{line}\n{text}");
+    assert!(
+        line.contains("; tested via callers: `src/store/tests.rs`"),
+        "{line}\n{text}"
+    );
+}
+
+/// The blast radius's tests are the engine's wide reading: a caller in a
+/// project's examples counts as a test, as upstream's does.
+#[test]
+fn explore_blast_radius_counts_an_example_caller_as_a_test() {
+    let project = index_resolved_fixture(&[
+        (
+            "src/util.ts",
+            "export function formatDate(d: number): string { return String(d); }\n",
+        ),
+        (
+            "src/app.ts",
+            "import { formatDate } from './util';\nexport function render(): string { return formatDate(1); }\n",
+        ),
+        (
+            "examples/basic/index.ts",
+            "import { formatDate } from '../../src/util';\nexport function demo(): string { return formatDate(2); }\n",
+        ),
+    ]);
+    let text = explore_text(project.path(), "formatDate");
+    let line = blast_radius_line(&text, "formatDate");
+    assert!(line.contains("in `src/app.ts`"), "{line}\n{text}");
+    assert!(
+        line.contains("tests: `examples/basic/index.ts`"),
+        "{line}\n{text}"
+    );
+}
+
 /// Guard: a caller file edited since the last sync is judged by its path
 /// alone, and so is a file whose parent module file was edited: neither
 /// drifted source is read for its `#[cfg(test)]` modules.
