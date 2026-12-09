@@ -1316,3 +1316,55 @@ pub fn rust_glob_reaches_a_use_of_an_inline_module_of_another_file_that_it_start
         .no_edge_before("function go", "calls", "function take @src/z.rs")
         .edge_after("function go", "calls", "function take @src/z.rs")
 }
+
+/// A module (`src/m.rs`) that passes `x` on by two `use`s under `cfg`s,
+/// one from a module that holds it (`src/p.rs`) and one from a module that
+/// holds none (`src/q.rs`); `src/run.rs` reaches it through a `use` or a
+/// path.
+const RUST_CFG_REEXPORTS_M: &str =
+    "#[cfg(unix)]\npub use crate::p::x;\n#[cfg(windows)]\npub use crate::q::x;\n";
+const RUST_CFG_REEXPORTS_Q: &str = "pub fn y() {}\n";
+const RUST_CFG_REEXPORTS_Q_UNCLOSED: &str = "pub fn y() {}\n\nfn broken() {\n";
+const RUST_CFG_REEXPORTS_USE_RUN: &str = "use crate::m::x;\n\npub fn go() {\n    x();\n}\n";
+const RUST_CFG_REEXPORTS_PATH_RUN: &str = "pub fn go() {\n    crate::m::x();\n}\n";
+
+fn rust_cfg_reexports(q: &'static str, run: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod m;\nmod p;\nmod q;\nmod run;\n")
+        .file("src/m.rs", RUST_CFG_REEXPORTS_M)
+        .file("src/p.rs", "pub fn x() {}\n")
+        .file("src/q.rs", q)
+        .file("src/run.rs", run)
+}
+
+/// Upstream #3014: the module one of the `use`s reaches stops closing its
+/// braces, so it gives no item; the other `use` still passes `p`'s `x`
+/// on, and the name a `use` binds through `m` links it, as on a fresh
+/// index.
+pub fn rust_use_through_a_module_whose_other_use_stops_being_told_keeps_its_item() -> Case {
+    rust_cfg_reexports(RUST_CFG_REEXPORTS_Q, RUST_CFG_REEXPORTS_USE_RUN)
+        .write("src/q.rs", RUST_CFG_REEXPORTS_Q_UNCLOSED)
+        .edge_before("function go", "calls", "function x @src/p.rs")
+}
+
+/// And its braces close again.
+pub fn rust_use_through_a_module_whose_other_use_is_told_again_keeps_its_item() -> Case {
+    rust_cfg_reexports(RUST_CFG_REEXPORTS_Q_UNCLOSED, RUST_CFG_REEXPORTS_USE_RUN)
+        .write("src/q.rs", RUST_CFG_REEXPORTS_Q)
+        .edge_after("function go", "calls", "function x @src/p.rs")
+}
+
+/// The same through a path (`crate::m::x()`).
+pub fn rust_module_path_through_a_module_whose_other_use_stops_being_told_keeps_its_item() -> Case {
+    rust_cfg_reexports(RUST_CFG_REEXPORTS_Q, RUST_CFG_REEXPORTS_PATH_RUN)
+        .write("src/q.rs", RUST_CFG_REEXPORTS_Q_UNCLOSED)
+        .edge_before("function go", "calls", "function x @src/p.rs")
+}
+
+/// And its braces close again.
+pub fn rust_module_path_through_a_module_whose_other_use_is_told_again_keeps_its_item() -> Case {
+    rust_cfg_reexports(RUST_CFG_REEXPORTS_Q_UNCLOSED, RUST_CFG_REEXPORTS_PATH_RUN)
+        .write("src/q.rs", RUST_CFG_REEXPORTS_Q)
+        .edge_after("function go", "calls", "function x @src/p.rs")
+}

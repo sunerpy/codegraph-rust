@@ -2702,3 +2702,37 @@ fn a_name_a_use_binds_through_a_module_that_cant_be_told_links_nothing() {
         );
     }
 }
+
+/// A module that passes `x` on by two `use`s under `cfg`s, one from a
+/// module that holds it and one from a module that holds none: when the
+/// second module's braces don't close, it gives no item, and the first
+/// `use`'s `x` is still what a `use` of `crate::m::x` and the path
+/// `crate::m::x()` name, as while it can be told.
+#[test]
+fn a_use_into_a_module_that_cant_be_told_leaves_its_sibling_uses_item() {
+    for q in ["pub fn y() {}\n", "pub fn y() {}\n\nfn broken() {\n"] {
+        for run in [
+            "use crate::m::x;\n\npub fn go() {\n    x();\n}\n",
+            "pub fn go() {\n    crate::m::x();\n}\n",
+        ] {
+            let project = index(&[
+                ("Cargo.toml", APP_MANIFEST),
+                ("src/lib.rs", "mod m;\nmod p;\nmod q;\nmod run;\n"),
+                (
+                    "src/m.rs",
+                    "#[cfg(unix)]\npub use crate::p::x;\n#[cfg(windows)]\npub use crate::q::x;\n",
+                ),
+                ("src/p.rs", "pub fn x() {}\n"),
+                ("src/q.rs", q),
+                ("src/run.rs", run),
+            ]);
+            let graph = project.graph();
+            assert_eq!(
+                calls(graph, "src/run.rs", "go"),
+                strings(&["function x src/p.rs:1"]),
+                "src/q.rs = {q:?}, src/run.rs = {run:?}\n{}",
+                graph.report()
+            );
+        }
+    }
+}
