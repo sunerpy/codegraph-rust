@@ -4927,6 +4927,15 @@ name = "important-user-tool"
             )),
             "{note}"
         );
+        // Nor is either link deleted, as where it would lead decides.
+        for (link, why) in [
+            ("AGENTS.md", ", outside the project"),
+            ("GEMINI.md", ", which is git metadata"),
+        ] {
+            let note = refused(delete_file(&project.join(link)), link);
+            assert!(note.contains(why), "{link}: {note}");
+            assert!(is_link(&project.join(link)), "{link}");
+        }
         // Through `alias` it would lead into the project, so the write fails
         // as one through a link into a folder that is not there, and the note
         // names the real place.
