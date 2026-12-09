@@ -398,7 +398,7 @@ jobs:
             exit 1
           fi
           rows=()
-          while IFS= read -r row; do rows+=("$row"); done < <(
+          while IFS= read -r row || [ -n "$row" ]; do rows+=("$row"); done < <(
             printf '%s' "$NEEDS_JSON" \
               | jq -r 'to_entries | sort_by(.key)[] | "\(.key)\t\(.value.result // "<missing>")"'
           )

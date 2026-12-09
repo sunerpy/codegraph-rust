@@ -202,7 +202,7 @@ jobs:
           prs=$(gh api "repos/${REPO}/commits/${RELEASE_SHA}/pulls") \
             || fail "cannot list the pull requests of ${RELEASE_SHA}"
           matched=()
-          while IFS= read -r number <&3; do
+          while IFS= read -r number <&3 || [ -n "$number" ]; do
             pr=$(gh api "repos/${REPO}/pulls/${number}") || fail "cannot read pull request #${number}"
             if [ "$(jq -r '.merged' <<<"$pr")" = true ] \
               && [ "$(jq -r '.base.ref' <<<"$pr")" = main ] \
