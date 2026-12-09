@@ -2319,3 +2319,48 @@ fn a_use_the_walk_cant_follow_never_names_another_crates_item() {
         graph.report()
     );
 }
+
+// ----- a block's `use` and a sibling function -------------------------------
+
+const BLOCK_USE_SIBLING: &str = "use crate::b::*;
+
+pub fn first() {
+    use crate::a::take;
+    take();
+}
+
+pub fn second() {
+    take();
+}
+";
+
+/// A `use` in one function's body binds its name there alone: a sibling
+/// function's bare call of the name reaches what the module's glob brings
+/// in, never the item the other function's `use` names, while that
+/// function's own call still reaches its `use`'s item (colby's
+/// `rustUseItemsAt` falls back to every `use` of the file; KNOWN_DIFFS).
+#[test]
+fn a_use_in_a_function_binds_nothing_in_a_sibling_function() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod a;\npub mod b;\npub mod run;\n"),
+        ("src/a.rs", "pub fn take() {}\n"),
+        ("src/b.rs", "pub fn take() {}\n"),
+        ("src/run.rs", BLOCK_USE_SIBLING),
+    ]);
+    let graph = project.graph();
+    let report = graph.report();
+    assert_eq!(
+        takes(graph, "src/run.rs", "second"),
+        strings(&["src/b.rs"]),
+        "{report}"
+    );
+    assert_eq!(
+        takes(graph, "src/run.rs", "first"),
+        strings(&["src/a.rs"]),
+        "{report}"
+    );
+}
