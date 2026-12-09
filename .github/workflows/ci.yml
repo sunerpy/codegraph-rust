@@ -267,6 +267,18 @@ jobs:
       - name: Run the daemon tests
         run: cargo test -p codegraph-daemon --locked
 
+      - name: Require the fixture parser
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' \
+            || python3 -m pip install --break-system-packages PyYAML==6.0.3 \
+            || python3 -m pip install PyYAML==6.0.3
+
+      # The script fixtures on macOS: the system /bin/bash 3.2 and BSD sed,
+      # grep and awk run the scripts and the workflow steps they execute.
+      - name: Run the script fixtures
+        run: make --no-print-directory script-tests
+
   ui:
     name: UI
     runs-on: ubuntu-24.04
