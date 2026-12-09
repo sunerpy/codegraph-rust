@@ -455,3 +455,92 @@ pub fn rust_module_path_reaches_an_item_an_inline_module_unwraps_in_place() -> C
         .no_edge_before("function run", "calls", "function take")
         .edge_after("function run", "calls", "function take @src/lib.rs")
 }
+
+const RUST_TWO_TAKES_LIB: &str = "mod a;\nmod b;\nmod prelude;\nmod run;\n";
+
+/// Upstream #3014: a module-level `use` that binds a module under another
+/// name (`pub use crate::a as m;`) and moves to another module (`crate::b`)
+/// moves a path written through it (`crate::prelude::m::take()`) to the
+/// item of the new module, though no node named `take` changes.
+pub fn rust_module_path_follows_a_renamed_module_use_to_its_new_module() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", RUST_TWO_TAKES_LIB)
+        .file("src/a.rs", "pub fn take() {}\n")
+        .file("src/b.rs", "pub fn take() {}\n")
+        .file("src/prelude.rs", "pub use crate::a as m;\n")
+        .file(
+            "src/run.rs",
+            "pub fn go() {\n    crate::prelude::m::take();\n}\n",
+        )
+        .write("src/prelude.rs", "pub use crate::b as m;\n")
+        .edge_before("function go", "calls", "function take @src/a.rs")
+        .edge_after("function go", "calls", "function take @src/b.rs")
+        .no_edge_after("function go", "calls", "function take @src/a.rs")
+}
+
+/// Upstream #3014: a module re-exported by its own name (`pub use
+/// crate::a::inner;`) that moves to another module's `inner` moves the
+/// path an unchanged file writes through its `use` of it (`inner::take()`).
+pub fn rust_module_path_follows_a_reexported_module_to_its_new_module() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", RUST_TWO_TAKES_LIB)
+        .file("src/a.rs", "pub mod inner;\n")
+        .file("src/a/inner.rs", "pub fn take() {}\n")
+        .file("src/b.rs", "pub mod inner;\n")
+        .file("src/b/inner.rs", "pub fn take() {}\n")
+        .file("src/prelude.rs", "pub use crate::a::inner;\n")
+        .file(
+            "src/run.rs",
+            "use crate::prelude::inner;\n\npub fn go() {\n    inner::take();\n}\n",
+        )
+        .write("src/prelude.rs", "pub use crate::b::inner;\n")
+        .edge_before("function go", "calls", "function take @src/a/inner.rs")
+        .edge_after("function go", "calls", "function take @src/b/inner.rs")
+        .no_edge_after("function go", "calls", "function take @src/a/inner.rs")
+}
+
+/// Upstream #3014: a glob over a module a `use` renames (`use
+/// crate::prelude::m::*;`) brings in the items of the module the rename
+/// moves to.
+pub fn rust_glob_follows_a_renamed_module_use_to_its_new_module() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", RUST_TWO_TAKES_LIB)
+        .file("src/a.rs", "pub fn take() {}\n")
+        .file("src/b.rs", "pub fn take() {}\n")
+        .file("src/prelude.rs", "pub use crate::a as m;\n")
+        .file(
+            "src/run.rs",
+            "use crate::prelude::m::*;\n\npub fn go() {\n    take();\n}\n",
+        )
+        .write("src/prelude.rs", "pub use crate::b as m;\n")
+        .edge_before("function go", "calls", "function take @src/a.rs")
+        .edge_after("function go", "calls", "function take @src/b.rs")
+        .no_edge_after("function go", "calls", "function take @src/a.rs")
+}
+
+/// Upstream #3014: a rename of a module that is itself a rename (`pub use
+/// crate::prelude::m as n;`, `m` being `crate::a`) moving to another rename
+/// (`k`, being `crate::b`) moves a path written through it.
+pub fn rust_module_path_follows_a_rename_of_a_renamed_module_to_its_new_module() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod a;\nmod b;\nmod facade;\nmod prelude;\nmod run;\n")
+        .file("src/a.rs", "pub fn take() {}\n")
+        .file("src/b.rs", "pub fn take() {}\n")
+        .file(
+            "src/prelude.rs",
+            "pub use crate::a as m;\npub use crate::b as k;\n",
+        )
+        .file("src/facade.rs", "pub use crate::prelude::m as n;\n")
+        .file(
+            "src/run.rs",
+            "pub fn go() {\n    crate::facade::n::take();\n}\n",
+        )
+        .write("src/facade.rs", "pub use crate::prelude::k as n;\n")
+        .edge_before("function go", "calls", "function take @src/a.rs")
+        .edge_after("function go", "calls", "function take @src/b.rs")
+        .no_edge_after("function go", "calls", "function take @src/a.rs")
+}
