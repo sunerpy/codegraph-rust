@@ -1323,7 +1323,9 @@ they pass on, through their own `pub` globs) of the modules named like the path'
 or like a name a `use` renames to it, and of a crate of that name (none for a path from `std`,
 `core`, `alloc` or `proc_macro`); for a `#[path]` attribute that came or went, the items of the files the
 module's name gives; for an inline module that came or went, or braces that stopped closing, the
-file's own items and those of the file the module shadows — never a whole language; a name a
+file's own items and those of the file the module shadows; for a Rust file that came or went, which
+a module path walks through or no longer can whatever the file declares, what each Rust file below
+its module's directory passes on — never a whole language; a name a
 `use` renames is touched with its path's item, by this lane or by a node that came or went, and
 the unresolved module-path references (`crate::util::take`) whose tail is a touched name
 re-resolve at their sites however many share the tail; the `rust_modules_version` marker is

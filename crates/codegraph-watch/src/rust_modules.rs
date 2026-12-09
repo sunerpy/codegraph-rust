@@ -21,7 +21,10 @@
 //! - a `#[path]` attribute that came or went on a `mod` declaration: the
 //!   items of the files the module's name gives;
 //! - an inline module that came or went, or braces that stopped closing:
-//!   the file's own items, and those of the file the module shadows.
+//!   the file's own items, and those of the file the module shadows;
+//! - a Rust file that came or went, which a module path walks through or
+//!   no longer can (`crate::a::b::take` and `src/a.rs`): what each Rust
+//!   file below its module's directory passes on.
 //!
 //! A name a `use` renames (`use crate::util::take as consume`) waits on its
 //! path's item: when that item's name is touched, by this lane or by a node
@@ -290,6 +293,21 @@ impl Rows {
         })
     }
 
+    /// The Rust files below the directory `dir`, at any depth.
+    fn below(&self, dir: &str) -> Vec<String> {
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let start = self.files.partition_point(|file| *file < prefix);
+        self.files[start..]
+            .iter()
+            .take_while(|file| file.starts_with(&prefix))
+            .cloned()
+            .collect()
+    }
+
     /// The rows `path` held before and after this sync.
     fn of(&self, path: &str) -> Vec<&ModuleRow> {
         match self.changed.get(path) {
@@ -518,6 +536,7 @@ pub(crate) fn rust_module_refresh(
     changes: &RustModuleChanges,
     touched: &HashSet<String>,
     reindexed: &HashSet<String>,
+    added: &BTreeSet<String>,
     removed: &BTreeSet<String>,
     bootstrap: bool,
 ) -> Result<RustModuleRefresh> {
@@ -543,7 +562,12 @@ pub(crate) fn rust_module_refresh(
         }
         return Ok(refresh);
     }
-    if changes.changes.is_empty() {
+    let came_or_went: Vec<&String> = added
+        .iter()
+        .chain(removed)
+        .filter(|path| path.ends_with(".rs"))
+        .collect();
+    if changes.changes.is_empty() && came_or_went.is_empty() {
         return Ok(refresh);
     }
     let mut rows = Rows::load(store, changes)?;
@@ -555,6 +579,16 @@ pub(crate) fn rust_module_refresh(
         let new = change.new_row.clone().unwrap_or_else(empty_row);
         moved_items.extend(old.items.symmetric_difference(&new.items).cloned());
         seeds(path, &old, &new, &mut rows, project_root, &mut names);
+    }
+    // A Rust file that came or went is a step a module path walks through,
+    // or no longer can, whatever it declares: what the files below its
+    // module's directory pass on.
+    for file in came_or_went {
+        for below in rows.below(&module_dir(file)) {
+            if below != *file {
+                rows.passed_on(&below, project_root, 0, &mut BTreeSet::new(), &mut names);
+            }
+        }
     }
     // A rename waits on its path's item: touched with it.
     let mut renamed = BTreeSet::new();

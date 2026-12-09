@@ -2432,6 +2432,7 @@ fn sync_paths_with_store(
             &changed_names.rust_modules,
             &changed_names.any,
             &reindexed,
+            &changed_names.added_files,
             &changed_names.removed_files,
             rust_modules_bootstrap,
         )?;
