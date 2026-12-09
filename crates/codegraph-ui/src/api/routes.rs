@@ -509,6 +509,13 @@ mod tests {
             "src/Latest.java",
             "src/contest.cs",
             "src/main/java/com/acme/samples/Routes.java",
+            // The current state, not a goal: the engine's predicate has no
+            // rule for a repo-root `__tests__/` folder (the old list had one),
+            // nor for a `.test.` name with two extensions (the old list had
+            // none either), as upstream's `isTestPath` at `5da4a41d`. A
+            // change to `is_test_path` updates these two.
+            "__tests__/app.js",
+            "src/routes.test.d.ts",
         ] {
             assert!(!is_low_value_file(path, &none), "{path}");
         }
