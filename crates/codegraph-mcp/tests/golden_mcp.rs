@@ -1150,6 +1150,45 @@ fn explore_blast_radius_counts_an_example_caller_as_a_test() {
     );
 }
 
+/// Pins the current state, not a goal. The engine's wide predicate has no
+/// rule for a repo-root `__tests__/` folder or for a `.test.` name with two
+/// extensions (`util.test.d.ts`), nor had upstream's `isTestPath` at
+/// `5da4a41d`, so a function in either file is a production caller. The
+/// narrow predicate the blast radius used earlier read both files as tests.
+/// Each file's own node, which imports the target, still counts as a test, by
+/// the `__tests__` or `test` segment of its qualified name. A change to
+/// `is_test_path` updates this test.
+#[test]
+fn explore_blast_radius_reads_a_root_tests_folder_and_a_two_extension_test_name_as_production() {
+    let project = index_resolved_fixture(&[
+        (
+            "src/util.ts",
+            "export function formatDate(d: number): string { return String(d); }\n",
+        ),
+        (
+            "src/app.ts",
+            "import { formatDate } from './util';\nexport function render(): string { return formatDate(1); }\n",
+        ),
+        (
+            "__tests__/helpers.ts",
+            "import { formatDate } from '../src/util';\nexport function check(): string { return formatDate(2); }\n",
+        ),
+        (
+            "src/util.test.d.ts",
+            "import { formatDate } from './util';\nexport function probe(): string { return formatDate(3); }\n",
+        ),
+    ]);
+    let text = explore_text(project.path(), "formatDate");
+    let line = blast_radius_line(&text, "formatDate");
+    let (callers, tests) = line.split_once("; tests: ").unwrap_or((&line, ""));
+    for file in ["`src/app.ts`", "`__tests__/helpers.ts`", "`src/util.test.d.ts`"] {
+        assert!(callers.contains(file), "{file} as a caller: {line}\n{text}");
+    }
+    for file in ["`__tests__/helpers.ts`", "`src/util.test.d.ts`"] {
+        assert!(tests.contains(file), "{file} as a test: {line}\n{text}");
+    }
+}
+
 /// Guard: a caller file edited since the last sync is judged by its path
 /// alone, and so is a file whose parent module file was edited: neither
 /// drifted source is read for its `#[cfg(test)]` modules.
