@@ -820,6 +820,15 @@ pub(crate) fn rust_module_refresh(
         let old = change.old_row.as_ref().unwrap_or(&empty);
         let new = change.new_row.as_ref().unwrap_or(&empty);
         moved_items.extend(old.items.symmetric_difference(&new.items).cloned());
+        // An item that moved into or out of an inline module, or between
+        // two, moves what a path through them finds, though the file's
+        // items stay the same.
+        names.extend(
+            old.nested
+                .symmetric_difference(&new.nested)
+                .filter_map(|entry| entry.rsplit_once('/'))
+                .map(|(_, name)| name.to_string()),
+        );
         if let Some(rows) = rows.as_mut() {
             seeds(path, old, new, rows, project_root, &mut names);
         }

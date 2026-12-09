@@ -2581,6 +2581,11 @@ pub struct ModuleRow {
     /// The names of the items the file declares at module level (in an
     /// inline module too), never an `impl`'s or a function's.
     pub items: BTreeSet<String>,
+    /// Each of those an inline module declares, by the module's path and
+    /// its name (`sync/x`): an item that moves into or out of an inline
+    /// module moves what a path through it finds, though `items` stays.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub nested: BTreeSet<String>,
     /// Whether its braces close and every `use` reads to its `;` with its
     /// braces paired.
     pub balanced: bool,
@@ -2629,16 +2634,20 @@ impl ModuleRow {
         }
         row.held = let_held_paths(text);
         for node in nodes {
-            if node.language == Language::Rust
-                && node.qualified_name == node.name
-                && is_module_item_kind(node.kind)
-                && !layout.in_impl_body(line_offset(
-                    Some(&lines),
-                    node.start_line,
-                    node.start_column,
-                ))
+            if node.language != Language::Rust
+                || node.qualified_name != node.name
+                || !is_module_item_kind(node.kind)
             {
-                row.items.insert(node.name.clone());
+                continue;
+            }
+            let at = line_offset(Some(&lines), node.start_line, node.start_column);
+            if layout.in_impl_body(at) {
+                continue;
+            }
+            row.items.insert(node.name.clone());
+            if let Some(open) = block_at(&layout.blocks, at) {
+                row.nested
+                    .insert(format!("{}/{}", block_path(Some(open)), node.name));
             }
         }
         row
