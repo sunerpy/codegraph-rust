@@ -1769,16 +1769,18 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   leads, at both locations (`atomicWriteFileSync` and `removeFileUnlessLinked`,
   `src/installer/targets/shared.ts`). The port reads and writes through links
   the same way at the global location, but a project install, uninstall or
-  refresh neither reads nor changes a file whose real location, through the
-  links on disk, is outside the project or in git metadata in it (a part of
-  the path named `.git`, in any case, as git takes the name), a link into a
-  folder not made yet counting as leading where it would lead, through any
-  folder link on the way, and reads a file in the project only when it is a
-  regular file, not a FIFO, a socket or a device: such a file is reported
-  `Skipped (left unchanged)` with a note that names it and where it leads,
-  and the command exits 0 (`ProjectWrites`, `check_within_project`,
-  `resolved_as_far_as_it_goes`, `is_git_metadata` and `check_readable`,
-  `shared.rs`, with `containment` from `codegraph-core`; the
+  refresh neither reads, changes nor deletes a file whose real location,
+  through the links on disk, is outside the project or in git metadata in it
+  (a part of the path named `.git`, in any case, as git takes the name), a
+  link into a folder not made yet counting as leading where it would lead,
+  through any folder link on the way, and reads or deletes a file in the
+  project only when it is a regular file, not a FIFO, a socket or a device,
+  Kiro's old steering file included, which colby deletes unread
+  (`removeSteeringEntry`, `src/installer/targets/kiro.ts`): such a file is
+  reported `Skipped (left unchanged)` with a note that names it and where it
+  leads, and the command exits 0 (`ProjectWrites`, `check_within_project`,
+  `resolved_as_far_as_it_goes`, `is_git_metadata`, `check_readable` and
+  `delete_file`, `shared.rs`, with `containment` from `codegraph-core`; the
   [CLI reference](../cli.md#codegraph-install--uninstall--wire-up-ai-agents)).
   On Linux a chain the system can't follow, counting the links in each link's
   own path, is not judged by where it would lead: it has too many links
