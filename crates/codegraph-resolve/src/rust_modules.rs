@@ -1617,10 +1617,11 @@ impl Modules<'_> {
     /// The items named `name` in module `m`, as Rust looks a name up in a
     /// module: the ones it declares, else the ones its `use`s of that name
     /// bring in, else the ones its globs do. An outside crate's add
-    /// nothing. [`Lookup::Untold`] when `m`, or a module one of them
-    /// reaches, can't be told and none can't be followed; [`Lookup::Unfollowed`]
-    /// when one of them can't be followed. `public_only` is a glob's view from
-    /// outside the module.
+    /// nothing, as does a `use` that reaches a module that can't be told.
+    /// [`Lookup::Untold`] when `m` can't be told, or a module one of them
+    /// reaches can't be and none finds an item or can't be followed;
+    /// [`Lookup::Unfollowed`] when one of them can't be followed.
+    /// `public_only` is a glob's view from outside the module.
     fn module_items(
         &self,
         m: &RustModule,
@@ -1661,12 +1662,12 @@ impl Modules<'_> {
                     Lookup::Untold => untold = true,
                 }
             }
-            if untold {
-                return Lookup::Untold;
-            }
             // A `use` of the name shadows the globs.
             if !found.is_empty() {
                 return Lookup::Found(found);
+            }
+            if untold {
+                return Lookup::Untold;
             }
             let globs: Vec<UsePath> = layout.globs().filter(|path| here(path)).cloned().collect();
             self.globbed_items(&globs, &|_| m.clone(), name, seen)
