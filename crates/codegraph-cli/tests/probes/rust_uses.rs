@@ -2364,3 +2364,49 @@ fn a_use_in_a_function_binds_nothing_in_a_sibling_function() {
         "{report}"
     );
 }
+
+const BLOCK_USE_MACRO_ITEM: &str = "macro_rules! make {
+    () => {
+        fn take() {}
+    };
+}
+
+make!();
+
+pub fn first() {
+    use crate::a::take;
+    take();
+}
+
+pub fn second() {
+    take();
+}
+";
+
+/// Where only another function's `use` binds a name and no glob brings it
+/// in, a sibling function's bare call reaches no item of another file:
+/// what it calls (here a function a macro writes) is the module's own.
+#[test]
+fn a_use_in_a_function_leaves_a_sibling_without_a_glob_to_its_module() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod a;\npub mod run;\n"),
+        ("src/a.rs", "pub fn take() {}\n"),
+        ("src/run.rs", BLOCK_USE_MACRO_ITEM),
+    ]);
+    let graph = project.graph();
+    let report = graph.report();
+    assert_eq!(
+        takes(graph, "src/run.rs", "second"),
+        strings(&[]),
+        "{report}"
+    );
+    assert_eq!(
+        takes(graph, "src/run.rs", "first"),
+        strings(&["src/a.rs"]),
+        "{report}"
+    );
+}
