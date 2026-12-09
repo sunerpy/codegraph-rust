@@ -2773,6 +2773,8 @@ matrix! {
     rust_use_of_a_macro_item_through_a_module_that_closes_its_braces_again_takes_no_namesake,
     rust_use_through_a_module_whose_use_stops_reading_takes_no_namesake,
     rust_use_through_a_module_whose_use_reads_again_takes_no_namesake,
+    rust_module_path_through_a_rename_leaves_its_item_as_the_braces_stop_closing,
+    rust_inline_module_rename_leaves_its_item_as_the_braces_stop_closing,
     go_router_gains_a_route_line,
     go_router_loses_a_route_line,
     go_route_path_loses_its_leading_slash,

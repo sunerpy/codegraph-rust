@@ -1153,3 +1153,89 @@ pub fn rust_use_through_a_module_whose_use_reads_again_takes_no_namesake() -> Ca
         .write("src/a/sync.rs", RUST_USE_READ_SYNC)
         .no_edge_after("function go", "calls", "function x @src/sync.rs")
 }
+
+/// A module that passes on an item under another name (`pub(crate) use
+/// crate::blocking::spawn_blocking as run;` in `src/io/mod.rs`), which a
+/// path through it calls (`crate::io::run()`); some other `run` is
+/// declared too (`src/task.rs`).
+const RUST_RENAMED_REEXPORT_IO: &str =
+    "mod file;\npub(crate) use crate::blocking::spawn_blocking as run;\n";
+const RUST_RENAMED_REEXPORT_IO_UNCLOSED: &str =
+    "mod file;\npub(crate) use crate::blocking::spawn_blocking as run;\n\nfn broken() {\n";
+
+/// Upstream #3014: the module stops closing its braces, so what it holds
+/// can't be told, and the path through its rename links nothing, as on a
+/// fresh index: the edge to the renamed item goes.
+pub fn rust_module_path_through_a_rename_leaves_its_item_as_the_braces_stop_closing() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod io;\nmod blocking;\nmod task;\n")
+        .file("src/blocking.rs", "pub fn spawn_blocking() {}\n")
+        .file("src/task.rs", "pub fn run() {}\n")
+        .file(
+            "src/io/file.rs",
+            "pub fn go() {\n    crate::io::run();\n}\n",
+        )
+        .file("src/io/mod.rs", RUST_RENAMED_REEXPORT_IO)
+        .write("src/io/mod.rs", RUST_RENAMED_REEXPORT_IO_UNCLOSED)
+        .edge_before(
+            "function go",
+            "calls",
+            "function spawn_blocking @src/blocking.rs",
+        )
+        .no_edge_after("function go", "calls", "function spawn_blocking")
+}
+
+/// Tokio's shape: the rename sits in an inline module inside a macro's
+/// braces (`cfg_io_blocking! { mod sys { pub(crate) use
+/// crate::blocking::spawn_blocking as run; } }`), its item is re-exported
+/// along a chain (`crate::blocking` → `crate::runtime` →
+/// `runtime/blocking/pool.rs`), and a method calls it through a `use` of
+/// the inline module (`use crate::io::sys; sys::run()`).
+const RUST_RENAMED_REEXPORT_SYS_IO: &str = "pub(crate) mod blocking;\n\ncfg_io_blocking! {\n    mod sys {\n        pub(crate) use crate::blocking::spawn_blocking as run;\n    }\n}\n";
+const RUST_RENAMED_REEXPORT_SYS_IO_UNCLOSED: &str = "pub(crate) mod blocking;\n\ncfg_io_blocking! {\n    mod sys {\n        pub(crate) use crate::blocking::spawn_blocking as run;\n    }\n}\n\nfn broken() {\n";
+
+/// The module holding the inline module stops closing its braces: the
+/// method's call through the rename links nothing, as on a fresh index.
+pub fn rust_inline_module_rename_leaves_its_item_as_the_braces_stop_closing() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod io;\nmod blocking;\nmod runtime;\nmod scheduler;\n",
+        )
+        .file(
+            "src/blocking.rs",
+            "cfg_rt! {\n    pub(crate) use crate::runtime::spawn_blocking;\n}\n",
+        )
+        .file(
+            "src/runtime/mod.rs",
+            "cfg_rt! {\n    mod blocking;\n    pub(crate) use blocking::spawn_blocking;\n}\n",
+        )
+        .file(
+            "src/runtime/blocking/mod.rs",
+            "mod pool;\npub(crate) use pool::{spawn_blocking, BlockingPool};\n",
+        )
+        .file(
+            "src/runtime/blocking/pool.rs",
+            "pub(crate) struct BlockingPool;\n\npub(crate) fn spawn_blocking() {}\n",
+        )
+        .file("src/scheduler.rs", "pub(crate) fn run() {}\n")
+        .file(
+            "src/io/blocking.rs",
+            "use crate::io::sys;\n\npub(crate) struct Blocking;\n\nimpl Blocking {\n    \
+             fn poll_read(&mut self) {\n        sys::run();\n    }\n}\n",
+        )
+        .file("src/io/mod.rs", RUST_RENAMED_REEXPORT_SYS_IO)
+        .write("src/io/mod.rs", RUST_RENAMED_REEXPORT_SYS_IO_UNCLOSED)
+        .edge_before(
+            "method Blocking::poll_read",
+            "calls",
+            "function spawn_blocking @src/runtime/blocking/pool.rs",
+        )
+        .no_edge_after(
+            "method Blocking::poll_read",
+            "calls",
+            "function spawn_blocking",
+        )
+}
