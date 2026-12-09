@@ -509,10 +509,20 @@ fn seeds(
             }
         }
     }
-    // An inline module that came or went, or braces that stopped closing or a
-    // `use` that stopped reading:
-    // the file's own items.
-    if !blocks_moved.is_empty() || old.balanced != new.balanced {
+}
+
+/// Whether what one changed file's rows move takes the other rows to tell:
+/// a module-level `use`, a `#[path]` or an inline module that came or went.
+fn walks_other_rows(old: &ModuleRow, new: &ModuleRow) -> bool {
+    old.uses != new.uses || old.path_mods != new.path_mods || old.blocks != new.blocks
+}
+
+/// The names one changed file's rows move by themselves: for an inline
+/// module that came or went, or braces that stopped closing or a `use` that
+/// stopped reading, the file's own items (and, for the braces or the `use`,
+/// the names its `use`s bind).
+fn own_seeds(old: &ModuleRow, new: &ModuleRow, names: &mut BTreeSet<String>) {
+    if old.blocks != new.blocks || old.balanced != new.balanced {
         names.extend(old.items.iter().cloned());
         names.extend(new.items.iter().cloned());
         if old.balanced != new.balanced {
@@ -573,38 +583,64 @@ pub(crate) fn rust_module_refresh(
     if changes.changes.is_empty() && came_or_went.is_empty() {
         return Ok(refresh);
     }
-    let mut rows = Rows::load(store, changes)?;
+    // The other rows are read only when a change takes them to tell what it
+    // moves, or a moved name may have a rename waiting on it.
+    let empty = empty_row();
+    let walks = !came_or_went.is_empty()
+        || changes.changes.values().any(|change| {
+            walks_other_rows(
+                change.old_row.as_ref().unwrap_or(&empty),
+                change.new_row.as_ref().unwrap_or(&empty),
+            )
+        });
+    let mut rows = if walks {
+        Some(Rows::load(store, changes)?)
+    } else {
+        None
+    };
     let mut names = BTreeSet::new();
     let mut moved_items = BTreeSet::new();
     for (path, change) in &changes.changes {
         refresh.rows.insert(path.clone(), change.new_row.clone());
-        let old = change.old_row.clone().unwrap_or_else(empty_row);
-        let new = change.new_row.clone().unwrap_or_else(empty_row);
+        let old = change.old_row.as_ref().unwrap_or(&empty);
+        let new = change.new_row.as_ref().unwrap_or(&empty);
         moved_items.extend(old.items.symmetric_difference(&new.items).cloned());
-        seeds(path, &old, &new, &mut rows, project_root, &mut names);
+        if let Some(rows) = rows.as_mut() {
+            seeds(path, old, new, rows, project_root, &mut names);
+        }
+        own_seeds(old, new, &mut names);
     }
     // A Rust file that came or went is a step a module path walks through,
     // or no longer can, whatever it declares: what the files below its
     // module's directory pass on.
-    for file in came_or_went {
-        for below in rows.below(&module_dir(file)) {
-            if below != *file {
-                rows.passed_on(&below, project_root, 0, &mut BTreeSet::new(), &mut names);
-            }
-        }
-    }
-    // A rename waits on its path's item: touched with it.
-    let mut renamed = BTreeSet::new();
-    for path in rows.files.clone() {
-        for row in rows.of(&path) {
-            for (leaf, local) in &row.renames {
-                if names.contains(leaf) || moved_items.contains(leaf) || touched.contains(leaf) {
-                    renamed.insert(local.clone());
+    if let Some(rows) = rows.as_mut() {
+        for file in came_or_went {
+            for below in rows.below(&module_dir(file)) {
+                if below != *file {
+                    rows.passed_on(&below, project_root, 0, &mut BTreeSet::new(), &mut names);
                 }
             }
         }
     }
-    names.extend(renamed);
+    // A rename waits on its path's item: touched with it.
+    if !names.is_empty() || !moved_items.is_empty() || !touched.is_empty() {
+        let rows = match rows {
+            Some(rows) => rows,
+            None => Rows::load(store, changes)?,
+        };
+        let mut renamed = BTreeSet::new();
+        for path in &rows.files {
+            for row in rows.of(path) {
+                for (leaf, local) in &row.renames {
+                    if names.contains(leaf) || moved_items.contains(leaf) || touched.contains(leaf)
+                    {
+                        renamed.insert(local.clone());
+                    }
+                }
+            }
+        }
+        names.extend(renamed);
+    }
     // A module-path reference waits on its tail, which the name lane
     // retries only up to a per-tail ceiling: those of the unchanged files
     // re-resolve at their sites, however many there are.
@@ -643,6 +679,43 @@ mod tests {
         assert_eq!(module_dir("src/sync/mod.rs"), "src/sync");
         assert_eq!(module_dir("src/sync.rs"), "src/sync");
         assert_eq!(module_dir("src/lib.rs"), "src");
+    }
+
+    /// A change of `mod` lines or of the braces alone takes no other row to
+    /// tell what it moves; a `use`, a `#[path]` or an inline module that
+    /// came or went does. The braces move the file's items and the names
+    /// its `use`s bind.
+    #[test]
+    fn only_a_use_a_path_or_an_inline_module_takes_the_other_rows() {
+        let row = |text: &str| ModuleRow::of(text, &[]);
+        let base = row("mod a;\npub use crate::a::take;\n");
+        assert!(!walks_other_rows(
+            &base,
+            &row("mod a;\nmod b;\npub use crate::a::take;\n")
+        ));
+        let unclosed = row("mod a;\npub use crate::a::take;\nfn broken() {\n");
+        assert!(!walks_other_rows(&base, &unclosed));
+        assert!(walks_other_rows(
+            &base,
+            &row("mod a;\npub use crate::b::take;\n")
+        ));
+        assert!(walks_other_rows(
+            &base,
+            &row("#[path = \"x.rs\"]\nmod a;\npub use crate::a::take;\n")
+        ));
+        assert!(walks_other_rows(
+            &base,
+            &row("mod a;\npub use crate::a::take;\nmod inner {}\n")
+        ));
+        let mut names = BTreeSet::new();
+        own_seeds(
+            &base,
+            &row("mod a;\nmod b;\npub use crate::a::take;\n"),
+            &mut names,
+        );
+        assert!(names.is_empty(), "{names:?}");
+        own_seeds(&base, &unclosed, &mut names);
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["take"]);
     }
 
     #[test]
