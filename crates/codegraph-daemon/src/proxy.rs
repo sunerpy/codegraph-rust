@@ -945,6 +945,9 @@ where
     // 2026-07-28 one that opens with `server/discover` instead.
     let mut initialized = false;
     let mut discovered = false;
+    // The host's `clientInfo.name` from its `initialize`: it picks the text the
+    // local answers give, as it does on the direct server.
+    let mut client_name: Option<String> = None;
     loop {
         // Let the last line go before a read that can block. While the buffer
         // holds another complete line the pump keeps holding, so a lost
@@ -1011,15 +1014,22 @@ where
                 initialized = true;
                 // Answer locally, then forward to prime the daemon and suppress
                 // its reply to this id.
+                let params = parsed.as_ref().and_then(|request| request.get("params"));
+                client_name = params
+                    .and_then(|params| params.get("clientInfo"))
+                    .and_then(|client| client.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 if let Some(id) = id.clone() {
-                    let requested = parsed
-                        .as_ref()
-                        .and_then(|request| request.get("params"))
+                    let requested = params
                         .and_then(|params| params.get("protocolVersion"))
                         .and_then(Value::as_str);
                     write_host_line(
                         host_out,
-                        &reply(&id, codegraph_mcp::initialize_result_for(requested)),
+                        &reply(
+                            &id,
+                            codegraph_mcp::initialize_result_for(requested, client_name.as_deref()),
+                        ),
                     )?;
                     *suppressed_id
                         .lock()
@@ -1039,9 +1049,14 @@ where
                 // dynamic `list_tools` would return the SAME full surface. The two
                 // paths therefore do not diverge; the static call is retained
                 // deliberately (reviewer-signed-off) rather than by omission.
+                // An OpenCode client reads the descriptions naming the tools
+                // the way OpenCode lists them, as the direct server answers it.
                 if let Some(id) = id {
                     let tools = json!({
-                        "tools": codegraph_mcp::schemas::visible_tool_definitions()
+                        "tools": codegraph_mcp::opencode::tools_for_client(
+                            codegraph_mcp::schemas::visible_tool_definitions(),
+                            client_name.as_deref(),
+                        )
                     });
                     write_host_line(host_out, &reply(&id, tools))?;
                 }
@@ -2068,6 +2083,15 @@ mod tests {
             "{search}"
         );
         assert_eq!(to_daemon[0], opencode_initialize, "forwarded as sent");
+        assert_eq!(
+            to_host[0]["result"],
+            codegraph_mcp::initialize_result_for(Some("2025-06-18"), Some("OpenCode")),
+            "the answer the direct server gives the same request"
+        );
+        assert_eq!(
+            to_host[1]["result"]["tools"],
+            codegraph_mcp::opencode::tools_for_client(plain, Some("OpenCode"))
+        );
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //!
 //! Runs one MCP request through the rmcp transport and returns the parsed
 //! response `Value`, then structurally compares it against the GOLDEN response.
-//! This is how "rmcp reproduces the golden" is PROVEN across the 15 fixtures
-//! rather than asserted:
+//! This is how "rmcp reproduces the golden" is PROVEN across the
+//! [`GOLDEN_FIXTURES`] rather than asserted:
 //! - [`run_rmcp_stdio`] drives the `CodeGraphHandler` over a `tokio::io::duplex`
 //!   pair with a real rmcp client — exercising rmcp's REAL framing, NOT direct
 //!   method calls.
@@ -315,7 +315,7 @@ pub fn assert_parity(fixture: &str, old: &Value, new: &Value, ctx: &str) {
     let new_result = &new["result"];
 
     match fixture {
-        "initialize" => {
+        "initialize" | "initialize_opencode" => {
             assert_eq!(
                 old_result["protocolVersion"], new_result["protocolVersion"],
                 "{ctx}: protocolVersion (negotiated) mismatch"
@@ -420,9 +420,11 @@ pub fn load_golden(name: &str) -> (Value, Value) {
     (entry["request"].clone(), entry["response"].clone())
 }
 
-/// The 15 golden MCP fixtures (L2 invariant set).
-pub const GOLDEN_FIXTURES: [&str; 15] = [
+/// The golden MCP fixtures every serve path must reach parity with (L2
+/// invariant set).
+pub const GOLDEN_FIXTURES: [&str; 16] = [
     "initialize",
+    "initialize_opencode",
     "tools_list",
     "codegraph_search",
     "codegraph_callers",

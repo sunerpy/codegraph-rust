@@ -1,10 +1,11 @@
-//! Parity: the 15 golden MCP fixtures through the rmcp stdio handler.
+//! Parity: the golden MCP fixtures through the rmcp stdio handler.
 //!
-//! For EACH `reference/golden/mcp/*.json` fixture, drive the request through the
-//! rmcp stdio handler and assert structural parity against the GOLDEN response
-//! itself — `assert_parity(fixture, golden_response, run_rmcp_stdio(req))`. The
-//! golden JSON is the baseline; the SAME golden files remain the invariant, no new
-//! fixtures are added.
+//! For EACH fixture of `GOLDEN_FIXTURES` (`reference/golden/mcp/<name>.json`),
+//! drive the request through the rmcp stdio handler, from a client named as the
+//! request's `clientInfo` names it, and assert structural parity against the
+//! GOLDEN response itself —
+//! `assert_parity(fixture, golden_response, run_rmcp_stdio(req))`. The golden
+//! JSON is the baseline; the golden files remain the invariant.
 
 #[path = "support/parity.rs"]
 mod parity;
@@ -17,7 +18,7 @@ use parity::{
 use serde_json::{Value, json};
 
 #[test]
-fn all_15_golden_fixtures_reach_parity_over_rmcp_stdio() {
+fn every_golden_fixture_reaches_parity_over_rmcp_stdio() {
     let project = setup_mini_project();
     for fixture in GOLDEN_FIXTURES {
         let (req, golden_resp) = load_golden(fixture);

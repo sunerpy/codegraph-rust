@@ -187,8 +187,29 @@ fn normalize_header_line(line: String) -> String {
 
 #[test]
 fn initialize_matches_golden() {
+    initialize_case("initialize");
+}
+
+/// An OpenCode client's `initialize` answer: the instructions name every tool
+/// the way OpenCode lists them, byte for byte as the golden pins them.
+#[test]
+fn initialize_opencode_matches_golden() {
+    initialize_case("initialize_opencode");
+    let (req, golden_resp) = load_golden("initialize_opencode");
+    assert_eq!(req["params"]["clientInfo"]["name"], json!("opencode"));
+    let (_, plain) = load_golden("initialize");
+    parity::assert_opencode_instructions(
+        plain["result"]["instructions"].as_str().unwrap(),
+        golden_resp["result"]["instructions"].as_str().unwrap(),
+        "initialize_opencode.json",
+    );
+}
+
+/// The hand-rolled server's answer to the request of the `initialize`-shaped
+/// golden fixture `name`, against that fixture's response.
+fn initialize_case(name: &str) {
     let project = setup_mini_project();
-    let (req, golden_resp) = load_golden("initialize");
+    let (req, golden_resp) = load_golden(name);
     let resp = roundtrip(project.path(), req);
     let g = &golden_resp["result"];
     let a = &resp["result"];
@@ -211,7 +232,7 @@ fn initialize_matches_golden() {
         "serverInfo.version must equal the running crate version"
     );
     // The title and the icon hosts may show in place of the name.
-    parity::assert_server_brand(&a["serverInfo"], "initialize");
+    parity::assert_server_brand(&a["serverInfo"], name);
     for field in ["title", "icons"] {
         assert_eq!(
             g["serverInfo"][field], a["serverInfo"][field],
