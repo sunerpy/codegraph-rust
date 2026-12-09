@@ -83,43 +83,21 @@ pub fn split_route_name(url: &str) -> (Option<String>, String) {
     (Some(head), url[space + 1..].trim_start().to_string())
 }
 
-/// Upstream `isLowValueFile`: test suites and generated files, which the
-/// manifest drops so a fixture app does not pass for the product's routes.
+/// Upstream `isLowValueFile` since #2557: the engine's tests and examples
+/// ([`is_test_file`], the wide reading), a singular `__test__/` directory, and
+/// generated files, which the manifest drops so a fixture app does not pass
+/// for the product's routes.
 fn is_low_value_file(file_path: &str, generated: &HashSet<String>) -> bool {
-    if generated.contains(file_path) {
-        return true;
-    }
-    let lp = file_path.to_lowercase();
-    let segments: Vec<&str> = lp.split('/').collect();
-    let dir_hit = segments[..segments.len().saturating_sub(1)]
-        .iter()
-        .any(|s| matches!(*s, "test" | "tests" | "__test__" | "__tests__" | "spec"));
-    let name = segments.last().copied().unwrap_or("");
-    let python_test =
-        name.starts_with("test_") && name.ends_with(".py") && name.len() > "test_.py".len();
-    dir_hit
-        || lp.ends_with("_test.go")
-        || python_test
-        || lp.ends_with("_test.py")
-        || lp.ends_with("_spec.rb")
-        || lp.ends_with("_test.rb")
-        || [".test.", ".spec."].iter().any(|m| {
-            ["js", "jsx", "ts", "tsx"]
-                .iter()
-                .any(|ext| lp.ends_with(&format!("{m}{ext}")))
-        })
-        || ["test", "spec", "tests"].iter().any(|m| {
-            ["java", "kt", "scala"]
-                .iter()
-                .any(|ext| lp.ends_with(&format!("{m}.{ext}")))
-        })
-        || ["test.cs", "tests.cs", "spec.cs"]
-            .iter()
-            .any(|s| lp.ends_with(s))
-        || lp.ends_with("test.swift")
-        || lp.ends_with("tests.swift")
-        || lp.ends_with("_test.dart")
+    generated.contains(file_path)
+        || is_test_file(file_path)
+        || has_singular_test_dir(file_path)
         || is_generated_file(file_path)
+}
+
+/// `(?:^|/)__test__/`, in any case.
+fn has_singular_test_dir(file_path: &str) -> bool {
+    let lower = file_path.to_lowercase();
+    lower.starts_with("__test__/") || lower.contains("/__test__/")
 }
 
 /// Production route rows and the file holding the most handlers.
