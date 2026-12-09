@@ -222,14 +222,19 @@ confined to `codegraph_explore` and `codegraph_status`.
     `unittest/` is no test folder to either.
   - The blast radius's Rust test reading (#3265, #3343) parses a caller's
     file, and the parent module files that declare it, only when the file is
-    inside the project, matches the index and is at most 256 KiB. colby reads
-    the current disk at any size, so for a file edited since the last sync,
-    one a link takes outside the project, or one above 256 KiB, colby can
-    count a `#[cfg(test)]` caller as a test where the port judges it by path
-    and qualified name alone.
+    inside the project, matches the index and is at most 256 KiB. colby too
+    reads no file a link takes outside the project, but it reads the current
+    disk at any size, so for a file edited since the last sync or one above
+    256 KiB, colby can count a `#[cfg(test)]` caller as a test where the port
+    judges it by path and qualified name alone.
   - The port reads a module and its `cfg` from the syntax tree, where colby
-    reads lines. The port finds a `#[cfg(test)] mod t {` written on one line,
-    which colby misses. It matches a `cfg` with its whitespace removed, so
+    reads lines. The port finds a module declared or written on its
+    attribute's line (`#[cfg(test)] mod tests;`, `#[cfg(test)] mod t {`),
+    which colby misses; colby then carries the `cfg` on to the next line, so
+    the module or item there counts as a test to colby and not to the port.
+    colby's inline pattern also misses a raw-identifier module
+    (`mod r#async {`) under `#[cfg(test)]`, which the syntax tree gives the
+    port like any other. It matches a `cfg` with its whitespace removed, so
     `#[cfg( test )]`, `#[cfg(all( test, unix))]` and a `cfg(all(…))` spread
     over several lines are test `cfg`s to the port and none to colby. It
     skips a declaration that carries `#[path = "…"]`: for `#[cfg(test)]`,

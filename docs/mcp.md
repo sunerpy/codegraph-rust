@@ -502,11 +502,12 @@ damped, and the test, example, icon and translation files leave the ranking
 unless the query is about tests. Tests and examples are the engine's wide
 reading of a path, the one the gather caps them by: any ecosystem's test file
 names and folders (`FooTest.cpp`, `foo_unittest.cc`, `e2e/`, `__mocks__/`, a
-Gradle `foo-test/` module, a Kotlin `jvmTest/` source set), a
-singular `__test__/` folder, and the `examples/`, `samples/`, `fixtures/`,
-`benchmarks/`, `demos/` and `integration/` folders above a path's first
-`src/`. Icon and translation files have `icon`, `icons` or `i18n` as a whole
-word in their path, so `lexicon.ts` is none. A floor
+Gradle `foo-test/` module, a Kotlin `jvmTest/` source set) and the
+`examples/`, `samples/`, `fixtures/`, `benchmarks/`, `demos/` and
+`integration/` folders above a path's first `src/`; explore's ranking also
+treats a singular `__test__/` folder as a test folder. Icon and translation
+files have `icon`, `icons` or `i18n` as a whole word in their path, so
+`lexicon.ts` is none. A floor
 relative to the best file's score drops the weak files, and backfills to three
 when it leaves fewer. Graph relevance is a random walk with restart from the
 entry points over the subgraph's call, reference, type and import edges; a
@@ -573,7 +574,8 @@ through a helper it usually was not.
 
 Both the direct callers and the note's further callers are told apart one by
 one, not by file. A caller is a test when its path is a test or example by the
-wide reading explore ranks with (above), when its qualified name has a test
+engine's wide reading (above; a `__test__/` folder, which only explore's
+ranking adds, does not count), when its qualified name has a test
 scope (`tests`, `spec`, `testing`), or, in Rust, when it sits in a module
 declared under `#[cfg(test)]`, or `#[cfg(all(…))]` with `test` among its
 conditions. Such a module is either inline (`#[cfg(test)] mod tests { … }`) or

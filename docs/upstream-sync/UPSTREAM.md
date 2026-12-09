@@ -393,10 +393,11 @@ and unreleased.
 
 Differences remain, listed under explore in
 [`KNOWN_DIFFS.md`](KNOWN_DIFFS.md). The port hands the Rust reading a file
-only when it is inside the project, matches the index and is at most 256 KiB,
-where colby reads the current disk at any size, so a file edited since the
-last sync, one a link takes outside the project, or a larger one is judged by
-its path and qualified name alone. The port's narrow test predicate has no
+only when it is inside the project, matches the index and is at most 256 KiB.
+colby too reads no file a link takes outside the project, but it reads the
+current disk at any size, so a file edited since the last sync, or a larger
+one, is judged by the port by its path and qualified name alone where colby
+may read a `#[cfg(test)]` in it. The port's narrow test predicate has no
 rule for unit-test folders (`unittests/`, `<name>_unittest/`,
 `<name>-unittests/` and the like), which colby's `isTestPath` has, so a
 harness there with no test-like name stays in explore's answer; a repo-root
