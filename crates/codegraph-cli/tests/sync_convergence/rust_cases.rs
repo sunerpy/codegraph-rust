@@ -1431,3 +1431,51 @@ pub fn rust_module_path_back_into_its_own_file_leaves_its_item_as_the_root_stops
         .edge_before("function go", "calls", "function x @src/inner.rs")
         .no_edge_after("function go", "calls", "function x")
 }
+
+/// `src/run.rs` calls `take` through a `let` that holds its path
+/// (`let f = crate::a::take; f();`): the reference is named `f`, and the
+/// item it reaches is `src/a.rs`'s `take`.
+const RUST_LET_HELD_RUN: &str = "pub fn go() {\n    let f = crate::a::take;\n    f();\n}\n";
+
+fn rust_let_held_path(change: Change, a: &'static str) -> Case {
+    let case = Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod a;\nmod run;\n")
+        .file("src/run.rs", RUST_LET_HELD_RUN);
+    if a.is_empty() {
+        case
+    } else {
+        case.file("src/a.rs", a)
+    }
+}
+
+/// Upstream #3014: `src/a.rs` gains `take`, and the call through the
+/// `let` links it, as on a fresh index.
+pub fn rust_let_held_path_links_an_item_that_appears() -> Case {
+    rust_let_held_path(Change::AddImportTarget, "pub fn other() {}\n")
+        .write("src/a.rs", "pub fn other() {}\n\npub fn take() {}\n")
+        .edge_after("function go", "calls", "function take @src/a.rs")
+}
+
+/// `src/a.rs` closes its braces again.
+pub fn rust_let_held_path_links_an_item_whose_module_closes_its_braces_again() -> Case {
+    rust_let_held_path(Change::ReexportEdit, "pub fn take() {}\n\nfn broken() {\n")
+        .write("src/a.rs", "pub fn take() {}\n")
+        .no_edge_before("function go", "calls", "function take")
+        .edge_after("function go", "calls", "function take @src/a.rs")
+}
+
+/// `take` leaves the macro that wrapped it (`cfg_rt! { … }`), which gave it
+/// no node.
+pub fn rust_let_held_path_links_an_item_that_leaves_a_macro() -> Case {
+    rust_let_held_path(Change::AddImportTarget, "cfg_rt! { pub fn take() {} }\n")
+        .write("src/a.rs", "pub fn take() {}\n")
+        .edge_after("function go", "calls", "function take @src/a.rs")
+}
+
+/// The module's file appears.
+pub fn rust_let_held_path_links_an_item_whose_file_appears() -> Case {
+    rust_let_held_path(Change::AddImportTarget, "")
+        .write("src/a.rs", "pub fn take() {}\n")
+        .edge_after("function go", "calls", "function take @src/a.rs")
+}
