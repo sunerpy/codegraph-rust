@@ -85,6 +85,14 @@
   `33dc2ae7`, `a565f215` and `2afee00c` (#400), and `60b0d7a9` and `619b5a62`
   (#401). The extraction version stays 24 and the schema 10. See the
   2026-12-04 release entry below.
+- **Shipped in codegraph-rs `v0.57.1`, 2026-12-09:** the 2026-12-05 to
+  2026-12-09 entries below: the ports of `d6e8c91e`, `0de94978`, `7dfef845` and
+  the installer half of `c4ecf345` (#407), `0abae119` (#409), `c1744e7e` and the
+  prompt hook's half of `475e56b2` (#413), the read commands' half of
+  `475e56b2` and `01873666` (#415), `63ca5681` (#418), `760e31f2` (#423) and
+  the temp-file mode of `a565f215` (#428), and the Rust-side changes #408,
+  #410, #412 and #431. The extraction version stays 24 and the schema 10. See
+  the 2026-12-09 release entry below.
 - **Project containment (hard invariant 5 of [`AGENTS.md`](../../AGENTS.md)):**
   since `v0.57.0` (#393), the JavaScript control-input digests probe no
   path their readers refuse, the walks that name the path-alias config folders
@@ -127,6 +135,24 @@
     (OD-B92);
   - running the synthesis passes in parallel, W9-00's row 9, `DEFER` with its
     prefilter result (OD-B93);
+  - a session keeps the slot of a project it opened through `projectPath`
+    until the session ends (over HTTP, until the server restarts, since all
+    its sessions share one broker), even after the project folder is deleted.
+    The project-service broker reserves a slot for each project it opens and
+    counts the slots against `MAX_SESSION_PROJECT_SERVICES` (32). It gives a
+    slot back only when starting that project's services fails, not when it
+    drops a stale handle, and a deleted project resolves to no index, so no
+    later call for it reaches the broker. On `v0.57.1`, a session that had
+    opened 32 projects, one of them deleted and its daemon gone, answered a
+    call for a 33rd with an error ("explicit project live-service limit
+    reached (32)") that asks for the session to be restarted. The daemon
+    started for the deleted project exits by itself: since `v0.56.3` (#377) a
+    project's daemon exits once its index state has been gone for 30 s, and on
+    `v0.57.1` its log says it stopped 30.4 s after the folder was deleted. The
+    two such daemons seen on 2026-12-06 still running about four days after
+    their worktrees were deleted came from an installed `v0.56.0`, which has
+    no such exit. The next round frees the slot of a project that is gone
+    (OD-C83);
   - the memory that ranking with the deprioritize rules takes, which the
     three limits on the rules' length and number do not bound, as they bound
     only compiling the rules: each glob that globset matches with a regex
@@ -347,6 +373,99 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-09 — `v0.57.1` RELEASED: the 2026-12-05 to 2026-12-09 changes shipped
+
+Release-please PR [#406](https://github.com/sunerpy/codegraph-rust/pull/406)
+merged as `fb9767842f13217884245af42b09e2d376dde580` at 2026-12-09T12:15:17Z
+UTC, and tag `v0.57.1` was cut at that exact commit.
+
+- The merge has the tree of the PR's head `8f3f50e8`, `a422756d…`.
+- Release-please rebuilt the PR on `7e6c0e89` (#431), the last change before
+  the release commit. The bot's CI run
+  [`48267169590`](https://github.com/sunerpy/codegraph-rust/actions/runs/48267169590)
+  was re-run for the owner and passed on attempt 2. The PR was approved for
+  the code owner and squash-merged at its head.
+- Since `v0.57.0` the range holds the fixes #405, #407, #409, #411, #412,
+  #413, #415, #417, #418, #419, #421, #422, #423, #424, #425, #426, #427, #428
+  and #431, the dependency fix #416, the performance changes #408, #410 and
+  #414, the test changes #404, #429 and #430 and the release record #403, each
+  merged as one squash commit.
+- What the 2026-12-05 to 2026-12-09 entries below record as on the branch and
+  unreleased shipped here.
+
+Release workflow run
+[`48299683128`](https://github.com/sunerpy/codegraph-rust/actions/runs/48299683128)
+passed all twelve jobs on its first attempt.
+
+- The push of the release commit triggered it. Its CI gate passed over main CI
+  run
+  [`48299683130`](https://github.com/sunerpy/codegraph-rust/actions/runs/48299683130),
+  whose required `CI Success` passed.
+- The release was published at 2026-12-09T12:48:49Z UTC.
+- The official `codegraph-0.57.1-x86_64-unknown-linux-musl.tar.gz` digest is
+  `ebb691cfabb290fedc1e5fdd6021236060cfc08ab139990e8bd70208584b0ba8`. Its
+  `codegraph` binary hashes to
+  `25dbd3d417e413a211b322bfb9cc555ced03034c5ec95b4b4ee0a2a2866aa1b0`, and the
+  release's `SHA256SUMS` to
+  `260f46e95645d1614e4baeadefa798cda70a52cbe369ac6a2c445952e0595ac1`.
+
+Black-box acceptance of the downloaded release, one script with 40 checks, all
+passing:
+
+- **Artifacts.** The release is not a draft or a prerelease, and its assets
+  are the six archives and `SHA256SUMS`. `SHA256SUMS` and `gh attestation
+  verify` passed for all six archives; every attestation names attempt 1 of
+  run `48299683128` and the tag commit. The binary reports `codegraph 0.57.1`,
+  and its `.comment` section names rustc 1.98.0. The old release the checks
+  compare with is the official `v0.57.0` musl binary, whose digest the
+  2026-12-04 release entry records.
+- **Upgrade.** An index the official `v0.57.0` built reads as current and
+  bound, and `status` and `search` write nothing. A `sync` of it re-indexes and
+  publishes nothing, its state slot keeping its bytes, mtime and binding, and
+  the result equals a fresh `init` (schema, extraction stamp and canonical
+  graph). `v0.57.0` reads the indexes this release wrote as current and writes
+  nothing. A cold daemon-mode MCP session serves a `v0.57.0` index as it is,
+  and its daemon publishes nothing and rebuilds nothing.
+- **This release's changes.** On a project of 2,400 files, the default tree
+  answer of `codegraph_files` is not an error and ends with the truncation
+  note, from a direct session and from the hand-rolled server, whose session
+  lives on (#405). A linked `~/.codex/AGENTS.md` and `config.toml` stay links
+  and the files they lead to get the section and the table, and a project
+  install refuses a project `AGENTS.md` linked out of the project, leaving the
+  file it leads to unchanged (#409). An `AGENTS.md` whose first line is a stray
+  start marker keeps the user's notes byte for byte, and the Hermes install
+  writes no `platform_toolsets`, drops an older `- mcp-codegraph` and keeps the
+  user's own codegraph entry (#407). A project `skill uninstall` leaves a
+  `SKILL.md` that links out of the project, or that is a FIFO, in place and
+  reports it skipped (#431). `install.sh` without `CODEGRAPH_VERSION` verified
+  the download, installed into `CODEGRAPH_INSTALL_DIR` and left the user's own
+  `codegraph` alone (#423); its curl log shows that it took the tag from the
+  releases/latest redirect without asking the API. The prompt hook injects
+  nothing for a `yes` behind a `<system-reminder>` and still answers a question
+  behind one, and while another process holds the index lock it exits 0
+  silently within 2 s (#413).
+  While another process holds the lock, `status` says `State:   syncing` and
+  `status --json` names the writer `"sync"`, and `status --json` exits 0 in a
+  folder whose name ends with byte 0xFF (#415). A `codegraph.db` of mode 000
+  makes `search` exit 1 naming SQLite's code and what to check, the MCP answer
+  adds `Retry the call once`, and mode 644 recovers (#418). In a direct session
+  with a log file in the project root written every 100 ms, a source edit is
+  still synced within 5 s (#417). A committed folder of mode 0644 makes
+  `status --json` report its file modified, and the project is clean again at
+  0755 (#419). Deprioritize rules of 90 nested `{a,b` braces and of 94,000
+  nested `{a,` braces leave `search` exiting 0 with a warning, and
+  `serve --mcp` answers `codegraph_status` and keeps running (#412). A saved
+  trail is mode 0600, also after a second save replaces it, and `/api/source`
+  answers a mode-000 file the index names with 200 and `showing: none` (#428).
+  The suite does not check #408, #410, #411, #414, #416, #422, #424, #425,
+  #426 and #427, which CI tests cover (#424's Windows case on Windows CI), the
+  Windows-only #421, which Windows CI covers, or the test changes #404, #429
+  and #430.
+- **Kept.** The JSON of `search`, `callers`, `callees` and `impact` on a small
+  project, and of `export` on it and on the TypeScript corpus, keeps every
+  field `v0.57.0` gives and adds none, and no process the run started was left
+  running.
 
 ### 2026-12-09 — A project uninstall deletes an agent file only where it would read it
 
