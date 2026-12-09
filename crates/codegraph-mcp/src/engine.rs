@@ -28,6 +28,7 @@ use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::segment_match::get_segment_matches;
 use codegraph_graph::segments::extract_segment_search_words;
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
+use codegraph_graph::test_code::TestCode;
 use codegraph_store::Store;
 use serde_json::Value;
 
@@ -263,6 +264,25 @@ impl CodeGraphEngine {
             .borrow_mut()
             .insert(file_path.to_string(), probe.clone());
         probe
+    }
+
+    /// `file_path`'s source when a reading may judge by it: inside the
+    /// project and proven the same as the index holds
+    /// ([`Self::project_source`]). Anything else is `None`, and the file is
+    /// judged by its path.
+    fn fresh_source(&self, file_path: &str) -> Option<Arc<str>> {
+        let probe = self.project_source(file_path);
+        if probe.freshness == SourceFreshness::ProvenFresh {
+            probe.content
+        } else {
+            None
+        }
+    }
+
+    /// Which symbols are test code, over [`Self::fresh_source`]: each file is
+    /// read and parsed once while the reading is kept.
+    fn test_code_reading(&self) -> TestCode<impl FnMut(&str) -> Option<Arc<str>> + '_> {
+        TestCode::new(|file_path: &str| self.fresh_source(file_path))
     }
 
     /// Where `file_path` leads from the project root, memoized for the
@@ -3383,6 +3403,11 @@ impl CodeGraphEngine {
         if roots.is_empty() {
             return Ok(None);
         }
+        // Callers are told apart one by one, not by file (upstream #3265): a
+        // Rust file holds its `#[cfg(test)] mod tests` next to the production
+        // code it tests.
+        let mut tests = self.test_code_reading();
+        let mut is_test = |node: &Node| tests.is_test_code(node);
         let mut entries: Vec<String> = Vec::new();
         for root in roots {
             let callers = traverser.get_callers(&root.id, CALL_DEPTH)?;
@@ -3396,16 +3421,18 @@ impl CodeGraphEngine {
             if uniq.is_empty() {
                 continue;
             }
-            let mut caller_files: Vec<String> = Vec::new();
-            let mut fseen = HashSet::new();
+            let mut test_files: Vec<&String> = Vec::new();
+            let mut non_test: Vec<&String> = Vec::new();
+            let (mut test_seen, mut non_test_seen) = (HashSet::new(), HashSet::new());
             for n in &uniq {
-                if fseen.insert(n.file_path.clone()) {
-                    caller_files.push(n.file_path.clone());
+                if is_test(n) {
+                    if test_seen.insert(&n.file_path) {
+                        test_files.push(&n.file_path);
+                    }
+                } else if non_test_seen.insert(&n.file_path) {
+                    non_test.push(&n.file_path);
                 }
             }
-            let test_files: Vec<&String> =
-                caller_files.iter().filter(|f| is_test_file(f)).collect();
-            let non_test: Vec<&String> = caller_files.iter().filter(|f| !is_test_file(f)).collect();
 
             let shown = non_test
                 .iter()
@@ -3437,7 +3464,7 @@ impl CodeGraphEngine {
                 };
                 format!("; tests: {t}{tmore}")
             } else {
-                self.indirect_test_note(&uniq)
+                self.indirect_test_note(&uniq, &mut is_test)
             };
             entries.push(format!(
                 "- `{}` ({}:{}) — {} caller{}{where_clause}{tests}",
@@ -3462,8 +3489,13 @@ impl CodeGraphEngine {
 
     /// Search beyond direct callers before making a test-coverage claim. The
     /// lookup budget bounds high-fan-in symbols; the display cap never prunes the
-    /// traversal frontier.
-    fn indirect_test_note(&self, direct_callers: &[&Node]) -> String {
+    /// traversal frontier. `is_test` tells a test caller, as the blast radius
+    /// does.
+    fn indirect_test_note(
+        &self,
+        direct_callers: &[&Node],
+        is_test: &mut dyn FnMut(&Node) -> bool,
+    ) -> String {
         const MAX_CALLER_HOPS: usize = 3;
         const CALLER_LOOKUP_BUDGET: usize = 64;
         const TEST_FILE_DISPLAY_CAP: usize = 2;
@@ -3501,7 +3533,7 @@ impl CodeGraphEngine {
                     if !visited.insert(caller.id.clone()) {
                         continue;
                     }
-                    if is_test_file(&caller.file_path) {
+                    if is_test(&caller) {
                         if found_set.insert(caller.file_path.clone()) {
                             found.push(caller.file_path);
                         }
@@ -13093,7 +13125,10 @@ mod tests {
             .execute_batch("DROP TABLE edges")
             .unwrap();
 
-        let note = engine.indirect_test_note(&[&direct_caller]);
+        let mut tests = engine.test_code_reading();
+        let note = engine.indirect_test_note(&[&direct_caller], &mut |node: &Node| {
+            tests.is_test_code(node)
+        });
         assert_eq!(
             note, "; no test calls this directly",
             "a failed caller lookup makes the indirect search incomplete"

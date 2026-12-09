@@ -14,6 +14,7 @@ pub mod segment_match;
 pub mod segments;
 pub mod symbol_lookup;
 pub mod synthesized_hop;
+pub mod test_code;
 
 /// Moved to [`codegraph_core::collation`], which the resolver's passes share.
 pub use codegraph_core::collation;
