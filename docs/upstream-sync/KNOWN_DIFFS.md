@@ -1320,6 +1320,13 @@ to match.
   bring in items of one name from different files, the bare name links neither:
   Rust refuses the ambiguity. colby keeps both in scope and lets name matching
   pick one (`rust_modules.rs`, `rust_scope.rs`).
+- **A Rust `use` in another function's block (#3014).** Where no `use` binds a
+  bare name where it is written, colby's `rustUseItemsAt` falls back to every
+  `use` of the file, so one in a function's body binds the name in a sibling
+  function too. Here the fallback reads the module-level `use`s alone (a
+  block's `use` binds nothing outside its block), and where only a block's
+  `use` binds the name, the name is what the file's globs bring in, no other
+  file's item when the file has no glob (`rust_modules.rs`).
 - **The bridge a name means (W7-21).** Where colby takes the first of the
   sorted candidates, the bridges answer only through the sole one and nothing
   when there are several, without trying the next: the Swift–Objective-C

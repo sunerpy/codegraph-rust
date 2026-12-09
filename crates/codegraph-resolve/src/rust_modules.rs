@@ -1710,9 +1710,12 @@ impl Modules<'_> {
         Some(Arc::new(ids))
     }
 
-    /// The ids of what the `use`s that bind `name` anywhere in `file`
-    /// name. `None` when the file binds no such name, or one of its paths
-    /// can't be followed.
+    /// The ids of what `name` can be where no `use` binds it: what the
+    /// `use`s of `file`'s modules (any of them) that bind it name, else,
+    /// where only a block's `use` binds it (a function's, which binds
+    /// nothing outside its block), what the file's globs bring in, none
+    /// without a glob. `None` when the file binds no such name, or a path
+    /// or a glob can't be followed.
     fn use_items(&self, name: &str, file: &str) -> Option<Ids> {
         let key = (file.to_string(), name.to_string());
         if let Some(hit) = lock(&self.tables.use_items).get(&key) {
@@ -1720,10 +1723,19 @@ impl Modules<'_> {
         }
         let layout = self.layout(file);
         let ids = layout.filter(|layout| layout.balanced).and_then(|layout| {
-            let paths: Vec<UsePath> = layout.named(name).cloned().collect();
-            (!paths.is_empty())
-                .then(|| self.paths_items(&paths, file))
-                .flatten()
+            let paths: Vec<UsePath> = layout
+                .named(name)
+                .filter(|path| path.scope.is_none())
+                .cloned()
+                .collect();
+            if !paths.is_empty() {
+                return self.paths_items(&paths, file);
+            }
+            layout.named(name).next()?;
+            if layout.globs().next().is_none() {
+                return Some(Arc::new(Vec::new()));
+            }
+            self.glob_items(name, file)
         });
         lock(&self.tables.use_items).insert(key, ids.clone());
         ids
@@ -1777,7 +1789,8 @@ impl Modules<'_> {
 
     /// The ids of what the `use`s binding `name` where `reference` is name:
     /// empty for a name only the standard library's `use` binds there;
-    /// where no `use` binds it there, those of the whole file.
+    /// where no `use` binds it there, what [`Self::use_items`] finds in
+    /// the whole file.
     fn use_items_at(&self, name: &str, reference: &RefView) -> Option<Ids> {
         let offset = self.ref_offset(reference)?;
         let Some(visible) = self.visible_use(name, &reference.file_path, offset) else {
