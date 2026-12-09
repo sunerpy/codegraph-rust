@@ -547,3 +547,61 @@ pub fn rust_module_path_follows_a_rename_of_a_renamed_module_to_its_new_module()
         .edge_after("function go", "calls", "function take @src/b.rs")
         .no_edge_after("function go", "calls", "function take @src/a.rs")
 }
+
+/// Upstream #3014: a module file that declares no item of its own (`src/a.rs`
+/// holding only `pub mod b;`) and appears is the step a module path
+/// (`crate::a::b::take()`) walks through, though the item it reaches is
+/// another file's and no node named `take` changes.
+pub fn rust_module_path_reaches_an_item_below_a_module_file_that_appears() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod a;\nmod run;\n")
+        .file("src/a/b.rs", "pub fn take() {}\n")
+        .file("src/run.rs", "pub fn go() {\n    crate::a::b::take();\n}\n")
+        .write("src/a.rs", "pub mod b;\n")
+        .no_edge_before("function go", "calls", "function take")
+        .edge_after("function go", "calls", "function take @src/a/b.rs")
+}
+
+/// The module file goes again: the module path walks nowhere.
+pub fn rust_module_path_leaves_an_item_below_a_module_file_that_goes() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod a;\nmod run;\n")
+        .file("src/a.rs", "pub mod b;\n")
+        .file("src/a/b.rs", "pub fn take() {}\n")
+        .file("src/run.rs", "pub fn go() {\n    crate::a::b::take();\n}\n")
+        .remove("src/a.rs")
+        .edge_before("function go", "calls", "function take @src/a/b.rs")
+        .no_edge_after("function go", "calls", "function take")
+}
+
+/// Upstream #3014: the crate root starts declaring a module (`mod x;` in
+/// `lib.rs`, with its file `src/x.rs`, which holds only `pub mod y;`), and a
+/// module path through it (`crate::x::y::take()`) reaches the item below.
+pub fn rust_module_path_reaches_a_module_the_root_starts_declaring() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod run;\n")
+        .file("src/x/y.rs", "pub fn take() {}\n")
+        .file("src/run.rs", "pub fn go() {\n    crate::x::y::take();\n}\n")
+        .write("src/lib.rs", "mod run;\nmod x;\n")
+        .write("src/x.rs", "pub mod y;\n")
+        .no_edge_before("function go", "calls", "function take")
+        .edge_after("function go", "calls", "function take @src/x/y.rs")
+}
+
+/// The crate root stops declaring the module (`mod x;` and `src/x.rs`
+/// go): the module path walks nowhere.
+pub fn rust_module_path_leaves_a_module_the_root_stops_declaring() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod run;\nmod x;\n")
+        .file("src/x.rs", "pub mod y;\n")
+        .file("src/x/y.rs", "pub fn take() {}\n")
+        .file("src/run.rs", "pub fn go() {\n    crate::x::y::take();\n}\n")
+        .write("src/lib.rs", "mod run;\n")
+        .remove("src/x.rs")
+        .edge_before("function go", "calls", "function take @src/x/y.rs")
+        .no_edge_after("function go", "calls", "function take")
+}
