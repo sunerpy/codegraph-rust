@@ -2233,3 +2233,108 @@ pub fn rust_block_use_through_a_path_module_converges_as_a_cfg_attr_path_comes()
         )
         .no_edge_before("function go", "calls", "function x")
 }
+
+// A step to a module its module does not declare, where that module globs
+// a module it is not inside (or, past a path's head, any module): which
+// modules such a glob brings in is not read, so the walk can't follow the
+// step and a fresh index falls back to matching the name. Where the module
+// declares one of that name that holds no such item, the name links
+// nothing. A sync touches the items of the module that came or went and
+// what the glob brings in, not the names looked up through the step. The
+// assertions pin only the state the walk follows.
+
+/// `use self::sync::io::x;` at the root; `sync` globs `inner`, which holds
+/// an `x`, beside its inline module written as `sync` gives it.
+fn rust_use_past_a_module_with_a_glob(change: Change, sync: &'static str) -> Case {
+    Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod inner;\nmod sync;\n\nuse self::sync::io::x;\n\nfn work() {\n    x();\n}\n",
+        )
+        .file("src/inner/mod.rs", "pub fn x() {}\n")
+        .file("src/sync/mod.rs", sync)
+}
+
+/// The inline `io` is renamed `task`.
+pub fn rust_use_past_a_module_with_a_glob_converges_as_its_inline_module_is_renamed() -> Case {
+    rust_use_past_a_module_with_a_glob(
+        Change::ReexportEdit,
+        "pub use super::inner::*;\n\npub mod io {}\n",
+    )
+    .write(
+        "src/sync/mod.rs",
+        "pub use super::inner::*;\n\npub mod task {}\n",
+    )
+    .no_edge_before("function work", "calls", "function x")
+}
+
+/// And back to `io`.
+pub fn rust_use_past_a_module_with_a_glob_converges_as_its_inline_module_is_named_back() -> Case {
+    rust_use_past_a_module_with_a_glob(
+        Change::ReexportEdit,
+        "pub use super::inner::*;\n\npub mod task {}\n",
+    )
+    .write(
+        "src/sync/mod.rs",
+        "pub use super::inner::*;\n\npub mod io {}\n",
+    )
+    .no_edge_after("function work", "calls", "function x")
+}
+
+/// `use sync::Guard;` in `src/util/mod.rs`, which globs its sibling `b`;
+/// the empty `src/util/sync.rs` goes. The root holds a `Guard`.
+pub fn rust_use_beside_a_glob_of_a_sibling_converges_as_its_empty_module_file_goes() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "mod b;\nmod util;\n\nstruct Guard;\n")
+        .file("src/b/mod.rs", "pub fn other() {}\n")
+        .file(
+            "src/util/mod.rs",
+            "mod sync;\n\nuse super::b::*;\nuse sync::Guard;\n\nfn go() {\n    Guard();\n}\n",
+        )
+        .file("src/util/sync.rs", "")
+        .remove("src/util/sync.rs")
+        .no_edge_before("function go", "instantiates", "struct Guard")
+}
+
+/// `use crate::util::Guard;` in `src/sys/mod.rs`, `util` passing on
+/// `sync::Guard`, which names no module of `util`'s; `util` gains or loses
+/// a glob of its sibling `b`. The root holds a `Guard`.
+fn rust_use_through_a_module_with_a_glob_of_a_sibling(change: Change, util: &'static str) -> Case {
+    Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod b;\nmod sys;\nmod util;\n\nstruct Guard;\n",
+        )
+        .file("src/b/mod.rs", "pub fn other() {}\n")
+        .file("src/util/mod.rs", util)
+        .file(
+            "src/sys/mod.rs",
+            "use crate::util::Guard;\n\nfn go() {\n    Guard();\n}\n",
+        )
+}
+
+/// `util` gains `use super::b::*;`.
+pub fn rust_use_through_a_module_converges_as_it_gains_a_glob_of_a_sibling() -> Case {
+    rust_use_through_a_module_with_a_glob_of_a_sibling(
+        Change::ReexportEdit,
+        "pub(crate) use sync::Guard;\n",
+    )
+    .write(
+        "src/util/mod.rs",
+        "use super::b::*;\npub(crate) use sync::Guard;\n",
+    )
+    .no_edge_before("function go", "instantiates", "struct Guard")
+}
+
+/// And loses it.
+pub fn rust_use_through_a_module_converges_as_it_loses_its_glob_of_a_sibling() -> Case {
+    rust_use_through_a_module_with_a_glob_of_a_sibling(
+        Change::ReexportEdit,
+        "use super::b::*;\npub(crate) use sync::Guard;\n",
+    )
+    .write("src/util/mod.rs", "pub(crate) use sync::Guard;\n")
+    .no_edge_after("function go", "instantiates", "struct Guard")
+}
