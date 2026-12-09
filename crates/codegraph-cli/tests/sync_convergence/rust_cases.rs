@@ -1622,3 +1622,374 @@ pub fn rust_module_path_up_through_a_module_links_its_item_as_the_modules_file_c
         .no_edge_before("function go", "calls", "function helper")
         .edge_after("function go", "calls", "function helper @src/lib.rs")
 }
+
+// A lookup of a name that a changed module does not hold: in one state the
+// walk reaches that module (empty, or one that can't be told), in the other
+// it can't follow a step into the project's modules. Each pair is a break and
+// its cold restore; the assertions pin only the state the walk can follow or
+// tell.
+
+/// `use crate::sync::LIMIT;` in `go`'s block, where `src/sync.rs` is empty
+/// or gone; the file's own `LIMIT` is what the `use` would shadow.
+fn rust_block_use_from_an_empty_module(change: Change, sync: bool) -> Case {
+    let case = Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file(
+            "src/prelude/mod.rs",
+            "const LIMIT: u8 = 1;\nfn go() {\n    use crate::sync::LIMIT;\n    LIMIT();\n}",
+        );
+    if sync {
+        case.file("src/sync.rs", "")
+    } else {
+        case
+    }
+}
+
+/// `src/sync.rs` goes: a sync gives what a fresh index gives.
+pub fn rust_block_use_from_an_empty_module_converges_as_its_file_goes() -> Case {
+    rust_block_use_from_an_empty_module(Change::DeleteImportedModule, true)
+        .remove("src/sync.rs")
+        .no_edge_before("function go", "calls", "variable LIMIT")
+}
+
+/// And comes back.
+pub fn rust_block_use_from_an_empty_module_converges_as_its_file_comes() -> Case {
+    rust_block_use_from_an_empty_module(Change::AddImportTarget, false)
+        .write("src/sync.rs", "")
+        .no_edge_after("function go", "calls", "variable LIMIT")
+}
+
+/// `use super::Widget;` in a block of `prelude`'s inline `util`, whose
+/// `Widget` `prelude` does not hold; `prelude` globs `crate::sys`, which is
+/// empty or gone.
+fn rust_use_of_super_through_a_glob_of_an_empty_module(change: Change, sys: bool) -> Case {
+    let case = Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file(
+            "src/prelude/mod.rs",
+            "pub use crate::sys::*;\npub mod util {\n    pub(crate) struct Widget;\n    \
+             fn go() {\n        use super::Widget;\n        Widget();\n    }\n}",
+        );
+    if sys {
+        case.file("src/sys.rs", "")
+    } else {
+        case
+    }
+}
+
+/// `src/sys.rs` goes.
+pub fn rust_use_of_super_through_a_glob_of_an_empty_module_converges_as_its_file_goes() -> Case {
+    rust_use_of_super_through_a_glob_of_an_empty_module(Change::DeleteImportedModule, true)
+        .remove("src/sys.rs")
+        .no_edge_before("function go", "instantiates", "struct Widget")
+}
+
+/// And comes back.
+pub fn rust_use_of_super_through_a_glob_of_an_empty_module_converges_as_its_file_comes() -> Case {
+    rust_use_of_super_through_a_glob_of_an_empty_module(Change::AddImportTarget, false)
+        .write("src/sys.rs", "")
+        .no_edge_after("function go", "instantiates", "struct Widget")
+}
+
+/// `use crate::{helper, Guard};` in an inline module of `src/b/task/mod.rs`,
+/// where the root holds no `Guard` and globs `sync`, which is empty or gone;
+/// `src/b/mod.rs` holds a private `Guard`.
+fn rust_use_of_the_root_through_its_glob_of_an_empty_module(change: Change, sync: bool) -> Case {
+    let case = Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "pub use sync::*;")
+        .file("src/b/mod.rs", "struct Guard;")
+        .file(
+            "src/b/task/mod.rs",
+            "mod inner {\n    pub(crate) use crate::{helper, Guard};\n    \
+             pub(crate) fn go() {\n        Guard();\n    }\n}",
+        );
+    if sync {
+        case.file("src/sync.rs", "")
+    } else {
+        case
+    }
+}
+
+/// `src/sync.rs` goes.
+pub fn rust_use_of_the_root_through_its_glob_of_an_empty_module_converges_as_its_file_goes() -> Case
+{
+    rust_use_of_the_root_through_its_glob_of_an_empty_module(Change::DeleteImportedModule, true)
+        .remove("src/sync.rs")
+        .no_edge_before("function go", "instantiates", "struct Guard")
+}
+
+/// And comes back.
+pub fn rust_use_of_the_root_through_its_glob_of_an_empty_module_converges_as_its_file_comes() -> Case
+{
+    rust_use_of_the_root_through_its_glob_of_an_empty_module(Change::AddImportTarget, false)
+        .write("src/sync.rs", "")
+        .no_edge_after("function go", "instantiates", "struct Guard")
+}
+
+/// The root renames `task::helper` and `prelude::take` to `consume`;
+/// `src/prelude.rs` holds no `take`, and gains or loses `use sync::*;`, a
+/// glob of a module the project does not hold.
+const RUST_TWO_RENAMES_ROOT: &str = "use self::task::{helper as consume, Guard};\n\
+     use prelude::{take as consume, Guard};\npub fn work() {\n    consume();\n}\n\
+     mod task {\n    pub fn helper() {}\n}";
+
+fn rust_renamed_use_beside_a_glob_that_cant_be_followed(
+    change: Change,
+    prelude: &'static str,
+) -> Case {
+    Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", RUST_TWO_RENAMES_ROOT)
+        .file("src/prelude.rs", prelude)
+}
+
+/// The glob appears.
+pub fn rust_renamed_use_converges_as_a_glob_that_cant_be_followed_appears() -> Case {
+    rust_renamed_use_beside_a_glob_that_cant_be_followed(Change::ReexportEdit, "")
+        .write("src/prelude.rs", "use sync::*;")
+        .edge_before("function work", "calls", "function helper @src/lib.rs")
+}
+
+/// And goes.
+pub fn rust_renamed_use_converges_as_a_glob_that_cant_be_followed_goes() -> Case {
+    rust_renamed_use_beside_a_glob_that_cant_be_followed(Change::ReexportEdit, "use sync::*;")
+        .write("src/prelude.rs", "")
+        .edge_after("function work", "calls", "function helper @src/lib.rs")
+}
+
+/// `use super::sync::util::take;` in `src/b/mod.rs`; `sync::util` globs
+/// `super::super::sync::io`, whose file is empty or gone; `src/prelude/`
+/// holds a `take`.
+fn rust_use_through_a_glob_of_super_super(change: Change, io: bool) -> Case {
+    let case = Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file(
+            "src/b/mod.rs",
+            "pub fn go() {\n    use super::sync::util::take;\n    take();\n}",
+        )
+        .file("src/prelude/mod.rs", "pub(crate) fn take() {}")
+        .file("src/sync/mod.rs", "")
+        .file("src/sync/util/mod.rs", "use super::super::sync::io::*;");
+    if io {
+        case.file("src/sync/io.rs", "")
+    } else {
+        case
+    }
+}
+
+/// `src/sync/io.rs` goes.
+pub fn rust_use_through_a_glob_of_super_super_converges_as_the_globbed_modules_file_goes() -> Case {
+    rust_use_through_a_glob_of_super_super(Change::DeleteImportedModule, true)
+        .remove("src/sync/io.rs")
+        .no_edge_before("function go", "calls", "function take")
+}
+
+/// And comes back.
+pub fn rust_use_through_a_glob_of_super_super_converges_as_the_globbed_modules_file_comes() -> Case
+{
+    rust_use_through_a_glob_of_super_super(Change::AddImportTarget, false)
+        .write("src/sync/io.rs", "")
+        .no_edge_after("function go", "calls", "function take")
+}
+
+/// `pub use super::helper;` in the root's inline `util`, where the root
+/// holds no `helper` and globs `io`, whose file is empty or gone;
+/// `src/prelude.rs` holds a `helper`.
+fn rust_use_of_super_beside_the_roots_glob(change: Change, io: bool) -> Case {
+    let case = Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "use io::*;\nmod util {\n    pub use super::helper;\n    pub fn work() {\n        \
+             helper();\n    }\n}",
+        )
+        .file("src/prelude.rs", "pub(crate) fn helper() {}");
+    if io { case.file("src/io.rs", "") } else { case }
+}
+
+/// `src/io.rs` goes.
+pub fn rust_use_of_super_in_an_inline_module_converges_as_the_roots_globbed_file_goes() -> Case {
+    rust_use_of_super_beside_the_roots_glob(Change::DeleteImportedModule, true)
+        .remove("src/io.rs")
+        .no_edge_before("function work", "calls", "function helper")
+}
+
+/// And comes back.
+pub fn rust_use_of_super_in_an_inline_module_converges_as_the_roots_globbed_file_comes() -> Case {
+    rust_use_of_super_beside_the_roots_glob(Change::AddImportTarget, false)
+        .write("src/io.rs", "")
+        .no_edge_after("function work", "calls", "function helper")
+}
+
+/// The root binds `Widget` by two `use`s, `self::io::prelude`'s, which holds
+/// it, and `self::sys`'s, whose file is empty or gone; `src/b.rs` passes the
+/// root's `Widget` on.
+fn rust_use_of_a_name_two_uses_bind(change: Change, sys: bool) -> Case {
+    let case = Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "pub(crate) use self::io::prelude::{take, Widget};\nuse self::sys::{x, Widget};",
+        )
+        .file("src/b.rs", "pub use super::{spawn, Widget};")
+        .file("src/io.rs", "")
+        .file("src/io/prelude.rs", "pub struct Widget;");
+    if sys {
+        case.file("src/sys.rs", "")
+    } else {
+        case
+    }
+}
+
+/// `src/sys.rs` goes.
+pub fn rust_use_of_a_name_two_uses_bind_converges_as_one_modules_file_goes() -> Case {
+    rust_use_of_a_name_two_uses_bind(Change::DeleteImportedModule, true)
+        .remove("src/sys.rs")
+        .edge_before(
+            "file:src/b.rs",
+            "imports",
+            "struct Widget @src/io/prelude.rs",
+        )
+}
+
+/// And comes back.
+pub fn rust_use_of_a_name_two_uses_bind_converges_as_one_modules_file_comes() -> Case {
+    rust_use_of_a_name_two_uses_bind(Change::AddImportTarget, false)
+        .write("src/sys.rs", "")
+        .edge_after(
+            "file:src/b.rs",
+            "imports",
+            "struct Widget @src/io/prelude.rs",
+        )
+}
+
+/// `use super::spawn;` in a block of `src/sys/sync/mod.rs`, where `sys`
+/// holds no `spawn` and globs `sys::io`, a module the project does not hold;
+/// `src/sys.rs` stops or starts closing its braces.
+const RUST_SYS_GLOB: &str = "pub(crate) use sys::io::*;";
+const RUST_SYS_GLOB_OPEN: &str = "pub(crate) use sys::io::*;\nfn broken() {";
+
+fn rust_block_use_of_super_beside_a_glob_that_cant_be_followed(sys: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/sys.rs", sys)
+        .file(
+            "src/sys/sync/mod.rs",
+            "fn spawn() {}\npub fn work() {\n    use super::spawn;\n    spawn();\n}",
+        )
+}
+
+/// `src/sys.rs` stops closing its braces.
+pub fn rust_block_use_of_super_converges_as_its_module_stops_closing_its_braces() -> Case {
+    rust_block_use_of_super_beside_a_glob_that_cant_be_followed(RUST_SYS_GLOB)
+        .write("src/sys.rs", RUST_SYS_GLOB_OPEN)
+        .no_edge_after("function work", "calls", "function spawn")
+}
+
+/// And closes them again.
+pub fn rust_block_use_of_super_converges_as_its_module_closes_its_braces_again() -> Case {
+    rust_block_use_of_super_beside_a_glob_that_cant_be_followed(RUST_SYS_GLOB_OPEN)
+        .write("src/sys.rs", RUST_SYS_GLOB)
+        .no_edge_before("function work", "calls", "function spawn")
+}
+
+/// `use self::sync::io::x;` in the root, where `src/sync/mod.rs` declares an
+/// inline `io` whose braces don't close, or nothing; `src/inner/` holds an
+/// `x`.
+fn rust_use_through_an_inline_module_that_cant_be_told(sync: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/inner/mod.rs", "pub fn x() {}")
+        .file(
+            "src/lib.rs",
+            "use self::sync::io::x;\nfn work() {\n    x();\n}",
+        )
+        .file("src/sync/mod.rs", sync)
+}
+
+/// The inline `io` goes, and with it the open brace.
+pub fn rust_use_through_an_inline_module_converges_as_the_module_goes_with_its_open_brace() -> Case
+{
+    rust_use_through_an_inline_module_that_cant_be_told("pub mod io {")
+        .write("src/sync/mod.rs", "")
+        .no_edge_before("function work", "calls", "function x")
+}
+
+/// And comes back.
+pub fn rust_use_through_an_inline_module_converges_as_the_module_comes_with_its_open_brace() -> Case
+{
+    rust_use_through_an_inline_module_that_cant_be_told("")
+        .write("src/sync/mod.rs", "pub mod io {")
+        .no_edge_after("function work", "calls", "function x")
+}
+
+/// `use super::b::x;` in `src/inner/mod.rs`, where `b` holds no `x` and
+/// globs `inner` from itself, a module the project does not hold; `src/b.rs`
+/// stops or starts closing its braces; the root holds an `x`.
+const RUST_B_GLOB: &str = "use inner::*;";
+const RUST_B_GLOB_OPEN: &str = "use inner::*;\nfn broken() {";
+
+fn rust_use_into_a_module_beside_a_glob_that_cant_be_followed(b: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/b.rs", b)
+        .file(
+            "src/inner/mod.rs",
+            "use super::b::x;\npub fn go() {\n    x();\n}",
+        )
+        .file("src/lib.rs", "pub(crate) fn x() {}")
+}
+
+/// `src/b.rs` stops closing its braces.
+pub fn rust_use_into_a_module_with_a_glob_that_cant_be_followed_converges_as_it_stops_closing()
+-> Case {
+    rust_use_into_a_module_beside_a_glob_that_cant_be_followed(RUST_B_GLOB)
+        .write("src/b.rs", RUST_B_GLOB_OPEN)
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// And closes them again.
+pub fn rust_use_into_a_module_with_a_glob_that_cant_be_followed_converges_as_it_closes_again()
+-> Case {
+    rust_use_into_a_module_beside_a_glob_that_cant_be_followed(RUST_B_GLOB_OPEN)
+        .write("src/b.rs", RUST_B_GLOB)
+        .no_edge_before("function go", "calls", "function x")
+}
+
+/// `sync::take()` in `src/a.rs`, whose own `sync` holds no `take` and globs
+/// `nowhere`, a module the project does not hold; `src/a/sync.rs` stops or
+/// starts closing its braces; the root's `sync` holds a `take`.
+const RUST_A_SYNC_GLOB: &str = "pub use nowhere::*;\n";
+const RUST_A_SYNC_GLOB_OPEN: &str = "pub use nowhere::*;\n\nfn broken() {\n";
+
+fn rust_module_path_through_a_glob_that_cant_be_followed(a_sync: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod a;\nmod sync;\n")
+        .file("src/sync.rs", "pub fn take() {}\n")
+        .file(
+            "src/a.rs",
+            "mod sync;\n\npub fn go() {\n    sync::take();\n}\n",
+        )
+        .file("src/a/sync.rs", a_sync)
+}
+
+/// `src/a/sync.rs` stops closing its braces.
+pub fn rust_module_path_through_a_glob_that_cant_be_followed_converges_as_it_stops_closing() -> Case
+{
+    rust_module_path_through_a_glob_that_cant_be_followed(RUST_A_SYNC_GLOB)
+        .write("src/a/sync.rs", RUST_A_SYNC_GLOB_OPEN)
+        .no_edge_after("function go", "calls", "function take")
+}
+
+/// And closes them again.
+pub fn rust_module_path_through_a_glob_that_cant_be_followed_converges_as_it_closes_again() -> Case
+{
+    rust_module_path_through_a_glob_that_cant_be_followed(RUST_A_SYNC_GLOB_OPEN)
+        .write("src/a/sync.rs", RUST_A_SYNC_GLOB)
+        .no_edge_before("function go", "calls", "function take")
+}
