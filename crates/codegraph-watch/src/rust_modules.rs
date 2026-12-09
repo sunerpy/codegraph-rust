@@ -23,7 +23,10 @@
 //!   items of the files the module's name gives;
 //! - an inline module that came or went, or braces that stopped closing or a
 //!   `use` that stopped reading:
-//!   the file's own items, and those of the file the module shadows;
+//!   the file's own items, and those of the file the module shadows; for
+//!   the braces or the `use`, the names its `use`s bind and what its globs'
+//!   modules pass on, which a path through it, or through a module that
+//!   globs it, reaches only while the walk follows it;
 //! - a Rust file that came or went, which a module path walks through or
 //!   no longer can (`crate::a::b::take` and `src/a.rs`): what each Rust
 //!   file below its module's directory passes on.
@@ -509,12 +512,39 @@ fn seeds(
             }
         }
     }
+    // Braces that stopped or started closing, or a `use` that stopped or
+    // started reading: the walk stops or starts following the globs of the
+    // row that closes, `pub` or not, so a path through the file's module
+    // stops or starts reaching what they bring in, and one through a module
+    // that globs it in turn. What the globs' modules pass on, as for a glob
+    // that came or went; a glob only the other row holds came or went.
+    if old.balanced != new.balanced {
+        let followed = if old.balanced { old } else { new };
+        for (_, _, segs, local) in followed.use_entries() {
+            if local.is_some() {
+                continue;
+            }
+            let segs: Vec<String> = segs.into_iter().map(str::to_string).collect();
+            for target in rows.glob_targets(path, &segs, project_root) {
+                rows.passed_on(&target, project_root, 0, &mut BTreeSet::new(), names);
+            }
+        }
+    }
+}
+
+/// Whether `row` records a module-level glob.
+fn has_glob(row: &ModuleRow) -> bool {
+    row.use_entries().any(|(_, _, _, local)| local.is_none())
 }
 
 /// Whether what one changed file's rows move takes the other rows to tell:
-/// a module-level `use`, a `#[path]` or an inline module that came or went.
+/// a module-level `use`, a `#[path]` or an inline module that came or went,
+/// or braces that stopped or started closing in a file with a glob.
 fn walks_other_rows(old: &ModuleRow, new: &ModuleRow) -> bool {
-    old.uses != new.uses || old.path_mods != new.path_mods || old.blocks != new.blocks
+    old.uses != new.uses
+        || old.path_mods != new.path_mods
+        || old.blocks != new.blocks
+        || (old.balanced != new.balanced && (has_glob(old) || has_glob(new)))
 }
 
 /// The names one changed file's rows move by themselves: for an inline
@@ -716,6 +746,27 @@ mod tests {
         assert!(names.is_empty(), "{names:?}");
         own_seeds(&base, &unclosed, &mut names);
         assert_eq!(names.into_iter().collect::<Vec<_>>(), ["take"]);
+    }
+
+    /// Braces that stop closing in a file with a glob, `pub` or not, take
+    /// the other rows to tell what the glob brings in, which the file's own
+    /// row doesn't name; a glob in a function's `use` is no module-level
+    /// glob.
+    #[test]
+    fn a_brace_flip_takes_the_other_rows_where_the_file_has_a_glob() {
+        let row = |text: &str| ModuleRow::of(text, &[]);
+        let globbed = row("mod mutex;\npub use mutex::*;\n");
+        let unclosed = row("mod mutex;\npub use mutex::*;\nfn broken() {\n");
+        assert!(has_glob(&globbed));
+        assert!(walks_other_rows(&globbed, &unclosed));
+        assert!(walks_other_rows(&unclosed, &globbed));
+        let private = row("mod mutex;\nuse mutex::*;\n");
+        assert!(walks_other_rows(
+            &private,
+            &row("mod mutex;\nuse mutex::*;\nfn broken() {\n")
+        ));
+        let in_block = row("mod mutex;\nfn f() {\n    use mutex::*;\n}\n");
+        assert!(!has_glob(&in_block));
     }
 
     #[test]
