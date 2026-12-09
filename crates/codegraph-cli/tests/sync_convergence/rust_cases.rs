@@ -813,3 +813,82 @@ pub fn rust_module_path_leaves_a_private_use_through_a_parent_glob_that_goes() -
         .edge_before("function wait", "calls", "function take @src/util.rs")
         .no_edge_after("function wait", "calls", "function take")
 }
+
+/// A module (`src/a/sync.rs`) that holds no `x` and globs a module that
+/// holds none either, beside a crate-root module of the same name that does
+/// (`src/sync.rs`): `sync::x()` in `src/a.rs` walks to the first, never to
+/// the second.
+const RUST_UNTOLD_PATH_SYNC: &str = "mod inner;\npub use inner::*;\n";
+const RUST_UNTOLD_PATH_SYNC_UNCLOSED: &str = "mod inner;\npub use inner::*;\n\nfn broken() {\n";
+
+fn rust_untold_path(sync_module: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod sync;\nmod a;\n")
+        .file("src/sync.rs", "pub fn x() {}\n")
+        .file(
+            "src/a.rs",
+            "mod sync;\n\npub fn go() {\n    sync::x();\n}\n",
+        )
+        .file("src/a/sync.rs", sync_module)
+        .file("src/a/sync/inner.rs", "pub fn y() {}\n")
+}
+
+/// Upstream #3014: the module a path walks to stops closing its braces, so
+/// what it holds can't be told; the path still names nothing, as it did
+/// before, and as on a fresh index, rather than a crate-root module of the
+/// head's name.
+pub fn rust_module_path_into_a_module_that_stops_closing_its_braces_takes_no_root_namesake() -> Case
+{
+    rust_untold_path(RUST_UNTOLD_PATH_SYNC)
+        .write("src/a/sync.rs", RUST_UNTOLD_PATH_SYNC_UNCLOSED)
+        .no_edge_before("function go", "calls", "function x @src/sync.rs")
+}
+
+/// The braces close again: the module holds no `x`, and the path names
+/// nothing.
+pub fn rust_module_path_into_a_module_that_closes_its_braces_again_takes_no_root_namesake() -> Case
+{
+    rust_untold_path(RUST_UNTOLD_PATH_SYNC_UNCLOSED)
+        .write("src/a/sync.rs", RUST_UNTOLD_PATH_SYNC)
+        .no_edge_after("function go", "calls", "function x @src/sync.rs")
+}
+
+/// A glob over `crate::sync` (`src/sync/mod.rs`), which brings in no
+/// `helper`, beside another module named `sync` that holds one
+/// (`src/other/sync.rs`): the bare `helper()` the globbing file writes is
+/// neither.
+const RUST_UNTOLD_GLOB_SYNC: &str = "mod mutex;\npub use mutex::*;\n";
+const RUST_UNTOLD_GLOB_SYNC_UNCLOSED: &str = "mod mutex;\npub use mutex::*;\n\nfn broken() {\n";
+
+fn rust_untold_glob(sync_module: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod sync;\nmod other;\nmod run;\n")
+        .file("src/sync/mod.rs", sync_module)
+        .file("src/sync/mutex.rs", "pub fn take() {}\n")
+        .file("src/other/mod.rs", "pub mod sync;\n")
+        .file("src/other/sync.rs", "pub fn helper() {}\n")
+        .file(
+            "src/run.rs",
+            "use crate::sync::*;\n\npub fn go() {\n    helper();\n}\n",
+        )
+}
+
+/// Upstream #2714: the globbed module stops closing its braces, so what
+/// the glob brings in can't be told; the bare name still links nothing, as
+/// it did before, and as on a fresh index, rather than an item of another
+/// module the glob's last segment names.
+pub fn rust_glob_over_a_module_that_stops_closing_its_braces_takes_no_namesake_module() -> Case {
+    rust_untold_glob(RUST_UNTOLD_GLOB_SYNC)
+        .write("src/sync/mod.rs", RUST_UNTOLD_GLOB_SYNC_UNCLOSED)
+        .no_edge_before("function go", "calls", "function helper @src/other/sync.rs")
+}
+
+/// The braces close again: the glob brings in no `helper`, and the name
+/// links nothing.
+pub fn rust_glob_over_a_module_that_closes_its_braces_again_takes_no_namesake_module() -> Case {
+    rust_untold_glob(RUST_UNTOLD_GLOB_SYNC_UNCLOSED)
+        .write("src/sync/mod.rs", RUST_UNTOLD_GLOB_SYNC)
+        .no_edge_after("function go", "calls", "function helper @src/other/sync.rs")
+}

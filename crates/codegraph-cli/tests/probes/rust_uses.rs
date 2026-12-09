@@ -2504,3 +2504,70 @@ fn a_use_tree_whose_braces_dont_pair_leaves_its_module_to_name_matching() {
         graph.report()
     );
 }
+
+// ----- a module whose contents can't be told --------------------------------
+
+/// A path that walks to a module whose braces don't close names nothing:
+/// what the module holds can't be told, and the path is not read again as
+/// a 2015 path from the crate's root, where a module of the head's name
+/// holds the item (`src/sync.rs`). The answer is the one the module gives
+/// when its braces close and it holds no such item.
+#[test]
+fn a_path_into_a_module_that_cant_be_told_takes_no_crate_root_namesake() {
+    for sync in [
+        "mod inner;\npub use inner::*;\n",
+        "mod inner;\npub use inner::*;\n\nfn broken() {\n",
+    ] {
+        let project = index(&[
+            ("Cargo.toml", APP_MANIFEST),
+            ("src/lib.rs", "mod sync;\nmod a;\n"),
+            ("src/sync.rs", "pub fn x() {}\n"),
+            (
+                "src/a.rs",
+                "mod sync;\n\npub fn go() {\n    sync::x();\n}\n",
+            ),
+            ("src/a/sync.rs", sync),
+            ("src/a/sync/inner.rs", "pub fn y() {}\n"),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/a.rs", "go"),
+            Vec::<String>::new(),
+            "src/a/sync.rs = {sync:?}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// A bare name a file's glob would bring in, from a module whose braces
+/// don't close, links nothing: what the glob brings in can't be told, and
+/// the name is not given to an item of another module the glob's last
+/// segment names (`src/other/sync.rs`). The answer is the one the glob
+/// gives when the module's braces close and it brings in no such item.
+#[test]
+fn a_glob_over_a_module_that_cant_be_told_brings_in_no_namesake_by_its_name() {
+    for sync in [
+        "mod mutex;\npub use mutex::*;\n",
+        "mod mutex;\npub use mutex::*;\n\nfn broken() {\n",
+    ] {
+        let project = index(&[
+            ("Cargo.toml", APP_MANIFEST),
+            ("src/lib.rs", "mod sync;\nmod other;\nmod run;\n"),
+            ("src/sync/mod.rs", sync),
+            ("src/sync/mutex.rs", "pub fn take() {}\n"),
+            ("src/other/mod.rs", "pub mod sync;\n"),
+            ("src/other/sync.rs", "pub fn helper() {}\n"),
+            (
+                "src/run.rs",
+                "use crate::sync::*;\n\npub fn go() {\n    helper();\n}\n",
+            ),
+        ]);
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/run.rs", "go"),
+            Vec::<String>::new(),
+            "src/sync/mod.rs = {sync:?}\n{}",
+            graph.report()
+        );
+    }
+}
