@@ -382,38 +382,41 @@ impl Rows {
         let mut globs = Vec::new();
         for row in self.of(path) {
             out.extend(row.items.iter().cloned());
-            for (is_pub, _, segs, local) in row.use_entries() {
+            for (is_pub, block, segs, local) in row.use_entries() {
                 match local {
                     Some(local) if is_pub => {
                         out.insert(local.to_string());
                     }
-                    None if is_pub => globs.push(
+                    None if is_pub => globs.push((
+                        block.to_string(),
                         segs.iter()
                             .map(|seg| (*seg).to_string())
                             .collect::<Vec<_>>(),
-                    ),
+                    )),
                     _ => {}
                 }
             }
         }
-        for segs in globs {
-            for target in self.glob_targets(path, &segs, project_root) {
+        for (block, segs) in globs {
+            for target in self.glob_targets(path, &block, &segs, project_root) {
                 self.passed_on(&target.file, project_root, depth + 1, seen, out);
             }
         }
     }
 
-    /// The names a glob written in the file `path` over `segs` brings in:
-    /// what the modules it may name give it ([`Self::glob_view`]), all of
-    /// a module `path` is inside, the `pub` part of any other.
+    /// The names a glob written in the file `path` (in its inline module
+    /// `block`, or at its top level) over `segs` brings in: what the modules
+    /// it may name give it ([`Self::glob_view`]), all of a module `path` is
+    /// inside, the `pub` part of any other.
     fn glob_names(
         &mut self,
         path: &str,
+        block: &str,
         segs: &[String],
         project_root: &Path,
         out: &mut BTreeSet<String>,
     ) {
-        for target in self.glob_targets(path, segs, project_root) {
+        for target in self.glob_targets(path, block, segs, project_root) {
             let public_only = !target.holds(path);
             self.glob_view(
                 &target,
@@ -468,21 +471,29 @@ impl Rows {
             }
         }
         for segs in globs {
-            for next in self.glob_targets(&path, &segs, project_root) {
+            for next in self.glob_targets(&path, &target.block, &segs, project_root) {
                 let public_only = !next.holds(&path);
                 self.glob_view(&next, public_only, project_root, depth + 1, seen, out);
             }
         }
     }
 
-    /// The modules a `use` path `segs` written in `path` may name, so a glob
-    /// over it may bring names in from: the modules named like its last
-    /// segment, or like a name a `use` renames to that one (`a` for `m`
-    /// under `pub use crate::a as m;`, in turn), wherever they are, a
-    /// file's own or an inline module of a file, and the library of a
-    /// crate of that name. None for a path from the standard library, which
-    /// walks no module of the project.
-    fn glob_targets(&mut self, path: &str, segs: &[String], project_root: &Path) -> Vec<Target> {
+    /// The modules a `use` path `segs` written in `path` (in its inline
+    /// module `block`, or at its top level) may name, so a glob over it may
+    /// bring names in from: for a path of `self`s and `super`s alone, the
+    /// module that many levels up from the one it is written in; else the
+    /// modules named like its last segment, or like a name a `use` renames
+    /// to that one (`a` for `m` under `pub use crate::a as m;`, in turn),
+    /// wherever they are, a file's own or an inline module of a file, and
+    /// the library of a crate of that name. None for a path from the
+    /// standard library, which walks no module of the project.
+    fn glob_targets(
+        &mut self,
+        path: &str,
+        block: &str,
+        segs: &[String],
+        project_root: &Path,
+    ) -> Vec<Target> {
         if segs
             .first()
             .is_some_and(|root| STD_ROOTS.contains(&root.as_str()))
@@ -492,31 +503,25 @@ impl Rows {
         let Some(last) = segs.last() else {
             return Vec::new();
         };
-        match last.as_str() {
-            "self" => return vec![Target::file(path.to_string())],
-            "super" => {
-                let dir = module_dir(path);
-                let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
-                return [
-                    join(parent, "mod.rs"),
-                    format!("{parent}.rs"),
-                    join(parent, "lib.rs"),
-                    join(parent, "main.rs"),
-                ]
+        if segs.iter().all(|seg| seg == "self" || seg == "super") {
+            let mut at = vec![Target {
+                file: path.to_string(),
+                block: block.to_string(),
+            }];
+            for seg in segs {
+                if seg == "super" {
+                    at = at.iter().flat_map(|target| self.parent(target)).collect();
+                }
+            }
+            return at;
+        }
+        if last == "crate" {
+            let roots = self.graph(project_root).crate_roots_of(path);
+            return roots
                 .into_iter()
                 .filter(|file| self.files.binary_search(file).is_ok())
                 .map(Target::file)
                 .collect();
-            }
-            "crate" => {
-                let roots = self.graph(project_root).crate_roots_of(path);
-                return roots
-                    .into_iter()
-                    .filter(|file| self.files.binary_search(file).is_ok())
-                    .map(Target::file)
-                    .collect();
-            }
-            _ => {}
         }
         let mut targets: Vec<Target> = Vec::new();
         for name in self.module_names(last) {
@@ -539,6 +544,32 @@ impl Rows {
             }
         }
         targets
+    }
+
+    /// The module `target` is declared in: an inline module's enclosing
+    /// one in its file, a file's module the file of its directory's
+    /// module (`src/sync/mod.rs` or `src/sync.rs` for `src/sync/mutex.rs`,
+    /// the crate root for `src/sync.rs`).
+    fn parent(&self, target: &Target) -> Vec<Target> {
+        if !target.block.is_empty() {
+            let outer = target.block.rsplit_once('/').map_or("", |(outer, _)| outer);
+            return vec![Target {
+                file: target.file.clone(),
+                block: outer.to_string(),
+            }];
+        }
+        let dir = module_dir(&target.file);
+        let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+        [
+            join(parent, "mod.rs"),
+            format!("{parent}.rs"),
+            join(parent, "lib.rs"),
+            join(parent, "main.rs"),
+        ]
+        .into_iter()
+        .filter(|file| self.files.binary_search(file).is_ok())
+        .map(Target::file)
+        .collect()
     }
 
     /// The inline modules declared by `name`, in any file, before or after
@@ -625,14 +656,14 @@ fn seeds(
     // passes on; a glob, what it brings in.
     for entry in old.uses.symmetric_difference(&new.uses) {
         let mut parts = entry.splitn(4, '|');
-        let (Some(_), Some(_), Some(segs), Some(local)) =
+        let (Some(_), Some(block), Some(segs), Some(local)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
         let segs: Vec<String> = segs.split("::").map(str::to_string).collect();
         if local == "*" {
-            rows.glob_names(path, &segs, project_root, names);
+            rows.glob_names(path, block, &segs, project_root, names);
         } else {
             names.insert(local.to_string());
             if let Some(last) = segs.last() {
@@ -640,7 +671,7 @@ fn seeds(
             }
             // A `use` that binds a module (`pub use crate::a as m;`): a
             // path written through it ends in what the module passes on.
-            for target in rows.glob_targets(path, &segs, project_root) {
+            for target in rows.glob_targets(path, block, &segs, project_root) {
                 rows.passed_on(&target.file, project_root, 0, &mut BTreeSet::new(), names);
             }
         }
@@ -674,12 +705,12 @@ fn seeds(
     // went; a glob only the other row holds came or went.
     if old.balanced != new.balanced {
         let followed = if old.balanced { old } else { new };
-        for (_, _, segs, local) in followed.use_entries() {
+        for (_, block, segs, local) in followed.use_entries() {
             if local.is_some() {
                 continue;
             }
             let segs: Vec<String> = segs.into_iter().map(str::to_string).collect();
-            rows.glob_names(path, &segs, project_root, names);
+            rows.glob_names(path, block, &segs, project_root, names);
         }
     }
 }
