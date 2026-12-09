@@ -155,10 +155,11 @@ pub(crate) struct RustLayout {
     /// close)` brace offsets: what they declare belongs to a type, never to
     /// the module.
     impl_bodies: Vec<(usize, usize)>,
-    /// The project's (and outside crates') bindings by the name they bind.
-    named: HashMap<String, Vec<usize>>,
-    /// The standard library's bindings by the name they bind.
-    std_named: HashMap<String, Vec<usize>>,
+    /// The project's (and outside crates') bindings, as indexes into
+    /// `uses` ordered by the name they bind, then by index.
+    named: Vec<usize>,
+    /// The standard library's bindings, ordered the same way.
+    std_named: Vec<usize>,
     /// The project's globs.
     globs: Vec<usize>,
 }
@@ -467,6 +468,8 @@ impl RustLayout {
                 if segs.first().is_none_or(|first| first.starts_with('$')) {
                     continue;
                 }
+                let mut segs = segs;
+                segs.shrink_to_fit();
                 layout.uses.push(UsePath {
                     segs,
                     local,
@@ -476,17 +479,18 @@ impl RustLayout {
                 });
             }
         }
+        layout.uses.shrink_to_fit();
         for (index, path) in layout.uses.iter().enumerate() {
             match (&path.local, path.is_std()) {
-                (Some(local), true) => layout
-                    .std_named
-                    .entry(local.clone())
-                    .or_default()
-                    .push(index),
-                (Some(local), false) => layout.named.entry(local.clone()).or_default().push(index),
+                (Some(_), true) => layout.std_named.push(index),
+                (Some(_), false) => layout.named.push(index),
                 (None, true) => {}
                 (None, false) => layout.globs.push(index),
             }
+        }
+        let uses = &layout.uses;
+        for list in [&mut layout.named, &mut layout.std_named] {
+            list.sort_by(|a, b| uses[*a].local.cmp(&uses[*b].local).then(a.cmp(b)));
         }
         // `#[path = "…"] mod imp;`, `#[cfg_attr(docsrs, path = "…")] pub mod de;`
         let mut path_mod_at = HashSet::new();
@@ -507,24 +511,32 @@ impl RustLayout {
                 layout.mods.insert(name.as_str().to_string());
             }
         }
+        // Kept for the whole pass, once per file: no room past what it holds.
+        layout.named.shrink_to_fit();
+        layout.std_named.shrink_to_fit();
+        layout.globs.shrink_to_fit();
+        layout.blocks.shrink_to_fit();
+        layout.impl_bodies.shrink_to_fit();
         layout
     }
 
     /// The bindings of `name` the project's (or an outside crate's) `use`s
     /// make.
     pub(crate) fn named(&self, name: &str) -> impl Iterator<Item = &UsePath> {
-        self.named
-            .get(name)
-            .into_iter()
-            .flatten()
-            .map(|index| &self.uses[*index])
+        self.bound(&self.named, name)
     }
 
     fn std_named(&self, name: &str) -> impl Iterator<Item = &UsePath> {
-        self.std_named
-            .get(name)
-            .into_iter()
-            .flatten()
+        self.bound(&self.std_named, name)
+    }
+
+    /// The bindings of `name` among `sorted`, in source order.
+    fn bound<'l>(&'l self, sorted: &'l [usize], name: &str) -> impl Iterator<Item = &'l UsePath> {
+        let local = |index: &usize| self.uses[*index].local.as_deref().unwrap_or_default();
+        let start = sorted.partition_point(|index| local(index) < name);
+        sorted[start..]
+            .iter()
+            .take_while(move |index| local(index) == name)
             .map(|index| &self.uses[*index])
     }
 
@@ -1110,8 +1122,8 @@ type Ids = Arc<Vec<String>>;
 
 type ScopedKey = (String, i64, i64, String, String);
 
-/// A file's nodes by name.
-type NamesInFile = Arc<HashMap<String, Vec<Arc<Node>>>>;
+/// A file's nodes, ordered by name (stably: file order within a name).
+type NamesInFile = Arc<Vec<Arc<Node>>>;
 
 /// A `use`'s items where a reference is: file, name, block, `use` offset.
 type VisibleKey = (String, String, i64, usize);
@@ -1124,7 +1136,7 @@ pub struct RustTables {
     use_items: Mutex<HashMap<(String, String), Option<Ids>>>,
     visible_items: Mutex<HashMap<VisibleKey, Option<Ids>>>,
     glob_items: Mutex<HashMap<(String, String), Option<Ids>>>,
-    path_targets: Mutex<HashMap<String, Option<String>>>,
+    path_targets: Mutex<HashMap<String, Option<Arc<Node>>>>,
     scoped: Mutex<HashSet<ScopedKey>>,
 }
 
@@ -1195,17 +1207,21 @@ impl Modules<'_> {
             match hit {
                 Some(index) => index,
                 None => {
-                    let mut index: HashMap<String, Vec<Arc<Node>>> = HashMap::new();
-                    for node in self.context.get_nodes_in_file_shared(file) {
-                        index.entry(node.name.clone()).or_default().push(node);
-                    }
+                    let mut index = self.context.get_nodes_in_file_shared(file);
+                    index.sort_by(|a, b| a.name.cmp(&b.name));
+                    index.shrink_to_fit();
                     let index = Arc::new(index);
                     lock(&self.tables.names_in_file).insert(file.to_string(), Arc::clone(&index));
                     index
                 }
             }
         };
-        index.get(name).cloned().unwrap_or_default()
+        let start = index.partition_point(|node| node.name.as_str() < name);
+        index[start..]
+            .iter()
+            .take_while(|node| node.name == name)
+            .cloned()
+            .collect()
     }
 
     fn crate_of(&self, file: &str) -> Option<(&str, &RustCrate)> {
@@ -2141,9 +2157,7 @@ pub(crate) fn path_target(
         segs.join("::")
     );
     if let Some(hit) = lock(&modules.tables.path_targets).get(&key) {
-        return hit
-            .as_ref()
-            .and_then(|id| context.get_node_by_id_shared(id));
+        return hit.clone();
     }
     let items = match &head_use {
         Some(used) => {
@@ -2181,7 +2195,7 @@ pub(crate) fn path_target(
             is_path_item_kind(node.kind) || (variants && node.kind == NodeKind::EnumMember)
         })
     });
-    lock(&modules.tables.path_targets).insert(key, target.as_ref().map(|node| node.id.clone()));
+    lock(&modules.tables.path_targets).insert(key, target.clone());
     target
 }
 
@@ -2720,6 +2734,29 @@ fn reuse() {}
         assert_eq!(graph.crates["bin"].bins, ["bin/crates/core/main.rs"]);
         assert_eq!(graph.crate_dir_of("app/tests/x.rs"), Some("app"));
         assert_eq!(graph.crate_dir_of("appx/src/x.rs"), None);
+    }
+
+    /// A name's bindings come back in source order, a rename's under the
+    /// name it binds, the standard library's apart.
+    #[test]
+    fn a_layout_gives_a_names_bindings_in_source_order() {
+        let layout = RustLayout::read(
+            "use crate::d::{x, w as x};\nuse crate::a::x;\nuse crate::c::x as z;\n\
+             use std::io::x as q;\nuse crate::b::y;\nfn f() { use crate::e::x; }\n",
+        );
+        let paths = |found: Vec<&UsePath>| -> Vec<String> {
+            found.iter().map(|path| path.segs.join("::")).collect()
+        };
+        assert_eq!(
+            paths(layout.named("x").collect()),
+            ["crate::d::x", "crate::d::w", "crate::a::x", "crate::e::x"]
+        );
+        assert_eq!(paths(layout.named("z").collect()), ["crate::c::x"]);
+        assert_eq!(paths(layout.named("y").collect()), ["crate::b::y"]);
+        assert!(layout.named("q").next().is_none());
+        assert_eq!(paths(layout.std_named("q").collect()), ["std::io::x"]);
+        assert!(layout.named("w").next().is_none());
+        assert!(layout.named("").next().is_none());
     }
 
     /// An offset read from the source's line index is the one the blanked
