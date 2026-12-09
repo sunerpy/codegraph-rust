@@ -1925,7 +1925,7 @@ impl CodeGraphEngine {
     ///
     /// At most [`MAX_SYNTH_LINKS`] lines, so the order decides what is left
     /// out. Links into a low-value file ([`is_low_value_file`]: tests,
-    /// specs, icons, translations) through an end the query did not name go
+    /// examples, icons, translations) through an end the query did not name go
     /// last: they are the files explore's hard filter drops. Before that,
     /// links go by how pointedly the query named their ends: a symbol a
     /// token picks out (at most three definitions) or a named non-callable
@@ -6915,33 +6915,26 @@ fn explore_file_header(
     )
 }
 
-/// Test/spec/icon/i18n detector for explore's ranking (the hard filter and
-/// the rank penalty, on every budget tier) and the order of its
-/// dynamic-dispatch links: upstream `isLowValue` as
-/// `b635dd46` wrote it (`tools.ts:4782-4797`), on the lowercased path.
+/// Test/example/icon/i18n detector for explore's ranking (the hard filter
+/// and the rank penalty, on every budget tier) and the order of its
+/// dynamic-dispatch links: upstream `isLowValue` since #2557. Tests are the
+/// engine's own wide reading ([`codegraph_graph::query::scoring::is_test_file`],
+/// the one explore's gather already damps them by): every ecosystem's test
+/// names and folders, and the examples, samples, fixtures and benchmarks of
+/// a project's layout. A singular `__test__/` directory, and `icon`, `icons`
+/// and `i18n` as whole words, are low value too, on the lowercased path.
 /// JavaScript's `\b` is an ASCII word boundary, so `lexicon.ts` is no icon
-/// file. Not [`is_test_file`], which the blast radius and the indirect-test
-/// note keep: that one also reads `e2e/` and `_unittest.` as tests. Upstream
-/// later moved explore onto its engine-wide test predicate (#2557); that is
-/// not ported yet.
+/// file.
 pub(crate) fn is_low_value_file(path: &str) -> bool {
-    LOW_VALUE_FILE.is_match(&path.to_lowercase())
+    codegraph_graph::query::scoring::is_test_file(path)
+        || LOW_VALUE_FILE.is_match(&path.to_lowercase())
 }
 
-/// [`is_low_value_file`]'s patterns, in upstream's order.
+/// [`is_low_value_file`]'s patterns beside the test predicate, in upstream's
+/// order.
 static LOW_VALUE_FILE: LazyLock<regex::RegexSet> = LazyLock::new(|| {
     regex::RegexSet::new([
-        r"(?:^|/)(tests?|__tests?__|specs?)/",
-        r"_test\.go$",
-        r"(?:^|/)test_[^/]+\.py$",
-        r"_test\.py$",
-        r"_spec\.rb$",
-        r"_test\.rb$",
-        r"\.(test|spec)\.[jt]sx?$",
-        r"(test|spec|tests)\.(java|kt|scala)$",
-        r"(tests?|spec)\.cs$",
-        r"tests?\.swift$",
-        r"_test\.dart$",
+        r"(?:^|/)__test__/",
         r"(?-u:\b)icons?(?-u:\b)",
         r"(?-u:\b)i18n(?-u:\b)",
     ])
