@@ -3286,12 +3286,8 @@ fn a_project_file_that_leads_to_a_fifo_is_left_unread_and_unchanged() {
         );
         assert!(output.status.success(), "{args:?}: {out}");
         let mut failures = Vec::new();
-        let mut files = vec![&agents_md, &config_toml];
-        // Uninstall deletes the skill's link itself, which is CodeGraph's.
-        if args[0] == "install" {
-            files.push(&skill);
-        }
-        for file in files {
+        // Uninstall leaves the skill's link too, as it would not read it.
+        for file in [&agents_md, &config_toml, &skill] {
             left_unread(
                 &out,
                 "Codex CLI",
@@ -3303,9 +3299,7 @@ fn a_project_file_that_leads_to_a_fifo_is_left_unread_and_unchanged() {
         assert!(failures.is_empty(), "{args:?}: {failures:#?}\n{out}");
         assert_eq!(link_text(&agents_md), Some(agents_text.clone()), "{out}");
         assert_eq!(link_text(&config_toml), Some(config_text.clone()), "{out}");
-        if args[0] == "install" {
-            assert_eq!(link_text(&skill), Some(skill_text.clone()), "{out}");
-        }
+        assert_eq!(link_text(&skill), Some(skill_text.clone()), "{out}");
         assert!(
             fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
             "{args:?}: {out}"
@@ -3581,6 +3575,339 @@ fn skill_status_leaves_a_project_skill_file_that_links_to_dev_zero_unread() {
     );
     assert!(!out.contains("not installed"), "{out}");
     assert_eq!(link_text(&skill), Some(text), "{out}");
+}
+
+// ===================== A local deletion leaves what a local read would =======
+//
+// `uninstall --local` and `skill uninstall --local` deleted the skill's
+// `SKILL.md` and its marker, and a local install or uninstall Kiro's old
+// steering file, when the file was a link out of the project or into its git
+// metadata, or a FIFO or a socket: only the folder that held a link was
+// checked, and a file of another type was deleted as it was. A local command
+// deletes a project's file only where it would read it; any other is left in
+// place, reported `Skipped (left unchanged)` with the note a read gives for
+// it, and the command exits 0. A regular file in the project is still
+// deleted, and so is a link to one, itself.
+
+/// A project's files that are CodeGraph's own, which a local command deletes
+/// without reading them, the agent that reports them, and the commands that
+/// delete them: the skill's two files, which uninstall and `skill uninstall`
+/// delete, and Kiro's old steering file, which install and uninstall clean up.
+type LocalDeletion = (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static [&'static str]],
+);
+
+const LOCAL_DELETIONS: &[LocalDeletion] = &[
+    (
+        "Codex CLI",
+        &[
+            ".agents/skills/codegraph/SKILL.md",
+            ".agents/skills/codegraph/.codegraph-skill.json",
+        ],
+        &[
+            &["uninstall", "--target=codex", "--local"],
+            &["skill", "uninstall", "--target=codex", "--local"],
+        ],
+    ),
+    (
+        "Kiro",
+        &[".kiro/steering/codegraph.md"],
+        &[
+            &["install", "--target=kiro", "--local", "--yes"],
+            &["uninstall", "--target=kiro", "--local"],
+        ],
+    ),
+];
+
+/// The text of a link at `file`, a path in the project written with `/`, that
+/// leads to `name`, a path from the project's root folder.
+fn from_project_root(file: &str, name: &str) -> PathBuf {
+    let depth = file.split('/').count() - 1;
+    let mut text: PathBuf = std::iter::repeat_n("..", depth).collect();
+    text.push(native(name));
+    text
+}
+
+/// What is wrong with how `out`, the output of a local command by `args`,
+/// reports `file`, which the command left in place: `name`'s
+/// `Skipped (left unchanged)` line for it and `name`'s note that names it and
+/// says each of `why`; and the summary, which names the agent with the file
+/// uninstall left, or keeps Kiro on install's `Done!` line.
+fn left_in_place(args: &[&str], out: &str, name: &str, file: &Path, why: &[&str]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let shown = file.display();
+    if !out.contains(&format!("{name}: Skipped (left unchanged) {shown}\n")) {
+        wrong.push(format!("no Skipped line for {shown}"));
+    }
+    let note = out
+        .lines()
+        .find(|line| line.starts_with(&format!("{name}: {shown} ")));
+    if !note.is_some_and(|note| why.iter().all(|part| note.contains(part))) {
+        wrong.push(format!("{shown}: note {note:?}, not one with {why:?}"));
+    }
+    let summary = if args[0] == "install" {
+        "\nDone! Restart your agent to use CodeGraph: Kiro\n"
+    } else {
+        " may still be in "
+    };
+    if !out.contains(summary) || out.contains("nothing to remove") {
+        wrong.push(format!("no summary line with {summary:?}"));
+    }
+    wrong
+}
+
+#[test]
+fn a_local_deletion_leaves_a_project_file_that_links_out_of_the_project_or_into_git_metadata() {
+    if !file_links_work(
+        "a_local_deletion_leaves_a_project_file_that_links_out_of_the_project_or_into_git_metadata",
+    ) {
+        return;
+    }
+    let mut failures = Vec::new();
+    for &(name, files, commands) in LOCAL_DELETIONS {
+        for &args in commands {
+            // Each file is a link to a file outside the project, by its
+            // absolute path, or to one in the project's `.git` folder, by a
+            // relative one; and what the note says about it.
+            for (into_git, why) in [
+                (false, ", outside the project "),
+                (true, ", which is git metadata in the project "),
+            ] {
+                let leads = if into_git { "into .git" } else { "out" };
+                let context = format!("{args:?}, links {leads}");
+                let fx = Fixture::new("local-delete-link");
+                let mut made = Vec::new();
+                for (index, file) in files.iter().enumerate() {
+                    let other = format!("file-{index}");
+                    let (target, text) = if into_git {
+                        let text = from_project_root(file, &format!(".git/{other}"));
+                        (fx.project.join(".git").join(&other), text)
+                    } else {
+                        let target = fx.root.join("outside").join(&other);
+                        (target.clone(), target)
+                    };
+                    write_bytes(&target, format!("not CodeGraph's, {index}\n").as_bytes());
+                    let link = fx.project.join(native(file));
+                    let text = fx.link(&link, &text);
+                    made.push((fx.cwd().join(native(file)), link, text, target));
+                }
+
+                let output = fx.output(args);
+                let out = all_output(&output);
+                if !output.status.success() {
+                    failures.push(format!("{context}: exit {:?}: {out}", output.status.code()));
+                }
+                for (index, (shown, link, text, target)) in made.iter().enumerate() {
+                    for wrong in
+                        left_in_place(args, &out, name, shown, &["leads through a link to ", why])
+                    {
+                        failures.push(format!("{context}: {wrong}: {out}"));
+                    }
+                    if link_text(link).as_ref() != Some(text) {
+                        failures.push(format!(
+                            "{context}: {} is no longer the link: {out}",
+                            link.display()
+                        ));
+                    }
+                    if fs::read_to_string(target).ok()
+                        != Some(format!("not CodeGraph's, {index}\n"))
+                    {
+                        failures.push(format!("{context}: {} changed: {out}", target.display()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_local_deletion_leaves_a_project_file_that_is_or_leads_to_a_fifo_a_socket_or_a_device() {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    /// What is at each file. A device can't be made without root, so
+    /// `/dev/null`, outside the project, stands for one, through a link.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Entry {
+        Fifo,
+        Socket,
+        LinkToFifo,
+        LinkToSocket,
+        LinkToDevice,
+    }
+    // A socket's path is limited in length, so a socket is made in a short
+    // folder and then moved into place, which keeps it a socket.
+    let short = RemovedOnDrop(std::env::temp_dir().join(format!(
+        "cg-s-{}-{}",
+        std::process::id(),
+        now_nanos()
+    )));
+    fs::create_dir_all(&short.0).unwrap();
+    let make_socket = |at: &Path| {
+        let bound = short.0.join("s");
+        drop(std::os::unix::net::UnixListener::bind(&bound).unwrap());
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::rename(&bound, at).unwrap();
+    };
+    let is_fifo =
+        |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_fifo());
+    let is_socket =
+        |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket());
+
+    let mut failures = Vec::new();
+    for &(name, files, commands) in LOCAL_DELETIONS {
+        for &args in commands {
+            for entry in [
+                Entry::Fifo,
+                Entry::Socket,
+                Entry::LinkToFifo,
+                Entry::LinkToSocket,
+                Entry::LinkToDevice,
+            ] {
+                let context = format!("{args:?}, {entry:?}");
+                let fx = Fixture::new("local-delete-special");
+                // The FIFO and the socket in the project that links lead to.
+                let fifo = fx.project.join("pipe");
+                make_fifo(&fifo);
+                let socket = fx.project.join("sock");
+                make_socket(&socket);
+                let mut made = Vec::new();
+                for file in files {
+                    let path = fx.project.join(native(file));
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    let text = match entry {
+                        Entry::Fifo => {
+                            make_fifo(&path);
+                            None
+                        }
+                        Entry::Socket => {
+                            make_socket(&path);
+                            None
+                        }
+                        Entry::LinkToFifo => Some(fx.link(&path, &from_project_root(file, "pipe"))),
+                        Entry::LinkToSocket => {
+                            Some(fx.link(&path, &from_project_root(file, "sock")))
+                        }
+                        Entry::LinkToDevice => Some(fx.link(&path, Path::new("/dev/null"))),
+                    };
+                    made.push((fx.cwd().join(native(file)), path, text));
+                }
+                let why: &[&str] = match entry {
+                    Entry::Fifo | Entry::Socket => {
+                        &["is not a regular file, so CodeGraph left it unchanged"]
+                    }
+                    Entry::LinkToFifo | Entry::LinkToSocket => {
+                        &["leads through a link to ", ", which is not a regular file"]
+                    }
+                    Entry::LinkToDevice => {
+                        &["leads through a link to /dev/null, outside the project "]
+                    }
+                };
+
+                let (output, killed) = fx.output_within(args);
+                let out = all_output(&output);
+                if killed {
+                    failures.push(format!(
+                        "{context}: still running after {READ_LIMIT:?}: {out}"
+                    ));
+                    continue;
+                }
+                if !output.status.success() {
+                    failures.push(format!("{context}: exit {:?}: {out}", output.status.code()));
+                }
+                for (shown, path, text) in &made {
+                    for wrong in left_in_place(args, &out, name, shown, why) {
+                        failures.push(format!("{context}: {wrong}: {out}"));
+                    }
+                    let kept = match entry {
+                        Entry::Fifo => is_fifo(path),
+                        Entry::Socket => is_socket(path),
+                        _ => link_text(path).as_ref() == text.as_ref(),
+                    };
+                    if !kept {
+                        failures.push(format!(
+                            "{context}: {} is not as it was: {out}",
+                            path.display()
+                        ));
+                    }
+                }
+                if !is_fifo(&fifo) || !is_socket(&socket) {
+                    failures.push(format!("{context}: the FIFO or the socket changed: {out}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn a_local_deletion_still_deletes_a_project_file_and_a_link_to_a_file_in_the_project_itself() {
+    let links = file_links_work(
+        "a_local_deletion_still_deletes_a_project_file_and_a_link_to_a_file_in_the_project_itself",
+    );
+    let mut failures = Vec::new();
+    for &(name, files, commands) in LOCAL_DELETIONS {
+        for &args in commands {
+            // Each file is a regular file, or a link to one in the project.
+            for linked in [false, true] {
+                if linked && !links {
+                    continue;
+                }
+                let context = format!("{args:?}, linked {linked}");
+                let fx = Fixture::new("local-delete-inside");
+                let mut made = Vec::new();
+                for (index, file) in files.iter().enumerate() {
+                    let path = fx.project.join(native(file));
+                    let content = format!("CodeGraph's, {index}\n");
+                    let target = if linked {
+                        let other = format!("docs/file-{index}");
+                        let target = fx.project.join(native(&other));
+                        write_bytes(&target, content.as_bytes());
+                        fx.link(&path, &from_project_root(file, &other));
+                        Some(target)
+                    } else {
+                        write_bytes(&path, content.as_bytes());
+                        None
+                    };
+                    made.push((fx.cwd().join(native(file)), path, target, content));
+                }
+
+                let output = fx.output(args);
+                let out = all_output(&output);
+                if !output.status.success() {
+                    failures.push(format!("{context}: exit {:?}: {out}", output.status.code()));
+                }
+                let verb = if args[0] == "install" {
+                    "Removed"
+                } else {
+                    "removed"
+                };
+                for (shown, path, target, content) in &made {
+                    if !out.contains(&format!("{name}: {verb} {}\n", shown.display())) {
+                        failures.push(format!(
+                            "{context}: no {verb:?} line for {}: {out}",
+                            shown.display()
+                        ));
+                    }
+                    if fs::symlink_metadata(path).is_ok() {
+                        failures.push(format!(
+                            "{context}: {} is still there: {out}",
+                            path.display()
+                        ));
+                    }
+                    if let Some(target) = target
+                        && fs::read_to_string(target).ok().as_ref() != Some(content)
+                    {
+                        failures.push(format!("{context}: {} changed: {out}", target.display()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
 // ===================== A write whose file is a folder makes nothing ==========

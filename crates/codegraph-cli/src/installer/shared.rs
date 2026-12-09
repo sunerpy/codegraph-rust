@@ -4833,7 +4833,8 @@ name = "important-user-tool"
         );
 
         // A link to a file in the project is written through, the link is
-        // kept, and a link itself may be deleted whatever it leads to.
+        // kept, and such a link may be deleted itself, which leaves its file.
+        // A link out of the project is not deleted, as it is not read.
         atomic_write_file(&project.join("CLAUDE.md"), "inside\n").unwrap();
         assert_eq!(
             fs::read_to_string(project.join("docs/CLAUDE.md")).unwrap(),
@@ -4841,9 +4842,23 @@ name = "important-user-tool"
         );
         assert!(is_link(&project.join("CLAUDE.md")));
         atomic_write_file(&project.join(".codex/config.toml"), "[x]\n").unwrap();
-        delete_file(&project.join("stale.md")).unwrap();
-        assert!(!is_link(&project.join("stale.md")));
+        let note = refused(delete_file(&project.join("stale.md")));
+        assert!(
+            note.contains(&format!(
+                "{} leads through a link to {}, outside the project",
+                project.join("stale.md").display(),
+                outside.join("notes.md").display()
+            )),
+            "{note}"
+        );
+        assert!(is_link(&project.join("stale.md")));
         assert!(outside.join("notes.md").exists());
+        delete_file(&project.join("CLAUDE.md")).unwrap();
+        assert!(!is_link(&project.join("CLAUDE.md")));
+        assert_eq!(
+            fs::read_to_string(project.join("docs/CLAUDE.md")).unwrap(),
+            "inside\n"
+        );
     }
 
     #[cfg(unix)]
@@ -5365,7 +5380,14 @@ name = "important-user-tool"
                 &path,
                 &format!("{shown}: remove_three_level_key_jsonc"),
             );
+            // Nor is it deleted, the socket or the link to it.
+            left_unread(
+                delete_file(&path).map(|()| FileAction::Removed),
+                &path,
+                &format!("{shown}: delete_file"),
+            );
         }
+        assert!(is_link(&project.join("settings.json")));
         // A folder is left to the read, which fails at once.
         fs::create_dir_all(project.join("docs")).unwrap();
         symlink("docs", &project.join("AGENTS.md"));
