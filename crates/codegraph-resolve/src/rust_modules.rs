@@ -2412,6 +2412,46 @@ pub(crate) fn match_use_bound_name(
     )))
 }
 
+/// A `let` that holds a value: its name and what follows its `=`.
+fn let_held_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[^A-Za-z0-9_$])let[ \t\r\n]+(?:mut[ \t\r\n]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t\r\n]*=([^;{}=][^;{}]*)",
+        )
+        .expect("Rust let pattern")
+    })
+}
+
+/// Each `(leaf, local)` a `let` in `source` binds to a module path, as
+/// [`match_use_bound_name`] reads a local that holds a function by its path
+/// (`let f = crate::a::take;` gives `(take, f)`): a path of two segments or
+/// more whose next-to-last segment names no type. A superset of the locals
+/// the resolver reads, which a sync touches by the leaf's name.
+fn let_held_paths(source: &str) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    if !source.contains("let") || !source.contains("::") {
+        return out;
+    }
+    let code = blank_rust_code(source);
+    for captures in let_held_pattern().captures_iter(&code) {
+        let (Some(local), Some(init)) = (captures.get(1), captures.get(2)) else {
+            continue;
+        };
+        let held = strip_held_turbofish(init.as_str().trim());
+        let held = held.trim_start_matches("::");
+        let segs: Vec<&str> = held.split("::").collect();
+        if segs.len() < 2
+            || !is_path_text(held)
+            || segs[segs.len() - 2].starts_with(|c: char| c.is_ascii_uppercase())
+        {
+            continue;
+        }
+        out.insert((segs[segs.len() - 1].to_string(), local.as_str().to_string()));
+    }
+    out
+}
+
 /// A `let`'s held path without a trailing turbofish or whitespace:
 /// `take::<u8>` holds `take`.
 fn strip_held_turbofish(init: &str) -> String {
@@ -2515,7 +2555,8 @@ pub fn module_row_key(path: &str) -> String {
 
 /// What other files' resolution reads of one Rust file's text, which a sync
 /// compares before and after a change (`codegraph_watch::rust_modules`):
-/// its module-level `use`s, the names its `use`s rename, its `mod`
+/// its module-level `use`s, the names its `use`s rename, the locals its
+/// `let`s bind to module paths, its `mod`
 /// declarations (with or without a `#[path]`), its inline modules, the items
 /// it declares at module level, and whether a walk can follow it (its braces
 /// close and every `use` reads).
@@ -2526,6 +2567,11 @@ pub struct ModuleRow {
     pub uses: BTreeSet<String>,
     /// Each `(leaf, local)` a `use` anywhere in the file renames.
     pub renames: BTreeSet<(String, String)>,
+    /// Each `(leaf, local)` a `let` binds to a module path
+    /// (`let f = crate::a::take;`): a call through `local` links the item
+    /// the path's last segment names.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub held: BTreeSet<(String, String)>,
     /// `mod name;` with no `#[path]` of its own.
     pub mods: BTreeSet<String>,
     /// Modules declared with a `#[path]` of their own.
@@ -2581,6 +2627,7 @@ impl ModuleRow {
         for block in &layout.blocks {
             row.blocks.insert(block_path(Some(block.open)));
         }
+        row.held = let_held_paths(text);
         for node in nodes {
             if node.language == Language::Rust
                 && node.qualified_name == node.name
@@ -2863,6 +2910,23 @@ fn reuse() {}
         let past = i64::try_from(starts.len()).unwrap() + 1;
         assert_eq!(line_offset(Some(&lines), past, 3), 3);
         assert_eq!(line_offset(None, 4, 5), 5);
+    }
+
+    #[test]
+    fn a_row_records_the_locals_that_hold_a_module_path() {
+        let row = ModuleRow::of(
+            "fn f() {\n    let a = crate::m::take;\n    let mut b = super::n::put::<u8>;\n    \
+             let c: fn() = crate::m::take;\n    let d = Widget::new;\n    let e = take;\n    \
+             // let g = crate::m::gone;\n    let h = crate::m::call();\n}\n",
+            &[],
+        );
+        let held: Vec<(&str, &str)> = row
+            .held
+            .iter()
+            .map(|(leaf, local)| (leaf.as_str(), local.as_str()))
+            .collect();
+        assert_eq!(held, [("put", "b"), ("take", "a")]);
+        assert!(ModuleRow::of("fn f() {}\n", &[]).held.is_empty());
     }
 
     #[test]

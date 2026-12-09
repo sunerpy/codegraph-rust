@@ -35,9 +35,10 @@
 //!   no longer can (`crate::a::b::take` and `src/a.rs`): what each Rust
 //!   file below its module's directory passes on.
 //!
-//! A name a `use` renames (`use crate::util::take as consume`) waits on its
-//! path's item: when that item's name is touched, by this lane or by a node
-//! that came or went, so is the rename's. The unresolved module-path
+//! A name a `use` renames (`use crate::util::take as consume`), or a local
+//! that holds an item by its path (`let f = crate::util::take;`), waits on
+//! its path's item: when that item's name is touched, by this lane or by a
+//! node that came or went, so is the rename's or the local's. The unresolved module-path
 //! references (`crate::util::take`) whose tail is a touched name re-resolve
 //! at their sites, uncapped by the name lane's per-tail ceiling. The rows
 //! are written last, with the other rows; an index without the marker at
@@ -805,7 +806,8 @@ pub(crate) fn rust_module_refresh(
             }
         }
     }
-    // A rename waits on its path's item: touched with it.
+    // A rename waits on its path's item: touched with it. So does a local
+    // that holds the item by its path (`let f = crate::a::take; f()`).
     if !names.is_empty() || !moved_items.is_empty() || !touched.is_empty() {
         let rows = match rows {
             Some(rows) => rows,
@@ -814,7 +816,7 @@ pub(crate) fn rust_module_refresh(
         let mut renamed = BTreeSet::new();
         for path in &rows.files {
             for row in rows.of(path) {
-                for (leaf, local) in &row.renames {
+                for (leaf, local) in row.renames.iter().chain(&row.held) {
                     if names.contains(leaf) || moved_items.contains(leaf) || touched.contains(leaf)
                     {
                         renamed.insert(local.clone());
