@@ -350,9 +350,10 @@ pub fn write_skill_to_dir(skill_parent_dir: &Path, force: bool) -> WriteResult {
 /// directory. Reports `FileAction::Removed` for each file actually removed, or
 /// a single `FileAction::NotFound` entry when nothing was installed. A file
 /// left in place is reported like any other ([`reported`]): `Skipped`, with
-/// its note, when a local uninstall leaves it because it is outside the
-/// project, and `Failed`, with the note that says why, when it can't be
-/// deleted.
+/// its note, when a local uninstall would not read it, so leaves it
+/// ([`delete_file`]), because it leads out of the project or into git
+/// metadata or is not a regular file; `Failed`, with the note that says why,
+/// when it can't be deleted.
 pub fn uninstall_from_dir(skill_parent_dir: &Path) -> WriteResult {
     let dir = skill_dir(skill_parent_dir);
     let skill_path = skill_file(skill_parent_dir);

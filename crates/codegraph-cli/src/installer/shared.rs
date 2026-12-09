@@ -1026,23 +1026,21 @@ pub fn remove_file_unless_linked(path: &Path, emptied: &str) -> io::Result<()> {
 }
 
 /// Delete `path`, `Ok` when nothing is there. A link is deleted itself,
-/// never what it leads to. During a local install a file whose real location
-/// is outside the project is not deleted ([`ProjectWrites`]).
+/// never what it leads to. During a local install a file is deleted only
+/// where it would be read ([`check_readable`]): a link that leads out of the
+/// project or into git metadata, whether or not what it leads to is there,
+/// and a file that is or leads to a FIFO, a socket or a device, is left in
+/// place with the note a read gives for it ([`ProjectWrites`]).
 pub fn delete_file(path: &Path) -> io::Result<()> {
-    let entry = match fs::symlink_metadata(path) {
-        Ok(entry) => entry,
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
-    };
-    // A link is an entry in its folder; anything else is the file itself.
-    let changed = if entry.file_type().is_symlink() {
-        path.parent()
-    } else {
-        Some(path)
-    };
-    if let Some(changed) = changed {
-        check_within_project(changed, None)?;
     }
+    // Where a link leads decides, as for a read, and for one that leads
+    // nowhere yet, where it would lead.
+    check_within_project(path, None)?;
+    check_readable(path)?;
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(io::Error::new(
             error.kind(),
