@@ -10,7 +10,6 @@
 //! declarations around it.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 /// What binds a local.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +47,32 @@ pub(crate) struct RustFn {
     pub(crate) body: usize,
 }
 
-/// A Rust file read for its bindings.
+/// A Rust file read for its bindings. What it keeps is what the lookups
+/// read; the blanked text and the pairing of every bracket are dropped once
+/// the bindings are read ([`ScopeText`]).
 #[derive(Debug)]
 pub(crate) struct RustScopes {
+    /// The length of the file's text.
+    len: usize,
+    fns: Vec<RustFn>,
+    /// Each `{` that closes, with the `}` closing it, by offset. Offsets
+    /// are kept as `u32`: an indexed file is at most 16 MiB, and a longer
+    /// text is read for nothing.
+    brace_close: Vec<(u32, u32)>,
+    /// Offsets of every `{` and `}`, with the innermost block open after
+    /// each ([`NO_BLOCK`] for none).
+    events: Vec<u32>,
+    open_after: Vec<u32>,
+    bindings: HashMap<String, Vec<RustBinding>>,
+}
+
+/// No block is open after a brace.
+const NO_BLOCK: u32 = u32::MAX;
+
+/// The text a Rust file's bindings are read from: blanked, with its
+/// brackets paired. Held only while [`RustScopes::read`] reads them.
+#[derive(Debug)]
+struct ScopeText {
     code: String,
     fns: Vec<RustFn>,
     /// Each `(`, `[` and `{` → the bracket closing it.
@@ -59,7 +81,6 @@ pub(crate) struct RustScopes {
     /// each (`None` for none).
     events: Vec<usize>,
     open_after: Vec<Option<usize>>,
-    bindings: OnceLock<HashMap<String, Vec<RustBinding>>>,
 }
 
 fn is_ident_byte(byte: u8) -> bool {
@@ -135,9 +156,91 @@ fn pair_brackets(code: &[u8]) -> HashMap<usize, usize> {
 }
 
 impl RustScopes {
-    /// Read `source` for its functions and brackets; the bindings
-    /// themselves are read on the first lookup.
+    /// Read `source` for its functions, blocks and bindings.
     pub(crate) fn read(source: &str) -> Self {
+        if u32::try_from(source.len()).is_err() {
+            return Self {
+                len: source.len(),
+                fns: Vec::new(),
+                brace_close: Vec::new(),
+                events: Vec::new(),
+                open_after: Vec::new(),
+                bindings: HashMap::new(),
+            };
+        }
+        let text = ScopeText::read(source);
+        let mut bindings = text.read_bindings();
+        for list in bindings.values_mut() {
+            list.shrink_to_fit();
+        }
+        bindings.shrink_to_fit();
+        let bytes = text.code.as_bytes();
+        // Every offset is below the text's length, which fits a `u32`.
+        let offset = |at: usize| at as u32;
+        let mut brace_close: Vec<(u32, u32)> = text
+            .close
+            .iter()
+            .filter(|(open, _)| bytes[**open] == b'{')
+            .map(|(open, close)| (offset(*open), offset(*close)))
+            .collect();
+        brace_close.sort_unstable();
+        let events = text.events.iter().map(|at| offset(*at)).collect();
+        let open_after = text
+            .open_after
+            .iter()
+            .map(|open| open.map_or(NO_BLOCK, offset))
+            .collect();
+        let mut fns = text.fns;
+        fns.shrink_to_fit();
+        Self {
+            len: text.code.len(),
+            fns,
+            brace_close,
+            events,
+            open_after,
+            bindings,
+        }
+    }
+
+    /// The innermost `{…}` holding `offset`, as `(open, close)`.
+    pub(crate) fn inner_block_at(&self, offset: usize) -> Option<(usize, usize)> {
+        let index = self
+            .events
+            .partition_point(|event| (*event as usize) < offset);
+        let open = index
+            .checked_sub(1)
+            .map(|at| self.open_after[at])
+            .filter(|open| *open != NO_BLOCK)?;
+        let close = self
+            .brace_close
+            .binary_search_by_key(&open, |(open, _)| *open)
+            .map_or(self.len, |at| self.brace_close[at].1 as usize);
+        Some((open as usize, close))
+    }
+
+    /// The innermost function with a body around `offset`.
+    pub(crate) fn fn_at(&self, offset: usize) -> Option<RustFn> {
+        self.fns
+            .iter()
+            .filter(|f| offset >= f.from && offset <= f.to)
+            .max_by_key(|f| f.from)
+            .copied()
+    }
+
+    /// The binding of `name` in scope at `offset`: the innermost, latest
+    /// one.
+    pub(crate) fn binding_at(&self, name: &str, offset: usize) -> Option<&RustBinding> {
+        self.bindings
+            .get(name)?
+            .iter()
+            .filter(|binding| offset >= binding.from && offset < binding.to)
+            .max_by_key(|binding| binding.at)
+    }
+}
+
+impl ScopeText {
+    /// Read `source` for its functions and brackets.
+    fn read(source: &str) -> Self {
         let code = crate::rust_modules::blank_rust_code(source);
         let bytes = code.as_bytes();
         let n = bytes.len();
@@ -215,39 +318,17 @@ impl RustScopes {
             close,
             events,
             open_after,
-            bindings: OnceLock::new(),
         }
     }
 
     /// The innermost `{…}` holding `offset`, as `(open, close)`.
-    pub(crate) fn inner_block_at(&self, offset: usize) -> Option<(usize, usize)> {
+    fn inner_block_at(&self, offset: usize) -> Option<(usize, usize)> {
         let index = self.events.partition_point(|event| *event < offset);
         let open = index.checked_sub(1).and_then(|at| self.open_after[at])?;
         Some((
             open,
             self.close.get(&open).copied().unwrap_or(self.code.len()),
         ))
-    }
-
-    /// The innermost function with a body around `offset`.
-    pub(crate) fn fn_at(&self, offset: usize) -> Option<RustFn> {
-        self.fns
-            .iter()
-            .filter(|f| offset >= f.from && offset <= f.to)
-            .max_by_key(|f| f.from)
-            .copied()
-    }
-
-    /// The binding of `name` in scope at `offset`: the innermost, latest
-    /// one.
-    pub(crate) fn binding_at(&self, name: &str, offset: usize) -> Option<&RustBinding> {
-        let list = self
-            .bindings
-            .get_or_init(|| self.read_bindings())
-            .get(name)?;
-        list.iter()
-            .filter(|binding| offset >= binding.from && offset < binding.to)
-            .max_by_key(|binding| binding.at)
     }
 
     fn walk_top(
@@ -360,7 +441,7 @@ fn simple_pattern(text: &str, allow_ref: bool) -> Option<(&str, usize)> {
 }
 
 struct BindingReader<'s> {
-    scopes: &'s RustScopes,
+    scopes: &'s ScopeText,
     out: HashMap<String, Vec<RustBinding>>,
 }
 
@@ -921,6 +1002,28 @@ mod tests {
     fn strings_and_comments_bind_nothing() {
         let src = "fn f() { let s = \"let take = 1;\"; // let take = 2;\n take(); }\n";
         assert_eq!(bound_at(src, "take", "take(); }"), None);
+    }
+
+    /// The tables kept once the bindings are read answer as the text they
+    /// were read from does, at every offset: an unclosed brace, a stray
+    /// closer and a brace in a string included.
+    #[test]
+    fn the_kept_tables_answer_as_the_text_they_were_read_from() {
+        let src = "fn a(x: u8) { let y = { x }; if y > 0 { b(\"}{\") } }\n\
+                   fn b(s: &str) ) { match s { _ => {} } }\n\
+                   mod m { fn c() { let open = 1;\n";
+        let text = ScopeText::read(src);
+        let scopes = RustScopes::read(src);
+        for offset in 0..=src.len() + 1 {
+            assert_eq!(
+                scopes.inner_block_at(offset),
+                text.inner_block_at(offset),
+                "inner block at {offset}"
+            );
+        }
+        let kept: Vec<RustFn> = scopes.fns.clone();
+        assert_eq!(kept, text.fns, "the functions");
+        assert_eq!(scopes.bindings, text.read_bindings(), "the bindings");
     }
 
     #[test]
