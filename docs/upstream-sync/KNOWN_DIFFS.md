@@ -215,16 +215,29 @@ confined to `codegraph_explore` and `codegraph_status`.
     `__test__/`, and `icon`, `icons` and `i18n` as whole words. Where the
     port's narrow half of that predicate (`is_test_path`) still differs from
     colby's `isTestPath`, explore differs with it: the port has no rule for
-    LLVM's `unittests/` trees, so a harness there with no test-like name
-    stays in the answer.
+    unit-test folders, which colby reads as tests: a `unittests/` folder
+    (LLVM's, Breakpad's) and one named `<name>_unittest/`, `<name>-unittest/`,
+    `<name>_unittests/` or `<name>-unittests/` (glog's `dcheck_unittest/`).
+    A harness there with no test-like name stays in the answer. A bare
+    `unittest/` is no test folder to either.
   - The blast radius's Rust test reading (#3265, #3343) parses a caller's
     file, and the parent module files that declare it, only when the file is
-    inside the project and matches the index. colby reads the current disk,
-    so for a file edited since the last sync, or one a link takes outside the
-    project, colby can count a `#[cfg(test)]` caller as a test where the port
-    judges it by path and qualified name alone. The port reads the module and
-    its `cfg` from the syntax tree, so it also finds a `#[cfg(test)] mod t {`
-    written on one line, which colby's line reading misses.
+    inside the project, matches the index and is at most 256 KiB. colby reads
+    the current disk at any size, so for a file edited since the last sync,
+    one a link takes outside the project, or one above 256 KiB, colby can
+    count a `#[cfg(test)]` caller as a test where the port judges it by path
+    and qualified name alone.
+  - The port reads a module and its `cfg` from the syntax tree, where colby
+    reads lines. The port finds a `#[cfg(test)] mod t {` written on one line,
+    which colby misses. It matches a `cfg` with its whitespace removed, so
+    `#[cfg( test )]`, `#[cfg(all( test, unix))]` and a `cfg(all(…))` spread
+    over several lines are test `cfg`s to the port and none to colby. It
+    skips a declaration that carries `#[path = "…"]`: for `#[cfg(test)]`,
+    `#[path = "other.rs"]` and `mod tests;` on three lines, the port counts
+    no file as a test, while colby counts the `tests.rs` beside the parent;
+    neither follows the path to `other.rs`. It reads only item lists, the
+    file's and each inline module's, so a `#[cfg(test)] mod` inside a
+    function body is not read, where colby's line scan finds it.
   - Left for the next round: #2655, #2783, #2750 and #2789, and the
     dominant file's directory boost (#2575, #2785). `getTopRouteFile` is N/A:
     nothing in explore reads it.

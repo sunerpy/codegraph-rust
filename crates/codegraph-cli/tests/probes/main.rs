@@ -29714,10 +29714,11 @@ mod explore_synth_links {
         assert_eq!(links, link_lines(&explore(fresh.root(), query)));
     }
 
-    /// OD-B23: explore's hard filter drops a file upstream's `b635dd46`
-    /// patterns read as low-value (`specs/`), and keeps one they do not
-    /// (`lexicon.ts`, whose `icon` is no whole word), in a small project and
-    /// a query that does not mention tests.
+    /// OD-B23: explore's hard filter drops a file its low-value check reads
+    /// as a test (`specs/`, by the engine's test predicate, upstream #2557's
+    /// reading), and keeps one the check does not match (`lexicon.ts`, whose
+    /// `icon` is no whole word), in a small project and a query that does not
+    /// mention tests.
     #[test]
     fn od_b23_the_hard_filter_reads_low_value_files_as_upstream_did() {
         let body = |sep: &str| {
