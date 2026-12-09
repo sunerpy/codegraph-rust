@@ -1614,6 +1614,7 @@ impl Modules<'_> {
         name: &str,
         depth: usize,
         open: &mut StepsOpen,
+        head: bool,
     ) -> Result<RustModule, Stopped> {
         let dir = join(&m.dir, name);
         let Some(layout) = self.layout(&m.file) else {
@@ -1656,18 +1657,23 @@ impl Modules<'_> {
             return Err(Stopped::Nowhere);
         }
         open.push(key);
-        let found = self.passed_on(m, name, &layout, depth, open);
+        let found = self.passed_on(m, name, &layout, depth, open, head);
         open.pop();
         found
     }
 
-    /// The module `name` that `m` passes on by a `use` of its own level.
-    /// [`Stopped::Nowhere`] when no such `use` reaches a module and no glob
-    /// of that level reaches one either. [`Stopped::Unfollowed`] when a `use`
-    /// takes the name from outside the project (the standard library's
-    /// too) or through a step that can't be followed, and when a glob
-    /// reaches a module or an outside crate: which modules a glob of
-    /// another module brings in is not read.
+    /// The module `name` that `m` passes on by a `use` of its own level, or,
+    /// for a path's `head`, that a glob of its level brings in from a module
+    /// `m` is inside (`use super::*;`), which sees every module that one
+    /// declares or passes on; a glob's import is private, so a later step
+    /// of the path does not read it. [`Stopped::Nowhere`] when no such `use`
+    /// reaches a module and no glob of that level brings one in.
+    /// [`Stopped::Unfollowed`] when a `use` takes the name from outside the
+    /// project (the standard library's too) or through a step that can't be
+    /// followed, when two globs bring in two modules of the name, and when a
+    /// glob reaches an outside crate, or a module `m` is not inside (or, past
+    /// the head, any module): which modules such a glob brings in is not
+    /// read.
     fn passed_on(
         &self,
         m: &RustModule,
@@ -1675,6 +1681,7 @@ impl Modules<'_> {
         layout: &RustLayout,
         depth: usize,
         open: &mut StepsOpen,
+        head: bool,
     ) -> Result<RustModule, Stopped> {
         let here =
             |path: &UsePath| path.scope.is_none() && block_at(&layout.blocks, path.at) == m.block;
@@ -1695,16 +1702,26 @@ impl Modules<'_> {
         }
         // `use sync::*;` walks through this very step, which is open, and
         // brings in nothing.
+        let mut brought: Option<RustModule> = None;
         for glob in layout.globs().filter(|path| here(path)) {
             let walked = self
                 .use_origin(&glob.segs, m)
                 .and_then(|from| self.walk_open(&glob.segs, &from, depth + 1, open));
             match walked {
                 Err(Stopped::Nowhere) => {}
+                Ok(Walked::Module(globbed)) if head && self.module_within(m, &globbed) => {
+                    match self.submodule(&globbed, name, depth + 1, open, true) {
+                        Ok(module) if brought.as_ref().is_none_or(|first| *first == module) => {
+                            brought = Some(module);
+                        }
+                        Err(Stopped::Nowhere) => {}
+                        Ok(_) | Err(Stopped::Unfollowed) => return Err(Stopped::Unfollowed),
+                    }
+                }
                 Ok(_) | Err(Stopped::Unfollowed) => return Err(Stopped::Unfollowed),
             }
         }
-        Err(Stopped::Nowhere)
+        brought.ok_or(Stopped::Nowhere)
     }
 
     /// The module `m` is declared in — what `super::` names — or `None`
@@ -1769,7 +1786,7 @@ impl Modules<'_> {
             "self" => Ok(from.clone()),
             "super" => self.super_module(from).ok_or(Stopped::Unfollowed),
             root if STD_ROOTS.contains(&root) => return Ok(Walked::Outside),
-            head => match self.submodule(from, head, depth, open) {
+            head => match self.submodule(from, head, depth, open, true) {
                 Ok(module) => Ok(module),
                 Err(stopped) => {
                     let own = self.crate_of(&from.file);
@@ -1800,7 +1817,7 @@ impl Modules<'_> {
             at = match seg.as_str() {
                 "self" => Ok(module),
                 "super" => self.super_module(&module).ok_or(Stopped::Unfollowed),
-                name => self.submodule(&module, name, depth, open),
+                name => self.submodule(&module, name, depth, open, false),
             };
         }
         at.map(Walked::Module)
