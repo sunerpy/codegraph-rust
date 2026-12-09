@@ -1330,10 +1330,15 @@ file's own items and those of the file the module shadows, and for the braces or
 its `use`s bind, the items they rename and what its globs bring in, which a path through it, or through a module that
 globs it, reaches only while the walk follows it; for a Rust file that came or went, which
 a module path walks through or no longer can whatever the file declares, what each Rust file below
-its module's directory passes on — never a whole language; a name a
-`use` renames is touched with its path's item, by this lane or by a node that came or went, and
-the unresolved module-path references (`crate::util::take`) whose tail is a touched name
-re-resolve at their sites however many share the tail; the `rust_modules_version` marker is
+its module's directory passes on, and those files re-resolve whole, since a walk up out of them
+(`super::super`) climbs through it; for an item that moved into or out of an inline module, its
+name — never a whole language; a glob of `self`s and `super`s alone names the module that many
+levels up from the one its `use` is written in, an inline module's parent being the module around
+it; a name a `use` renames, or a local a `let` binds to an item's path, is touched with its
+path's item, by this lane or by a node that came or went; the edges inside one unchanged Rust
+file to a name this lane touches re-resolve at their sites, as the edges into other files do for
+every touched name; and the unresolved module-path references (`crate::util::take`) whose tail
+is a touched name re-resolve at their sites however many share the tail; the `rust_modules_version` marker is
 withdrawn and restored with the others, and a sync that finds it missing re-resolves every Rust
 file and rebuilds the rows; the `Cargo.toml` files at or above a Rust file are no source files
 (a `Cargo.toml` change is the control-input lane's, below);
