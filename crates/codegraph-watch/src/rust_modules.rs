@@ -18,7 +18,9 @@
 //!   (`pub use crate::a as m;`), whose paths end in the module's items, the
 //!   items (and what they pass on) of the modules named like the path's
 //!   last segment or like a name a `use` renames to it, transitively
-//!   through their own `pub` globs;
+//!   through their own globs (`pub` ones, and private ones too for a glob
+//!   from a module inside, as `use super::*;` sees what its parent's
+//!   private `use`s bind);
 //! - a `#[path]` attribute that came or went on a `mod` declaration: the
 //!   items of the files the module's name gives;
 //! - an inline module that came or went, or braces that stopped closing or a
@@ -230,6 +232,14 @@ fn module_name(path: &str) -> Option<&str> {
     }
 }
 
+/// Whether the file `inner` is the module of the file `outer` or one inside
+/// it: a glob written in `inner` over `outer`'s module sees what `outer`
+/// keeps private, as the resolver's lookup does.
+fn is_within(inner: &str, outer: &str) -> bool {
+    let dir = module_dir(outer);
+    inner == outer || dir.is_empty() || inner.starts_with(&format!("{dir}/"))
+}
+
 /// Whether `name` is a reference written through a module path
 /// (`crate::util::take`, `util::take`): one the resolver's module walk
 /// parks, never a type's member (`Widget::new`).
@@ -359,6 +369,72 @@ impl Rows {
         }
     }
 
+    /// The names a glob written in the file `path` over `segs` brings in:
+    /// what the modules it may name give it ([`Self::glob_view`]), all of
+    /// a module `path` is inside, the `pub` part of any other.
+    fn glob_names(
+        &mut self,
+        path: &str,
+        segs: &[String],
+        project_root: &Path,
+        out: &mut BTreeSet<String>,
+    ) {
+        for target in self.glob_targets(path, segs, project_root) {
+            let public_only = !is_within(path, &target);
+            self.glob_view(
+                &target,
+                public_only,
+                project_root,
+                0,
+                &mut BTreeSet::new(),
+                out,
+            );
+        }
+    }
+
+    /// The names a glob over the module of the file `path` finds there: its
+    /// items, the names its `use`s bind and, through its globs, in turn,
+    /// what their modules give; with `public_only` (a glob from outside the
+    /// module), its `pub` `use`s and globs only.
+    fn glob_view(
+        &mut self,
+        path: &str,
+        public_only: bool,
+        project_root: &Path,
+        depth: usize,
+        seen: &mut BTreeSet<(String, bool)>,
+        out: &mut BTreeSet<String>,
+    ) {
+        if depth > MAX_GLOB_DEPTH || !seen.insert((path.to_string(), public_only)) {
+            return;
+        }
+        let mut globs = Vec::new();
+        for row in self.of(path) {
+            out.extend(row.items.iter().cloned());
+            for (is_pub, _, segs, local) in row.use_entries() {
+                if public_only && !is_pub {
+                    continue;
+                }
+                match local {
+                    Some(local) => {
+                        out.insert(local.to_string());
+                    }
+                    None => globs.push(
+                        segs.iter()
+                            .map(|seg| (*seg).to_string())
+                            .collect::<Vec<_>>(),
+                    ),
+                }
+            }
+        }
+        for segs in globs {
+            for target in self.glob_targets(path, &segs, project_root) {
+                let public_only = !is_within(path, &target);
+                self.glob_view(&target, public_only, project_root, depth + 1, seen, out);
+            }
+        }
+    }
+
     /// The files of the modules a `use` path `segs` written in `path` may
     /// name, so a glob over it may bring names in from: the module named
     /// like its last segment, or like a name a `use` renames to that one
@@ -466,7 +542,7 @@ fn seeds(
     let dir = module_dir(path);
     // A module-level `use` that came or went: the name it binds, the item
     // its path ends in and, for one that binds a module, what that module
-    // passes on; a glob, what its modules pass on.
+    // passes on; a glob, what it brings in.
     for entry in old.uses.symmetric_difference(&new.uses) {
         let mut parts = entry.splitn(4, '|');
         let (Some(_), Some(_), Some(segs), Some(local)) =
@@ -476,9 +552,7 @@ fn seeds(
         };
         let segs: Vec<String> = segs.split("::").map(str::to_string).collect();
         if local == "*" {
-            for target in rows.glob_targets(path, &segs, project_root) {
-                rows.passed_on(&target, project_root, 0, &mut BTreeSet::new(), names);
-            }
+            rows.glob_names(path, &segs, project_root, names);
         } else {
             names.insert(local.to_string());
             if let Some(last) = segs.last() {
@@ -516,8 +590,8 @@ fn seeds(
     // started reading: the walk stops or starts following the globs of the
     // row that closes, `pub` or not, so a path through the file's module
     // stops or starts reaching what they bring in, and one through a module
-    // that globs it in turn. What the globs' modules pass on, as for a glob
-    // that came or went; a glob only the other row holds came or went.
+    // that globs it in turn. What they bring in, as for a glob that came or
+    // went; a glob only the other row holds came or went.
     if old.balanced != new.balanced {
         let followed = if old.balanced { old } else { new };
         for (_, _, segs, local) in followed.use_entries() {
@@ -525,9 +599,7 @@ fn seeds(
                 continue;
             }
             let segs: Vec<String> = segs.into_iter().map(str::to_string).collect();
-            for target in rows.glob_targets(path, &segs, project_root) {
-                rows.passed_on(&target, project_root, 0, &mut BTreeSet::new(), names);
-            }
+            rows.glob_names(path, &segs, project_root, names);
         }
     }
 }
@@ -709,6 +781,12 @@ mod tests {
         assert_eq!(module_dir("src/sync/mod.rs"), "src/sync");
         assert_eq!(module_dir("src/sync.rs"), "src/sync");
         assert_eq!(module_dir("src/lib.rs"), "src");
+        assert!(is_within("src/sync/mod.rs", "src/lib.rs"));
+        assert!(is_within("src/sync/child.rs", "src/sync/mod.rs"));
+        assert!(is_within("src/sync/mod.rs", "src/sync/mod.rs"));
+        assert!(!is_within("src/sync/mod.rs", "src/sync/mutex.rs"));
+        assert!(!is_within("src/run.rs", "src/sync/mod.rs"));
+        assert!(is_within("src/a.rs", "lib.rs"));
     }
 
     /// A change of `mod` lines or of the braces alone takes no other row to
