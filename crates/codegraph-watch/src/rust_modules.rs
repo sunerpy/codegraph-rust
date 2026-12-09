@@ -21,7 +21,9 @@
 //!   inline module of any file (whose file's items all count), transitively
 //!   through their own globs (`pub` ones, and private ones too for a glob
 //!   from a module inside, as `use super::*;` sees what its parent's
-//!   private `use`s bind);
+//!   private `use`s bind); for a glob of a module around the one it is
+//!   written in, through which a path's head below it finds that module's
+//!   modules, the files below the module it is written in re-resolve whole;
 //! - a `#[path]` attribute that came or went on a `mod` declaration: the
 //!   items of the files the module's name gives;
 //! - an inline module that came or went, or braces that stopped closing or a
@@ -269,6 +271,18 @@ impl Target {
         }
         path == self.file
             || path.starts_with(&format!("{}/", join(&module_dir(&self.file), &self.block)))
+    }
+
+    /// Whether the module written at `block` of the file `path` (its top
+    /// level for an empty `block`) is inside this one and is not this one:
+    /// a glob of this module there lets a path's head find the modules this
+    /// one declares or passes on.
+    fn encloses(&self, path: &str, block: &str) -> bool {
+        if self.file != path {
+            return self.holds(path);
+        }
+        self.block != block
+            && (self.block.is_empty() || block.starts_with(&format!("{}/", self.block)))
     }
 }
 
@@ -650,6 +664,7 @@ fn seeds(
     rows: &mut Rows,
     project_root: &Path,
     names: &mut BTreeSet<String>,
+    whole: &mut BTreeSet<String>,
 ) {
     let dir = module_dir(path);
     // A module-level `use` that came or went: the name it binds, the item
@@ -665,6 +680,22 @@ fn seeds(
         let segs: Vec<String> = segs.split("::").map(str::to_string).collect();
         if local == "*" {
             rows.glob_names(path, block, &segs, project_root, names);
+            // A glob of a module this one is inside (`use super::*;`): a
+            // path's head, here and in every module inside this one under
+            // its own such glob, finds the modules that one declares or
+            // passes on, at any depth below them. The files below this
+            // module re-resolve whole.
+            if rows
+                .glob_targets(path, block, &segs, project_root)
+                .iter()
+                .any(|target| target.encloses(path, block))
+            {
+                whole.insert(if block.is_empty() {
+                    dir.clone()
+                } else {
+                    join(&dir, block)
+                });
+            }
         } else {
             names.insert(local.to_string());
             if let Some(last) = segs.last() {
@@ -816,6 +847,7 @@ pub(crate) fn rust_module_refresh(
     };
     let mut names = BTreeSet::new();
     let mut moved_items = BTreeSet::new();
+    let mut whole = BTreeSet::new();
     for (path, change) in &changes.changes {
         refresh.rows.insert(path.clone(), change.new_row.clone());
         let old = change.old_row.as_ref().unwrap_or(&empty);
@@ -831,9 +863,18 @@ pub(crate) fn rust_module_refresh(
                 .map(|(_, name)| name.to_string()),
         );
         if let Some(rows) = rows.as_mut() {
-            seeds(path, old, new, rows, project_root, &mut names);
+            seeds(path, old, new, rows, project_root, &mut names, &mut whole);
         }
         own_seeds(old, new, &mut names);
+    }
+    if let Some(rows) = rows.as_ref() {
+        for dir in &whole {
+            for below in rows.below(dir) {
+                if unchanged(&below) {
+                    refresh.files.insert(below);
+                }
+            }
+        }
     }
     // A Rust file that came or went is a step a module path walks through,
     // or no longer can, whatever it declares: what the files below its
@@ -1017,6 +1058,30 @@ mod tests {
         let own = Target::file("src/sync/mod.rs".to_string());
         assert!(own.holds("src/sync/child.rs"));
         assert!(!own.holds("src/run.rs"));
+    }
+
+    /// A glob of a module around the one it is written in, never of that
+    /// module itself or of one beside or inside it.
+    #[test]
+    fn a_module_encloses_the_modules_inside_it() {
+        let root = Target::file("src/lib.rs".to_string());
+        assert!(root.encloses("src/util/mod.rs", ""));
+        assert!(root.encloses("src/lib.rs", "tests"));
+        assert!(!root.encloses("src/lib.rs", ""));
+        let util = Target::file("src/util/mod.rs".to_string());
+        assert!(util.encloses("src/util/task/mod.rs", ""));
+        assert!(util.encloses("src/util/mod.rs", "inner"));
+        assert!(!util.encloses("src/util/mod.rs", ""));
+        assert!(!util.encloses("src/sys/mod.rs", ""));
+        let inner = Target {
+            file: "src/a.rs".to_string(),
+            block: "outer".to_string(),
+        };
+        assert!(inner.encloses("src/a.rs", "outer/inner"));
+        assert!(!inner.encloses("src/a.rs", "outer"));
+        assert!(!inner.encloses("src/a.rs", ""));
+        assert!(!inner.encloses("src/a.rs", "outerx/inner"));
+        assert!(inner.encloses("src/a/outer/child.rs", ""));
     }
 
     #[test]
