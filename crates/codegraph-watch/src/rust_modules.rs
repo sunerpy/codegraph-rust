@@ -395,7 +395,9 @@ impl Rows {
     /// The names a glob over the module of the file `path` finds there: its
     /// items, the names its `use`s bind and, through its globs, in turn,
     /// what their modules give; with `public_only` (a glob from outside the
-    /// module), its `pub` `use`s and globs only.
+    /// module), its `pub` `use`s and globs only. The `use`s and globs of an
+    /// inline module give nothing: a lookup through a glob reads the file's
+    /// own level.
     fn glob_view(
         &mut self,
         path: &str,
@@ -411,8 +413,8 @@ impl Rows {
         let mut globs = Vec::new();
         for row in self.of(path) {
             out.extend(row.items.iter().cloned());
-            for (is_pub, _, segs, local) in row.use_entries() {
-                if public_only && !is_pub {
+            for (is_pub, block, segs, local) in row.use_entries() {
+                if !block.is_empty() || (public_only && !is_pub) {
                     continue;
                 }
                 match local {
