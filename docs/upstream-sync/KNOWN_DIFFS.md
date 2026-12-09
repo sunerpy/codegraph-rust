@@ -1332,22 +1332,24 @@ to match.
   names) binds nothing, and a module path through its module finds no item of
   the names it lists. Here a tree is read to its `;` however long it is. A
   `use` whose `;` never comes, or whose braces don't pair before it, leaves its
-  file's modules unread, so a name a `use` binds through them is left to name
-  matching (`rust_modules.rs`), and a path or a glob into them links nothing
-  (next entry).
+  file's modules unread, so a name a `use` binds through them, a path and a
+  glob into them link nothing (`rust_modules.rs`, next entry).
 - **A Rust module that can't be told (#3014, #2714).** colby reads a module
   whose braces don't close, or one of whose `use`s can't be read, as a walk it
   can't follow, and falls back: a module path into it (`sync::x()` in
   `src/a.rs`, walking to `src/a/sync.rs`) is read again as a 2015 path from
-  the crate's root (`src/sync.rs`'s `x`), and a bare name a glob over it would
+  the crate's root (`src/sync.rs`'s `x`), a name a `use` binds through it
+  (`use crate::a::sync::x;`) is left to name matching (`rustUseItemsAt` gives
+  no ids), which reaches the same `x`, and a bare name a glob over it would
   bring in goes to an item of another module the glob's last segment names
   (`rustGlobCovers`, `src/other/sync.rs`'s `helper`). Here a walk that reaches
   such a module, directly or through a module's `use`s and globs, ends with
-  nothing, so neither fallback links a name the module never held while its
-  braces close: a sync after the braces stop or start closing touches no name
-  that reaches those references, and would keep what a fresh index drops. The
-  fallbacks stay where a path names no module the project holds or one of a
-  file's globs can't be followed (`rust_modules.rs`, `rust_scope.rs`).
+  nothing, as through a module that holds no such item, so no fallback links a
+  name the module never held while its braces close: a sync after the braces
+  stop or start closing touches no name that reaches those references, and
+  would keep what a fresh index drops. The fallbacks stay where a path or a
+  `use` names no module the project holds or one of a file's globs can't be
+  followed (`rust_modules.rs`, `rust_scope.rs`).
 - **The bridge a name means (W7-21).** Where colby takes the first of the
   sorted candidates, the bridges answer only through the sole one and nothing
   when there are several, without trying the next: the Swift–Objective-C
