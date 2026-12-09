@@ -1159,3 +1159,234 @@ async fn saves_although_a_directory_holds_the_predictable_temp_file_name() {
     expected.sort();
     assert_eq!(left, expected, "no temp file is left behind");
 }
+
+/// A saved trail names its author, so it is created readable by its owner
+/// only (mode 0600, as upstream `a565f215` creates it), whatever the umask,
+/// and a save that replaces it leaves it so.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_saved_trail_is_readable_by_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = project();
+    // The mode a new file gets here by default, which the umask decides: a
+    // save that set no mode of its own would get this one.
+    let probe = project.root().join("umask-probe");
+    std::fs::write(&probe, "").unwrap();
+    let default_mode = std::fs::metadata(&probe).unwrap().permissions().mode() & 0o777;
+    std::fs::remove_file(&probe).unwrap();
+    eprintln!("a new file here gets mode {default_mode:o} by default");
+
+    let viewer = project.viewer();
+    let file = trails_dir(&project).join("tour.json");
+    for what in ["the first save", "the save that replaces it"] {
+        let body = save_tour(&viewer).await;
+        assert_eq!(body["saved"], "tour", "{what}: {}", outcome(&body));
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "{what}: tour.json has mode {mode:o} (a new file gets {default_mode:o} by default)"
+        );
+    }
+}
+
+/// Names that differ but slug alike: each slugs to `race`.
+const RACE_NAMES: [&str; 8] = [
+    "Race", "RACE", "race!", "Race.", "rAce", "RaCe", "raCE", "RACe",
+];
+
+/// The `race*.json` entries in `dir`, sorted.
+fn race_files(dir: &std::path::Path) -> Vec<String> {
+    let mut files: Vec<String> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("race"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    files.sort();
+    files
+}
+
+/// Saves of `names`, all sent at once to one viewer, in the order sent.
+async fn save_at_once(
+    viewer: &std::sync::Arc<Viewer>,
+    names: &[&str],
+    hops: &Value,
+) -> Vec<support::Reply> {
+    let mut tasks = Vec::new();
+    for name in names {
+        let viewer = viewer.clone();
+        let body = json!({ "name": name, "hops": hops });
+        tasks.push(tokio::spawn(async move { save(&viewer, body).await }));
+    }
+    let mut replies = Vec::new();
+    for task in tasks {
+        replies.push(task.await.expect("a save task"));
+    }
+    replies
+}
+
+/// Saves that arrive together at one viewer, under names that differ but
+/// slug alike, each keep a trail of their own: the second to choose an id
+/// sees the file the first wrote and takes the next one. Without that, two
+/// of them chose the same new id and the later rename overwrote the earlier
+/// trail, with both answered 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saves_at_once_under_names_that_slug_alike_keep_every_trail() {
+    let project = project();
+    let viewer = std::sync::Arc::new(project.viewer());
+    let hops = walk(&viewer).await;
+    let dir = trails_dir(&project);
+    let mut lost = Vec::new();
+    for round in 0..20 {
+        for file in race_files(&dir) {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        let replies = save_at_once(&viewer, &RACE_NAMES, &hops).await;
+        let mut saved = Vec::new();
+        for reply in &replies {
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "round {round}: {}",
+                reply.text()
+            );
+            let body = reply.json();
+            assert_eq!(body["replaced"], false, "round {round}: {}", outcome(&body));
+            saved.push(body["saved"].as_str().unwrap_or_default().to_string());
+        }
+        saved.sort();
+        let files = race_files(&dir);
+        eprintln!("round {round}: {} files, saved {saved:?}", files.len());
+        let mut distinct = saved.clone();
+        distinct.dedup();
+        if files.len() != RACE_NAMES.len() || distinct.len() != RACE_NAMES.len() {
+            lost.push((round, files, saved));
+        }
+    }
+    assert_eq!(
+        lost,
+        Vec::<(i32, Vec<String>, Vec<String>)>::new(),
+        "rounds that lost a trail or answered one id twice: (round, files, saved ids)"
+    );
+}
+
+/// Saves under one name that arrive together leave one trail, and only the
+/// first of them to write it answers `replaced: false`: each later one
+/// replaces the trail the one before wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saves_at_once_under_one_name_leave_one_trail_and_replace_it_in_turn() {
+    let project = project();
+    let viewer = std::sync::Arc::new(project.viewer());
+    let hops = walk(&viewer).await;
+    let dir = trails_dir(&project);
+    for round in 0..5 {
+        for file in race_files(&dir) {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        let replies = save_at_once(&viewer, &["Race"; 8], &hops).await;
+        let mut fresh = 0;
+        for reply in &replies {
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "round {round}: {}",
+                reply.text()
+            );
+            let body = reply.json();
+            assert_eq!(body["saved"], "race", "round {round}: {}", outcome(&body));
+            if body["replaced"] == false {
+                fresh += 1;
+            }
+        }
+        assert_eq!(race_files(&dir), ["race.json"], "round {round}");
+        assert_eq!(
+            fresh, 1,
+            "round {round}: saves that answered replaced: false"
+        );
+    }
+}
+
+/// A delete that arrives with saves is answered as it would be alone (200
+/// when the trail was there, 404 when it was not) and never as an internal
+/// error, and neither is any save.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_among_saves_is_never_an_internal_error() {
+    let project = project();
+    let viewer = std::sync::Arc::new(project.viewer());
+    let hops = walk(&viewer).await;
+    for round in 0..10 {
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let viewer = viewer.clone();
+            let body = json!({ "name": "Tour", "hops": hops });
+            tasks.push(tokio::spawn(async move {
+                if i % 2 == 0 {
+                    ("save", save(&viewer, body).await)
+                } else {
+                    (
+                        "delete",
+                        viewer.write("DELETE", "/api/trails/tour", None).await,
+                    )
+                }
+            }));
+        }
+        for task in tasks {
+            let (what, reply) = task.await.expect("a write task");
+            let expected: &[StatusCode] = if what == "save" {
+                &[StatusCode::OK]
+            } else {
+                &[StatusCode::OK, StatusCode::NOT_FOUND]
+            };
+            assert!(
+                expected.contains(&reply.status),
+                "round {round}: {what} answered {}: {}",
+                reply.status,
+                reply.text()
+            );
+        }
+    }
+}
+
+/// A trail write that panicked while it held the viewer's write lock leaves
+/// the lock poisoned. A later save or delete is then an internal error that
+/// says so, not a panic, and writes nothing; reading the list still works.
+#[tokio::test]
+async fn a_write_after_one_that_panicked_is_an_internal_error() {
+    let project = project();
+    let viewer = project.viewer();
+    let hops = walk(&viewer).await;
+    let state = viewer.state.clone();
+    let poisoned = std::thread::spawn(move || {
+        let _writing = state.trail_writes.lock().unwrap();
+        panic!("a trail write that stops partway");
+    })
+    .join();
+    assert!(poisoned.is_err(), "the writer thread was meant to panic");
+    assert!(viewer.state.trail_writes.is_poisoned());
+
+    for reply in [
+        save(&viewer, json!({ "name": "Tour", "hops": hops })).await,
+        viewer.write("DELETE", "/api/trails/tour", None).await,
+    ] {
+        assert_eq!(
+            reply.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            reply.text()
+        );
+        let body = reply.json();
+        assert_eq!(body["code"], "internal", "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("stopped partway")),
+            "{body}"
+        );
+    }
+    assert!(race_files(&trails_dir(&project)).is_empty());
+    assert!(!trails_dir(&project).join("tour.json").exists());
+    assert_eq!(viewer.json("/api/trails").await["trails"], json!([]));
+}

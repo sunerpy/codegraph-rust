@@ -291,23 +291,46 @@ fn is_within_dir(child: &Path, parent: &Path) -> bool {
     }
 }
 
+/// Where a project-relative path lies, as far as the file system lets the
+/// viewer check it.
+enum Placement {
+    /// Inside the root: its real path, or for a path that does not exist yet
+    /// the lexical one.
+    Inside(PathBuf),
+    /// Outside the root, or not inside it once links are followed.
+    Outside,
+    /// Resolving it failed for a reason other than its absence (a directory
+    /// on the way that cannot be searched, say), so where a link in it leads
+    /// is unknown.
+    Unchecked(std::io::Error),
+}
+
 /// Upstream `validatePathWithinRoot` without `allowSymlinkEscape`: lexical
 /// containment, then real-path containment on both sides, so an in-tree symlink
 /// whose target escapes the root is refused. A path that does not exist yet
-/// passes on the lexical check alone; any other resolution failure is unsafe.
-fn path_within_root(root: &Path, relative: &str) -> Option<PathBuf> {
+/// passes when its nearest existing ancestor is inside; any other resolution
+/// failure is unsafe, and is told apart from a path known to be outside.
+fn path_within_root(root: &Path, relative: &str) -> Placement {
     let root = absolute_lexical(root);
     let joined = absolute_lexical(&root.join(relative));
     if !joined.starts_with(&root) {
-        return None;
+        return Placement::Outside;
     }
-    let real_root = std::fs::canonicalize(&root).ok()?;
+    let real_root = match std::fs::canonicalize(&root) {
+        Ok(real) => real,
+        Err(err) => return Placement::Unchecked(err),
+    };
     match std::fs::canonicalize(&joined) {
-        Ok(real) => is_within_dir(&real, &real_root).then_some(real),
+        Ok(real) if is_within_dir(&real, &real_root) => Placement::Inside(real),
+        Ok(_) => Placement::Outside,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            existing_ancestor_within(&joined, &real_root).then_some(joined)
+            if existing_ancestor_within(&joined, &real_root) {
+                Placement::Inside(joined)
+            } else {
+                Placement::Outside
+            }
         }
-        Err(_) => None,
+        Err(err) => Placement::Unchecked(err),
     }
 }
 
@@ -337,6 +360,11 @@ fn existing_ancestor_within(path: &Path, real_root: &Path) -> bool {
 /// the decode used to refuse on the way is refused here on the path as given
 /// ([`is_unusable_char`]), so a stored name with a control character is not
 /// served either.
+///
+/// A path whose real location cannot be resolved, as when a directory on the
+/// way cannot be searched, is refused too, since a link in it could lead
+/// anywhere; the refusal says its place could not be checked rather than that
+/// it lies outside the project.
 pub fn resolve_project_file(project_root: &Path, relative: &str) -> Result<PathBuf, PathRefusal> {
     if relative.trim().is_empty() {
         return Err(PathRefusal("No file path was given.".to_string()));
@@ -352,11 +380,16 @@ pub fn resolve_project_file(project_root: &Path, relative: &str) -> Result<PathB
             "Refusing to read an absolute path: {relative}"
         )));
     }
-    path_within_root(project_root, relative).ok_or_else(|| {
-        PathRefusal(format!(
+    match path_within_root(project_root, relative) {
+        Placement::Inside(path) => Ok(path),
+        Placement::Outside => Err(PathRefusal(format!(
             "Refusing to read a path outside the project: {relative}"
-        ))
-    })
+        ))),
+        Placement::Unchecked(err) => Err(PathRefusal(format!(
+            "Refusing to read {relative}: whether it lies inside the project could not be \
+             checked ({err})"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -478,7 +511,8 @@ mod tests {
         std::fs::write(outside.path().join("secret.txt"), "x").unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
-        assert!(resolve_project_file(dir.path(), "link/secret.txt").is_err());
+        let refusal = resolve_project_file(dir.path(), "link/secret.txt").unwrap_err();
+        assert!(refusal.0.contains("outside the project"), "{refusal}");
     }
 
     /// A path that does not exist yet passes only when its nearest existing
@@ -505,7 +539,16 @@ mod tests {
             ".codegraph/dangling/trails/tour.json",
         ]
         .into_iter()
-        .filter(|relative| resolve_project_file(root, relative).is_ok())
+        .filter(|relative| match resolve_project_file(root, relative) {
+            Ok(_) => true,
+            Err(refusal) => {
+                assert!(
+                    refusal.0.contains("outside the project"),
+                    "{relative}: {refusal}"
+                );
+                false
+            }
+        })
         .collect();
         assert_eq!(accepted, Vec::<&str>::new(), "these must be refused");
         assert!(

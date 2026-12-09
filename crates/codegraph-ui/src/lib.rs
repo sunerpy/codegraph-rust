@@ -151,6 +151,7 @@ pub fn app_state(options: &UiOptions, port: u16) -> anyhow::Result<Arc<server::A
         events: events::EventHub::new(),
         caches: caches::Caches::default(),
         trail_author: std::sync::OnceLock::new(),
+        trail_writes: std::sync::Mutex::new(()),
     });
     state.port.store(port, Ordering::Relaxed);
     Ok(state)

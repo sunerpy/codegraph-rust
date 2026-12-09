@@ -123,9 +123,16 @@ export const trails = {
    * symbol's name, kind and file out of the graph, so a saved trail is always
    * something the index itself said.
    *
-   * @returns the id written, or null when the save failed (see `failure`).
+   * @returns the id written and whether that save replaced a trail, as the
+   *   answer says, or null when the save failed (see `failure`). Only the
+   *   answer knows whether it replaced one: the save may replace a trail of
+   *   its name that the list did not reach.
    */
-  async save(name: string, note: string, hops: readonly TrailHop[]): Promise<string | null> {
+  async save(
+    name: string,
+    note: string,
+    hops: readonly TrailHop[]
+  ): Promise<{ id: string; replaced: boolean } | null> {
     busy = true;
     try {
       const answer = await saveTrail({
@@ -134,7 +141,7 @@ export const trails = {
         hops: hops.map((hop) => ({ dir: hop.dir, id: hop.id })),
       });
       adopt(answer);
-      return answer.saved ?? null;
+      return answer.saved ? { id: answer.saved, replaced: answer.replaced === true } : null;
     } catch (cause) {
       failure = cause instanceof Error ? cause.message : String(cause);
       return null;

@@ -58,7 +58,11 @@ that does exist has to resolve inside the root, and a dangling link there is
 refused, so a save never creates `trails/` outside the project. The temp file is
 `<slug>.json.<pid>.<random>.tmp`, created exclusively, so it is never written
 through a link and no entry at a name the save could predict makes it fail; a
-name that is taken anyway is passed over for a new one, up to three times.
+name that is taken anyway is passed over for a new one, up to three times. On
+Unix it is created with mode `0600`, so a trail, which records its author's
+name, is readable by its owner only, also after a save replaces it; the index
+files beside it keep the default permissions. A checkout shared through group
+permissions therefore does not let another user read one's trails.
 Listing reads each `<slug>.json` only as a regular file of at most 64 KiB,
 opened without following a link; a link, a larger file or any other entry is
 skipped and counted in the response's `skipped`. So is a trail that declares a
@@ -79,15 +83,20 @@ name may be the entry `<id>.json` names, which a new trail saved at that id
 would replace. A volume that compares names by other rules may take a name none
 of the readings matches for `<id>.json`. If the trails directory exists but
 cannot be listed, a save that is not under a listed trail's name is refused
-before it writes anything. The viewer's save form and the toast after a save
-judge from the trails in the list whether a save replaces one, so a save that
-replaces a trail of its name past the 200 is offered as Save, with no warning
-that it replaces a trail, and the toast says Trail saved, while the answer's
-`replaced` is true. A hop is stored by what it is (qualified name, kind, file)
-with its node id only as a fast path, and every hop is re-resolved when the list
-is read: `ok`, `moved`, `ambiguous` (a labelled best guess) or `missing`.
-`--read-only` refuses saving and deleting with HTTP 403 and still lists what is
-there.
+before it writes anything. Saves and deletes in one viewer run one at a time,
+each from the listing to its answer, so saves that arrive together under names
+that slug alike each keep a trail of their own and a later one sees the file an
+earlier one wrote. Two viewer processes saving into one project do not
+coordinate: if both choose the same new id at once, the later rename replaces
+the earlier trail. The viewer's save form judges from the trails in the list,
+before the server answers, whether a save replaces one, so a save that will
+replace a trail of its name past the 200 is offered as Save, with no warning
+that it replaces a trail. The toast after a save follows the answer's
+`replaced` and says Trail replaced or Trail saved. A hop is stored by what it is
+(qualified name, kind, file) with its node id only as a fast path, and every hop
+is re-resolved when the list is read: `ok`, `moved`, `ambiguous` (a labelled
+best guess) or `missing`. `--read-only` refuses saving and deleting with HTTP
+403 and still lists what is there.
 
 ## Boundary
 
@@ -105,7 +114,13 @@ The server binds `127.0.0.1` only and refuses, before anything else is read:
 
 Every file the API reads goes through one chokepoint that refuses an absolute
 path, a traversal and a symlink that resolves outside the project, and only opens
-files the index names. A request's path is percent-decoded once, where the
+files the index names. A path whose real location cannot be resolved for a
+reason other than its absence, such as a file in a directory the viewer may list
+but not search, is refused as well (403 `refused`), since a link in it could
+lead anywhere: the refusal says that whether the path lies inside the project
+could not be checked, with the error, and the endpoint shows nothing of the
+file, not even the row the index keeps for it.
+A request's path is percent-decoded once, where the
 server reads it (a query value by the query parser), and the chokepoint takes
 the path as given: a `%` in a file name is part of the name, so `a%20b.ts` and
 `100%.ts` open as themselves. It refuses a path holding a control character,
@@ -162,6 +177,11 @@ A file that changed since it was indexed is **drifted**: size and millisecond
 mtime first, then a sha256 when those disagree, so a rewrite of identical bytes
 is not drift. Source is then omitted rather than sliced at line numbers that no
 longer match (`/api/source?ondrift=current` serves the current bytes, flagged).
+A file the index names that is no longer on disk, or that cannot be read (its
+mode denies it, or it grew past 8 MB after its size was checked), is answered
+with `drift: true`, `showing: "none"` and a reason saying so, with
+`ondrift=current` too, since there are no bytes to serve; a file over 8 MB when
+its size is checked is a `bad-request`.
 
 ## API
 
@@ -176,7 +196,7 @@ All answers are JSON; failures are `{error, code, hint?}` with `bad-request`
 | `GET /api/search?q=&limit=`                                   | ranked symbol search with the `kind:` / `lang:` / `path:` / `name:` filters                   |
 | `GET /api/node/<id>`                                          | one symbol: callers, callees, types used, members, type hierarchy, tests, outside refs, blast |
 | `GET /api/nodes?id=…`                                         | names and locations for up to 60 ids, in the order asked                                      |
-| `GET /api/source?file=&from=&to=&ondrift=`                    | verbatim lines with syntax classes, or a drift answer                                         |
+| `GET /api/source?file=&from=&to=&ondrift=`                    | verbatim lines with syntax classes, or a drift answer (also for a file it cannot read)        |
 | `GET /api/file/<path>`                                        | a file's outline, imports in and out, dependencies, unresolved imports                        |
 | `GET /api/filecode/<path>`                                    | a file line by line: call sites per calling symbol, references that leave the index           |
 | `GET /api/routes?limit=`                                      | URL → handler map, when at least three production routes exist                                |
@@ -367,9 +387,6 @@ Rust graph holds different facts, the viewer shows what this index holds:
 - The read chokepoint refuses a path with a backslash on every platform;
   upstream (`2afee00c`) refuses one on Windows only. A name the index stored
   never holds one.
-- A saved trail's temp file, and so the trail renamed from it, gets the
-  default permissions (on Unix `0666` less the umask); upstream (`a565f215`)
-  creates it with mode `0600`.
 - A new saved trail takes an id that no entry in the trails directory holds,
   an entry the list skips included (another `version`, a file that does not
   parse, a link, a name that one of the
@@ -383,6 +400,17 @@ Rust graph holds different facts, the viewer shows what this index holds:
 - A save into a trails directory that exists but cannot be listed is refused.
   Upstream reads such a directory as empty and saves, over a trail of another
   name when one holds the slug.
+- Saves and deletes in one viewer run one at a time, so saves that arrive
+  together under names that slug alike each keep a trail. Upstream's save
+  (`v1.6.4`) takes no lock: two that choose the same new id keep only the
+  trail renamed last, and both answer that they saved.
+- `/api/source` answers a file the index names but cannot read with
+  `showing: "none"` and a reason. Upstream (`v1.6.4`) answers a failed read as
+  `internal` (500).
+- A path whose real location cannot be resolved for a reason other than its
+  absence is refused saying that its place could not be checked. Upstream's
+  `validatePathWithinRoot` (`v1.6.4`) refuses it as a path outside the
+  project.
 - The routes list counts its window before it drops test and generated
   handlers, so a full window says `truncated` whatever it dropped, unless
   fewer than three production rows are left in it, which answers
