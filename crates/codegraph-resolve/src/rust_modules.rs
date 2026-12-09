@@ -1117,6 +1117,30 @@ pub(crate) enum Walked {
     Outside,
 }
 
+/// What a lookup of a name in the project's modules comes to.
+#[derive(Debug, Clone)]
+enum Lookup<T> {
+    /// What it found: nothing when the modules hold no such name.
+    Found(T),
+    /// It can't be followed: a path names no module the project holds, a
+    /// `use` has one segment, or too many lookups are open at once.
+    Unfollowed,
+    /// It reached a module whose contents can't be told — its braces don't
+    /// close, or one of its `use`s can't be read — and nothing else stopped
+    /// it: the answer is that module's, which no other module gives.
+    Untold,
+}
+
+impl<T> Lookup<T> {
+    /// What it found; `None` when it can't be followed or told.
+    fn found(self) -> Option<T> {
+        match self {
+            Self::Found(found) => Some(found),
+            Self::Unfollowed | Self::Untold => None,
+        }
+    }
+}
+
 /// The ids a lookup found, in the order found.
 type Ids = Arc<Vec<String>>;
 
@@ -1135,7 +1159,7 @@ pub struct RustTables {
     names_in_file: Mutex<HashMap<String, NamesInFile>>,
     use_items: Mutex<HashMap<(String, String), Option<Ids>>>,
     visible_items: Mutex<HashMap<VisibleKey, Option<Ids>>>,
-    glob_items: Mutex<HashMap<(String, String), Option<Ids>>>,
+    glob_items: Mutex<HashMap<(String, String), Lookup<Ids>>>,
     path_targets: Mutex<HashMap<String, Option<Arc<Node>>>>,
     scoped: Mutex<HashSet<ScopedKey>>,
 }
@@ -1593,31 +1617,35 @@ impl Modules<'_> {
     /// The items named `name` in module `m`, as Rust looks a name up in a
     /// module: the ones it declares, else the ones its `use`s of that name
     /// bring in, else the ones its globs do. An outside crate's add
-    /// nothing. `None` when one of them can't be followed. `public_only` is
-    /// a glob's view from outside the module.
+    /// nothing. [`Lookup::Untold`] when `m`, or a module one of them
+    /// reaches, can't be told and none can't be followed; [`Lookup::Unfollowed`]
+    /// when one of them can't be followed. `public_only` is a glob's view from
+    /// outside the module.
     fn module_items(
         &self,
         m: &RustModule,
         name: &str,
         seen: &mut HashSet<(String, Option<usize>, String, bool)>,
         public_only: bool,
-    ) -> Option<Vec<Arc<Node>>> {
+    ) -> Lookup<Vec<Arc<Node>>> {
         let key = (m.file.clone(), m.block, name.to_string(), public_only);
         if seen.contains(&key) {
-            return Some(Vec::new());
+            return Lookup::Found(Vec::new());
         }
         if seen.len() >= MAX_OPEN_LOOKUPS {
-            return None;
+            return Lookup::Unfollowed;
         }
-        let layout = self.layout(&m.file)?;
+        let Some(layout) = self.layout(&m.file) else {
+            return Lookup::Unfollowed;
+        };
         if !layout.followable() {
-            return None;
+            return Lookup::Untold;
         }
         seen.insert(key.clone());
         let result = (|| {
             let declared = self.declared_items(m, name, public_only);
             if !declared.is_empty() {
-                return Some(declared);
+                return Lookup::Found(declared);
             }
             let here = |path: &UsePath| {
                 (path.is_pub || !public_only)
@@ -1625,12 +1653,20 @@ impl Modules<'_> {
                     && block_at(&layout.blocks, path.at) == m.block
             };
             let mut found = Vec::new();
+            let mut untold = false;
             for path in layout.named(name).filter(|path| here(path)) {
-                found.extend(self.use_path_items(&path.segs, m, seen)?);
+                match self.use_path_items(&path.segs, m, seen) {
+                    Lookup::Found(items) => found.extend(items),
+                    Lookup::Unfollowed => return Lookup::Unfollowed,
+                    Lookup::Untold => untold = true,
+                }
+            }
+            if untold {
+                return Lookup::Untold;
             }
             // A `use` of the name shadows the globs.
             if !found.is_empty() {
-                return Some(found);
+                return Lookup::Found(found);
             }
             let globs: Vec<UsePath> = layout.globs().filter(|path| here(path)).cloned().collect();
             self.globbed_items(&globs, &|_| m.clone(), name, seen)
@@ -1641,32 +1677,41 @@ impl Modules<'_> {
 
     /// The items named `name` that `globs` bring in, each walked from the
     /// module `from_of` gives for it: all of it from inside, its public
-    /// part from anywhere else. `None` when one can't be followed and none
-    /// brings the name in.
+    /// part from anywhere else. When none brings the name in,
+    /// [`Lookup::Unfollowed`] if one can't be followed, else
+    /// [`Lookup::Untold`] if one reaches a module that can't be told.
     fn globbed_items(
         &self,
         globs: &[UsePath],
         from_of: &dyn Fn(&UsePath) -> RustModule,
         name: &str,
         seen: &mut HashSet<(String, Option<usize>, String, bool)>,
-    ) -> Option<Vec<Arc<Node>>> {
+    ) -> Lookup<Vec<Arc<Node>>> {
         let mut found = Vec::new();
-        let mut unknown = false;
+        let mut unfollowed = false;
+        let mut untold = false;
         for glob in globs {
             let from = from_of(glob);
             match self.walk(&glob.segs, &from, 0) {
                 Some(Walked::Outside) => {}
-                None => unknown = true,
+                None => unfollowed = true,
                 Some(Walked::Module(module)) => {
                     let public_only = !self.module_within(&from, &module);
                     match self.module_items(&module, name, seen, public_only) {
-                        Some(items) => found.extend(items),
-                        None => unknown = true,
+                        Lookup::Found(items) => found.extend(items),
+                        Lookup::Unfollowed => unfollowed = true,
+                        Lookup::Untold => untold = true,
                     }
                 }
             }
         }
-        (!found.is_empty() || !unknown).then_some(found)
+        if !found.is_empty() || !(unfollowed || untold) {
+            Lookup::Found(found)
+        } else if unfollowed {
+            Lookup::Unfollowed
+        } else {
+            Lookup::Untold
+        }
     }
 
     /// Whether module `inner` is `outer` or one declared inside it, inline
@@ -1703,35 +1748,40 @@ impl Modules<'_> {
         segs: &[String],
         from: &RustModule,
         seen: &mut HashSet<(String, Option<usize>, String, bool)>,
-    ) -> Option<Vec<Arc<Node>>> {
+    ) -> Lookup<Vec<Arc<Node>>> {
         if segs.len() < 2 {
-            return None;
+            return Lookup::Unfollowed;
         }
-        let (last, prefix) = segs.split_last()?;
+        let Some((last, prefix)) = segs.split_last() else {
+            return Lookup::Unfollowed;
+        };
         match self.walk(prefix, from, 0) {
-            Some(Walked::Outside) => return Some(Vec::new()),
+            Some(Walked::Outside) => return Lookup::Found(Vec::new()),
             Some(Walked::Module(module)) => return self.module_items(&module, last, seen, false),
             None => {}
         }
         let owner = if segs.len() > 2 {
             match self.walk(&segs[..segs.len() - 2], from, 0) {
                 Some(Walked::Module(module)) => module,
-                Some(Walked::Outside) => return Some(Vec::new()),
-                None => return None,
+                Some(Walked::Outside) => return Lookup::Found(Vec::new()),
+                None => return Lookup::Unfollowed,
             }
         } else {
             from.clone()
         };
+        // An owner that can't be told holds no enum here, as one that holds
+        // none: the path names no module either way.
         let enums: Vec<Arc<Node>> = self
             .module_items(&owner, &segs[segs.len() - 2], seen, false)
+            .found()
             .unwrap_or_default()
             .into_iter()
             .filter(|node| node.kind == NodeKind::Enum)
             .collect();
         if enums.is_empty() {
-            return None;
+            return Lookup::Unfollowed;
         }
-        Some(
+        Lookup::Found(
             enums
                 .iter()
                 .flat_map(|item| self.enum_variants(item, last))
@@ -1760,7 +1810,10 @@ impl Modules<'_> {
         let mut ids: Vec<String> = Vec::new();
         for path in paths {
             let from = self.module_at(file, path.at);
-            for node in self.use_path_items(&path.segs, &from, &mut HashSet::new())? {
+            for node in self
+                .use_path_items(&path.segs, &from, &mut HashSet::new())
+                .found()?
+            {
                 if !ids.contains(&node.id) {
                     ids.push(node.id.clone());
                 }
@@ -1796,7 +1849,7 @@ impl Modules<'_> {
                 if layout.globs().next().is_none() {
                     return Some(Arc::new(Vec::new()));
                 }
-                self.glob_items(name, file)
+                self.glob_items(name, file).found()
             });
         lock(&self.tables.use_items).insert(key, ids.clone());
         ids
@@ -1879,30 +1932,37 @@ impl Modules<'_> {
     }
 
     /// The ids of the items named `name` that the globs of `file` bring in.
-    /// `None` when the file has no globs or they can't be followed.
-    fn glob_items(&self, name: &str, file: &str) -> Option<Ids> {
+    /// [`Lookup::Unfollowed`] when the file has no globs, its own braces
+    /// don't close or one of its `use`s can't be read, or a glob can't be
+    /// followed; [`Lookup::Untold`] when a glob reaches a module that can't
+    /// be told.
+    fn glob_items(&self, name: &str, file: &str) -> Lookup<Ids> {
         let key = (file.to_string(), name.to_string());
         if let Some(hit) = lock(&self.tables.glob_items).get(&key) {
             return hit.clone();
         }
-        let ids = self.layout(file).and_then(|layout| {
+        let ids = self.layout(file).map_or(Lookup::Unfollowed, |layout| {
             let globs: Vec<UsePath> = layout.globs().cloned().collect();
             if !layout.followable() || globs.is_empty() {
-                return None;
+                return Lookup::Unfollowed;
             }
-            let items = self.globbed_items(
+            let items = match self.globbed_items(
                 &globs,
                 &|glob: &UsePath| self.module_at(file, glob.at),
                 name,
                 &mut HashSet::new(),
-            )?;
+            ) {
+                Lookup::Found(items) => items,
+                Lookup::Unfollowed => return Lookup::Unfollowed,
+                Lookup::Untold => return Lookup::Untold,
+            };
             let mut ids: Vec<String> = Vec::new();
             for node in items {
                 if !ids.contains(&node.id) {
                     ids.push(node.id.clone());
                 }
             }
-            Some(Arc::new(ids))
+            Lookup::Found(Arc::new(ids))
         });
         lock(&self.tables.glob_items).insert(key, ids.clone());
         ids
@@ -1935,14 +1995,20 @@ pub(crate) fn use_items_at(
 
 /// Whether one of `file`'s globs brings `candidate` in: by the modules they
 /// walk to, when those can be followed (`Some`), and whether the name they
-/// bring in is one item only; `None` when they can't be followed.
+/// bring in is one item only; not when one walks to a module that can't be
+/// told and none can't be followed, whose items are not another module's;
+/// `None` when they can't be followed.
 pub(crate) fn glob_brings_in(
     name: &str,
     candidate: &Node,
     file: &str,
     context: &dyn ResolutionContext,
 ) -> Option<bool> {
-    let ids = modules(context).glob_items(name, file)?;
+    let ids = match modules(context).glob_items(name, file) {
+        Lookup::Found(ids) => ids,
+        Lookup::Untold => return Some(false),
+        Lookup::Unfollowed => return None,
+    };
     if !ids.contains(&candidate.id) {
         return Some(false);
     }
@@ -2112,7 +2178,8 @@ fn scoped_key(reference: &RefView) -> ScopedKey {
 /// its crate's root, to what the last module declares, passes on or globs
 /// in; in a `use`, an enum's variant too. Never a method, an associated item
 /// or a function's local item. `None` when the path names no module the
-/// project holds, or one that holds nothing by that name, and for one whose
+/// project holds, or one that holds nothing by that name or can't be told
+/// (its braces don't close, a `use` of it can't be read), and for one whose
 /// head a `use` takes from the standard library. A path through a type
 /// (`Widget::new`) is left to the rest of resolution.
 pub(crate) fn path_target(
@@ -2167,7 +2234,10 @@ pub(crate) fn path_target(
                 let mut walked = path.segs.clone();
                 walked.extend(segs[1..].iter().cloned());
                 let from = modules.module_at(&reference.file_path, path.at);
-                match modules.use_path_items(&walked, &from, &mut HashSet::new()) {
+                match modules
+                    .use_path_items(&walked, &from, &mut HashSet::new())
+                    .found()
+                {
                     Some(items) => found.extend(items),
                     None => failed = true,
                 }
@@ -2175,19 +2245,24 @@ pub(crate) fn path_target(
             (!failed).then_some(found)
         }
         None => {
-            let mut items = modules.use_path_items(&segs, &from, &mut HashSet::new());
+            let items = modules.use_path_items(&segs, &from, &mut HashSet::new());
             // As a 2015 path, from the crate's root — unless the module
-            // declares the head itself where a `#[path]` puts it.
-            if items.is_none()
+            // declares the head itself where a `#[path]` puts it, or the walk
+            // reached a module that can't be told: the answer is that
+            // module's, not a namesake's at the root.
+            if matches!(items, Lookup::Unfollowed)
                 && bare
                 && !modules
                     .layout(&from.file)
                     .is_some_and(|layout| layout.path_mods.contains(head.as_str()))
                 && let Some(root) = modules.crate_root_module(&reference.file_path)
             {
-                items = modules.use_path_items(&segs, &root, &mut HashSet::new());
+                modules
+                    .use_path_items(&segs, &root, &mut HashSet::new())
+                    .found()
+            } else {
+                items.found()
             }
-            items
         }
     };
     let target = items.and_then(|items| {

@@ -614,7 +614,8 @@ pub(crate) fn is_rust_name_in_scope(
 /// Whether one of the file's globs brings `candidate` in: by the modules
 /// they walk to, when those can be followed, and only when they bring in
 /// one item of the name; else by the module names they end in (upstream
-/// #2714 `rustGlobScope`).
+/// #2714 `rustGlobScope`), though not when a module they walk to can't be
+/// told: no other module's item is what it brings in.
 fn rust_glob_scope(
     name: &str,
     candidate: &Node,
