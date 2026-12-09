@@ -210,6 +210,14 @@ fn initialize_matches_golden() {
         json!(env!("CARGO_PKG_VERSION")),
         "serverInfo.version must equal the running crate version"
     );
+    // The title and the icon hosts may show in place of the name.
+    parity::assert_server_brand(&a["serverInfo"], "initialize");
+    for field in ["title", "icons"] {
+        assert_eq!(
+            g["serverInfo"][field], a["serverInfo"][field],
+            "serverInfo.{field} must equal the golden's"
+        );
+    }
     assert_eq!(
         g["instructions"], a["instructions"],
         "instructions must be byte-identical to the golden"

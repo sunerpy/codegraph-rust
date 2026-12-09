@@ -240,10 +240,41 @@ fn normalized_lines(t: &str) -> Vec<String> {
     lines
 }
 
+/// Assert an `initialize` answer's `serverInfo` names the server for hosts:
+/// title `CodeGraph` and exactly one icon, an embedded SVG with only `src` and
+/// `mimeType`. `sizes` stays off: an SDK that typed it as a string fails the
+/// whole handshake on the array form the spec settled on.
+pub fn assert_server_brand(server_info: &Value, ctx: &str) {
+    assert_eq!(
+        server_info["title"],
+        json!("CodeGraph"),
+        "{ctx}: serverInfo.title"
+    );
+    let icons = server_info["icons"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{ctx}: serverInfo.icons must be an array: {server_info}"));
+    assert_eq!(icons.len(), 1, "{ctx}: exactly one icon: {server_info}");
+    let icon = icons[0].as_object().expect("icon object");
+    let mut keys: Vec<&str> = icon.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["mimeType", "src"], "{ctx}: icon keys");
+    assert_eq!(
+        icon["mimeType"],
+        json!("image/svg+xml"),
+        "{ctx}: icon mimeType"
+    );
+    let src = icon["src"].as_str().expect("icon src string");
+    assert!(
+        src.starts_with("data:image/svg+xml;base64,"),
+        "{ctx}: icon src must be an embedded SVG: {src}"
+    );
+}
+
 /// Assert two response `Value`s are structurally equal for the given fixture,
 /// using the SAME comparison `golden_mcp.rs` applies:
 /// - initialize: negotiated protocolVersion + capabilities + serverInfo.name +
-///   instructions match.
+///   instructions match, the new response carries the server's title and icon
+///   ([`assert_server_brand`]), and both equal the golden's.
 /// - tools/list: tool names + order + inputSchema value-equality.
 /// - tool results: content[0].type + isError + sorted non-empty text line-set.
 /// - errors: error.code + error.message.
@@ -278,6 +309,13 @@ pub fn assert_parity(fixture: &str, old: &Value, new: &Value, ctx: &str) {
                 old_result["serverInfo"]["name"], new_result["serverInfo"]["name"],
                 "{ctx}: serverInfo.name mismatch"
             );
+            assert_server_brand(&new_result["serverInfo"], ctx);
+            for field in ["title", "icons"] {
+                assert_eq!(
+                    old_result["serverInfo"][field], new_result["serverInfo"][field],
+                    "{ctx}: serverInfo.{field} mismatch"
+                );
+            }
             assert_eq!(
                 old_result["instructions"], new_result["instructions"],
                 "{ctx}: instructions must be byte-identical"
