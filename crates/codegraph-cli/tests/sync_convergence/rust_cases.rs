@@ -1563,3 +1563,62 @@ pub fn rust_module_path_follows_an_item_into_an_inline_module_ahead_of_its_glob(
         .edge_before("function go", "calls", "function x @src/run.rs")
         .edge_after("function go", "calls", "function x @src/prelude.rs")
 }
+
+/// `src/sync/prelude.rs` reaches the root's `helper` through `super::super`,
+/// a walk up through `sync`'s module, which `src/sync/mod.rs` gives.
+fn rust_walk_up_through_a_module_file(prelude: &'static str, sync: bool) -> Case {
+    let case = Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "mod sync;\n\npub fn helper() {}\n")
+        .file("src/sync/prelude.rs", prelude);
+    if sync {
+        case.file("src/sync/mod.rs", "mod prelude;\n")
+    } else {
+        case
+    }
+}
+
+const RUST_WALK_UP_USE: &str = "use super::super::helper;\n";
+const RUST_WALK_UP_PATH: &str = "pub fn go() {\n    super::super::helper();\n}\n";
+
+/// Upstream #3014: `src/sync/mod.rs` goes, so the walk can't climb out of
+/// `sync`, and `use super::super::helper;` in `src/sync/prelude.rs` links
+/// nothing, as on a fresh index.
+pub fn rust_use_up_through_a_module_leaves_its_item_as_the_modules_file_goes() -> Case {
+    rust_walk_up_through_a_module_file(RUST_WALK_UP_USE, true)
+        .remove("src/sync/mod.rs")
+        .edge_before(
+            "file:src/sync/prelude.rs",
+            "imports",
+            "function helper @src/lib.rs",
+        )
+        .no_edge_after("file:src/sync/prelude.rs", "imports", "function helper")
+}
+
+/// And the file comes: the `use` links the root's `helper`.
+pub fn rust_use_up_through_a_module_links_its_item_as_the_modules_file_comes() -> Case {
+    rust_walk_up_through_a_module_file(RUST_WALK_UP_USE, false)
+        .write("src/sync/mod.rs", "mod prelude;\n")
+        .no_edge_before("file:src/sync/prelude.rs", "imports", "function helper")
+        .edge_after(
+            "file:src/sync/prelude.rs",
+            "imports",
+            "function helper @src/lib.rs",
+        )
+}
+
+/// The same through a path (`super::super::helper()`).
+pub fn rust_module_path_up_through_a_module_leaves_its_item_as_the_modules_file_goes() -> Case {
+    rust_walk_up_through_a_module_file(RUST_WALK_UP_PATH, true)
+        .remove("src/sync/mod.rs")
+        .edge_before("function go", "calls", "function helper @src/lib.rs")
+        .no_edge_after("function go", "calls", "function helper")
+}
+
+/// And the file comes.
+pub fn rust_module_path_up_through_a_module_links_its_item_as_the_modules_file_comes() -> Case {
+    rust_walk_up_through_a_module_file(RUST_WALK_UP_PATH, false)
+        .write("src/sync/mod.rs", "mod prelude;\n")
+        .no_edge_before("function go", "calls", "function helper")
+        .edge_after("function go", "calls", "function helper @src/lib.rs")
+}
