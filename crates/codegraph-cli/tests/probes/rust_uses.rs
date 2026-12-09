@@ -2410,3 +2410,97 @@ fn a_use_in_a_function_leaves_a_sibling_without_a_glob_to_its_module() {
         "{report}"
     );
 }
+
+// ----- a `use` tree of any length, and one that can't be read --------------
+
+const LONG_USE_RUN: &str = "use crate::prelude::Widget;
+
+pub fn make(widget: Widget) -> Widget {
+    widget
+}
+";
+
+fn long_use_project(prelude: &str, types: &str) -> Indexed {
+    index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod types;\npub mod decoy;\npub mod prelude;\npub mod run;\n",
+        ),
+        ("src/types.rs", types),
+        ("src/decoy.rs", "pub struct Widget;\n"),
+        ("src/prelude.rs", prelude),
+        ("src/run.rs", LONG_USE_RUN),
+    ])
+}
+
+/// A `use` tree runs to its `;` however long it is: a re-export listing
+/// 150 names past 2,000 bytes (`pub use crate::types::{Widget, …};`) is
+/// what a `use` of one of them through its module reaches, ahead of a
+/// namesake elsewhere (colby's `use` pattern reads at most 2,000 bytes;
+/// KNOWN_DIFFS).
+#[test]
+fn a_use_tree_past_two_thousand_bytes_is_read_whole() {
+    let names: Vec<String> = (0..150)
+        .map(|index| format!("GeneratedType{index:03}"))
+        .collect();
+    let prelude = format!("pub use crate::types::{{Widget, {}}};\n", names.join(", "));
+    assert!(prelude.len() > 2_000, "{}", prelude.len());
+    let mut types = String::from("pub struct Widget;\n");
+    for name in &names {
+        types.push_str(&format!("pub struct {name};\n"));
+    }
+    let project = long_use_project(&prelude, &types);
+    let graph = project.graph();
+    assert_eq!(
+        targets_of(graph, "src/run.rs", "Widget", &["references"]),
+        strings(&["src/types.rs@1"]),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A `use` whose `;` never comes leaves its file's modules unread, so a
+/// name walked through them is left to name matching: the one `Widget`
+/// the project declares.
+#[test]
+fn a_use_cut_short_leaves_its_module_to_name_matching() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod types;\npub mod prelude;\npub mod run;\n",
+        ),
+        ("src/types.rs", "pub struct Widget;\n"),
+        ("src/prelude.rs", "pub use crate::types::Widget\n"),
+        ("src/run.rs", LONG_USE_RUN),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        targets_of(graph, "src/run.rs", "Widget", &["references"]),
+        strings(&["src/types.rs@1"]),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A `use` tree whose braces don't pair before its `;` can't be read: its
+/// file's modules are left unread, and the name to name matching, never
+/// to what the half-read path walks to.
+#[test]
+fn a_use_tree_whose_braces_dont_pair_leaves_its_module_to_name_matching() {
+    let project = long_use_project("pub use crate::types::{Widget; }\n", "pub struct Gadget;\n");
+    let graph = project.graph();
+    assert_eq!(
+        targets_of(graph, "src/run.rs", "Widget", &["references"]),
+        strings(&["src/decoy.rs@1"]),
+        "{}",
+        graph.report()
+    );
+}
