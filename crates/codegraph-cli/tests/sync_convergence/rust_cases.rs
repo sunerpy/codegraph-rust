@@ -3360,3 +3360,37 @@ pub fn rust_use_of_a_module_step_converges_as_it_gains_an_outside_glob() -> Case
     )
     .no_edge_before("function go", "calls", "function x")
 }
+
+// A module below `src/m.rs` that reaches a name of it through `super::`
+// while `src/m.rs` holds nothing of the name and then binds it by a
+// private `use` from the standard library or an outside crate:
+// `src/m/sub.rs` writes `use super::q::x;`, or `use super::*;` and `use
+// q::x;`, and calls `x()` beside a namesake `pub fn x()` at the root. The
+// state where `src/m.rs` holds no `q` is pinned: no edge to the root's
+// `x`.
+
+fn rust_name_reached_through_the_parent(sub: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_DEP_MANIFEST_2018)
+        .file("src/lib.rs", "pub mod m;\npub fn x() {}\n")
+        .file("src/m/sub.rs", sub)
+        .file("src/m.rs", "pub mod sub;\n")
+}
+
+/// `src/m.rs` gains `use std::q;`; `src/m/sub.rs` writes `use
+/// super::q::x;`.
+pub fn rust_use_through_the_parent_converges_as_it_binds_the_step_from_std() -> Case {
+    rust_name_reached_through_the_parent("pub fn go() {\n    use super::q::x;\n    x();\n}\n")
+        .write("src/m.rs", "pub mod sub;\nuse std::q;\n")
+        .no_edge_before("function go", "calls", "function x")
+}
+
+/// `src/m.rs` gains `use futures::q;`; `src/m/sub.rs` globs it by `use
+/// super::*;` and writes `use q::x;`.
+pub fn rust_glob_of_the_parent_converges_as_it_binds_a_name_from_an_outside_crate() -> Case {
+    rust_name_reached_through_the_parent(
+        "use super::*;\npub fn go() {\n    use q::x;\n    x();\n}\n",
+    )
+    .write("src/m.rs", "pub mod sub;\nuse futures::q;\n")
+    .no_edge_before("function go", "calls", "function x")
+}
