@@ -626,6 +626,147 @@ mod tests {
         assert_eq!(all, reads.len(), "a file read twice: {reads:?}");
     }
 
+    // Readings that a cheaper look at the text, before any parse, must keep.
+    // Each source holds one test `cfg` only, so an earlier one cannot let
+    // the parse happen anyway.
+
+    /// `line` of `source` judged inside a test module, both alone and as a
+    /// node of the file through the shared reading.
+    fn inside(source: &str, line: i64) -> bool {
+        let alone = in_cfg_test_module(source, line);
+        let files = [("src/a.rs", source)];
+        let read = is_test_code(&rust_node("src/a.rs", line), reader(&files));
+        assert_eq!(alone, read, "line {line} of {source:?}");
+        alone
+    }
+
+    #[test]
+    fn a_test_cfg_on_its_module_line_over_several_lines_or_spaced_out_is_read() {
+        for (source, line) in [
+            // On the module's line.
+            ("pub fn a() {}\n#[cfg(test)] mod t {\n    fn b() {}\n}\n", 3),
+            // Over several lines, inside `all(…)` or alone.
+            (
+                "pub fn a() {}\n#[cfg(all(\n    feature = \"x\",\n    test,\n))]\nmod t {\n    fn b() {}\n}\n",
+                7,
+            ),
+            ("#[cfg(\n    test\n)]\nmod t {\n    fn b() {}\n}\n", 5),
+            // Whitespace inside the attribute.
+            ("#[cfg( test )]\nmod t {\n    fn b() {}\n}\n", 3),
+            (
+                "# [ cfg ( all ( unix , test ) ) ]\nmod t {\n    fn b() {}\n}\n",
+                3,
+            ),
+            ("#[cfg(\u{a0}test)]\nmod t {\n    fn b() {}\n}\n", 3),
+            ("#[cfg(test)]\r\nmod t {\r\n    fn b() {}\r\n}\r\n", 3),
+        ] {
+            assert!(inside(source, line), "line {line} of {source:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_up_to_a_test_modules_line_is_outside_and_the_next_inside() {
+        let source = concat!(
+            "fn a() {\n",      // 1
+            "}\n",             // 2: right before the attribute
+            "#[cfg(test)]\n",  // 3
+            "mod t {\n",       // 4
+            "    fn b() {}\n", // 5
+            "}\n",             // 6
+            "#[cfg(test)]\n",  // 7
+            "mod u {\n",       // 8
+            "    fn c() {}\n", // 9
+            "}\n",             // 10
+            "fn d() {}\n",     // 11
+        );
+        for (line, test) in [
+            (1, false),
+            (2, false),
+            (3, false),
+            (4, false),
+            (5, true),
+            (6, true),
+            (7, false),
+            (8, false),
+            (9, true),
+            (11, false),
+        ] {
+            assert_eq!(inside(source, line), test, "line {line}");
+        }
+    }
+
+    #[test]
+    fn a_parent_declares_a_test_module_however_its_cfg_is_written() {
+        for parent in [
+            "#[cfg(test)] mod tests;\n",
+            "#[cfg(test)]\n#[allow(dead_code)]\n// helpers\n#[rustfmt::skip]\npub(crate) mod tests;\n",
+            "pub fn a() {}\n#[cfg(all(\n    unix,\n    test\n))]\nmod tests;\n",
+            "#[cfg( test )]\nmod tests;\n",
+            "#[cfg(test)]\nmod r#tests;\n",
+        ] {
+            let files = [("src/store.rs", parent)];
+            assert!(
+                in_cfg_test_file("src/store/tests.rs", reader(&files)),
+                "{parent:?}"
+            );
+            assert!(
+                is_test_code(&rust_node("src/store/tests.rs", 1), reader(&files)),
+                "{parent:?}"
+            );
+        }
+        // Only a declaration after the test `cfg` is under it.
+        let files = [("src/store.rs", "mod early;\n#[cfg(test)]\nmod late;\n")];
+        assert!(!in_cfg_test_file("src/store/early.rs", reader(&files)));
+        assert!(in_cfg_test_file("src/store/late.rs", reader(&files)));
+    }
+
+    #[test]
+    fn a_plain_declaration_in_a_file_with_no_cfg_leads_down_from_a_test_module() {
+        for (middle, child) in [
+            ("src/store/tests.rs", "src/store/tests/type.rs"),
+            ("src/store/tests/mod.rs", "src/store/tests/type/mod.rs"),
+        ] {
+            let files = [
+                ("src/store.rs", "#[cfg(test)]\nmod tests;\n"),
+                (middle, "use super::*;\n\npub mod r#type;\n"),
+            ];
+            assert!(in_cfg_test_file(child, reader(&files)), "{child}");
+            assert!(
+                is_test_code(&rust_node(child, 1), reader(&files)),
+                "{child}"
+            );
+        }
+        // The name in a comment or an inline block declares nothing.
+        let files = [
+            ("src/store.rs", "#[cfg(test)]\nmod tests;\n"),
+            (
+                "src/store/tests.rs",
+                "// mod helper;\nmod inner {\n    mod helper;\n}\n",
+            ),
+        ];
+        assert!(!in_cfg_test_file(
+            "src/store/tests/helper.rs",
+            reader(&files)
+        ));
+    }
+
+    #[test]
+    fn a_caller_judged_by_its_path_or_qualified_name_reads_no_source() {
+        let reads = RefCell::new(0);
+        let read = |_: &str| {
+            *reads.borrow_mut() += 1;
+            Some("#[cfg(test)]\nmod tests {\n    fn f() {}\n}\n")
+        };
+        let mut tests = TestCode::new(read);
+        let example = rust_node("examples/demo/src/main.rs", 3);
+        assert!(tests.is_test_code(&example));
+        let mut scoped = rust_node("src/store.rs", 3);
+        scoped.qualified_name = "store::tests::f".to_string();
+        assert!(tests.is_test_code(&scoped));
+        drop(tests);
+        assert_eq!(reads.into_inner(), 0);
+    }
+
     /// This module is production code, so the engine's test predicates must
     /// not read its file as a test. A file they match is ranked down and left
     /// out of explore, and the resolver's test-suite rule, which needs
