@@ -1379,11 +1379,12 @@ to match.
   goes, and a module with such a glob that stops or starts closing its
   braces change no answer for a name the module does not hold, which a sync
   does not touch. The fallbacks stay where the walk leaves the project or
-  can't be followed: a name a `use` takes from the standard library or an
-  outside crate, a module a `#[path]` attribute names, a module that an
-  outside crate's glob may bring in (from outside the module, a lookup
-  through it finds nothing there, two entries below), two modules of one
-  name that two globs bring in, a `crate::` with no single root (in a 2015 crate, the root a bare `use`
+  can't be followed: a path's head that the module the path is written in
+  takes by its own `use` from the standard library or an outside crate, or
+  that only its own glob of an outside crate may bring in (past the head,
+  and through another module's glob, such a name is no module of the
+  project, two entries below), a module a `#[path]` attribute names, two
+  modules of one name that two globs bring in, a `crate::` with no single root (in a 2015 crate, the root a bare `use`
   path starts from too), a `super::` above one, and a walk deeper than eight
   steps. A file under no manifest knows no outside crate, so there a path
   from one (`use mio::Registry;` in a copy of tokio's `src/` alone) names
@@ -1408,40 +1409,47 @@ to match.
   privacy does (`crate::net::gzip::write()` through net's `pub use
   crate::store::*;`). colby walks a glob's own path without globs; here
   that walk reads them as any step does, and the steps under way end a
-  cycle. A glob that reaches an outside crate, or that can't be followed,
-  leaves the step unfollowed here, where colby skips it (a step past a
-  path's head written outside the module, which only such a glob may fill,
-  leaves the project instead, next entry), and two globs that bring in two
-  modules of one name leave it unfollowed, where colby takes the first, as
-  does a module one glob brings in beside a glob of an outside crate
-  (`rust_modules.rs`).
+  cycle. Beside a glob that reaches an outside crate, a module a glob of
+  the project brings in is the step's, as colby's skip of the outside glob
+  gives (Rust compiles a path through the name only where the outside glob
+  brings in none of it); where none does, the name is one only an outside
+  crate may fill (next entry). A glob that can't be followed leaves the step
+  unfollowed, and two globs that bring in two modules of one name leave it
+  unfollowed, where colby takes the first (`rust_modules.rs`).
 - **A Rust lookup through a module only an outside crate may fill (#3014,
   #3334).** colby skips a glob that reaches an outside crate when it looks
   a module up through globs (`rustGlobbedSubmodule`, name-matcher.ts 11716
-  at `461a5d87`), and a walk that then finds no module is unknown: a glob
-  of it counts as unknown (`rustGlobbedItems`, 11895-11899), a `use` path
-  through it gives null (`rustUsePathItems`, 11930), so `rustUseItemsAt`
-  gives no ids and name matching picks the name (12216, 12225). So
-  `use self::b::b::x;` in `src/lib.rs`, through `pub mod b { pub use b::*;
-  pub(crate) use futures::*; }` of `src/b.rs`, links the root's `fn x`, as
-  `use crate::m::q::x;` does where `src/m.rs` holds no `q` and writes
-  `pub(crate) use futures::*;` or `use std::q;`. Here, for a lookup
-  through a module from outside it (a path or a glob written outside the
-  module, and in turn the modules that lookup goes through), a `use` or a
-  glob of the module whose path leaves the project by a step only the
-  standard library or an outside crate may hold there (a name a `use`
-  takes from outside the project, `io` of `io::*` beside `use std::io;`
-  included, or a name nothing of the project brings in and an outside
-  crate's glob may) brings in no item of the project, as one that names an
-  outside crate brings in none, and a step past the path's head that names
-  such a name leaves the project, as a path from an outside crate does:
-  both links above are none, with the outside glob or the `use` and
-  without it, so its coming or going changes no answer outside the module.
-  The fallback stays for a path whose head leaves the project, for a path
-  written inside the module, for a bare name the module's own globs would
-  bring in (the files below the module re-resolve whole when such a glob
-  comes or goes), and where a glob of the project brings the name in beside
-  such a glob (`rust_modules.rs`).
+  at `461a5d87`), and a `use` whose walk leaves the project when it looks a
+  step up (`rustSubmodule`, 11682; a step past a path's head reads no glob,
+  11783), and a walk that then finds no module is unknown: a glob of it
+  counts as unknown (`rustGlobbedItems`, 11895-11899), a `use` path through
+  it gives null (`rustUsePathItems`, 11926-11930; `rustPathsItems`, 11967),
+  so `rustUseItemsAt` gives no ids and name matching picks the name (12216,
+  12225). So `use self::b::b::x;` in `src/lib.rs`, through `pub mod b {
+  pub use b::*; pub(crate) use futures::*; }` of `src/b.rs`, links the
+  root's `fn x`, as `use crate::m::q::x;` does where `src/m.rs` holds no `q`
+  and writes `pub(crate) use futures::*;` or `use std::q;`, as `use
+  super::q::x;` in `src/m/sub.rs` does there, as `use q::x;` does in a
+  module that globs `src/m.rs` or binds `use crate::m::q;`, and as `use
+  helper::run;` does in `src/a.rs` under `use super::*;` where the root
+  writes `use futures::*;` and the project holds no `helper`. Here a name a
+  module holds only from the standard library or an outside crate (a name
+  a `use` takes from outside the project, `io` of `io::*` beside `use
+  std::io;` included, or a name nothing of the project brings in and an
+  outside crate's glob may) is no module of the project at a step past a
+  path's head, wherever the path is written, and where a glob of another
+  module would bring it in; and for a lookup through a module from outside
+  it (a path or a glob written outside the module, and in turn the modules
+  that lookup goes through), a `use` or a glob of the module whose path
+  leaves the project by such a step brings in no item of the project, as
+  one that names an outside crate brings in none. Every link above is
+  none, with the outside glob or the `use` and without it, so its coming
+  or going changes no answer in another file. The fallback stays only for
+  a path's head that the module it is written in binds so by its own `use`
+  or glob (`use futures::q;`, `use std::io;`, `use futures::*;`), for a path
+  whose head names an outside crate, and for a bare name the module's own
+  globs would bring in (the files below the module re-resolve whole when
+  such a glob comes or goes) (`rust_modules.rs`).
 - **A Rust walk through a `#[path]` module that a glob elsewhere reaches
   (known gap, unreleased).** A walk that reaches a module whose file a
   `#[path]` attribute or a `cfg_attr` path sets can't be followed and falls

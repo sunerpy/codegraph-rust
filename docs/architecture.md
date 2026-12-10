@@ -1320,7 +1320,9 @@ and whether its braces close and its `use`s read, and a sync compares a changed
 file's row before and after the change and touches the names whose reach moved — the name
 and item of a module-level `use` that came or went, and what a path finds in the module of
 its name the module's globs bring in, which the `use` shadows or no longer does (`use std::q;`
-beside `pub use crate::c::*;`); for a glob, and for a `use` that binds a
+beside `pub use crate::c::*;`; a module name such a `use` binds from `std` or an outside crate is
+no module of the project to a step past a path's head or to another module's glob or `use`, so the
+files that reach it so need no touch); for a glob, and for a `use` that binds a
 module (`pub use crate::a as m;`, whose paths end in the module's items), the items (and what
 they pass on, through their own globs) of the modules named like the path's last segment,
 or like a name a `use` renames to it, a file's own or one declared inline in any file (all of
@@ -1356,9 +1358,10 @@ segment; a module whose braces don't close or a `use` of which doesn't read, or 
 `#[path]` module; a `use` it passes on that binds a module from outside the project), a path through
 it may fall back to name matching for any name, and the files below the glob's module re-resolve
 whole instead (a path or a glob written outside that module finds no item of the project that only a
-glob or `use` of it leaving the project may bring in, nor a module past its head that only such a
-one may hold, so those files need no touch for a glob of `std` or an outside crate, or one through a
-step only they may fill); a `pub` glob passes those
+glob or `use` of it leaving the project may bring in, and no path, wherever it is written, finds a
+module past its head, or through another module's glob, that only such a one may hold, so those
+files need no touch for a glob of `std` or an outside crate, or one through a step only they may
+fill); a `pub` glob passes those
 modules on to a path through its module from anywhere, so the names a path finds in them (the
 items of their inline modules and what every Rust file below them passes on, through the `pub`
 `use`s and globs of the modules it names, in turn) are touched too; when a module declared `pub`

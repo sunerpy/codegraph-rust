@@ -20,7 +20,11 @@
 //! - a module-level `use` that came or went: the name it binds and the item
 //!   its path ends in, and what a path finds in the module of that name the
 //!   module's globs bring in, which the `use` shadows or no longer does
-//!   (`use std::q;` beside `pub use crate::c::*;`); for one that binds a
+//!   (`use std::q;` beside `pub use crate::c::*;`); a module name such a
+//!   `use` binds from the standard library or an outside crate is no module
+//!   of the project to a step past a path's head or to another module's
+//!   glob or `use`, so the files that reach it so need no touch; for one
+//!   that binds a
 //!   module (`pub use crate::a as m;`), whose paths end in the module's
 //!   items, what the modules it may name pass on: the modules named like
 //!   the path's last segment or like a name a `use` renames to it, a
@@ -44,7 +48,9 @@
 //!   `#[path]` module; a `use` it passes on that binds a module from outside
 //!   the project. A path or a glob written outside the glob's module finds
 //!   no item of the project there that only such a glob of the standard
-//!   library or an outside crate may bring in, nor a module past its head
+//!   library or an outside crate may bring in, and no path, wherever it is
+//!   written, finds a module past its head, or through another module's
+//!   glob, that only such a glob may fill
 //!   ([`codegraph_resolve::rust_modules`]), so the files outside need no
 //!   touch for one. A `pub` glob also passes those modules on to a path
 //!   through its module from elsewhere: what a path finds in them;
