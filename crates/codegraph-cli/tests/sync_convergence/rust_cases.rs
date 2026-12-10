@@ -2935,3 +2935,71 @@ pub fn rust_bin_module_path_converges_as_its_mod_line_comes() -> Case {
             "function deep @src/bin/tool/helper/inner.rs",
         )
 }
+
+// A restricted `pub` changes reach: what `src/run.rs`'s globs of
+// `crate::outer::mid` and `crate::other` bring in changes with it, though
+// no node changes. `mid`'s `pub(super)` reaches `outer` alone; `pub` and
+// `pub(crate)` reach `run`, where two globs of one name link neither.
+
+fn rust_run_globs_mid_and_other(mid: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "pub mod outer;\npub mod other;\npub mod x;\npub mod run;\n",
+        )
+        .file("src/outer/mod.rs", "pub mod mid;\n")
+        .file("src/outer/mid.rs", mid)
+        .file("src/outer/mid/sync.rs", "pub fn lock() {}\n")
+        .file("src/x.rs", "pub fn take() {}\n")
+        .file("src/other.rs", "pub mod sync;\npub fn take() {}\n")
+        .file("src/other/sync.rs", "pub fn lock() {}\n")
+        .file(
+            "src/run.rs",
+            "use crate::outer::mid::*;\nuse crate::other::*;\n\npub fn go() {\n    sync::lock();\n    \
+             take();\n}\n",
+        )
+}
+
+/// An item's `pub(super)` becomes `pub`.
+pub fn rust_glob_converges_as_an_items_restricted_pub_widens() -> Case {
+    rust_run_globs_mid_and_other("pub fn helper() {}\npub(super) fn take() {}\n")
+        .write("src/outer/mid.rs", "pub fn helper() {}\npub fn take() {}\n")
+        .edge_before("function go", "calls", "function take @src/other.rs")
+        .no_edge_after("function go", "calls", "function take")
+}
+
+/// An item's `pub` becomes `pub(super)`.
+pub fn rust_glob_converges_as_an_items_pub_is_restricted() -> Case {
+    rust_run_globs_mid_and_other("pub fn helper() {}\npub fn take() {}\n")
+        .write(
+            "src/outer/mid.rs",
+            "pub fn helper() {}\npub(super) fn take() {}\n",
+        )
+        .no_edge_before("function go", "calls", "function take")
+        .edge_after("function go", "calls", "function take @src/other.rs")
+}
+
+/// A `use`'s `pub(super)` becomes `pub`.
+pub fn rust_glob_converges_as_a_uses_restricted_pub_widens() -> Case {
+    rust_run_globs_mid_and_other("pub(super) use crate::x::take;\n")
+        .write("src/outer/mid.rs", "pub use crate::x::take;\n")
+        .edge_before("function go", "calls", "function take @src/other.rs")
+        .no_edge_after("function go", "calls", "function take")
+}
+
+/// A `use`'s `pub(crate)` becomes `pub(super)`.
+pub fn rust_glob_converges_as_a_uses_crate_pub_narrows() -> Case {
+    rust_run_globs_mid_and_other("pub(crate) use crate::x::take;\n")
+        .write("src/outer/mid.rs", "pub(super) use crate::x::take;\n")
+        .no_edge_before("function go", "calls", "function take")
+        .edge_after("function go", "calls", "function take @src/other.rs")
+}
+
+/// A module's `pub(super)` becomes `pub`.
+pub fn rust_glob_converges_as_a_modules_restricted_pub_widens() -> Case {
+    rust_run_globs_mid_and_other("pub(super) mod sync;\n")
+        .write("src/outer/mid.rs", "pub mod sync;\n")
+        .edge_before("function go", "calls", "function lock @src/other/sync.rs")
+        .no_edge_after("function go", "calls", "function lock")
+}
