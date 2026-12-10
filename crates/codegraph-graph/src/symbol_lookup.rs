@@ -8,11 +8,12 @@
 //! then the exact-name index of their last part, and are kept only when
 //! [`matches_symbol`] accepts them: the written scope must end the qualified
 //! name on a scope boundary; for languages whose hierarchy lives in the path
-//! (Rust modules, Python and Go packages) the path may name the module; and
-//! last, a package may lead the scope inside it (`gin.Context.Next`). A Go
-//! package qualifier also matches the package the file's `package` clause
-//! declares ([`GoPackages`]), which the caller reads only from a file it has
-//! proven inside the project and unchanged since it was indexed.
+//! (Rust and Lua modules, Python and Go packages) the path may name the
+//! module; and last, a package may lead the scope inside it
+//! (`gin.Context.Next`). A Go package qualifier also matches the package the
+//! file's `package` clause declares ([`GoPackages`]), which the caller reads
+//! only from a file it has proven inside the project and unchanged since it
+//! was indexed.
 //!
 //! The MCP tools, the CLI's `callers`, `callees` and `impact`, explore and the
 //! viewer's flow search all resolve a written name through this module.
@@ -119,9 +120,16 @@ fn is_type_member(kind: NodeKind) -> bool {
 
 /// Languages whose modules are files or folders and never appear in a
 /// qualified name, so a path qualifier can stand for the module a method's
-/// type sits in: `stage_apply::run`, `views.get`, a Go `format.price`.
+/// type sits in: `stage_apply::run`, `views.get`, a Go `format.price`. Lua
+/// joins colby's three (KEEP-RUST): a module is a file returning a table
+/// (`local _M = {}`) whose local name the file never shares, so Kong's
+/// `function _M.get_raw_path()` in `kong/pdk/request.lua` is
+/// `kong.request.get_raw_path` only through its path.
 fn keeps_modules_in_paths(language: Language) -> bool {
-    matches!(language, Language::Rust | Language::Python | Language::Go)
+    matches!(
+        language,
+        Language::Rust | Language::Python | Language::Go | Language::Lua
+    )
 }
 
 /// A block comment, across lines.
@@ -266,10 +274,10 @@ pub fn matches_symbol_in(node: &Node, symbol: &str, go_packages: Option<&GoPacka
         return true;
     }
 
-    // Stage 2: file-path containment. Rust modules and Python and Go packages
-    // are encoded in the path, not the qualified name. Elsewhere a file or
-    // folder names no type: a member of a type matches here only when the
-    // path qualifier is its type's own name, so a `Format.cs` holding
+    // Stage 2: file-path containment. Rust and Lua modules and Python and Go
+    // packages are encoded in the path, not the qualified name. Elsewhere a
+    // file or folder names no type: a member of a type matches here only when
+    // the path qualifier is its type's own name, so a `Format.cs` holding
     // `LegacyFormat` does not make it `Format`.
     let hints: Vec<&str> = parts[..parts.len() - 1]
         .iter()
