@@ -6806,45 +6806,54 @@ fn fts_term_spans(word: &str) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
-/// The byte ranges of `text`'s runs of letters and digits: the parts the
-/// index's unicode61 tokenizer cuts a term into.
-fn letter_runs(text: &str) -> Vec<std::ops::Range<usize>> {
-    let mut runs = Vec::new();
+/// The byte ranges of `text`'s parts: its runs of identifier characters
+/// (letters, digits, `_`, `$`) that hold a letter or digit. The index's
+/// unicode61 tokenizer also cuts a term at `_` and `$`; joining them here
+/// keeps a symbol name such as `x13_1` whole.
+fn identifier_parts(text: &str) -> Vec<std::ops::Range<usize>> {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut parts = Vec::new();
     let mut start = None;
-    for (at, c) in text.char_indices() {
-        match (c.is_alphanumeric(), start) {
+    for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        match (is_part(c), start) {
             (true, None) => start = Some(at),
             (false, Some(from)) => {
-                runs.push(from..at);
+                if text[from..at].chars().any(char::is_alphanumeric) {
+                    parts.push(from..at);
+                }
                 start = None;
             }
             _ => {}
         }
     }
-    if let Some(from) = start {
-        runs.push(from..text.len());
-    }
-    runs
+    parts
 }
 
-/// `word` without the one-letter-or-digit parts the index would read as a
-/// prefix. It reads each full-text term ([`fts_terms`]) as a phrase of the
+/// `word` without the parts of one letter or digit the index would read as
+/// a prefix. It reads each full-text term ([`fts_terms`]) as a phrase of the
 /// term's runs of letters and digits, the last of them a prefix, so a last
-/// run of one letter or digit matches nearly every symbol: the `s` of
-/// `what's`, the `1` of `"retry":1,`, the `0` of `10.0,`. The term is cut
-/// back to the end of its last longer run (`10.0,` → `10`, `v1.2.3` → `v1`),
-/// and a term without one goes whole (`what'`, `"retry":`). A term without
-/// letters or digits stays (`{`, it matches nothing), and so does a word of a
-/// single run (`a`, `(x)`, `x.`).
+/// part holding a single letter or digit matches nearly every symbol: the
+/// `s` of `what's`, the `1` of `"retry":1,`, the `0` of `10.0,`. The term is
+/// cut back to the end of its last part that holds more (`10.0,` → `10`,
+/// `v1.2.3` → `v1`), and a term without one goes whole (`what'`,
+/// `"retry":`). A term without letters or digits stays (`{`, it matches
+/// nothing), and so does a word of a single part (`a`, `(x)`, `x.`,
+/// `x13_1`).
 fn without_one_character_pieces(word: &str) -> std::borrow::Cow<'_, str> {
-    let runs = letter_runs(word);
+    let runs = identifier_parts(word);
     if runs.len() < 2 {
         return std::borrow::Cow::Borrowed(word);
     }
-    let one_character = |run: &std::ops::Range<usize>| word[run.clone()].chars().nth(1).is_none();
+    let one_character = |run: &std::ops::Range<usize>| {
+        word[run.clone()]
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .nth(1)
+            .is_none()
+    };
     let mut cuts: Vec<std::ops::Range<usize>> = Vec::new();
-    // Every run lies inside one term: terms are split at characters that
-    // are neither letters nor digits.
+    // Every part lies inside one term: terms are split at characters no
+    // identifier holds.
     let mut next = 0;
     for term in fts_term_spans(word) {
         let first = next;
@@ -8564,16 +8573,18 @@ mod tests {
         assert!(terms.len() <= MAX_QUERY_TERMS, "{} terms", terms.len());
         // It is searched by its first terms, as one word; a term that ends
         // in a part of one letter or digit is cut back to its last longer
-        // part (`usr_0` to `usr`) or goes (`1,` of `"retry":1,`).
+        // part (`00.000Z` stays, `rec-0000` too) or goes (`1,` of
+        // `"retry":1,`); `_` joins parts (`usr_0` stays).
         fn without_cut_off_parts(term: &str) -> Option<&str> {
             let runs: Vec<&str> = term
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|run| !run.is_empty())
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|run| run.chars().any(|c| c.is_ascii_alphanumeric()))
                 .collect();
+            let longer = |run: &&str| run.chars().filter(|c| c.is_ascii_alphanumeric()).count() > 1;
             match runs.last() {
                 None => Some(term),
-                Some(last) if last.len() > 1 => Some(term),
-                Some(_) => runs.iter().rev().find(|run| run.len() > 1).map(|run| {
+                Some(last) if longer(last) => Some(term),
+                Some(_) => runs.iter().rev().find(|run| longer(run)).map(|run| {
                     let end = run.as_ptr() as usize - term.as_ptr() as usize + run.len();
                     &term[..end]
                 }),
