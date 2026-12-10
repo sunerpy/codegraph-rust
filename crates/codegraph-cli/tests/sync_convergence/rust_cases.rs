@@ -2565,3 +2565,80 @@ pub fn rust_path_past_a_module_converges_as_it_gains_a_pub_glob_of_a_glob() -> C
         .no_edge_before("function go", "calls", "function write")
         .edge_after("function go", "calls", "function write @src/deep/gzip.rs")
 }
+
+// A module that comes or goes in a module with a glob shadows, or no
+// longer shadows, the module of its name the glob brings in: a path whose
+// head a glob of that module finds walks the one or the other.
+
+/// `pub use task::io::Widget;` in `src/io/b/mod.rs` under `pub use
+/// crate::util::*;`; `util`'s `pub use super::*;` brings in the root's
+/// `task`, whose `io` holds `Widget`, until `util` declares an inline `pub
+/// mod task` of its own, which holds no `io`.
+fn rust_head_through_a_glob_shadowed_by_an_inline_module(util: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod io;\npub mod task;\npub mod util;\n")
+        .file("src/task/mod.rs", "pub mod io;\n")
+        .file("src/task/io.rs", "pub struct Widget;\n")
+        .file("src/util/mod.rs", util)
+        .file("src/io/mod.rs", "pub mod b;\n")
+        .file(
+            "src/io/b/mod.rs",
+            "pub use crate::util::*;\npub use task::io::Widget;\n",
+        )
+}
+
+const RUST_UTIL_GLOB_OF_SUPER: &str = "pub use super::*;\n";
+const RUST_UTIL_GLOB_OF_SUPER_WITH_TASK: &str =
+    "pub use super::*;\n\npub mod task {\n    pub const LIMIT: u8 = 1;\n}\n";
+
+/// `util` gains the inline `task`.
+pub fn rust_use_through_a_glob_converges_as_an_inline_module_comes_to_shadow_it() -> Case {
+    rust_head_through_a_glob_shadowed_by_an_inline_module(RUST_UTIL_GLOB_OF_SUPER)
+        .write("src/util/mod.rs", RUST_UTIL_GLOB_OF_SUPER_WITH_TASK)
+        .edge_before(
+            "file:src/io/b/mod.rs",
+            "imports",
+            "struct Widget @src/task/io.rs",
+        )
+        .no_edge_after("file:src/io/b/mod.rs", "imports", "struct Widget")
+}
+
+/// And loses it.
+pub fn rust_use_through_a_glob_converges_as_a_shadowing_inline_module_goes() -> Case {
+    rust_head_through_a_glob_shadowed_by_an_inline_module(RUST_UTIL_GLOB_OF_SUPER_WITH_TASK)
+        .write("src/util/mod.rs", RUST_UTIL_GLOB_OF_SUPER)
+        .no_edge_before("file:src/io/b/mod.rs", "imports", "struct Widget")
+        .edge_after(
+            "file:src/io/b/mod.rs",
+            "imports",
+            "struct Widget @src/task/io.rs",
+        )
+}
+
+/// The file of a `pub mod task;` that `util` declares goes, which held no
+/// `io`: the glob's `task` is no longer shadowed.
+pub fn rust_use_through_a_glob_converges_as_a_shadowing_module_file_goes() -> Case {
+    rust_head_through_a_glob_shadowed_by_an_inline_module("pub use super::*;\npub mod task;\n")
+        .file("src/util/task.rs", "pub const LIMIT: u8 = 1;\n")
+        .remove("src/util/task.rs")
+        .no_edge_before("file:src/io/b/mod.rs", "imports", "struct Widget")
+        .edge_after(
+            "file:src/io/b/mod.rs",
+            "imports",
+            "struct Widget @src/task/io.rs",
+        )
+}
+
+/// A private `mod task;` line comes to hide the root's `task` from a glob
+/// outside `util`, the file staying absent.
+pub fn rust_use_through_a_glob_converges_as_a_private_mod_line_comes_to_hide_it() -> Case {
+    rust_head_through_a_glob_shadowed_by_an_inline_module(RUST_UTIL_GLOB_OF_SUPER)
+        .write("src/util/mod.rs", "pub use super::*;\nmod task;\n")
+        .edge_before(
+            "file:src/io/b/mod.rs",
+            "imports",
+            "struct Widget @src/task/io.rs",
+        )
+        .no_edge_after("file:src/io/b/mod.rs", "imports", "struct Widget")
+}
