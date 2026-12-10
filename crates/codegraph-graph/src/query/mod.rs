@@ -53,10 +53,32 @@ pub fn search_nodes(
     options: &SearchOptions,
     project_name_tokens: &HashSet<String>,
 ) -> rusqlite::Result<Vec<SearchResult>> {
+    search_parsed_nodes(
+        store,
+        query,
+        &parse_query(query),
+        options,
+        project_name_tokens,
+    )
+}
+
+/// [`search_nodes`] for a query its caller has parsed: `parsed` holds the
+/// text that the full-text, substring and fuzzy searches and the scoring
+/// read, and the filters; `words` is what the exact-name lookups and the
+/// multi-segment seeds read, one whitespace-separated word at a time.
+/// [`search_nodes`] hands over the query as typed and as [`parse_query`]
+/// reads it. Explore bounds a long query's text this way, so the filters
+/// stay those of the query as typed, and nothing parses the bounded text
+/// again.
+pub fn search_parsed_nodes(
+    store: &Store,
+    words: &str,
+    parsed: &ParsedQuery,
+    options: &SearchOptions,
+    project_name_tokens: &HashSet<String>,
+) -> rusqlite::Result<Vec<SearchResult>> {
     let limit = options.limit.unwrap_or(100);
     let offset = options.offset.unwrap_or(0);
-
-    let parsed = parse_query(query);
 
     let merged_kinds = if !parsed.kinds.is_empty() {
         merge_unique(&options.kinds, &parsed.kinds)
@@ -92,13 +114,13 @@ pub fn search_nodes(
         results = search_nodes_fuzzy(store, &text, &kinds, &languages, limit, filters)?;
     }
 
-    if !results.is_empty() && !query.is_empty() {
+    if !results.is_empty() && !words.is_empty() {
         let mut existing_ids: HashSet<String> = results.iter().map(|r| r.node.id.clone()).collect();
         let max_fts_score = results
             .iter()
             .map(|r| r.score)
             .fold(f64::NEG_INFINITY, f64::max);
-        let terms: Vec<&str> = query
+        let terms: Vec<&str> = words
             .split_whitespace()
             .filter(|t| t.chars().count() >= 2)
             .collect();
@@ -124,7 +146,7 @@ pub fn search_nodes(
         filters,
         &mut results,
     )?;
-    seed_multi_segment_definers(store, query, &kinds, filters, &mut results)?;
+    seed_multi_segment_definers(store, words, &kinds, filters, &mut results)?;
 
     // The filters once more, before the cut below: every source above applies
     // them already, so this only guards against a source that someday doesn't.
@@ -132,8 +154,8 @@ pub fn search_nodes(
         results.retain(|r| filters.passes(&r.node.name, &r.node.file_path));
     }
 
-    if !results.is_empty() && (!text.is_empty() || !query.is_empty()) {
-        let scoring_query = if !text.is_empty() { &text } else { query };
+    if !results.is_empty() && (!text.is_empty() || !words.is_empty()) {
+        let scoring_query = if !text.is_empty() { &text } else { words };
         for result in &mut results {
             let deprioritized = options
                 .deprioritize

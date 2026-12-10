@@ -24,7 +24,9 @@ use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, resolve_named_symbol_flow,
 };
 use codegraph_graph::query::scoring::normalize_name_token;
-use codegraph_graph::query::{SearchOptions, filter_word_spans, search_nodes};
+use codegraph_graph::query::{
+    ParsedQuery, SearchOptions, filter_word_spans, parse_query, search_nodes, search_parsed_nodes,
+};
 use codegraph_graph::segment_match::get_segment_matches;
 use codegraph_graph::segments::extract_segment_search_words;
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
@@ -4113,15 +4115,16 @@ impl CodeGraphEngine {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let query = bounded_search_query(query);
-        let query = query.as_ref();
-        let seed_names = get_segment_matches(&self.store, &extract_segment_search_words(query), 8)
-            .into_iter()
-            .map(|matched| matched.name)
-            .collect();
-        let results = search_nodes(
+        let search = explore_search_query(query);
+        let seed_names =
+            get_segment_matches(&self.store, &extract_segment_search_words(&search.words), 8)
+                .into_iter()
+                .map(|matched| matched.name)
+                .collect();
+        let results = search_parsed_nodes(
             &self.store,
-            query,
+            &search.words,
+            &search.parsed,
             &SearchOptions {
                 kinds: HIGH_VALUE_KINDS.to_vec(),
                 limit: Some(8),
@@ -6806,82 +6809,74 @@ fn fts_term_spans(word: &str) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
-/// The byte ranges of `text`'s parts: its runs of identifier characters
-/// (letters, digits, `_`, `$`) that hold a letter or digit. The index's
-/// unicode61 tokenizer also cuts a term at `_` and `$`; joining them here
-/// keeps a symbol name such as `x13_1` whole.
-fn identifier_parts(text: &str) -> Vec<std::ops::Range<usize>> {
-    let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    let mut parts = Vec::new();
-    let mut start = None;
-    for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
-        match (is_part(c), start) {
-            (true, None) => start = Some(at),
-            (false, Some(from)) => {
-                if text[from..at].chars().any(char::is_alphanumeric) {
-                    parts.push(from..at);
-                }
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    parts
+/// Whether a full-text term holds one letter or digit and no more (`s`,
+/// `1,`, `x`).
+fn holds_one_letter_or_digit(term: &str) -> bool {
+    let mut letters = term.chars().filter(|c| c.is_alphanumeric());
+    letters.next().is_some() && letters.next().is_none()
 }
 
-/// `word` without the parts of one letter or digit the index would read as
-/// a prefix. It reads each full-text term ([`fts_terms`]) as a phrase of the
-/// term's runs of letters and digits, the last of them a prefix, so a last
-/// part holding a single letter or digit matches nearly every symbol: the
-/// `s` of `what's`, the `1` of `"retry":1,`, the `0` of `10.0,`. The term is
-/// cut back to the end of its last part that holds more (`10.0,` → `10`,
-/// `v1.2.3` → `v1`), and a term without one goes whole (`what'`,
-/// `"retry":`). A term without letters or digits stays (`{`, it matches
-/// nothing), and so does a word of a single part (`a`, `(x)`, `x.`,
-/// `x13_1`).
-fn without_one_character_pieces(word: &str) -> std::borrow::Cow<'_, str> {
-    let runs = identifier_parts(word);
-    if runs.len() < 2 {
+/// `word` without its pieces: the full-text terms ([`fts_terms`]) of one
+/// letter or digit of a word the search reads as two or more terms, such as
+/// the `s` of `what's`, the `t` of `doesn't` or the `1,` of `"retry":1,`.
+/// The index reads every term as a prefix, so each such term costs the
+/// search a read of every indexed word that starts with its letter or digit.
+/// Only the term goes: the characters around it stay, and every other term
+/// stays whole, its own parts of one letter or digit included (`Point.x`,
+/// `i18n.t`, `a.b.c`, `10.0,`). A word read as one term keeps it (`a`,
+/// `(x)`, `x.`, `or:2`, whose `or` the search drops).
+fn without_pieces(word: &str) -> std::borrow::Cow<'_, str> {
+    let pieces: Vec<std::ops::Range<usize>> = fts_term_spans(word);
+    if pieces.len() < 2 {
         return std::borrow::Cow::Borrowed(word);
     }
-    let one_character = |run: &std::ops::Range<usize>| {
-        word[run.clone()]
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .nth(1)
-            .is_none()
-    };
-    let mut cuts: Vec<std::ops::Range<usize>> = Vec::new();
-    // Every part lies inside one term: terms are split at characters no
-    // identifier holds.
-    let mut next = 0;
-    for term in fts_term_spans(word) {
-        let first = next;
-        while next < runs.len() && runs[next].end <= term.end {
-            next += 1;
-        }
-        let inner = &runs[first..next];
-        if !inner.last().is_some_and(one_character) {
-            continue;
-        }
-        let keep = inner
-            .iter()
-            .rev()
-            .find(|run| !one_character(run))
-            .map_or(term.start, |run| run.end);
-        cuts.push(keep..term.end);
-    }
-    if cuts.is_empty() {
+    let pieces: Vec<std::ops::Range<usize>> = pieces
+        .into_iter()
+        .filter(|term| holds_one_letter_or_digit(&word[term.clone()]))
+        .collect();
+    if pieces.is_empty() {
         return std::borrow::Cow::Borrowed(word);
     }
     let mut out = String::with_capacity(word.len());
     let mut at = 0;
-    for cut in cuts {
-        out.push_str(&word[at..cut.start]);
-        at = cut.end;
+    for piece in pieces {
+        out.push_str(&word[at..piece.start]);
+        at = piece.end;
     }
     out.push_str(&word[at..]);
     std::borrow::Cow::Owned(out)
+}
+
+/// `word` without its pieces ([`without_pieces`]) unless it holds a `"`: a
+/// query within the bounds is searched as typed but for those pieces, and a
+/// word holding a quote is left as typed.
+fn without_unquoted_pieces(word: &str) -> std::borrow::Cow<'_, str> {
+    if word.contains('"') {
+        std::borrow::Cow::Borrowed(word)
+    } else {
+        without_pieces(word)
+    }
+}
+
+/// `text` with each whitespace-separated word but those `as_typed` holds
+/// read by [`without_unquoted_pieces`], its whitespace and repeats kept.
+fn text_without_unquoted_pieces(text: &str, as_typed: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        if as_typed(word) {
+            out.push_str(word);
+        } else {
+            out.push_str(&without_unquoted_pieces(word));
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Keeps the words `order` lists while they hold at most `bound` full-text
@@ -6913,20 +6908,116 @@ fn keep_within_terms(
     }
 }
 
+/// The distinct text words of a query as `read` reads them, and how much of
+/// each the bounds keep.
+struct BoundedWords<'a> {
+    /// Each word as read: by `read`, or as typed when what `read` leaves of
+    /// all of them searches for no letter or digit.
+    read: Vec<std::borrow::Cow<'a, str>>,
+    /// The bytes of each reading kept: all of it, the part up to the end of
+    /// one of its terms, or none.
+    kept: Vec<usize>,
+    /// Whether `read` changed a word that is kept as read.
+    pieces_dropped: bool,
+}
+
+impl BoundedWords<'_> {
+    fn keeps_every_word(&self) -> bool {
+        self.kept
+            .iter()
+            .zip(&self.read)
+            .all(|(&len, word)| len == word.len())
+    }
+}
+
+/// Reads `words` with `read` and keeps at most [`MAX_QUERY_TERMS`] of their
+/// full-text terms, and the terms of at most [`MAX_QUERY_SYMBOLS`] symbol
+/// names besides ([`keep_within_terms`]), code-shaped words first in both.
+fn bound_words<'a>(
+    words: &[&'a str],
+    read: fn(&'a str) -> std::borrow::Cow<'a, str>,
+) -> BoundedWords<'a> {
+    let mut read_words: Vec<std::borrow::Cow<'a, str>> =
+        words.iter().map(|word| read(word)).collect();
+    let mut pieces_dropped = read_words
+        .iter()
+        .any(|word| matches!(word, std::borrow::Cow::Owned(_)));
+    // Pieces that are all the query searches for stay.
+    let searches_something = |word: &std::borrow::Cow<'_, str>| {
+        fts_terms(word).any(|term| term.chars().any(char::is_alphanumeric))
+    };
+    if pieces_dropped && !read_words.iter().any(searches_something) {
+        read_words = words
+            .iter()
+            .map(|word| std::borrow::Cow::Borrowed(*word))
+            .collect();
+        pieces_dropped = false;
+    }
+    let term_ends: Vec<Vec<usize>> = read_words
+        .iter()
+        .map(|word| {
+            fts_term_spans(word)
+                .into_iter()
+                .map(|span| span.end)
+                .collect()
+        })
+        .collect();
+    let code_first = |list: Vec<usize>| -> Vec<usize> {
+        let (code, plain): (Vec<usize>, Vec<usize>) = list
+            .into_iter()
+            .partition(|&i| is_code_shaped_word(&read_words[i]));
+        code.into_iter().chain(plain).collect()
+    };
+    let terms = code_first((0..read_words.len()).collect());
+    let names = code_first(
+        (0..read_words.len())
+            .filter(|&i| SEEDER_SYMBOL_TOKEN.is_match(query_word_core(&read_words[i])))
+            .collect(),
+    );
+    let mut kept = vec![0usize; read_words.len()];
+    keep_within_terms(&terms, MAX_QUERY_TERMS, &read_words, &term_ends, &mut kept);
+    keep_within_terms(
+        &names,
+        MAX_QUERY_SYMBOLS,
+        &read_words,
+        &term_ends,
+        &mut kept,
+    );
+    BoundedWords {
+        read: read_words,
+        kept,
+        pieces_dropped,
+    }
+}
+
+/// What explore's entry-point search reads of a query
+/// ([`explore_search_query`]).
+struct ExploreSearchQuery<'a> {
+    /// The words the identifier-segment seeds, the exact-name lookups and
+    /// the multi-segment seeds read.
+    words: std::borrow::Cow<'a, str>,
+    /// The text the full-text search reads, and the query's filters as the
+    /// parser reads them in the query as typed.
+    parsed: ParsedQuery,
+}
+
 /// `query` as explore's entry-point search reads it (upstream #2804): at most
 /// [`MAX_QUERY_TERMS`] full-text terms, and the terms of at most
 /// [`MAX_QUERY_SYMBOLS`] symbol names besides.
 ///
+/// The query is parsed once, as typed ([`parse_query`]): its filter words
+/// (`kind:`, `lang:`/`language:`, `path:`, `name:`) are the search's filters
+/// and no part of the bounds or of the piece rule, and the bounded text is
+/// handed to the search as text ([`search_parsed_nodes`]), never parsed
+/// again, so no word of it becomes a filter and no quote pairs anew. A
+/// `kind:` filter does not narrow explore as it narrows search: the search
+/// adds its kind to [`HIGH_VALUE_KINDS`], the kinds explore asks for.
+///
 /// Terms are counted as the full-text search reads them ([`fts_terms`]): the
 /// FTS syntax characters split a word, so a compact JSON paste without
-/// whitespace is thousands of terms and `Engine::ServeHTTP` is two. A part
-/// of one letter or digit the index would read as a prefix is not searched
-/// ([`without_one_character_pieces`]) unless such parts are all the query
-/// has; a word of one character is.
-///
-/// The filter words ([`filter_word_spans`]: `kind:`, `lang:`/`language:`,
-/// `path:`, `name:`, as the search reads them) are kept as typed and are no
-/// part of the bounds or of that rule; the rest is the text they read.
+/// whitespace is thousands of terms and `Engine::ServeHTTP` is two. A
+/// word's pieces ([`without_pieces`]) are not searched unless they are all
+/// the query has; within the bounds, a word holding a `"` keeps them.
 ///
 /// The words are the text's distinct whitespace-separated words; the symbol
 /// names are those of them shaped like one (`SEEDER_SYMBOL_TOKEN`, without
@@ -6935,11 +7026,11 @@ fn keep_within_terms(
 /// and its opening words; each keeps words whole while they fit its bound,
 /// and the word that would pass it is cut after the terms that fit, so a
 /// pasted blob is searched by its first terms as one word. A query that drops
-/// no word that way is returned whole, byte for byte, but for its
-/// one-character pieces; otherwise the words either list keeps are rejoined
-/// once each, in the order they first appear, and the filter words follow.
-fn bounded_search_query(query: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
+/// no word that way is searched as typed, byte for byte, but for its pieces;
+/// otherwise the text is the words either list keeps, once each, in the order
+/// they first appear, without the pieces of any of them.
+fn explore_search_query(query: &str) -> ExploreSearchQuery<'_> {
+    let mut parsed = parse_query(query);
     // A filter word starts and ends at whitespace, so it holds whole
     // whitespace-separated words.
     let filters = filter_word_spans(query);
@@ -6955,82 +7046,49 @@ fn bounded_search_query(query: &str) -> std::borrow::Cow<'_, str> {
             words.push(word);
         }
     }
-    let mut read: Vec<Cow<'_, str>> = words
-        .iter()
-        .map(|word| without_one_character_pieces(word))
-        .collect();
-    let mut pieces_dropped = read.iter().any(|word| matches!(word, Cow::Owned(_)));
-    // Such pieces that are all the query searches for stay.
-    let searches_something =
-        |word: &Cow<'_, str>| fts_terms(word).any(|term| term.chars().any(char::is_alphanumeric));
-    if pieces_dropped && !read.iter().any(searches_something) {
-        read = words.iter().map(|word| Cow::Borrowed(*word)).collect();
-        pieces_dropped = false;
-    }
-    let term_ends: Vec<Vec<usize>> = read
-        .iter()
-        .map(|word| {
-            fts_term_spans(word)
-                .into_iter()
-                .map(|span| span.end)
-                .collect()
-        })
-        .collect();
-    let code_first = |list: Vec<usize>| -> Vec<usize> {
-        let (code, plain): (Vec<usize>, Vec<usize>) = list
-            .into_iter()
-            .partition(|&i| is_code_shaped_word(&read[i]));
-        code.into_iter().chain(plain).collect()
-    };
-    let terms = code_first((0..read.len()).collect());
-    let names = code_first(
-        (0..read.len())
-            .filter(|&i| SEEDER_SYMBOL_TOKEN.is_match(query_word_core(&read[i])))
-            .collect(),
-    );
-    let mut kept = vec![0usize; read.len()];
-    keep_within_terms(&terms, MAX_QUERY_TERMS, &read, &term_ends, &mut kept);
-    keep_within_terms(&names, MAX_QUERY_SYMBOLS, &read, &term_ends, &mut kept);
-    if kept.iter().zip(&read).all(|(&len, word)| len == word.len()) {
-        if !pieces_dropped {
-            return Cow::Borrowed(query);
+    let within = bound_words(&words, without_unquoted_pieces);
+    if within.keeps_every_word() {
+        if !within.pieces_dropped {
+            return ExploreSearchQuery {
+                words: std::borrow::Cow::Borrowed(query),
+                parsed,
+            };
         }
-        let mut out = String::with_capacity(query.len());
-        let mut rest = query;
-        while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
-            out.push_str(&rest[..start]);
-            rest = &rest[start..];
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let word = &rest[..end];
-            if in_filter(word) {
-                out.push_str(word);
-            } else {
-                out.push_str(&without_one_character_pieces(word));
-            }
-            rest = &rest[end..];
-        }
-        out.push_str(rest);
-        return Cow::Owned(out);
+        // Taking a piece out keeps every `"` and every syntax character, so
+        // the words and filters the parser reads stay the same.
+        parsed.text = text_without_unquoted_pieces(&parsed.text, |_| false);
+        return ExploreSearchQuery {
+            words: std::borrow::Cow::Owned(text_without_unquoted_pieces(query, in_filter)),
+            parsed,
+        };
     }
-    let mut text = read
+    // Past the bounds the text is built anew and only searched, so every
+    // word loses its pieces, a quoted one too.
+    let past = bound_words(&words, without_pieces);
+    let text = past
+        .read
         .iter()
-        .zip(&kept)
+        .zip(&past.kept)
         .filter(|(_, len)| **len > 0)
         .map(|(word, &len)| &word[..len])
         .collect::<Vec<_>>()
         .join(" ");
-    // A cut word or a repeat left out can leave a `"` open, and the search
-    // would read the filter words after it as part of its text.
-    if text.matches('"').count() % 2 == 1 {
-        text.push_str(" \"");
+    let words = std::iter::once(text.as_str())
+        .chain(filters.iter().map(|span| &query[span.clone()]))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    parsed.text = text;
+    ExploreSearchQuery {
+        words: std::borrow::Cow::Owned(words),
+        parsed,
     }
-    Cow::Owned(
-        std::iter::once(text.as_str())
-            .chain(filters.iter().map(|span| &query[span.clone()]))
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+}
+
+/// The words explore's search reads of `query` ([`explore_search_query`]).
+#[cfg(test)]
+fn bounded_search_query(query: &str) -> std::borrow::Cow<'_, str> {
+    explore_search_query(query).words
 }
 
 fn is_container(kind: NodeKind) -> bool {
@@ -8804,9 +8862,8 @@ mod tests {
         std::borrow::Cow<'_, str>,
         codegraph_graph::query::ParsedQuery,
     ) {
-        let words = bounded_search_query(query);
-        let parsed = codegraph_graph::query::parse_query(&words);
-        (words, parsed)
+        let search = explore_search_query(query);
+        (search.words, search.parsed)
     }
 
     /// The kinds, languages, paths and names of a parsed query.
@@ -8881,6 +8938,33 @@ mod tests {
         let (_, parsed) = explore_reads("settings table lang:x");
         assert_eq!(parsed.text, "settings table lang:");
         assert!(parsed.languages.is_empty());
+    }
+
+    #[test]
+    fn a_query_read_in_place_parses_as_the_search_reads_it() {
+        // Within the bounds the pieces come out of the words in place and
+        // every `"` and syntax character stays, so the words the seeds read
+        // parse as the text and the filters the search gets.
+        for query in [
+            "what's lang:c in path:x",
+            "path:\"a dir's/\" what's",
+            "\"foo what's bar\" kind:function doesn't",
+            "retry(3)  {\"count\":1,\"ok\":true}  retry(3)",
+            "why (and)x:1 or:2 call s:path:src/ lang:x'c kind:class:x",
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert!(matches!(words, std::borrow::Cow::Owned(_)), "{query}");
+            assert_eq!(
+                codegraph_graph::query::parse_query(&words),
+                parsed,
+                "{query}"
+            );
+            assert_eq!(
+                filters_of(&parsed),
+                query_filters(query),
+                "{query}: {words}"
+            );
+        }
     }
 
     #[test]
