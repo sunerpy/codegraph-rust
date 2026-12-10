@@ -2539,3 +2539,29 @@ pub fn rust_path_head_through_a_glob_converges_as_an_inline_module_becomes_pub()
         .no_edge_before("function go", "calls", "function write")
         .edge_after("function go", "calls", "function write @src/store/mod.rs")
 }
+
+/// `crate::net::gzip::write()` in `src/run.rs`; `net` gains `pub use
+/// crate::store::*;`, and `store` passes on `deep`'s `pub mod gzip;` by a
+/// `pub` glob of its own.
+pub fn rust_path_past_a_module_converges_as_it_gains_a_pub_glob_of_a_glob() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod deep;\npub mod net;\nmod run;\nmod store;\n",
+        )
+        .file("src/deep/mod.rs", "pub mod gzip;\n")
+        .file("src/deep/gzip.rs", "pub fn write() {}\n")
+        .file("src/store/mod.rs", "pub use crate::deep::*;\n")
+        .file("src/net/mod.rs", "pub fn other() {}\n")
+        .file(
+            "src/run.rs",
+            "pub fn go() {\n    crate::net::gzip::write();\n}\n",
+        )
+        .write(
+            "src/net/mod.rs",
+            "pub use crate::store::*;\n\npub fn other() {}\n",
+        )
+        .no_edge_before("function go", "calls", "function write")
+        .edge_after("function go", "calls", "function write @src/deep/gzip.rs")
+}

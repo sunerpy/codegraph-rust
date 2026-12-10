@@ -2842,6 +2842,7 @@ matrix! {
     rust_path_head_below_a_module_converges_as_it_loses_its_glob_of_a_sibling,
     rust_path_past_a_module_converges_as_it_gains_a_pub_glob,
     rust_path_past_a_module_converges_as_it_loses_its_pub_glob,
+    rust_path_past_a_module_converges_as_it_gains_a_pub_glob_of_a_glob,
     rust_path_head_through_a_glob_converges_as_a_mod_line_becomes_pub,
     rust_path_head_through_a_glob_converges_as_a_mod_line_stops_being_pub,
     rust_path_head_through_a_glob_converges_as_an_inline_module_becomes_pub,

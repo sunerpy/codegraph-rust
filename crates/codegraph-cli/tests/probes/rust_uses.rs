@@ -3521,3 +3521,30 @@ fn a_glob_of_another_module_reads_the_visibility_of_its_mod_declarations() {
         graph.report()
     );
 }
+
+/// From outside, a glob passes on the modules its module binds by a `pub`
+/// `use` only: `tools::write()` under `use crate::store::*;` is `extra`'s
+/// `tools` while `store` writes `pub use crate::extra::tools;`, and links
+/// nothing while the `use` is private.
+#[test]
+fn a_glob_of_another_module_passes_on_only_the_modules_its_pub_uses_bind() {
+    let linked = |store: &str| {
+        let project = index(&[
+            ("Cargo.toml", APP_2021_MANIFEST),
+            ("src/lib.rs", "mod extra;\nmod run;\nmod store;\n"),
+            ("src/extra/mod.rs", "pub mod tools;\n"),
+            ("src/extra/tools.rs", "pub fn write() {}\n"),
+            ("src/store/mod.rs", store),
+            (
+                "src/run.rs",
+                "use crate::store::*;\n\npub fn go() {\n    tools::write();\n}\n",
+            ),
+        ]);
+        let graph = project.graph();
+        (calls(graph, "src/run.rs", "go"), graph.report())
+    };
+    let (public, report) = linked("pub use crate::extra::tools;\n");
+    assert_eq!(public, ["function write src/extra/tools.rs:1"], "{report}");
+    let (private, report) = linked("use crate::extra::tools;\n");
+    assert_eq!(private, Vec::<String>::new(), "{report}");
+}
