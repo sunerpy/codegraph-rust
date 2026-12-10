@@ -118,18 +118,104 @@ pub(crate) struct UsePath {
     /// The offset of its `use` item, which decides the module the path
     /// starts from.
     pub(crate) at: usize,
-    /// A `pub use` (of any reach), which a glob over its module passes on.
-    pub(crate) is_pub: bool,
+    /// How far its `pub` reaches: a glob over its module passes it on to
+    /// the modules it reaches.
+    pub(crate) reach: Reach,
     /// The braces of the block it is written in, where alone it binds its
     /// name; `None` for a `use` of the module itself.
     pub(crate) scope: Option<(usize, usize)>,
 }
 
 impl UsePath {
+    /// Whether it is `pub` of any reach but `pub(self)`.
+    pub(crate) fn is_pub(&self) -> bool {
+        self.reach.is_pub()
+    }
+
     fn is_std(&self) -> bool {
         self.segs
             .first()
             .is_some_and(|root| STD_ROOTS.contains(&root.as_str()))
+    }
+}
+
+/// How far a declaration's `pub` reaches, as Rust reads visibility.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Reach {
+    /// No `pub`, or `pub(self)`: the module it is declared in and the
+    /// modules inside it.
+    Private,
+    /// `pub(super)`: the module around that one, and the modules inside it.
+    Super,
+    /// `pub(in path)`: the module the path names, and the modules inside it.
+    In(Vec<String>),
+    /// `pub(crate)`: its crate.
+    Crate,
+    /// `pub`: everywhere.
+    Pub,
+}
+
+impl Reach {
+    /// The reach `pub(inner)` gives; a form it can't read is `pub`.
+    fn of_restriction(inner: &str) -> Self {
+        let inner = inner.trim();
+        match inner {
+            "crate" => return Self::Crate,
+            "self" => return Self::Private,
+            "super" => return Self::Super,
+            _ => {}
+        }
+        if let Some(path) = inner.strip_prefix("in")
+            && path.starts_with(|c: char| c.is_whitespace())
+        {
+            let segs: Vec<String> = path
+                .split("::")
+                .map(|seg| seg.trim().trim_start_matches("r#").to_string())
+                .collect();
+            if !segs.is_empty() && segs.iter().all(|seg| is_identifier(seg)) {
+                return Self::In(segs);
+            }
+        }
+        Self::Pub
+    }
+
+    /// The reach of the `pub` that ends just before `at` in blanked `code`,
+    /// `Private` for none.
+    fn before(code: &str, at: usize) -> Self {
+        match pub_before_pattern().captures(tail_before(code, at, 160)) {
+            None => Self::Private,
+            Some(captures) => captures
+                .get(1)
+                .map_or(Self::Pub, |inner| Self::of_restriction(inner.as_str())),
+        }
+    }
+
+    /// Whether it is `pub` of any reach but `pub(self)`.
+    pub(crate) fn is_pub(&self) -> bool {
+        *self != Self::Private
+    }
+
+    /// The wider of two declarations' reaches (cfg alternatives): `pub` over
+    /// all, then `pub(crate)`; two other restrictions read as `pub(crate)`.
+    fn widest(self, other: Self) -> Self {
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Self::Pub, _) | (_, Self::Pub) => Self::Pub,
+            (Self::Private, other) | (other, Self::Private) => other,
+            _ => Self::Crate,
+        }
+    }
+
+    /// How a module row writes it: `1` for `pub`, `0` for none, else
+    /// `crate`, `super` or `in:<path>`.
+    pub(crate) fn tag(&self) -> String {
+        match self {
+            Self::Pub => "1".to_string(),
+            Self::Private => "0".to_string(),
+            Self::Crate => "crate".to_string(),
+            Self::Super => "super".to_string(),
+            Self::In(segs) => format!("in:{}", segs.join("::")),
+        }
     }
 }
 
@@ -153,9 +239,12 @@ pub(crate) struct RustLayout {
     pub(crate) path_mods: BTreeSet<String>,
     /// Every module the file declares, inline or not, by the open brace of
     /// the inline module it is declared in (`None` for the top level) and
-    /// its name → whether it is `pub` (of any reach): what a glob of that
-    /// module brings in from outside it.
-    pub(crate) mod_decls: BTreeMap<(Option<usize>, String), bool>,
+    /// its name → how far its `pub` reaches (the widest of its
+    /// declarations): what a glob of that module brings in from outside it.
+    pub(crate) mod_decls: BTreeMap<(Option<usize>, String), Reach>,
+    /// Each restricted `pub(…)` by the offset of its `pub`, in source
+    /// order: an item that starts there reaches no further.
+    restricted: Vec<(usize, Reach)>,
     /// The bodies of the file's `impl` and `trait` blocks, as `(open,
     /// close)` brace offsets: what they declare belongs to a type, never to
     /// the module.
@@ -200,8 +289,18 @@ fn use_tree_braces_pair(tree: &str) -> bool {
 
 fn pub_before_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN
-        .get_or_init(|| Regex::new(r"(?-u:\b)pub(?:\s*\([^()]*\))?\s*$").expect("Rust pub pattern"))
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?-u:\b)pub(?:\s*\(([^()]*)\))?\s*$").expect("Rust pub pattern")
+    })
+}
+
+/// A restricted `pub(…)`: `pub(crate)`, `pub(super)`, `pub(self)`,
+/// `pub(in path)`.
+fn restricted_pub_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?-u:\b)pub\s*\(([^()]*)\)").expect("Rust restricted pub pattern")
+    })
 }
 
 fn path_mod_pattern() -> &'static Regex {
@@ -446,18 +545,18 @@ impl RustLayout {
         }
         layout.impl_bodies = impl_bodies(bytes, &braces);
         // The `use` items, each with the block it binds its names in.
-        let mut items: Vec<(usize, usize, String, bool)> = Vec::new();
+        let mut items: Vec<(usize, usize, String, Reach)> = Vec::new();
         for captures in use_pattern().captures_iter(&code) {
             let (Some(whole), Some(tree)) = (captures.get(0), captures.get(1)) else {
                 continue;
             };
             let keyword = whole.start() + whole.as_str().find("use").unwrap_or(0);
-            let is_pub = pub_before_pattern().is_match(tail_before(&code, keyword, 48));
+            let reach = Reach::before(&code, keyword);
             // A tree whose braces don't pair before its `;` can't be read.
             if !use_tree_braces_pair(tree.as_str()) {
                 layout.uses_read = false;
             }
-            items.push((whole.start(), keyword, tree.as_str().to_string(), is_pub));
+            items.push((whole.start(), keyword, tree.as_str().to_string(), reach));
         }
         // A `use` after the file's last `;` never ends.
         let last = code.rfind(';').map_or(0, |at| at + 1);
@@ -466,7 +565,7 @@ impl RustLayout {
         }
         let module_opens: HashSet<usize> = layout.blocks.iter().map(|b| b.open).collect();
         let scopes = use_scopes(bytes, &items, &braces, &module_opens);
-        for (index, (at, _, tree, is_pub)) in items.into_iter().enumerate() {
+        for (index, (at, _, tree, reach)) in items.into_iter().enumerate() {
             let scope = scopes.as_ref().and_then(|scopes| scopes[index]);
             for (segs, local) in use_tree_bindings(&tree) {
                 // A macro's own `use $crate::…` names no module of this file's.
@@ -479,7 +578,7 @@ impl RustLayout {
                     segs,
                     local,
                     at,
-                    is_pub,
+                    reach: reach.clone(),
                     scope,
                 });
             }
@@ -517,18 +616,28 @@ impl RustLayout {
             }
         }
         // Every declaration, `mod name;` or `mod name {`, by the inline
-        // module it is in, and whether it is `pub`: a declaration under
-        // either cfg that is `pub` makes the module public.
+        // module it is in, and how far its `pub` reaches: the declarations
+        // under either cfg give the wider reach.
         for pattern in [mod_decl_pattern(), mod_block_pattern()] {
             for captures in pattern.captures_iter(&code) {
                 let (Some(whole), Some(name)) = (captures.get(0), captures.get(1)) else {
                     continue;
                 };
                 let at = whole.start();
-                let is_pub = pub_before_pattern().is_match(tail_before(&code, at, 48));
+                let reach = Reach::before(&code, at);
                 let key = (block_at(&layout.blocks, at), name.as_str().to_string());
-                *layout.mod_decls.entry(key).or_insert(false) |= is_pub;
+                let entry = layout.mod_decls.entry(key).or_insert(Reach::Private);
+                *entry = std::mem::replace(entry, Reach::Private).widest(reach);
             }
+        }
+        // Every restricted `pub(…)`, where an item's text starts.
+        for captures in restricted_pub_pattern().captures_iter(&code) {
+            let (Some(whole), Some(inner)) = (captures.get(0), captures.get(1)) else {
+                continue;
+            };
+            layout
+                .restricted
+                .push((whole.start(), Reach::of_restriction(inner.as_str())));
         }
         // Kept for the whole pass, once per file: no room past what it holds.
         layout.named.shrink_to_fit();
@@ -536,7 +645,18 @@ impl RustLayout {
         layout.globs.shrink_to_fit();
         layout.blocks.shrink_to_fit();
         layout.impl_bodies.shrink_to_fit();
+        layout.restricted.shrink_to_fit();
         layout
+    }
+
+    /// How far an item whose text starts at `at` reaches, by its `pub`:
+    /// `None` for no `pub(…)` there.
+    fn restriction_at(&self, at: usize) -> Option<&Reach> {
+        let index = self.restricted.partition_point(|(start, _)| *start < at);
+        self.restricted
+            .get(index)
+            .filter(|(start, _)| *start == at)
+            .map(|(_, reach)| reach)
     }
 
     /// The bindings of `name` the project's (or an outside crate's) `use`s
@@ -666,7 +786,7 @@ fn impl_bodies(code: &[u8], braces: &[usize]) -> Vec<(usize, usize)> {
 /// scope around them. `None` when the braces don't pair.
 fn use_scopes(
     code: &[u8],
-    items: &[(usize, usize, String, bool)],
+    items: &[(usize, usize, String, Reach)],
     braces: &[usize],
     module_opens: &HashSet<usize>,
 ) -> Option<Vec<Option<(usize, usize)>>> {
@@ -1311,11 +1431,12 @@ pub(crate) enum Stopped {
 type StepsOpen = Vec<(String, Option<usize>, String)>;
 
 /// How a step sees the module it looks a name up in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct View {
-    /// From outside it, through a glob: only what it makes public — the
-    /// modules it declares `pub`, its `pub` `use`s and globs.
-    public_only: bool,
+    /// From outside it, through a glob of the module given: only what
+    /// reaches that one — the modules it declares `pub` so far, its `use`s
+    /// and globs of such a `pub` ([`Modules::reaches`]).
+    outside: Option<RustModule>,
     /// Whether its private globs count: they do for a path's head, which is
     /// looked up in the module the path is written in, past the head only
     /// for a path written inside the module, and for a glob from inside it.
@@ -1326,22 +1447,22 @@ impl View {
     /// A path's head, in the module the path is written in (or a 2015
     /// crate's root).
     const HEAD: Self = Self {
-        public_only: false,
+        outside: None,
         private_globs: true,
     };
 
     /// A step past a path's head, written inside the module or not.
     fn past_head(writer_inside: bool) -> Self {
         Self {
-            public_only: false,
+            outside: None,
             private_globs: writer_inside,
         }
     }
 
-    /// A glob's module, from a module inside it or not.
-    fn of_glob(inside: bool) -> Self {
+    /// A glob's module, from `glober`, a module inside it or not.
+    fn of_glob(inside: bool, glober: &RustModule) -> Self {
         Self {
-            public_only: !inside,
+            outside: (!inside).then(|| glober.clone()),
             private_globs: inside,
         }
     }
@@ -1708,14 +1829,20 @@ impl Modules<'_> {
         name: &str,
         depth: usize,
         open: &mut StepsOpen,
-        view: View,
+        view: &View,
     ) -> Result<RustModule, Stopped> {
         let dir = join(&m.dir, name);
         let Some(layout) = self.layout(&m.file) else {
             return Err(Stopped::Unfollowed);
         };
-        let declared = layout.mod_decls.get(&(m.block, name.to_string())).copied();
-        if view.public_only && declared == Some(false) {
+        let declared = layout.mod_decls.get(&(m.block, name.to_string()));
+        // Seen from outside, the declaration reaches the glob's module or
+        // the module is none.
+        let reached = |reach: &Reach| match &view.outside {
+            None => true,
+            Some(glober) => self.reaches(reach, m, glober),
+        };
+        if declared.is_some_and(|reach| !reached(reach)) {
             return Err(Stopped::Nowhere);
         }
         if layout.path_mods.contains(name) {
@@ -1734,7 +1861,7 @@ impl Modules<'_> {
                 alt: None,
             });
         }
-        if (!view.public_only || declared == Some(true))
+        if (view.outside.is_none() || declared.is_some())
             && (declared.is_some() || !self.graph.is_other_root(&m.file))
         {
             for file in [format!("{dir}.rs"), format!("{dir}/mod.rs")] {
@@ -1764,6 +1891,57 @@ impl Modules<'_> {
         found
     }
 
+    /// Whether a declaration of module `m` whose `pub` reaches as `reach`
+    /// reaches the module `observer`: `pub` anywhere, none in `m` and the
+    /// modules inside it, `pub(super)` in the module around `m`, `pub(in
+    /// path)` in the module the path names, `pub(crate)` in the files of
+    /// `m`'s crate. A restriction whose module can't be told reaches
+    /// anywhere, as `pub` does.
+    fn reaches(&self, reach: &Reach, m: &RustModule, observer: &RustModule) -> bool {
+        match reach {
+            Reach::Pub => true,
+            Reach::Private => self.module_within(observer, m),
+            Reach::Super => self
+                .super_module(m)
+                .is_none_or(|parent| self.module_within(observer, &parent)),
+            Reach::Crate => {
+                self.graph.crate_dir_of(&observer.file) == self.graph.crate_dir_of(&m.file)
+            }
+            Reach::In(segs) => {
+                // The module the path names, by its steps' names: from
+                // `crate`, `self` or `super`, a 2015 path from the root.
+                let (head, rest) = match segs.first().map(String::as_str) {
+                    Some(head @ ("crate" | "self" | "super")) => (head, &segs[1..]),
+                    _ => ("crate", &segs[..]),
+                };
+                let mut scope = match head {
+                    "self" => Some(m.clone()),
+                    "super" => self.super_module(m),
+                    _ => self.crate_root_module(&m.file),
+                };
+                let mut names = rest;
+                while let Some((seg, tail)) = names.split_first()
+                    && matches!(seg.as_str(), "self" | "super")
+                {
+                    if seg == "super" {
+                        scope = scope.and_then(|module| self.super_module(&module));
+                    }
+                    names = tail;
+                }
+                let Some(scope) = scope else {
+                    return true;
+                };
+                if names.is_empty() {
+                    return self.module_within(observer, &scope);
+                }
+                let dir = names
+                    .iter()
+                    .fold(scope.dir.clone(), |dir, name| join(&dir, name));
+                observer.dir == dir || observer.dir.starts_with(&format!("{dir}/"))
+            }
+        }
+    }
+
     /// The module `name` that `m` passes on by a `use` of its own level,
     /// else that a glob of its level brings in, as Rust looks a name up
     /// past a module's own items: a glob of a module `m` is inside (`use
@@ -1783,11 +1961,17 @@ impl Modules<'_> {
         layout: &RustLayout,
         depth: usize,
         open: &mut StepsOpen,
-        view: View,
+        view: &View,
     ) -> Result<RustModule, Stopped> {
         let here =
             |path: &UsePath| path.scope.is_none() && block_at(&layout.blocks, path.at) == m.block;
-        let seen = |path: &UsePath| here(path) && (path.is_pub || !view.public_only);
+        let seen = |path: &UsePath| {
+            here(path)
+                && view
+                    .outside
+                    .as_ref()
+                    .is_none_or(|glober| self.reaches(&path.reach, m, glober))
+        };
         let mut stopped = Stopped::Nowhere;
         for path in layout.named(name).filter(|path| seen(path)) {
             let walked = self
@@ -1808,7 +1992,7 @@ impl Modules<'_> {
         let mut brought: Option<RustModule> = None;
         for glob in layout
             .globs()
-            .filter(|path| seen(path) && (path.is_pub || view.private_globs))
+            .filter(|path| seen(path) && (path.is_pub() || view.private_globs))
         {
             let walked = self
                 .use_origin(&glob.segs, m)
@@ -1816,8 +2000,8 @@ impl Modules<'_> {
             match walked {
                 Err(Stopped::Nowhere) => {}
                 Ok(Walked::Module(globbed)) => {
-                    let view = View::of_glob(self.module_within(m, &globbed));
-                    match self.submodule(&globbed, name, depth + 1, open, view) {
+                    let view = View::of_glob(self.module_within(m, &globbed), m);
+                    match self.submodule(&globbed, name, depth + 1, open, &view) {
                         Ok(module) if brought.as_ref().is_none_or(|first| *first == module) => {
                             brought = Some(module);
                         }
@@ -1903,7 +2087,7 @@ impl Modules<'_> {
             "self" => Ok(from.clone()),
             "super" => self.super_module(from).ok_or(Stopped::Unfollowed),
             root if STD_ROOTS.contains(&root) => return Ok(Walked::Outside),
-            head => match self.submodule(from, head, depth, open, View::HEAD) {
+            head => match self.submodule(from, head, depth, open, &View::HEAD) {
                 Ok(module) => Ok(module),
                 Err(stopped) => {
                     let own = self.crate_of(&from.file);
@@ -1936,7 +2120,7 @@ impl Modules<'_> {
                 "super" => self.super_module(&module).ok_or(Stopped::Unfollowed),
                 name => {
                     let view = View::past_head(self.module_within(writer, &module));
-                    self.submodule(&module, name, depth, open, view)
+                    self.submodule(&module, name, depth, open, &view)
                 }
             };
         }
@@ -1944,9 +2128,14 @@ impl Modules<'_> {
     }
 
     /// The items `m` declares as `name` at its own level: not in a module it
-    /// declares inline, nor inside a function. With `public_only`, only its
-    /// `pub` ones.
-    fn declared_items(&self, m: &RustModule, name: &str, public_only: bool) -> Vec<Arc<Node>> {
+    /// declares inline, nor inside a function. From `outside`, only those
+    /// whose `pub` reaches it.
+    fn declared_items(
+        &self,
+        m: &RustModule,
+        name: &str,
+        outside: Option<&RustModule>,
+    ) -> Vec<Arc<Node>> {
         let mut out = Vec::new();
         for file in std::iter::once(&m.file).chain(&m.alt) {
             let Some(layout) = self.layout(file) else {
@@ -1959,11 +2148,20 @@ impl Modules<'_> {
                 if node.language != Language::Rust
                     || node.qualified_name != name
                     || !is_module_item_kind(node.kind)
-                    || (public_only && node.visibility.as_deref() == Some("private"))
                 {
                     continue;
                 }
                 let at = line_offset(lines, node.start_line, node.start_column);
+                if let Some(glober) = outside {
+                    let reach = if node.visibility.as_deref() == Some("private") {
+                        &Reach::Private
+                    } else {
+                        layout.restriction_at(at).unwrap_or(&Reach::Pub)
+                    };
+                    if !self.reaches(reach, m, glober) {
+                        continue;
+                    }
+                }
                 // An `impl`'s or a trait's associated item is the type's.
                 if block_at(&layout.blocks, at) == block && !layout.in_impl_body(at) {
                     out.push(node);
@@ -1980,15 +2178,16 @@ impl Modules<'_> {
     /// [`Lookup::Untold`] when `m` can't be told, or a module one of them
     /// reaches can't be and none finds an item or can't be followed;
     /// [`Lookup::Unfollowed`] when one of them can't be followed.
-    /// `public_only` is a glob's view from outside the module.
+    /// `outside` is the module of a glob from outside `m`, which sees only
+    /// what reaches it.
     fn module_items(
         &self,
         m: &RustModule,
         name: &str,
         seen: &mut HashSet<(String, Option<usize>, String, bool)>,
-        public_only: bool,
+        outside: Option<&RustModule>,
     ) -> Lookup<Vec<Arc<Node>>> {
-        let key = (m.file.clone(), m.block, name.to_string(), public_only);
+        let key = (m.file.clone(), m.block, name.to_string(), outside.is_some());
         if seen.contains(&key) {
             return Lookup::Found(Vec::new());
         }
@@ -2003,12 +2202,12 @@ impl Modules<'_> {
         }
         seen.insert(key.clone());
         let result = (|| {
-            let declared = self.declared_items(m, name, public_only);
+            let declared = self.declared_items(m, name, outside);
             if !declared.is_empty() {
                 return Lookup::Found(declared);
             }
             let here = |path: &UsePath| {
-                (path.is_pub || !public_only)
+                outside.is_none_or(|glober| self.reaches(&path.reach, m, glober))
                     && path.scope.is_none()
                     && block_at(&layout.blocks, path.at) == m.block
             };
@@ -2061,8 +2260,8 @@ impl Modules<'_> {
                 Ok(Walked::Outside) | Err(Stopped::Nowhere) => {}
                 Err(Stopped::Unfollowed) => unfollowed = true,
                 Ok(Walked::Module(module)) => {
-                    let public_only = !self.module_within(&from, &module);
-                    match self.module_items(&module, name, seen, public_only) {
+                    let outside = (!self.module_within(&from, &module)).then_some(&from);
+                    match self.module_items(&module, name, seen, outside) {
                         Lookup::Found(items) => found.extend(items),
                         Lookup::Unfollowed => unfollowed = true,
                         Lookup::Untold => untold = true,
@@ -2124,7 +2323,7 @@ impl Modules<'_> {
         // Through a module the project does not hold, nothing.
         let nothing = match self.walk(prefix, from, writer, 0) {
             Ok(Walked::Outside) => return Lookup::Found(Vec::new()),
-            Ok(Walked::Module(module)) => return self.module_items(&module, last, seen, false),
+            Ok(Walked::Module(module)) => return self.module_items(&module, last, seen, None),
             Err(Stopped::Nowhere) => Lookup::Found(Vec::new()),
             Err(Stopped::Unfollowed) => Lookup::Unfollowed,
         };
@@ -2141,7 +2340,7 @@ impl Modules<'_> {
         // An owner that can't be told holds no enum here, as one that holds
         // none: the path names no module either way.
         let enums: Vec<Arc<Node>> = self
-            .module_items(&owner, &segs[segs.len() - 2], seen, false)
+            .module_items(&owner, &segs[segs.len() - 2], seen, None)
             .found()
             .unwrap_or_default()
             .into_iter()
@@ -2918,8 +3117,9 @@ pub fn module_row_key(path: &str) -> String {
 /// close and every `use` reads).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModuleRow {
-    /// Each module-level `use` binding: `pub|block path|segments|local`, a
-    /// glob's local `*`.
+    /// Each module-level `use` binding: `reach|block path|segments|local`,
+    /// a glob's local `*`; the reach `1` for `pub`, `0` for none, else
+    /// `crate`, `super` or `in:<path>`.
     pub uses: BTreeSet<String>,
     /// Each `(leaf, local)` a `use` anywhere in the file renames.
     pub renames: BTreeSet<(String, String)>,
@@ -2932,11 +3132,18 @@ pub struct ModuleRow {
     pub mods: BTreeSet<String>,
     /// Modules declared with a `#[path]` of their own.
     pub path_mods: BTreeSet<String>,
-    /// Each module it declares `pub` (of any reach), inline or not, by the
-    /// path of names of the inline module it is declared in and its name
-    /// (`block|name`): what a glob of that module brings in from outside.
+    /// Each module it declares `pub` (of any reach but `pub(self)`), inline
+    /// or not, by the path of names of the inline module it is declared in
+    /// and its name (`block|name`), a restricted one with its reach
+    /// (`block|name|crate`, `|super`, `|in:<path>`): what a glob of that
+    /// module brings in from outside.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pub_mods: BTreeSet<String>,
+    /// Each module-level item whose `pub` is restricted, as `name|reach`
+    /// (`take|super`): a glob from outside the module sees it only where it
+    /// reaches, though its node stays the same as the reach changes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reaches: BTreeSet<String>,
     /// The inline modules, by the path of names from the file's top level.
     pub blocks: BTreeSet<String>,
     /// The names of the items the file declares at module level (in an
@@ -2983,7 +3190,7 @@ impl ModuleRow {
             if path.scope.is_none() {
                 row.uses.insert(format!(
                     "{}|{}|{}|{}",
-                    u8::from(path.is_pub),
+                    path.reach.tag(),
                     block_path(block_at(&layout.blocks, path.at)),
                     path.segs.join("::"),
                     path.local.as_deref().unwrap_or("*")
@@ -2993,9 +3200,19 @@ impl ModuleRow {
         for block in &layout.blocks {
             row.blocks.insert(block_path(Some(block.open)));
         }
-        for ((open, name), is_pub) in &layout.mod_decls {
-            if *is_pub {
-                row.pub_mods.insert(format!("{}|{name}", block_path(*open)));
+        for ((open, name), reach) in &layout.mod_decls {
+            match reach {
+                Reach::Private => {}
+                Reach::Pub => {
+                    row.pub_mods.insert(format!("{}|{name}", block_path(*open)));
+                }
+                restricted => {
+                    row.pub_mods.insert(format!(
+                        "{}|{name}|{}",
+                        block_path(*open),
+                        restricted.tag()
+                    ));
+                }
             }
         }
         row.held = let_held_paths(text);
@@ -3011,6 +3228,11 @@ impl ModuleRow {
                 continue;
             }
             row.items.insert(node.name.clone());
+            if node.visibility.as_deref() != Some("private")
+                && let Some(reach) = layout.restriction_at(at)
+            {
+                row.reaches.insert(format!("{}|{}", node.name, reach.tag()));
+            }
             if let Some(open) = block_at(&layout.blocks, at) {
                 row.nested
                     .insert(format!("{}/{}", block_path(Some(open)), node.name));
@@ -3032,7 +3254,7 @@ impl ModuleRow {
     pub fn use_entries(&self) -> impl Iterator<Item = (bool, &str, Vec<&str>, Option<&str>)> {
         self.uses.iter().filter_map(|entry| {
             let mut parts = entry.splitn(4, '|');
-            let is_pub = parts.next()? == "1";
+            let is_pub = parts.next()? != "0";
             let block = parts.next()?;
             let segs: Vec<&str> = parts.next()?.split("::").collect();
             let local = parts.next()?;
@@ -3144,7 +3366,7 @@ mod tests {
             block_at(&layout.blocks, inline_use.at),
             Some(layout.blocks[0].open)
         );
-        assert!(!layout.uses[0].is_pub && inline_use.is_pub);
+        assert!(!layout.uses[0].is_pub() && inline_use.is_pub());
     }
 
     #[test]
@@ -3246,6 +3468,50 @@ fn reuse() {}
 
     /// A name's bindings come back in source order, a rename's under the
     /// name it binds, the standard library's apart.
+    #[test]
+    fn a_pub_reads_how_far_it_reaches() {
+        let text = "pub(crate) use a::b;\npub(super) mod m;\npub(self) use c::d;\n\
+                    pub(in crate::x) fn f() {}\npub use e::g;\nuse h::i;\n\
+                    pub ( in super :: y ) mod n;\n#[cfg(unix)] mod m;\n";
+        let layout = RustLayout::read(text);
+        let reach = |name: &str| {
+            layout
+                .uses
+                .iter()
+                .find(|path| path.local.as_deref() == Some(name))
+                .map(|path| path.reach.clone())
+        };
+        assert_eq!(
+            [reach("b"), reach("d"), reach("g"), reach("i")],
+            [
+                Some(Reach::Crate),
+                Some(Reach::Private),
+                Some(Reach::Pub),
+                Some(Reach::Private)
+            ]
+        );
+        assert_eq!(
+            layout.mod_decls.get(&(None, "m".to_string())),
+            Some(&Reach::Super)
+        );
+        assert_eq!(
+            layout.mod_decls.get(&(None, "n".to_string())),
+            Some(&Reach::In(vec!["super".to_string(), "y".to_string()]))
+        );
+        let at = text.find("pub(in").expect("the item");
+        assert_eq!(
+            layout.restriction_at(at),
+            Some(&Reach::In(vec!["crate".to_string(), "x".to_string()]))
+        );
+        assert_eq!(layout.restriction_at(at + 1), None);
+        assert_eq!(Reach::Super.widest(Reach::Private), Reach::Super);
+        assert_eq!(Reach::Super.widest(Reach::Pub), Reach::Pub);
+        assert_eq!(
+            Reach::Super.widest(Reach::In(vec!["crate".to_string()])),
+            Reach::Crate
+        );
+    }
+
     #[test]
     fn a_layout_gives_a_names_bindings_in_source_order() {
         let layout = RustLayout::read(

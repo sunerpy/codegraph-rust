@@ -1386,10 +1386,15 @@ to match.
   head, a step looks a module up through the globs of the module it is
   looked up in, after that module's own `mod`s and named `use`s: a glob of
   a module it is written inside (`use super::*;`) sees every module that
-  one declares or passes on, a glob of any other only the modules it
-  declares `pub` (of any reach) and those its `pub` `use`s and globs pass
-  on, in turn; from outside, a private `mod` is none and a file is a module
-  only where the module declares it `pub`. colby reads globs for a path's
+  one declares or passes on, a glob of any other only what reaches the
+  module the glob is written in, as Rust's visibility does: the modules it
+  declares, the items it holds and the names its `use`s and globs pass on,
+  in turn, where they are `pub`, `pub(crate)` in the same crate,
+  `pub(super)` with the glob inside the module around them, or `pub(in
+  path)` with the glob inside the module the path names (`pub(self)` and no
+  `pub` reach no further than their module); from outside, a module whose
+  declaration doesn't reach is none and a file is a module only where the
+  module declares it so. colby reads globs for a path's
   head alone; here a step past the head reads a `pub` glob of its module
   too, and a private one for a path written inside that module, as Rust's
   privacy does (`crate::net::gzip::write()` through net's `pub use

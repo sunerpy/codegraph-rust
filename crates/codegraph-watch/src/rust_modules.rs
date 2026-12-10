@@ -874,9 +874,9 @@ fn seeds(
             // and so does a step past the head through this module written
             // inside it: the files below this module re-resolve whole.
             whole.insert(module_block_dir(path, block));
-            // A `pub` glob passes those modules on to a path through this
-            // module from anywhere: what a path finds in them.
-            if is_pub == "1" {
+            // A `pub` glob (of any reach) passes those modules on to a path
+            // through this module from elsewhere: what a path finds in them.
+            if is_pub != "0" {
                 rows.brought_names(
                     path,
                     block,
@@ -924,7 +924,7 @@ fn seeds(
         .chain(
             old.pub_mods
                 .symmetric_difference(&new.pub_mods)
-                .filter_map(|entry| entry.split_once('|'))
+                .filter_map(|entry| pub_mod_entry(entry))
                 .map(|(block, name)| (block.to_string(), name.to_string())),
         )
         .chain(old.mods.symmetric_difference(&new.mods).flat_map(|name| {
@@ -989,7 +989,7 @@ fn seeds(
     // brings it in or no longer does, so a path through it finds what it
     // and the modules below it hold, or no longer does.
     for entry in old.pub_mods.symmetric_difference(&new.pub_mods) {
-        let Some((block, name)) = entry.split_once('|') else {
+        let Some((block, name)) = pub_mod_entry(entry) else {
             continue;
         };
         let inline = if block.is_empty() {
@@ -1027,6 +1027,13 @@ fn seeds(
     }
 }
 
+/// The block path and the name of a `pub_mods` entry (`block|name`, a
+/// restricted one `block|name|reach`).
+fn pub_mod_entry(entry: &str) -> Option<(&str, &str)> {
+    let mut parts = entry.splitn(3, '|');
+    Some((parts.next()?, parts.next()?))
+}
+
 /// Whether `row` records a module-level glob.
 fn has_glob(row: &ModuleRow) -> bool {
     row.use_entries().any(|(_, _, _, local)| local.is_none())
@@ -1049,8 +1056,16 @@ fn walks_other_rows(old: &ModuleRow, new: &ModuleRow) -> bool {
 /// module that came or went, or braces that stopped closing or a `use` that
 /// stopped reading, the file's own items (and, for the braces or the `use`,
 /// the names its `use`s bind and the items they rename, which a path
-/// through a rename links by their own names).
+/// through a rename links by their own names); an item whose restricted
+/// `pub` changed reach, which a glob from outside its module sees in other
+/// places, though its node stays the same.
 fn own_seeds(old: &ModuleRow, new: &ModuleRow, names: &mut BTreeSet<String>) {
+    names.extend(
+        old.reaches
+            .symmetric_difference(&new.reaches)
+            .filter_map(|entry| entry.split_once('|'))
+            .map(|(name, _)| name.to_string()),
+    );
     if old.blocks != new.blocks || old.balanced != new.balanced {
         names.extend(old.items.iter().cloned());
         names.extend(new.items.iter().cloned());
