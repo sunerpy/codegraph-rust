@@ -5117,18 +5117,19 @@ fn insert_unresolved_refs_in_connection(
     Ok(())
 }
 
-/// `query` as an FTS5 MATCH expression: one quoted prefix term per word, OR'd.
+/// The terms a full-text search for `query` is made of, in order and repeats
+/// included: its words, split at whitespace and at the FTS5 syntax characters
+/// `' " * ( ) : ^` (so at `::` too), without the operator words `AND`, `OR`,
+/// `NOT` and `NEAR`.
 ///
-/// The FTS5 syntax characters separate words, as the index's tokenizer
-/// separates them in what it stores (it splits text at anything but letters
-/// and digits): `leaf(entry)` is stored as `leaf` and `entry`, and dropping
-/// the characters instead glued a pasted call into one word no symbol has
+/// The syntax characters separate words as the index's tokenizer separates
+/// them in what it stores (it splits text at anything but letters and
+/// digits): `leaf(entry)` is stored as `leaf` and `entry`, and dropping the
+/// characters instead glued a pasted call into one word no symbol has
 /// (`leafentry`, upstream #3069). `::` separates words the same way (#173).
-fn fts_query(query: &str) -> String {
+pub fn fts_terms(query: &str) -> impl Iterator<Item = &str> {
     query
-        .replace("::", " ")
-        .replace(['\'', '"', '*', '(', ')', ':', '^'], " ")
-        .split_whitespace()
+        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '*' | '(' | ')' | ':' | '^'))
         .filter(|term| !term.is_empty())
         .filter(|term| {
             !matches!(
@@ -5136,6 +5137,12 @@ fn fts_query(query: &str) -> String {
                 "AND" | "OR" | "NOT" | "NEAR"
             )
         })
+}
+
+/// `query` as an FTS5 MATCH expression: one quoted prefix term per term of
+/// [`fts_terms`], OR'd.
+fn fts_query(query: &str) -> String {
+    fts_terms(query)
         .map(|term| format!("\"{term}\"*"))
         .collect::<Vec<_>>()
         .join(" OR ")
@@ -5666,6 +5673,34 @@ mod tests {
         store.delete_node("function:target").unwrap();
 
         assert_eq!(store.counts().unwrap().edge_count, 0);
+    }
+
+    #[test]
+    fn fts_terms_split_at_whitespace_and_the_syntax_characters() {
+        assert_eq!(
+            fts_terms("leaf(entry)  Engine::ServeHTTP \"q\" it's a*b^c AND or Near not x:y")
+                .collect::<Vec<_>>(),
+            [
+                "leaf",
+                "entry",
+                "Engine",
+                "ServeHTTP",
+                "q",
+                "it",
+                "s",
+                "a",
+                "b",
+                "c",
+                "x",
+                "y"
+            ]
+        );
+        assert_eq!(fts_terms("a.b-c, d").collect::<Vec<_>>(), ["a.b-c,", "d"]);
+        assert_eq!(fts_terms(" ()::'\" ").count(), 0);
+        assert_eq!(
+            fts_query("leaf(entry) OR x"),
+            "\"leaf\"* OR \"entry\"* OR \"x\"*"
+        );
     }
 
     #[test]
