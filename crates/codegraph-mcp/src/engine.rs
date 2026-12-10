@@ -6882,22 +6882,48 @@ fn without_pieces(word: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Whether `read`, what [`without_pieces`] made of a word, is a word that
+/// lost pieces and holds no letter or digit after: the `:` of `12:5` or
+/// `127.0.0.1:8080`, the `'` of `I'd`, the `()` of `f(1)`. The search and
+/// its scoring would read it as a word of its own: `createSourceFile :`
+/// earns the definitions of `createSourceFile` no exact-name bonus, as a
+/// query of one word would.
+fn is_leftover(read: &std::borrow::Cow<'_, str>) -> bool {
+    matches!(read, std::borrow::Cow::Owned(_)) && !read.chars().any(char::is_alphanumeric)
+}
+
 /// `text` with each whitespace-separated word but those `as_typed` holds
-/// read by [`without_pieces`], its whitespace and repeats kept.
+/// read by [`without_pieces`], its whitespace and repeats kept. A word that
+/// is a leftover then ([`is_leftover`]) goes with the whitespace before it,
+/// or after it when no word stays before it; the caller keeps a word that
+/// searches something.
 fn text_without_pieces(text: &str, as_typed: impl Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    let mut leading = None;
+    let mut kept_any = false;
     while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
-        out.push_str(&rest[..start]);
+        let space = &rest[..start];
+        leading.get_or_insert(space);
         rest = &rest[start..];
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let word = &rest[..end];
-        if as_typed(word) {
-            out.push_str(word);
-        } else {
-            out.push_str(&without_pieces(word));
-        }
         rest = &rest[end..];
+        let read = if as_typed(word) {
+            std::borrow::Cow::Borrowed(word)
+        } else {
+            without_pieces(word)
+        };
+        if is_leftover(&read) {
+            continue;
+        }
+        out.push_str(if kept_any {
+            space
+        } else {
+            leading.unwrap_or_default()
+        });
+        out.push_str(&read);
+        kept_any = true;
     }
     out.push_str(rest);
     out
@@ -6936,7 +6962,8 @@ fn keep_within_terms(
 /// each the bounds keep.
 struct BoundedWords<'a> {
     /// Each word as read: by `read`, or as typed when what `read` leaves of
-    /// all of them searches for no letter or digit.
+    /// all of them searches for no letter or digit; otherwise a leftover
+    /// ([`is_leftover`]) is read as nothing.
     read: Vec<std::borrow::Cow<'a, str>>,
     /// The bytes of each reading kept: all of it, the part up to the end of
     /// one of its terms, or none.
@@ -6976,6 +7003,12 @@ fn bound_words<'a>(
             .map(|word| std::borrow::Cow::Borrowed(*word))
             .collect();
         pieces_dropped = false;
+    }
+    // Otherwise a word whose pieces were all it searched for goes whole.
+    for word in &mut read_words {
+        if is_leftover(word) {
+            *word = std::borrow::Cow::Borrowed("");
+        }
     }
     let term_ends: Vec<Vec<usize>> = read_words
         .iter()
@@ -7041,7 +7074,9 @@ struct ExploreSearchQuery<'a> {
 /// FTS syntax characters split a word, so a compact JSON paste without
 /// whitespace is thousands of terms and `Engine::ServeHTTP` is two. A
 /// word's pieces ([`without_pieces`]) are not searched unless they are all
-/// the query has, a word holding a `"` included.
+/// the query has, a word holding a `"` included; a word they were all of
+/// (`12:5`, `I'd`, `f(1)`) goes whole then ([`is_leftover`]), so
+/// `createSourceFile 12:5` is searched and scored as `createSourceFile`.
 ///
 /// The words are the text's distinct whitespace-separated words; the symbol
 /// names are those of them shaped like one (`SEEDER_SYMBOL_TOKEN`, without
@@ -7078,11 +7113,12 @@ fn explore_search_query(query: &str) -> ExploreSearchQuery<'_> {
                 parsed,
             };
         }
-        // Taking a piece out keeps every `"` and every whitespace, so the
-        // parser's text holds the same whitespace-separated words as the
-        // query's text. The filters stay those of the query as typed: nothing
-        // parses the words again, though a word without its pieces can read
-        // as a filter (`kind:"class"x`).
+        // Taking a piece out keeps the characters around it, and a leftover
+        // goes from both texts, so the parser's text holds the same
+        // whitespace-separated words as the query's text, and the word that
+        // searches something stays in both. The filters stay those of the
+        // query as typed: nothing parses the words again, though a word
+        // without its pieces can read as a filter (`kind:"class"x`).
         parsed.text = text_without_pieces(&parsed.text, |_| false);
         return ExploreSearchQuery {
             words: std::borrow::Cow::Owned(text_without_pieces(query, in_filter)),
