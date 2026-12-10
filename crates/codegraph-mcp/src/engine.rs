@@ -30,6 +30,7 @@ use codegraph_graph::segments::extract_segment_search_words;
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
 use codegraph_graph::testcode::TestCode;
 use codegraph_store::Store;
+use codegraph_store::queries::fts_terms;
 use serde_json::Value;
 
 use crate::context::{self, CodeBlock, ContextFormat, ContextOptions, TaskContext};
@@ -6793,17 +6794,98 @@ fn is_code_shaped_word(word: &str) -> bool {
         })
 }
 
+/// The byte ranges of `word`'s full-text terms ([`fts_terms`]), in order.
+fn fts_term_spans(word: &str) -> Vec<std::ops::Range<usize>> {
+    // `fts_terms` yields slices of `word` itself.
+    let base = word.as_ptr() as usize;
+    fts_terms(word)
+        .map(|term| {
+            let start = term.as_ptr() as usize - base;
+            start..start + term.len()
+        })
+        .collect()
+}
+
+/// `word` without the terms the FTS syntax characters cut from it that hold
+/// a single letter or digit (`what's` → `what'`, `doesn't` → `doesn'`,
+/// `"retry":1,` → `"retry":`): the index reads such a term as a
+/// one-character prefix (`"s"*`, `"1,"*` is `1*`), which matches nearly every
+/// symbol. A word they leave as one term keeps it (`(x)`), and the
+/// characters themselves stay.
+fn without_one_character_pieces(word: &str) -> std::borrow::Cow<'_, str> {
+    let spans = fts_term_spans(word);
+    let is_piece = |span: &std::ops::Range<usize>| {
+        word[span.clone()]
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .count()
+            == 1
+    };
+    if spans.len() < 2 || !spans.iter().any(is_piece) {
+        return std::borrow::Cow::Borrowed(word);
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut at = 0;
+    for span in spans.iter().filter(|span| is_piece(span)) {
+        out.push_str(&word[at..span.start]);
+        at = span.end;
+    }
+    out.push_str(&word[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Keeps the words `order` lists while they hold at most `bound` full-text
+/// terms in all, each whole (`kept[i]` its length). The word that would pass
+/// the bound keeps the terms that fit, as its text up to the end of the last
+/// of them, and the words after it nothing.
+fn keep_within_terms(
+    order: &[usize],
+    bound: usize,
+    words: &[std::borrow::Cow<'_, str>],
+    term_ends: &[Vec<usize>],
+    kept: &mut [usize],
+) {
+    let mut held = 0;
+    for &i in order {
+        let ends = &term_ends[i];
+        if held + ends.len() <= bound {
+            held += ends.len();
+            kept[i] = words[i].len();
+            continue;
+        }
+        if let Some(&end) = (bound - held)
+            .checked_sub(1)
+            .and_then(|last| ends.get(last))
+        {
+            kept[i] = kept[i].max(end);
+        }
+        return;
+    }
+}
+
 /// `query` as explore's entry-point search reads it (upstream #2804): at most
-/// [`MAX_QUERY_SYMBOLS`] symbol names and [`MAX_QUERY_TERMS`] search terms.
+/// [`MAX_QUERY_TERMS`] full-text terms, and the terms of at most
+/// [`MAX_QUERY_SYMBOLS`] symbol names besides.
 ///
-/// The terms are the query's distinct whitespace-separated words; the symbol
+/// Terms are counted as the full-text search reads them ([`fts_terms`]): the
+/// FTS syntax characters split a word, so a compact JSON paste without
+/// whitespace is thousands of terms and `Engine::ServeHTTP` is two. A
+/// one-character term they cut from a word is not searched
+/// ([`without_one_character_pieces`]) unless such terms are all the query
+/// has; a word of one character is.
+///
+/// The words are the query's distinct whitespace-separated words; the symbol
 /// names are those of them shaped like one (`SEEDER_SYMBOL_TOKEN`, without
 /// the punctuation around them). Both lists put code-shaped words first and
 /// keep their order otherwise, so a long paste is searched by its identifiers
-/// and its opening words. A query that drops no word that way is returned
-/// whole, byte for byte; otherwise the words either list keeps are rejoined
+/// and its opening words; each keeps words whole while they fit its bound,
+/// and the word that would pass it is cut after the terms that fit, so a
+/// pasted blob is searched by its first terms as one word. A query that drops
+/// no word that way is returned whole, byte for byte, but for its
+/// one-character pieces; otherwise the words either list keeps are rejoined
 /// once each, in the order they first appear.
 fn bounded_search_query(query: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     let mut words: Vec<&str> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for word in query.split_whitespace() {
@@ -6811,31 +6893,63 @@ fn bounded_search_query(query: &str) -> std::borrow::Cow<'_, str> {
             words.push(word);
         }
     }
-    fn code_first(list: Vec<&str>) -> Vec<&str> {
-        let (code, plain): (Vec<&str>, Vec<&str>) =
-            list.into_iter().partition(|word| is_code_shaped_word(word));
-        code.into_iter().chain(plain).collect()
+    let mut read: Vec<Cow<'_, str>> = words
+        .iter()
+        .map(|word| without_one_character_pieces(word))
+        .collect();
+    let mut pieces_dropped = read.iter().any(|word| matches!(word, Cow::Owned(_)));
+    // Such pieces that are all the query searches for stay.
+    let searches_something =
+        |word: &Cow<'_, str>| fts_terms(word).any(|term| term.chars().any(char::is_alphanumeric));
+    if pieces_dropped && !read.iter().any(searches_something) {
+        read = words.iter().map(|word| Cow::Borrowed(*word)).collect();
+        pieces_dropped = false;
     }
-    let terms = code_first(words.clone());
+    let term_ends: Vec<Vec<usize>> = read
+        .iter()
+        .map(|word| {
+            fts_term_spans(word)
+                .into_iter()
+                .map(|span| span.end)
+                .collect()
+        })
+        .collect();
+    let code_first = |list: Vec<usize>| -> Vec<usize> {
+        let (code, plain): (Vec<usize>, Vec<usize>) = list
+            .into_iter()
+            .partition(|&i| is_code_shaped_word(&read[i]));
+        code.into_iter().chain(plain).collect()
+    };
+    let terms = code_first((0..read.len()).collect());
     let names = code_first(
-        words
-            .iter()
-            .copied()
-            .filter(|word| SEEDER_SYMBOL_TOKEN.is_match(query_word_core(word)))
+        (0..read.len())
+            .filter(|&i| SEEDER_SYMBOL_TOKEN.is_match(query_word_core(&read[i])))
             .collect(),
     );
-    let kept: HashSet<&str> = terms
-        .into_iter()
-        .take(MAX_QUERY_TERMS)
-        .chain(names.into_iter().take(MAX_QUERY_SYMBOLS))
-        .collect();
-    if kept.len() == words.len() {
-        return std::borrow::Cow::Borrowed(query);
+    let mut kept = vec![0usize; read.len()];
+    keep_within_terms(&terms, MAX_QUERY_TERMS, &read, &term_ends, &mut kept);
+    keep_within_terms(&names, MAX_QUERY_SYMBOLS, &read, &term_ends, &mut kept);
+    if kept.iter().zip(&read).all(|(&len, word)| len == word.len()) {
+        if !pieces_dropped {
+            return Cow::Borrowed(query);
+        }
+        let mut out = String::with_capacity(query.len());
+        let mut rest = query;
+        while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
+            out.push_str(&rest[..start]);
+            rest = &rest[start..];
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            out.push_str(&without_one_character_pieces(&rest[..end]));
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        return Cow::Owned(out);
     }
-    std::borrow::Cow::Owned(
-        words
-            .into_iter()
-            .filter(|word| kept.contains(word))
+    Cow::Owned(
+        read.iter()
+            .zip(&kept)
+            .filter(|(_, len)| **len > 0)
+            .map(|(word, &len)| &word[..len])
             .collect::<Vec<_>>()
             .join(" "),
     )
@@ -8380,10 +8494,11 @@ mod tests {
         let terms = fts_term_list(&bounded);
         assert!(terms.len() <= MAX_QUERY_TERMS, "{} terms", terms.len());
         // It is searched by its first terms, as one word, without the
-        // one-character pieces the syntax characters cut from it.
+        // pieces of one letter or digit the syntax characters cut from it
+        // (`1,` of `"retry":1,`).
         let first: Vec<&str> = fts_term_list(&paste)
             .into_iter()
-            .filter(|term| term.chars().count() > 1)
+            .filter(|term| term.chars().filter(|c| c.is_alphanumeric()).count() != 1)
             .take(MAX_QUERY_TERMS)
             .collect();
         assert_eq!(terms, first);
@@ -8462,6 +8577,12 @@ mod tests {
             bounded_search_query("f(x)"),
             std::borrow::Cow::Borrowed("f(x)")
         ));
+        // A digit counts as a letter, punctuation as neither; the rest of a
+        // query keeps its spacing and repeats.
+        assert_eq!(
+            bounded_search_query("retry(3)  {\"count\":1,\"ok\":true}  retry(3)"),
+            "retry()  {\"count\":\"ok\":true}  retry()"
+        );
     }
 
     #[test]
