@@ -2723,3 +2723,144 @@ pub fn rust_call_through_two_globs_converges_as_an_inline_module_comes_to_shadow
         .edge_before("function go", "calls", "function make @src/deep/task/io.rs")
         .no_edge_after("function go", "calls", "function make")
 }
+
+// A file beside a binary's or a test's root is no module of it unless the
+// root declares it: a binary or a test named like the package comes or
+// goes, and `use app::enc::compress;` in another root stays the library's.
+
+const RUST_BIN_USES_THE_LIBRARY: &str =
+    "use app::enc::compress;\n\nfn main() {\n    compress();\n}\n";
+const RUST_BIN_USES_THE_LIBRARY_2015: &str =
+    "extern crate app;\nuse app::enc::compress;\n\nfn main() {\n    compress();\n}\n";
+const RUST_TEST_USES_THE_LIBRARY: &str =
+    "use app::enc::compress;\n\n#[test]\nfn t() {\n    compress();\n}\n";
+const RUST_TEST_USES_THE_LIBRARY_2015: &str =
+    "extern crate app;\nuse app::enc::compress;\n\n#[test]\nfn t() {\n    compress();\n}\n";
+
+/// A library with `pub mod enc;`, `src/bin/other.rs` and `tests/it.rs`, each
+/// calling the library's `compress` through `use app::enc::compress;`.
+fn rust_package_with_a_bin_and_a_test(
+    change: Change,
+    manifest: &'static str,
+    bin: &'static str,
+    test: &'static str,
+) -> Case {
+    Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "pub mod enc;\n")
+        .file("src/enc.rs", "pub fn compress() {}\n")
+        .file("src/bin/other.rs", bin)
+        .file("tests/it.rs", test)
+}
+
+/// `src/bin/app.rs` goes (Rust 2021).
+pub fn rust_bin_use_of_the_library_converges_as_a_bin_named_like_the_package_goes() -> Case {
+    rust_package_with_a_bin_and_a_test(
+        Change::DeleteImportedModule,
+        RUST_APP_2021_MANIFEST,
+        RUST_BIN_USES_THE_LIBRARY,
+        RUST_TEST_USES_THE_LIBRARY,
+    )
+    .file("src/bin/app.rs", "fn main() {}\n")
+    .remove("src/bin/app.rs")
+    .edge_after(
+        "function main @src/bin/other.rs",
+        "calls",
+        "function compress @src/enc.rs",
+    )
+}
+
+/// `src/bin/app.rs` goes (Rust 2015).
+pub fn rust_bin_use_of_the_library_converges_as_a_bin_named_like_the_package_goes_2015() -> Case {
+    rust_package_with_a_bin_and_a_test(
+        Change::DeleteImportedModule,
+        RUST_APP_MANIFEST,
+        RUST_BIN_USES_THE_LIBRARY_2015,
+        RUST_TEST_USES_THE_LIBRARY_2015,
+    )
+    .file("src/bin/app.rs", "fn main() {}\n")
+    .remove("src/bin/app.rs")
+    .edge_after(
+        "function main @src/bin/other.rs",
+        "calls",
+        "function compress @src/enc.rs",
+    )
+}
+
+/// `tests/app.rs` goes (Rust 2021).
+pub fn rust_test_use_of_the_library_converges_as_a_test_named_like_the_package_goes() -> Case {
+    rust_package_with_a_bin_and_a_test(
+        Change::DeleteImportedModule,
+        RUST_APP_2021_MANIFEST,
+        RUST_BIN_USES_THE_LIBRARY,
+        RUST_TEST_USES_THE_LIBRARY,
+    )
+    .file("tests/app.rs", "#[test]\nfn u() {}\n")
+    .remove("tests/app.rs")
+    .edge_after(
+        "function t @tests/it.rs",
+        "calls",
+        "function compress @src/enc.rs",
+    )
+}
+
+/// `tests/app.rs` goes (Rust 2015).
+pub fn rust_test_use_of_the_library_converges_as_a_test_named_like_the_package_goes_2015() -> Case {
+    rust_package_with_a_bin_and_a_test(
+        Change::DeleteImportedModule,
+        RUST_APP_MANIFEST,
+        RUST_BIN_USES_THE_LIBRARY_2015,
+        RUST_TEST_USES_THE_LIBRARY_2015,
+    )
+    .file("tests/app.rs", "#[test]\nfn u() {}\n")
+    .remove("tests/app.rs")
+    .edge_after(
+        "function t @tests/it.rs",
+        "calls",
+        "function compress @src/enc.rs",
+    )
+}
+
+/// `src/bin/app.rs` comes: the other binary's call keeps the library's
+/// `compress`.
+pub fn rust_bin_use_of_the_library_converges_as_a_bin_named_like_the_package_comes() -> Case {
+    rust_package_with_a_bin_and_a_test(
+        Change::AddCompetitor,
+        RUST_APP_2021_MANIFEST,
+        RUST_BIN_USES_THE_LIBRARY,
+        RUST_TEST_USES_THE_LIBRARY,
+    )
+    .write("src/bin/app.rs", "fn main() {}\n")
+    .edge_before(
+        "function main @src/bin/other.rs",
+        "calls",
+        "function compress @src/enc.rs",
+    )
+    .edge_after(
+        "function main @src/bin/other.rs",
+        "calls",
+        "function compress @src/enc.rs",
+    )
+}
+
+/// `tests/app.rs` comes: the other test's call keeps the library's
+/// `compress`.
+pub fn rust_test_use_of_the_library_converges_as_a_test_named_like_the_package_comes() -> Case {
+    rust_package_with_a_bin_and_a_test(
+        Change::AddCompetitor,
+        RUST_APP_2021_MANIFEST,
+        RUST_BIN_USES_THE_LIBRARY,
+        RUST_TEST_USES_THE_LIBRARY,
+    )
+    .write("tests/app.rs", "#[test]\nfn u() {}\n")
+    .edge_before(
+        "function t @tests/it.rs",
+        "calls",
+        "function compress @src/enc.rs",
+    )
+    .edge_after(
+        "function t @tests/it.rs",
+        "calls",
+        "function compress @src/enc.rs",
+    )
+}

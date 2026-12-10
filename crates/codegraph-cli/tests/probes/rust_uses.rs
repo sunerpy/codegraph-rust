@@ -3548,3 +3548,145 @@ fn a_glob_of_another_module_passes_on_only_the_modules_its_pub_uses_bind() {
     let (private, report) = linked("use crate::extra::tools;\n");
     assert_eq!(private, Vec::<String>::new(), "{report}");
 }
+
+// ----- a package's other roots and its library --------------------------------
+
+/// A package `app` with a library (`pub mod enc;`), `src/main.rs` and two
+/// binaries, one of them `src/bin/app.rs`, named like the package. Each
+/// root but the library's writes `use app::enc::…`, which names the
+/// package's library (in Rust 2015 through its `extern crate app;`): a file
+/// beside a root is no module of it unless the root declares it, so neither
+/// `src/bin/app.rs` nor the library's `src/app.rs` is the `app` of a path.
+fn package_with_a_bin_named_like_it(manifest: &str, extern_crate: &str) -> Indexed {
+    let app = format!(
+        "{extern_crate}use app::enc::compress;\n\nfn main() {{\n    compress();\n    \
+         app::enc::compress();\n}}\n"
+    );
+    let other = format!(
+        "{extern_crate}use app::enc::{{compress, Params}};\n\nfn main() {{\n    compress();\n    \
+         let _p = Params;\n}}\n"
+    );
+    let main =
+        format!("{extern_crate}use app::enc::compress;\n\nfn main() {{\n    compress();\n}}\n");
+    index(&[
+        ("Cargo.toml", manifest),
+        ("src/lib.rs", "pub mod enc;\n"),
+        ("src/enc.rs", "pub fn compress() {}\npub struct Params;\n"),
+        ("src/bin/app.rs", &app),
+        ("src/bin/other.rs", &other),
+        ("src/main.rs", &main),
+    ])
+}
+
+#[test]
+fn a_bin_reaches_its_package_library_by_the_package_name_beside_a_bin_of_that_name() {
+    for (manifest, extern_crate) in [
+        (APP_MANIFEST, "extern crate app;\n"),
+        (APP_2021_MANIFEST, ""),
+    ] {
+        let project = package_with_a_bin_named_like_it(manifest, extern_crate);
+        let graph = project.graph();
+        assert_eq!(
+            (
+                calls(graph, "src/bin/other.rs", "main"),
+                calls(graph, "src/bin/app.rs", "main"),
+                calls(graph, "src/main.rs", "main"),
+            ),
+            (
+                strings(&["function compress src/enc.rs:1"]),
+                strings(&[
+                    "function compress src/enc.rs:1",
+                    "function compress src/enc.rs:1",
+                ]),
+                strings(&["function compress src/enc.rs:1"]),
+            ),
+            "{manifest}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// `src/main.rs` beside a library that declares `pub mod app;`, an example
+/// beside `examples/app.rs` and a test beside `tests/app.rs`: `app` is the
+/// package's library in each, `app::app::start` its module's function.
+#[test]
+fn a_root_beside_a_file_named_like_the_package_reaches_the_library() {
+    let project = index(&[
+        ("Cargo.toml", APP_2021_MANIFEST),
+        ("src/lib.rs", "pub mod enc;\npub mod app;\n"),
+        ("src/enc.rs", "pub fn compress() {}\n"),
+        ("src/app.rs", "pub fn start() {}\n"),
+        (
+            "src/main.rs",
+            "use app::enc::compress;\n\nfn main() {\n    compress();\n    app::app::start();\n}\n",
+        ),
+        (
+            "examples/demo.rs",
+            "use app::enc::compress;\n\nfn main() {\n    compress();\n}\n",
+        ),
+        ("examples/app.rs", "fn main() {}\n"),
+        (
+            "tests/it.rs",
+            "use app::enc::compress;\n\n#[test]\nfn t() {\n    compress();\n}\n",
+        ),
+        ("tests/app.rs", "#[test]\nfn u() {}\n"),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            calls(graph, "src/main.rs", "main"),
+            calls(graph, "examples/demo.rs", "main"),
+            calls(graph, "tests/it.rs", "t"),
+        ),
+        (
+            strings(&[
+                "function compress src/enc.rs:1",
+                "function start src/app.rs:1",
+            ]),
+            strings(&["function compress src/enc.rs:1"]),
+            strings(&["function compress src/enc.rs:1"]),
+        ),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A module a binary declares is still its module: `mod helper;` in
+/// `src/bin/tool/main.rs` is `src/bin/tool/helper.rs`, and `tests/it.rs`'s
+/// `mod common;` is `tests/common/mod.rs`.
+#[test]
+fn a_module_a_bin_or_a_test_declares_is_still_its_module() {
+    let project = index(&[
+        ("Cargo.toml", APP_2021_MANIFEST),
+        ("src/lib.rs", "pub fn lib_only() {}\n"),
+        (
+            "src/bin/tool/main.rs",
+            "mod helper;\nuse helper::run;\n\nfn main() {\n    run();\n    helper::stop();\n}\n",
+        ),
+        (
+            "src/bin/tool/helper.rs",
+            "pub fn run() {}\npub fn stop() {}\n",
+        ),
+        (
+            "tests/it.rs",
+            "mod common;\n\n#[test]\nfn t() {\n    common::setup();\n}\n",
+        ),
+        ("tests/common/mod.rs", "pub fn setup() {}\n"),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            calls(graph, "src/bin/tool/main.rs", "main"),
+            calls(graph, "tests/it.rs", "t"),
+        ),
+        (
+            strings(&[
+                "function run src/bin/tool/helper.rs:1",
+                "function stop src/bin/tool/helper.rs:2",
+            ]),
+            strings(&["function setup tests/common/mod.rs:1"]),
+        ),
+        "{}",
+        graph.report()
+    );
+}
