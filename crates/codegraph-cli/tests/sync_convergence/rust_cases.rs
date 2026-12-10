@@ -3132,3 +3132,72 @@ pub fn rust_path_below_a_module_converges_as_it_globs_its_parent_with_an_undecla
             "function secret @src/outer/hidden.rs",
         )
 }
+
+// A glob the walk can't follow comes or goes in a module with a glob whose
+// path starts from the module's own names (`pub use b::*;` in the inline
+// `b::b`): looking up that path's head there meets the new glob, so the
+// first glob can't be followed either, and a lookup through the module
+// from outside it (`use self::b::b::x;` in a function of `src/lib.rs`)
+// falls to name matching. `x` lives in a macro of `b::b` (no node), the
+// root's `x` is the namesake. The state the walk follows is pinned: no
+// edge to the root's `x`.
+
+const RUST_DEP_MANIFEST_2018: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+                                      \"2018\"\n\n[dependencies]\nfutures = \"1\"\n";
+const RUST_LIB_USES_THROUGH_B_B: &str =
+    "fn x() {}\npub fn go() {\n    use self::b::b::x;\n    x();\n}\n";
+const RUST_B_B_RELATIVE_GLOB: &str = "pub mod b {\n    pub use b::*;\n}\n";
+
+fn rust_use_through_a_module_with_a_relative_glob(b: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_DEP_MANIFEST_2018)
+        .file("src/lib.rs", RUST_LIB_USES_THROUGH_B_B)
+        .file("src/b.rs", b)
+}
+
+/// `b::b` gains `pub(crate) use futures::*;`, a glob of an outside crate.
+pub fn rust_use_through_a_module_converges_as_it_gains_an_outside_glob_beside_a_relative_one()
+-> Case {
+    rust_use_through_a_module_with_a_relative_glob(RUST_B_B_RELATIVE_GLOB)
+        .write(
+            "src/b.rs",
+            "pub mod b {\n    pub use b::*;\n    pub(crate) use futures::*;\n}\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+}
+
+/// And loses it.
+pub fn rust_use_through_a_module_converges_as_it_loses_an_outside_glob_beside_a_relative_one()
+-> Case {
+    rust_use_through_a_module_with_a_relative_glob(
+        "pub mod b {\n    pub use b::*;\n    pub(crate) use futures::*;\n}\n",
+    )
+    .write("src/b.rs", RUST_B_B_RELATIVE_GLOB)
+    .no_edge_after("function go", "calls", "function x")
+}
+
+/// `b::b`, which binds `io` by `use std::io;`, gains `pub(crate) use
+/// io::*;`.
+pub fn rust_use_through_a_module_converges_as_it_gains_a_std_bound_glob_beside_a_relative_one()
+-> Case {
+    rust_use_through_a_module_with_a_relative_glob(
+        "pub mod b {\n    pub use b::*;\n    use std::io;\n}\n",
+    )
+    .write(
+        "src/b.rs",
+        "pub mod b {\n    pub use b::*;\n    use std::io;\n    pub(crate) use io::*;\n}\n",
+    )
+    .no_edge_before("function go", "calls", "function x")
+}
+
+/// `b::b` gains a private `use futures::*;`, which the head of its own
+/// `pub use b::*;` still meets.
+pub fn rust_use_through_a_module_converges_as_it_gains_a_private_outside_glob_beside_a_relative_one()
+-> Case {
+    rust_use_through_a_module_with_a_relative_glob(RUST_B_B_RELATIVE_GLOB)
+        .write(
+            "src/b.rs",
+            "pub mod b {\n    pub use b::*;\n    use futures::*;\n}\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+}

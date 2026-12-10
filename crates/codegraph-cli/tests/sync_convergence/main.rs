@@ -2871,6 +2871,10 @@ matrix! {
     rust_use_below_the_root_converges_as_the_root_gains_an_outside_glob,
     rust_use_below_the_root_converges_as_the_root_globs_a_std_bound_name,
     rust_path_below_a_module_converges_as_it_globs_its_parent_with_an_undeclared_file,
+    rust_use_through_a_module_converges_as_it_gains_an_outside_glob_beside_a_relative_one,
+    rust_use_through_a_module_converges_as_it_loses_an_outside_glob_beside_a_relative_one,
+    rust_use_through_a_module_converges_as_it_gains_a_std_bound_glob_beside_a_relative_one,
+    rust_use_through_a_module_converges_as_it_gains_a_private_outside_glob_beside_a_relative_one,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
