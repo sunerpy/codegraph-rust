@@ -2881,7 +2881,7 @@ pub fn module_row_key(path: &str) -> String {
 /// compares before and after a change (`codegraph_watch::rust_modules`):
 /// its module-level `use`s, the names its `use`s rename, the locals its
 /// `let`s bind to module paths, its `mod`
-/// declarations (with or without a `#[path]`), its inline modules, the items
+/// declarations (with or without a `#[path]`, and which are `pub`), its inline modules, the items
 /// it declares at module level, and whether a walk can follow it (its braces
 /// close and every `use` reads).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2900,6 +2900,11 @@ pub struct ModuleRow {
     pub mods: BTreeSet<String>,
     /// Modules declared with a `#[path]` of their own.
     pub path_mods: BTreeSet<String>,
+    /// Each module it declares `pub` (of any reach), inline or not, by the
+    /// path of names of the inline module it is declared in and its name
+    /// (`block|name`): what a glob of that module brings in from outside.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pub_mods: BTreeSet<String>,
     /// The inline modules, by the path of names from the file's top level.
     pub blocks: BTreeSet<String>,
     /// The names of the items the file declares at module level (in an
@@ -2955,6 +2960,11 @@ impl ModuleRow {
         }
         for block in &layout.blocks {
             row.blocks.insert(block_path(Some(block.open)));
+        }
+        for ((open, name), is_pub) in &layout.mod_decls {
+            if *is_pub {
+                row.pub_mods.insert(format!("{}|{name}", block_path(*open)));
+            }
         }
         row.held = let_held_paths(text);
         for node in nodes {

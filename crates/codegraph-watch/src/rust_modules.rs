@@ -277,16 +277,22 @@ impl Target {
             || path.starts_with(&format!("{}/", join(&module_dir(&self.file), &self.block)))
     }
 
-    /// Whether the module written at `block` of the file `path` (its top
-    /// level for an empty `block`) is inside this one and is not this one:
-    /// a glob of this module there lets a path's head find the modules this
-    /// one declares or passes on.
-    fn encloses(&self, path: &str, block: &str) -> bool {
-        if self.file != path {
-            return self.holds(path);
-        }
-        self.block != block
-            && (self.block.is_empty() || block.starts_with(&format!("{}/", self.block)))
+    /// The directory the files of the modules this one declares live in,
+    /// at any depth: its file's module directory, or that of its inline
+    /// module.
+    fn tree_dir(&self) -> String {
+        module_block_dir(&self.file, &self.block)
+    }
+}
+
+/// The directory the files of the modules declared at `block` of the file
+/// `path` (its top level for an empty `block`) live in.
+fn module_block_dir(path: &str, block: &str) -> String {
+    let dir = module_dir(path);
+    if block.is_empty() {
+        dir
+    } else {
+        join(&dir, block)
     }
 }
 
@@ -497,6 +503,81 @@ impl Rows {
         }
     }
 
+    /// The names a path finds through the module `target` and below it: the
+    /// items written in its inline modules, and what each Rust file below
+    /// its directory passes on, at any depth.
+    fn tree_names(&mut self, target: &Target, project_root: &Path, out: &mut BTreeSet<String>) {
+        let prefix = if target.block.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", target.block)
+        };
+        for row in self.of(&target.file) {
+            for entry in &row.nested {
+                if entry.starts_with(&prefix)
+                    && let Some((_, name)) = entry.rsplit_once('/')
+                {
+                    out.insert(name.to_string());
+                }
+            }
+        }
+        for below in self.below(&target.tree_dir()) {
+            if below != target.file {
+                self.passed_on(&below, project_root, 0, &mut BTreeSet::new(), out);
+            }
+        }
+    }
+
+    /// The names a path finds past a `pub` glob over `segs` written in
+    /// `path` (in its inline module `block`, or at its top level), from
+    /// anywhere: through each module the glob may name, the modules that
+    /// one declares and, through its `pub` `use`s and globs, passes on, at
+    /// any depth below them ([`Self::tree_names`]).
+    #[allow(clippy::too_many_arguments)]
+    fn brought_names(
+        &mut self,
+        path: &str,
+        block: &str,
+        segs: &[String],
+        project_root: &Path,
+        depth: usize,
+        seen: &mut BTreeSet<(String, String)>,
+        out: &mut BTreeSet<String>,
+    ) {
+        if depth > MAX_GLOB_DEPTH {
+            return;
+        }
+        for target in self.glob_targets(path, block, segs, project_root) {
+            if !seen.insert((target.file.clone(), target.block.clone())) {
+                continue;
+            }
+            self.tree_names(&target, project_root, out);
+            let mut passed = Vec::new();
+            for row in self.of(&target.file) {
+                for (is_pub, at, segs, _) in row.use_entries() {
+                    if is_pub && at == target.block {
+                        passed.push(
+                            segs.iter()
+                                .map(|seg| (*seg).to_string())
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+            }
+            for segs in passed {
+                self.brought_names(
+                    &target.file,
+                    &target.block,
+                    &segs,
+                    project_root,
+                    depth + 1,
+                    seen,
+                    out,
+                );
+            }
+        }
+    }
+
     /// The modules a `use` path `segs` written in `path` (in its inline
     /// module `block`, or at its top level) may name, so a glob over it may
     /// bring names in from: for a path of `self`s and `super`s alone, the
@@ -676,7 +757,7 @@ fn seeds(
     // passes on; a glob, what it brings in.
     for entry in old.uses.symmetric_difference(&new.uses) {
         let mut parts = entry.splitn(4, '|');
-        let (Some(_), Some(block), Some(segs), Some(local)) =
+        let (Some(is_pub), Some(block), Some(segs), Some(local)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             continue;
@@ -684,21 +765,23 @@ fn seeds(
         let segs: Vec<String> = segs.split("::").map(str::to_string).collect();
         if local == "*" {
             rows.glob_names(path, block, &segs, project_root, names);
-            // A glob of a module this one is inside (`use super::*;`): a
-            // path's head, here and in every module inside this one under
-            // its own such glob, finds the modules that one declares or
-            // passes on, at any depth below them. The files below this
-            // module re-resolve whole.
-            if rows
-                .glob_targets(path, block, &segs, project_root)
-                .iter()
-                .any(|target| target.encloses(path, block))
-            {
-                whole.insert(if block.is_empty() {
-                    dir.clone()
-                } else {
-                    join(&dir, block)
-                });
+            // A path's head, here and in every module inside this one under
+            // its own `use super::*;`, finds the modules the glob brings in,
+            // and so does a step past the head through this module written
+            // inside it: the files below this module re-resolve whole.
+            whole.insert(module_block_dir(path, block));
+            // A `pub` glob passes those modules on to a path through this
+            // module from anywhere: what a path finds in them.
+            if is_pub == "1" {
+                rows.brought_names(
+                    path,
+                    block,
+                    &segs,
+                    project_root,
+                    0,
+                    &mut BTreeSet::new(),
+                    names,
+                );
             }
         } else {
             names.insert(local.to_string());
@@ -733,6 +816,31 @@ fn seeds(
             }
         }
     }
+    // A module declared `pub` that came or went (a `mod` line, `pub` or
+    // not, or its inline module): a glob of this module from outside it
+    // brings it in or no longer does, so a path through it finds what it
+    // and the modules below it hold, or no longer does.
+    for entry in old.pub_mods.symmetric_difference(&new.pub_mods) {
+        let Some((block, name)) = entry.split_once('|') else {
+            continue;
+        };
+        let inline = if block.is_empty() {
+            name.to_string()
+        } else {
+            format!("{block}/{name}")
+        };
+        let at = join(&module_block_dir(path, block), name);
+        for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
+            if rows.files.binary_search(&file).is_ok() {
+                rows.passed_on(&file, project_root, 0, &mut BTreeSet::new(), names);
+            }
+        }
+        let target = Target {
+            file: path.to_string(),
+            block: inline,
+        };
+        rows.tree_names(&target, project_root, names);
+    }
     // Braces that stopped or started closing, or a `use` that stopped or
     // started reading: the walk stops or starts following the globs of the
     // row that closes, `pub` or not, so a path through the file's module
@@ -757,12 +865,14 @@ fn has_glob(row: &ModuleRow) -> bool {
 }
 
 /// Whether what one changed file's rows move takes the other rows to tell:
-/// a module-level `use`, a `#[path]` or an inline module that came or went,
-/// or braces that stopped or started closing in a file with a glob.
+/// a module-level `use`, a `#[path]`, an inline module or a module declared
+/// `pub` that came or went, or braces that stopped or started closing in a
+/// file with a glob.
 fn walks_other_rows(old: &ModuleRow, new: &ModuleRow) -> bool {
     old.uses != new.uses
         || old.path_mods != new.path_mods
         || old.blocks != new.blocks
+        || old.pub_mods != new.pub_mods
         || (old.balanced != new.balanced && (has_glob(old) || has_glob(new)))
 }
 
@@ -1083,28 +1193,32 @@ mod tests {
         assert!(!own.holds("src/run.rs"));
     }
 
-    /// A glob of a module around the one it is written in, never of that
-    /// module itself or of one beside or inside it.
+    /// The files below a module are those of the modules it declares, at
+    /// any depth: below its file's module directory, or below that of its
+    /// inline module; a crate root's are its directory's.
     #[test]
-    fn a_module_encloses_the_modules_inside_it() {
-        let root = Target::file("src/lib.rs".to_string());
-        assert!(root.encloses("src/util/mod.rs", ""));
-        assert!(root.encloses("src/lib.rs", "tests"));
-        assert!(!root.encloses("src/lib.rs", ""));
-        let util = Target::file("src/util/mod.rs".to_string());
-        assert!(util.encloses("src/util/task/mod.rs", ""));
-        assert!(util.encloses("src/util/mod.rs", "inner"));
-        assert!(!util.encloses("src/util/mod.rs", ""));
-        assert!(!util.encloses("src/sys/mod.rs", ""));
+    fn a_module_tree_is_the_directory_below_it() {
+        assert_eq!(Target::file("src/lib.rs".to_string()).tree_dir(), "src");
+        assert_eq!(module_block_dir("src/lib.rs", "tests"), "src/tests");
+        assert_eq!(
+            Target::file("src/util/mod.rs".to_string()).tree_dir(),
+            "src/util"
+        );
+        assert_eq!(
+            Target::file("src/util.rs".to_string()).tree_dir(),
+            "src/util"
+        );
+        assert_eq!(
+            module_block_dir("src/util/mod.rs", "inner"),
+            "src/util/inner"
+        );
         let inner = Target {
             file: "src/a.rs".to_string(),
-            block: "outer".to_string(),
+            block: "outer/inner".to_string(),
         };
-        assert!(inner.encloses("src/a.rs", "outer/inner"));
-        assert!(!inner.encloses("src/a.rs", "outer"));
-        assert!(!inner.encloses("src/a.rs", ""));
-        assert!(!inner.encloses("src/a.rs", "outerx/inner"));
-        assert!(inner.encloses("src/a/outer/child.rs", ""));
+        assert_eq!(inner.tree_dir(), "src/a/outer/inner");
+        assert!(inner.holds("src/a/outer/inner/child.rs"));
+        assert!(!inner.holds("src/a/outerx/inner/child.rs"));
     }
 
     #[test]
