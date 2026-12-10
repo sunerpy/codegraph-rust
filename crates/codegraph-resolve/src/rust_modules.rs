@@ -1202,6 +1202,62 @@ impl RustCrateGraph {
         }
         best
     }
+
+    /// Whether a Rust file is a Cargo target's root: `src/lib.rs`,
+    /// `src/main.rs`, `src/bin/x.rs`, `tests/x.rs`, `build.rs`, or one its
+    /// manifest names; in no crate the manifests name, a `lib.rs` or a
+    /// `main.rs`.
+    pub fn is_target_root(&self, file: &str) -> bool {
+        let Some(dir) = self.crate_dir_of(file) else {
+            let base = pathutil::basename(file);
+            return base == "lib.rs" || base == "main.rs";
+        };
+        let krate = &self.crates[dir];
+        if krate.lib.as_deref() == Some(file)
+            || krate.bins.iter().any(|bin| bin == file)
+            || krate.others.iter().any(|other| other == file)
+        {
+            return true;
+        }
+        let rel = if dir.is_empty() {
+            file
+        } else {
+            &file[dir.len() + 1..]
+        };
+        if matches!(rel, "src/lib.rs" | "src/main.rs" | "build.rs") {
+            return true;
+        }
+        let target = |prefix: &str| {
+            rel.strip_prefix(prefix).is_some_and(|rest| {
+                let mut parts = rest.split('/');
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some(name), None, None) => name.ends_with(".rs") && name.len() > 3,
+                    (Some(name), Some("main.rs"), None) => !name.is_empty(),
+                    _ => false,
+                }
+            })
+        };
+        target("src/bin/") || target("tests/") || target("examples/") || target("benches/")
+    }
+
+    /// Whether a Rust file is the root of a target other than its package's
+    /// library: a binary's (`src/main.rs` too), a test's, an example's, a
+    /// bench's or a build script's. The files beside such a root are often
+    /// other targets' roots (`src/bin/app.rs` beside `src/bin/other.rs`,
+    /// the library's `src/app.rs` beside `src/main.rs`), so only a file the
+    /// root declares by a `mod` line is a module of it.
+    pub fn is_other_root(&self, file: &str) -> bool {
+        if !self.is_target_root(file) {
+            return false;
+        }
+        match self.crate_dir_of(file) {
+            Some(dir) => match &self.crates[dir].lib {
+                Some(lib) => lib != file,
+                None => file != join(dir, "src/lib.rs"),
+            },
+            None => pathutil::basename(file) != "lib.rs",
+        }
+    }
 }
 
 // ----- the module tree --------------------------------------------------------
@@ -1429,39 +1485,10 @@ impl Modules<'_> {
         Some((dir, &self.graph.crates[dir]))
     }
 
-    /// Whether a Rust file is a Cargo target's root: `src/lib.rs`,
-    /// `src/main.rs`, `src/bin/x.rs`, `tests/x.rs`, `build.rs`, or one its
-    /// manifest names.
+    /// Whether a Rust file is a Cargo target's root
+    /// ([`RustCrateGraph::is_target_root`]).
     fn is_target_root(&self, file: &str) -> bool {
-        let Some((dir, krate)) = self.crate_of(file) else {
-            let base = pathutil::basename(file);
-            return base == "lib.rs" || base == "main.rs";
-        };
-        if krate.lib.as_deref() == Some(file)
-            || krate.bins.iter().any(|bin| bin == file)
-            || krate.others.iter().any(|other| other == file)
-        {
-            return true;
-        }
-        let rel = if dir.is_empty() {
-            file
-        } else {
-            &file[dir.len() + 1..]
-        };
-        if matches!(rel, "src/lib.rs" | "src/main.rs" | "build.rs") {
-            return true;
-        }
-        let target = |prefix: &str| {
-            rel.strip_prefix(prefix).is_some_and(|rest| {
-                let mut parts = rest.split('/');
-                match (parts.next(), parts.next(), parts.next()) {
-                    (Some(name), None, None) => name.ends_with(".rs") && name.len() > 3,
-                    (Some(name), Some("main.rs"), None) => !name.is_empty(),
-                    _ => false,
-                }
-            })
-        };
-        target("src/bin/") || target("tests/") || target("examples/") || target("benches/")
+        self.graph.is_target_root(file)
     }
 
     /// The module a Rust file is, at its own top level.
@@ -1671,7 +1698,10 @@ impl Modules<'_> {
     /// [`Stopped::Unfollowed`] for one a `#[path]` puts elsewhere, whose file
     /// cannot be told from its name. From outside `m`, a module it declares
     /// without `pub` is none, and a file is its module only when it declares
-    /// that module `pub`.
+    /// that module `pub`. In the root of a target other than the library
+    /// ([`RustCrateGraph::is_other_root`]) a file is a module only when the
+    /// root declares it, as Rust's `mod` lines do; a library's modules are
+    /// read by their files, upstream's reading.
     fn submodule(
         &self,
         m: &RustModule,
@@ -1704,7 +1734,9 @@ impl Modules<'_> {
                 alt: None,
             });
         }
-        if !view.public_only || declared == Some(true) {
+        if (!view.public_only || declared == Some(true))
+            && (declared.is_some() || !self.graph.is_other_root(&m.file))
+        {
             for file in [format!("{dir}.rs"), format!("{dir}/mod.rs")] {
                 if self.exists(&file) {
                     return Ok(RustModule {

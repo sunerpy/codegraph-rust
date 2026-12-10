@@ -949,6 +949,41 @@ fn seeds(
             }
         }
     }
+    // A `mod` line that came or went in a target's root other than the
+    // library's: the resolver reads such a root's modules by its `mod`
+    // lines alone, so the file it names becomes a module of it, or stops
+    // being one, as if that file came or went: what it and the files below
+    // it pass on, and those files re-resolve whole. Such a root's modules
+    // live in its own directory (`src/bin/helper.rs` for `mod helper;` in
+    // `src/bin/other.rs`).
+    if old.mods != new.mods && rows.graph(project_root).is_other_root(path) {
+        let root_dir = path.rsplit_once('/').map_or("", |(dir, _)| dir).to_string();
+        let dirs: Vec<String> = std::iter::once(root_dir.clone())
+            .chain(
+                old.blocks
+                    .union(&new.blocks)
+                    .map(|block| join(&root_dir, block)),
+            )
+            .collect();
+        for name in old.mods.symmetric_difference(&new.mods) {
+            for at in &dirs {
+                let at = join(at, name);
+                let files = [format!("{at}.rs"), join(&at, "mod.rs")];
+                if !files
+                    .iter()
+                    .any(|file| rows.files.binary_search(file).is_ok())
+                {
+                    continue;
+                }
+                for file in rows.below(&at).into_iter().chain(files) {
+                    if rows.files.binary_search(&file).is_ok() {
+                        rows.passed_on(&file, project_root, 0, &mut BTreeSet::new(), names);
+                    }
+                }
+                whole.insert(at);
+            }
+        }
+    }
     // A module declared `pub` that came or went (a `mod` line, `pub` or
     // not, or its inline module): a glob of this module from outside it
     // brings it in or no longer does, so a path through it finds what it
@@ -1099,14 +1134,37 @@ pub(crate) fn rust_module_refresh(
         return Ok(refresh);
     }
     // The other rows are read only when a change takes them to tell what it
-    // moves, or a moved name may have a rename waiting on it.
-    let walks = !came_or_went.is_empty()
+    // moves, or a moved name may have a rename waiting on it: a `mod` line
+    // of a target's root other than the library's among them.
+    let mut walks = !came_or_went.is_empty()
         || changes.changes.values().any(|change| {
             walks_other_rows(
                 change.old_row.as_ref().unwrap_or(&empty),
                 change.new_row.as_ref().unwrap_or(&empty),
             )
         });
+    if !walks {
+        let mod_lines: Vec<&String> = changes
+            .changes
+            .iter()
+            .filter(|(path, change)| {
+                !matches!(path.rsplit('/').next(), Some("lib.rs" | "mod.rs"))
+                    && change.old_row.as_ref().unwrap_or(&empty).mods
+                        != change.new_row.as_ref().unwrap_or(&empty).mods
+            })
+            .map(|(path, _)| path)
+            .collect();
+        if !mod_lines.is_empty() {
+            let files: Vec<String> = store
+                .all_files()?
+                .into_iter()
+                .filter(|file| file.language == Language::Rust)
+                .map(|file| file.path)
+                .collect();
+            let graph = RustCrateGraph::load(&project_root.to_string_lossy(), &files);
+            walks = mod_lines.iter().any(|path| graph.is_other_root(path));
+        }
+    }
     let mut rows = if walks {
         Some(Rows::load(store, changes)?)
     } else {
