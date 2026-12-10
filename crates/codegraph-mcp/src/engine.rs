@@ -8779,6 +8779,28 @@ mod tests {
     }
 
     #[test]
+    fn an_identifier_keeps_its_part_of_one_letter_or_digit() {
+        // `_` and `$` join the parts of an identifier, so a symbol name such
+        // as `x13_1` is searched as typed.
+        for query in ["x13_1", "where is is_a set", "get_x or $a", "point.x_1"] {
+            assert!(
+                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
+                "{query}"
+            );
+        }
+        // A part after other punctuation still goes.
+        assert_eq!(bounded_search_query("x13_1.y"), "x13_1");
+    }
+
+    #[test]
+    fn a_quoted_filter_value_keeps_every_word_of_it() {
+        assert_eq!(
+            bounded_search_query("path:\"a dir's/\" what's"),
+            "path:\"a dir's/\" what'"
+        );
+    }
+
+    #[test]
     fn a_letter_or_digit_cut_off_by_other_punctuation_is_no_prefix_term() {
         // The index splits a term at anything but a letter or digit and reads
         // its last part as a prefix: `10.0,` is `10 0*`.
