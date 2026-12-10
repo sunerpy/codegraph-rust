@@ -8571,29 +8571,12 @@ mod tests {
         let bounded = bounded_search_query(&paste);
         let terms = fts_term_list(&bounded);
         assert!(terms.len() <= MAX_QUERY_TERMS, "{} terms", terms.len());
-        // It is searched by its first terms, as one word; a term that ends
-        // in a part of one letter or digit is cut back to its last longer
-        // part (`00.000Z` stays, `rec-0000` too) or goes (`1,` of
-        // `"retry":1,`); `_` joins parts (`usr_0` stays).
-        fn without_cut_off_parts(term: &str) -> Option<&str> {
-            let runs: Vec<&str> = term
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .filter(|run| run.chars().any(|c| c.is_ascii_alphanumeric()))
-                .collect();
-            let longer = |run: &&str| run.chars().filter(|c| c.is_ascii_alphanumeric()).count() > 1;
-            match runs.last() {
-                None => Some(term),
-                Some(last) if longer(last) => Some(term),
-                Some(_) => runs.iter().rev().find(|run| longer(run)).map(|run| {
-                    let end = run.as_ptr() as usize - term.as_ptr() as usize + run.len();
-                    &term[..end]
-                }),
-            }
-        }
-        assert!(paste.is_ascii());
+        // It is searched by its first terms, as one word, without the terms
+        // of one letter or digit (the `1,` of `"retry":1,`); every other
+        // term is kept whole (`00.000Z`, `rec-0000`, `usr_0`).
         let first: Vec<&str> = fts_term_list(&paste)
             .into_iter()
-            .filter_map(without_cut_off_parts)
+            .filter(|term| term.chars().filter(|c| c.is_alphanumeric()).count() != 1)
             .take(MAX_QUERY_TERMS)
             .collect();
         assert_eq!(terms, first);
@@ -8672,11 +8655,12 @@ mod tests {
             bounded_search_query("f(x)"),
             std::borrow::Cow::Borrowed("f(x)")
         ));
-        // A digit counts as a letter, punctuation as neither; the rest of a
-        // query keeps its spacing and repeats.
+        // A digit counts as a letter, punctuation as neither; a word holding
+        // a `"` is searched as typed, and the rest of a query keeps its
+        // spacing and repeats.
         assert_eq!(
             bounded_search_query("retry(3)  {\"count\":1,\"ok\":true}  retry(3)"),
-            "retry()  {\"count\":\"ok\":true}  retry()"
+            "retry()  {\"count\":1,\"ok\":true}  retry()"
         );
     }
 
@@ -8757,10 +8741,10 @@ mod tests {
             "settings path:src/ table {} name:x kind:function lang:C path:\"my dir/\"",
             filler_words(300).join(" ")
         );
-        let bounded = bounded_search_query(&long);
-        assert_eq!(query_filters(&bounded), query_filters(&long));
+        let (_, parsed) = explore_reads(&long);
+        assert_eq!(filters_of(&parsed), query_filters(&long));
         assert_eq!(query_filters(&long).2, ["src/", "my dir/"]);
-        let text = codegraph_graph::query::parse_query(&bounded).text;
+        let text = parsed.text;
         assert!(
             fts_term_list(&text).len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
             "{text}"
@@ -8770,19 +8754,21 @@ mod tests {
         // filter words after it.
         let mut cut_in_a_string = false;
         for lead in 0..4 {
-            let paste = format!(
-                "{}{}",
-                (0..lead).map(|i| format!("ab{i}:")).collect::<String>(),
-                json_paste(10_000)
-            );
+            let lead = (0..lead).map(|i| format!("ab{i}:")).collect::<String>();
+            let paste = format!("{lead}{}", json_paste(10_000));
             let query = format!("settings {paste} path:src/ lang:c");
             assert_eq!(query_filters(&query).2, ["src/"]);
-            let bounded = bounded_search_query(&query);
-            assert_eq!(query_filters(&bounded), query_filters(&query), "{bounded}");
-            let read = without_one_character_pieces(&paste);
-            let cut = bounded
+            let (_, parsed) = explore_reads(&query);
+            assert_eq!(
+                filters_of(&parsed),
+                query_filters(&query),
+                "{}",
+                parsed.text
+            );
+            let cut = parsed
+                .text
                 .split(' ')
-                .find(|word| word.len() > 10 && read.starts_with(word))
+                .find(|word| word.starts_with(&format!("{lead}{{\"data\"")))
                 .expect("the paste, cut");
             cut_in_a_string |= cut.matches('"').count() % 2 == 1;
         }
@@ -8799,8 +8785,6 @@ mod tests {
                 "{query}"
             );
         }
-        // A part after other punctuation still goes.
-        assert_eq!(bounded_search_query("x13_1.y"), "x13_1");
     }
 
     #[test]
@@ -8811,31 +8795,164 @@ mod tests {
         );
     }
 
+    /// What explore's entry-point search reads of `query`: the words its
+    /// seeds and exact-name lookups read, and the text and the filters it
+    /// searches with.
+    fn explore_reads(
+        query: &str,
+    ) -> (
+        std::borrow::Cow<'_, str>,
+        codegraph_graph::query::ParsedQuery,
+    ) {
+        let words = bounded_search_query(query);
+        let parsed = codegraph_graph::query::parse_query(&words);
+        (words, parsed)
+    }
+
+    /// The kinds, languages, paths and names of a parsed query.
+    fn filters_of(
+        parsed: &codegraph_graph::query::ParsedQuery,
+    ) -> (
+        Vec<NodeKind>,
+        Vec<codegraph_core::types::Language>,
+        Vec<String>,
+        Vec<String>,
+    ) {
+        (
+            parsed.kinds.clone(),
+            parsed.languages.clone(),
+            parsed.path_filters.clone(),
+            parsed.name_filters.clone(),
+        )
+    }
+
+    /// `query` reaches explore's search as typed: the same words, text and
+    /// filters.
+    #[track_caller]
+    fn assert_read_as_typed(query: &str) {
+        let (words, parsed) = explore_reads(query);
+        assert!(
+            matches!(words, std::borrow::Cow::Borrowed(q) if q == query),
+            "{query:?} read as {words:?}"
+        );
+        assert_eq!(
+            parsed,
+            codegraph_graph::query::parse_query(query),
+            "{query}"
+        );
+    }
+
     #[test]
-    fn a_letter_or_digit_cut_off_by_other_punctuation_is_no_prefix_term() {
-        // The index splits a term at anything but a letter or digit and reads
-        // its last part as a prefix: `10.0,` is `10 0*`.
-        assert_eq!(
-            bounded_search_query("which Parser reads 10.0, 20.5 and node.a?"),
-            "which Parser reads 10 20 and node"
-        );
-        assert_eq!(
-            bounded_search_query("10.0, 20.5, 30.1, 40.2"),
-            "10 20 30 40"
-        );
-        // The term is cut back to its last longer part.
-        assert_eq!(
-            bounded_search_query("bump v1.2.3 to 2.25"),
-            "bump v1 to 2.25"
-        );
-        // A word of one part keeps it, and parts that are all the query has
-        // stay.
-        for query in ["x. (y) a", "1.5, 2.5"] {
-            assert!(
-                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
-                "{query}"
-            );
+    fn a_word_holding_a_quote_is_searched_as_typed_with_the_filters_after_it() {
+        // The full-text search drops the operator words `AND`, `OR`, `NOT`
+        // and `NEAR`; a word holding a `"` keeps every term, so the quotes
+        // pair as typed and the filters after it still filter.
+        for query in [
+            "{\"and\":[1,2]} path:src/ settings table",
+            "{\"or\":1} lang:c settings table",
+            "settings table {\"not\":0} lang:c",
+            "where is settings_table loaded {\"or\":1} lang:c",
+            "{\"retry\":1,\"near\":2} name:x",
+        ] {
+            assert_read_as_typed(query);
         }
+        assert_eq!(
+            filters_of(&explore_reads("{\"or\":1} lang:c settings table").1).1,
+            [codegraph_core::types::Language::C]
+        );
+    }
+
+    #[test]
+    fn a_piece_is_a_whole_term_of_the_full_text_search() {
+        // A term of one letter or digit goes from a word the search reads as
+        // two or more terms, and nothing else: an operator word the search
+        // drops is no term and moves no cut, and the characters around the
+        // term stay. A word read as one term keeps it (`or:2`).
+        assert_eq!(bounded_search_query("why foo(NOT)b"), "why foo(NOT)");
+        assert_eq!(
+            bounded_search_query("why (and)x:1 or:2 call"),
+            "why (and): or:2 call"
+        );
+        // A word that is no filter stays none.
+        assert_eq!(
+            bounded_search_query("settings table lang:x"),
+            "settings table lang:"
+        );
+        let (_, parsed) = explore_reads("settings table lang:x");
+        assert_eq!(parsed.text, "settings table lang:");
+        assert!(parsed.languages.is_empty());
+    }
+
+    #[test]
+    fn a_term_keeps_its_parts_of_one_letter_or_digit() {
+        // The search reads `Point.x` as the phrase `point x*`: a dotted
+        // name, a version or a number is one term, searched whole.
+        for query in [
+            "i18n.t",
+            "Point.x",
+            "a.b.c",
+            "where is i18n.t defined",
+            "where is Point.x defined",
+            "a.b.c Point",
+            "x13_1.y",
+            "which Parser reads 10.0, 20.5 and node.a?",
+            "bump v1.2.3 to 2.25",
+            "10.0, 20.5, 30.1, 40.2",
+            "settings table lang:python.x",
+            "x. (y) a",
+            "1.5, 2.5",
+        ] {
+            assert_read_as_typed(query);
+        }
+        // `lang:python.x` names no language, so it is text, not a filter.
+        assert!(
+            explore_reads("settings table lang:python.x")
+                .1
+                .languages
+                .is_empty()
+        );
+    }
+
+    /// Thirty log lines whose quoted messages hold a `path:` word, after a
+    /// question.
+    fn log_quoting_paths() -> String {
+        let lines = (0..30)
+            .map(|i| {
+                format!(
+                    "2026-12-10T10:00:{i:02}.{:03}Z INFO \"request served path:/api/v1/item{i} in {}ms\"",
+                    i * 7 % 1000,
+                    10 + i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("why is the settings table slow? log:\n{lines}")
+    }
+
+    #[test]
+    fn a_long_log_quoting_a_filter_word_gives_the_search_no_filter() {
+        // Inside the quotes `path:/api/v1/item0` is text; past the bounds it
+        // stays text.
+        let log = log_quoting_paths();
+        let none = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(query_filters(&log), none);
+        assert!(fts_term_list(&log).len() > MAX_QUERY_TERMS);
+        let (_, parsed) = explore_reads(&log);
+        assert_eq!(filters_of(&parsed), none, "{}", parsed.text);
+        assert!(
+            parsed
+                .text
+                .starts_with("why is the settings table slow? log: "),
+            "{}",
+            parsed.text
+        );
+        let terms = fts_term_list(&parsed.text);
+        assert!(
+            terms.len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{} terms",
+            terms.len()
+        );
+        assert!(terms.contains(&"/api/v1/item0"), "{}", parsed.text);
     }
 
     #[test]

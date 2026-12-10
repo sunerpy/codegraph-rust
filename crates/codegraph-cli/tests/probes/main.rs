@@ -46484,6 +46484,115 @@ mod explore_ranking {
             "{files:?}"
         );
     }
+
+    /// The names of the entry points `codegraph context` finds for `task`,
+    /// in order.
+    fn context_entry_names(root: &std::path::Path, task: &str) -> Vec<String> {
+        let output = codegraph(root, ["context", task, "-p", ".", "--format", "json"]);
+        let context: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("context --format json output");
+        context["entryPoints"]
+            .as_array()
+            .expect("an array of entry points")
+            .iter()
+            .map(|node| node["name"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// A word holding a `"` is searched as typed, so the filters after it
+    /// still filter, though the search drops the operator words `AND`, `OR`
+    /// and `NOT` in it; and a `lang:` word that names no language stays text.
+    #[test]
+    fn a_quoted_word_holding_an_operator_keeps_the_filters_after_it() {
+        let project = settings_tables();
+        for (query, files) in [
+            (
+                "{\"and\":[1,2]} path:src/ settings table",
+                &["src/config.ts"][..],
+            ),
+            ("{\"or\":1} lang:c settings table", &["config.c"][..]),
+            ("settings table {\"not\":0} lang:c", &["config.c"][..]),
+            (
+                "settings table lang:python.x",
+                &["config.c", "config.py", "src/config.ts"][..],
+            ),
+        ] {
+            assert_eq!(sourced(&explore(project.root(), query)), files, "{query}");
+        }
+        let output = codegraph(
+            project.root(),
+            [
+                "prompt-hook",
+                "--path",
+                ".",
+                "where is settings_table loaded {\"or\":1} lang:c",
+            ],
+        );
+        let text = String::from_utf8(output.stdout).expect("prompt-hook prints UTF-8");
+        assert_eq!(sourced(&text), ["config.c"], "{text}");
+    }
+
+    /// A long log whose quoted messages hold `path:` words is no `path:`
+    /// filter past the bounds either.
+    #[test]
+    fn a_long_log_quoting_a_path_word_is_not_filtered_by_it() {
+        let project = settings_tables();
+        let lines = (0..30)
+            .map(|i| {
+                format!(
+                    "2026-12-10T10:00:{i:02}.{:03}Z INFO \"request served path:/api/v1/item{i} in {}ms\"",
+                    i * 7 % 1000,
+                    10 + i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let log = format!("why is the settings table slow? log:\n{lines}");
+        assert_eq!(
+            sourced(&explore(project.root(), &log)),
+            ["config.c", "config.py", "src/config.ts"]
+        );
+        assert_eq!(
+            context_entry_files(project.root(), &log),
+            ["config.c", "config.py", "src/config.ts"]
+        );
+    }
+
+    /// A dotted name keeps its part of one letter: `Point.x` finds the
+    /// method `x` and `i18n.t` the function `t`.
+    #[test]
+    fn a_dotted_name_keeps_its_part_of_one_letter() {
+        let mut point =
+            "export class Point {\n  x(): number { return 1; }\n  y(): number { return 2; }\n}\n"
+                .to_string();
+        for name in [
+            "Cloud", "Set", "Map", "List", "Pair", "Grid", "Path", "Shape", "Style", "View",
+        ] {
+            point.push_str(&format!(
+                "export class Point{name} {{\n  size(): number {{ return 0; }}\n}}\n"
+            ));
+        }
+        let points = Project::new().file("src/point.ts", &point).index();
+        for (task, names) in [
+            ("Point.x", &["x", "PointMap", "PointSet"][..]),
+            (
+                "where is Point.x defined",
+                &["x", "PointMap", "PointSet"][..],
+            ),
+            ("a.b.c Point", &["Point", "x", "y"][..]),
+        ] {
+            assert_eq!(context_entry_names(points.root(), task), names, "{task}");
+        }
+        let i18n = Project::new()
+            .file(
+                "src/i18n.ts",
+                "export const i18n = {\n  t(key: string): string { return key; },\n};\nexport function i18nInit(): void { i18n.t(\"init\"); }\nexport function i18nLoad(): void { i18n.t(\"load\"); }\n",
+            )
+            .index();
+        for task in ["i18n.t", "where is i18n.t defined"] {
+            assert_eq!(context_entry_names(i18n.root(), task), ["t"], "{task}");
+        }
+    }
 }
 
 mod explore_spine {
