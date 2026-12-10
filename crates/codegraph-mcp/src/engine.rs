@@ -9217,7 +9217,8 @@ mod tests {
         }
         // Only an end of a contraction right after a `'` goes: other words
         // after one, the same letters after another character, and a word
-        // that is one term stay.
+        // that is one term stay. Each query holds a word that stays, so it is
+        // no query of pieces alone, which would be searched as typed anyway.
         let two_or_more_letters = |query: &str| -> Vec<String> {
             fts_term_list(query)
                 .into_iter()
@@ -9226,8 +9227,8 @@ mod tests {
                 .collect()
         };
         for query in [
-            "ma'am o'er y'all",
-            "{\"ve\":\"ll\"} re:ll",
+            "ma'am o'er y'all settings",
+            "{\"ve\":\"ll\"} re:ll settings",
             "the 've' and 'll' suffixes",
         ] {
             let bounded = bounded_search_query(query);
