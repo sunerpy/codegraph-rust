@@ -3690,3 +3690,141 @@ fn a_module_a_bin_or_a_test_declares_is_still_its_module() {
         graph.report()
     );
 }
+
+// ----- how far a restricted `pub` reaches through a glob ----------------------
+
+/// `src/run.rs` globs `crate::outer::mid` and `crate::other`, each with a
+/// module `sync` holding `lock` and a `take`; `mid`'s are written as `mid`
+/// gives. `src/outer/peer.rs`, inside `outer`, globs `super::mid` alone.
+fn restricted_reach_project(mid: &str) -> Indexed {
+    index(&[
+        ("Cargo.toml", APP_2021_MANIFEST),
+        (
+            "src/lib.rs",
+            "pub mod outer;\npub mod other;\npub mod x;\npub mod run;\n",
+        ),
+        ("src/outer/mod.rs", "pub mod mid;\npub mod peer;\n"),
+        ("src/outer/mid.rs", mid),
+        ("src/outer/mid/sync.rs", "pub fn lock() {}\n"),
+        (
+            "src/outer/peer.rs",
+            "use super::mid::*;\n\npub fn near() {\n    sync::lock();\n    take();\n}\n",
+        ),
+        ("src/x.rs", "pub fn take() {}\n"),
+        ("src/other.rs", "pub mod sync;\npub fn take() {}\n"),
+        ("src/other/sync.rs", "pub fn lock() {}\n"),
+        (
+            "src/run.rs",
+            "use crate::outer::mid::*;\nuse crate::other::*;\n\npub fn go() {\n    sync::lock();\n    \
+             take();\n}\n",
+        ),
+    ])
+}
+
+/// `pub(super)`, `pub(self)` and `pub(in crate::outer)` don't reach
+/// `run`, so its globs bring in `other`'s `sync` and `take` alone; they
+/// reach `peer` but for `pub(self)`, as no `pub` does. A `use` and an item
+/// read alike.
+#[test]
+fn a_restricted_pub_reaches_through_a_glob_only_as_far_as_it_says() {
+    let other = strings(&[
+        "function lock src/other/sync.rs:1",
+        "function take src/other.rs:2",
+    ]);
+    let mid_use = strings(&[
+        "function lock src/outer/mid/sync.rs:1",
+        "function take src/x.rs:1",
+    ]);
+    let mid_item = strings(&[
+        "function lock src/outer/mid/sync.rs:1",
+        "function take src/outer/mid.rs:2",
+    ]);
+    for (mid, near) in [
+        (
+            "pub(super) mod sync;\npub(super) use crate::x::take;\n",
+            &mid_use,
+        ),
+        (
+            "pub(in crate::outer) mod sync;\npub(in crate::outer) use crate::x::take;\n",
+            &mid_use,
+        ),
+        ("pub(super) mod sync;\npub(super) fn take() {}\n", &mid_item),
+        (
+            "pub(in crate::outer) mod sync;\npub(in crate::outer) fn take() {}\n",
+            &mid_item,
+        ),
+        (
+            "pub(self) mod sync;\npub(self) use crate::x::take;\n",
+            &Vec::new(),
+        ),
+        ("pub(self) mod sync;\npub(self) fn take() {}\n", &Vec::new()),
+        ("mod sync;\nuse crate::x::take;\n", &Vec::new()),
+    ] {
+        let project = restricted_reach_project(mid);
+        let graph = project.graph();
+        assert_eq!(
+            (
+                calls(graph, "src/run.rs", "go"),
+                calls(graph, "src/outer/peer.rs", "near")
+            ),
+            (other.clone(), near.clone()),
+            "{mid}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// `pub` and `pub(crate)` reach `run`: two globs bring in two `sync`s and
+/// two `take`s, which link neither.
+#[test]
+fn a_crate_wide_pub_reaches_every_module_of_the_crate_through_a_glob() {
+    for mid in [
+        "pub mod sync;\npub use crate::x::take;\n",
+        "pub(crate) mod sync;\npub(crate) use crate::x::take;\n",
+        "pub(crate) mod sync;\npub(crate) fn take() {}\n",
+    ] {
+        let project = restricted_reach_project(mid);
+        let graph = project.graph();
+        assert_eq!(
+            calls(graph, "src/run.rs", "go"),
+            Vec::<String>::new(),
+            "{mid}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// A `pub(crate)` item reaches no other crate: `b`'s globs of `a::util` and
+/// `a::other` bring in `other`'s `take` alone.
+#[test]
+fn a_crate_wide_pub_reaches_no_other_crate_through_a_glob() {
+    let project = index(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+        ),
+        (
+            "a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("a/src/lib.rs", "pub mod util;\npub mod other;\n"),
+        ("a/src/util.rs", "pub(crate) fn take() {}\n"),
+        ("a/src/other.rs", "pub fn take() {}\n"),
+        (
+            "b/Cargo.toml",
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = \
+             { path = \"../a\" }\n",
+        ),
+        (
+            "b/src/lib.rs",
+            "use a::util::*;\nuse a::other::*;\n\npub fn go() {\n    take();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        calls(graph, "b/src/lib.rs", "go"),
+        strings(&["function take a/src/other.rs:1"]),
+        "{}",
+        graph.report()
+    );
+}
