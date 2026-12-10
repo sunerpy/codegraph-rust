@@ -3270,3 +3270,34 @@ pub fn rust_use_past_a_step_converges_as_its_module_gains_an_outside_glob_beside
         )
         .no_edge_before("function go", "calls", "function x")
 }
+
+/// A glob written outside the module looks through it too: `src/d.rs`
+/// writes `use crate::b::b::*;` and calls `x()`, `src/other/b.rs` holds a
+/// namesake `x` in a module named like the glob's last segment, and `b::b`
+/// gains `pub(crate) use futures::*;` beside `pub use b::*;`.
+pub fn rust_glob_through_a_module_converges_as_it_gains_an_outside_glob_beside_a_relative_one()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_DEP_MANIFEST_2018)
+        .file("src/lib.rs", "pub mod b;\npub mod d;\npub mod other;\n")
+        .file(
+            "src/d.rs",
+            "use crate::b::b::*;\npub fn go() {\n    x();\n}\n",
+        )
+        .file("src/other.rs", "pub mod b;\n")
+        .file("src/other/b.rs", "pub fn x() {}\n")
+        .file("src/b.rs", RUST_B_B_RELATIVE_GLOB)
+        .write(
+            "src/b.rs",
+            "pub mod b {\n    pub use b::*;\n    pub(crate) use futures::*;\n}\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+}
+
+/// `src/m.rs` gains `pub use futures::q;`, which binds the step's name from
+/// an outside crate.
+pub fn rust_use_past_a_step_converges_as_its_module_binds_it_from_an_outside_crate() -> Case {
+    rust_use_past_a_step_the_module_lacks("pub fn other() {}\n")
+        .write("src/m.rs", "pub use futures::q;\npub fn other() {}\n")
+        .no_edge_before("function go", "calls", "function x")
+}
