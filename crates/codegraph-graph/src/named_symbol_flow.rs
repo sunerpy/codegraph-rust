@@ -23,7 +23,7 @@ use codegraph_store::Store;
 
 use crate::graph::{GraphTraverser, NodeEdge};
 use crate::query::scoring::is_test_file;
-use crate::symbol_lookup::find_all_symbol_nodes;
+use crate::symbol_lookup::{GoPackages, find_all_symbol_nodes_in};
 
 /// Chain length ceiling, in NODES. Explore's Flow section has always used 7.
 pub const DEFAULT_MAX_HOPS: usize = 7;
@@ -287,6 +287,17 @@ pub fn resolve_named_tokens(
     query: &str,
     opts: &NamedSymbolFlowOptions,
 ) -> rusqlite::Result<NamedSymbolFlow> {
+    resolve_named_tokens_in(store, query, opts, None)
+}
+
+/// [`resolve_named_tokens`], reading a Go package qualifier also against the
+/// `package` clause `go_packages` reads.
+pub fn resolve_named_tokens_in(
+    store: &Store,
+    query: &str,
+    opts: &NamedSymbolFlowOptions,
+    go_packages: Option<&GoPackages<'_>>,
+) -> rusqlite::Result<NamedSymbolFlow> {
     let directed = opts.mode == FlowMode::Directed;
     // A directed question names its two ends exactly, as the viewer's links
     // write a symbol's own name: an Objective-C selector (`initWithFrame:`), a
@@ -324,7 +335,7 @@ pub fn resolve_named_tokens(
 
     let tokens = out.tokens.clone();
     for token in &tokens {
-        let hits = find_all_symbol_nodes(store, token)?;
+        let hits = find_all_symbol_nodes_in(store, token, go_packages)?;
         let cands: Vec<Node> = hits
             .iter()
             .filter(|n| is_flow_callable(n.kind))
@@ -687,16 +698,28 @@ pub fn resolve_named_symbol_flow(
     query: &str,
     opts: &NamedSymbolFlowOptions,
 ) -> NamedSymbolFlow {
-    resolve_flow(store, query, opts).unwrap_or_default()
+    resolve_named_symbol_flow_in(store, query, opts, None)
+}
+
+/// [`resolve_named_symbol_flow`], reading a Go package qualifier also against
+/// the `package` clause `go_packages` reads.
+pub fn resolve_named_symbol_flow_in(
+    store: &Store,
+    query: &str,
+    opts: &NamedSymbolFlowOptions,
+    go_packages: Option<&GoPackages<'_>>,
+) -> NamedSymbolFlow {
+    resolve_flow(store, query, opts, go_packages).unwrap_or_default()
 }
 
 fn resolve_flow(
     store: &Store,
     query: &str,
     opts: &NamedSymbolFlowOptions,
+    go_packages: Option<&GoPackages<'_>>,
 ) -> rusqlite::Result<NamedSymbolFlow> {
     let directed = opts.mode == FlowMode::Directed;
-    let mut flow = resolve_named_tokens(store, query, opts)?;
+    let mut flow = resolve_named_tokens_in(store, query, opts, go_packages)?;
     if flow.named.len() < 2 {
         return Ok(flow);
     }

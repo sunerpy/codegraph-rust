@@ -52,6 +52,7 @@ mod line_drift;
 #[cfg(unix)]
 mod sigpipe;
 mod structural_gate;
+mod symbol_targets;
 mod viewer_gate;
 
 /// musl's allocator serializes threads, so the static Linux release builds got
@@ -7083,8 +7084,8 @@ fn cmd_impact(
     let project = resolve_required_project(path)?;
     let store = open_store(&project)?;
     let depth = depth.clamp(1, 10);
-    let matches = symbol_matches(&store, &project, &symbol)?;
-    if matches.is_empty() {
+    let targets = symbol_targets::lookup_symbol_targets(&store, &project, &symbol)?;
+    if targets.searched_nothing {
         let message = lookup_symbol_not_found_message(&symbol);
         println!("{message}");
         if strict {
@@ -7092,12 +7093,10 @@ fn cmd_impact(
         }
         bail!(message);
     }
-    let exact_matches = exact_or_top_matches(&matches, &symbol);
-    if exact_matches.is_empty() {
+    if targets.nodes.is_empty() {
         bail!(lookup_symbol_not_found_message(&symbol));
     }
-    let owned = exact_matches.into_iter().cloned().collect::<Vec<_>>();
-    let grouped = group_definitions(&owned, file.as_deref());
+    let grouped = group_definitions(&targets.nodes, file.as_deref());
     let note = grouped.filtered_out.then(|| {
         format!(
             "no definition of \"{symbol}\" matches file \"{}\" - showing all definitions instead",
@@ -9615,13 +9614,11 @@ fn related_report_for_symbol(
     related: Related,
     file: Option<&str>,
 ) -> Result<RelatedReport> {
-    let matches = symbol_matches(store, project, symbol)?;
-    let exact_matches = exact_or_top_matches(&matches, symbol);
-    if exact_matches.is_empty() {
+    let targets = symbol_targets::lookup_symbol_targets(store, project, symbol)?.nodes;
+    if targets.is_empty() {
         bail!(lookup_symbol_not_found_message(symbol));
     }
-    let owned = exact_matches.into_iter().cloned().collect::<Vec<_>>();
-    let grouped = group_definitions(&owned, file);
+    let grouped = group_definitions(&targets, file);
     let note = grouped.filtered_out.then(|| {
         format!(
             "no definition of \"{symbol}\" matches file \"{}\" - showing all definitions instead",
@@ -9918,15 +9915,14 @@ fn godot_honesty_for_symbol(
     project: &Path,
     symbol: &str,
 ) -> Result<GodotHonestySummary> {
-    let matches = symbol_matches(store, project, symbol)?;
+    let targets = symbol_targets::lookup_symbol_targets(store, project, symbol)?.nodes;
     let mut summary = GodotHonestySummary::default();
-    let exact_matches = exact_or_top_matches(&matches, symbol);
-    if exact_matches.is_empty() {
+    if targets.is_empty() {
         bail!(lookup_symbol_not_found_message(symbol));
     }
     let traverser = GraphTraverser::new(store);
     let mut seen = HashSet::new();
-    for node in exact_matches {
+    for node in &targets {
         let reach = traverser.godot_dynamic_reachability(node)?;
         for r in &reach.reached_by {
             match r {

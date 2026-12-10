@@ -1,28 +1,39 @@
 //! How a typed symbol name resolves to nodes — a port of upstream
-//! `src/graph/symbol-lookup.ts` (`matchesSymbol`, `lastQualifierPart`) and the
-//! node half of `findAllSymbols` (`src/graph/named-symbol-flow.ts`), `v1.6.1`.
+//! `src/graph/symbol-lookup.ts` (`matchesSymbol`, `lastQualifierPart`,
+//! `qualifiedSymbolMatches`), `src/graph/go-package.ts` and the node half of
+//! `findAllSymbols` (`src/graph/named-symbol-flow.ts`), `v1.6.4`.
 //!
 //! Bare names are exact-name lookups (#1473: a mistyped name must not silently
-//! resolve to the top fuzzy hit). Qualified names go through full-text search
-//! and are kept only when [`matches_symbol`] accepts them: against the
-//! qualified name under both separator conventions, then — for languages whose
-//! hierarchy lives in the path (Rust modules, Python packages) — against the
-//! file path.
+//! resolve to the top fuzzy hit). Qualified names go through full-text search,
+//! then the exact-name index of their last part, and are kept only when
+//! [`matches_symbol`] accepts them: the written scope must end the qualified
+//! name on a scope boundary; for languages whose hierarchy lives in the path
+//! (Rust modules, Python and Go packages) the path may name the module; and
+//! last, a package may lead the scope inside it (`gin.Context.Next`). A Go
+//! package qualifier also matches the package the file's `package` clause
+//! declares ([`GoPackages`]), which the caller reads only from a file it has
+//! proven inside the project and unchanged since it was indexed.
 //!
-//! The MCP engine still carries its own, older copy of this matcher; the
-//! viewer's flow search uses this one, and explore's Flow section (family F10)
-//! is where the two meet.
+//! The MCP tools, the CLI's `callers`, `callees` and `impact`, explore and the
+//! viewer's flow search all resolve a written name through this module.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use codegraph_core::file_class::is_generated_file;
 use codegraph_core::types::{Language, Node, NodeKind};
 use codegraph_store::Store;
+use regex::Regex;
 
 use crate::query::{SearchOptions, search_nodes};
 
 /// Rust path prefixes that name no directory (`crate::x`, `super::y`).
 pub const RUST_PATH_PREFIXES: &[&str] = &["crate", "super", "self"];
+
+/// How much of a Go file its `package` clause is looked for in: enough to get
+/// past a licence header and build constraints (upstream `HEAD_BYTES`).
+pub const GO_PACKAGE_HEAD_BYTES: usize = 8192;
 
 /// Does this query carry any scope qualifier at all?
 pub fn is_qualified_symbol(symbol: &str) -> bool {
@@ -49,16 +60,45 @@ fn scope_parts(symbol: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The bare identifier at the end of a qualified query (arity spelling stripped).
+/// Erlang writes a remote call `module:function` with one colon
+/// (`my_server:start/0`): every colon that is not half of a `::` rewritten to
+/// `::`, the extractor's separator. `None` when there is none.
+fn erlang_scope(symbol: &str) -> Option<String> {
+    let chars: Vec<char> = symbol.chars().collect();
+    let mut out = String::with_capacity(symbol.len() + 2);
+    let mut changed = false;
+    for (i, &c) in chars.iter().enumerate() {
+        let lone = c == ':'
+            && (i == 0 || chars[i - 1] != ':')
+            && chars.get(i + 1).is_none_or(|next| *next != ':');
+        if lone {
+            out.push_str("::");
+            changed = true;
+        } else {
+            out.push(c);
+        }
+    }
+    changed.then_some(out)
+}
+
+/// The bare identifier at the end of a qualified query (arity spelling
+/// stripped). Behind a written arity the name is Erlang's, whose
+/// `module:function` colon separates too.
 pub fn last_qualifier_part(symbol: &str) -> &str {
-    let base = split_arity(symbol).map(|(base, _)| base).unwrap_or(symbol);
-    scope_parts(base).last().copied().unwrap_or(symbol)
+    match split_arity(symbol) {
+        Some((base, _)) => {
+            let last = scope_parts(base).last().copied().unwrap_or(symbol);
+            last.rsplit(':').find(|p| !p.is_empty()).unwrap_or(last)
+        }
+        None => scope_parts(symbol).last().copied().unwrap_or(symbol),
+    }
 }
 
 /// Every scope separator rewritten to `.`, so a query and a stored qualified
-/// name written in different conventions compare directly.
+/// name written in different conventions compare directly. A PHP namespace
+/// keeps its own `\` (`App\Models\Billing::Format::price`).
 fn canonical_scope(text: &str) -> String {
-    text.replace("::", ".").replace('/', ".")
+    text.replace("::", ".").replace(['/', '\\'], ".")
 }
 
 /// `name.replace(/\.[^.]+$/, '')`: the last extension, when one follows the dot.
@@ -69,9 +109,118 @@ fn strip_extension(name: &str) -> &str {
     }
 }
 
+/// Kinds that are members of a type: the scope right above them is that type.
+fn is_type_member(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Method | NodeKind::Property | NodeKind::Field | NodeKind::EnumMember
+    )
+}
+
+/// Languages whose modules are files or folders and never appear in a
+/// qualified name, so a path qualifier can stand for the module a method's
+/// type sits in: `stage_apply::run`, `views.get`, a Go `format.price`.
+fn keeps_modules_in_paths(language: Language) -> bool {
+    matches!(language, Language::Rust | Language::Python | Language::Go)
+}
+
+/// A block comment, across lines.
+static BLOCK_COMMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").expect("block-comment regex is valid"));
+/// A line comment, to the end of its line.
+static LINE_COMMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"//[^\n]*").expect("line-comment regex is valid"));
+/// The clause, first in what is left. JavaScript's `\s` also takes the byte
+/// order mark, and its `\w` is ASCII.
+static PACKAGE_CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[\s\x{FEFF}]*package[\s\x{FEFF}]+([A-Za-z_][A-Za-z0-9_]*)")
+        .expect("package-clause regex is valid")
+});
+
+/// The name in a Go source's `package` clause: the first token after its
+/// comments and build constraints (upstream `goPackageClause`). `None` when
+/// there is none.
+pub fn go_package_clause(source: &str) -> Option<String> {
+    let code = BLOCK_COMMENT.replace_all(source, " ");
+    let code = LINE_COMMENT.replace_all(&code, "");
+    PACKAGE_CLAUSE
+        .captures(&code)
+        .map(|captures| captures[1].to_string())
+}
+
+/// `text` cut to at most [`GO_PACKAGE_HEAD_BYTES`] bytes, on a character
+/// boundary: the part of a Go source its `package` clause is looked for in.
+pub fn go_source_head(text: &str) -> &str {
+    if text.len() <= GO_PACKAGE_HEAD_BYTES {
+        return text;
+    }
+    let mut end = GO_PACKAGE_HEAD_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// What [`GoPackages`] reads a file's head with: the stored path, then the
+/// head, or `None` for a file it may not read.
+type ReadHead<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
+/// The package each Go file declares — the name a `pkg.Type.method` query
+/// writes (upstream `go-package.ts`). It is usually the name of the file's
+/// directory, but a module's root package has none (gin's `context.go` is
+/// `package gin`), and a versioned `v2/` directory keeps its parent's name.
+/// The clause is not in the index, so the caller's reader gives a file's head,
+/// and gives it only for a file it has proven inside the project and unchanged
+/// since it was indexed. A file it gives nothing for declares no package, and
+/// the qualifier is judged by the path alone. Each file is read once.
+pub struct GoPackages<'a> {
+    read_head: Box<ReadHead<'a>>,
+    declared: RefCell<HashMap<String, Option<String>>>,
+}
+
+impl<'a> GoPackages<'a> {
+    /// `read_head` gives the start of the file a stored path names (at least
+    /// [`GO_PACKAGE_HEAD_BYTES`] of it, when it is that long), or `None`.
+    pub fn new(read_head: impl Fn(&str) -> Option<String> + 'a) -> Self {
+        Self {
+            read_head: Box::new(read_head),
+            declared: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The package `file_path` declares.
+    pub fn declared(&self, file_path: &str) -> Option<String> {
+        if let Some(known) = self.declared.borrow().get(file_path) {
+            return known.clone();
+        }
+        let found = (self.read_head)(file_path)
+            .and_then(|source| go_package_clause(go_source_head(&source)));
+        self.declared
+            .borrow_mut()
+            .insert(file_path.to_string(), found.clone());
+        found
+    }
+}
+
 /// Does `node` satisfy the user's symbol query?
 pub fn matches_symbol(node: &Node, symbol: &str) -> bool {
-    let mut symbol = symbol;
+    matches_symbol_in(node, symbol, None)
+}
+
+/// [`matches_symbol`], reading a Go package qualifier also against the
+/// package the node's file declares, when `go_packages` is given.
+///
+/// Bare queries match the name. Qualified queries are checked against the
+/// qualified name under one canonical separator, then — for languages whose
+/// hierarchy lives in the file path rather than the name — against the path,
+/// and last as a package followed by the scope inside it.
+pub fn matches_symbol_in(node: &Node, symbol: &str, go_packages: Option<&GoPackages<'_>>) -> bool {
+    let erlang = if node.language == Language::Erlang {
+        erlang_scope(symbol)
+    } else {
+        None
+    };
+    let mut symbol = erlang.as_deref().unwrap_or(symbol);
     // Erlang arity spelling: when the node's qualified name carries an arity
     // (#1610) the written arity must match, and the rest runs arity-less.
     if let Some((base, arity)) = split_arity(symbol)
@@ -101,19 +250,27 @@ pub fn matches_symbol(node: &Node, symbol: &str) -> bool {
     if node.name != last {
         return false;
     }
-    // Stage 1: qualified-name containment under the extractor's `::` convention.
-    if node.qualified_name.contains(&parts.join("::")) {
-        return true;
-    }
-    // Stage 1b: boundary-aligned suffix under a canonical separator, for
-    // languages whose module names are themselves dotted.
+
+    // Stage 1: the qualified name ends with the query, on a scope boundary,
+    // under one canonical separator. Both conventions meet there: a module
+    // whose name is itself dotted (Elixir `AppWeb.Format::group`) and the
+    // extractor's `::`. A plain substring test also found `Format::Price`
+    // inside `LegacyFormat::Price` (#2908).
     let canonical_query = canonical_scope(symbol);
-    let canonical_node = canonical_scope(&node.qualified_name);
+    let node_scope = split_arity(&node.qualified_name)
+        .map(|(base, _)| base)
+        .unwrap_or(&node.qualified_name);
+    let canonical_node = canonical_scope(node_scope);
     if canonical_node == canonical_query || canonical_node.ends_with(&format!(".{canonical_query}"))
     {
         return true;
     }
-    // Stage 2: file-path containment (Rust modules, Python packages).
+
+    // Stage 2: file-path containment. Rust modules and Python and Go packages
+    // are encoded in the path, not the qualified name. Elsewhere a file or
+    // folder names no type: a member of a type matches here only when the
+    // path qualifier is its type's own name, so a `Format.cs` holding
+    // `LegacyFormat` does not make it `Format`.
     let hints: Vec<&str> = parts[..parts.len() - 1]
         .iter()
         .copied()
@@ -127,11 +284,64 @@ pub fn matches_symbol(node: &Node, symbol: &str) -> bool {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    hints.iter().all(|hint| {
+    let in_path = |hint: &str| {
         segments
             .iter()
-            .any(|seg| seg == hint || strip_extension(seg) == *hint)
-    })
+            .any(|seg| *seg == hint || strip_extension(seg) == hint)
+    };
+    let mut scope: Vec<&str> = canonical_node.split('.').collect();
+    scope.pop();
+    let path_can_name = !is_type_member(node.kind)
+        || keeps_modules_in_paths(node.language)
+        || scope.is_empty()
+        || scope.last() == hints.last();
+    if path_can_name && hints.iter().all(|hint| in_path(hint)) {
+        return true;
+    }
+
+    // Stage 3: a package, then the scope inside it. `refresh.Discovery.refresh`
+    // is method `refresh` of type `Discovery` in Go package `refresh` (a
+    // Python `pkg.mod.Class.method` reads the same way): the leading
+    // qualifiers name the package as stage 2 does, the rest end the scope.
+    let mut splits = Vec::new();
+    for k in 1..hints.len() {
+        let inner = &hints[k..];
+        let Some(offset) = scope.len().checked_sub(inner.len()) else {
+            continue;
+        };
+        if !inner
+            .iter()
+            .zip(&scope[offset..])
+            .all(|(hint, s)| hint == s)
+        {
+            continue;
+        }
+        if hints[..k].iter().all(|hint| in_path(hint)) {
+            return true;
+        }
+        splits.push(k);
+    }
+
+    // Last, a Go qualifier names the package the file DECLARES. The clause is
+    // read only where it can decide — a top-level function (`gin.New`), or a
+    // node whose scope already ends with the written type — so a common
+    // name's hundreds of definitions cost no file reads.
+    let Some(go_packages) = go_packages else {
+        return false;
+    };
+    if node.language != Language::Go || (!scope.is_empty() && splits.is_empty()) {
+        return false;
+    }
+    let Some(declared) = go_packages.declared(&node.file_path) else {
+        return false;
+    };
+    let names_package = |hint: &str| hint == declared || in_path(hint);
+    if scope.is_empty() && hints.iter().all(|hint| names_package(hint)) {
+        return true;
+    }
+    splits
+        .iter()
+        .any(|&k| hints[..k].iter().all(|hint| names_package(hint)))
 }
 
 /// A Nix option path: `xdg.configFile`, `launchd.user.agents`.
@@ -159,52 +369,94 @@ fn by_position(nodes: &mut [Node]) {
     });
 }
 
-/// Every node a symbol name names (`findAllSymbols`' node list): exact names
-/// for a bare name, matcher-filtered search hits for a qualified one, and with
-/// several matches the hand-written ones before generated scaffolds.
-pub fn find_all_symbol_nodes(store: &Store, symbol: &str) -> rusqlite::Result<Vec<Node>> {
-    // Nix option paths: the declaration is `options.<path>` and config writes
-    // carry longer tails, so resolve the convention directly.
-    if is_nix_option_path(symbol) {
-        let mut hits = store.nodes_by_name(&format!("options.{symbol}"))?;
-        by_position(&mut hits);
-        let mut exact = store.nodes_by_name(symbol)?;
-        by_position(&mut exact);
-        hits.extend(exact);
-        hits.extend(store.nodes_by_name_prefix(&format!("{symbol}."), 12)?);
-        let mut seen = HashSet::new();
-        let nix: Vec<Node> = hits
-            .into_iter()
-            .filter(|n| n.language == Language::Nix && seen.insert(n.id.clone()))
-            .take(10)
-            .collect();
-        if !nix.is_empty() {
-            return Ok(nix);
-        }
+/// The Nix nodes an option path names (the Nix branch of upstream
+/// `findAllSymbols`): the declaration is `options.<path>` and config writes
+/// carry longer tails, so the convention is resolved directly — the
+/// declaration, then the exact write, then at most 12 write sites whose names
+/// extend the path, kept to ten distinct Nix nodes. Empty when `symbol` is no
+/// option path or no Nix node answers it, and the caller's ordinary lookup
+/// runs.
+pub fn nix_option_nodes(store: &Store, symbol: &str) -> rusqlite::Result<Vec<Node>> {
+    if !is_nix_option_path(symbol) {
+        return Ok(Vec::new());
     }
+    let mut hits = store.nodes_by_name(&format!("options.{symbol}"))?;
+    by_position(&mut hits);
+    let mut exact = store.nodes_by_name(symbol)?;
+    by_position(&mut exact);
+    hits.extend(exact);
+    hits.extend(store.nodes_by_name_prefix(&format!("{symbol}."), 12)?);
+    let mut seen = HashSet::new();
+    Ok(hits
+        .into_iter()
+        .filter(|n| n.language == Language::Nix && seen.insert(n.id.clone()))
+        .take(10)
+        .collect())
+}
 
-    let no_tokens = HashSet::new();
+/// The nodes a qualified query names, in search-rank order (upstream
+/// `qualifiedSymbolMatches`): the full-text search's top hits that satisfy
+/// the matcher, else every exact-name definition of the last part that does.
+/// The search ranks and truncates, so a definition can sit below its cut: for
+/// gin's `binding.Default` it returned the `binding/default_validator*.go`
+/// files and not the function. The exact-name index is complete.
+pub fn qualified_symbol_matches(
+    store: &Store,
+    symbol: &str,
+    project_name_tokens: &HashSet<String>,
+    go_packages: Option<&GoPackages<'_>>,
+) -> rusqlite::Result<Vec<Node>> {
+    let tail = last_qualifier_part(symbol);
+    let options = SearchOptions {
+        limit: Some(50),
+        ..SearchOptions::default()
+    };
+    let mut hits = search_nodes(store, symbol, &options, project_name_tokens)?;
+    // FTS strips colons, so `stage_apply::run` may find nothing: search the
+    // bare last part instead.
+    if hits.is_empty() && !tail.is_empty() && tail != symbol {
+        hits = search_nodes(store, tail, &options, project_name_tokens)?;
+    }
+    let ranked: Vec<Node> = hits
+        .into_iter()
+        .map(|r| r.node)
+        .filter(|n| matches_symbol_in(n, symbol, go_packages))
+        .collect();
+    if !ranked.is_empty() || tail.is_empty() {
+        return Ok(ranked);
+    }
+    let mut named = store.nodes_by_name(tail)?;
+    by_position(&mut named);
+    Ok(named
+        .into_iter()
+        .filter(|n| matches_symbol_in(n, symbol, go_packages))
+        .collect())
+}
+
+/// Every node a symbol name names (`findAllSymbols`' node list).
+pub fn find_all_symbol_nodes(store: &Store, symbol: &str) -> rusqlite::Result<Vec<Node>> {
+    find_all_symbol_nodes_in(store, symbol, None)
+}
+
+/// [`find_all_symbol_nodes`] reading Go `package` clauses through
+/// `go_packages`: the Nix nodes of an option path, exact names for a bare
+/// name, [`qualified_symbol_matches`] for a qualified one, and with several
+/// matches the hand-written ones before generated scaffolds.
+pub fn find_all_symbol_nodes_in(
+    store: &Store,
+    symbol: &str,
+    go_packages: Option<&GoPackages<'_>>,
+) -> rusqlite::Result<Vec<Node>> {
+    let nix = nix_option_nodes(store, symbol)?;
+    if !nix.is_empty() {
+        return Ok(nix);
+    }
     let exact: Vec<Node> = if !is_qualified_symbol(symbol) {
         let mut nodes = store.nodes_by_name(symbol)?;
         by_position(&mut nodes);
         nodes
     } else {
-        let options = SearchOptions {
-            limit: Some(50),
-            ..SearchOptions::default()
-        };
-        let mut results = search_nodes(store, symbol, &options, &no_tokens)?;
-        if results.is_empty() {
-            let tail = last_qualifier_part(symbol);
-            if !tail.is_empty() && tail != symbol {
-                results = search_nodes(store, tail, &options, &no_tokens)?;
-            }
-        }
-        results
-            .into_iter()
-            .map(|r| r.node)
-            .filter(|n| matches_symbol(n, symbol))
-            .collect()
+        qualified_symbol_matches(store, symbol, &HashSet::new(), go_packages)?
     };
     if exact.len() <= 1 {
         return Ok(exact);
@@ -478,6 +730,133 @@ mod tests {
         // cannot stand in for the type.
         assert!(!matches_symbol(&refresh, "refresh.Other.refresh"));
         assert!(!matches_symbol(&refresh, "Discovery.refresh.refresh"));
+    }
+
+    /// A reader that answers `package gin` for `files`, counting its reads.
+    fn gin_reader<'a>(files: &'a [&'a str], reads: &'a std::cell::Cell<usize>) -> GoPackages<'a> {
+        GoPackages::new(move |path| {
+            reads.set(reads.get() + 1);
+            files
+                .contains(&path)
+                .then(|| "// Package gin is the root.\npackage gin\n".to_string())
+        })
+    }
+
+    #[test]
+    fn a_go_root_package_is_named_by_its_package_clause() {
+        let next = in_language(
+            NodeKind::Method,
+            "Next",
+            "Context::Next",
+            "context.go",
+            Language::Go,
+        );
+        let default = in_language(
+            NodeKind::Function,
+            "Default",
+            "Default",
+            "utils.go",
+            Language::Go,
+        );
+        let reads = std::cell::Cell::new(0);
+        let gin = gin_reader(&["context.go", "utils.go"], &reads);
+        assert!(matches_symbol_in(&next, "gin.Context.Next", Some(&gin)));
+        assert!(matches_symbol_in(&default, "gin.Default", Some(&gin)));
+        // Without the clause the path has no `gin`; another package name is
+        // not it.
+        assert!(!matches_symbol(&next, "gin.Context.Next"));
+        assert!(!matches_symbol_in(&next, "echo.Context.Next", Some(&gin)));
+        // Each file is read once.
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn the_package_clause_is_read_only_where_it_can_decide() {
+        let reads = std::cell::Cell::new(0);
+        let gin = gin_reader(&["context.go", "context.ts"], &reads);
+        // Go files only.
+        let ts = in_language(
+            NodeKind::Method,
+            "Next",
+            "Context::Next",
+            "context.ts",
+            Language::TypeScript,
+        );
+        assert!(!matches_symbol_in(&ts, "gin.Context.Next", Some(&gin)));
+        // A scope that does not end with the written type is decided without
+        // the clause.
+        let other = in_language(
+            NodeKind::Method,
+            "Next",
+            "Other::Next",
+            "context.go",
+            Language::Go,
+        );
+        assert!(!matches_symbol_in(&other, "gin.Context.Next", Some(&gin)));
+        assert_eq!(reads.get(), 0);
+    }
+
+    #[test]
+    fn a_go_package_clause_is_read_past_comments_and_build_constraints() {
+        assert_eq!(
+            go_package_clause(
+                "// Copyright\n\n//go:build !nomsgpack\n\npackage binding\n\nimport \"x\"\n"
+            )
+            .as_deref(),
+            Some("binding")
+        );
+        assert_eq!(
+            go_package_clause("/* license\n package notthis */\npackage gin // the root\n")
+                .as_deref(),
+            Some("gin")
+        );
+        assert_eq!(
+            go_package_clause("\u{feff}package main\n").as_deref(),
+            Some("main")
+        );
+        assert_eq!(go_package_clause("// no clause\nfunc x() {}\n"), None);
+        // Only the file's head is read.
+        let long_header = format!("/*{}*/\npackage late\n", "x".repeat(GO_PACKAGE_HEAD_BYTES));
+        assert_eq!(go_package_clause(&long_header).as_deref(), Some("late"));
+        assert_eq!(go_package_clause(go_source_head(&long_header)), None);
+        let reads = std::cell::Cell::new(0);
+        let packages = GoPackages::new(|_| {
+            reads.set(reads.get() + 1);
+            Some(long_header.clone())
+        });
+        assert_eq!(packages.declared("late.go"), None);
+        assert_eq!(packages.declared("late.go"), None);
+        assert_eq!(reads.get(), 1);
+    }
+
+    /// Erlang's `module:function` colon reads as a scope on an Erlang node
+    /// only: an Objective-C selector keeps its colons.
+    #[test]
+    fn an_erlang_remote_call_spelling_reads_its_colon_as_a_scope() {
+        let start = in_language(
+            NodeKind::Function,
+            "start",
+            "my_server::start/0",
+            "src/my_server.erl",
+            Language::Erlang,
+        );
+        assert!(matches_symbol(&start, "my_server:start/0"));
+        assert!(matches_symbol(&start, "my_server:start"));
+        assert!(!matches_symbol(&start, "my_server:start/1"));
+        assert!(!matches_symbol(&start, "other_server:start/0"));
+        assert_eq!(last_qualifier_part("my_server:start/0"), "start");
+        let selector = in_language(
+            NodeKind::Method,
+            "initWithFrame:style:",
+            "View::initWithFrame:style:",
+            "View.m",
+            Language::ObjC,
+        );
+        assert!(matches_symbol(&selector, "View.initWithFrame:style:"));
+        assert_eq!(
+            last_qualifier_part("View.initWithFrame:style:"),
+            "initWithFrame:style:"
+        );
     }
 
     /// A store holding upstream's Go fixture as the extractor stores it.

@@ -21,7 +21,7 @@ use codegraph_core::types::{Edge, EdgeKind, FileRecord, Node, NodeKind};
 use codegraph_graph::branch_guards::{guard_label, guards_at, supports_branch_guards};
 use codegraph_graph::graph::{GodotReach, GraphTraverser, NodeEdge, group_definitions};
 use codegraph_graph::named_symbol_flow::{
-    FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, resolve_named_symbol_flow,
+    FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, resolve_named_symbol_flow_in,
 };
 use codegraph_graph::query::scoring::normalize_name_token;
 use codegraph_graph::query::{
@@ -29,6 +29,10 @@ use codegraph_graph::query::{
 };
 use codegraph_graph::segment_match::get_segment_matches;
 use codegraph_graph::segments::extract_segment_search_words;
+use codegraph_graph::symbol_lookup::{
+    GoPackages, go_source_head, is_qualified_symbol, last_qualifier_part, matches_symbol,
+    matches_symbol_in, qualified_symbol_matches,
+};
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
 use codegraph_graph::testcode::TestCode;
 use codegraph_store::Store;
@@ -297,6 +301,17 @@ impl CodeGraphEngine {
     /// once and only when the parse could change an answer.
     fn test_code_reading(&self) -> TestCode<impl FnMut(&str) -> Option<Arc<str>> + '_, Arc<str>> {
         TestCode::new(|file_path: &str| self.fresh_source(file_path))
+    }
+
+    /// The package each Go file declares, over [`Self::fresh_source`]: read
+    /// only from a file inside the project and proven the same as the index
+    /// holds. Any other file declares nothing, and a package qualifier is
+    /// judged by the path.
+    fn go_packages(&self) -> GoPackages<'_> {
+        GoPackages::new(|file_path: &str| {
+            self.fresh_source(file_path)
+                .map(|source| go_source_head(&source).to_string())
+        })
     }
 
     /// Where `file_path` leads from the project root, memoized for the
@@ -1872,8 +1887,13 @@ impl CodeGraphEngine {
     /// the port keeps its own boundary scan over the explore seeds. The
     /// spine weighs in the file's clusters and windows ([`FlowSection`]).
     fn build_flow_section(&self, match_query: &str) -> FlowSection {
-        let flow =
-            resolve_named_symbol_flow(&self.store, match_query, &NamedSymbolFlowOptions::default());
+        let go_packages = self.go_packages();
+        let flow = resolve_named_symbol_flow_in(
+            &self.store,
+            match_query,
+            &NamedSymbolFlowOptions::default(),
+            Some(&go_packages),
+        );
         if flow.tokens.len() < 2 {
             return FlowSection::default();
         }
@@ -3808,19 +3828,20 @@ impl CodeGraphEngine {
                 .map(|r| vec![r.node])
                 .unwrap_or_default());
         }
-        let results = self.search_qualified(symbol, 50)?;
-        if results.is_empty() {
+        // A qualified lookup (`Session.request`, `stage_apply::run`,
+        // `refresh.Discovery.refresh`): the search's matching hits, else the
+        // exact-name index's, shared with explore and the CLI. No match is no
+        // match: a qualified lookup must not fall back to a fuzzy hit (#173).
+        let go_packages = self.go_packages();
+        let mut sorted = qualified_symbol_matches(
+            &self.store,
+            symbol,
+            &self.project_name_tokens(),
+            Some(&go_packages),
+        )?;
+        if sorted.is_empty() {
             return Ok(Vec::new());
         }
-        let exact: Vec<Node> = results
-            .iter()
-            .filter(|n| matches_symbol(n, symbol))
-            .cloned()
-            .collect();
-        if exact.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut sorted = exact;
         self.sort_generated_last(&mut sorted)?;
         Ok(sorted)
     }
@@ -3841,18 +3862,25 @@ impl CodeGraphEngine {
 
     /// [`Self::find_all_symbols`] without the memo.
     fn look_up_all_symbols(&self, symbol: &str) -> anyhow::Result<AllSymbols> {
-        let results = self.search_qualified(symbol, 50)?;
-        if results.is_empty() {
-            return Ok(AllSymbols {
-                nodes: Vec::new(),
-                note: String::new(),
-            });
-        }
-        let exact: Vec<Node> = results
-            .iter()
-            .filter(|n| matches_symbol(n, symbol))
-            .cloned()
-            .collect();
+        let exact: Vec<Node> = if is_qualified_symbol(symbol) {
+            let go_packages = self.go_packages();
+            qualified_symbol_matches(
+                &self.store,
+                symbol,
+                &self.project_name_tokens(),
+                Some(&go_packages),
+            )?
+        } else {
+            let options = SearchOptions {
+                limit: Some(50),
+                ..Default::default()
+            };
+            search_nodes(&self.store, symbol, &options, &self.project_name_tokens())?
+                .into_iter()
+                .map(|r| r.node)
+                .filter(|n| matches_symbol(n, symbol))
+                .collect()
+        };
         if exact.len() <= 1 {
             return Ok(AllSymbols {
                 nodes: exact,
@@ -3904,25 +3932,6 @@ impl CodeGraphEngine {
         Ok(summary)
     }
 
-    /// FTS search + the colon-strip fallback for qualified names
-    /// (`tools.ts:3241-3248`).
-    fn search_qualified(&self, symbol: &str, limit: i64) -> anyhow::Result<Vec<Node>> {
-        let opts = SearchOptions {
-            limit: Some(limit),
-            ..Default::default()
-        };
-        let mut results = search_nodes(&self.store, symbol, &opts, &self.project_name_tokens())?;
-        let is_qualified = symbol.contains(['.', '/']) || symbol.contains("::");
-        if results.is_empty()
-            && is_qualified
-            && let Some(tail) = last_qualifier_part(symbol)
-            && tail != symbol
-        {
-            results = search_nodes(&self.store, tail, &opts, &self.project_name_tokens())?;
-        }
-        Ok(results.into_iter().map(|r| r.node).collect())
-    }
-
     /// Which indexed files define a symbol spelled like this query token
     /// (upstream `filesDefiningSymbol`, #2071): exact names only, and the shared
     /// matcher for a qualified token, so it agrees with how explore resolves
@@ -3930,18 +3939,19 @@ impl CodeGraphEngine {
     /// (a file, import, export or parameter) does not count. A lookup error
     /// answers "none", which leaves the span's pins as they were.
     fn files_defining_symbol(&self, symbol: &str) -> Vec<String> {
-        let qualified = symbol.contains(['.', '/']) || symbol.contains("::");
+        let qualified = is_qualified_symbol(symbol);
         let name = if qualified {
-            last_qualifier_part(symbol).unwrap_or(symbol)
+            last_qualifier_part(symbol)
         } else {
             symbol
         };
         let Ok(nodes) = self.store.nodes_by_name(name) else {
             return Vec::new();
         };
+        let go_packages = self.go_packages();
         nodes
             .into_iter()
-            .filter(|n| !qualified || matches_symbol(n, symbol))
+            .filter(|n| !qualified || matches_symbol_in(n, symbol, Some(&go_packages)))
             .filter(|n| {
                 !matches!(
                     n.kind,
@@ -6577,86 +6587,6 @@ fn reading_matches_hint(file_path: &str, hint: &str) -> bool {
     }
     path.strip_suffix(hint.as_str())
         .is_some_and(|prefix| prefix.ends_with('/'))
-}
-
-/// `matchesSymbol` (`tools.ts:3175-3210`).
-fn matches_symbol(node: &Node, symbol: &str) -> bool {
-    let mut symbol = symbol;
-    if let Some((without_arity, requested_arity)) = split_erlang_arity(symbol)
-        && let Some((_, node_arity)) = split_erlang_arity(&node.qualified_name)
-    {
-        if requested_arity != node_arity {
-            return false;
-        }
-        symbol = without_arity;
-    }
-    if node.name == symbol {
-        return true;
-    }
-    if node.kind == NodeKind::File && strip_ext(&node.name) == symbol {
-        return true;
-    }
-    if !(symbol.contains(['.', '/', ':']) || symbol.contains("::")) {
-        return false;
-    }
-    let parts: Vec<&str> = symbol
-        .split(['.', '/', ':'])
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parts.len() < 2 {
-        return false;
-    }
-    let last = parts[parts.len() - 1];
-    if node.name != last {
-        return false;
-    }
-    let colon_suffix = parts.join("::");
-    if node.qualified_name.contains(&colon_suffix) {
-        return true;
-    }
-    let hints: Vec<&str> = parts[..parts.len() - 1].to_vec();
-    if hints.is_empty() {
-        return false;
-    }
-    let segments: Vec<&str> = node
-        .file_path
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    hints.iter().all(|hint| {
-        segments
-            .iter()
-            .any(|seg| *seg == *hint || strip_ext(seg) == *hint)
-    })
-}
-
-fn strip_ext(s: &str) -> &str {
-    match s.rfind('.') {
-        Some(i) if i > 0 => &s[..i],
-        _ => s,
-    }
-}
-
-fn last_qualifier_part(symbol: &str) -> Option<&str> {
-    let symbol = split_erlang_arity(symbol)
-        .map(|(base, _)| base)
-        .unwrap_or(symbol);
-    let parts: Vec<&str> = symbol
-        .split(['.', '/', ':'])
-        .filter(|p| !p.is_empty())
-        .collect();
-    parts.last().copied()
-}
-
-fn split_erlang_arity(symbol: &str) -> Option<(&str, &str)> {
-    let (base, arity) = symbol.rsplit_once('/')?;
-    if base.is_empty()
-        || !(1..=3).contains(&arity.len())
-        || !arity.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    Some((base, arity))
 }
 
 /// Ports the typed-bus `HANDLER_METHODS` regex (`tools.ts:1816`): the runtime
@@ -12156,13 +12086,11 @@ mod tests {
     }
 
     #[test]
-    fn ext_helpers_plural_normalize_basename_stripext() {
+    fn ext_helpers_plural_normalize_basename() {
         assert_eq!(plural(1), "");
         assert_eq!(plural(2), "s");
         assert_eq!(normalize_ws("a   b\tc"), "a b c");
         assert_eq!(basename("a/b/c.rs"), "c.rs");
-        assert_eq!(strip_ext("mod.rs"), "mod");
-        assert_eq!(strip_ext(".hidden"), ".hidden");
     }
 
     #[test]
@@ -14473,11 +14401,11 @@ mod tests {
 
     #[test]
     fn ext_last_qualifier_part_and_glob_escapes() {
-        assert_eq!(last_qualifier_part("a::b::c"), Some("c"));
-        assert_eq!(last_qualifier_part("plain"), Some("plain"));
+        assert_eq!(last_qualifier_part("a::b::c"), "c");
+        assert_eq!(last_qualifier_part("plain"), "plain");
         assert_eq!(
             last_qualifier_part("cowboy_stream_h:request_process/3"),
-            Some("request_process")
+            "request_process"
         );
         assert!(glob_match("a.b?.rs", "a.bx.rs"));
         assert!(!glob_match("a.b.rs", "axb.rs"));
