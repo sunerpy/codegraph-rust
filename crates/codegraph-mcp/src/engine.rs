@@ -9261,7 +9261,10 @@ mod tests {
             ("I'd Parser", "Parser"),
             ("Node a'b", "Node"),
             ("f(1) createSourceFile f(2)", "createSourceFile"),
-            ("lang:typescript 4.0.0:4.9.5 Symbol", "lang:typescript Symbol"),
+            (
+                "lang:typescript 4.0.0:4.9.5 Symbol",
+                "lang:typescript Symbol",
+            ),
             ("why I'd see 12:5 in Range", "why see in Range"),
         ] {
             let (words, parsed) = explore_reads(query);
@@ -9290,7 +9293,11 @@ mod tests {
         }
         // A word without pieces stays as typed, though it holds no letter or
         // digit.
-        for query in ["createSourceFile ->", "- Range ?", "createSourceFile 12 : 5"] {
+        for query in [
+            "createSourceFile ->",
+            "- Range ?",
+            "createSourceFile 12 : 5",
+        ] {
             assert_read_as_typed(query);
         }
     }

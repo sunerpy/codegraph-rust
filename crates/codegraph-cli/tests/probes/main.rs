@@ -46798,8 +46798,16 @@ mod explore_ranking {
         for (file, suffix, doc) in [
             ("sourcemaps", "Like", "like object for a source map"),
             ("helpers", "WithText", "with text for a test"),
-            ("harness", "AndAssertInvariants", "and asserts its invariants"),
-            ("sfFromJson", "FromJson", "from JSON for the source file host"),
+            (
+                "harness",
+                "AndAssertInvariants",
+                "and asserts its invariants",
+            ),
+            (
+                "sfFromJson",
+                "FromJson",
+                "from JSON for the source file host",
+            ),
             ("sfMap", "Map", "map for the source file host"),
             ("sfCache", "Cache", "cache for the source file host"),
             ("sfHost", "Host", "host for the source file host"),
@@ -46815,14 +46823,26 @@ mod explore_ranking {
         let project = project.index();
         let mut wrong = Vec::new();
         for (query, alone, name) in [
-            ("createSourceFile 12:5", "createSourceFile", "createSourceFile"),
-            ("10:30 createSourceFile", "createSourceFile", "createSourceFile"),
+            (
+                "createSourceFile 12:5",
+                "createSourceFile",
+                "createSourceFile",
+            ),
+            (
+                "10:30 createSourceFile",
+                "createSourceFile",
+                "createSourceFile",
+            ),
             (
                 "127.0.0.1:8080 createSourceFile path:src/",
                 "createSourceFile path:src/",
                 "createSourceFile",
             ),
-            ("I'd createSourceFile", "createSourceFile", "createSourceFile"),
+            (
+                "I'd createSourceFile",
+                "createSourceFile",
+                "createSourceFile",
+            ),
             ("Range 1.5:2.5", "Range", "Range"),
             ("x:1 Range", "Range", "Range"),
             ("Range a'b", "Range", "Range"),
