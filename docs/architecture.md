@@ -1373,7 +1373,12 @@ changes; a module that comes or goes in a
 module with a glob (an inline module, a Rust file, a `pub` declaration, or a `mod` line in a
 file with a glob) shadows, or no longer shadows, the module of its name the glob brings in,
 so what a path finds in that one (the module each glob's module declares under the name, and
-in turn the one its own globs and its `use`s of the name bring in) is touched; where a crate's bare `use` paths start (its root in a Rust 2015 crate, the `use`'s
+in turn the one its own globs and its `use`s of the name bring in) is touched, and so is what a
+path finds in the namesakes the other globs bring in of a module that reaches it otherwise (one
+whose glob may name the module it comes or goes in, from inside or outside, in turn one whose glob
+may name such a one, or one whose `use` binds a module of the name), which it shadows there or no
+longer does; with no other module of the name in the project (a file, an inline module, a name a
+`use` binds), none is read; where a crate's bare `use` paths start (its root in a Rust 2015 crate, the `use`'s
 module from 2018 on) is its manifest's `edition`, or its workspace root's for one that inherits
 it, and a manifest is a Rust control input, whose change re-resolves every Rust file (below);
 a glob of `self`s and `super`s alone names the module that many

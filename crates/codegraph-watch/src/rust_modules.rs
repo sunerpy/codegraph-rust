@@ -67,7 +67,14 @@
 //! - a module that came or went in a module with a glob (an inline module, a
 //!   Rust file, a `pub` declaration, or a `mod` line in a file with a glob):
 //!   it shadows, or no longer shadows, the module of its name the glob
-//!   brings in, so what a path finds in that one;
+//!   brings in, so what a path finds in that one; and so it does in a module
+//!   that reaches it otherwise, beside that module's own glob of a
+//!   namesake: one whose glob may name the module it came or went in, from
+//!   inside or outside (in turn, one whose glob may name such a one), or one
+//!   whose `use` binds a module of its name (a `use` path that ends in it, by
+//!   the `use`'s name). With no other module of its name in the project (a
+//!   file, an inline module, a name a `use` binds), no glob brings in a
+//!   namesake, and none of these is read;
 //! - a `mod` line that came or went in the root of a binary, a test, an
 //!   example, a bench or a build script (`src/main.rs` too), whose modules
 //!   the resolver reads by those lines alone: the file it names becomes a
@@ -368,6 +375,9 @@ struct Rows {
     /// Every module name a `#[path]` or a `cfg_attr` path places, in any
     /// row.
     path_named: Option<BTreeSet<String>>,
+    /// Every module-level glob, before or after this sync: its file, its
+    /// inline module and its path.
+    globs: Option<Vec<(String, String, Vec<String>)>>,
 }
 
 impl Rows {
@@ -415,6 +425,7 @@ impl Rows {
             inline: None,
             outside: None,
             path_named: None,
+            globs: None,
         })
     }
 
@@ -628,6 +639,141 @@ impl Rows {
             }
         }
         true
+    }
+
+    /// The modules that reach the module `name` of the module `target`
+    /// other than through `target`'s own globs, each with the name it
+    /// knows that module by there: a module whose `use` binds `name`, or a
+    /// `use` path that ends in it (by the `use`'s own name), wherever it is,
+    /// and every module whose glob may name `target`, or in turn one of
+    /// these, which passes it on. A module of that name that comes or goes
+    /// in `target` shadows, or no longer shadows, there the module of the
+    /// name that their other globs bring in.
+    fn reachers(
+        &mut self,
+        target: &Target,
+        name: &str,
+        project_root: &Path,
+    ) -> Vec<(Target, String)> {
+        let mut out: Vec<(Target, String)> = Vec::new();
+        let mut at: Vec<(Target, String)> = vec![(target.clone(), name.to_string())];
+        for path in &self.files {
+            for row in self.of(path) {
+                for (_, block, segs, local) in row.use_entries() {
+                    let Some(local) = local else {
+                        continue;
+                    };
+                    if local == name || segs.last() == Some(&name) {
+                        let reacher = (
+                            Target {
+                                file: path.clone(),
+                                block: block.to_string(),
+                            },
+                            local.to_string(),
+                        );
+                        if !out.contains(&reacher) {
+                            out.push(reacher.clone());
+                            at.push(reacher);
+                        }
+                    }
+                }
+            }
+        }
+        // With no other module of the name in the project (a file, an
+        // inline module, or a name a `use` binds), no glob brings in a
+        // namesake for it to shadow.
+        if out.is_empty() {
+            let own_dir = join(&target.tree_dir(), name);
+            let own_block = if target.block.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}/{name}", target.block)
+            };
+            let namesake = self
+                .files
+                .iter()
+                .any(|file| module_name(file) == Some(name) && module_dir(file) != own_dir)
+                || self
+                    .inline_named(name)
+                    .iter()
+                    .any(|inline| inline.file != target.file || inline.block != own_block);
+            if !namesake {
+                return out;
+            }
+        }
+        for _ in 0..=MAX_GLOB_DEPTH {
+            let mut next = Vec::new();
+            for (module, known_as) in &at {
+                for globber in self.globbers_of(module, project_root) {
+                    let reacher = (globber, known_as.clone());
+                    if !out.contains(&reacher) {
+                        out.push(reacher.clone());
+                        next.push(reacher);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            at = next;
+        }
+        out
+    }
+
+    /// The modules whose module-level globs may name `module`, before or
+    /// after this sync ([`Self::glob_targets`]). Only a glob whose path
+    /// may end at it is read: one of `self`s and `super`s alone, one whose
+    /// last segment is the module's name or a name a `use` renames to it,
+    /// and for a crate's root, one that ends in `crate` or a crate's name.
+    fn globbers_of(&mut self, module: &Target, project_root: &Path) -> Vec<Target> {
+        if self.globs.is_none() {
+            let mut globs = Vec::new();
+            for path in &self.files {
+                for row in self.of(path) {
+                    for (_, block, segs, local) in row.use_entries() {
+                        if local.is_none() {
+                            globs.push((
+                                path.clone(),
+                                block.to_string(),
+                                segs.iter()
+                                    .map(|seg| (*seg).to_string())
+                                    .collect::<Vec<_>>(),
+                            ));
+                        }
+                    }
+                }
+            }
+            self.globs = Some(globs);
+        }
+        let known = if module.block.is_empty() {
+            module_name(&module.file).map(str::to_string)
+        } else {
+            module.block.rsplit('/').next().map(str::to_string)
+        };
+        let count = self.globs.as_ref().map_or(0, Vec::len);
+        let mut out = Vec::new();
+        for at in 0..count {
+            let (path, block, segs) = self.globs.as_ref().expect("the globs are read")[at].clone();
+            let Some(last) = segs.last() else {
+                continue;
+            };
+            let may_name = segs.iter().all(|seg| seg == "self" || seg == "super")
+                || match &known {
+                    Some(name) => self.module_names(last).contains(name),
+                    None => true,
+                };
+            if may_name
+                && self
+                    .glob_targets(&path, &block, &segs, project_root)
+                    .contains(module)
+            {
+                let globber = Target { file: path, block };
+                if !out.contains(&globber) {
+                    out.push(globber);
+                }
+            }
+        }
+        out
     }
 
     /// The Rust files below the directory `dir`, at any depth.
@@ -1247,6 +1393,45 @@ fn seeds(
     for (block, name) in &declared_moved {
         rows.shadowed_names(path, block, name, project_root, names);
     }
+    // And so it does in a module that reaches it other than through this
+    // module's globs: one that globs this module (or, in turn, one that
+    // globs such a module) or binds the module by a `use`, beside its own
+    // glob that brings in a namesake. A `mod` line moves a library's
+    // module only as a `pub` declaration, a root of another target's
+    // always.
+    let moved_here: BTreeSet<(String, String)> = blocks_moved
+        .iter()
+        .map(|block| match block.rsplit_once('/') {
+            Some((outer, name)) => (outer.to_string(), name.to_string()),
+            None => (String::new(), (*block).clone()),
+        })
+        .chain(
+            old.pub_mods
+                .symmetric_difference(&new.pub_mods)
+                .filter_map(|entry| pub_mod_entry(entry))
+                .map(|(block, name)| (block.to_string(), name.to_string())),
+        )
+        .chain(
+            old.mods
+                .symmetric_difference(&new.mods)
+                .map(|name| (String::new(), name.clone())),
+        )
+        .collect();
+    for (block, name) in &moved_here {
+        let target = Target {
+            file: path.to_string(),
+            block: block.clone(),
+        };
+        for (reacher, known_as) in rows.reachers(&target, name, project_root) {
+            rows.shadowed_names(
+                &reacher.file,
+                &reacher.block,
+                &known_as,
+                project_root,
+                names,
+            );
+        }
+    }
     for name in shadowed {
         for file in [
             format!("{}.rs", join(&dir, &name)),
@@ -1542,6 +1727,17 @@ pub(crate) fn rust_module_refresh(
                         project_root,
                         &mut names,
                     );
+                    // And in a module that reaches it other than through
+                    // the parent's globs.
+                    for (reacher, known_as) in rows.reachers(&parent, name, project_root) {
+                        rows.shadowed_names(
+                            &reacher.file,
+                            &reacher.block,
+                            &known_as,
+                            project_root,
+                            &mut names,
+                        );
+                    }
                 }
             }
             for below in rows.below(&module_dir(file)) {
