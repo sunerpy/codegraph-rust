@@ -29,6 +29,13 @@
 //! `mod r#type;` loads `type.rs`. A `#[path]` declaration and one inside an
 //! inline block are not followed.
 //!
+//! A file is parsed only when the parse could change an answer. The text
+//! first shows where an attribute that may be a test `cfg` can start, and
+//! nothing the parse finds can be above it: a line up to it is in no test
+//! module, and a name not spelled after it is declared under no test `cfg`.
+//! A plain declaration counts only when its file is itself test code, which
+//! the readings ask before they parse for it.
+//!
 //! The caller supplies the reader. It hands back a project file's source only
 //! when the file may be read: inside the project, and the same as the index
 //! holds. A file it does not hand back, or one above [`MAX_PARSE_BYTES`], is
@@ -66,7 +73,7 @@ pub fn is_test_code<S: AsRef<str>>(node: &Node, read: impl FnMut(&str) -> Option
 /// `line` (1-based) of a Rust `source` is inside a module declared under a
 /// test `cfg`.
 pub fn in_cfg_test_module(source: &str, line: i64) -> bool {
-    RustModules::of(source).is_some_and(|modules| modules.encloses(line))
+    RustFile::new(source).is_some_and(|mut file| file.encloses(line))
 }
 
 /// `file_path` (project-relative, `/`-separated) is a Rust module file a
@@ -78,15 +85,16 @@ pub fn in_cfg_test_file<S: AsRef<str>>(
     TestCode::new(read).in_cfg_test_file(file_path)
 }
 
-/// The test-code reading over one reader: each file is read and parsed at
-/// most once, and each node judged once, for as long as it is kept.
-pub struct TestCode<R> {
+/// The test-code reading over one reader: each file is read at most once,
+/// and parsed at most once and only when the parse could change an answer
+/// (the module docs); each node is judged once, for as long as it is kept.
+pub struct TestCode<R, S> {
     read: R,
-    files: HashMap<String, Option<RustModules>>,
+    files: HashMap<String, Option<RustFile<S>>>,
     verdicts: HashMap<String, bool>,
 }
 
-impl<R, S> TestCode<R>
+impl<R, S> TestCode<R, S>
 where
     R: FnMut(&str) -> Option<S>,
     S: AsRef<str>,
@@ -127,8 +135,8 @@ where
         }
         let path = node.file_path.replace('\\', "/");
         if self
-            .modules(&path)
-            .is_some_and(|modules| modules.encloses(node.start_line))
+            .file(&path)
+            .is_some_and(|file| file.encloses(node.start_line))
         {
             return true;
         }
@@ -159,30 +167,153 @@ where
             format!("{dir}/lib.rs"),
             format!("{dir}/main.rs"),
         ] {
-            let declared = self
-                .modules(&owner)
-                .and_then(|modules| modules.declared.get(name).copied());
+            let declared = match self.file(&owner) {
+                Some(file) => file.declaration(name),
+                None => Declaration::Known(None),
+            };
             match declared {
-                Some(Declared::UnderCfgTest) => return true,
-                Some(Declared::Plainly) if self.declared_under_cfg_test(&owner, depth + 1) => {
-                    return true;
+                Declaration::Known(Some(Declared::UnderCfgTest)) => return true,
+                Declaration::Known(Some(Declared::Plainly)) => {
+                    if self.declared_under_cfg_test(&owner, depth + 1) {
+                        return true;
+                    }
                 }
-                _ => {}
+                Declaration::Known(None) => {}
+                // Plainly or not at all: either way it counts only when the
+                // owner is test code itself, so that is asked first, and the
+                // owner parsed only then.
+                Declaration::PlainlyAtMost => {
+                    if self.declared_under_cfg_test(&owner, depth + 1)
+                        && self
+                            .file(&owner)
+                            .is_some_and(|file| file.parsed_declaration(name).is_some())
+                    {
+                        return true;
+                    }
+                }
             }
         }
         false
     }
 
-    /// The modules of `path`, read and parsed on first use; `None` when the
-    /// reader does not hand the file back, or it is too large or does not
-    /// parse.
-    fn modules(&mut self, path: &str) -> Option<&RustModules> {
+    /// `path`, read on first use; `None` when the reader does not hand the
+    /// file back or it is above [`MAX_PARSE_BYTES`].
+    fn file(&mut self, path: &str) -> Option<&mut RustFile<S>> {
         if !self.files.contains_key(path) {
-            let found = (self.read)(path).and_then(|source| RustModules::of(source.as_ref()));
+            let found = (self.read)(path).and_then(RustFile::new);
             self.files.insert(path.to_string(), found);
         }
-        self.files.get(path).and_then(Option::as_ref)
+        self.files.get_mut(path).and_then(Option::as_mut)
     }
+}
+
+/// One Rust file a reading has read: its source, where a test `cfg` may
+/// first start in it, and its modules once an answer needed the parse.
+struct RustFile<S> {
+    source: S,
+    /// [`first_test_cfg`]; `None` when no attribute can be a test `cfg`.
+    test_cfg: Option<TestCfgStart>,
+    /// Parsed on first need; the inner `None` when the source does not
+    /// parse.
+    modules: Option<Option<RustModules>>,
+}
+
+/// Where the first attribute that may be a test `cfg` starts: the byte
+/// offset of its `#`, and its 1-based line as tree-sitter counts lines (one
+/// per `\n`).
+#[derive(Debug, Clone, Copy)]
+struct TestCfgStart {
+    offset: usize,
+    line: i64,
+}
+
+/// What a file says of a top-level `mod name;`, from its text when that
+/// settles it.
+#[derive(Debug, Clone, Copy)]
+enum Declaration {
+    Known(Option<Declared>),
+    /// No test `cfg` can come before the name, so no declaration of it is
+    /// under one; a parse tells whether there is a plain one.
+    PlainlyAtMost,
+}
+
+impl<S: AsRef<str>> RustFile<S> {
+    /// `None` above [`MAX_PARSE_BYTES`], a file judged by its path alone.
+    fn new(source: S) -> Option<Self> {
+        if source.as_ref().len() > MAX_PARSE_BYTES {
+            return None;
+        }
+        let test_cfg = first_test_cfg(source.as_ref());
+        Some(Self {
+            source,
+            test_cfg,
+            modules: None,
+        })
+    }
+
+    /// `line` (1-based) is inside a module declared under a test `cfg`. Such
+    /// a line is below the module's `mod` line, and that line is not above
+    /// its `cfg`, so a line up to the first test `cfg` needs no parse.
+    fn encloses(&mut self, line: i64) -> bool {
+        self.test_cfg.is_some_and(|cfg| line > cfg.line)
+            && self.modules().is_some_and(|modules| modules.encloses(line))
+    }
+
+    /// How the file declares `name` at its top level. The declaration
+    /// spells the name (`mod name;`, `mod r#name;`) after `mod`, and after
+    /// its `cfg` when it has one.
+    fn declaration(&mut self, name: &str) -> Declaration {
+        if self.modules.is_some() {
+            return Declaration::Known(self.parsed_declaration(name));
+        }
+        let text = self.source.as_ref();
+        if !text.contains("mod") || !text.contains(name) {
+            return Declaration::Known(None);
+        }
+        match self.test_cfg {
+            Some(cfg) if text[cfg.offset..].contains(name) => {
+                Declaration::Known(self.parsed_declaration(name))
+            }
+            _ => Declaration::PlainlyAtMost,
+        }
+    }
+
+    /// How the parse says the file declares `name` at its top level.
+    fn parsed_declaration(&mut self, name: &str) -> Option<Declared> {
+        self.modules()
+            .and_then(|modules| modules.declared.get(name).copied())
+    }
+
+    /// The modules, parsed on first use.
+    fn modules(&mut self) -> Option<&RustModules> {
+        let source = &self.source;
+        self.modules
+            .get_or_insert_with(|| RustModules::of(source.as_ref()))
+            .as_ref()
+    }
+}
+
+/// Where the first attribute of `source` that may be a test `cfg` starts.
+/// [`CFG_TEST`] reads an attribute's text with its whitespace removed, so it
+/// matches only text that then begins `#[cfg(test)` or `#[cfg(all(`; a `#`
+/// whose following text, its whitespace removed the same way, begins
+/// `[cfg(test)` or `[cfg(all(` is where one may start. `None` when no `#`
+/// is.
+fn first_test_cfg(source: &str) -> Option<TestCfgStart> {
+    let offset = source.match_indices('#').map(|(at, _)| at).find(|&at| {
+        ["[cfg(test)", "[cfg(all("].iter().any(|prefix| {
+            let mut rest = source[at + 1..].chars().filter(|c| !c.is_whitespace());
+            prefix.chars().all(|want| rest.next() == Some(want))
+        })
+    })?;
+    let newlines = source.as_bytes()[..offset]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    Some(TestCfgStart {
+        offset,
+        line: newlines as i64 + 1,
+    })
 }
 
 /// `^[A-Za-z_][A-Za-z0-9_]*$`: a name a `mod` declaration can carry.
@@ -765,6 +896,71 @@ mod tests {
         assert!(tests.is_test_code(&scoped));
         drop(tests);
         assert_eq!(reads.into_inner(), 0);
+    }
+
+    // Which judgments parse (whether a file's modules were parsed).
+
+    fn parsed<R, S>(tests: &TestCode<R, S>, path: &str) -> bool {
+        tests.files[path]
+            .as_ref()
+            .is_some_and(|file| file.modules.is_some())
+    }
+
+    #[test]
+    fn a_line_up_to_the_first_test_cfg_is_judged_without_a_parse() {
+        let source = "pub fn a() {}\n#[cfg(test)]\nmod tests {\n    fn b() {}\n}\n";
+        let mut file = RustFile::new(source).expect("small source");
+        assert!(!file.encloses(1));
+        assert!(!file.encloses(2));
+        assert!(
+            file.modules.is_none(),
+            "parsed for a line above its test cfg"
+        );
+        assert!(file.encloses(4));
+        assert!(file.modules.is_some());
+        let mut plain =
+            RustFile::new("#[cfg(unix)]\nmod m {\n    fn b() {}\n}\n").expect("small source");
+        assert!(!plain.encloses(3));
+        assert!(plain.modules.is_none(), "parsed a file with no test cfg");
+    }
+
+    #[test]
+    fn a_parent_is_parsed_only_when_a_test_cfg_could_cover_the_declaration() {
+        // The name only before the test cfg, under a crate root: no parse.
+        let files = [
+            ("src/lib.rs", "pub mod store;\n#[cfg(test)]\nmod tests;\n"),
+            ("src/store.rs", "pub fn a() {}\n"),
+        ];
+        let mut tests = TestCode::new(reader(&files));
+        assert!(!tests.is_test_code(&rust_node("src/store.rs", 1)));
+        assert!(!parsed(&tests, "src/lib.rs"));
+        // The name after a test cfg: parsed.
+        let files = [
+            ("src/lib.rs", "#[cfg(test)]\nmod tests;\npub mod store;\n"),
+            ("src/store.rs", "pub fn a() {}\n"),
+        ];
+        let mut tests = TestCode::new(reader(&files));
+        assert!(!tests.is_test_code(&rust_node("src/store.rs", 1)));
+        assert!(parsed(&tests, "src/lib.rs"));
+        // A plain declaration in a file with no cfg is parsed only when that
+        // file is test code itself.
+        for (store, test) in [
+            ("#[cfg(test)]\nmod checks;\n", true),
+            ("mod checks;\n", false),
+        ] {
+            let files = [
+                ("src/store.rs", store),
+                ("src/store/checks.rs", "mod helper;\n"),
+                ("src/store/checks/helper.rs", "fn h() {}\n"),
+            ];
+            let mut tests = TestCode::new(reader(&files));
+            assert_eq!(
+                tests.is_test_code(&rust_node("src/store/checks/helper.rs", 1)),
+                test,
+                "{store:?}"
+            );
+            assert_eq!(parsed(&tests, "src/store/checks.rs"), test, "{store:?}");
+        }
     }
 
     /// This module is production code, so the engine's test predicates must

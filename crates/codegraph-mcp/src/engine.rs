@@ -279,9 +279,10 @@ impl CodeGraphEngine {
         }
     }
 
-    /// Which symbols are test code, over [`Self::fresh_source`]: each file is
-    /// read and parsed once while the reading is kept.
-    fn test_code_reading(&self) -> TestCode<impl FnMut(&str) -> Option<Arc<str>> + '_> {
+    /// Which symbols are test code, over [`Self::fresh_source`]: while the
+    /// reading is kept, each file is read at most once, and parsed at most
+    /// once and only when the parse could change an answer.
+    fn test_code_reading(&self) -> TestCode<impl FnMut(&str) -> Option<Arc<str>> + '_, Arc<str>> {
         TestCode::new(|file_path: &str| self.fresh_source(file_path))
     }
 
