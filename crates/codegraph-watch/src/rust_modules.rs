@@ -11,7 +11,8 @@
 //! modules, its module-level items, whether its braces close and its `use`s
 //! read). A sync
 //! compares a changed file's row before and after the change and touches
-//! the names whose reach moved, never a whole language:
+//! the names whose reach moved, never a whole language but for a
+//! `#[path]` set that moved:
 //!
 //! - a module-level `use` that came or went: the name it binds and the item
 //!   its path ends in; for a glob, and for a `use` that binds a module
@@ -24,8 +25,11 @@
 //!   private `use`s bind); for a glob of a module around the one it is
 //!   written in, through which a path's head below it finds that module's
 //!   modules, the files below the module it is written in re-resolve whole;
-//! - a `#[path]` attribute that came or went on a `mod` declaration: the
-//!   items of the files the module's name gives;
+//! - a `#[path]` attribute or a `cfg_attr` path that came or went (on a
+//!   `mod` line, or with a `mod` line or a file that holds one): a walk
+//!   through such a module can't be followed, so what any Rust name reaches
+//!   through it may move; every Rust file re-resolves whole, as for a
+//!   manifest edit;
 //! - an inline module that came or went, or braces that stopped closing or a
 //!   `use` that stopped reading:
 //!   the file's own items, and those of the file the module shadows; for
@@ -708,18 +712,18 @@ fn seeds(
             }
         }
     }
-    // A `#[path]` that came or went, which leaves a module's items to name
-    // matching or reads its file again: the items of the files the module's
-    // name gives. (A plain `mod name;` is recorded for the `#[path]`
-    // placement rules, but no rule here reads it.)
-    let moved_mods: BTreeSet<&String> =
-        old.path_mods.symmetric_difference(&new.path_mods).collect();
+    // An inline module that came or went shadows, or no longer shadows, the
+    // file of its name: the items of that file. (A `#[path]` that came or
+    // went re-resolves every Rust file before this runs; a plain `mod
+    // name;` is recorded for the `#[path]` placement rules, but no rule here
+    // reads it.)
     let blocks_moved: BTreeSet<&String> = old.blocks.symmetric_difference(&new.blocks).collect();
-    let shadowed = blocks_moved
+    let shadowed: BTreeSet<String> = blocks_moved
         .iter()
         .filter_map(|block| block.split('/').next())
-        .map(str::to_string);
-    for name in moved_mods.into_iter().cloned().chain(shadowed) {
+        .map(str::to_string)
+        .collect();
+    for name in shadowed {
         for file in [
             format!("{}.rs", join(&dir, &name)),
             join(&join(&dir, &name), "mod.rs"),
@@ -830,9 +834,28 @@ pub(crate) fn rust_module_refresh(
     if changes.changes.is_empty() && came_or_went.is_empty() {
         return Ok(refresh);
     }
+    let empty = empty_row();
+    // A `#[path]` set that moved (an attribute or a `cfg_attr` path, or a
+    // `mod` line or a file that holds one, came or went): a walk through
+    // such a module can't be followed, so what any Rust name reaches
+    // through it may move. Every Rust file re-resolves whole, as for a
+    // manifest edit.
+    if changes.changes.values().any(|change| {
+        change.old_row.as_ref().unwrap_or(&empty).path_mods
+            != change.new_row.as_ref().unwrap_or(&empty).path_mods
+    }) {
+        for (path, change) in &changes.changes {
+            refresh.rows.insert(path.clone(), change.new_row.clone());
+        }
+        for file in store.all_files()? {
+            if file.language == Language::Rust && unchanged(&file.path) {
+                refresh.files.insert(file.path);
+            }
+        }
+        return Ok(refresh);
+    }
     // The other rows are read only when a change takes them to tell what it
     // moves, or a moved name may have a rename waiting on it.
-    let empty = empty_row();
     let walks = !came_or_went.is_empty()
         || changes.changes.values().any(|change| {
             walks_other_rows(
