@@ -46672,6 +46672,92 @@ mod explore_ranking {
             assert_eq!(context_entry_names(i18n.root(), task), ["t"], "{task}");
         }
     }
+
+    /// The numbers of a compact JSON paste of `points` points:
+    /// `[{"x":10.0,"y":10.0},…]`.
+    fn point_numbers(points: usize) -> Vec<(usize, usize, usize, usize)> {
+        (0..points)
+            .map(|i| (10 + i * 37 % 170, i % 10, 10 + i * 53 % 80, (i * 7) % 10))
+            .collect()
+    }
+
+    /// The files the prompt hook rendered source for, answering `prompt`.
+    fn prompt_hook_sourced(root: &std::path::Path, prompt: &str) -> Vec<String> {
+        let output = codegraph(root, ["prompt-hook", "--path", ".", prompt]);
+        sourced(&String::from_utf8(output.stdout).expect("prompt-hook prints UTF-8"))
+    }
+
+    /// The numbers of a pasted list of points are no terms explore searches:
+    /// a question and the paste after it find what the question names, not
+    /// the functions whose docs hold the same numbers.
+    #[test]
+    fn a_pasted_list_of_points_is_searched_by_the_question_before_it() {
+        let docs = point_numbers(31)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (a, b, c, d))| {
+                format!(
+                    "/** Snaps to {a}.{b} and {c}.{d}. */\nexport function snap{i}(v: number): number {{ return v; }}\n"
+                )
+            })
+            .collect::<String>();
+        let project = Project::new()
+            .file(
+                "src/types.ts",
+                "export interface Point { x: number; y: number }\nexport function readPoints(text: string): Point[] { return JSON.parse(text) as Point[]; }\n",
+            )
+            .file("src/geometry.ts", &docs)
+            .index();
+        for points in [31, 63] {
+            let paste = point_numbers(points)
+                .into_iter()
+                .map(|(a, b, c, d)| format!("{{\"x\":{a}.{b},\"y\":{c}.{d}}}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let question = format!("where is the Point type declared [{paste}]");
+            assert_eq!(
+                sourced(&explore(project.root(), &question)),
+                ["src/types.ts"],
+                "{points} points"
+            );
+            assert_eq!(
+                prompt_hook_sourced(project.root(), &question),
+                ["src/types.ts"],
+                "{points} points"
+            );
+            assert_eq!(
+                context_entry_names(project.root(), &question),
+                ["Point", "readPoints"],
+                "{points} points"
+            );
+        }
+    }
+
+    /// The `ve` of `should've` is no term explore searches: the question
+    /// finds `Debug.assert`, not the functions whose names start with `ve`.
+    #[test]
+    fn a_contraction_end_is_no_prefix_explore_searches() {
+        let mut project = Project::new().file(
+            "src/debug.ts",
+            "export namespace Debug {\n  /** Throws when the expression should have been true but is not. */\n  export function assert(expression: unknown, message?: string): asserts expression {\n    if (!expression) fail(message);\n  }\n  export function assertEqual<T>(a: T, b: T): void { assert(a === b); }\n  export function assertIsDefined<T>(value: T): void { assert(value !== undefined); }\n  export function fail(message?: string): never { throw new Error(message); }\n}\n",
+        );
+        for name in ["vector", "velocity", "vendor", "version"] {
+            project = project.file(
+                &format!("src/{name}.ts"),
+                &format!("export function {name}(): number {{ return 0; }}\n"),
+            );
+        }
+        let project = project.index();
+        let question = "Debug.assert \"should've been\" checked";
+        assert_eq!(
+            sourced(&explore(project.root(), question)),
+            ["src/debug.ts"]
+        );
+        assert_eq!(
+            prompt_hook_sourced(project.root(), question),
+            ["src/debug.ts"]
+        );
+    }
 }
 
 mod explore_spine {

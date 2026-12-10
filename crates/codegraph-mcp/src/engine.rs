@@ -8587,6 +8587,17 @@ mod tests {
         codegraph_store::queries::fts_terms(query).collect()
     }
 
+    /// Whether a full-text term holds one letter or digit and no more.
+    fn one_letter_or_digit(term: &str) -> bool {
+        term.chars().filter(|c| c.is_alphanumeric()).count() == 1
+    }
+
+    /// Whether a full-text term holds digits and no letter.
+    fn digits_alone(term: &str) -> bool {
+        let alphanumerics: Vec<char> = term.chars().filter(|c| c.is_alphanumeric()).collect();
+        !alphanumerics.is_empty() && alphanumerics.iter().all(|c| c.is_numeric())
+    }
+
     /// A compact JSON response of about `chars` characters and no whitespace.
     fn json_paste(chars: usize) -> String {
         let mut records = Vec::new();
@@ -8620,13 +8631,15 @@ mod tests {
         let terms = fts_term_list(&bounded);
         assert!(terms.len() <= MAX_QUERY_TERMS, "{} terms", terms.len());
         // It is searched by its first terms, as one word, without the terms
-        // of one letter or digit (the `1,` of `"retry":1,`); every other
-        // term is kept whole (`00.000Z`, `rec-0000`, `usr_0`).
+        // of one letter or digit (the `1,` of `"retry":1,`) or of digits
+        // alone (the `31,` of `"priceCents":31,`, the `00` of `10:00:00`);
+        // every other term is kept whole (`00.000Z`, `rec-0000`, `usr_0`).
         let first: Vec<&str> = fts_term_list(&paste)
             .into_iter()
-            .filter(|term| term.chars().filter(|c| c.is_alphanumeric()).count() != 1)
+            .filter(|term| !one_letter_or_digit(term) && !digits_alone(term))
             .take(MAX_QUERY_TERMS)
             .collect();
+        assert!(first.contains(&"00.000Z") && first.contains(&"rec-0000"));
         assert_eq!(terms, first);
         assert!(!bounded.contains(char::is_whitespace), "{bounded}");
         // A qualified name of 300 parts is one word and 300 terms.
@@ -8895,8 +8908,11 @@ mod tests {
         // and `NEAR`. The query is parsed once, as typed, so the quotes pair
         // as typed and the filters after a quoted word still filter, though
         // the word loses its pieces.
-        assert_read_as_typed("{\"and\":[1,2]} path:src/ settings table");
         for (query, read) in [
+            (
+                "{\"and\":[1,2]} path:src/ settings table",
+                "{\"and\": path:src/ settings table",
+            ),
             (
                 "{\"or\":1} lang:c settings table",
                 "{\"or\": lang:c settings table",
@@ -8962,8 +8978,6 @@ mod tests {
         // again, so a `"` is no reason to keep a piece: the `t` of a quoted
         // `can't`, the `x` and `1}` of `{"x":1}` and the keys of a compact
         // JSON paste within the bounds each cost a prefix read.
-        let one_letter_or_digit =
-            |term: &str| term.chars().filter(|c| c.is_alphanumeric()).count() == 1;
         for (query, read, terms) in [
             (
                 "why does the checker report \"can't find name\" for createSourceFile",
@@ -8991,28 +9005,15 @@ mod tests {
             assert_eq!(words, read, "{query}");
             assert_eq!(fts_term_list(&parsed.text), terms, "{query}");
         }
-        // 31 points are 125 terms, within the bounds; the 62 keys go, every
-        // number stays whole.
+        // 31 points are 125 terms, within the bounds: after a word, the 62
+        // keys go, and so do the 62 numbers.
         let paste = points_paste(31);
-        let typed = fts_term_list(&paste);
-        assert_eq!(typed.len(), 125);
-        let (words, parsed) = explore_reads(&paste);
-        let kept: Vec<&str> = typed
-            .iter()
-            .copied()
-            .filter(|term| !one_letter_or_digit(term))
-            .collect();
-        assert_eq!(kept.len(), 125 - 62);
-        assert_eq!(fts_term_list(&parsed.text), kept);
-        assert_eq!(fts_term_list(&words), kept);
+        assert_eq!(fts_term_list(&paste).len(), 125);
         let prompt = format!("why {paste}");
         assert!(fts_term_list(&prompt).len() <= MAX_QUERY_TERMS);
-        let (_, parsed) = explore_reads(&prompt);
-        let terms = fts_term_list(&parsed.text)
-            .into_iter()
-            .filter(|term| one_letter_or_digit(term))
-            .collect::<Vec<_>>();
-        assert!(terms.is_empty(), "{terms:?}");
+        let (words, parsed) = explore_reads(&prompt);
+        assert_eq!(fts_term_list(&parsed.text), ["why", "[{"]);
+        assert_eq!(fts_term_list(&words), ["why", "[{"]);
     }
 
     #[test]
@@ -9091,6 +9092,116 @@ mod tests {
                 .languages
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_number_a_syntax_character_cut_off_is_no_term() {
+        // The search reads `"10.0,"*` as the phrase `10 0*`, so a number cut
+        // off a longer word costs a prefix read as a letter does, and a
+        // pasted list of points is little else. Explore searches the
+        // question around it.
+        for points in [31, 63] {
+            let paste = points_paste(points);
+            assert!(fts_term_list(&paste).iter().any(|term| digits_alone(term)));
+            let question = format!("where is the Point type declared {paste}");
+            let (words, parsed) = explore_reads(&question);
+            let terms = ["where", "is", "the", "Point", "type", "declared", "[{"];
+            assert_eq!(fts_term_list(&parsed.text), terms, "{points} points");
+            assert_eq!(fts_term_list(&words), terms, "{points} points");
+            let numbers: Vec<&str> = fts_term_list(&parsed.text)
+                .into_iter()
+                .filter(|term| digits_alone(term))
+                .collect();
+            assert!(numbers.is_empty(), "{points} points: {numbers:?}");
+        }
+        // Only the number goes, whatever stands around it: a term with a
+        // letter in it stays whole (`x86_64`, `parser.ts`).
+        for (query, read) in [
+            ("why {\"retry\":3} fails", "why {\"retry\": fails"),
+            (
+                "{\"count\":10,\"ok\":true} createSourceFile",
+                "{\"count\":\"ok\":true} createSourceFile",
+            ),
+            ("parser.ts:123:45 throws", "parser.ts:: throws"),
+            ("retry(42) x86_64:1.5", "retry() x86_64:"),
+        ] {
+            assert_eq!(bounded_search_query(query), read, "{query}");
+        }
+        // A paste that is nothing but such terms is searched as typed, as
+        // any query of pieces alone is: within the bounds whole, past them
+        // by its first 128 terms.
+        assert_read_as_typed(&points_paste(31));
+        let paste = points_paste(63);
+        let bounded = bounded_search_query(&paste);
+        assert_eq!(
+            fts_term_list(&bounded),
+            fts_term_list(&paste)[..MAX_QUERY_TERMS]
+        );
+    }
+
+    #[test]
+    fn a_number_word_and_a_term_holding_a_letter_stay_whole() {
+        // A number that is a word of its own is one term, searched as typed;
+        // a term holding a letter keeps its digits and its parts.
+        for query in [
+            "answer 42 please",
+            "port 8080 and 10.0, 20.5",
+            "(42) \"10.0\" 2.5",
+            "x86_64",
+            "build x86_64 v1.2.3 for arm64",
+            "Point.x",
+            "i18n.t",
+            "where is i18n.t defined",
+            "2026-11-01T10 rec-0000 usr_0",
+        ] {
+            assert_read_as_typed(query);
+        }
+    }
+
+    #[test]
+    fn a_contraction_end_after_an_apostrophe_is_no_term() {
+        // The `ve` of `should've` is a prefix read of every word starting
+        // with `ve`; it names nothing the question asks about.
+        let (words, parsed) = explore_reads("Debug.assert \"should've been\" checked");
+        assert_eq!(words, "Debug.assert \"should' been\" checked");
+        assert_eq!(
+            fts_term_list(&parsed.text),
+            ["Debug.assert", "should", "been", "checked"]
+        );
+        assert!(!fts_term_list(&parsed.text).contains(&"ve"));
+        for (query, read) in [
+            (
+                "we'll see why you're here and they've left",
+                "we' see why you' here and they' left",
+            ),
+            ("WE'LL see THEY'VE and You'Re", "WE' see THEY' and You'"),
+            ("I've, you'll. it's done", "' you' it' done"),
+            ("I'd say I'm sure it isn't", "' say ' sure it isn'"),
+        ] {
+            assert_eq!(bounded_search_query(query), read, "{query}");
+        }
+        // Only an end of a contraction right after a `'` goes: other words
+        // after one, the same letters after another character, and a word
+        // that is one term stay.
+        let two_or_more_letters = |query: &str| -> Vec<String> {
+            fts_term_list(query)
+                .into_iter()
+                .filter(|term| term.chars().filter(|c| c.is_alphanumeric()).count() > 1)
+                .map(str::to_string)
+                .collect()
+        };
+        for query in [
+            "ma'am o'er y'all",
+            "{\"ve\":\"ll\"} re:ll",
+            "the 've' and 'll' suffixes",
+        ] {
+            let bounded = bounded_search_query(query);
+            assert_eq!(
+                two_or_more_letters(&bounded),
+                two_or_more_letters(query),
+                "{query}: {bounded}"
+            );
+        }
     }
 
     /// Thirty log lines whose quoted messages hold a `path:` word, after a
