@@ -2858,6 +2858,8 @@ matrix! {
     rust_test_use_of_the_library_converges_as_a_test_named_like_the_package_goes_2015,
     rust_bin_use_of_the_library_converges_as_a_bin_named_like_the_package_comes,
     rust_test_use_of_the_library_converges_as_a_test_named_like_the_package_comes,
+    rust_bin_module_path_converges_as_its_mod_line_goes,
+    rust_bin_module_path_converges_as_its_mod_line_comes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]

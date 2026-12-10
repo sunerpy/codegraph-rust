@@ -2864,3 +2864,74 @@ pub fn rust_test_use_of_the_library_converges_as_a_test_named_like_the_package_c
         "function compress @src/enc.rs",
     )
 }
+
+// A `mod` line of a binary's root comes or goes: the file it names becomes
+// a module of the binary, or stops being one, though the file stays. A
+// path through the binary's root in that file (`crate::helper::stop`) and
+// in the file below it (`crate::helper::inner::deep`) walks the module, or
+// finds none.
+
+const RUST_BIN_WITH_HELPER: &str = "mod helper;\n\nfn main() {\n    helper::run();\n}\n";
+const RUST_BIN_WITHOUT_HELPER: &str = "fn main() {}\n";
+
+fn rust_bin_with_a_helper_file(main: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub fn lib_only() {}\n")
+        .file("src/bin/tool/main.rs", main)
+        .file(
+            "src/bin/tool/helper.rs",
+            "pub mod inner;\n\npub fn run() {\n    crate::helper::stop();\n}\n\npub fn stop() {}\n",
+        )
+        .file(
+            "src/bin/tool/helper/inner.rs",
+            "pub fn deep() {}\n\npub fn call() {\n    crate::helper::inner::deep();\n}\n",
+        )
+}
+
+/// The binary loses `mod helper;`.
+pub fn rust_bin_module_path_converges_as_its_mod_line_goes() -> Case {
+    rust_bin_with_a_helper_file(RUST_BIN_WITH_HELPER)
+        .write("src/bin/tool/main.rs", RUST_BIN_WITHOUT_HELPER)
+        .edge_before(
+            "function run @src/bin/tool/helper.rs",
+            "calls",
+            "function stop @src/bin/tool/helper.rs",
+        )
+        .edge_before(
+            "function call @src/bin/tool/helper/inner.rs",
+            "calls",
+            "function deep @src/bin/tool/helper/inner.rs",
+        )
+        .no_edge_after(
+            "function run @src/bin/tool/helper.rs",
+            "calls",
+            "function stop @src/bin/tool/helper.rs",
+        )
+        .no_edge_after(
+            "function call @src/bin/tool/helper/inner.rs",
+            "calls",
+            "function deep @src/bin/tool/helper/inner.rs",
+        )
+}
+
+/// And gains it.
+pub fn rust_bin_module_path_converges_as_its_mod_line_comes() -> Case {
+    rust_bin_with_a_helper_file(RUST_BIN_WITHOUT_HELPER)
+        .write("src/bin/tool/main.rs", RUST_BIN_WITH_HELPER)
+        .no_edge_before(
+            "function run @src/bin/tool/helper.rs",
+            "calls",
+            "function stop @src/bin/tool/helper.rs",
+        )
+        .edge_after(
+            "function run @src/bin/tool/helper.rs",
+            "calls",
+            "function stop @src/bin/tool/helper.rs",
+        )
+        .edge_after(
+            "function call @src/bin/tool/helper/inner.rs",
+            "calls",
+            "function deep @src/bin/tool/helper/inner.rs",
+        )
+}
