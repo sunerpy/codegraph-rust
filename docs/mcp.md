@@ -543,10 +543,15 @@ around it), and the end of a contraction right after a `'` (`s`, `t`, `d`,
 `a.b.c` and `x86_64` keep their parts, and a word that is one term, such as
 `a`, `(x)`, `42` or `10.0,`, is searched as typed. A query that holds nothing
 but such terms (`f(x)`, or a pasted list of points alone) is searched as typed
-too, so it can still give the search up to 128 such prefixes. A query within
-both bounds is searched as typed but for those terms, a word holding a `"`
-included; past a bound the text is the words kept, each without them. The
-query is parsed once, as typed: the filter words of the
+too, so it can still give the search up to 128 such prefixes. Beside a word
+that keeps something to search, a word of nothing but such terms and the
+characters around them (`12:5`, `127.0.0.1:8080`, `x:1`, `I'd`, `f(1)`) goes
+whole rather than leave its `:`, `'` or `()` behind as a word of its own, so
+`createSourceFile 12:5` is searched and ranked as `createSourceFile` and finds
+its definitions first; a word that loses no term stays as typed (`->`). A
+query within both bounds is searched as typed but for those terms, a word
+holding a `"` included; past a bound the text is the words kept, each without
+them. The query is parsed once, as typed: the filter words of the
 [search query syntax](cli.md#search-query-syntax), `kind:`, `lang:`,
 `language:`, `path:` and `name:`, hold none of the 128 or 64 terms and are
 never cut, and no word of the text is read as a filter, past the bounds either

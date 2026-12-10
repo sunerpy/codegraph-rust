@@ -216,29 +216,44 @@ confined to `codegraph_explore` and `codegraph_status`.
     characters (`extractSearchTerms` drops them). Every other term is searched
     whole (`Point.x`, `i18n.t`, `x86_64`), a word that is one term (`a`,
     `(x)`, `42`, `10.0,`) keeps it, a word holding a `"` loses such terms as
-    any other does, and a query that holds nothing but such terms (a pasted
-    list of points alone) is searched as typed, so it can still give the
-    search up to 128 such prefixes. Search and `codegraph_search` keep them,
-    as colby's `searchNodes` does, and pay for them now that `'` and `:`
-    separate words (#3069). On typescript-large at 7964e22f (fast-release
-    builds of 55b18e4f, before the port, and 1068027a; 5 interleaved runs
-    each, p50 [min-max], a shared 32-core Linux host, 2026-12-10) these
-    searches took, before and after:
-    `search "what's the parser's entry point and why doesn't it call createSourceFile?"`
-    0.89 s [0.89-0.98] and 1.20 s [1.20-1.24] (1.35x);
-    `search "we'll see why you're calling createSourceFile"` 0.65 s
-    [0.64-0.66] and 0.74 s [0.73-0.75] (1.14x);
-    `search "createSourceFile lang:x"` 0.53 s [0.52-0.56] and 0.60 s
-    [0.58-0.61] (1.13x) and `search "createSourceFile lang:ts"` 0.54 s
-    [0.53-0.57] and 0.61 s [0.59-0.69] (1.13x), whose `lang:` values name no
-    language and are searched as words. The same question without apostrophes
-    and `createSourceFile lang:typescript` took the same time before and after
-    (1.01x, 0.99x). The query is parsed once, as typed: the `kind:`, `lang:`,
-    `path:` and `name:` filter words are outside this rule and the 128 and 64
-    bounds, and no word of the bounded text is read as a filter. A `kind:`
-    filter does not narrow explore's or `codegraph context`'s entry points,
-    which keep their high-value kinds and gain the kind it names; search
-    narrows by it.
+    any other does, and a query that holds nothing but such terms (`f(x)`,
+    `{"a":"1"}`, a pasted list of points alone) is searched as typed, so it
+    can still give the search up to 128 such prefixes. Beside a word that
+    keeps something to search, a word of nothing but such terms and the
+    characters around them (`12:5`, `127.0.0.1:8080`, `x:1`, `I'd`, `f(1)`)
+    goes whole, so `createSourceFile 12:5` is searched and ranked as
+    `createSourceFile`, not as `createSourceFile` and a word `:`. Search and
+    `codegraph_search` keep every term, as colby's `searchNodes` does, and pay
+    for them now that `(`, `)`, `'`, `"` and `:` separate words (#3069). The
+    full-text index also holds each node's `{kind}:{hex}` id, so a
+    one-character prefix matches ids too: on typescript-large `"f"*` matches
+    the ids of 114,134 of its 358,640 nodes (every `function:` id) and `"1"*`
+    20,274. Measured on typescript-large at 7964e22f, fast-release builds of
+    55b18e4f (before the port) and fdaf3e82's code (the search path is
+    unchanged since), 5 interleaved runs each, p50 [min-max], a shared 32-core
+    Linux host, 2026-12-10 (load 3-6): searches holding contractions took
+    1.34-1.48x as long, the slowest
+    `search "WHY DOESN'T createProgram WORK? IT'S BROKEN"` 0.66 s [0.65-0.68]
+    and 0.97 s [0.93-1.01]; searches holding a term of one letter or digit
+    that `(`, `)`, `:` or `"` cut off took 1.17-1.63x as long, the slowest
+    `search "f(0) f(1) f(2) createSourceFile"` 0.79 s [0.79-0.80] and 1.29 s
+    [1.27-1.36], then `search "createSourceFile lang:c++"` 1.62x, whose
+    `lang:` value names no language and is searched as words. The same
+    question without apostrophes and `search createSourceFile` took the same
+    time (0.98x, 1.00x). The extra prefixes also move results:
+    `search "I've seen getTypeOfSymbol fail when it's called twice"` no longer
+    lists src/compiler/types.ts's `getTypeOfSymbol` among its first 10 (third
+    before). Explore and `codegraph context` pay the same way for a query of
+    such terms alone, which they search as typed (`explore "f(x)"` 0.54 s
+    [0.53-0.57] and 0.85 s [0.83-0.87], 1.58x; `explore '{"a":"1"}'` 1.53x),
+    and for a `kind:` value that names no kind, which is text searched as two
+    words (`explore "createSourceFile kind:func"` 0.87 s [0.86-0.91] and
+    0.99 s [0.97-1.00], 1.13x; `context` the same query 1.13x). The query is
+    parsed once, as typed: the `kind:`, `lang:`, `path:` and `name:` filter
+    words are outside this rule and the 128 and 64 bounds, and no word of the
+    bounded text is read as a filter. A `kind:` filter does not narrow
+    explore's or `codegraph context`'s entry points, which keep their
+    high-value kinds and gain the kind it names; search narrows by it.
   - colby's CG-12 score-proportional allocation is not ported: a file's budget
     is the per-file ceiling (`1.5 × maxCharsPerFile`), the skeleton view's
     allowance is that ceiling, and a spine file the ceiling clipped renders
