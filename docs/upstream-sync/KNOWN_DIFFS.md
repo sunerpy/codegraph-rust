@@ -204,18 +204,22 @@ confined to `codegraph_explore` and `codegraph_status`.
     ones as one word), where colby's are the parts, compounds and stems
     `extractSearchTerms` gives, and the words either list keeps are searched
     together, once each, in the order they come.
-  - Explore's search cuts a term back from a last run of one letter or digit
-    (the `s` of `what's`, the `t` of `doesn't`, the `1` of `"retry":1,`, the
-    `0` of `10.0,`), which the index would read as a prefix matching nearly
-    every symbol; colby's explore never searches such runs
-    (`extractSearchTerms` drops words under three characters). `_` and `$`
-    join an identifier's parts, so `x13_1` keeps its `1`; a word of one part
-    (`a`, `(x)`) keeps it, and a query that holds nothing but such parts
-    is searched as typed, so it can still give the search up to 128
-    one-character prefixes. Search and `codegraph_search` keep them, as
-    colby's `searchNodes` does. The `kind:`, `lang:`, `path:` and `name:`
-    filter words are outside this rule and the 128 and 64 bounds: explore
-    keeps them as typed.
+  - Explore's search leaves out a full-text term of one letter or digit that
+    a syntax character cut off a longer word (the `s` of `what's`, the `t`
+    of `doesn't`, the `1,` of `retry:1,`): the index reads every term as a
+    prefix, and such a term costs a read of every indexed word that starts
+    with it. colby's explore never searches such terms (`extractSearchTerms`
+    drops words under three characters). Every other term is searched whole
+    (`Point.x`, `i18n.t`, `10.0,`), a word that is one term (`a`, `(x)`)
+    keeps it, within the bounds a word holding a `"` keeps all its terms, and
+    a query that holds nothing but such terms is searched as typed, so it can
+    still give the search up to 128 prefixes of one letter or digit. Search
+    and `codegraph_search` keep them, as colby's `searchNodes` does. The
+    query is parsed once, as typed: the `kind:`, `lang:`, `path:` and `name:`
+    filter words are outside this rule and the 128 and 64 bounds, and no word
+    of the bounded text is read as a filter. A `kind:` filter does not narrow
+    explore's or `codegraph context`'s entry points, which keep their
+    high-value kinds and gain the kind it names; search narrows by it.
   - colby's CG-12 score-proportional allocation is not ported: a file's budget
     is the per-file ceiling (`1.5 × maxCharsPerFile`), the skeleton view's
     allowance is that ceiling, and a spine file the ceiling clipped renders
