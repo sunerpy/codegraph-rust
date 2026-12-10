@@ -151,6 +151,11 @@ pub(crate) struct RustLayout {
     /// Modules declared with a `#[path = "…"]` of their own, whose file
     /// cannot be told from their name.
     pub(crate) path_mods: BTreeSet<String>,
+    /// Every module the file declares, inline or not, by the open brace of
+    /// the inline module it is declared in (`None` for the top level) and
+    /// its name → whether it is `pub` (of any reach): what a glob of that
+    /// module brings in from outside it.
+    pub(crate) mod_decls: BTreeMap<(Option<usize>, String), bool>,
     /// The bodies of the file's `impl` and `trait` blocks, as `(open,
     /// close)` brace offsets: what they declare belongs to a type, never to
     /// the module.
@@ -509,6 +514,20 @@ impl RustLayout {
             };
             if !path_mod_at.contains(&whole.start()) {
                 layout.mods.insert(name.as_str().to_string());
+            }
+        }
+        // Every declaration, `mod name;` or `mod name {`, by the inline
+        // module it is in, and whether it is `pub`: a declaration under
+        // either cfg that is `pub` makes the module public.
+        for pattern in [mod_decl_pattern(), mod_block_pattern()] {
+            for captures in pattern.captures_iter(&code) {
+                let (Some(whole), Some(name)) = (captures.get(0), captures.get(1)) else {
+                    continue;
+                };
+                let at = whole.start();
+                let is_pub = pub_before_pattern().is_match(tail_before(&code, at, 48));
+                let key = (block_at(&layout.blocks, at), name.as_str().to_string());
+                *layout.mod_decls.entry(key).or_insert(false) |= is_pub;
             }
         }
         // Kept for the whole pass, once per file: no room past what it holds.
@@ -1223,15 +1242,54 @@ pub(crate) enum Stopped {
     Nowhere,
     /// A step can't be followed: a module a `#[path]` puts elsewhere, a
     /// name a `use` takes from outside the project or binds through a
-    /// module that can't be followed, a glob that may bring it in, a head
-    /// that names a project crate the file's manifest does not depend on, no
-    /// single crate root, nothing above a root, or too deep a walk.
+    /// module that can't be followed, a glob that may bring it in from an
+    /// outside crate or through a step that can't be followed, two globs
+    /// that bring in two modules of the name, a head that names a project
+    /// crate the file's manifest does not depend on, no single crate root,
+    /// nothing above a root, or too deep a walk.
     Unfollowed,
 }
 
 /// The steps of a walk under way, as module and name, against `use`s and
 /// globs that lead back to one.
 type StepsOpen = Vec<(String, Option<usize>, String)>;
+
+/// How a step sees the module it looks a name up in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct View {
+    /// From outside it, through a glob: only what it makes public — the
+    /// modules it declares `pub`, its `pub` `use`s and globs.
+    public_only: bool,
+    /// Whether its private globs count: they do for a path's head, which is
+    /// looked up in the module the path is written in, past the head only
+    /// for a path written inside the module, and for a glob from inside it.
+    private_globs: bool,
+}
+
+impl View {
+    /// A path's head, in the module the path is written in (or a 2015
+    /// crate's root).
+    const HEAD: Self = Self {
+        public_only: false,
+        private_globs: true,
+    };
+
+    /// A step past a path's head, written inside the module or not.
+    fn past_head(writer_inside: bool) -> Self {
+        Self {
+            public_only: false,
+            private_globs: writer_inside,
+        }
+    }
+
+    /// A glob's module, from a module inside it or not.
+    fn of_glob(inside: bool) -> Self {
+        Self {
+            public_only: !inside,
+            private_globs: inside,
+        }
+    }
+}
 
 /// What a lookup of a name in the project's modules comes to.
 #[derive(Debug, Clone)]
@@ -1602,27 +1660,34 @@ impl Modules<'_> {
         seen: &mut HashSet<(String, Option<usize>, String, bool)>,
     ) -> Lookup<Vec<Arc<Node>>> {
         match self.use_origin(segs, written_in) {
-            Ok(from) => self.use_path_items(segs, &from, seen),
+            Ok(from) => self.use_path_items(segs, &from, written_in, seen),
             Err(_) => Lookup::Unfollowed,
         }
     }
 
     /// The module `name` that `m` declares: inline (`mod name { … }`), else
     /// `<name>.rs` or `<name>/mod.rs` in its directory, else one it passes on
-    /// under that name ([`Self::passed_on`]). [`Stopped::Unfollowed`] for one
-    /// a `#[path]` puts elsewhere, whose file cannot be told from its name.
+    /// under that name ([`Self::passed_on`]); seen as `view` gives.
+    /// [`Stopped::Unfollowed`] for one a `#[path]` puts elsewhere, whose file
+    /// cannot be told from its name. From outside `m`, a module it declares
+    /// without `pub` is none, and a file is its module only when it declares
+    /// that module `pub`.
     fn submodule(
         &self,
         m: &RustModule,
         name: &str,
         depth: usize,
         open: &mut StepsOpen,
-        head: bool,
+        view: View,
     ) -> Result<RustModule, Stopped> {
         let dir = join(&m.dir, name);
         let Some(layout) = self.layout(&m.file) else {
             return Err(Stopped::Unfollowed);
         };
+        let declared = layout.mod_decls.get(&(m.block, name.to_string())).copied();
+        if view.public_only && declared == Some(false) {
+            return Err(Stopped::Nowhere);
+        }
         if layout.path_mods.contains(name) {
             return Err(Stopped::Unfollowed);
         }
@@ -1639,15 +1704,17 @@ impl Modules<'_> {
                 alt: None,
             });
         }
-        for file in [format!("{dir}.rs"), format!("{dir}/mod.rs")] {
-            if self.exists(&file) {
-                return Ok(RustModule {
-                    file,
-                    dir,
-                    block: None,
-                    root: false,
-                    alt: None,
-                });
+        if !view.public_only || declared == Some(true) {
+            for file in [format!("{dir}.rs"), format!("{dir}/mod.rs")] {
+                if self.exists(&file) {
+                    return Ok(RustModule {
+                        file,
+                        dir,
+                        block: None,
+                        root: false,
+                        alt: None,
+                    });
+                }
             }
         }
         if depth >= MAX_DEPTH {
@@ -1660,23 +1727,23 @@ impl Modules<'_> {
             return Err(Stopped::Nowhere);
         }
         open.push(key);
-        let found = self.passed_on(m, name, &layout, depth, open, head);
+        let found = self.passed_on(m, name, &layout, depth, open, view);
         open.pop();
         found
     }
 
-    /// The module `name` that `m` passes on by a `use` of its own level, or,
-    /// for a path's `head`, that a glob of its level brings in from a module
-    /// `m` is inside (`use super::*;`), which sees every module that one
-    /// declares or passes on; a glob's import is private, so a later step
-    /// of the path does not read it. [`Stopped::Nowhere`] when no such `use`
-    /// reaches a module and no glob of that level brings one in.
-    /// [`Stopped::Unfollowed`] when a `use` takes the name from outside the
-    /// project (the standard library's too) or through a step that can't be
-    /// followed, when two globs bring in two modules of the name, and when a
-    /// glob reaches an outside crate, or a module `m` is not inside (or, past
-    /// the head, any module): which modules such a glob brings in is not
-    /// read.
+    /// The module `name` that `m` passes on by a `use` of its own level,
+    /// else that a glob of its level brings in, as Rust looks a name up
+    /// past a module's own items: a glob of a module `m` is inside (`use
+    /// super::*;`) sees every module that one declares or passes on, a glob
+    /// of any other only those it makes public, through its `pub` `use`s
+    /// and globs in turn. `view` tells which of `m`'s `use`s and globs count
+    /// ([`View`]). [`Stopped::Nowhere`] when no such `use` reaches a module
+    /// and no glob brings one in. [`Stopped::Unfollowed`] when a `use` takes
+    /// the name from outside the project (the standard library's too) or
+    /// through a step that can't be followed, when two globs bring in two
+    /// modules of the name, and when a glob reaches an outside crate or
+    /// can't be followed: which modules such a glob brings in is not read.
     fn passed_on(
         &self,
         m: &RustModule,
@@ -1684,15 +1751,16 @@ impl Modules<'_> {
         layout: &RustLayout,
         depth: usize,
         open: &mut StepsOpen,
-        head: bool,
+        view: View,
     ) -> Result<RustModule, Stopped> {
         let here =
             |path: &UsePath| path.scope.is_none() && block_at(&layout.blocks, path.at) == m.block;
+        let seen = |path: &UsePath| here(path) && (path.is_pub || !view.public_only);
         let mut stopped = Stopped::Nowhere;
-        for path in layout.named(name).filter(|path| here(path)) {
+        for path in layout.named(name).filter(|path| seen(path)) {
             let walked = self
                 .use_origin(&path.segs, m)
-                .and_then(|from| self.walk_open(&path.segs, &from, depth + 1, open));
+                .and_then(|from| self.walk_open(&path.segs, &from, m, depth + 1, open));
             match walked {
                 Ok(Walked::Module(passed)) => return Ok(passed),
                 Ok(Walked::Outside) | Err(Stopped::Unfollowed) => stopped = Stopped::Unfollowed,
@@ -1700,20 +1768,24 @@ impl Modules<'_> {
             }
         }
         // A name the standard library's `use` binds leaves the project too.
-        if stopped == Stopped::Unfollowed || layout.std_named(name).any(&here) {
+        if stopped == Stopped::Unfollowed || layout.std_named(name).any(seen) {
             return Err(Stopped::Unfollowed);
         }
         // `use sync::*;` walks through this very step, which is open, and
         // brings in nothing.
         let mut brought: Option<RustModule> = None;
-        for glob in layout.globs().filter(|path| here(path)) {
+        for glob in layout
+            .globs()
+            .filter(|path| seen(path) && (path.is_pub || view.private_globs))
+        {
             let walked = self
                 .use_origin(&glob.segs, m)
-                .and_then(|from| self.walk_open(&glob.segs, &from, depth + 1, open));
+                .and_then(|from| self.walk_open(&glob.segs, &from, m, depth + 1, open));
             match walked {
                 Err(Stopped::Nowhere) => {}
-                Ok(Walked::Module(globbed)) if head && self.module_within(m, &globbed) => {
-                    match self.submodule(&globbed, name, depth + 1, open, true) {
+                Ok(Walked::Module(globbed)) => {
+                    let view = View::of_glob(self.module_within(m, &globbed));
+                    match self.submodule(&globbed, name, depth + 1, open, view) {
                         Ok(module) if brought.as_ref().is_none_or(|first| *first == module) => {
                             brought = Some(module);
                         }
@@ -1721,7 +1793,7 @@ impl Modules<'_> {
                         Ok(_) | Err(Stopped::Unfollowed) => return Err(Stopped::Unfollowed),
                     }
                 }
-                Ok(_) | Err(Stopped::Unfollowed) => return Err(Stopped::Unfollowed),
+                Ok(Walked::Outside) | Err(Stopped::Unfollowed) => return Err(Stopped::Unfollowed),
             }
         }
         brought.ok_or(Stopped::Nowhere)
@@ -1767,15 +1839,25 @@ impl Modules<'_> {
     /// file's crate, or by its own. [`Walked::Outside`] for the standard
     /// library and every other crate; [`Stopped::Nowhere`] when a step names
     /// a module the project does not hold, [`Stopped::Unfollowed`] when one
-    /// can't be followed.
-    fn walk(&self, segs: &[String], from: &RustModule, depth: usize) -> Result<Walked, Stopped> {
-        self.walk_open(segs, from, depth, &mut Vec::new())
+    /// can't be followed. `writer` is the module the path is written in
+    /// (`from` but for a 2015 crate's bare `use` path, which starts from the
+    /// root): a step past the head reads a private glob of a module only
+    /// when `writer` is inside it.
+    fn walk(
+        &self,
+        segs: &[String],
+        from: &RustModule,
+        writer: &RustModule,
+        depth: usize,
+    ) -> Result<Walked, Stopped> {
+        self.walk_open(segs, from, writer, depth, &mut Vec::new())
     }
 
     fn walk_open(
         &self,
         segs: &[String],
         from: &RustModule,
+        writer: &RustModule,
         depth: usize,
         open: &mut StepsOpen,
     ) -> Result<Walked, Stopped> {
@@ -1789,7 +1871,7 @@ impl Modules<'_> {
             "self" => Ok(from.clone()),
             "super" => self.super_module(from).ok_or(Stopped::Unfollowed),
             root if STD_ROOTS.contains(&root) => return Ok(Walked::Outside),
-            head => match self.submodule(from, head, depth, open, true) {
+            head => match self.submodule(from, head, depth, open, View::HEAD) {
                 Ok(module) => Ok(module),
                 Err(stopped) => {
                     let own = self.crate_of(&from.file);
@@ -1820,7 +1902,10 @@ impl Modules<'_> {
             at = match seg.as_str() {
                 "self" => Ok(module),
                 "super" => self.super_module(&module).ok_or(Stopped::Unfollowed),
-                name => self.submodule(&module, name, depth, open, false),
+                name => {
+                    let view = View::past_head(self.module_within(writer, &module));
+                    self.submodule(&module, name, depth, open, view)
+                }
             };
         }
         at.map(Walked::Module)
@@ -1937,7 +2022,7 @@ impl Modules<'_> {
             let from = from_of(glob);
             let walked = self
                 .use_origin(&glob.segs, &from)
-                .and_then(|origin| self.walk(&glob.segs, &origin, 0));
+                .and_then(|origin| self.walk(&glob.segs, &origin, &from, 0));
             match walked {
                 // A glob of a module the project does not hold brings in
                 // nothing.
@@ -1988,13 +2073,14 @@ impl Modules<'_> {
         inner.file.starts_with(&prefix) && !(outer.dir.is_empty() && outer.block.is_some())
     }
 
-    /// The items a `use` path names from `from`: its last segment's, in the
-    /// module the rest walks to — or, when that segment's parent is an enum
-    /// the module holds, the enum's variant.
+    /// The items a `use` path written in `writer` names from `from`: its
+    /// last segment's, in the module the rest walks to — or, when that
+    /// segment's parent is an enum the module holds, the enum's variant.
     fn use_path_items(
         &self,
         segs: &[String],
         from: &RustModule,
+        writer: &RustModule,
         seen: &mut HashSet<(String, Option<usize>, String, bool)>,
     ) -> Lookup<Vec<Arc<Node>>> {
         if segs.len() < 2 {
@@ -2004,14 +2090,14 @@ impl Modules<'_> {
             return Lookup::Unfollowed;
         };
         // Through a module the project does not hold, nothing.
-        let nothing = match self.walk(prefix, from, 0) {
+        let nothing = match self.walk(prefix, from, writer, 0) {
             Ok(Walked::Outside) => return Lookup::Found(Vec::new()),
             Ok(Walked::Module(module)) => return self.module_items(&module, last, seen, false),
             Err(Stopped::Nowhere) => Lookup::Found(Vec::new()),
             Err(Stopped::Unfollowed) => Lookup::Unfollowed,
         };
         let owner = if segs.len() > 2 {
-            match self.walk(&segs[..segs.len() - 2], from, 0) {
+            match self.walk(&segs[..segs.len() - 2], from, writer, 0) {
                 Ok(Walked::Module(module)) => module,
                 Ok(Walked::Outside) => return Lookup::Found(Vec::new()),
                 // The step that stopped the whole prefix.
@@ -2510,7 +2596,7 @@ pub(crate) fn path_target(
             .use_items_from(&segs, &from, &mut HashSet::new())
             .found(),
         None => modules
-            .use_path_items(&segs, &from, &mut HashSet::new())
+            .use_path_items(&segs, &from, &from, &mut HashSet::new())
             .found(),
     };
     let target = items.and_then(|items| {

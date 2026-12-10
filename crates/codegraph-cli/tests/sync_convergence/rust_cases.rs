@@ -941,15 +941,15 @@ pub fn rust_module_use_from_a_module_that_closes_its_braces_again_takes_no_root_
         .no_edge_after("function go", "calls", "function x @src/sync.rs")
 }
 
-/// The glob over `crate::sync` beside a second glob that names no module
-/// the project holds (`use nowhere::*;`): what the globs bring in can't be
-/// followed whatever `sync` holds, so the bare name is left to the module
-/// names the globs end in, `src/other/sync.rs`'s `helper`, with the braces
-/// of `sync` closing or not.
+/// The glob over `crate::sync` beside a second glob the walk can't follow
+/// (`use io::*;`, its `io` the standard library's by `use std::io;`): what
+/// the globs bring in can't be followed whatever `sync` holds, so the bare
+/// name is left to the module names the globs end in, `src/other/sync.rs`'s
+/// `helper`, with the braces of `sync` closing or not.
 fn rust_untold_glob_beside_an_unfollowed_one(sync_module: &'static str) -> Case {
     rust_untold_glob_with(
         sync_module,
-        "use crate::sync::*;\nuse nowhere::*;\n\npub fn go() {\n    helper();\n}\n",
+        "use crate::sync::*;\nuse std::io;\nuse io::*;\n\npub fn go() {\n    helper();\n}\n",
     )
 }
 
