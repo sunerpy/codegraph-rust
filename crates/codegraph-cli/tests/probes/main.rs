@@ -46758,6 +46758,97 @@ mod explore_ranking {
             ["src/debug.ts"]
         );
     }
+
+    /// The entry points of `codegraph context` for `task`, as
+    /// `file:name`.
+    fn context_entries(root: &std::path::Path, task: &str) -> Vec<String> {
+        context_entry_files(root, task)
+            .into_iter()
+            .zip(context_entry_names(root, task))
+            .map(|(file, name)| format!("{file}:{name}"))
+            .collect()
+    }
+
+    /// A word of pieces alone (`12:5`, `x:1`, `I'd`) leaves no syntax
+    /// character behind beside a name: the query finds what the name alone
+    /// finds, its definitions first, not the longer names that hold it.
+    #[test]
+    fn a_word_of_pieces_alone_beside_a_name_finds_what_the_name_finds() {
+        let mut project = Project::new()
+            .file(
+                "src/parser.ts",
+                "/** Parses a source file. */\nexport function createSourceFile(fileName: string, text: string): SourceFile {\n  return { fileName, text };\n}\nexport interface SourceFile { fileName: string; text: string }\n",
+            )
+            .file(
+                "src/factory.ts",
+                "export const factory = {\n  createSourceFile(statements: string[]): string { return statements.join(\"\\n\"); },\n};\n",
+            )
+            .file(
+                "src/types.ts",
+                "export interface NodeFactory {\n  createSourceFile(statements: string[]): string;\n}\n",
+            )
+            .file(
+                "src/range.ts",
+                "/** A text range. */\nexport class Range { constructor(public pos: number, public end: number) {} }\n",
+            )
+            .file(
+                "src/ranges.ts",
+                "/** All ranges of a marker. */\nexport function ranges(): number[] { return []; }\n/** Ranges by text. */\nexport function rangesByText(): Map<string, number[]> { return new Map(); }\n/** Whether a range has no errors. */\nexport function rangeHasNoErrors(): boolean { return true; }\n",
+            );
+        for (file, suffix, doc) in [
+            ("sourcemaps", "Like", "like object for a source map"),
+            ("helpers", "WithText", "with text for a test"),
+            ("harness", "AndAssertInvariants", "and asserts its invariants"),
+            ("sfFromJson", "FromJson", "from JSON for the source file host"),
+            ("sfMap", "Map", "map for the source file host"),
+            ("sfCache", "Cache", "cache for the source file host"),
+            ("sfHost", "Host", "host for the source file host"),
+            ("sfOptions", "Options", "options for the source file host"),
+        ] {
+            project = project.file(
+                &format!("src/{file}.ts"),
+                &format!(
+                    "/** Creates a source file {doc}. */\nexport function createSourceFile{suffix}(text: string): string {{ return text; }}\n"
+                ),
+            );
+        }
+        let project = project.index();
+        let mut wrong = Vec::new();
+        for (query, alone, name) in [
+            ("createSourceFile 12:5", "createSourceFile", "createSourceFile"),
+            ("10:30 createSourceFile", "createSourceFile", "createSourceFile"),
+            (
+                "127.0.0.1:8080 createSourceFile path:src/",
+                "createSourceFile path:src/",
+                "createSourceFile",
+            ),
+            ("I'd createSourceFile", "createSourceFile", "createSourceFile"),
+            ("Range 1.5:2.5", "Range", "Range"),
+            ("x:1 Range", "Range", "Range"),
+            ("Range a'b", "Range", "Range"),
+        ] {
+            let named = |entries: Vec<String>| -> Vec<String> {
+                let mut entries: Vec<String> = entries
+                    .into_iter()
+                    .filter(|entry| entry.rsplit(':').next() == Some(name))
+                    .collect();
+                entries.sort();
+                entries
+            };
+            let expected = named(context_entries(project.root(), alone));
+            assert!(!expected.is_empty(), "{alone}");
+            let found = named(context_entries(project.root(), query));
+            if found != expected {
+                wrong.push(format!("context {query:?}: {found:?}, not {expected:?}"));
+            }
+            let files = sourced(&explore(project.root(), query));
+            let expected = sourced(&explore(project.root(), alone));
+            if files != expected {
+                wrong.push(format!("explore {query:?}: {files:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
 
 mod explore_spine {

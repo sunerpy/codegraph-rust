@@ -9032,8 +9032,8 @@ mod tests {
             ),
             (
                 "{\"x\":1} createSourceFile",
-                "{\"\": createSourceFile",
-                &["{", "createSourceFile"][..],
+                "createSourceFile",
+                &["createSourceFile"][..],
             ),
         ] {
             let (words, parsed) = explore_reads(query);
@@ -9041,14 +9041,15 @@ mod tests {
             assert_eq!(fts_term_list(&parsed.text), terms, "{query}");
         }
         // 31 points are 125 terms, within the bounds: after a word, the 62
-        // keys go, and so do the 62 numbers.
+        // keys go, and so do the 62 numbers, and then the paste, nothing but
+        // its syntax characters, goes whole.
         let paste = points_paste(31);
         assert_eq!(fts_term_list(&paste).len(), 125);
         let prompt = format!("why {paste}");
         assert!(fts_term_list(&prompt).len() <= MAX_QUERY_TERMS);
         let (words, parsed) = explore_reads(&prompt);
-        assert_eq!(fts_term_list(&parsed.text), ["why", "[{"]);
-        assert_eq!(fts_term_list(&words), ["why", "[{"]);
+        assert_eq!(parsed.text, "why");
+        assert_eq!(words, "why");
     }
 
     #[test]
@@ -9140,7 +9141,7 @@ mod tests {
             assert!(fts_term_list(&paste).iter().any(|term| digits_alone(term)));
             let question = format!("where is the Point type declared {paste}");
             let (words, parsed) = explore_reads(&question);
-            let terms = ["where", "is", "the", "Point", "type", "declared", "[{"];
+            let terms = ["where", "is", "the", "Point", "type", "declared"];
             assert_eq!(fts_term_list(&parsed.text), terms, "{points} points");
             assert_eq!(fts_term_list(&words), terms, "{points} points");
             let numbers: Vec<&str> = fts_term_list(&parsed.text)
@@ -9210,8 +9211,8 @@ mod tests {
                 "we' see why you' here and they' left",
             ),
             ("WE'LL see THEY'VE and You'Re", "WE' see THEY' and You'"),
-            ("I've, you'll. it's done", "' you' it' done"),
-            ("I'd say I'm sure it isn't", "' say ' sure it isn'"),
+            ("I've, you'll. it's done", "you' it' done"),
+            ("I'd say I'm sure it isn't", "say sure it isn'"),
         ] {
             assert_eq!(bounded_search_query(query), read, "{query}");
         }
@@ -9237,6 +9238,60 @@ mod tests {
                 two_or_more_letters(query),
                 "{query}: {bounded}"
             );
+        }
+    }
+
+    #[test]
+    fn a_word_of_pieces_alone_goes_whole_beside_a_word_that_stays() {
+        // `12:5` is the pieces `12` and `5`, and the `:` they leave would be
+        // a word of its own to the search and its scoring: the definitions
+        // of `createSourceFile` earn no exact-name bonus from
+        // `createSourceFile :`. Beside a word that searches something, such
+        // a word goes whole, with the whitespace before it.
+        let mut wrong = Vec::new();
+        for (query, read) in [
+            ("createSourceFile 12:5", "createSourceFile"),
+            ("10:30 createSourceFile", "createSourceFile"),
+            (
+                "127.0.0.1:8080 createSourceFile path:src/",
+                "createSourceFile path:src/",
+            ),
+            ("Range 1.5:2.5", "Range"),
+            ("x:1 Range", "Range"),
+            ("I'd Parser", "Parser"),
+            ("Node a'b", "Node"),
+            ("f(1) createSourceFile f(2)", "createSourceFile"),
+            ("lang:typescript 4.0.0:4.9.5 Symbol", "lang:typescript Symbol"),
+            ("why I'd see 12:5 in Range", "why see in Range"),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            if words != read
+                || parsed.text != codegraph_graph::query::parse_query(read).text
+                || filters_of(&parsed) != query_filters(query)
+            {
+                wrong.push(format!("{query:?}: {words:?}, text {:?}", parsed.text));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Past the bounds the same: no word of the text is such a leftover.
+        let query = format!("12:5 {} x:1 I'd a'b", filler_words(200).join(" "));
+        let (words, parsed) = explore_reads(&query);
+        for text in [&*words, parsed.text.as_str()] {
+            assert!(text.starts_with(&filler_words(1)[0]), "{text}");
+            let leftovers: Vec<&str> = text
+                .split_whitespace()
+                .filter(|word| !word.chars().any(char::is_alphanumeric))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
+        // A query of such words alone is still searched as typed.
+        for query in ["x:1", "I'd", "a'b", "12:5 10:30", "f(x)", "{\"a\":\"1\"}"] {
+            assert_read_as_typed(query);
+        }
+        // A word without pieces stays as typed, though it holds no letter or
+        // digit.
+        for query in ["createSourceFile ->", "- Range ?", "createSourceFile 12 : 5"] {
+            assert_read_as_typed(query);
         }
     }
 
