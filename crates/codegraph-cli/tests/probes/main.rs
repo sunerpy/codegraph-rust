@@ -46298,6 +46298,577 @@ mod explore_ranking {
             "{files:?}"
         );
     }
+
+    /// Upstream #3069: full-text search reads `(` and `)` as word separators,
+    /// so explore answers a pasted call with the function it names.
+    #[test]
+    fn pr3069_explore_answers_a_pasted_call_with_the_function_it_names() {
+        let project = Project::new()
+            .file(
+                "src/a.ts",
+                "export function entry() { mid1(); mid2(); }\nexport function leaf() { return 1; }\nfunction mid1() { return leaf(); }\nfunction mid2() { return 2; }\nexport function render(props: { title: string }) { return props.title; }\n",
+            )
+            .index();
+        let text = explore(project.root(), "render(props)");
+        assert!(!text.contains("No relevant code found"), "{text}");
+        assert!(text.contains("function render("), "{text}");
+    }
+
+    /// Upstream `explore-long-query.test.ts` (89cd08fa, #2804).
+    const LONG_QUERY_TS: &str = "export class OrderStateMachine {\n  submitOrder(): boolean { return this.transition(\"submitted\"); }\n  transition(state: string): boolean { return state.length > 0; }\n}\nexport function reconcileLedger(): void {}\nexport function zebrafinchquota(): void {}\n";
+
+    /// `n` distinct lowercase filler words that name nothing in the project
+    /// (upstream's `filler`).
+    fn filler(n: usize) -> String {
+        (0..n)
+            .map(|i| {
+                let first = char::from(b'a' + (i % 26) as u8);
+                let second = char::from(b'a' + ((i / 26) % 26) as u8);
+                format!("word{first}{second}x")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// What explore printed beyond echoing `query` back.
+    fn explore_answer(root: &std::path::Path, query: &str) -> String {
+        explore(root, query).replace(query, "<query>")
+    }
+
+    /// Upstream #2804: a long query searches at most 64 names and 128 terms,
+    /// so a plain word after 300 others is not searched.
+    #[test]
+    fn pr2804_a_plain_word_past_the_bound_of_a_long_query_is_not_searched() {
+        let project = Project::new().file("orders.ts", LONG_QUERY_TS).index();
+        let text = explore_answer(project.root(), &format!("{} zebrafinchquota", filler(300)));
+        assert!(!text.contains("zebrafinchquota"), "{text}");
+    }
+
+    /// Upstream #2804: code-shaped words come first, so a long paste keeps
+    /// its identifiers wherever they are in it.
+    #[test]
+    fn pr2804_a_long_query_keeps_its_identifiers_wherever_they_are() {
+        let project = Project::new().file("orders.ts", LONG_QUERY_TS).index();
+        let text = explore_answer(
+            project.root(),
+            &format!("{} where does OrderStateMachine run?", filler(300)),
+        );
+        assert!(text.contains("class OrderStateMachine"), "{text}");
+    }
+
+    /// Upstream #2804: a query within the bound is searched whole.
+    #[test]
+    fn pr2804_a_query_within_the_bound_searches_every_word() {
+        let project = Project::new().file("orders.ts", LONG_QUERY_TS).index();
+        let text = explore_answer(project.root(), &format!("{} zebrafinchquota", filler(20)));
+        assert!(text.contains("function zebrafinchquota("), "{text}");
+    }
+
+    /// Upstream #2804 (guards): a typo still finds its symbol, a word nothing
+    /// holds finds nothing, and a word inside a folder name or a symbol name
+    /// still matches.
+    #[test]
+    fn pr2804_search_answers_typos_misses_and_inner_words_as_before() {
+        let project = Project::new()
+            .file(
+                "src/zorbtown/orders.ts",
+                "export class OrderStateMachine {\n  submitOrder(): boolean { return this.transition(\"submitted\"); }\n  transition(state: string): boolean { return state.length > 0; }\n}\nexport function linkSessions(ids: string[]): string[] { return ids; }\n",
+            )
+            .index();
+        let search = |query: &str| -> Vec<(String, String)> {
+            let output = codegraph(project.root(), ["search", query, "-p", ".", "--json"]);
+            assert!(output.status.success(), "search {query}: {output:?}");
+            let results: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("search --json output");
+            results
+                .as_array()
+                .expect("an array of results")
+                .iter()
+                .map(|r| {
+                    (
+                        r["node"]["name"].as_str().unwrap_or_default().to_string(),
+                        r["node"]["filePath"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    )
+                })
+                .collect()
+        };
+        let has_name = |hits: &[(String, String)], name: &str| hits.iter().any(|(n, _)| n == name);
+        assert!(has_name(&search("transitoin"), "transition"));
+        assert!(has_name(&search("linksesions"), "linkSessions"));
+        assert!(search("qwzxv").is_empty());
+        assert!(
+            search("rbtow")
+                .iter()
+                .any(|(_, path)| path == "src/zorbtown/orders.ts")
+        );
+        assert!(has_name(&search("tatemach"), "OrderStateMachine"));
+    }
+
+    /// A settings table in C, TypeScript and Python.
+    fn settings_tables() -> super::support::Indexed {
+        Project::new()
+            .file(
+                "config.c",
+                "struct settings_table { int rows; };\nint load_settings_table(struct settings_table *table) { return table->rows; }\n",
+            )
+            .file(
+                "src/config.ts",
+                "export interface SettingsTable { rows: number }\nexport function loadSettingsTable(table: SettingsTable): number { return table.rows; }\n",
+            )
+            .file(
+                "config.py",
+                "class SettingsTable:\n    rows = 0\n\ndef load_settings_table(table):\n    return table.rows\n",
+            )
+            .index()
+    }
+
+    /// The files of the entry points `codegraph context` finds for `task`.
+    fn context_entry_files(root: &std::path::Path, task: &str) -> Vec<String> {
+        let output = codegraph(root, ["context", task, "-p", ".", "--format", "json"]);
+        assert!(output.status.success(), "context {task}: {output:?}");
+        let context: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("context --format json output");
+        context["entryPoints"]
+            .as_array()
+            .expect("an array of entry points")
+            .iter()
+            .map(|node| node["filePath"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// A filter's value is no cut-off one-letter piece: explore and context
+    /// keep `lang:c`, `path:x` and `name:x` as filters.
+    #[test]
+    fn explore_and_context_keep_a_filter_of_one_letter() {
+        let project = settings_tables();
+        assert_eq!(sourced(&explore(project.root(), "settings table")).len(), 3);
+        for query in [
+            "lang:c settings table",
+            "language:c settings table",
+            "lang:C settings table",
+        ] {
+            assert_eq!(
+                sourced(&explore(project.root(), query)),
+                ["config.c"],
+                "{query}"
+            );
+            let files = context_entry_files(project.root(), query);
+            assert!(
+                !files.is_empty() && files.iter().all(|file| file == "config.c"),
+                "{query}: {files:?}"
+            );
+        }
+        for query in [
+            "path:x settings table",
+            "name:x kind:function settings table",
+        ] {
+            let text = explore(project.root(), query);
+            assert!(sourced(&text).is_empty(), "{query}: {text}");
+            let files = context_entry_files(project.root(), query);
+            assert!(files.is_empty(), "{query}: {files:?}");
+        }
+    }
+
+    /// A filter after a paste past the bounds still filters.
+    #[test]
+    fn a_filter_after_a_long_paste_still_filters() {
+        let project = settings_tables();
+        let query = format!("settings table {} path:src/", filler(300));
+        assert_eq!(sourced(&explore(project.root(), &query)), ["src/config.ts"]);
+        let files = context_entry_files(project.root(), &query);
+        assert!(
+            !files.is_empty() && files.iter().all(|file| file == "src/config.ts"),
+            "{files:?}"
+        );
+    }
+
+    /// The names of the entry points `codegraph context` finds for `task`,
+    /// in order.
+    fn context_entry_names(root: &std::path::Path, task: &str) -> Vec<String> {
+        let output = codegraph(root, ["context", task, "-p", ".", "--format", "json"]);
+        let context: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("context --format json output");
+        context["entryPoints"]
+            .as_array()
+            .expect("an array of entry points")
+            .iter()
+            .map(|node| node["name"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// The filters after a word holding a `"` still filter, though the search
+    /// drops the operator words `AND`, `OR` and `NOT` in it; and a `lang:`
+    /// word that names no language stays text.
+    #[test]
+    fn a_quoted_word_holding_an_operator_keeps_the_filters_after_it() {
+        let project = settings_tables();
+        for (query, files) in [
+            (
+                "{\"and\":[1,2]} path:src/ settings table",
+                &["src/config.ts"][..],
+            ),
+            ("{\"or\":1} lang:c settings table", &["config.c"][..]),
+            ("settings table {\"not\":0} lang:c", &["config.c"][..]),
+            (
+                "settings table lang:python.x",
+                &["config.c", "config.py", "src/config.ts"][..],
+            ),
+        ] {
+            assert_eq!(sourced(&explore(project.root(), query)), files, "{query}");
+        }
+        let output = codegraph(
+            project.root(),
+            [
+                "prompt-hook",
+                "--path",
+                ".",
+                "where is settings_table loaded {\"or\":1} lang:c",
+            ],
+        );
+        let text = String::from_utf8(output.stdout).expect("prompt-hook prints UTF-8");
+        assert_eq!(sourced(&text), ["config.c"], "{text}");
+    }
+
+    /// The files `codegraph search` finds for `query`, sorted, once each.
+    fn search_files(root: &std::path::Path, query: &str) -> Vec<String> {
+        let output = codegraph(root, ["search", query, "-p", ".", "--json"]);
+        assert!(output.status.success(), "search {query}: {output:?}");
+        let results: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("search --json output");
+        let mut files: Vec<String> = results
+            .as_array()
+            .expect("an array of results")
+            .iter()
+            .map(|r| {
+                r["node"]["filePath"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    /// `lang:` narrows the definers a word of several segments that names no
+    /// symbol seeds (`loadSettings`, `load(settings)`, `settings*table`), so
+    /// search, and the entry points of explore and context, keep to that
+    /// language's file. Explore also renders the definitions a camelCase
+    /// word names, which no filter narrows: `loadSettings` adds
+    /// `loadSettingsTable` under `lang:c` as under `path:config.c`.
+    #[test]
+    fn a_language_filter_narrows_the_definers_a_multi_segment_word_seeds() {
+        let project = settings_tables();
+        let all = ["config.c", "config.py", "src/config.ts"];
+        assert_eq!(search_files(project.root(), "loadSettings"), all);
+        let explored = |query: &str| {
+            let mut files = sourced(&explore(project.root(), query));
+            files.sort();
+            files
+        };
+        assert_eq!(explored("loadSettings"), all);
+        assert_eq!(
+            explored("loadSettings path:config.c"),
+            ["config.c", "src/config.ts"]
+        );
+        let mut wrong = Vec::new();
+        for (query, file, rendered) in [
+            (
+                "loadSettings lang:c",
+                "config.c",
+                &["config.c", "src/config.ts"][..],
+            ),
+            (
+                "how does loadSettings work lang:python",
+                "config.py",
+                &["config.py", "src/config.ts"][..],
+            ),
+            ("load(settings) table lang:c", "config.c", &["config.c"][..]),
+            ("settings*table lang:c", "config.c", &["config.c"][..]),
+            (
+                "loadSettings lang:typescript",
+                "src/config.ts",
+                &["src/config.ts"][..],
+            ),
+        ] {
+            let files = search_files(project.root(), query);
+            if files != [file] {
+                wrong.push(format!("search {query}: {files:?}"));
+            }
+            let files = explored(query);
+            if files != rendered {
+                wrong.push(format!("explore {query}: {files:?}"));
+            }
+            let files = context_entry_files(project.root(), query);
+            if files.is_empty() || files.iter().any(|f| f != file) {
+                wrong.push(format!("context {query}: {files:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A long log whose quoted messages hold `path:` words is no `path:`
+    /// filter past the bounds either.
+    #[test]
+    fn a_long_log_quoting_a_path_word_is_not_filtered_by_it() {
+        let project = settings_tables();
+        let lines = (0..30)
+            .map(|i| {
+                format!(
+                    "2026-12-10T10:00:{i:02}.{:03}Z INFO \"request served path:/api/v1/item{i} in {}ms\"",
+                    i * 7 % 1000,
+                    10 + i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let log = format!("why is the settings table slow? log:\n{lines}");
+        assert_eq!(
+            sourced(&explore(project.root(), &log)),
+            ["config.c", "config.py", "src/config.ts"]
+        );
+        assert_eq!(
+            context_entry_files(project.root(), &log),
+            ["config.c", "config.py", "src/config.ts"]
+        );
+    }
+
+    /// A dotted name keeps its part of one letter: `Point.x` finds the
+    /// method `x` and `i18n.t` the function `t`.
+    #[test]
+    fn a_dotted_name_keeps_its_part_of_one_letter() {
+        let mut point =
+            "export class Point {\n  x(): number { return 1; }\n  y(): number { return 2; }\n}\n"
+                .to_string();
+        for name in [
+            "Cloud", "Set", "Map", "List", "Pair", "Grid", "Path", "Shape", "Style", "View",
+        ] {
+            point.push_str(&format!(
+                "export class Point{name} {{\n  size(): number {{ return 0; }}\n}}\n"
+            ));
+        }
+        let points = Project::new().file("src/point.ts", &point).index();
+        for (task, names) in [
+            ("Point.x", &["x", "PointMap", "PointSet"][..]),
+            (
+                "where is Point.x defined",
+                &["x", "PointMap", "PointSet"][..],
+            ),
+            ("a.b.c Point", &["Point", "x", "y"][..]),
+        ] {
+            assert_eq!(context_entry_names(points.root(), task), names, "{task}");
+        }
+        let i18n = Project::new()
+            .file(
+                "src/i18n.ts",
+                "export const i18n = {\n  t(key: string): string { return key; },\n};\nexport function i18nInit(): void { i18n.t(\"init\"); }\nexport function i18nLoad(): void { i18n.t(\"load\"); }\n",
+            )
+            .index();
+        for task in ["i18n.t", "where is i18n.t defined"] {
+            assert_eq!(context_entry_names(i18n.root(), task), ["t"], "{task}");
+        }
+    }
+
+    /// The numbers of a compact JSON paste of `points` points:
+    /// `[{"x":10.0,"y":10.0},…]`.
+    fn point_numbers(points: usize) -> Vec<(usize, usize, usize, usize)> {
+        (0..points)
+            .map(|i| (10 + i * 37 % 170, i % 10, 10 + i * 53 % 80, (i * 7) % 10))
+            .collect()
+    }
+
+    /// The files the prompt hook rendered source for, answering `prompt`.
+    fn prompt_hook_sourced(root: &std::path::Path, prompt: &str) -> Vec<String> {
+        let output = codegraph(root, ["prompt-hook", "--path", ".", prompt]);
+        sourced(&String::from_utf8(output.stdout).expect("prompt-hook prints UTF-8"))
+    }
+
+    /// The numbers of a pasted list of points are no terms explore searches:
+    /// a question and the paste after it find what the question names, not
+    /// the functions whose docs hold the same numbers.
+    #[test]
+    fn a_pasted_list_of_points_is_searched_by_the_question_before_it() {
+        let docs = point_numbers(31)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (a, b, c, d))| {
+                format!(
+                    "/** Snaps to {a}.{b} and {c}.{d}. */\nexport function snap{i}(v: number): number {{ return v; }}\n"
+                )
+            })
+            .collect::<String>();
+        let project = Project::new()
+            .file(
+                "src/types.ts",
+                "export interface Point { x: number; y: number }\nexport function readPoints(text: string): Point[] { return JSON.parse(text) as Point[]; }\n",
+            )
+            .file("src/geometry.ts", &docs)
+            .index();
+        for points in [31, 63] {
+            let paste = point_numbers(points)
+                .into_iter()
+                .map(|(a, b, c, d)| format!("{{\"x\":{a}.{b},\"y\":{c}.{d}}}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let question = format!("where is the Point type declared [{paste}]");
+            assert_eq!(
+                sourced(&explore(project.root(), &question)),
+                ["src/types.ts"],
+                "{points} points"
+            );
+            assert_eq!(
+                prompt_hook_sourced(project.root(), &question),
+                ["src/types.ts"],
+                "{points} points"
+            );
+            assert_eq!(
+                context_entry_names(project.root(), &question),
+                ["Point", "readPoints"],
+                "{points} points"
+            );
+        }
+    }
+
+    /// The `ve` of `should've` is no term explore searches: the question
+    /// finds `Debug.assert`, not the functions whose names start with `ve`.
+    #[test]
+    fn a_contraction_end_is_no_prefix_explore_searches() {
+        let mut project = Project::new().file(
+            "src/debug.ts",
+            "export namespace Debug {\n  /** Throws when the expression should have been true but is not. */\n  export function assert(expression: unknown, message?: string): asserts expression {\n    if (!expression) fail(message);\n  }\n  export function assertEqual<T>(a: T, b: T): void { assert(a === b); }\n  export function assertIsDefined<T>(value: T): void { assert(value !== undefined); }\n  export function fail(message?: string): never { throw new Error(message); }\n}\n",
+        );
+        for name in ["vector", "velocity", "vendor", "version"] {
+            project = project.file(
+                &format!("src/{name}.ts"),
+                &format!("export function {name}(): number {{ return 0; }}\n"),
+            );
+        }
+        let project = project.index();
+        let question = "Debug.assert \"should've been\" checked";
+        assert_eq!(
+            sourced(&explore(project.root(), question)),
+            ["src/debug.ts"]
+        );
+        assert_eq!(
+            prompt_hook_sourced(project.root(), question),
+            ["src/debug.ts"]
+        );
+    }
+
+    /// The entry points of `codegraph context` for `task`, as
+    /// `file:name`.
+    fn context_entries(root: &std::path::Path, task: &str) -> Vec<String> {
+        context_entry_files(root, task)
+            .into_iter()
+            .zip(context_entry_names(root, task))
+            .map(|(file, name)| format!("{file}:{name}"))
+            .collect()
+    }
+
+    /// A word of pieces alone (`12:5`, `x:1`, `I'd`) leaves no syntax
+    /// character behind beside a name: the query finds what the name alone
+    /// finds, its definitions first, not the longer names that hold it.
+    #[test]
+    fn a_word_of_pieces_alone_beside_a_name_finds_what_the_name_finds() {
+        let mut project = Project::new()
+            .file(
+                "src/parser.ts",
+                "/** Parses a source file. */\nexport function createSourceFile(fileName: string, text: string): SourceFile {\n  return { fileName, text };\n}\nexport interface SourceFile { fileName: string; text: string }\n",
+            )
+            .file(
+                "src/factory.ts",
+                "export const factory = {\n  createSourceFile(statements: string[]): string { return statements.join(\"\\n\"); },\n};\n",
+            )
+            .file(
+                "src/types.ts",
+                "export interface NodeFactory {\n  createSourceFile(statements: string[]): string;\n}\n",
+            )
+            .file(
+                "src/range.ts",
+                "/** A text range. */\nexport class Range { constructor(public pos: number, public end: number) {} }\n",
+            )
+            .file(
+                "src/ranges.ts",
+                "/** All ranges of a marker. */\nexport function ranges(): number[] { return []; }\n/** Ranges by text. */\nexport function rangesByText(): Map<string, number[]> { return new Map(); }\n/** Whether a range has no errors. */\nexport function rangeHasNoErrors(): boolean { return true; }\n",
+            );
+        for (file, suffix, doc) in [
+            ("sourcemaps", "Like", "like object for a source map"),
+            ("helpers", "WithText", "with text for a test"),
+            (
+                "harness",
+                "AndAssertInvariants",
+                "and asserts its invariants",
+            ),
+            (
+                "sfFromJson",
+                "FromJson",
+                "from JSON for the source file host",
+            ),
+            ("sfMap", "Map", "map for the source file host"),
+            ("sfCache", "Cache", "cache for the source file host"),
+            ("sfHost", "Host", "host for the source file host"),
+            ("sfOptions", "Options", "options for the source file host"),
+        ] {
+            project = project.file(
+                &format!("src/{file}.ts"),
+                &format!(
+                    "/** Creates a source file {doc}. */\nexport function createSourceFile{suffix}(text: string): string {{ return text; }}\n"
+                ),
+            );
+        }
+        let project = project.index();
+        let mut wrong = Vec::new();
+        for (query, alone, name) in [
+            (
+                "createSourceFile 12:5",
+                "createSourceFile",
+                "createSourceFile",
+            ),
+            (
+                "10:30 createSourceFile",
+                "createSourceFile",
+                "createSourceFile",
+            ),
+            (
+                "127.0.0.1:8080 createSourceFile path:src/",
+                "createSourceFile path:src/",
+                "createSourceFile",
+            ),
+            (
+                "I'd createSourceFile",
+                "createSourceFile",
+                "createSourceFile",
+            ),
+            ("Range 1.5:2.5", "Range", "Range"),
+            ("x:1 Range", "Range", "Range"),
+            ("Range a'b", "Range", "Range"),
+        ] {
+            let named = |entries: Vec<String>| -> Vec<String> {
+                let mut entries: Vec<String> = entries
+                    .into_iter()
+                    .filter(|entry| entry.rsplit(':').next() == Some(name))
+                    .collect();
+                entries.sort();
+                entries
+            };
+            let expected = named(context_entries(project.root(), alone));
+            assert!(!expected.is_empty(), "{alone}");
+            let found = named(context_entries(project.root(), query));
+            if found != expected {
+                wrong.push(format!("context {query:?}: {found:?}, not {expected:?}"));
+            }
+            let files = sourced(&explore(project.root(), query));
+            let expected = sourced(&explore(project.root(), alone));
+            if files != expected {
+                wrong.push(format!("explore {query:?}: {files:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
 
 mod explore_spine {

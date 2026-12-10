@@ -24,12 +24,15 @@ use codegraph_graph::named_symbol_flow::{
     FlowStep, NamedSymbolFlow, NamedSymbolFlowOptions, resolve_named_symbol_flow,
 };
 use codegraph_graph::query::scoring::normalize_name_token;
-use codegraph_graph::query::{SearchOptions, search_nodes};
+use codegraph_graph::query::{
+    ParsedQuery, SearchOptions, filter_word_spans, parse_query, search_nodes, search_parsed_nodes,
+};
 use codegraph_graph::segment_match::get_segment_matches;
 use codegraph_graph::segments::extract_segment_search_words;
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
 use codegraph_graph::testcode::TestCode;
 use codegraph_store::Store;
+use codegraph_store::queries::fts_terms;
 use serde_json::Value;
 
 use crate::context::{self, CodeBlock, ContextFormat, ContextOptions, TaskContext};
@@ -115,6 +118,16 @@ const MAX_BODY_FOCUS_LINES: usize = 6;
 
 /// Query tokens consulted for qualified exact targets — upstream's seeder cap.
 const MAX_EXACT_SYMBOL_TOKENS: usize = 16;
+
+/// The most symbol names, and search terms, of one query that explore's
+/// entry-point search hands the index (upstream `MAX_QUERY_SYMBOLS` and
+/// `MAX_QUERY_TERMS`, #2804). A question or a bag of symbol names stays well
+/// below both. The prompt hook hands explore the whole prompt, so a pasted
+/// log, document or source file arrives as hundreds of words, and the search
+/// spends a full-text term, an exact-name lookup and a path score per
+/// candidate on every one of them.
+const MAX_QUERY_SYMBOLS: usize = 64;
+const MAX_QUERY_TERMS: usize = 128;
 
 /// Minimum source budget protected for every path explicitly named in an
 /// explore query. Pinned files are ordered first and reserve this much for one
@@ -4102,13 +4115,16 @@ impl CodeGraphEngine {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let seed_names = get_segment_matches(&self.store, &extract_segment_search_words(query), 8)
-            .into_iter()
-            .map(|matched| matched.name)
-            .collect();
-        let results = search_nodes(
+        let search = explore_search_query(query);
+        let seed_names =
+            get_segment_matches(&self.store, &extract_segment_search_words(&search.words), 8)
+                .into_iter()
+                .map(|matched| matched.name)
+                .collect();
+        let results = search_parsed_nodes(
             &self.store,
-            query,
+            &search.words,
+            &search.parsed,
             &SearchOptions {
                 kinds: HIGH_VALUE_KINDS.to_vec(),
                 limit: Some(8),
@@ -6760,6 +6776,383 @@ fn exact_symbol_tokens(query: &str) -> Vec<String> {
     out
 }
 
+/// A query word without the punctuation around it that no identifier holds
+/// (`run?` → `run`, `(OrderStateMachine,` → `OrderStateMachine`).
+fn query_word_core(word: &str) -> &str {
+    word.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+}
+
+/// Whether a query word is shaped like code: a camel hump, an underscore, or
+/// a qualifier separator (`::`, or a `.` between two letters or digits).
+fn is_code_shaped_word(word: &str) -> bool {
+    let core = query_word_core(word);
+    let chars: Vec<char> = core.chars().collect();
+    core.contains('_')
+        || core.contains("::")
+        || chars
+            .windows(2)
+            .any(|pair| (pair[0].is_lowercase() || pair[0].is_numeric()) && pair[1].is_uppercase())
+        || chars.windows(3).any(|triple| {
+            triple[1] == '.' && triple[0].is_alphanumeric() && triple[2].is_alphanumeric()
+        })
+}
+
+/// The byte ranges of `word`'s full-text terms ([`fts_terms`]), in order.
+fn fts_term_spans(word: &str) -> Vec<std::ops::Range<usize>> {
+    // `fts_terms` yields slices of `word` itself.
+    let base = word.as_ptr() as usize;
+    fts_terms(word)
+        .map(|term| {
+            let start = term.as_ptr() as usize - base;
+            start..start + term.len()
+        })
+        .collect()
+}
+
+/// Whether a full-text term holds one letter or digit and no more (`s`,
+/// `1,`, `x`).
+fn holds_one_letter_or_digit(term: &str) -> bool {
+    let mut letters = term.chars().filter(|c| c.is_alphanumeric());
+    letters.next().is_some() && letters.next().is_none()
+}
+
+/// Whether a full-text term holds digits and no letter (`10.0,`, `1,`,
+/// `3}`).
+fn holds_digits_alone(term: &str) -> bool {
+    let mut alphanumerics = term.chars().filter(|c| c.is_alphanumeric()).peekable();
+    alphanumerics.peek().is_some() && alphanumerics.all(char::is_numeric)
+}
+
+/// The ends of English contractions: the `s` of `it's`, the `t` of `isn't`,
+/// the `d` of `I'd`, the `m` of `I'm`, the `ve` of `should've`, the `re` of
+/// `you're` and the `ll` of `we'll`.
+const CONTRACTION_ENDS: [&str; 7] = ["s", "t", "d", "m", "ve", "re", "ll"];
+
+/// Whether the term at `span` of `word` is a contraction's end: it comes
+/// right after a `'` and is, without the characters at its ends that are
+/// neither letters nor digits, one of [`CONTRACTION_ENDS`] in any case
+/// (`ve`, `LL`, the `re,` of `you're,`).
+fn is_contraction_end(word: &str, span: &std::ops::Range<usize>) -> bool {
+    word[..span.start].ends_with('\'') && {
+        let core = word[span.clone()].trim_matches(|c: char| !c.is_alphanumeric());
+        CONTRACTION_ENDS
+            .iter()
+            .any(|end| core.eq_ignore_ascii_case(end))
+    }
+}
+
+/// `word` without its pieces: the full-text terms ([`fts_terms`]) of a word
+/// the search reads as two or more terms that are a term of one letter or
+/// digit (the `s` of `what's`, the `x` of `{"x":1}`), a term of digits
+/// alone (the `10.0,` of `"x":10.0,`, the `3}` of `"retry":3}`) or a
+/// contraction's end after a `'` ([`is_contraction_end`]: the `ve` of
+/// `should've`, the `ll` of `we'll`). The index reads every term as a
+/// prefix, and a term of digits as a phrase ending in one (`10 0*`), so each
+/// such term costs the search a read of every indexed word that starts with
+/// its last part, and a pasted list of numbers is little else.
+/// Only the term goes: the characters around it stay, and every other term
+/// stays whole, its own parts of one letter or digit included (`Point.x`,
+/// `i18n.t`, `a.b.c`, `x86_64`). A word read as one term keeps it (`a`,
+/// `(x)`, `x.`, `42`, `10.0,`, `'ve'`, `or:2`, whose `or` the search
+/// drops).
+fn without_pieces(word: &str) -> std::borrow::Cow<'_, str> {
+    let pieces: Vec<std::ops::Range<usize>> = fts_term_spans(word);
+    if pieces.len() < 2 {
+        return std::borrow::Cow::Borrowed(word);
+    }
+    let pieces: Vec<std::ops::Range<usize>> = pieces
+        .into_iter()
+        .filter(|term| {
+            let text = &word[term.clone()];
+            holds_one_letter_or_digit(text)
+                || holds_digits_alone(text)
+                || is_contraction_end(word, term)
+        })
+        .collect();
+    if pieces.is_empty() {
+        return std::borrow::Cow::Borrowed(word);
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut at = 0;
+    for piece in pieces {
+        out.push_str(&word[at..piece.start]);
+        at = piece.end;
+    }
+    out.push_str(&word[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether `read`, what [`without_pieces`] made of `word`, is a leftover:
+/// `word` lost pieces (taking a piece out only shortens a word) and what is
+/// left holds no letter or digit, such as the `:` of `12:5` or
+/// `127.0.0.1:8080`, the `'` of `I'd` and the `()` of `f(1)`. The search and
+/// its scoring would read it as a word of its own: `createSourceFile :`
+/// earns the definitions of `createSourceFile` no exact-name bonus, as a
+/// query of one word would.
+fn is_leftover(word: &str, read: &str) -> bool {
+    read.len() < word.len() && !read.chars().any(char::is_alphanumeric)
+}
+
+/// `text` with each whitespace-separated word but those `as_typed` holds
+/// read by [`without_pieces`], its whitespace and repeats kept. A word that
+/// is a leftover then ([`is_leftover`]) goes with the whitespace before it,
+/// or after it when no word stays before it; the caller keeps a word that
+/// searches something.
+fn text_without_pieces(text: &str, as_typed: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut leading = None;
+    let mut kept_any = false;
+    while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
+        let space = &rest[..start];
+        leading.get_or_insert(space);
+        rest = &rest[start..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = &rest[end..];
+        let read = if as_typed(word) {
+            std::borrow::Cow::Borrowed(word)
+        } else {
+            without_pieces(word)
+        };
+        if is_leftover(word, &read) {
+            continue;
+        }
+        out.push_str(if kept_any {
+            space
+        } else {
+            leading.unwrap_or_default()
+        });
+        out.push_str(&read);
+        kept_any = true;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Keeps the words `order` lists while they hold at most `bound` full-text
+/// terms in all, each whole (`kept[i]` its length). The word that would pass
+/// the bound keeps the terms that fit, as its text up to the end of the last
+/// of them, and the words after it nothing.
+fn keep_within_terms(
+    order: &[usize],
+    bound: usize,
+    words: &[std::borrow::Cow<'_, str>],
+    term_ends: &[Vec<usize>],
+    kept: &mut [usize],
+) {
+    let mut held = 0;
+    for &i in order {
+        let ends = &term_ends[i];
+        if held + ends.len() <= bound {
+            held += ends.len();
+            kept[i] = words[i].len();
+            continue;
+        }
+        if let Some(&end) = (bound - held)
+            .checked_sub(1)
+            .and_then(|last| ends.get(last))
+        {
+            kept[i] = kept[i].max(end);
+        }
+        return;
+    }
+}
+
+/// The distinct text words of a query as `read` reads them, and how much of
+/// each the bounds keep.
+struct BoundedWords<'a> {
+    /// Each word as read: by `read`, or as typed when what `read` leaves of
+    /// all of them searches for no letter or digit; otherwise a leftover
+    /// ([`is_leftover`]) is read as nothing.
+    read: Vec<std::borrow::Cow<'a, str>>,
+    /// The bytes of each reading kept: all of it, the part up to the end of
+    /// one of its terms, or none.
+    kept: Vec<usize>,
+    /// Whether `read` changed a word that is kept as read.
+    pieces_dropped: bool,
+}
+
+impl BoundedWords<'_> {
+    fn keeps_every_word(&self) -> bool {
+        self.kept
+            .iter()
+            .zip(&self.read)
+            .all(|(&len, word)| len == word.len())
+    }
+}
+
+/// Reads `words` with `read` and keeps at most [`MAX_QUERY_TERMS`] of their
+/// full-text terms, and the terms of at most [`MAX_QUERY_SYMBOLS`] symbol
+/// names besides ([`keep_within_terms`]), code-shaped words first in both.
+fn bound_words<'a>(
+    words: &[&'a str],
+    read: fn(&'a str) -> std::borrow::Cow<'a, str>,
+) -> BoundedWords<'a> {
+    let mut read_words: Vec<std::borrow::Cow<'a, str>> =
+        words.iter().map(|word| read(word)).collect();
+    let mut pieces_dropped = read_words
+        .iter()
+        .any(|word| matches!(word, std::borrow::Cow::Owned(_)));
+    // Pieces that are all the query searches for stay.
+    let searches_something = |word: &std::borrow::Cow<'_, str>| {
+        fts_terms(word).any(|term| term.chars().any(char::is_alphanumeric))
+    };
+    if pieces_dropped && !read_words.iter().any(searches_something) {
+        read_words = words
+            .iter()
+            .map(|word| std::borrow::Cow::Borrowed(*word))
+            .collect();
+        pieces_dropped = false;
+    }
+    // Otherwise a word whose pieces were all it searched for goes whole.
+    for (word, read) in words.iter().zip(&mut read_words) {
+        if is_leftover(word, read) {
+            *read = std::borrow::Cow::Borrowed("");
+        }
+    }
+    let term_ends: Vec<Vec<usize>> = read_words
+        .iter()
+        .map(|word| {
+            fts_term_spans(word)
+                .into_iter()
+                .map(|span| span.end)
+                .collect()
+        })
+        .collect();
+    let code_first = |list: Vec<usize>| -> Vec<usize> {
+        let (code, plain): (Vec<usize>, Vec<usize>) = list
+            .into_iter()
+            .partition(|&i| is_code_shaped_word(&read_words[i]));
+        code.into_iter().chain(plain).collect()
+    };
+    let terms = code_first((0..read_words.len()).collect());
+    let names = code_first(
+        (0..read_words.len())
+            .filter(|&i| SEEDER_SYMBOL_TOKEN.is_match(query_word_core(&read_words[i])))
+            .collect(),
+    );
+    let mut kept = vec![0usize; read_words.len()];
+    keep_within_terms(&terms, MAX_QUERY_TERMS, &read_words, &term_ends, &mut kept);
+    keep_within_terms(
+        &names,
+        MAX_QUERY_SYMBOLS,
+        &read_words,
+        &term_ends,
+        &mut kept,
+    );
+    BoundedWords {
+        read: read_words,
+        kept,
+        pieces_dropped,
+    }
+}
+
+/// What explore's entry-point search reads of a query
+/// ([`explore_search_query`]).
+struct ExploreSearchQuery<'a> {
+    /// The words the identifier-segment seeds, the exact-name lookups and
+    /// the multi-segment seeds read.
+    words: std::borrow::Cow<'a, str>,
+    /// The text the full-text search reads, and the query's filters as the
+    /// parser reads them in the query as typed.
+    parsed: ParsedQuery,
+}
+
+/// `query` as explore's entry-point search reads it (upstream #2804): at most
+/// [`MAX_QUERY_TERMS`] full-text terms, and the terms of at most
+/// [`MAX_QUERY_SYMBOLS`] symbol names besides.
+///
+/// The query is parsed once, as typed ([`parse_query`]): its filter words
+/// (`kind:`, `lang:`/`language:`, `path:`, `name:`) are the search's filters
+/// and no part of the bounds or of the piece rule, and the bounded text is
+/// handed to the search as text ([`search_parsed_nodes`]), never parsed
+/// again, so no word of it becomes a filter and no quote pairs anew. A
+/// `kind:` filter does not narrow explore as it narrows search: the search
+/// adds its kind to [`HIGH_VALUE_KINDS`], the kinds explore asks for.
+///
+/// Terms are counted as the full-text search reads them ([`fts_terms`]): the
+/// FTS syntax characters split a word, so a compact JSON paste without
+/// whitespace is thousands of terms and `Engine::ServeHTTP` is two. A
+/// word's pieces ([`without_pieces`]) are not searched unless they are all
+/// the query has, a word holding a `"` included; a word they were all of
+/// (`12:5`, `I'd`, `f(1)`) goes whole then ([`is_leftover`]), so
+/// `createSourceFile 12:5` is searched and scored as `createSourceFile`.
+///
+/// The words are the text's distinct whitespace-separated words; the symbol
+/// names are those of them shaped like one (`SEEDER_SYMBOL_TOKEN`, without
+/// the punctuation around them). Both lists put code-shaped words first and
+/// keep their order otherwise, so a long paste is searched by its identifiers
+/// and its opening words; each keeps words whole while they fit its bound,
+/// and the word that would pass it is cut after the terms that fit, so a
+/// pasted blob is searched by its first terms as one word. A query that drops
+/// no word that way is searched as typed, byte for byte, but for its pieces;
+/// otherwise the text is the words either list keeps, once each, in the order
+/// they first appear, without the pieces of any of them.
+fn explore_search_query(query: &str) -> ExploreSearchQuery<'_> {
+    let mut parsed = parse_query(query);
+    // A filter word starts and ends at whitespace, so it holds whole
+    // whitespace-separated words.
+    let filters = filter_word_spans(query);
+    let in_filter = |word: &str| {
+        let at = word.as_ptr() as usize - query.as_ptr() as usize;
+        let i = filters.partition_point(|span| span.end <= at);
+        filters.get(i).is_some_and(|span| span.contains(&at))
+    };
+    let mut words: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for word in query.split_whitespace().filter(|word| !in_filter(word)) {
+        if seen.insert(word) {
+            words.push(word);
+        }
+    }
+    let bounded = bound_words(&words, without_pieces);
+    if bounded.keeps_every_word() {
+        if !bounded.pieces_dropped {
+            return ExploreSearchQuery {
+                words: std::borrow::Cow::Borrowed(query),
+                parsed,
+            };
+        }
+        // Taking a piece out keeps the characters around it, and a leftover
+        // goes from both texts, so the parser's text holds the same
+        // whitespace-separated words as the query's text, and the word that
+        // searches something stays in both. The filters stay those of the
+        // query as typed: nothing parses the words again, though a word
+        // without its pieces can read as a filter (`kind:"class"x`).
+        parsed.text = text_without_pieces(&parsed.text, |_| false);
+        return ExploreSearchQuery {
+            words: std::borrow::Cow::Owned(text_without_pieces(query, in_filter)),
+            parsed,
+        };
+    }
+    // Past the bounds the text is built anew and only searched.
+    let text = bounded
+        .read
+        .iter()
+        .zip(&bounded.kept)
+        .filter(|(_, len)| **len > 0)
+        .map(|(word, &len)| &word[..len])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let words = std::iter::once(text.as_str())
+        .chain(filters.iter().map(|span| &query[span.clone()]))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    parsed.text = text;
+    ExploreSearchQuery {
+        words: std::borrow::Cow::Owned(words),
+        parsed,
+    }
+}
+
+/// The words explore's search reads of `query` ([`explore_search_query`]).
+#[cfg(test)]
+fn bounded_search_query(query: &str) -> std::borrow::Cow<'_, str> {
+    explore_search_query(query).words
+}
+
 fn is_container(kind: NodeKind) -> bool {
     matches!(
         kind,
@@ -8159,6 +8552,867 @@ mod tests {
                 "Engine::ServeHTTP",
             ]
         );
+    }
+
+    /// `n` distinct lowercase words that name nothing (upstream's `filler`).
+    fn filler_words(n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let first = char::from(b'a' + (i % 26) as u8);
+                let second = char::from(b'a' + ((i / 26) % 26) as u8);
+                format!("word{first}{second}x")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_query_within_the_word_bounds_is_searched_byte_for_byte() {
+        let bag = "AuthService AuthController TokenStore SessionManager UserRepository \
+                   PasswordHasher JwtStrategy RefreshTokenService LoginHandler LogoutHandler \
+                   AuthGuard RolesGuard PermissionService AuditLogger RateLimiter CsrfMiddleware";
+        assert!(matches!(
+            bounded_search_query(bag),
+            std::borrow::Cow::Borrowed(q) if q == bag
+        ));
+        let full = filler_words(MAX_QUERY_TERMS).join("  ");
+        assert!(matches!(
+            bounded_search_query(&full),
+            std::borrow::Cow::Borrowed(q) if q == full
+        ));
+        // A repeated word counts once.
+        let repeated = format!("{} {}", full, filler_words(3).join(" "));
+        assert!(matches!(
+            bounded_search_query(&repeated),
+            std::borrow::Cow::Borrowed(q) if q == repeated
+        ));
+    }
+
+    #[test]
+    fn the_word_bounds_are_upstreams_64_names_and_128_terms() {
+        // 128 plain words are searched whole; a 129th is dropped.
+        let words = filler_words(129);
+        let whole = words[..128].join(" ");
+        assert!(matches!(
+            bounded_search_query(&whole),
+            std::borrow::Cow::Borrowed(q) if q == whole
+        ));
+        assert_eq!(bounded_search_query(&words.join(" ")), whole);
+        // Past 128 words that name nothing, 64 names are still kept.
+        let numbers: Vec<String> = (0..128).map(|i| format!("{i}")).collect();
+        let names = filler_words(65);
+        let query = format!("{} {}", numbers.join(" "), names.join(" "));
+        assert_eq!(
+            bounded_search_query(&query),
+            format!("{} {}", numbers.join(" "), names[..64].join(" "))
+        );
+    }
+
+    #[test]
+    fn a_long_query_keeps_its_first_terms_and_its_code_shaped_words() {
+        let fillers = filler_words(300);
+        let query = format!(
+            "{} zebrafinchquota where does OrderStateMachine call load_order Engine::ServeHTTP or app.isPackaged run?",
+            fillers.join(" ")
+        );
+        let bounded = bounded_search_query(&query);
+        let words: Vec<&str> = bounded.split(' ').collect();
+        assert!(
+            words.len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{}",
+            words.len()
+        );
+        for code in [
+            "OrderStateMachine",
+            "load_order",
+            "Engine::ServeHTTP",
+            "app.isPackaged",
+        ] {
+            assert!(words.contains(&code), "{code} dropped");
+        }
+        assert!(!words.contains(&"zebrafinchquota"));
+        // The terms that are kept: the code-shaped words, then the opening
+        // plain words in order; kept words keep the order they came in. The
+        // full-text search reads `Engine::ServeHTTP` as two terms, so the
+        // four code-shaped words hold five of the 128.
+        assert_eq!(words[0], "wordaax");
+        assert_eq!(
+            words.iter().filter(|w| w.starts_with("word")).count(),
+            MAX_QUERY_TERMS - 5
+        );
+        assert_eq!(words.last(), Some(&"app.isPackaged"));
+    }
+
+    #[test]
+    fn a_long_query_of_other_tokens_still_keeps_its_first_symbol_names() {
+        // Tokens no identifier is shaped like fill the terms; the names list
+        // still keeps the first plain names after them.
+        let numbers: Vec<String> = (0..200).map(|i| format!("{i}")).collect();
+        let query = format!("{} alpha beta gamma", numbers.join(" "));
+        let bounded = bounded_search_query(&query);
+        let words: Vec<&str> = bounded.split(' ').collect();
+        assert_eq!(words.len(), MAX_QUERY_TERMS + 3);
+        assert_eq!(&words[MAX_QUERY_TERMS..], ["alpha", "beta", "gamma"]);
+    }
+
+    /// The terms the full-text search gets for `query`, as it splits them.
+    fn fts_term_list(query: &str) -> Vec<&str> {
+        codegraph_store::queries::fts_terms(query).collect()
+    }
+
+    /// Whether a full-text term holds one letter or digit and no more.
+    fn one_letter_or_digit(term: &str) -> bool {
+        term.chars().filter(|c| c.is_alphanumeric()).count() == 1
+    }
+
+    /// Whether a full-text term holds digits and no letter.
+    fn digits_alone(term: &str) -> bool {
+        let alphanumerics: Vec<char> = term.chars().filter(|c| c.is_alphanumeric()).collect();
+        !alphanumerics.is_empty() && alphanumerics.iter().all(|c| c.is_numeric())
+    }
+
+    /// A compact JSON response of about `chars` characters and no whitespace.
+    fn json_paste(chars: usize) -> String {
+        let mut records = Vec::new();
+        let mut i = 0usize;
+        loop {
+            records.push(format!(
+                r#"{{"id":"rec-{i:04}","userId":"usr_{:x}","createdAt":"2026-11-{:02}T10:{:02}:00.000Z","status":"active","priceCents":{},"tags":["beta","vip"],"meta":{{"traceId":"t{:08x}","retry":{}}}}}"#,
+                i * 7919,
+                i % 28 + 1,
+                i % 60,
+                i * 31,
+                i * 104_729,
+                i % 3
+            ));
+            let paste = format!(r#"{{"data":[{}],"hasMore":true}}"#, records.join(","));
+            if paste.len() >= chars {
+                return paste;
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn a_long_paste_without_whitespace_gives_the_search_at_most_128_terms() {
+        // A whitespace word is no unit of the bound: the full-text search
+        // splits a compact JSON paste into thousands of terms.
+        let paste = json_paste(10_000);
+        assert!(!paste.contains(char::is_whitespace));
+        assert!(fts_term_list(&paste).len() > 1_000);
+        let bounded = bounded_search_query(&paste);
+        let terms = fts_term_list(&bounded);
+        assert!(terms.len() <= MAX_QUERY_TERMS, "{} terms", terms.len());
+        // It is searched by its first terms, as one word, without the terms
+        // of one letter or digit (the `1,` of `"retry":1,`) or of digits
+        // alone (the `31,` of `"priceCents":31,`, the `00` of `10:00:00`);
+        // every other term is kept whole (`00.000Z`, `rec-0000`, `usr_0`).
+        let first: Vec<&str> = fts_term_list(&paste)
+            .into_iter()
+            .filter(|term| !one_letter_or_digit(term) && !digits_alone(term))
+            .take(MAX_QUERY_TERMS)
+            .collect();
+        assert!(first.contains(&"00.000Z") && first.contains(&"rec-0000"));
+        assert_eq!(terms, first);
+        assert!(!bounded.contains(char::is_whitespace), "{bounded}");
+        // A qualified name of 300 parts is one word and 300 terms.
+        let chain = (0..300)
+            .map(|i| format!("Seg{i}"))
+            .collect::<Vec<_>>()
+            .join("::");
+        let bounded = bounded_search_query(&chain);
+        assert_eq!(fts_term_list(&bounded).len(), MAX_QUERY_TERMS);
+        assert!(chain.starts_with(bounded.as_ref()), "{bounded}");
+    }
+
+    #[test]
+    fn a_long_log_gives_the_search_at_most_128_terms_and_64_names() {
+        // Sixty log lines are 122 distinct whitespace words, within 128, but
+        // well over a thousand terms.
+        let log = (0..60)
+            .map(|i| {
+                format!(
+                    r#"{{"level":30,"time":{},"reqId":"req-{i:03}","msg":"request completed in time","userId":"usr_{:x}","statusCode":200,"responseTime":{}.5}}"#,
+                    1_733_800_000_000u64 + i * 977,
+                    i * 7919,
+                    i * 13
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(log.split_whitespace().collect::<HashSet<_>>().len(), 122);
+        assert!(fts_term_list(&log).len() > 1_000);
+        let bounded = bounded_search_query(&log);
+        let terms = fts_term_list(&bounded);
+        assert!(
+            terms.len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{} terms",
+            terms.len()
+        );
+        // The code-shaped JSON words fill the 128 terms; the words shaped like
+        // a symbol name, which come after them, are kept as names.
+        assert!(terms.contains(&"completed"), "{bounded}");
+        assert!(terms.contains(&"in"), "{bounded}");
+    }
+
+    #[test]
+    fn a_contraction_or_a_possessive_gives_the_search_no_one_letter_term() {
+        let question = "what's the parser's entry point and why doesn't it call createSourceFile?";
+        let bounded = bounded_search_query(question);
+        assert_eq!(
+            fts_term_list(&bounded),
+            [
+                "what",
+                "the",
+                "parser",
+                "entry",
+                "point",
+                "why",
+                "doesn",
+                "it",
+                "call",
+                "createSourceFile?"
+            ]
+        );
+        // Only the letters go: the rest of the query is as it was.
+        assert_eq!(
+            bounded,
+            "what' the parser' entry point and why doesn' it call createSourceFile?"
+        );
+        // A word of one letter stays; so does a word the syntax characters
+        // leave whole, and letters that are all the query has.
+        assert_eq!(
+            fts_term_list(&bounded_search_query("I'm sure a parser's (x) is it")),
+            ["sure", "a", "parser", "x", "is", "it"]
+        );
+        assert!(matches!(
+            bounded_search_query("f(x)"),
+            std::borrow::Cow::Borrowed("f(x)")
+        ));
+        // A digit counts as a letter, punctuation as neither; a word holding
+        // a `"` loses its pieces too, and the rest of a query keeps its
+        // spacing and repeats.
+        assert_eq!(
+            bounded_search_query("retry(3)  {\"count\":1,\"ok\":true}  retry(3)"),
+            "retry()  {\"count\":\"ok\":true}  retry()"
+        );
+    }
+
+    #[test]
+    fn a_query_within_the_bounds_without_a_cut_off_letter_is_searched_byte_for_byte() {
+        for query in [
+            "what is a parser and how do I call it",
+            "render(props) leaf(entry) Engine::ServeHTTP \"quoted words\"",
+            "  a  (x)  'single'  ",
+        ] {
+            assert!(
+                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
+                "{query}"
+            );
+        }
+        // 64 pasted calls are 128 terms.
+        let calls = filler_words(128)
+            .chunks(2)
+            .map(|pair| format!("{}({})", pair[0], pair[1]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(fts_term_list(&calls).len(), MAX_QUERY_TERMS);
+        assert!(matches!(
+            bounded_search_query(&calls),
+            std::borrow::Cow::Borrowed(q) if q == calls
+        ));
+    }
+
+    /// The kinds, languages, paths and names `query` filters by.
+    fn query_filters(
+        query: &str,
+    ) -> (
+        Vec<NodeKind>,
+        Vec<codegraph_core::types::Language>,
+        Vec<String>,
+        Vec<String>,
+    ) {
+        let parsed = codegraph_graph::query::parse_query(query);
+        (
+            parsed.kinds,
+            parsed.languages,
+            parsed.path_filters,
+            parsed.name_filters,
+        )
+    }
+
+    #[test]
+    fn a_filter_word_is_kept_whole_and_outside_the_bounds() {
+        // A filter's value of one letter is no cut-off piece.
+        for query in [
+            "lang:c settings table",
+            "language:c settings table",
+            "lang:C settings table",
+            "path:x settings table",
+            "name:x kind:function settings table",
+        ] {
+            assert!(
+                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
+                "{query}"
+            );
+        }
+        // The other words still lose theirs.
+        assert_eq!(
+            bounded_search_query("what's lang:c in path:x"),
+            "what' lang:c in path:x"
+        );
+        // Filter words hold none of the 128 terms.
+        let full = format!(
+            "{} path:src/ lang:c name:x",
+            filler_words(MAX_QUERY_TERMS).join(" ")
+        );
+        assert!(matches!(
+            bounded_search_query(&full),
+            std::borrow::Cow::Borrowed(q) if q == full
+        ));
+        // Past the bounds they are kept whole, wherever they are.
+        let long = format!(
+            "settings path:src/ table {} name:x kind:function lang:C path:\"my dir/\"",
+            filler_words(300).join(" ")
+        );
+        let (_, parsed) = explore_reads(&long);
+        assert_eq!(filters_of(&parsed), query_filters(&long));
+        assert_eq!(query_filters(&long).2, ["src/", "my dir/"]);
+        let text = parsed.text;
+        assert!(
+            fts_term_list(&text).len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{text}"
+        );
+        assert!(text.starts_with("settings table wordaax "), "{text}");
+        // A paste cut inside a quoted string leaves no quote open over the
+        // filter words after it.
+        let mut cut_in_a_string = false;
+        for lead in 0..4 {
+            let lead = (0..lead).map(|i| format!("ab{i}:")).collect::<String>();
+            let paste = format!("{lead}{}", json_paste(10_000));
+            let query = format!("settings {paste} path:src/ lang:c");
+            assert_eq!(query_filters(&query).2, ["src/"]);
+            let (_, parsed) = explore_reads(&query);
+            assert_eq!(
+                filters_of(&parsed),
+                query_filters(&query),
+                "{}",
+                parsed.text
+            );
+            let cut = parsed
+                .text
+                .split(' ')
+                .find(|word| word.starts_with(&format!("{lead}{{\"data\"")))
+                .expect("the paste, cut");
+            cut_in_a_string |= cut.matches('"').count() % 2 == 1;
+        }
+        assert!(cut_in_a_string);
+    }
+
+    #[test]
+    fn an_identifier_keeps_its_part_of_one_letter_or_digit() {
+        // `_` and `$` join the parts of an identifier, so a symbol name such
+        // as `x13_1` is searched as typed.
+        for query in ["x13_1", "where is is_a set", "get_x or $a", "point.x_1"] {
+            assert!(
+                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_filter_value_keeps_every_word_of_it() {
+        assert_eq!(
+            bounded_search_query("path:\"a dir's/\" what's"),
+            "path:\"a dir's/\" what'"
+        );
+    }
+
+    /// What explore's entry-point search reads of `query`: the words its
+    /// seeds and exact-name lookups read, and the text and the filters it
+    /// searches with.
+    fn explore_reads(
+        query: &str,
+    ) -> (
+        std::borrow::Cow<'_, str>,
+        codegraph_graph::query::ParsedQuery,
+    ) {
+        let search = explore_search_query(query);
+        (search.words, search.parsed)
+    }
+
+    /// The kinds, languages, paths and names of a parsed query.
+    fn filters_of(
+        parsed: &codegraph_graph::query::ParsedQuery,
+    ) -> (
+        Vec<NodeKind>,
+        Vec<codegraph_core::types::Language>,
+        Vec<String>,
+        Vec<String>,
+    ) {
+        (
+            parsed.kinds.clone(),
+            parsed.languages.clone(),
+            parsed.path_filters.clone(),
+            parsed.name_filters.clone(),
+        )
+    }
+
+    /// `query` reaches explore's search as typed: the same words, text and
+    /// filters.
+    #[track_caller]
+    fn assert_read_as_typed(query: &str) {
+        let (words, parsed) = explore_reads(query);
+        assert!(
+            matches!(words, std::borrow::Cow::Borrowed(q) if q == query),
+            "{query:?} read as {words:?}"
+        );
+        assert_eq!(
+            parsed,
+            codegraph_graph::query::parse_query(query),
+            "{query}"
+        );
+    }
+
+    #[test]
+    fn a_word_holding_a_quote_keeps_the_filters_after_it() {
+        // The full-text search drops the operator words `AND`, `OR`, `NOT`
+        // and `NEAR`. The query is parsed once, as typed, so the quotes pair
+        // as typed and the filters after a quoted word still filter, though
+        // the word loses its pieces.
+        for (query, read) in [
+            (
+                "{\"and\":[1,2]} path:src/ settings table",
+                "{\"and\": path:src/ settings table",
+            ),
+            (
+                "{\"or\":1} lang:c settings table",
+                "{\"or\": lang:c settings table",
+            ),
+            (
+                "settings table {\"not\":0} lang:c",
+                "settings table {\"not\": lang:c",
+            ),
+            (
+                "where is settings_table loaded {\"or\":1} lang:c",
+                "where is settings_table loaded {\"or\": lang:c",
+            ),
+            (
+                "{\"retry\":1,\"near\":2} name:x",
+                "{\"retry\":\"near\": name:x",
+            ),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert_eq!(words, read, "{query}");
+            assert_eq!(filters_of(&parsed), query_filters(query), "{query}");
+            assert_eq!(
+                parsed.text,
+                codegraph_graph::query::parse_query(read).text,
+                "{query}"
+            );
+        }
+        assert_eq!(
+            filters_of(&explore_reads("{\"or\":1} lang:c settings table").1).1,
+            [codegraph_core::types::Language::C]
+        );
+        // Losing a piece can leave a word that would parse as a filter; the
+        // filters stay those of the query as typed, which has none.
+        let (words, parsed) = explore_reads("kind:\"class\"x settings");
+        assert_eq!(words, "kind:\"class\" settings");
+        assert_eq!(
+            filters_of(&parsed),
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        );
+        assert_eq!(parsed.text, "kind:\"class\" settings");
+    }
+
+    /// A compact JSON paste of `points` points and no whitespace:
+    /// `[{"x":119.6,"y":18.9},…]`.
+    fn points_paste(points: usize) -> String {
+        let points = (0..points)
+            .map(|i| {
+                format!(
+                    "{{\"x\":{}.{},\"y\":{}.{}}}",
+                    10 + i * 37 % 170,
+                    i % 10,
+                    10 + i * 53 % 80,
+                    (i * 7) % 10
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("[{points}]")
+    }
+
+    #[test]
+    fn a_word_holding_a_quote_loses_its_pieces_as_any_word_does() {
+        // Explore parses a query once and never parses the words it reads
+        // again, so a `"` is no reason to keep a piece: the `t` of a quoted
+        // `can't`, the `x` and `1}` of `{"x":1}` and the keys of a compact
+        // JSON paste within the bounds each cost a prefix read.
+        for (query, read, terms) in [
+            (
+                "why does the checker report \"can't find name\" for createSourceFile",
+                "why does the checker report \"can' find name\" for createSourceFile",
+                &[
+                    "why",
+                    "does",
+                    "the",
+                    "checker",
+                    "report",
+                    "can",
+                    "find",
+                    "name",
+                    "for",
+                    "createSourceFile",
+                ][..],
+            ),
+            (
+                "{\"x\":1} createSourceFile",
+                "createSourceFile",
+                &["createSourceFile"][..],
+            ),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert_eq!(words, read, "{query}");
+            assert_eq!(fts_term_list(&parsed.text), terms, "{query}");
+        }
+        // 31 points are 125 terms, within the bounds: after a word, the 62
+        // keys go, and so do the 62 numbers, and then the paste, nothing but
+        // its syntax characters, goes whole.
+        let paste = points_paste(31);
+        assert_eq!(fts_term_list(&paste).len(), 125);
+        let prompt = format!("why {paste}");
+        assert!(fts_term_list(&prompt).len() <= MAX_QUERY_TERMS);
+        let (words, parsed) = explore_reads(&prompt);
+        assert_eq!(parsed.text, "why");
+        assert_eq!(words, "why");
+    }
+
+    #[test]
+    fn a_piece_is_a_whole_term_of_the_full_text_search() {
+        // A term of one letter or digit goes from a word the search reads as
+        // two or more terms, and nothing else: an operator word the search
+        // drops is no term and moves no cut, and the characters around the
+        // term stay. A word read as one term keeps it (`or:2`).
+        assert_eq!(bounded_search_query("why foo(NOT)b"), "why foo(NOT)");
+        assert_eq!(
+            bounded_search_query("why (and)x:1 or:2 call"),
+            "why (and): or:2 call"
+        );
+        // A word that is no filter stays none.
+        assert_eq!(
+            bounded_search_query("settings table lang:x"),
+            "settings table lang:"
+        );
+        let (_, parsed) = explore_reads("settings table lang:x");
+        assert_eq!(parsed.text, "settings table lang:");
+        assert!(parsed.languages.is_empty());
+    }
+
+    #[test]
+    fn a_query_read_in_place_parses_as_the_search_reads_it() {
+        // Within the bounds the pieces come out of the words in place and
+        // every `"` and syntax character stays, so the words the seeds read
+        // parse as the text and the filters the search gets.
+        for query in [
+            "what's lang:c in path:x",
+            "path:\"a dir's/\" what's",
+            "\"foo what's bar\" kind:function doesn't",
+            "retry(3)  {\"count\":1,\"ok\":true}  retry(3)",
+            "why (and)x:1 or:2 call s:path:src/ lang:x'c kind:class:x",
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert!(matches!(words, std::borrow::Cow::Owned(_)), "{query}");
+            assert_eq!(
+                codegraph_graph::query::parse_query(&words),
+                parsed,
+                "{query}"
+            );
+            assert_eq!(
+                filters_of(&parsed),
+                query_filters(query),
+                "{query}: {words}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_term_keeps_its_parts_of_one_letter_or_digit() {
+        // The search reads `Point.x` as the phrase `point x*`: a dotted
+        // name, a version or a number is one term, searched whole.
+        for query in [
+            "i18n.t",
+            "Point.x",
+            "a.b.c",
+            "where is i18n.t defined",
+            "where is Point.x defined",
+            "a.b.c Point",
+            "x13_1.y",
+            "which Parser reads 10.0, 20.5 and node.a?",
+            "bump v1.2.3 to 2.25",
+            "10.0, 20.5, 30.1, 40.2",
+            "settings table lang:python.x",
+            "x. (y) a",
+            "1.5, 2.5",
+        ] {
+            assert_read_as_typed(query);
+        }
+        // `lang:python.x` names no language, so it is text, not a filter.
+        assert!(
+            explore_reads("settings table lang:python.x")
+                .1
+                .languages
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_number_a_syntax_character_cut_off_is_no_term() {
+        // The search reads `"10.0,"*` as the phrase `10 0*`, so a number cut
+        // off a longer word costs a prefix read as a letter does, and a
+        // pasted list of points is little else. Explore searches the
+        // question around it.
+        for points in [31, 63] {
+            let paste = points_paste(points);
+            assert!(fts_term_list(&paste).iter().any(|term| digits_alone(term)));
+            let question = format!("where is the Point type declared {paste}");
+            let (words, parsed) = explore_reads(&question);
+            let terms = ["where", "is", "the", "Point", "type", "declared"];
+            assert_eq!(fts_term_list(&parsed.text), terms, "{points} points");
+            assert_eq!(fts_term_list(&words), terms, "{points} points");
+            let numbers: Vec<&str> = fts_term_list(&parsed.text)
+                .into_iter()
+                .filter(|term| digits_alone(term))
+                .collect();
+            assert!(numbers.is_empty(), "{points} points: {numbers:?}");
+        }
+        // Only the number goes, whatever stands around it: a term with a
+        // letter in it stays whole (`x86_64`, `parser.ts`).
+        for (query, read) in [
+            ("why {\"retry\":3} fails", "why {\"retry\": fails"),
+            (
+                "{\"count\":10,\"ok\":true} createSourceFile",
+                "{\"count\":\"ok\":true} createSourceFile",
+            ),
+            ("parser.ts:123:45 throws", "parser.ts:: throws"),
+            ("retry(42) x86_64:1.5", "retry() x86_64:"),
+        ] {
+            assert_eq!(bounded_search_query(query), read, "{query}");
+        }
+        // A paste that is nothing but such terms is searched as typed, as
+        // any query of pieces alone is: within the bounds whole, past them
+        // by its first 128 terms.
+        assert_read_as_typed(&points_paste(31));
+        let paste = points_paste(63);
+        let bounded = bounded_search_query(&paste);
+        assert_eq!(
+            fts_term_list(&bounded),
+            fts_term_list(&paste)[..MAX_QUERY_TERMS]
+        );
+    }
+
+    #[test]
+    fn a_number_word_and_a_term_holding_a_letter_stay_whole() {
+        // A number that is a word of its own is one term, searched as typed;
+        // a term holding a letter keeps its digits and its parts.
+        for query in [
+            "answer 42 please",
+            "port 8080 and 10.0, 20.5",
+            "(42) \"10.0\" 2.5",
+            "x86_64",
+            "build x86_64 v1.2.3 for arm64",
+            "Point.x",
+            "i18n.t",
+            "where is i18n.t defined",
+            "2026-11-01T10 rec-0000 usr_0",
+        ] {
+            assert_read_as_typed(query);
+        }
+    }
+
+    #[test]
+    fn a_contraction_end_after_an_apostrophe_is_no_term() {
+        // The `ve` of `should've` is a prefix read of every word starting
+        // with `ve`; it names nothing the question asks about.
+        let (words, parsed) = explore_reads("Debug.assert \"should've been\" checked");
+        assert_eq!(words, "Debug.assert \"should' been\" checked");
+        assert_eq!(
+            fts_term_list(&parsed.text),
+            ["Debug.assert", "should", "been", "checked"]
+        );
+        assert!(!fts_term_list(&parsed.text).contains(&"ve"));
+        for (query, read) in [
+            (
+                "we'll see why you're here and they've left",
+                "we' see why you' here and they' left",
+            ),
+            ("WE'LL see THEY'VE and You'Re", "WE' see THEY' and You'"),
+            ("I've, you'll. it's done", "you' it' done"),
+            ("I'd say I'm sure it isn't", "say sure it isn'"),
+        ] {
+            assert_eq!(bounded_search_query(query), read, "{query}");
+        }
+        // Only an end of a contraction right after a `'` goes: other words
+        // after one, the same letters after another character, and a word
+        // that is one term stay. Each query holds a word that stays, so it is
+        // no query of pieces alone, which would be searched as typed anyway.
+        let two_or_more_letters = |query: &str| -> Vec<String> {
+            fts_term_list(query)
+                .into_iter()
+                .filter(|term| term.chars().filter(|c| c.is_alphanumeric()).count() > 1)
+                .map(str::to_string)
+                .collect()
+        };
+        for query in [
+            "ma'am o'er y'all settings",
+            "{\"ve\":\"ll\"} re:ll settings",
+            "the 've' and 'll' suffixes",
+        ] {
+            let bounded = bounded_search_query(query);
+            assert_eq!(
+                two_or_more_letters(&bounded),
+                two_or_more_letters(query),
+                "{query}: {bounded}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_of_pieces_alone_goes_whole_beside_a_word_that_stays() {
+        // `12:5` is the pieces `12` and `5`, and the `:` they leave would be
+        // a word of its own to the search and its scoring: the definitions
+        // of `createSourceFile` earn no exact-name bonus from
+        // `createSourceFile :`. Beside a word that searches something, such
+        // a word goes whole, with the whitespace before it.
+        let mut wrong = Vec::new();
+        for (query, read) in [
+            ("createSourceFile 12:5", "createSourceFile"),
+            ("10:30 createSourceFile", "createSourceFile"),
+            (
+                "127.0.0.1:8080 createSourceFile path:src/",
+                "createSourceFile path:src/",
+            ),
+            ("Range 1.5:2.5", "Range"),
+            ("x:1 Range", "Range"),
+            ("I'd Parser", "Parser"),
+            ("Node a'b", "Node"),
+            ("f(1) createSourceFile f(2)", "createSourceFile"),
+            (
+                "lang:typescript 4.0.0:4.9.5 Symbol",
+                "lang:typescript Symbol",
+            ),
+            ("why I'd see 12:5 in Range", "why see in Range"),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            if words != read
+                || parsed.text != codegraph_graph::query::parse_query(read).text
+                || filters_of(&parsed) != query_filters(query)
+            {
+                wrong.push(format!("{query:?}: {words:?}, text {:?}", parsed.text));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Past the bounds the same: no word of the text is such a leftover.
+        let query = format!("12:5 {} x:1 I'd a'b", filler_words(200).join(" "));
+        let (words, parsed) = explore_reads(&query);
+        for text in [&*words, parsed.text.as_str()] {
+            assert!(text.starts_with(&filler_words(1)[0]), "{text}");
+            let leftovers: Vec<&str> = text
+                .split_whitespace()
+                .filter(|word| !word.chars().any(char::is_alphanumeric))
+                .collect();
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
+        // A query of such words alone is still searched as typed.
+        for query in ["x:1", "I'd", "a'b", "12:5 10:30", "f(x)", "{\"a\":\"1\"}"] {
+            assert_read_as_typed(query);
+        }
+        // A word without pieces stays as typed, though it holds no letter or
+        // digit, beside a leftover that goes too, within the bounds and past
+        // them.
+        for query in [
+            "createSourceFile ->",
+            "- Range ?",
+            "createSourceFile 12 : 5",
+        ] {
+            assert_read_as_typed(query);
+        }
+        for (query, read) in [
+            ("createSourceFile -> 12:5", "createSourceFile ->"),
+            ("- x:1 Range ?", "- Range ?"),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert_eq!((&*words, parsed.text.as_str()), (read, read), "{query}");
+        }
+        let query = format!("-> 12:5 {} x:1", filler_words(200).join(" "));
+        let (words, parsed) = explore_reads(&query);
+        for text in [&*words, parsed.text.as_str()] {
+            assert!(
+                text.starts_with(&format!("-> {} ", filler_words(1)[0])),
+                "{text}"
+            );
+        }
+    }
+
+    /// Thirty log lines whose quoted messages hold a `path:` word, after a
+    /// question.
+    fn log_quoting_paths() -> String {
+        let lines = (0..30)
+            .map(|i| {
+                format!(
+                    "2026-12-10T10:00:{i:02}.{:03}Z INFO \"request served path:/api/v1/item{i} in {}ms\"",
+                    i * 7 % 1000,
+                    10 + i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("why is the settings table slow? log:\n{lines}")
+    }
+
+    #[test]
+    fn a_long_log_quoting_a_filter_word_gives_the_search_no_filter() {
+        // Inside the quotes `path:/api/v1/item0` is text; past the bounds it
+        // stays text.
+        let log = log_quoting_paths();
+        let none = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(query_filters(&log), none);
+        assert!(fts_term_list(&log).len() > MAX_QUERY_TERMS);
+        let (_, parsed) = explore_reads(&log);
+        assert_eq!(filters_of(&parsed), none, "{}", parsed.text);
+        assert!(
+            parsed
+                .text
+                .starts_with("why is the settings table slow? log: "),
+            "{}",
+            parsed.text
+        );
+        let terms = fts_term_list(&parsed.text);
+        assert!(
+            terms.len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{} terms",
+            terms.len()
+        );
+        assert!(terms.contains(&"/api/v1/item0"), "{}", parsed.text);
+    }
+
+    #[test]
+    fn code_shaped_words_have_a_hump_an_underscore_or_a_qualifier() {
+        for word in [
+            "getUser",
+            "load_order",
+            "Engine::ServeHTTP",
+            "app.isPackaged,",
+            "v2Api",
+            "(_private)",
+            "os.path",
+        ] {
+            assert!(is_code_shaped_word(word), "{word}");
+        }
+        for word in ["Parser", "parser", "end.", "WARN", "e.", "2026-11-27", "--"] {
+            assert!(!is_code_shaped_word(word), "{word}");
+        }
     }
 
     fn wanted(

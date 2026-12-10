@@ -130,6 +130,37 @@ next `sync` still finds it.
 
 Git runs without optional locks, so `status` never rewrites `.git/index`.
 
+### Search query syntax
+
+`search`, and the MCP `codegraph_search` tool, read field filters out of the
+query; the other words are the text it searches for:
+
+| Filter                                   | Keeps                                  |
+| ---------------------------------------- | -------------------------------------- |
+| `kind:<kind>`                            | symbols of that kind (`kind:function`) |
+| `lang:<language>`, `language:<language>` | symbols in that language               |
+| `path:<text>`                            | symbols whose file path contains text  |
+| `name:<text>`                            | symbols whose name contains text       |
+
+A `kind:` or `lang:` value that names no kind or language stays a word of the
+text, so `lang:ts` is searched as the two words `lang` and `ts`, and
+`-k/--kind` adds a kind as `kind:` does. `path:` and `name:` match a
+case-insensitive substring, with Unicode case folded (`path:ünicode/` finds
+`Ünicode/`), and read `%` and `_` as themselves; a value with spaces can be
+quoted (`path:"my dir/"`). The values of one filter are alternatives, and
+different filters must all hold: `path:src/ path:lib/ name:handler` keeps the
+handlers under `src/` or `lib/`.
+
+The text is matched as word prefixes in the full-text index (`auth` finds
+`AuthService`), then, when that finds nothing, as a substring of names and
+qualified names, then as a name within one or two typos. The filters apply in
+each of these before its limit, so `search "authenticate path:product/" -l 1`
+returns the best match under `product/` however many symbols elsewhere rank
+higher, and a query of filters alone ranks the symbols they keep. In the
+text, `(`, `)`, `^`, `"`, `'`, `*`, `:` and `::` separate words, as the index
+separates them in stored text, so `render(props)` searches for `render` and
+`props`; the words `AND`, `OR`, `NOT` and `NEAR` are dropped.
+
 ### Project-path argument contract
 
 Lifecycle commands (`init`, `uninit`, `index`, `sync`, `status`, `unlock`)
