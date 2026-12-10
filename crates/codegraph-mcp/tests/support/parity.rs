@@ -2,8 +2,8 @@
 //!
 //! Runs one MCP request through the rmcp transport and returns the parsed
 //! response `Value`, then structurally compares it against the GOLDEN response.
-//! This is how "rmcp reproduces the golden" is PROVEN across the 15 fixtures
-//! rather than asserted:
+//! This is how "rmcp reproduces the golden" is PROVEN across the
+//! [`GOLDEN_FIXTURES`] rather than asserted:
 //! - [`run_rmcp_stdio`] drives the `CodeGraphHandler` over a `tokio::io::duplex`
 //!   pair with a real rmcp client — exercising rmcp's REAL framing, NOT direct
 //!   method calls.
@@ -115,31 +115,50 @@ pub fn rewrite_project(project: &Path, request: &mut Value) {
 /// An rmcp client that requests protocolVersion 2024-11-05 (the golden's
 /// initialize request), so negotiation lands on 2024-11-05 for parity.
 pub fn golden_client() -> ClientConfig {
+    client_named("golden")
+}
+
+/// [`golden_client`] under another `clientInfo.name`.
+pub fn client_named(name: &str) -> ClientConfig {
     ClientConfig::new(
         ClientCapabilities::default(),
-        Implementation::new("golden", "0"),
+        Implementation::new(name, "0"),
     )
     .with_protocol_version(ProtocolVersion::V_2024_11_05)
 }
 
+/// The `clientInfo.name` an `initialize` request frame gives, if any.
+fn client_name_of(request: &Value) -> Option<&str> {
+    request["params"]["clientInfo"]["name"].as_str()
+}
+
 /// Run one JSON-RPC request frame through the NEW rmcp `CodeGraphHandler` over a
 /// real `tokio::io::duplex` transport driven by an rmcp client — exercising
-/// rmcp's REAL wire framing, NOT direct method calls.
+/// rmcp's REAL wire framing, NOT direct method calls. The client is named as
+/// an `initialize` frame names it, and `golden` otherwise.
 ///
 /// Returns a response `Value` shaped like the old server's `{result: ...}` /
 /// `{error: ...}` envelope so [`assert_parity`] can compare the two.
-pub fn run_rmcp_stdio(project: &Path, mut request: Value) -> Value {
+pub fn run_rmcp_stdio(project: &Path, request: Value) -> Value {
+    let client = client_name_of(&request).unwrap_or("golden").to_string();
+    run_rmcp_stdio_as(project, &client, request)
+}
+
+/// [`run_rmcp_stdio`] with an rmcp client named `client`: the request is sent
+/// once that client's `initialize` handshake is done.
+pub fn run_rmcp_stdio_as(project: &Path, client: &str, mut request: Value) -> Value {
     rewrite_project(project, &mut request);
     let project = project.to_path_buf();
+    let client = client_named(client);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
-    rt.block_on(async move { run_rmcp_stdio_async(&project, request).await })
+    rt.block_on(async move { run_rmcp_stdio_async(&project, client, request).await })
 }
 
-async fn run_rmcp_stdio_async(project: &Path, request: Value) -> Value {
+async fn run_rmcp_stdio_async(project: &Path, client: ClientConfig, request: Value) -> Value {
     let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
 
     let handler = CodeGraphHandler::new(Some(project.to_path_buf()));
@@ -153,7 +172,7 @@ async fn run_rmcp_stdio_async(project: &Path, request: Value) -> Value {
     // `()` client requests LATEST and would negotiate to LATEST. `golden_client`
     // requests 2024-11-05 (what the golden initialize sends), so it negotiates to
     // 2024-11-05 — parity with the hand-rolled server.
-    let client = golden_client()
+    let client = client
         .serve(client_io)
         .await
         .expect("rmcp client handshake");
@@ -296,7 +315,7 @@ pub fn assert_parity(fixture: &str, old: &Value, new: &Value, ctx: &str) {
     let new_result = &new["result"];
 
     match fixture {
-        "initialize" => {
+        "initialize" | "initialize_opencode" => {
             assert_eq!(
                 old_result["protocolVersion"], new_result["protocolVersion"],
                 "{ctx}: protocolVersion (negotiated) mismatch"
@@ -401,9 +420,11 @@ pub fn load_golden(name: &str) -> (Value, Value) {
     (entry["request"].clone(), entry["response"].clone())
 }
 
-/// The 15 golden MCP fixtures (L2 invariant set).
-pub const GOLDEN_FIXTURES: [&str; 15] = [
+/// The golden MCP fixtures every serve path must reach parity with (L2
+/// invariant set).
+pub const GOLDEN_FIXTURES: [&str; 16] = [
     "initialize",
+    "initialize_opencode",
     "tools_list",
     "codegraph_search",
     "codegraph_callers",
@@ -419,3 +440,153 @@ pub const GOLDEN_FIXTURES: [&str; 15] = [
     "error_unknown_tool",
     "error_missing_arg",
 ];
+
+// === What an OpenCode client reads ===========================================
+
+/// The sentence an OpenCode client reads under the instructions' title,
+/// upstream's `OPENCODE_SERVER_KEY_NOTE` (#3403).
+pub const OPENCODE_KEY_NOTE: &str = "In OpenCode each tool's name starts with this server's key, so the tool names below begin with `codegraph_codegraph_`; if the server is registered under another key, that key replaces the first `codegraph_`.";
+
+/// `clientInfo.name`s that are OpenCode's: the match ignores case and the
+/// spaces around the name.
+pub const OPENCODE_CLIENT_NAMES: [&str; 3] = ["opencode", "OpenCode", " opencode "];
+
+/// `clientInfo.name`s that are not OpenCode's, the golden's among them: these
+/// clients read the tool names as the tools are named.
+pub const OTHER_CLIENT_NAMES: [&str; 4] = ["golden", "claude-code", "opencodex", "open code"];
+
+/// A byte that can continue an identifier.
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Each tool name written whole in `text`, not inside a longer identifier:
+/// `codegraph_explore` in "call `codegraph_explore`", but not in
+/// `codegraph_codegraph_explore`.
+pub fn whole_tool_names(text: &str) -> Vec<&'static str> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    for name in codegraph_mcp::schemas::TOOL_NAMES {
+        for (at, _) in text.match_indices(name) {
+            let before = at.checked_sub(1).map(|index| bytes[index]);
+            let after = bytes.get(at + name.len()).copied();
+            if !before.is_some_and(is_name_byte) && !after.is_some_and(is_name_byte) {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
+/// `text` with the tool names an OpenCode client reads put back the way the
+/// tools are named. The plain texts never write `codegraph_codegraph_`, so
+/// this undoes the rewrite exactly.
+fn without_opencode_names(text: &str) -> String {
+    text.replace("codegraph_codegraph_", "codegraph_")
+}
+
+/// Assert `opencode` is the `plain` instructions as an OpenCode client reads
+/// them: every tool named `codegraph_codegraph_<tool>`, none named the plain
+/// way, [`OPENCODE_KEY_NOTE`] on its own paragraph under the title, and
+/// nothing else changed, so the `codegraph` CLI commands read as they do for
+/// every other client.
+pub fn assert_opencode_instructions(plain: &str, opencode: &str, ctx: &str) {
+    assert!(
+        opencode.contains("codegraph_codegraph_explore"),
+        "{ctx}: an OpenCode client must read codegraph_codegraph_explore:\n{opencode}"
+    );
+    assert_eq!(
+        whole_tool_names(opencode),
+        Vec::<&str>::new(),
+        "{ctx}: no tool may be named the way other clients list it:\n{opencode}"
+    );
+    let (title, rest) = opencode
+        .split_once('\n')
+        .unwrap_or_else(|| panic!("{ctx}: instructions without a title line: {opencode}"));
+    let rest = rest
+        .strip_prefix(&format!("\n{OPENCODE_KEY_NOTE}\n"))
+        .unwrap_or_else(|| {
+            panic!("{ctx}: the server key note must follow the title line:\n{opencode}")
+        });
+    assert_eq!(
+        without_opencode_names(&format!("{title}\n{rest}")),
+        plain,
+        "{ctx}: only the tool names and the note may differ from the plain instructions"
+    );
+    assert_eq!(
+        opencode.matches("codegraph init").count(),
+        plain.matches("codegraph init").count(),
+        "{ctx}: the codegraph CLI commands stay as they are"
+    );
+}
+
+/// Every description of a `tools/list` tool: the tool's and its parameters'.
+fn descriptions_mut(tool: &mut Value) -> Vec<&mut Value> {
+    let mut found = Vec::new();
+    let Some(tool) = tool.as_object_mut() else {
+        return found;
+    };
+    for (key, value) in tool.iter_mut() {
+        match key.as_str() {
+            "description" => found.push(value),
+            "inputSchema" => {
+                if let Some(properties) = value.get_mut("properties").and_then(Value::as_object_mut)
+                {
+                    for property in properties.values_mut() {
+                        if let Some(description) = property.get_mut("description") {
+                            found.push(description);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Assert `opencode` is the `plain` `tools/list` tools as an OpenCode client
+/// reads them: the same tools in the same order under the same names, every
+/// description naming the tools `codegraph_codegraph_<tool>`, and nothing but
+/// those names changed.
+pub fn assert_opencode_tools(plain: &Value, opencode: &Value, ctx: &str) {
+    let plain = plain.as_array().expect("plain tools array");
+    let opencode = opencode.as_array().expect("OpenCode tools array");
+    let names = |tools: &[Value]| -> Vec<String> {
+        tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        names(opencode),
+        names(plain),
+        "{ctx}: each tool keeps its name; OpenCode adds the prefix itself"
+    );
+    let mut renamed = 0;
+    for (plain_tool, opencode_tool) in plain.iter().zip(opencode) {
+        let mut undone = opencode_tool.clone();
+        for description in descriptions_mut(&mut undone) {
+            let text = description.as_str().expect("a description is a string");
+            assert_eq!(
+                whole_tool_names(text),
+                Vec::<&str>::new(),
+                "{ctx}: {} names a tool the way other clients list it: {text}",
+                plain_tool["name"]
+            );
+            if text.contains("codegraph_codegraph_") {
+                renamed += 1;
+            }
+            *description = Value::String(without_opencode_names(text));
+        }
+        assert_eq!(
+            &undone, plain_tool,
+            "{ctx}: {} differs beyond the tool names in its descriptions",
+            plain_tool["name"]
+        );
+    }
+    assert!(
+        renamed > 0,
+        "{ctx}: the listed descriptions name tools, so an OpenCode client must read them renamed"
+    );
+}
