@@ -1383,7 +1383,9 @@ to match.
   takes by its own `use` from the standard library or an outside crate, or
   that only its own glob of an outside crate may bring in (past the head,
   and through another module's glob, such a name is no module of the
-  project, two entries below), a module a `#[path]` attribute names, two
+  project, two entries below), a bare name a `use` or a glob binds through
+  a module a `#[path]` attribute names (the `use`'s own import and a module
+  path through it link nothing, three entries below), two
   modules of one name that two globs bring in, a `crate::` with no single root (in a 2015 crate, the root a bare `use`
   path starts from too), a `super::` above one, and a walk deeper than eight
   steps. A file under no manifest knows no outside crate, so there a path
@@ -1449,11 +1451,33 @@ to match.
   or glob (`use futures::q;`, `use std::io;`, `use futures::*;`), for a path
   whose head names an outside crate, and for a bare name the module's own
   globs would bring in (the files below the module re-resolve whole when
-  such a glob comes or goes) (`rust_modules.rs`).
+  such a glob comes or goes) (`rust_modules.rs`). A named `use` whose walk
+  finds no module of the project binds none, so the module's globs count
+  for its name: where `src/m.rs` writes `pub use crate::k::q;`, `src/k.rs`
+  holds no `q` and only an outside crate (`pub use futures::*;`) or std may
+  fill it, and `src/m.rs` also writes `pub use crate::c::*;`, `use
+  crate::m::q::x;` links `c::q`'s `x`, as 76bca39a does. Where the outside
+  crate does export a module `q`, that edge is wrong: Rust binds the named
+  `use` ahead of the glob, so `crate::m::q` is the outside crate's.
 - **A Rust walk through a `#[path]` module that a glob elsewhere reaches
   (known gap, unreleased).** A walk that reaches a module whose file a
-  `#[path]` attribute or a `cfg_attr` path sets can't be followed and falls
-  back to name matching. When such an attribute comes or goes, a sync
+  `#[path]` attribute or a `cfg_attr` path sets can't be followed, whether
+  it reaches the module directly (`use crate::process::reap;` beside
+  `pub(crate) use self::imp::*;`, `crate::process::imp::reap()`) or through
+  a glob or a `use` of another module (`pub(crate) mod unix {
+  pub(crate) use super::imp::*; }` over `#[path = "unix/mod.rs"] mod
+  imp;`). A bare name a `use` or a glob binds through it (`reap()` under
+  `use crate::process::unix::reap;` or `use crate::process::unix::*;`)
+  falls back to name matching; the `use`'s own `imports` edge and a module
+  path through it (`crate::process::unix::reap()`, `unix::reap()` under
+  `use crate::process::unix;`) link nothing. 76bca39a linked the import
+  and the module path through such an inline module's glob, a real edge
+  in tokio among them: `use
+  crate::process::unix::GlobalOrphanQueue;` in `runtime/process.rs:5`
+  (`process/mod.rs` holds `pub(crate) mod unix { pub(crate) use
+  super::imp::*; }`) no longer imports `process/unix/mod.rs`'s
+  `GlobalOrphanQueue`. B-RS2 restores that edge, and must before B's
+  release. When such an attribute comes or goes, a sync
   re-resolves every Rust file. When the edit is elsewhere (a `use`, a glob
   or a cut `use` in another module, or a module file there that comes or
   goes, whose walk reaches such a module, so one state's answer is the
