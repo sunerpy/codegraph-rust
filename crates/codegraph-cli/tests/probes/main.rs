@@ -46556,29 +46556,51 @@ mod explore_ranking {
 
     /// `lang:` narrows the definers a word of several segments that names no
     /// symbol seeds (`loadSettings`, `load(settings)`, `settings*table`), so
-    /// search, explore and context find that language's file alone.
+    /// search, and the entry points of explore and context, keep to that
+    /// language's file. Explore also renders the definitions a camelCase
+    /// word names, which no filter narrows: `loadSettings` adds
+    /// `loadSettingsTable` under `lang:c` as under `path:config.c`.
     #[test]
     fn a_language_filter_narrows_the_definers_a_multi_segment_word_seeds() {
         let project = settings_tables();
         let all = ["config.c", "config.py", "src/config.ts"];
         assert_eq!(search_files(project.root(), "loadSettings"), all);
-        let mut unfiltered = sourced(&explore(project.root(), "loadSettings"));
-        unfiltered.sort();
-        assert_eq!(unfiltered, all);
+        let explored = |query: &str| {
+            let mut files = sourced(&explore(project.root(), query));
+            files.sort();
+            files
+        };
+        assert_eq!(explored("loadSettings"), all);
+        assert_eq!(
+            explored("loadSettings path:config.c"),
+            ["config.c", "src/config.ts"]
+        );
         let mut wrong = Vec::new();
-        for (query, file) in [
-            ("loadSettings lang:c", "config.c"),
-            ("how does loadSettings work lang:python", "config.py"),
-            ("load(settings) table lang:c", "config.c"),
-            ("settings*table lang:c", "config.c"),
-            ("loadSettings lang:typescript", "src/config.ts"),
+        for (query, file, rendered) in [
+            (
+                "loadSettings lang:c",
+                "config.c",
+                &["config.c", "src/config.ts"][..],
+            ),
+            (
+                "how does loadSettings work lang:python",
+                "config.py",
+                &["config.py", "src/config.ts"][..],
+            ),
+            ("load(settings) table lang:c", "config.c", &["config.c"][..]),
+            ("settings*table lang:c", "config.c", &["config.c"][..]),
+            (
+                "loadSettings lang:typescript",
+                "src/config.ts",
+                &["src/config.ts"][..],
+            ),
         ] {
             let files = search_files(project.root(), query);
             if files != [file] {
                 wrong.push(format!("search {query}: {files:?}"));
             }
-            let files = sourced(&explore(project.root(), query));
-            if files != [file] {
+            let files = explored(query);
+            if files != rendered {
                 wrong.push(format!("explore {query}: {files:?}"));
             }
             let files = context_entry_files(project.root(), query);

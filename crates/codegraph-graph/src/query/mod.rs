@@ -146,7 +146,7 @@ pub fn search_parsed_nodes(
         filters,
         &mut results,
     )?;
-    seed_multi_segment_definers(store, words, &kinds, filters, &mut results)?;
+    seed_multi_segment_definers(store, words, &kinds, &languages, filters, &mut results)?;
 
     // The filters once more, before the cut below: every source above applies
     // them already, so this only guards against a source that someday doesn't.
@@ -253,10 +253,13 @@ fn seed_named_nodes(
 ///
 /// A candidate whose name merely CONTAINS the lowercase run without a segment
 /// boundary (`xxprofileinfoxx`) is rejected: a silent miss beats a wrong answer.
+/// The kinds, languages and filters narrow the definers as they narrow every
+/// other source.
 fn seed_multi_segment_definers(
     store: &Store,
     query: &str,
     kinds: &[NodeKind],
+    languages: &[Language],
     filters: Option<&FieldFilters>,
     results: &mut Vec<SearchResult>,
 ) -> rusqlite::Result<()> {
@@ -285,6 +288,9 @@ fn seed_multi_segment_definers(
                 break;
             }
             if !kinds.is_empty() && !kinds.contains(&node.kind) {
+                continue;
+            }
+            if !languages.is_empty() && !languages.contains(&node.language) {
                 continue;
             }
             // A seed slot is not spent on a definer outside the filters.

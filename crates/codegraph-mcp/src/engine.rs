@@ -6847,20 +6847,9 @@ fn without_pieces(word: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// `word` without its pieces ([`without_pieces`]) unless it holds a `"`: a
-/// query within the bounds is searched as typed but for those pieces, and a
-/// word holding a quote is left as typed.
-fn without_unquoted_pieces(word: &str) -> std::borrow::Cow<'_, str> {
-    if word.contains('"') {
-        std::borrow::Cow::Borrowed(word)
-    } else {
-        without_pieces(word)
-    }
-}
-
 /// `text` with each whitespace-separated word but those `as_typed` holds
-/// read by [`without_unquoted_pieces`], its whitespace and repeats kept.
-fn text_without_unquoted_pieces(text: &str, as_typed: impl Fn(&str) -> bool) -> String {
+/// read by [`without_pieces`], its whitespace and repeats kept.
+fn text_without_pieces(text: &str, as_typed: impl Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
@@ -6871,7 +6860,7 @@ fn text_without_unquoted_pieces(text: &str, as_typed: impl Fn(&str) -> bool) -> 
         if as_typed(word) {
             out.push_str(word);
         } else {
-            out.push_str(&without_unquoted_pieces(word));
+            out.push_str(&without_pieces(word));
         }
         rest = &rest[end..];
     }
@@ -7017,7 +7006,7 @@ struct ExploreSearchQuery<'a> {
 /// FTS syntax characters split a word, so a compact JSON paste without
 /// whitespace is thousands of terms and `Engine::ServeHTTP` is two. A
 /// word's pieces ([`without_pieces`]) are not searched unless they are all
-/// the query has; within the bounds, a word holding a `"` keeps them.
+/// the query has, a word holding a `"` included.
 ///
 /// The words are the text's distinct whitespace-separated words; the symbol
 /// names are those of them shaped like one (`SEEDER_SYMBOL_TOKEN`, without
@@ -7046,29 +7035,30 @@ fn explore_search_query(query: &str) -> ExploreSearchQuery<'_> {
             words.push(word);
         }
     }
-    let within = bound_words(&words, without_unquoted_pieces);
-    if within.keeps_every_word() {
-        if !within.pieces_dropped {
+    let bounded = bound_words(&words, without_pieces);
+    if bounded.keeps_every_word() {
+        if !bounded.pieces_dropped {
             return ExploreSearchQuery {
                 words: std::borrow::Cow::Borrowed(query),
                 parsed,
             };
         }
-        // Taking a piece out keeps every `"` and every syntax character, so
-        // the words and filters the parser reads stay the same.
-        parsed.text = text_without_unquoted_pieces(&parsed.text, |_| false);
+        // Taking a piece out keeps every `"` and every whitespace, so the
+        // parser's text holds the same whitespace-separated words as the
+        // query's text. The filters stay those of the query as typed: nothing
+        // parses the words again, though a word without its pieces can read
+        // as a filter (`kind:"class"x`).
+        parsed.text = text_without_pieces(&parsed.text, |_| false);
         return ExploreSearchQuery {
-            words: std::borrow::Cow::Owned(text_without_unquoted_pieces(query, in_filter)),
+            words: std::borrow::Cow::Owned(text_without_pieces(query, in_filter)),
             parsed,
         };
     }
-    // Past the bounds the text is built anew and only searched, so every
-    // word loses its pieces, a quoted one too.
-    let past = bound_words(&words, without_pieces);
-    let text = past
+    // Past the bounds the text is built anew and only searched.
+    let text = bounded
         .read
         .iter()
-        .zip(&past.kept)
+        .zip(&bounded.kept)
         .filter(|(_, len)| **len > 0)
         .map(|(word, &len)| &word[..len])
         .collect::<Vec<_>>()
