@@ -539,8 +539,8 @@ keep their parts of one letter or digit, and a word that is one term, such
 as `a` or `(x)`, is searched as typed. A query that holds nothing but such
 terms (`f(x)`) is searched as typed too, so it can still give the search up
 to 128 prefixes of one letter or digit. A query within both bounds is searched as typed
-but for those terms, and a word in it that holds a `"` keeps them; past a
-bound the text is the words kept, each without them. The query is parsed
+but for those terms, a word holding a `"` included; past a bound the text is
+the words kept, each without them. The query is parsed
 once, as typed: the filter words of the
 [search query syntax](cli.md#search-query-syntax), `kind:`, `lang:`,
 `language:`, `path:` and `name:`, hold none of the 128 or 64 terms and are

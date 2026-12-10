@@ -211,7 +211,7 @@ confined to `codegraph_explore` and `codegraph_status`.
     with it. colby's explore never searches such terms (`extractSearchTerms`
     drops words under three characters). Every other term is searched whole
     (`Point.x`, `i18n.t`, `10.0,`), a word that is one term (`a`, `(x)`)
-    keeps it, within the bounds a word holding a `"` keeps all its terms, and
+    keeps it, a word holding a `"` loses such terms as any other does, and
     a query that holds nothing but such terms is searched as typed, so it can
     still give the search up to 128 prefixes of one letter or digit. Search
     and `codegraph_search` keep them, as colby's `searchNodes` does. The

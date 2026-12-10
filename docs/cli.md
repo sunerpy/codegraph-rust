@@ -143,7 +143,8 @@ query; the other words are the text it searches for:
 | `name:<text>`                            | symbols whose name contains text       |
 
 A `kind:` or `lang:` value that names no kind or language stays a word of the
-text, and `-k/--kind` adds a kind as `kind:` does. `path:` and `name:` match a
+text, so `lang:ts` is searched as the two words `lang` and `ts`, and
+`-k/--kind` adds a kind as `kind:` does. `path:` and `name:` match a
 case-insensitive substring, with Unicode case folded (`path:ünicode/` finds
 `Ünicode/`), and read `%` and `_` as themselves; a value with spaces can be
 quoted (`path:"my dir/"`). The values of one filter are alternatives, and
