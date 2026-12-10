@@ -208,8 +208,9 @@ confined to `codegraph_explore` and `codegraph_status`.
     (the `s` of `what's`, the `t` of `doesn't`, the `1` of `"retry":1,`, the
     `0` of `10.0,`), which the index would read as a prefix matching nearly
     every symbol; colby's explore never searches such runs
-    (`extractSearchTerms` drops words under three characters). A word of one
-    run (`a`, `(x)`) keeps it, and a query that holds nothing but such runs
+    (`extractSearchTerms` drops words under three characters). `_` and `$`
+    join an identifier's parts, so `x13_1` keeps its `1`; a word of one part
+    (`a`, `(x)`) keeps it, and a query that holds nothing but such parts
     is searched as typed, so it can still give the search up to 128
     one-character prefixes. Search and `codegraph_search` keep them, as
     colby's `searchNodes` does. The `kind:`, `lang:`, `path:` and `name:`
