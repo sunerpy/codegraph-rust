@@ -36,8 +36,11 @@
 //!   reaches it of any other, in turn), and what a path finds through the
 //!   modules it brings in: what each module it may name holds below it, in
 //!   turn through the modules its `use`s bind and its own globs bring in, the
-//!   names of those modules, and the namesakes the module's other globs bring
-//!   in, which two of one name leave to name matching. Where the lane can't
+//!   names of those modules (from inside a library's module, every module it
+//!   holds by its file alone, `mod` line or not, as the resolver reads it; a
+//!   root of another target holds only those its `mod` lines declare), and
+//!   the namesakes of those names the module's other globs bring in, which
+//!   two of one name leave to name matching. Where the lane can't
 //!   read a module the glob may name, a path through it may fall back to
 //!   name matching for any name, so the files below the glob's module
 //!   re-resolve whole instead: a glob path from the standard library or an
@@ -512,7 +515,8 @@ impl Rows {
     /// modules it brings in (what each module it may name holds below it,
     /// [`Self::tree_names`]), and through the modules its `use`s bind and
     /// its own globs bring in, in turn; the names of the modules it brings
-    /// in go to `brought`. `false` when it can't read one: a path from
+    /// in go to `brought`, from inside a library's module those it holds by
+    /// their files alone too. `false` when it can't read one: a path from
     /// outside the project, through a `#[path]` module or through a step
     /// that names no module of the project ([`Self::follows`]), no module
     /// it knows by the path's last segment, a module whose braces don't
@@ -576,6 +580,12 @@ impl Rows {
                     }
                 }
             }
+            // From inside, a library's module holds a module by its file
+            // alone, `mod` line or not, as the resolver reads it; a root of
+            // another target, only those its `mod` lines declare.
+            if inside && !self.graph(project_root).is_other_root(&target.file) {
+                brought.extend(self.file_modules(&target.tree_dir()));
+            }
             self.tree_names(&target, project_root, out);
             for (segs, local, visible) in next {
                 match local {
@@ -632,6 +642,25 @@ impl Rows {
             .iter()
             .take_while(|file| file.starts_with(&prefix))
             .cloned()
+            .collect()
+    }
+
+    /// The names of the modules whose files sit right in the directory
+    /// `dir`, before or after this sync: `name` for `{dir}/name.rs` and for
+    /// `{dir}/name/mod.rs`.
+    fn file_modules(&self, dir: &str) -> Vec<String> {
+        let skip = if dir.is_empty() { 0 } else { dir.len() + 1 };
+        self.below(dir)
+            .iter()
+            .filter_map(|file| {
+                let rest = &file[skip..];
+                match rest.split_once('/') {
+                    None => rest.strip_suffix(".rs"),
+                    Some((name, "mod.rs")) => Some(name),
+                    Some(_) => None,
+                }
+                .map(str::to_string)
+            })
             .collect()
     }
 
