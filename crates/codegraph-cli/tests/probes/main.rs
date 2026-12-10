@@ -46499,9 +46499,9 @@ mod explore_ranking {
             .collect()
     }
 
-    /// A word holding a `"` is searched as typed, so the filters after it
-    /// still filter, though the search drops the operator words `AND`, `OR`
-    /// and `NOT` in it; and a `lang:` word that names no language stays text.
+    /// The filters after a word holding a `"` still filter, though the search
+    /// drops the operator words `AND`, `OR` and `NOT` in it; and a `lang:`
+    /// word that names no language stays text.
     #[test]
     fn a_quoted_word_holding_an_operator_keeps_the_filters_after_it() {
         let project = settings_tables();
@@ -46530,6 +46530,63 @@ mod explore_ranking {
         );
         let text = String::from_utf8(output.stdout).expect("prompt-hook prints UTF-8");
         assert_eq!(sourced(&text), ["config.c"], "{text}");
+    }
+
+    /// The files `codegraph search` finds for `query`, sorted, once each.
+    fn search_files(root: &std::path::Path, query: &str) -> Vec<String> {
+        let output = codegraph(root, ["search", query, "-p", ".", "--json"]);
+        assert!(output.status.success(), "search {query}: {output:?}");
+        let results: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("search --json output");
+        let mut files: Vec<String> = results
+            .as_array()
+            .expect("an array of results")
+            .iter()
+            .map(|r| {
+                r["node"]["filePath"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    /// `lang:` narrows the definers a word of several segments that names no
+    /// symbol seeds (`loadSettings`, `load(settings)`, `settings*table`), so
+    /// search, explore and context find that language's file alone.
+    #[test]
+    fn a_language_filter_narrows_the_definers_a_multi_segment_word_seeds() {
+        let project = settings_tables();
+        let all = ["config.c", "config.py", "src/config.ts"];
+        assert_eq!(search_files(project.root(), "loadSettings"), all);
+        let mut unfiltered = sourced(&explore(project.root(), "loadSettings"));
+        unfiltered.sort();
+        assert_eq!(unfiltered, all);
+        let mut wrong = Vec::new();
+        for (query, file) in [
+            ("loadSettings lang:c", "config.c"),
+            ("how does loadSettings work lang:python", "config.py"),
+            ("load(settings) table lang:c", "config.c"),
+            ("settings*table lang:c", "config.c"),
+            ("loadSettings lang:typescript", "src/config.ts"),
+        ] {
+            let files = search_files(project.root(), query);
+            if files != [file] {
+                wrong.push(format!("search {query}: {files:?}"));
+            }
+            let files = sourced(&explore(project.root(), query));
+            if files != [file] {
+                wrong.push(format!("explore {query}: {files:?}"));
+            }
+            let files = context_entry_files(project.root(), query);
+            if files.is_empty() || files.iter().any(|f| f != file) {
+                wrong.push(format!("context {query}: {files:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A long log whose quoted messages hold `path:` words is no `path:`

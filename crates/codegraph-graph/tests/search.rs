@@ -1100,3 +1100,60 @@ fn search_filters_that_nothing_passes_find_nothing_and_unfiltered_search_is_unch
         ["authenticate", "authenticate0", "authenticate1"]
     );
 }
+
+/// A settings table in C, TypeScript and Python.
+fn settings_tables_tree() -> ExtractedTree {
+    extracted_tree(&[
+        (
+            "config.c",
+            "struct settings_table { int rows; };\nint load_settings_table(struct settings_table *table) { return table->rows; }\n",
+        ),
+        (
+            "src/config.ts",
+            "export interface SettingsTable { rows: number }\nexport function loadSettingsTable(table: SettingsTable): number { return table.rows; }\n",
+        ),
+        (
+            "config.py",
+            "class SettingsTable:\n    rows = 0\n\ndef load_settings_table(table):\n    return table.rows\n",
+        ),
+    ])
+}
+
+/// The files a default search finds, sorted, once each.
+fn searched_files(store: &Store, query: &str) -> Vec<String> {
+    let mut files: Vec<String> =
+        search_nodes(store, query, &SearchOptions::default(), &HashSet::new())
+            .unwrap_or_else(|e| panic!("search {query:?} failed: {e}"))
+            .into_iter()
+            .map(|result| result.node.file_path)
+            .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// A word of several segments that names no symbol (`loadSettings`) seeds
+/// the definers whose names hold its segments; `lang:` narrows those seeds
+/// as it narrows every other source.
+#[test]
+fn search_a_language_filter_narrows_the_definers_a_multi_segment_word_seeds() {
+    let tree = settings_tables_tree();
+    assert_eq!(
+        searched_files(&tree.store, "loadSettings"),
+        ["config.c", "config.py", "src/config.ts"]
+    );
+    let mut wrong = Vec::new();
+    for (query, file) in [
+        ("loadSettings lang:c", "config.c"),
+        ("how does loadSettings work lang:python", "config.py"),
+        ("load(settings) table lang:c", "config.c"),
+        ("settings*table lang:c", "config.c"),
+        ("loadSettings language:typescript", "src/config.ts"),
+    ] {
+        let files = searched_files(&tree.store, query);
+        if files != [file] {
+            wrong.push(format!("{query}: {files:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

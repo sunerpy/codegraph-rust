@@ -8714,11 +8714,11 @@ mod tests {
             std::borrow::Cow::Borrowed("f(x)")
         ));
         // A digit counts as a letter, punctuation as neither; a word holding
-        // a `"` is searched as typed, and the rest of a query keeps its
+        // a `"` loses its pieces too, and the rest of a query keeps its
         // spacing and repeats.
         assert_eq!(
             bounded_search_query("retry(3)  {\"count\":1,\"ok\":true}  retry(3)"),
-            "retry()  {\"count\":1,\"ok\":true}  retry()"
+            "retry()  {\"count\":\"ok\":true}  retry()"
         );
     }
 
@@ -8900,23 +8900,129 @@ mod tests {
     }
 
     #[test]
-    fn a_word_holding_a_quote_is_searched_as_typed_with_the_filters_after_it() {
+    fn a_word_holding_a_quote_keeps_the_filters_after_it() {
         // The full-text search drops the operator words `AND`, `OR`, `NOT`
-        // and `NEAR`; a word holding a `"` keeps every term, so the quotes
-        // pair as typed and the filters after it still filter.
-        for query in [
-            "{\"and\":[1,2]} path:src/ settings table",
-            "{\"or\":1} lang:c settings table",
-            "settings table {\"not\":0} lang:c",
-            "where is settings_table loaded {\"or\":1} lang:c",
-            "{\"retry\":1,\"near\":2} name:x",
+        // and `NEAR`. The query is parsed once, as typed, so the quotes pair
+        // as typed and the filters after a quoted word still filter, though
+        // the word loses its pieces.
+        assert_read_as_typed("{\"and\":[1,2]} path:src/ settings table");
+        for (query, read) in [
+            (
+                "{\"or\":1} lang:c settings table",
+                "{\"or\": lang:c settings table",
+            ),
+            (
+                "settings table {\"not\":0} lang:c",
+                "settings table {\"not\": lang:c",
+            ),
+            (
+                "where is settings_table loaded {\"or\":1} lang:c",
+                "where is settings_table loaded {\"or\": lang:c",
+            ),
+            (
+                "{\"retry\":1,\"near\":2} name:x",
+                "{\"retry\":\"near\": name:x",
+            ),
         ] {
-            assert_read_as_typed(query);
+            let (words, parsed) = explore_reads(query);
+            assert_eq!(words, read, "{query}");
+            assert_eq!(filters_of(&parsed), query_filters(query), "{query}");
+            assert_eq!(
+                parsed.text,
+                codegraph_graph::query::parse_query(read).text,
+                "{query}"
+            );
         }
         assert_eq!(
             filters_of(&explore_reads("{\"or\":1} lang:c settings table").1).1,
             [codegraph_core::types::Language::C]
         );
+        // Losing a piece can leave a word that would parse as a filter; the
+        // filters stay those of the query as typed, which has none.
+        let (words, parsed) = explore_reads("kind:\"class\"x settings");
+        assert_eq!(words, "kind:\"class\" settings");
+        assert_eq!(
+            filters_of(&parsed),
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        );
+        assert_eq!(parsed.text, "kind:\"class\" settings");
+    }
+
+    /// A compact JSON paste of `points` points and no whitespace:
+    /// `[{"x":119.6,"y":18.9},…]`.
+    fn points_paste(points: usize) -> String {
+        let points = (0..points)
+            .map(|i| {
+                format!(
+                    "{{\"x\":{}.{},\"y\":{}.{}}}",
+                    10 + i * 37 % 170,
+                    i % 10,
+                    10 + i * 53 % 80,
+                    (i * 7) % 10
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("[{points}]")
+    }
+
+    #[test]
+    fn a_word_holding_a_quote_loses_its_pieces_as_any_word_does() {
+        // Explore parses a query once and never parses the words it reads
+        // again, so a `"` is no reason to keep a piece: the `t` of a quoted
+        // `can't`, the `x` and `1}` of `{"x":1}` and the keys of a compact
+        // JSON paste within the bounds each cost a prefix read.
+        let one_letter_or_digit =
+            |term: &str| term.chars().filter(|c| c.is_alphanumeric()).count() == 1;
+        for (query, read, terms) in [
+            (
+                "why does the checker report \"can't find name\" for createSourceFile",
+                "why does the checker report \"can' find name\" for createSourceFile",
+                &[
+                    "why",
+                    "does",
+                    "the",
+                    "checker",
+                    "report",
+                    "can",
+                    "find",
+                    "name",
+                    "for",
+                    "createSourceFile",
+                ][..],
+            ),
+            (
+                "{\"x\":1} createSourceFile",
+                "{\"\": createSourceFile",
+                &["{", "createSourceFile"][..],
+            ),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert_eq!(words, read, "{query}");
+            assert_eq!(fts_term_list(&parsed.text), terms, "{query}");
+        }
+        // 31 points are 125 terms, within the bounds; the 62 keys go, every
+        // number stays whole.
+        let paste = points_paste(31);
+        let typed = fts_term_list(&paste);
+        assert_eq!(typed.len(), 125);
+        let (words, parsed) = explore_reads(&paste);
+        let kept: Vec<&str> = typed
+            .iter()
+            .copied()
+            .filter(|term| !one_letter_or_digit(term))
+            .collect();
+        assert_eq!(kept.len(), 125 - 62);
+        assert_eq!(fts_term_list(&parsed.text), kept);
+        assert_eq!(fts_term_list(&words), kept);
+        let prompt = format!("why {paste}");
+        assert!(fts_term_list(&prompt).len() <= MAX_QUERY_TERMS);
+        let (_, parsed) = explore_reads(&prompt);
+        let terms = fts_term_list(&parsed.text)
+            .into_iter()
+            .filter(|term| one_letter_or_digit(term))
+            .collect::<Vec<_>>();
+        assert!(terms.is_empty(), "{terms:?}");
     }
 
     #[test]
