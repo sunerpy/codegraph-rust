@@ -32,8 +32,12 @@ the `CODEGRAPH_*` variables read as they do for every other client. A
 (`io.modelcontextprotocol/clientInfo`), and `server/discover`, which carries
 the instructions there, and `tools/list` follow the same rule. The direct
 server and the daemon proxy, the `tools/list` it answers itself and the ones it
-forwards, give the same client the same text. Every other client, and one that
-gives no name, gets the plain text byte for byte.
+forwards, give the same client the same text. Over `codegraph serve --http`,
+a client of a revision before 2026-07-28 sends each POST without a session
+(the legacy session mode is off, below), so only its `initialize` carries its
+name: an OpenCode client there reads the rewritten instructions, and its
+`tools/list` descriptions keep the plain names. Every other client, and one
+that gives no name, gets the plain text byte for byte.
 
 `protocolVersion` is negotiated, not fixed. The server is built on `rmcp`, with
 its default features off.
@@ -79,17 +83,21 @@ The server advertises only the **tools** capability, and every tool call returns
 a complete result; it never constructs the task or input-required response forms,
 so Tasks (SEP-2663) and MRTR / elicitation-in-tool are not implemented.
 Subscriptions are also unimplemented: the handler accepts no subscription filter,
-and the legacy subscribe methods return method-not-found. Beyond the mandatory
-`initialize` handshake — itself an inherited default, which is why version
-negotiation happens automatically on top of our `get_info()` and why the
-`2024-11-05` there is only a fallback — these inherited defaults also answer
-successfully despite that narrow capability advertisement: discovery returns rmcp's known protocol versions plus this server's `get_info()`;
-completion returns an empty default result; `prompts/list`, `resources/list`, and
+and the legacy subscribe methods return method-not-found. The mandatory
+`initialize` handshake and `server/discover` are rmcp's defaults with one
+change: the server replaces the instructions in their answer with the OpenCode
+text for an OpenCode client (above). Version negotiation therefore still happens
+automatically on top of our `get_info()`, the `2024-11-05` there is only a
+fallback, and discovery returns rmcp's known protocol versions plus this
+server's `get_info()`. These inherited defaults also answer successfully
+despite that narrow capability advertisement: completion returns an empty
+default result; `prompts/list`, `resources/list`, and
 `resources/templates/list` each return an empty list rather than an error, so
 probing for prompts or resources gets a successful response with nothing in it;
 and `ping` succeeds on the legacy revisions (it is method-not-found at
-2026-07-28). None of these are our implementations — they are inherited SDK
-defaults we do not override, and they add no advertised capability. Logging
+2026-07-28). Completion, the prompt and resource lists and `ping` are not our
+implementations — they are inherited SDK defaults we do not override, and they
+add no advertised capability. Logging
 `setLevel`, `prompts/get`, and `resources/read` return method-not-found.
 
 ---
