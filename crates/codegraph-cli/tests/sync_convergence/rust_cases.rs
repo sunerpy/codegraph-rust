@@ -2410,3 +2410,132 @@ pub fn rust_use_converges_as_a_use_is_cut_short_beside_a_glob_of_a_cfg_attr_path
         .write("src/log/mod.rs", "use sync::*;\nuse log::*")
         .no_edge_after("function go", "calls", "function take")
 }
+
+// A glob of any module brings in the modules it may see there: all of a
+// module it is written inside, the public ones of any other, past a
+// path's head for a `pub` glob. A glob that comes or goes moves what a
+// path's head finds in the module it is written in and in the modules
+// below it that glob that one, and, for a `pub` glob, what a path through
+// the module finds from anywhere; a `mod` line that becomes `pub` or stops
+// being so moves what a glob from outside brings in.
+
+/// `gzip::write()` in `src/util/tests.rs` under `use super::*;`; `util`
+/// gains or loses a glob of its sibling `store`, which declares `pub mod
+/// gzip;`.
+fn rust_head_below_a_glob_of_a_sibling(change: Change, util: &'static str) -> Case {
+    Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "mod store;\nmod util;\n")
+        .file("src/store/mod.rs", "pub mod gzip;\n")
+        .file("src/store/gzip.rs", "pub fn write() {}\n")
+        .file("src/util/mod.rs", util)
+        .file(
+            "src/util/tests.rs",
+            "use super::*;\n\npub fn go() {\n    gzip::write();\n}\n",
+        )
+}
+
+/// `util` gains `use crate::store::*;`.
+pub fn rust_path_head_below_a_module_converges_as_it_gains_a_glob_of_a_sibling() -> Case {
+    rust_head_below_a_glob_of_a_sibling(Change::ReexportEdit, "mod tests;\n")
+        .write("src/util/mod.rs", "use crate::store::*;\nmod tests;\n")
+        .no_edge_before("function go", "calls", "function write")
+        .edge_after("function go", "calls", "function write @src/store/gzip.rs")
+}
+
+/// And loses it.
+pub fn rust_path_head_below_a_module_converges_as_it_loses_its_glob_of_a_sibling() -> Case {
+    rust_head_below_a_glob_of_a_sibling(Change::ReexportEdit, "use crate::store::*;\nmod tests;\n")
+        .write("src/util/mod.rs", "mod tests;\n")
+        .edge_before("function go", "calls", "function write @src/store/gzip.rs")
+        .no_edge_after("function go", "calls", "function write")
+}
+
+/// `crate::net::gzip::write()` in `src/run.rs`; `net` gains or loses `pub
+/// use crate::store::*;`, which passes on `store`'s `pub mod gzip;`.
+fn rust_path_past_a_pub_glob(change: Change, net: &'static str) -> Case {
+    Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod net;\nmod run;\nmod store;\n")
+        .file("src/store/mod.rs", "pub mod gzip;\n")
+        .file("src/store/gzip.rs", "pub fn write() {}\n")
+        .file("src/net/mod.rs", net)
+        .file(
+            "src/run.rs",
+            "pub fn go() {\n    crate::net::gzip::write();\n}\n",
+        )
+}
+
+/// `net` gains the `pub` glob.
+pub fn rust_path_past_a_module_converges_as_it_gains_a_pub_glob() -> Case {
+    rust_path_past_a_pub_glob(Change::ReexportEdit, "pub fn other() {}\n")
+        .write(
+            "src/net/mod.rs",
+            "pub use crate::store::*;\n\npub fn other() {}\n",
+        )
+        .no_edge_before("function go", "calls", "function write")
+        .edge_after("function go", "calls", "function write @src/store/gzip.rs")
+}
+
+/// And loses it.
+pub fn rust_path_past_a_module_converges_as_it_loses_its_pub_glob() -> Case {
+    rust_path_past_a_pub_glob(
+        Change::ReexportEdit,
+        "pub use crate::store::*;\n\npub fn other() {}\n",
+    )
+    .write("src/net/mod.rs", "pub fn other() {}\n")
+    .edge_before("function go", "calls", "function write @src/store/gzip.rs")
+    .no_edge_after("function go", "calls", "function write")
+}
+
+/// `gzip::write()` in `src/other.rs` under `use crate::store::*;`;
+/// `store` declares `gzip` as `store` writes it.
+fn rust_head_through_a_glob_of_a_module_whose_mod_line(
+    change: Change,
+    store: &'static str,
+) -> Case {
+    Case::new(change, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "mod other;\nmod store;\n")
+        .file("src/store/mod.rs", store)
+        .file("src/store/gzip.rs", "pub fn write() {}\n")
+        .file(
+            "src/other.rs",
+            "use crate::store::*;\n\npub fn go() {\n    gzip::write();\n}\n",
+        )
+}
+
+/// `mod gzip;` becomes `pub mod gzip;`.
+pub fn rust_path_head_through_a_glob_converges_as_a_mod_line_becomes_pub() -> Case {
+    rust_head_through_a_glob_of_a_module_whose_mod_line(Change::ReexportEdit, "mod gzip;\n")
+        .write("src/store/mod.rs", "pub mod gzip;\n")
+        .no_edge_before("function go", "calls", "function write")
+        .edge_after("function go", "calls", "function write @src/store/gzip.rs")
+}
+
+/// And private again.
+pub fn rust_path_head_through_a_glob_converges_as_a_mod_line_stops_being_pub() -> Case {
+    rust_head_through_a_glob_of_a_module_whose_mod_line(Change::ReexportEdit, "pub mod gzip;\n")
+        .write("src/store/mod.rs", "mod gzip;\n")
+        .edge_before("function go", "calls", "function write @src/store/gzip.rs")
+        .no_edge_after("function go", "calls", "function write")
+}
+
+/// `open::write()` in `src/other.rs` under `use crate::store::*;`, `store`'s
+/// inline `open` turning `pub` and back.
+pub fn rust_path_head_through_a_glob_converges_as_an_inline_module_becomes_pub() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "mod other;\nmod store;\n")
+        .file("src/store/mod.rs", "mod open {\n    pub fn write() {}\n}\n")
+        .file(
+            "src/other.rs",
+            "use crate::store::*;\n\npub fn go() {\n    open::write();\n}\n",
+        )
+        .write(
+            "src/store/mod.rs",
+            "pub mod open {\n    pub fn write() {}\n}\n",
+        )
+        .no_edge_before("function go", "calls", "function write")
+        .edge_after("function go", "calls", "function write @src/store/mod.rs")
+}
