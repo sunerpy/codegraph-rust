@@ -6816,15 +6816,45 @@ fn holds_one_letter_or_digit(term: &str) -> bool {
     letters.next().is_some() && letters.next().is_none()
 }
 
-/// `word` without its pieces: the full-text terms ([`fts_terms`]) of one
-/// letter or digit of a word the search reads as two or more terms, such as
-/// the `s` of `what's`, the `t` of `doesn't` or the `1,` of `"retry":1,`.
-/// The index reads every term as a prefix, so each such term costs the
-/// search a read of every indexed word that starts with its letter or digit.
+/// Whether a full-text term holds digits and no letter (`10.0,`, `1,`,
+/// `3}`).
+fn holds_digits_alone(term: &str) -> bool {
+    let mut alphanumerics = term.chars().filter(|c| c.is_alphanumeric()).peekable();
+    alphanumerics.peek().is_some() && alphanumerics.all(char::is_numeric)
+}
+
+/// The ends of English contractions: the `s` of `it's`, the `t` of `isn't`,
+/// the `d` of `I'd`, the `m` of `I'm`, the `ve` of `should've`, the `re` of
+/// `you're` and the `ll` of `we'll`.
+const CONTRACTION_ENDS: [&str; 7] = ["s", "t", "d", "m", "ve", "re", "ll"];
+
+/// Whether the term at `span` of `word` is a contraction's end: it comes
+/// right after a `'` and is, without the characters at its ends that are
+/// neither letters nor digits, one of [`CONTRACTION_ENDS`] in any case
+/// (`ve`, `LL`, the `re,` of `you're,`).
+fn is_contraction_end(word: &str, span: &std::ops::Range<usize>) -> bool {
+    word[..span.start].ends_with('\'') && {
+        let core = word[span.clone()].trim_matches(|c: char| !c.is_alphanumeric());
+        CONTRACTION_ENDS
+            .iter()
+            .any(|end| core.eq_ignore_ascii_case(end))
+    }
+}
+
+/// `word` without its pieces: the full-text terms ([`fts_terms`]) of a word
+/// the search reads as two or more terms that are a term of one letter or
+/// digit (the `s` of `what's`, the `x` of `{"x":1}`), a term of digits
+/// alone (the `10.0,` of `"x":10.0,`, the `3}` of `"retry":3}`) or a
+/// contraction's end after a `'` ([`is_contraction_end`]: the `ve` of
+/// `should've`, the `ll` of `we'll`). The index reads every term as a
+/// prefix, and a term of digits as a phrase ending in one (`10 0*`), so each
+/// such term costs the search a read of every indexed word that starts with
+/// its last part, and a pasted list of numbers is little else.
 /// Only the term goes: the characters around it stay, and every other term
 /// stays whole, its own parts of one letter or digit included (`Point.x`,
-/// `i18n.t`, `a.b.c`, `10.0,`). A word read as one term keeps it (`a`,
-/// `(x)`, `x.`, `or:2`, whose `or` the search drops).
+/// `i18n.t`, `a.b.c`, `x86_64`). A word read as one term keeps it (`a`,
+/// `(x)`, `x.`, `42`, `10.0,`, `'ve'`, `or:2`, whose `or` the search
+/// drops).
 fn without_pieces(word: &str) -> std::borrow::Cow<'_, str> {
     let pieces: Vec<std::ops::Range<usize>> = fts_term_spans(word);
     if pieces.len() < 2 {
@@ -6832,7 +6862,12 @@ fn without_pieces(word: &str) -> std::borrow::Cow<'_, str> {
     }
     let pieces: Vec<std::ops::Range<usize>> = pieces
         .into_iter()
-        .filter(|term| holds_one_letter_or_digit(&word[term.clone()]))
+        .filter(|term| {
+            let text = &word[term.clone()];
+            holds_one_letter_or_digit(text)
+                || holds_digits_alone(text)
+                || is_contraction_end(word, term)
+        })
         .collect();
     if pieces.is_empty() {
         return std::borrow::Cow::Borrowed(word);
