@@ -71,10 +71,11 @@
 //!   that reaches it otherwise, beside that module's own glob of a
 //!   namesake: one whose glob may name the module it came or went in, from
 //!   inside or outside (in turn, one whose glob may name such a one), or one
-//!   whose `use` binds a module of its name (a `use` path that ends in it, by
-//!   the `use`'s name). With no other module of its name in the project (a
-//!   file, an inline module, a name a `use` binds), no glob brings in a
-//!   namesake, and none of these is read;
+//!   whose `use` path ends in the name past a path that may name that module
+//!   (`use crate::c::q;`, `use super::q;`, by the `use`'s name). With no other
+//!   module of its name in the project (a file, an inline module, a module a
+//!   `use` renames to the name), no glob brings in a namesake, and none of
+//!   these is read;
 //! - a `mod` line that came or went in the root of a binary, a test, an
 //!   example, a bench or a build script (`src/main.rs` too), whose modules
 //!   the resolver reads by those lines alone: the file it names becomes a
