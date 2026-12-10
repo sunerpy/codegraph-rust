@@ -319,6 +319,12 @@ struct Rows {
     renamed: Option<BTreeMap<String, BTreeSet<String>>>,
     /// Each name an inline module is declared by → those modules.
     inline: Option<BTreeMap<String, Vec<Target>>>,
+    /// The names of the crates from outside the project its manifests
+    /// depend on.
+    outside: Option<BTreeSet<String>>,
+    /// Every module name a `#[path]` or a `cfg_attr` path places, in any
+    /// row.
+    path_named: Option<BTreeSet<String>>,
 }
 
 impl Rows {
@@ -364,7 +370,214 @@ impl Rows {
             graph: None,
             renamed: None,
             inline: None,
+            outside: None,
+            path_named: None,
         })
+    }
+
+    /// Whether the lane can tell which modules a `use` path `segs` written
+    /// in `path` (at `block`) walks: not one from the standard library or
+    /// from a crate outside the project (whose modules a walk can't follow,
+    /// so a head a glob of theirs may bring in falls back to name matching),
+    /// nor one whose head the module binds by such a `use` (`use std::io;`
+    /// beside `use io::*;`), nor one through a module a `#[path]` or a
+    /// `cfg_attr` path places.
+    fn follows(&mut self, path: &str, block: &str, segs: &[String], project_root: &Path) -> bool {
+        let Some(head) = segs.first() else {
+            return false;
+        };
+        if !matches!(head.as_str(), "crate" | "self" | "super") {
+            let mut bound = Vec::new();
+            for row in self.of(path) {
+                for (_, at, segs, local) in row.use_entries() {
+                    if at == block && local == Some(head.as_str()) {
+                        bound.push(
+                            segs.iter()
+                                .map(|seg| (*seg).to_string())
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+            }
+            if bound
+                .iter()
+                .any(|segs| !self.follows_path(segs, project_root))
+            {
+                return false;
+            }
+        }
+        self.follows_path(segs, project_root)
+    }
+
+    /// [`Self::follows`] for the path alone, whatever binds its head.
+    fn follows_path(&mut self, segs: &[String], project_root: &Path) -> bool {
+        let Some(head) = segs.first() else {
+            return false;
+        };
+        if STD_ROOTS.contains(&head.as_str()) {
+            return false;
+        }
+        if !matches!(head.as_str(), "crate" | "self" | "super") {
+            let files = &self.files;
+            let outside = self.outside.get_or_insert_with(|| {
+                codegraph_resolve::rust_scope::load_rust_crates(
+                    &project_root.to_string_lossy(),
+                    files,
+                )
+                .dependencies
+            });
+            if outside.contains(head) {
+                return false;
+            }
+        }
+        if self.path_named.is_none() {
+            let mut named = BTreeSet::new();
+            for path in &self.files {
+                for row in self.of(path) {
+                    named.extend(row.path_mods.iter().cloned());
+                }
+            }
+            self.path_named = Some(named);
+        }
+        let named = self.path_named.as_ref().expect("the path modules are read");
+        if segs.iter().any(|seg| named.contains(seg)) {
+            return false;
+        }
+        // A step between the head and the last segment that names no module
+        // of the project (a file's own, an inline module, a crate) walks
+        // through one a `use` or a glob binds, which the lane doesn't follow.
+        segs.iter()
+            .take(segs.len().saturating_sub(1))
+            .skip(1)
+            .filter(|seg| !matches!(seg.as_str(), "crate" | "self" | "super"))
+            .all(|seg| self.names_a_module(seg, project_root))
+    }
+
+    /// Whether a module of the project is known by `name`: a file's own, an
+    /// inline module of any file, a crate's library, or one a `use` renames
+    /// to it.
+    fn names_a_module(&mut self, name: &str, project_root: &Path) -> bool {
+        self.module_names(name).len() > 1
+            || self
+                .files
+                .iter()
+                .any(|file| module_name(file) == Some(name))
+            || !self.inline_named(name).is_empty()
+            || !self.graph(project_root).lib_roots_named(name).is_empty()
+    }
+
+    /// The names a glob over `segs` written in `path` (at `block`) moves
+    /// for a path that reads the module it is written in, when the lane can
+    /// read every module the glob may name: what a path finds through the
+    /// modules it brings in (what each module it may name holds below it,
+    /// [`Self::tree_names`]), and through the modules its `use`s bind and
+    /// its own globs bring in, in turn; the names of the modules it brings
+    /// in go to `brought`. `false` when it can't read one: a path from
+    /// outside the project, through a `#[path]` module or through a step
+    /// that names no module of the project ([`Self::follows`]), no module
+    /// it knows by the path's last segment, a module whose braces don't
+    /// close or a `use` of which doesn't read, or that declares a `#[path]`
+    /// module, a `use` it passes on that binds a module from outside the
+    /// project, or too deep a chain. A path through such a module may fall
+    /// back to name matching for any name, which no name set tells.
+    #[allow(clippy::too_many_arguments)]
+    fn glob_reach_names(
+        &mut self,
+        path: &str,
+        block: &str,
+        segs: &[String],
+        project_root: &Path,
+        depth: usize,
+        seen: &mut BTreeSet<(String, String)>,
+        out: &mut BTreeSet<String>,
+        brought: &mut BTreeSet<String>,
+    ) -> bool {
+        if depth > MAX_GLOB_DEPTH || !self.follows(path, block, segs, project_root) {
+            return false;
+        }
+        let targets = self.glob_targets(path, block, segs, project_root);
+        // No module the lane knows of: the walk may reach one it can't read.
+        if targets.is_empty() {
+            return false;
+        }
+        for target in targets {
+            if !seen.insert((target.file.clone(), target.block.clone())) {
+                continue;
+            }
+            // From inside the module the glob sees all of it, from outside
+            // what it makes `pub` (of any reach).
+            let inside = target.holds(path);
+            let mut next: Vec<(Vec<String>, Option<String>, bool)> = Vec::new();
+            for row in self.of(&target.file) {
+                if !row.balanced || !row.path_mods.is_empty() {
+                    return false;
+                }
+                for inline in &row.blocks {
+                    let (outer, name) = inline.rsplit_once('/').unwrap_or(("", inline));
+                    if outer == target.block {
+                        brought.insert(name.to_string());
+                    }
+                }
+                for entry in &row.pub_mods {
+                    if let Some((at, name)) = pub_mod_entry(entry)
+                        && at == target.block
+                    {
+                        brought.insert(name.to_string());
+                    }
+                }
+                brought.extend(row.mods.iter().cloned());
+                for (is_pub, at, segs, local) in row.use_entries() {
+                    if at == target.block {
+                        next.push((
+                            segs.iter().map(|seg| (*seg).to_string()).collect(),
+                            local.map(str::to_string),
+                            is_pub || inside,
+                        ));
+                    }
+                }
+            }
+            self.tree_names(&target, project_root, out);
+            for (segs, local, visible) in next {
+                match local {
+                    // A glob the walk doesn't read here brings nothing in.
+                    None if !visible => {}
+                    None => {
+                        if !self.glob_reach_names(
+                            &target.file,
+                            &target.block,
+                            &segs,
+                            project_root,
+                            depth + 1,
+                            seen,
+                            out,
+                            brought,
+                        ) {
+                            return false;
+                        }
+                    }
+                    Some(local) => {
+                        let module_like = local
+                            .chars()
+                            .next()
+                            .is_some_and(|first| !first.is_ascii_uppercase());
+                        if visible && module_like {
+                            if !self.follows(&target.file, &target.block, &segs, project_root) {
+                                return false;
+                            }
+                            brought.insert(local.clone());
+                        }
+                        out.insert(local);
+                        for bound in
+                            self.glob_targets(&target.file, &target.block, &segs, project_root)
+                        {
+                            self.passed_on(&bound.file, project_root, 0, &mut BTreeSet::new(), out);
+                            self.tree_names(&bound, project_root, out);
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// The Rust files below the directory `dir`, at any depth.
@@ -872,8 +1085,29 @@ fn seeds(
             // A path's head, here and in every module inside this one under
             // its own `use super::*;`, finds the modules the glob brings in,
             // and so does a step past the head through this module written
-            // inside it: the files below this module re-resolve whole.
-            whole.insert(module_block_dir(path, block));
+            // inside it: what a path finds through those modules, and the
+            // namesakes the module's other globs bring in, which two of a
+            // name leave to name matching. When the lane can't read a module
+            // the glob may name, the files below this module re-resolve
+            // whole instead.
+            let mut brought = BTreeSet::new();
+            if rows.glob_reach_names(
+                path,
+                block,
+                &segs,
+                project_root,
+                0,
+                &mut BTreeSet::new(),
+                names,
+                &mut brought,
+            ) {
+                for name in brought {
+                    rows.shadowed_names(path, block, &name, project_root, names);
+                    names.insert(name);
+                }
+            } else {
+                whole.insert(module_block_dir(path, block));
+            }
             // A `pub` glob (of any reach) passes those modules on to a path
             // through this module from elsewhere: what a path finds in them.
             if is_pub != "0" {
