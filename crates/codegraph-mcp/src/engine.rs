@@ -6882,14 +6882,15 @@ fn without_pieces(word: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Whether `read`, what [`without_pieces`] made of a word, is a word that
-/// lost pieces and holds no letter or digit after: the `:` of `12:5` or
-/// `127.0.0.1:8080`, the `'` of `I'd`, the `()` of `f(1)`. The search and
+/// Whether `read`, what [`without_pieces`] made of `word`, is a leftover:
+/// `word` lost pieces (taking a piece out only shortens a word) and what is
+/// left holds no letter or digit, such as the `:` of `12:5` or
+/// `127.0.0.1:8080`, the `'` of `I'd` and the `()` of `f(1)`. The search and
 /// its scoring would read it as a word of its own: `createSourceFile :`
 /// earns the definitions of `createSourceFile` no exact-name bonus, as a
 /// query of one word would.
-fn is_leftover(read: &std::borrow::Cow<'_, str>) -> bool {
-    matches!(read, std::borrow::Cow::Owned(_)) && !read.chars().any(char::is_alphanumeric)
+fn is_leftover(word: &str, read: &str) -> bool {
+    read.len() < word.len() && !read.chars().any(char::is_alphanumeric)
 }
 
 /// `text` with each whitespace-separated word but those `as_typed` holds
@@ -6914,7 +6915,7 @@ fn text_without_pieces(text: &str, as_typed: impl Fn(&str) -> bool) -> String {
         } else {
             without_pieces(word)
         };
-        if is_leftover(&read) {
+        if is_leftover(word, &read) {
             continue;
         }
         out.push_str(if kept_any {
@@ -7005,9 +7006,9 @@ fn bound_words<'a>(
         pieces_dropped = false;
     }
     // Otherwise a word whose pieces were all it searched for goes whole.
-    for word in &mut read_words {
-        if is_leftover(word) {
-            *word = std::borrow::Cow::Borrowed("");
+    for (word, read) in words.iter().zip(&mut read_words) {
+        if is_leftover(word, read) {
+            *read = std::borrow::Cow::Borrowed("");
         }
     }
     let term_ends: Vec<Vec<usize>> = read_words
