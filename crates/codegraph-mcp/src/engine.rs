@@ -116,6 +116,16 @@ const MAX_BODY_FOCUS_LINES: usize = 6;
 /// Query tokens consulted for qualified exact targets — upstream's seeder cap.
 const MAX_EXACT_SYMBOL_TOKENS: usize = 16;
 
+/// The most symbol names, and search terms, of one query that explore's
+/// entry-point search hands the index (upstream `MAX_QUERY_SYMBOLS` and
+/// `MAX_QUERY_TERMS`, #2804). A question or a bag of symbol names stays well
+/// below both. The prompt hook hands explore the whole prompt, so a pasted
+/// log, document or source file arrives as hundreds of words, and the search
+/// spends a full-text term, an exact-name lookup and a path score per
+/// candidate on every one of them.
+const MAX_QUERY_SYMBOLS: usize = 64;
+const MAX_QUERY_TERMS: usize = 128;
+
 /// Minimum source budget protected for every path explicitly named in an
 /// explore query. Pinned files are ordered first and reserve this much for one
 /// another before incidental files can spend the remaining envelope.
@@ -4102,6 +4112,8 @@ impl CodeGraphEngine {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
+        let query = bounded_search_query(query);
+        let query = query.as_ref();
         let seed_names = get_segment_matches(&self.store, &extract_segment_search_words(query), 8)
             .into_iter()
             .map(|matched| matched.name)
@@ -6760,6 +6772,75 @@ fn exact_symbol_tokens(query: &str) -> Vec<String> {
     out
 }
 
+/// A query word without the punctuation around it that no identifier holds
+/// (`run?` → `run`, `(OrderStateMachine,` → `OrderStateMachine`).
+fn query_word_core(word: &str) -> &str {
+    word.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+}
+
+/// Whether a query word is shaped like code: a camel hump, an underscore, or
+/// a qualifier separator (`::`, or a `.` between two letters or digits).
+fn is_code_shaped_word(word: &str) -> bool {
+    let core = query_word_core(word);
+    let chars: Vec<char> = core.chars().collect();
+    core.contains('_')
+        || core.contains("::")
+        || chars
+            .windows(2)
+            .any(|pair| (pair[0].is_lowercase() || pair[0].is_numeric()) && pair[1].is_uppercase())
+        || chars.windows(3).any(|triple| {
+            triple[1] == '.' && triple[0].is_alphanumeric() && triple[2].is_alphanumeric()
+        })
+}
+
+/// `query` as explore's entry-point search reads it (upstream #2804): at most
+/// [`MAX_QUERY_SYMBOLS`] symbol names and [`MAX_QUERY_TERMS`] search terms.
+///
+/// The terms are the query's distinct whitespace-separated words; the symbol
+/// names are those of them shaped like one (`SEEDER_SYMBOL_TOKEN`, without
+/// the punctuation around them). Both lists put code-shaped words first and
+/// keep their order otherwise, so a long paste is searched by its identifiers
+/// and its opening words. A query that drops no word that way is returned
+/// whole, byte for byte; otherwise the words either list keeps are rejoined
+/// once each, in the order they first appear.
+fn bounded_search_query(query: &str) -> std::borrow::Cow<'_, str> {
+    let mut words: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for word in query.split_whitespace() {
+        if seen.insert(word) {
+            words.push(word);
+        }
+    }
+    fn code_first<'a>(list: Vec<&'a str>) -> Vec<&'a str> {
+        let (code, plain): (Vec<&str>, Vec<&str>) =
+            list.into_iter().partition(|word| is_code_shaped_word(word));
+        code.into_iter().chain(plain).collect()
+    }
+    let terms = code_first(words.clone());
+    let names = code_first(
+        words
+            .iter()
+            .copied()
+            .filter(|word| SEEDER_SYMBOL_TOKEN.is_match(query_word_core(word)))
+            .collect(),
+    );
+    let kept: HashSet<&str> = terms
+        .into_iter()
+        .take(MAX_QUERY_TERMS)
+        .chain(names.into_iter().take(MAX_QUERY_SYMBOLS))
+        .collect();
+    if kept.len() == words.len() {
+        return std::borrow::Cow::Borrowed(query);
+    }
+    std::borrow::Cow::Owned(
+        words
+            .into_iter()
+            .filter(|word| kept.contains(word))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 fn is_container(kind: NodeKind) -> bool {
     matches!(
         kind,
@@ -8159,6 +8240,101 @@ mod tests {
                 "Engine::ServeHTTP",
             ]
         );
+    }
+
+    /// `n` distinct lowercase words that name nothing (upstream's `filler`).
+    fn filler_words(n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let first = char::from(b'a' + (i % 26) as u8);
+                let second = char::from(b'a' + ((i / 26) % 26) as u8);
+                format!("word{first}{second}x")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_query_within_the_word_bounds_is_searched_byte_for_byte() {
+        let bag = "AuthService AuthController TokenStore SessionManager UserRepository \
+                   PasswordHasher JwtStrategy RefreshTokenService LoginHandler LogoutHandler \
+                   AuthGuard RolesGuard PermissionService AuditLogger RateLimiter CsrfMiddleware";
+        assert!(matches!(
+            bounded_search_query(bag),
+            std::borrow::Cow::Borrowed(q) if q == bag
+        ));
+        let full = filler_words(MAX_QUERY_TERMS).join("  ");
+        assert!(matches!(
+            bounded_search_query(&full),
+            std::borrow::Cow::Borrowed(q) if q == full
+        ));
+        // A repeated word counts once.
+        let repeated = format!("{} {}", full, filler_words(3).join(" "));
+        assert!(matches!(
+            bounded_search_query(&repeated),
+            std::borrow::Cow::Borrowed(q) if q == repeated
+        ));
+    }
+
+    #[test]
+    fn a_long_query_keeps_its_first_terms_and_its_code_shaped_words() {
+        let fillers = filler_words(300);
+        let query = format!(
+            "{} zebrafinchquota where does OrderStateMachine call load_order Engine::ServeHTTP or app.isPackaged run?",
+            fillers.join(" ")
+        );
+        let bounded = bounded_search_query(&query);
+        let words: Vec<&str> = bounded.split(' ').collect();
+        assert!(
+            words.len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{}",
+            words.len()
+        );
+        for code in [
+            "OrderStateMachine",
+            "load_order",
+            "Engine::ServeHTTP",
+            "app.isPackaged",
+        ] {
+            assert!(words.contains(&code), "{code} dropped");
+        }
+        assert!(!words.contains(&"zebrafinchquota"));
+        // The terms that are kept: the code-shaped words, then the opening
+        // plain words in order; kept words keep the order they came in.
+        assert_eq!(words[0], "wordaax");
+        assert_eq!(
+            words.iter().filter(|w| w.starts_with("word")).count(),
+            MAX_QUERY_TERMS - 4
+        );
+        assert_eq!(words.last(), Some(&"app.isPackaged"));
+    }
+
+    #[test]
+    fn a_long_query_of_other_tokens_still_keeps_its_first_symbol_names() {
+        // Tokens no identifier is shaped like fill the terms; the names list
+        // still keeps the first plain names after them.
+        let numbers: Vec<String> = (0..200).map(|i| format!("{i}")).collect();
+        let query = format!("{} alpha beta gamma", numbers.join(" "));
+        let bounded = bounded_search_query(&query);
+        let words: Vec<&str> = bounded.split(' ').collect();
+        assert_eq!(words.len(), MAX_QUERY_TERMS + 3);
+        assert_eq!(&words[MAX_QUERY_TERMS..], ["alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn code_shaped_words_have_a_hump_an_underscore_or_a_qualifier() {
+        for word in [
+            "getUser",
+            "load_order",
+            "Engine::ServeHTTP",
+            "app.isPackaged,",
+            "v2Api",
+            "(_private)",
+        ] {
+            assert!(is_code_shaped_word(word), "{word}");
+        }
+        for word in ["Parser", "parser", "end.", "WARN", "e.", "2026-11-27", "--"] {
+            assert!(!is_code_shaped_word(word), "{word}");
+        }
     }
 
     fn wanted(
