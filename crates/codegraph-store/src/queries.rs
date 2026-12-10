@@ -4863,10 +4863,17 @@ fn insert_unresolved_refs_in_connection(
     Ok(())
 }
 
+/// `query` as an FTS5 MATCH expression: one quoted prefix term per word, OR'd.
+///
+/// The FTS5 syntax characters separate words, as the index's tokenizer
+/// separates them in what it stores (it splits text at anything but letters
+/// and digits): `leaf(entry)` is stored as `leaf` and `entry`, and dropping
+/// the characters instead glued a pasted call into one word no symbol has
+/// (`leafentry`, upstream #3069). `::` separates words the same way (#173).
 fn fts_query(query: &str) -> String {
     query
         .replace("::", " ")
-        .replace(['\'', '"', '*', '(', ')', ':', '^'], "")
+        .replace(['\'', '"', '*', '(', ')', ':', '^'], " ")
         .split_whitespace()
         .filter(|term| !term.is_empty())
         .filter(|term| {
