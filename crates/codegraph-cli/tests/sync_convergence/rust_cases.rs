@@ -3003,3 +3003,132 @@ pub fn rust_glob_converges_as_a_modules_restricted_pub_widens() -> Case {
         .edge_before("function go", "calls", "function lock @src/other/sync.rs")
         .no_edge_after("function go", "calls", "function lock")
 }
+
+// A glob at the crate root comes or goes: `src/a.rs`'s `use super::*;`
+// reads the root's names, so `list::link()` there walks the module `list`
+// the root's glob brings in, or finds none. The sync touches what a path
+// finds through the modules the glob brings in, by name; where it can't
+// read them (a glob from the standard library), the files below the root
+// re-resolve whole.
+
+const RUST_ROOT_WITHOUT_GLOB: &str = "pub mod a;\npub mod b;\npub mod other;\npub mod util;\n";
+const RUST_ROOT_WITH_UTIL_GLOB: &str =
+    "pub mod a;\npub mod b;\npub mod other;\npub mod util;\n\nuse crate::util::*;\n";
+
+fn rust_root_glob_read_below(root: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", root)
+        .file("src/util/mod.rs", "pub(crate) mod list;\npub fn util_fn() {}\n")
+        .file("src/util/list.rs", "pub fn other_fn() {}\npub fn deep() {}\n")
+        .file("src/other.rs", "pub mod list;\n")
+        .file("src/other/list.rs", "pub fn link() {}\n")
+        .file(
+            "src/a.rs",
+            "use super::*;\n\npub fn go() {\n    list::deep();\n    list::link();\n    helper::run();\n}\n",
+        )
+        .file("src/b.rs", "pub fn run() {}\n")
+}
+
+/// The root gains `use crate::util::*;`: `list::deep()` reaches util's
+/// `list`.
+pub fn rust_path_below_the_root_converges_as_the_root_gains_a_glob() -> Case {
+    rust_root_glob_read_below(RUST_ROOT_WITHOUT_GLOB)
+        .write("src/lib.rs", RUST_ROOT_WITH_UTIL_GLOB)
+        .no_edge_before("function go", "calls", "function deep")
+        .edge_after("function go", "calls", "function deep @src/util/list.rs")
+}
+
+/// And loses it.
+pub fn rust_path_below_the_root_converges_as_the_root_loses_its_glob() -> Case {
+    rust_root_glob_read_below(RUST_ROOT_WITH_UTIL_GLOB)
+        .write("src/lib.rs", RUST_ROOT_WITHOUT_GLOB)
+        .edge_before("function go", "calls", "function deep @src/util/list.rs")
+        .no_edge_after("function go", "calls", "function deep")
+}
+
+/// The root, with `use crate::other::*;`, gains `use crate::util::*;`:
+/// two globs bring in two modules `list`, so `list::link()`, which
+/// reached other's `list`, falls to name matching.
+pub fn rust_path_below_the_root_converges_as_a_second_glob_brings_a_namesake() -> Case {
+    rust_root_glob_read_below(
+        "pub mod a;\npub mod b;\npub mod other;\npub mod util;\n\nuse crate::other::*;\n",
+    )
+    .write(
+        "src/lib.rs",
+        "pub mod a;\npub mod b;\npub mod other;\npub mod util;\n\nuse crate::other::*;\nuse \
+         crate::util::*;\n",
+    )
+    .edge_before("function go", "calls", "function link @src/other/list.rs")
+}
+
+/// The root gains a glob of an outside crate, whose modules a walk can't
+/// follow: `use helper::run;` in `src/a.rs`, under its `use super::*;`,
+/// can't be followed either, and `run()` falls to name matching, which no
+/// name of what the glob brings in tells; the files below the root
+/// re-resolve whole.
+pub fn rust_use_below_the_root_converges_as_the_root_gains_an_outside_glob() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n\
+             futures = \"0.3\"\n",
+        )
+        .file("src/lib.rs", "pub mod a;\npub mod b;\n")
+        .file(
+            "src/a.rs",
+            "use super::*;\nuse helper::run;\n\npub fn go() {\n    run();\n}\n",
+        )
+        .file("src/b.rs", "pub fn run() {}\n")
+        .write("src/lib.rs", "pub mod a;\npub mod b;\n\nuse futures::*;\n")
+        .no_edge_before("function go", "calls", "function run")
+        .edge_after("function go", "calls", "function run @src/b.rs")
+}
+
+/// The root, which binds `io` by `use std::io;`, gains `use io::*;`, a
+/// glob the walk can't follow, though the project holds a module `io`
+/// elsewhere: `run()` in `src/a.rs` falls to name matching, as above.
+pub fn rust_use_below_the_root_converges_as_the_root_globs_a_std_bound_name() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod b;\npub mod net;\n\nuse std::io;\n",
+        )
+        .file("src/net/mod.rs", "pub mod io;\n")
+        .file("src/net/io.rs", "pub fn read() {}\n")
+        .file(
+            "src/a.rs",
+            "use super::*;\nuse helper::run;\n\npub fn go() {\n    run();\n}\n",
+        )
+        .file("src/b.rs", "pub fn run() {}\n")
+        .write(
+            "src/lib.rs",
+            "pub mod a;\npub mod b;\npub mod net;\n\nuse std::io;\nuse io::*;\n",
+        )
+        .no_edge_before("function go", "calls", "function run")
+}
+
+/// `src/outer/child/mod.rs` gains `use super::*;`, a glob of the module
+/// around it, which sees `outer`'s every module, the file `hidden.rs` it
+/// declares no `mod` line for included: `hidden::secret()` in
+/// `src/outer/child/leaf.rs`, under its own `use super::*;`, reaches it.
+pub fn rust_path_below_a_module_converges_as_it_globs_its_parent_with_an_undeclared_file() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod outer;\n")
+        .file("src/outer/mod.rs", "pub mod child;\n")
+        .file("src/outer/hidden.rs", "pub fn secret() {}\n")
+        .file("src/outer/child/mod.rs", "pub mod leaf;\n")
+        .file(
+            "src/outer/child/leaf.rs",
+            "use super::*;\n\npub fn go() {\n    hidden::secret();\n}\n",
+        )
+        .write("src/outer/child/mod.rs", "pub mod leaf;\nuse super::*;\n")
+        .no_edge_before("function go", "calls", "function secret")
+        .edge_after(
+            "function go",
+            "calls",
+            "function secret @src/outer/hidden.rs",
+        )
+}
