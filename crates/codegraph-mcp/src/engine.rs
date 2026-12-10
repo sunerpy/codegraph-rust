@@ -8319,11 +8319,13 @@ mod tests {
         }
         assert!(!words.contains(&"zebrafinchquota"));
         // The terms that are kept: the code-shaped words, then the opening
-        // plain words in order; kept words keep the order they came in.
+        // plain words in order; kept words keep the order they came in. The
+        // full-text search reads `Engine::ServeHTTP` as two terms, so the
+        // four code-shaped words hold five of the 128.
         assert_eq!(words[0], "wordaax");
         assert_eq!(
             words.iter().filter(|w| w.starts_with("word")).count(),
-            MAX_QUERY_TERMS - 4
+            MAX_QUERY_TERMS - 5
         );
         assert_eq!(words.last(), Some(&"app.isPackaged"));
     }
@@ -8338,6 +8340,153 @@ mod tests {
         let words: Vec<&str> = bounded.split(' ').collect();
         assert_eq!(words.len(), MAX_QUERY_TERMS + 3);
         assert_eq!(&words[MAX_QUERY_TERMS..], ["alpha", "beta", "gamma"]);
+    }
+
+    /// The terms the full-text search gets for `query`, as it splits them.
+    fn fts_term_list(query: &str) -> Vec<&str> {
+        codegraph_store::queries::fts_terms(query).collect()
+    }
+
+    /// A compact JSON response of about `chars` characters and no whitespace.
+    fn json_paste(chars: usize) -> String {
+        let mut records = Vec::new();
+        let mut i = 0usize;
+        loop {
+            records.push(format!(
+                r#"{{"id":"rec-{i:04}","userId":"usr_{:x}","createdAt":"2026-11-{:02}T10:{:02}:00.000Z","status":"active","priceCents":{},"tags":["beta","vip"],"meta":{{"traceId":"t{:08x}","retry":{}}}}}"#,
+                i * 7919,
+                i % 28 + 1,
+                i % 60,
+                i * 31,
+                i * 104_729,
+                i % 3
+            ));
+            let paste = format!(r#"{{"data":[{}],"hasMore":true}}"#, records.join(","));
+            if paste.len() >= chars {
+                return paste;
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn a_long_paste_without_whitespace_gives_the_search_at_most_128_terms() {
+        // A whitespace word is no unit of the bound: the full-text search
+        // splits a compact JSON paste into thousands of terms.
+        let paste = json_paste(10_000);
+        assert!(!paste.contains(char::is_whitespace));
+        assert!(fts_term_list(&paste).len() > 1_000);
+        let bounded = bounded_search_query(&paste);
+        let terms = fts_term_list(&bounded);
+        assert!(terms.len() <= MAX_QUERY_TERMS, "{} terms", terms.len());
+        // It is searched by its first terms, as one word, without the
+        // one-character pieces the syntax characters cut from it.
+        let first: Vec<&str> = fts_term_list(&paste)
+            .into_iter()
+            .filter(|term| term.chars().count() > 1)
+            .take(MAX_QUERY_TERMS)
+            .collect();
+        assert_eq!(terms, first);
+        assert!(!bounded.contains(char::is_whitespace), "{bounded}");
+        // A qualified name of 300 parts is one word and 300 terms.
+        let chain = (0..300)
+            .map(|i| format!("Seg{i}"))
+            .collect::<Vec<_>>()
+            .join("::");
+        let bounded = bounded_search_query(&chain);
+        assert_eq!(fts_term_list(&bounded).len(), MAX_QUERY_TERMS);
+        assert!(chain.starts_with(bounded.as_ref()), "{bounded}");
+    }
+
+    #[test]
+    fn a_long_log_gives_the_search_at_most_128_terms_and_64_names() {
+        // Sixty log lines are 122 distinct whitespace words, within 128, but
+        // well over a thousand terms.
+        let log = (0..60)
+            .map(|i| {
+                format!(
+                    r#"{{"level":30,"time":{},"reqId":"req-{i:03}","msg":"request completed in time","userId":"usr_{:x}","statusCode":200,"responseTime":{}.5}}"#,
+                    1_733_800_000_000u64 + i * 977,
+                    i * 7919,
+                    i * 13
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(log.split_whitespace().collect::<HashSet<_>>().len(), 122);
+        assert!(fts_term_list(&log).len() > 1_000);
+        let bounded = bounded_search_query(&log);
+        let terms = fts_term_list(&bounded);
+        assert!(
+            terms.len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{} terms",
+            terms.len()
+        );
+        // The code-shaped JSON words fill the 128 terms; the words shaped like
+        // a symbol name, which come after them, are kept as names.
+        assert!(terms.contains(&"completed"), "{bounded}");
+        assert!(terms.contains(&"in"), "{bounded}");
+    }
+
+    #[test]
+    fn a_contraction_or_a_possessive_gives_the_search_no_one_letter_term() {
+        let question = "what's the parser's entry point and why doesn't it call createSourceFile?";
+        let bounded = bounded_search_query(question);
+        assert_eq!(
+            fts_term_list(&bounded),
+            [
+                "what",
+                "the",
+                "parser",
+                "entry",
+                "point",
+                "why",
+                "doesn",
+                "it",
+                "call",
+                "createSourceFile?"
+            ]
+        );
+        // Only the letters go: the rest of the query is as it was.
+        assert_eq!(
+            bounded,
+            "what' the parser' entry point and why doesn' it call createSourceFile?"
+        );
+        // A word of one letter stays; so does a word the syntax characters
+        // leave whole, and letters that are all the query has.
+        assert_eq!(
+            fts_term_list(&bounded_search_query("I'm sure a parser's (x) is it")),
+            ["sure", "a", "parser", "x", "is", "it"]
+        );
+        assert!(matches!(
+            bounded_search_query("f(x)"),
+            std::borrow::Cow::Borrowed("f(x)")
+        ));
+    }
+
+    #[test]
+    fn a_query_within_the_bounds_without_a_cut_off_letter_is_searched_byte_for_byte() {
+        for query in [
+            "what is a parser and how do I call it",
+            "render(props) leaf(entry) Engine::ServeHTTP \"quoted words\"",
+            "  a  (x)  'single'  ",
+        ] {
+            assert!(
+                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
+                "{query}"
+            );
+        }
+        // 64 pasted calls are 128 terms.
+        let calls = filler_words(128)
+            .chunks(2)
+            .map(|pair| format!("{}({})", pair[0], pair[1]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(fts_term_list(&calls).len(), MAX_QUERY_TERMS);
+        assert!(matches!(
+            bounded_search_query(&calls),
+            std::borrow::Cow::Borrowed(q) if q == calls
+        ));
     }
 
     #[test]
