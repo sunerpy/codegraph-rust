@@ -27,9 +27,10 @@ use std::time::Duration;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest,
-    ContentBlock, CustomRequest, CustomResult, ErrorCode, ErrorData, InitializeResult, JsonObject,
-    ListToolsResult, MetaObject, PaginatedRequestParams, ProtocolVersion, RequestMetaObject,
-    ServerCapabilities, ServerConfig, ServerResult, Tool,
+    ContentBlock, CustomRequest, CustomResult, DiscoverResult, ErrorCode, ErrorData,
+    InitializeRequestParams, InitializeResult, JsonObject, ListToolsResult, MetaObject,
+    PaginatedRequestParams, ProtocolVersion, RequestMetaObject, ServerCapabilities, ServerConfig,
+    ServerResult, Tool,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use serde_json::{Value, json};
@@ -42,7 +43,8 @@ use crate::auto_init::{
 };
 use crate::engine::CodeGraphEngine;
 use crate::host_output::BrokenPipeAwareWriter;
-use crate::instructions::server_instructions;
+use crate::instructions::{instructions_for_client, server_instructions};
+use crate::opencode::tools_for_client;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::ToolResult;
 use crate::roots::{
@@ -993,6 +995,13 @@ pub fn negotiated_initialize_version(requested: Option<&str>) -> String {
         .to_string()
 }
 
+/// The `clientInfo.name` of the client a request comes from: the one a
+/// 2026-07-28 request names in its `_meta`, or the one the session's
+/// `initialize` gave ([`RequestContext::client_info`]).
+fn client_name(context: &RequestContext<RoleServer>) -> Option<String> {
+    context.client_info().map(|client| client.name)
+}
+
 /// Whether a JSON-RPC request names a protocol version in its `_meta`
 /// (`io.modelcontextprotocol/protocolVersion`), as every request of the
 /// 2026-07-28 lifecycle does. rmcp then serves it by the per-request lifecycle
@@ -1016,10 +1025,43 @@ impl ServerHandler for CodeGraphHandler {
         // — so an `initialize` asking for it gets this fallback too.
         // serverInfo{name,title,version=crate,icons} is the hand-rolled
         // server's and the daemon proxy's too; instructions reused verbatim.
+        // `initialize` and `discover` swap in the instructions for the client.
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(FALLBACK_PROTOCOL_VERSION)
             .with_server_info(server_info())
             .with_instructions(server_instructions())
+    }
+
+    /// rmcp's default `initialize` (record the peer, then negotiate), with the
+    /// instructions for the client the request names
+    /// ([`instructions_for_client`]): an OpenCode client reads the tool names
+    /// the way OpenCode lists them.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        let mut result = self.negotiate_initialize(&request)?;
+        result.instructions =
+            Some(instructions_for_client(Some(request.client_info.name.as_str())).to_string());
+        Ok(result)
+    }
+
+    /// rmcp's default `server/discover` (the supported versions plus
+    /// [`ServerHandler::get_info`]), with the instructions for the client a
+    /// 2026-07-28 request names in its `_meta`, as `initialize` gives them.
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, ErrorData> {
+        let mut info = self.get_info();
+        info.instructions =
+            Some(instructions_for_client(client_name(&context).as_deref()).to_string());
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            info,
+        ))
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
@@ -1031,7 +1073,7 @@ impl ServerHandler for CodeGraphHandler {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         self.retry_default_project();
         let defs = if self.has_default_codegraph() {
@@ -1039,6 +1081,10 @@ impl ServerHandler for CodeGraphHandler {
         } else {
             schemas::visible_tool_definitions_requiring_project_path()
         };
+        // An OpenCode client reads the descriptions naming the tools the way
+        // OpenCode lists them; the handler a daemon shares between clients
+        // is never changed, as `defs` is this answer's own copy.
+        let defs = tools_for_client(defs, client_name(&context).as_deref());
         Ok(ListToolsResult::with_all_items(tools_from_schema(defs)))
     }
 

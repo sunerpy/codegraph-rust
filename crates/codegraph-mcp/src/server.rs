@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 use crate::engine::CodeGraphEngine;
 use crate::handover::AnsweredHandshake;
-use crate::instructions::server_instructions;
+use crate::instructions::{instructions_for_client, server_instructions};
+use crate::opencode::tools_for_client;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, TOOL_ARGUMENTS_NOT_OBJECT, ToolResult, error_codes,
@@ -228,6 +229,9 @@ pub struct McpServer {
     /// The `initialize` handshake this loop answered, kept for the server an
     /// adoption hands the session to.
     handshake: AnsweredHandshake,
+    /// The `clientInfo.name` of the `initialize` this loop answered: it picks
+    /// the text the session's `tools/list` answers describe the tools with.
+    client_name: Option<String>,
 }
 
 impl McpServer {
@@ -304,6 +308,7 @@ impl McpServer {
             project_services,
             saw_initialize: false,
             handshake: AnsweredHandshake::default(),
+            client_name: None,
         }
     }
 
@@ -465,11 +470,19 @@ impl McpServer {
         match req.method.as_str() {
             "initialize" if is_request => {
                 self.saw_initialize = true;
+                self.client_name = req
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("clientInfo"))
+                    .and_then(|client| client.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let reply = initialize_result_for(
                     req.params
                         .as_ref()
                         .and_then(|params| params.get("protocolVersion"))
                         .and_then(Value::as_str),
+                    self.client_name.as_deref(),
                 );
                 if self.no_roots {
                     return Dispatch::Reply(reply);
@@ -512,11 +525,16 @@ impl McpServer {
                     // the SAME tools are listed with projectPath marked required
                     // (#993, PR#1007) so the agent supplies it per call. This
                     // reverses the c450fd95 "empty list when unindexed" behavior.
-                    "tools": if self.has_default_codegraph() {
-                        schemas::visible_tool_definitions()
-                    } else {
-                        schemas::visible_tool_definitions_requiring_project_path()
-                    }
+                    // An OpenCode client reads the descriptions naming the tools
+                    // the way OpenCode lists them.
+                    "tools": tools_for_client(
+                        if self.has_default_codegraph() {
+                            schemas::visible_tool_definitions()
+                        } else {
+                            schemas::visible_tool_definitions_requiring_project_path()
+                        },
+                        self.client_name.as_deref(),
+                    )
                 });
                 adopted.map_or(Dispatch::Reply(reply.clone()), |adopted| {
                     Dispatch::ReplyWithAdoption { reply, adopted }
@@ -870,15 +888,19 @@ fn json_response(response: JsonRpcResponse) -> Value {
     }
 }
 
-/// [`initialize_result`] with the `protocolVersion` an `initialize` asking for
-/// `requested` negotiates with the rmcp handler
-/// ([`crate::rmcp_handler::negotiated_initialize_version`]): the answer the
-/// daemon proxy gives a host on the direct server's behalf.
-pub fn initialize_result_for(requested: Option<&str>) -> Value {
+/// [`initialize_result`] for an `initialize` from a client named `client`
+/// asking for `requested`: the `protocolVersion` that request negotiates with
+/// the rmcp handler ([`crate::rmcp_handler::negotiated_initialize_version`])
+/// and the instructions that client gets
+/// ([`crate::instructions::instructions_for_client`]). The hand-rolled server
+/// answers with it, and so does the daemon proxy on the direct server's
+/// behalf.
+pub fn initialize_result_for(requested: Option<&str>, client: Option<&str>) -> Value {
     let mut result = initialize_result();
     result["protocolVersion"] = json!(crate::rmcp_handler::negotiated_initialize_version(
         requested
     ));
+    result["instructions"] = json!(instructions_for_client(client));
     result
 }
 
