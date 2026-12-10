@@ -8493,12 +8493,27 @@ mod tests {
         let bounded = bounded_search_query(&paste);
         let terms = fts_term_list(&bounded);
         assert!(terms.len() <= MAX_QUERY_TERMS, "{} terms", terms.len());
-        // It is searched by its first terms, as one word, without the
-        // pieces of one letter or digit the syntax characters cut from it
-        // (`1,` of `"retry":1,`).
+        // It is searched by its first terms, as one word; a term that ends
+        // in a part of one letter or digit is cut back to its last longer
+        // part (`usr_0` to `usr`) or goes (`1,` of `"retry":1,`).
+        fn without_cut_off_parts(term: &str) -> Option<&str> {
+            let runs: Vec<&str> = term
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|run| !run.is_empty())
+                .collect();
+            match runs.last() {
+                None => Some(term),
+                Some(last) if last.len() > 1 => Some(term),
+                Some(_) => runs.iter().rev().find(|run| run.len() > 1).map(|run| {
+                    let end = run.as_ptr() as usize - term.as_ptr() as usize + run.len();
+                    &term[..end]
+                }),
+            }
+        }
+        assert!(paste.is_ascii());
         let first: Vec<&str> = fts_term_list(&paste)
             .into_iter()
-            .filter(|term| term.chars().filter(|c| c.is_alphanumeric()).count() != 1)
+            .filter_map(without_cut_off_parts)
             .take(MAX_QUERY_TERMS)
             .collect();
         assert_eq!(terms, first);
@@ -8608,6 +8623,113 @@ mod tests {
             bounded_search_query(&calls),
             std::borrow::Cow::Borrowed(q) if q == calls
         ));
+    }
+
+    /// The kinds, languages, paths and names `query` filters by.
+    fn query_filters(
+        query: &str,
+    ) -> (
+        Vec<NodeKind>,
+        Vec<codegraph_core::types::Language>,
+        Vec<String>,
+        Vec<String>,
+    ) {
+        let parsed = codegraph_graph::query::parse_query(query);
+        (
+            parsed.kinds,
+            parsed.languages,
+            parsed.path_filters,
+            parsed.name_filters,
+        )
+    }
+
+    #[test]
+    fn a_filter_word_is_kept_whole_and_outside_the_bounds() {
+        // A filter's value of one letter is no cut-off piece.
+        for query in [
+            "lang:c settings table",
+            "language:c settings table",
+            "lang:C settings table",
+            "path:x settings table",
+            "name:x kind:function settings table",
+        ] {
+            assert!(
+                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
+                "{query}"
+            );
+        }
+        // The other words still lose theirs.
+        assert_eq!(
+            bounded_search_query("what's lang:c in path:x"),
+            "what' lang:c in path:x"
+        );
+        // Filter words hold none of the 128 terms.
+        let full = format!(
+            "{} path:src/ lang:c name:x",
+            filler_words(MAX_QUERY_TERMS).join(" ")
+        );
+        assert!(matches!(
+            bounded_search_query(&full),
+            std::borrow::Cow::Borrowed(q) if q == full
+        ));
+        // Past the bounds they are kept whole, wherever they are.
+        let long = format!(
+            "settings path:src/ table {} name:x kind:function lang:C path:\"my dir/\"",
+            filler_words(300).join(" ")
+        );
+        let bounded = bounded_search_query(&long);
+        assert_eq!(query_filters(&bounded), query_filters(&long));
+        assert_eq!(query_filters(&long).2, ["src/", "my dir/"]);
+        let text = codegraph_graph::query::parse_query(&bounded).text;
+        assert!(
+            fts_term_list(&text).len() <= MAX_QUERY_TERMS + MAX_QUERY_SYMBOLS,
+            "{text}"
+        );
+        assert!(text.starts_with("settings table wordaax "), "{text}");
+        // A paste cut inside a quoted string leaves no quote open over the
+        // filter words after it.
+        let mut cut_in_a_string = false;
+        for lead in 0..4 {
+            let paste = format!(
+                "{}{}",
+                (0..lead).map(|i| format!("ab{i}:")).collect::<String>(),
+                json_paste(10_000)
+            );
+            let query = format!("settings {paste} path:src/ lang:c");
+            assert_eq!(query_filters(&query).2, ["src/"]);
+            let bounded = bounded_search_query(&query);
+            assert_eq!(query_filters(&bounded), query_filters(&query), "{bounded}");
+            let cut = &bounded[..bounded.find(" path:src/").unwrap_or(bounded.len())];
+            cut_in_a_string |= cut.matches('"').count() % 2 == 1;
+        }
+        assert!(cut_in_a_string);
+    }
+
+    #[test]
+    fn a_letter_or_digit_cut_off_by_other_punctuation_is_no_prefix_term() {
+        // The index splits a term at anything but a letter or digit and reads
+        // its last part as a prefix: `10.0,` is `10 0*`.
+        assert_eq!(
+            bounded_search_query("which Parser reads 10.0, 20.5 and node.a?"),
+            "which Parser reads 10 20 and node"
+        );
+        assert_eq!(
+            bounded_search_query("10.0, 20.5, 30.1, 40.2"),
+            "10 20 30 40"
+        );
+        // The term is cut back to its last longer part.
+        assert_eq!(
+            bounded_search_query("bump v1.2.3 to 2.25"),
+            "bump v1 to 2.25"
+        );
+        // A word of one part keeps it, and parts that are all the query has
+        // stay.
+        for query in ["x. (y) a", "1.5, 2.5"] {
+            assert!(
+                matches!(bounded_search_query(query), std::borrow::Cow::Borrowed(q) if q == query),
+                "{query}"
+            );
+        }
     }
 
     #[test]

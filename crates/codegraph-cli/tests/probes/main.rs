@@ -46406,6 +46406,83 @@ mod explore_ranking {
         );
         assert!(has_name(&search("tatemach"), "OrderStateMachine"));
     }
+
+    /// A settings table in C, TypeScript and Python.
+    fn settings_tables() -> super::support::Indexed {
+        Project::new()
+            .file(
+                "config.c",
+                "struct settings_table { int rows; };\nint load_settings_table(struct settings_table *table) { return table->rows; }\n",
+            )
+            .file(
+                "src/config.ts",
+                "export interface SettingsTable { rows: number }\nexport function loadSettingsTable(table: SettingsTable): number { return table.rows; }\n",
+            )
+            .file(
+                "config.py",
+                "class SettingsTable:\n    rows = 0\n\ndef load_settings_table(table):\n    return table.rows\n",
+            )
+            .index()
+    }
+
+    /// The files of the entry points `codegraph context` finds for `task`.
+    fn context_entry_files(root: &std::path::Path, task: &str) -> Vec<String> {
+        let output = codegraph(root, ["context", task, "-p", ".", "--format", "json"]);
+        assert!(output.status.success(), "context {task}: {output:?}");
+        let context: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("context --format json output");
+        context["entryPoints"]
+            .as_array()
+            .expect("an array of entry points")
+            .iter()
+            .map(|node| node["filePath"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// A filter's value is no cut-off one-letter piece: explore and context
+    /// keep `lang:c`, `path:x` and `name:x` as filters.
+    #[test]
+    fn explore_and_context_keep_a_filter_of_one_letter() {
+        let project = settings_tables();
+        assert_eq!(sourced(&explore(project.root(), "settings table")).len(), 3);
+        for query in [
+            "lang:c settings table",
+            "language:c settings table",
+            "lang:C settings table",
+        ] {
+            assert_eq!(
+                sourced(&explore(project.root(), query)),
+                ["config.c"],
+                "{query}"
+            );
+            let files = context_entry_files(project.root(), query);
+            assert!(
+                !files.is_empty() && files.iter().all(|file| file == "config.c"),
+                "{query}: {files:?}"
+            );
+        }
+        for query in [
+            "path:x settings table",
+            "name:x kind:function settings table",
+        ] {
+            let text = explore(project.root(), query);
+            assert!(sourced(&text).is_empty(), "{query}: {text}");
+            let files = context_entry_files(project.root(), query);
+            assert!(files.is_empty(), "{query}: {files:?}");
+        }
+    }
+
+    /// A filter after a paste past the bounds still filters.
+    #[test]
+    fn a_filter_after_a_long_paste_still_filters() {
+        let project = settings_tables();
+        let query = format!("settings table {} path:src/", filler(300));
+        assert_eq!(sourced(&explore(project.root(), &query)), ["src/config.ts"]);
+        assert_eq!(
+            context_entry_files(project.root(), &query),
+            ["src/config.ts"]
+        );
+    }
 }
 
 mod explore_spine {
