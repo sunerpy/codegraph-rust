@@ -1404,10 +1404,10 @@ to match.
   `#[path]` attribute or a `cfg_attr` path sets can't be followed and falls
   back to name matching. When such an attribute comes or goes, a sync
   re-resolves every Rust file. When the edit is elsewhere (a `use`, a glob
-  or a cut `use` in another module whose walk reaches such a module, so one
-  state's answer is the fallback and the other's the walk's), a sync
-  re-resolves only what the names it touches reach, and can keep the other
-  state's answer. The three `sync_convergence` cases that pin it are
+  or a cut `use` in another module, or a module file there that comes or
+  goes, whose walk reaches such a module, so one state's answer is the
+  fallback and the other's the walk's), a sync re-resolves only what the
+  names it touches reach, and can keep the other state's answer. The four `sync_convergence` cases that pin it are
   ignored for B-RS2. This gap is only on the unreleased integration
   branch: B-RS2 closes it before B's release by porting #3064 and #3184,
   which read the file such a module names (`rust_modules.rs`,
