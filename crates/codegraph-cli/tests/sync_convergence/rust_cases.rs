@@ -3301,3 +3301,62 @@ pub fn rust_use_past_a_step_converges_as_its_module_binds_it_from_an_outside_cra
         .write("src/m.rs", "pub use futures::q;\npub fn other() {}\n")
         .no_edge_before("function go", "calls", "function x")
 }
+
+// A module that reaches a name of `src/m.rs` through a glob or a `use` of
+// its own, written outside `src/m.rs`, while `src/m.rs` holds nothing of
+// the name and then gains what only the standard library or an outside
+// crate fills: the module's `use q::x;` and its namesake `pub fn x()` at
+// the root. The state where `src/m.rs` holds no `q` is pinned: no edge to
+// the root's `x`.
+
+const RUST_N_GLOBS_M: &str = "use crate::m::*;\npub fn go() {\n    use q::x;\n    x();\n}\n";
+const RUST_W_USES_M_Q: &str = "use crate::m::q;\npub fn go() {\n    use q::x;\n    x();\n}\n";
+
+fn rust_name_reached_through_m(lib: &'static str, path: &'static str, head: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_DEP_MANIFEST_2018)
+        .file("src/lib.rs", lib)
+        .file(path, head)
+        .file("src/m.rs", "pub fn other() {}\n")
+}
+
+/// `src/n.rs` globs `src/m.rs` (`use crate::m::*;`), which gains
+/// `pub(crate) use futures::*;`.
+pub fn rust_glob_of_a_module_converges_as_it_gains_an_outside_glob() -> Case {
+    rust_name_reached_through_m(
+        "pub mod m;\npub mod n;\npub fn x() {}\n",
+        "src/n.rs",
+        RUST_N_GLOBS_M,
+    )
+    .write(
+        "src/m.rs",
+        "pub fn other() {}\npub(crate) use futures::*;\n",
+    )
+    .no_edge_before("function go", "calls", "function x")
+}
+
+/// `src/n.rs` globs `src/m.rs`, which gains `pub use std::q;`.
+pub fn rust_glob_of_a_module_converges_as_it_binds_a_name_from_std() -> Case {
+    rust_name_reached_through_m(
+        "pub mod m;\npub mod n;\npub fn x() {}\n",
+        "src/n.rs",
+        RUST_N_GLOBS_M,
+    )
+    .write("src/m.rs", "pub fn other() {}\npub use std::q;\n")
+    .no_edge_before("function go", "calls", "function x")
+}
+
+/// `src/w.rs` binds `q` by `use crate::m::q;`, and `src/m.rs` gains
+/// `pub(crate) use futures::*;`.
+pub fn rust_use_of_a_module_step_converges_as_it_gains_an_outside_glob() -> Case {
+    rust_name_reached_through_m(
+        "pub mod m;\npub mod w;\npub fn x() {}\n",
+        "src/w.rs",
+        RUST_W_USES_M_Q,
+    )
+    .write(
+        "src/m.rs",
+        "pub fn other() {}\npub(crate) use futures::*;\n",
+    )
+    .no_edge_before("function go", "calls", "function x")
+}
