@@ -109,6 +109,132 @@ pub struct SearchResult {
     pub score: f64,
 }
 
+/// A search's `path:` and `name:` filters, lowercased once (upstream #3018).
+///
+/// The values of one family are OR'd and the two families AND'd; each value
+/// is a literal, case-insensitive substring of a node's file path or name.
+/// Rust decides each row ([`FieldFilters::passes`]), since `to_lowercase`
+/// folds Unicode where SQLite's `lower()` folds ASCII only, and a `%` or `_`
+/// in the value stays literal. Each statement's SQL only narrows the rows
+/// that reach Rust ([`FieldFilters::append_sql`]), so a source applies the
+/// filters before its own limit and offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldFilters {
+    paths: Vec<String>,
+    names: Vec<String>,
+}
+
+impl FieldFilters {
+    /// The filters for these `path:` and `name:` values, or `None` when there
+    /// are none.
+    pub fn new(paths: &[String], names: &[String]) -> Option<Self> {
+        if paths.is_empty() && names.is_empty() {
+            return None;
+        }
+        Some(Self {
+            paths: paths.iter().map(|path| path.to_lowercase()).collect(),
+            names: names.iter().map(|name| name.to_lowercase()).collect(),
+        })
+    }
+
+    /// Whether a node of this name passes the `name:` values.
+    pub fn passes_name(&self, name: &str) -> bool {
+        if self.names.is_empty() {
+            return true;
+        }
+        let lowered = name.to_lowercase();
+        self.names
+            .iter()
+            .any(|value| lowered.contains(value.as_str()))
+    }
+
+    /// Whether a node of this name in this file passes the filters.
+    pub fn passes(&self, name: &str, file_path: &str) -> bool {
+        if !self.paths.is_empty() {
+            let lowered = file_path.to_lowercase();
+            if !self
+                .paths
+                .iter()
+                .any(|value| lowered.contains(value.as_str()))
+            {
+                return false;
+            }
+        }
+        self.passes_name(name)
+    }
+
+    /// WHERE terms (each starting with ` AND `) that keep every row the
+    /// filters could pass, so SQLite drops most of the others before they
+    /// reach [`FieldFilters::passes`]. On text of printable ASCII alone,
+    /// SQLite's `lower()` and `instr()` agree exactly with `to_lowercase` and
+    /// `contains`, so a printable ASCII value is tested in SQL. Text holding
+    /// any other character goes on to Rust whatever it holds, and that is the
+    /// only text a value with another character can match. `instr` reads the
+    /// value literally, so `%` and `_` need no escaping.
+    fn append_sql(
+        &self,
+        sql: &mut String,
+        params: &mut Vec<Box<dyn ToSql>>,
+        path_column: &str,
+        name_column: &str,
+    ) {
+        for (column, values) in [(path_column, &self.paths), (name_column, &self.names)] {
+            if values.is_empty() {
+                continue;
+            }
+            let mut terms: Vec<String> = Vec::new();
+            for value in values {
+                if !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                    continue;
+                }
+                terms.push(format!("instr(lower({column}), ?) > 0"));
+                params.push(Box::new(value.clone()));
+            }
+            terms.push(format!("{column} GLOB '*[^ -~]*'"));
+            sql.push_str(&format!(" AND ({})", terms.join(" OR ")));
+        }
+    }
+}
+
+/// One page of the rows `stmt` returns that pass `filters`: up to `limit` of
+/// them (no limit when negative, as SQLite reads a negative LIMIT), after
+/// skipping the first `offset` that pass, so a source's limit and offset count
+/// only what the filters let through. The statement has no LIMIT or OFFSET of
+/// its own; its rows are stepped one at a time and the read stops once the
+/// page is full.
+fn filtered_page<T>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: &[&dyn ToSql],
+    filters: &FieldFilters,
+    limit: i64,
+    offset: i64,
+    map: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
+    node_of: impl Fn(&T) -> &Node,
+) -> rusqlite::Result<Vec<T>> {
+    let mut page = Vec::new();
+    if limit == 0 {
+        return Ok(page);
+    }
+    let mut skipped = 0i64;
+    let mut rows = stmt.query(params)?;
+    while let Some(row) = rows.next()? {
+        let item = map(row)?;
+        let node = node_of(&item);
+        if !filters.passes(&node.name, &node.file_path) {
+            continue;
+        }
+        if skipped < offset {
+            skipped += 1;
+            continue;
+        }
+        page.push(item);
+        if limit > 0 && page.len() as i64 >= limit {
+            break;
+        }
+    }
+    Ok(page)
+}
+
 /// One complete source-site group for reference refresh. A site can own several
 /// sibling refs and edges, so these coordinates are a correlation key for the
 /// whole group rather than an identity for one reference.
@@ -974,6 +1100,8 @@ impl Store {
     /// including the optional `kind`/`language` `IN (...)` filters that the 3-arg
     /// [`Store::search_nodes_fts`] omits. Keeps the upstream FTS5 escaping/prefix rules,
     /// BM25 weights `bm25(nodes_fts, 0, 20, 5, 1, 2)`, and `ORDER BY score LIMIT/OFFSET`.
+    /// With `filters`, the limit and offset count only the rows that pass them
+    /// (upstream #3018); without, the statement is the one above.
     pub fn search_nodes_fts_filtered(
         &self,
         query: &str,
@@ -981,6 +1109,7 @@ impl Store {
         languages: &[Language],
         limit: i64,
         offset: i64,
+        filters: Option<&FieldFilters>,
     ) -> rusqlite::Result<Vec<SearchResult>> {
         let fts_query = fts_query(query);
         if fts_query.is_empty() {
@@ -1006,10 +1135,15 @@ impl Store {
             kinds,
             languages,
         );
-        // upstream db/queries.ts:1039 — ORDER BY score LIMIT ? OFFSET ?.
-        sql.push_str(" ORDER BY score LIMIT ? OFFSET ?");
-        params.push(Box::new(fts_limit));
-        params.push(Box::new(offset));
+        if let Some(filters) = filters {
+            filters.append_sql(&mut sql, &mut params, "nodes.file_path", "nodes.name");
+            sql.push_str(" ORDER BY score");
+        } else {
+            // upstream db/queries.ts:1039 — ORDER BY score LIMIT ? OFFSET ?.
+            sql.push_str(" ORDER BY score LIMIT ? OFFSET ?");
+            params.push(Box::new(fts_limit));
+            params.push(Box::new(offset));
+        }
 
         // upstream db/queries.ts:1048-1051 — a failed FTS query returns empty.
         let mut stmt = match self.conn.prepare(&sql) {
@@ -1017,13 +1151,25 @@ impl Store {
             Err(_) => return Ok(Vec::new()),
         };
         let param_refs: Vec<&dyn ToSql> = params.iter().map(AsRef::as_ref).collect();
-        let mapped = stmt.query_map(param_refs.as_slice(), |row| {
+        let map = |row: &Row<'_>| {
             Ok(SearchResult {
                 node: row_to_node(row)?,
                 // upstream db/queries.ts:1046 — bm25 returns negative scores.
                 score: row.get::<_, f64>("score")?.abs(),
             })
-        });
+        };
+        if let Some(filters) = filters {
+            return filtered_page(
+                &mut stmt,
+                &param_refs,
+                filters,
+                fts_limit,
+                offset,
+                map,
+                |result| &result.node,
+            );
+        }
+        let mapped = stmt.query_map(param_refs.as_slice(), map);
         match mapped {
             Ok(rows) => rows.collect(),
             Err(_) => Ok(Vec::new()),
@@ -1033,6 +1179,7 @@ impl Store {
     /// Ports `searchNodesLike` from `upstream db/queries.ts:1058-1112`.
     /// Substring/prefix `LIKE` fallback used when FTS returns nothing; keeps the exact
     /// CASE score ladder and `ORDER BY score DESC, length(name) ASC LIMIT ? OFFSET ?`.
+    /// With `filters`, the limit and offset count only the rows that pass them.
     pub fn search_nodes_like(
         &self,
         query: &str,
@@ -1040,6 +1187,7 @@ impl Store {
         languages: &[Language],
         limit: i64,
         offset: i64,
+        filters: Option<&FieldFilters>,
     ) -> rusqlite::Result<Vec<SearchResult>> {
         let mut sql = String::from(
             r#"
@@ -1073,46 +1221,85 @@ impl Store {
             Box::new(starts_with),
         ];
         append_kind_language_filters(&mut sql, &mut params, "kind", "language", kinds, languages);
-        // upstream db/queries.ts:1103 — ORDER BY score DESC, length(name) ASC.
-        sql.push_str(" ORDER BY score DESC, length(name) ASC LIMIT ? OFFSET ?");
-        params.push(Box::new(limit));
-        params.push(Box::new(offset));
+        if let Some(filters) = filters {
+            filters.append_sql(&mut sql, &mut params, "file_path", "name");
+            sql.push_str(" ORDER BY score DESC, length(name) ASC");
+        } else {
+            // upstream db/queries.ts:1103 — ORDER BY score DESC, length(name) ASC.
+            sql.push_str(" ORDER BY score DESC, length(name) ASC LIMIT ? OFFSET ?");
+            params.push(Box::new(limit));
+            params.push(Box::new(offset));
+        }
 
         let mut stmt = self.conn.prepare(&sql)?;
         let param_refs: Vec<&dyn ToSql> = params.iter().map(AsRef::as_ref).collect();
-        let rows = stmt.query_map(param_refs.as_slice(), |row| {
+        let map = |row: &Row<'_>| {
             Ok(SearchResult {
                 node: row_to_node(row)?,
                 score: row.get::<_, f64>("score")?,
             })
-        })?;
+        };
+        if let Some(filters) = filters {
+            return filtered_page(
+                &mut stmt,
+                &param_refs,
+                filters,
+                limit,
+                offset,
+                map,
+                |result| &result.node,
+            );
+        }
+        let rows = stmt.query_map(param_refs.as_slice(), map)?;
         rows.collect()
     }
 
     /// Ports `searchAllByFilters` from `upstream db/queries.ts:900-920`.
-    /// Filter-only candidate set (no FTS text); `ORDER BY name LIMIT ?`, each scored `1`.
+    /// Filter-only candidate set (no FTS text); `ORDER BY name LIMIT ? OFFSET ?`,
+    /// each scored `1`. With `filters`, a page of the rows that pass them
+    /// (upstream #3018, which also made this source honour its offset).
     pub fn search_all_by_filters(
         &self,
         kinds: &[NodeKind],
         languages: &[Language],
         limit: i64,
+        offset: i64,
+        filters: Option<&FieldFilters>,
     ) -> rusqlite::Result<Vec<SearchResult>> {
         let mut sql = String::from("SELECT * FROM nodes WHERE 1=1");
         let mut params: Vec<Box<dyn ToSql>> = Vec::new();
         append_kind_language_filters(&mut sql, &mut params, "kind", "language", kinds, languages);
-        // upstream db/queries.ts:916 — ORDER BY name LIMIT ?.
-        sql.push_str(" ORDER BY name LIMIT ?");
-        params.push(Box::new(limit));
+        if let Some(filters) = filters {
+            filters.append_sql(&mut sql, &mut params, "file_path", "name");
+            sql.push_str(" ORDER BY name");
+        } else {
+            // upstream db/queries.ts:916 — ORDER BY name LIMIT ? (#3018: OFFSET ?).
+            sql.push_str(" ORDER BY name LIMIT ? OFFSET ?");
+            params.push(Box::new(limit));
+            params.push(Box::new(offset));
+        }
 
         let mut stmt = self.conn.prepare(&sql)?;
         let param_refs: Vec<&dyn ToSql> = params.iter().map(AsRef::as_ref).collect();
-        let rows = stmt.query_map(param_refs.as_slice(), |row| {
+        let map = |row: &Row<'_>| {
             Ok(SearchResult {
                 node: row_to_node(row)?,
                 // upstream db/queries.ts:919 — score: 1.
                 score: 1.0,
             })
-        })?;
+        };
+        if let Some(filters) = filters {
+            return filtered_page(
+                &mut stmt,
+                &param_refs,
+                filters,
+                limit,
+                offset,
+                map,
+                |result| &result.node,
+            );
+        }
+        let rows = stmt.query_map(param_refs.as_slice(), map)?;
         rows.collect()
     }
 
@@ -1120,38 +1307,71 @@ impl Store {
     /// `lower(name) = lower(?)` plus optional kind/language `IN (...)`;
     /// `LIMIT 20`. The matching expression pins the planner to
     /// `idx_nodes_lower_name`, including misses.
+    /// With `filters`, the 20 count only the rows that pass them.
     pub fn nodes_by_exact_name_nocase(
         &self,
         name: &str,
         kinds: &[NodeKind],
         languages: &[Language],
+        filters: Option<&FieldFilters>,
     ) -> rusqlite::Result<Vec<Node>> {
-        let mut sql = String::from("SELECT * FROM nodes WHERE lower(name) = lower(?)");
-        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(name.to_string())];
-        append_kind_language_filters(&mut sql, &mut params, "kind", "language", kinds, languages);
-        // upstream db/queries.ts:844 — LIMIT 20.
-        sql.push_str(" LIMIT 20");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let param_refs: Vec<&dyn ToSql> = params.iter().map(AsRef::as_ref).collect();
-        let rows = stmt.query_map(param_refs.as_slice(), row_to_node)?;
-        rows.collect()
+        self.nodes_by_name_equal(
+            "lower(name) = lower(?)",
+            name,
+            kinds,
+            languages,
+            20,
+            filters,
+        )
     }
 
     /// Ports the fuzzy follow-up query from `upstream db/queries.ts:962-972`.
-    /// `name = ?` plus optional kind/language `IN (...)`; `LIMIT 5`.
+    /// `name = ?` plus optional kind/language `IN (...)`; `LIMIT 5`. With
+    /// `filters`, the 5 count only the rows that pass them.
     pub fn nodes_by_exact_name_filtered(
         &self,
         name: &str,
         kinds: &[NodeKind],
         languages: &[Language],
+        filters: Option<&FieldFilters>,
     ) -> rusqlite::Result<Vec<Node>> {
-        let mut sql = String::from("SELECT * FROM nodes WHERE name = ?");
+        self.nodes_by_name_equal("name = ?", name, kinds, languages, 5, filters)
+    }
+
+    /// `SELECT * FROM nodes WHERE <equality>` plus the kind/language and
+    /// field filters, up to `limit` rows (the exact-name supplement's 20 and
+    /// the fuzzy follow-up's 5).
+    fn nodes_by_name_equal(
+        &self,
+        equality: &str,
+        name: &str,
+        kinds: &[NodeKind],
+        languages: &[Language],
+        limit: i64,
+        filters: Option<&FieldFilters>,
+    ) -> rusqlite::Result<Vec<Node>> {
+        let mut sql = format!("SELECT * FROM nodes WHERE {equality}");
         let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(name.to_string())];
         append_kind_language_filters(&mut sql, &mut params, "kind", "language", kinds, languages);
-        // upstream db/queries.ts:972 — LIMIT 5.
-        sql.push_str(" LIMIT 5");
+        if let Some(filters) = filters {
+            filters.append_sql(&mut sql, &mut params, "file_path", "name");
+        } else {
+            // upstream db/queries.ts:844 and :972 — LIMIT 20 and LIMIT 5.
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
         let mut stmt = self.conn.prepare(&sql)?;
         let param_refs: Vec<&dyn ToSql> = params.iter().map(AsRef::as_ref).collect();
+        if let Some(filters) = filters {
+            return filtered_page(
+                &mut stmt,
+                &param_refs,
+                filters,
+                limit,
+                0,
+                row_to_node,
+                |node| node,
+            );
+        }
         let rows = stmt.query_map(param_refs.as_slice(), row_to_node)?;
         rows.collect()
     }
@@ -1259,6 +1479,27 @@ impl Store {
         let mut stmt = self.conn.prepare("SELECT DISTINCT name FROM nodes")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>("name"))?;
         rows.collect()
+    }
+
+    /// The fuzzy fallback's name list under `path:`/`name:` filters (upstream
+    /// #3018): the distinct names, in name order, of the nodes the filters'
+    /// SQL keeps, less those `name:` rules out. A name kept here may still
+    /// have no node in a passing file; the per-name lookup decides that.
+    pub fn node_names_passing(&self, filters: &FieldFilters) -> rusqlite::Result<Vec<String>> {
+        let mut sql = String::from("SELECT DISTINCT name FROM nodes WHERE 1=1");
+        let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+        filters.append_sql(&mut sql, &mut params, "file_path", "name");
+        sql.push_str(" ORDER BY name");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let param_refs: Vec<&dyn ToSql> = params.iter().map(AsRef::as_ref).collect();
+        let mut names = Vec::new();
+        for name in stmt.query_map(param_refs.as_slice(), |row| row.get::<_, String>("name"))? {
+            let name = name?;
+            if filters.passes_name(&name) {
+                names.push(name);
+            }
+        }
+        Ok(names)
     }
 
     /// Distinct segmentable node names (kind is neither `file` nor `import`) —
@@ -6863,31 +7104,33 @@ mod tests {
         store.upsert_nodes(&[func.clone(), class.clone()]).unwrap();
 
         let filtered = store
-            .search_nodes_fts_filtered("SearchTarget", &[NodeKind::Function], &[], 10, 0)
+            .search_nodes_fts_filtered("SearchTarget", &[NodeKind::Function], &[], 10, 0, None)
             .unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].node.id, "function:f");
 
         let by_lang = store
-            .search_nodes_fts_filtered("SearchTarget", &[], &[Language::Python], 10, 0)
+            .search_nodes_fts_filtered("SearchTarget", &[], &[Language::Python], 10, 0, None)
             .unwrap();
         assert_eq!(by_lang.len(), 1);
         assert_eq!(by_lang[0].node.id, "class:c");
 
         assert!(
             store
-                .search_nodes_fts_filtered("", &[], &[], 10, 0)
+                .search_nodes_fts_filtered("", &[], &[], 10, 0, None)
                 .unwrap()
                 .is_empty()
         );
         assert!(store.search_nodes_fts("   ", 10, 0).unwrap().is_empty());
 
-        let like = store.search_nodes_like("Search", &[], &[], 10, 0).unwrap();
+        let like = store
+            .search_nodes_like("Search", &[], &[], 10, 0, None)
+            .unwrap();
         assert_eq!(like.len(), 2);
         assert!(like.iter().all(|r| r.score > 0.0));
 
         let all = store
-            .search_all_by_filters(&[NodeKind::Function], &[], 10)
+            .search_all_by_filters(&[NodeKind::Function], &[], 10, 0, None)
             .unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].score, 1.0);
@@ -6905,17 +7148,17 @@ mod tests {
             .unwrap();
 
         let nocase = store
-            .nodes_by_exact_name_nocase("widget", &[], &[])
+            .nodes_by_exact_name_nocase("widget", &[], &[], None)
             .unwrap();
         assert_eq!(nocase.len(), 2);
 
         let filtered = store
-            .nodes_by_exact_name_filtered("Widget", &[NodeKind::Function], &[Language::Rust])
+            .nodes_by_exact_name_filtered("Widget", &[NodeKind::Function], &[Language::Rust], None)
             .unwrap();
         assert_eq!(filtered.len(), 2);
         assert!(
             store
-                .nodes_by_exact_name_filtered("missing", &[], &[])
+                .nodes_by_exact_name_filtered("missing", &[], &[], None)
                 .unwrap()
                 .is_empty()
         );
