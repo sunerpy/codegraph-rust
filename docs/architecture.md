@@ -1314,7 +1314,7 @@ through it, since a CamelCase path receiver is an outside type unless the projec
 type of its name, and the `rust_receivers_version` marker is withdrawn and restored with the
 others; a bare Rust name's scope, and a Rust `use` or module path, read other files' module
 structure (upstream #3014): each Rust file's `rust_module:<path>` row records its module-level
-`use`s, the names its `use`s rename, its `mod` declarations and `#[path]` attributes, its inline
+`use`s, the names its `use`s rename, its `mod` declarations (and which are `pub`) and `#[path]` attributes, its inline
 modules, its module-level items and whether its braces close and its `use`s read, and a sync compares a changed
 file's row before and after the change and touches only the names whose reach moved — the name
 and item of a module-level `use` that came or went; for a glob, and for a `use` that binds a
@@ -1324,20 +1324,27 @@ or like a name a `use` renames to it, a file's own or one declared inline in any
 that file's items count), and of a crate of that name (none for a path from `std`,
 `core`, `alloc` or `proc_macro`), a glob's read as the resolver's lookup reads them: at each
 module's own level, all of a module the glob's file is inside (`use super::*;` sees its parent's
-private `use`s), the `pub` part of any other; for a `#[path]` attribute that came or went, the items of the files the
-module's name gives; for an inline module that came or went, or braces that stopped closing or a `use` that stopped reading, the
+private `use`s), the `pub` part of any other; for a `#[path]` attribute or a `cfg_attr` path that came or went (on a `mod`
+line, or with a `mod` line or a file that holds one), every Rust file re-resolves whole, as for a manifest edit, since a
+walk through such a module can't be followed and what any Rust name reaches through it may move; for an inline module that came or went, or braces that stopped closing or a `use` that stopped reading, the
 file's own items and those of the file the module shadows, and for the braces or the `use`, the names
 its `use`s bind, the items they rename and what its globs bring in, which a path through it, or through a module that
 globs it, reaches only while the walk follows it; for a Rust file that came or went, which
 a module path walks through or no longer can whatever the file declares, what each Rust file below
 its module's directory passes on, and those files re-resolve whole, since a walk up out of them
 (`super::super`) climbs through it; for an item that moved into or out of an inline module, its
-name — never a whole language; a name a module neither holds nor passes on needs no touch when
+name — never a whole language but for a `#[path]` set that moved; a name a module neither holds nor passes on needs no touch when
 the module's file comes or goes or its braces flip, since a walk through a module the project
-does not hold finds nothing, as through an empty one or one that can't be told; what a glob of
-an outer module brings in for a path's head (`use super::*;`) is reached as a `super::` path
-reaches it, and when such a glob comes or goes the files below the module it is written in
-re-resolve whole, since a path's head there may find another module through it; where a crate's bare `use` paths start (its root in a Rust 2015 crate, the `use`'s
+does not hold finds nothing, as through an empty one or one that can't be told; a glob of any
+module brings in the modules it may see there (all of a module it is written inside, those another
+declares `pub` or passes on by its `pub` `use`s and globs), and when a glob comes or goes the files
+below the module it is written in re-resolve whole, since a path's head there, and a step through
+that module written inside it, may find another module through it; a `pub` glob passes those
+modules on to a path through its module from anywhere, so the names a path finds in them (the
+items of their inline modules and what every Rust file below them passes on, through the `pub`
+`use`s and globs of the modules it names, in turn) are touched too; when a module declared `pub`
+comes or goes (a `mod` line turning `pub` or private, or its inline module), what its file
+passes on and what the module and the files below it hold are touched; where a crate's bare `use` paths start (its root in a Rust 2015 crate, the `use`'s
 module from 2018 on) is its manifest's `edition`, or its workspace root's for one that inherits
 it, and a manifest is a Rust control input, whose change re-resolves every Rust file (below);
 a glob of `self`s and `super`s alone names the module that many

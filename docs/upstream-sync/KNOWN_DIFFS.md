@@ -1363,10 +1363,8 @@ to match.
   module of that name (inline, as `name.rs` or `name/mod.rs`), binds none by
   a `use` of its own level, and no glob of its own level brings one in, and
   no crate has the name; a lookup through it finds nothing, as through an
-  empty module. For a path's head, a glob of a module the path's module is
-  inside (`use super::*;`) brings in what that module declares or passes on,
-  as Rust's does (tokio's `task::yield_now()` in an inline `mod group_a`
-  under `use super::*;`). `use crate::sync::LIMIT;` with no `src/sync.rs`
+  empty module. A glob of the step's module brings in the modules it may see
+  there (next entry). `use crate::sync::LIMIT;` with no `src/sync.rs`
   shadows the file's own `LIMIT` and links nothing, a glob of a `sync` the
   project does not hold brings nothing in, and `util::take()` under `use
   crate::sync::util;` is no 2015 path to the root's `util`. So an empty
@@ -1376,17 +1374,44 @@ to match.
   does not touch. The fallbacks stay where the walk leaves the project or
   can't be followed: a name a `use` takes from the standard library or an
   outside crate, a module a `#[path]` attribute names, a module that an
-  outside crate's glob, or a glob of a module the path's own is not inside,
-  may bring in, and any module a glob may bring in past the path's head
-  (which modules such a glob brings in is not read here; colby's
-  `rustGlobbedSubmodule`, 11696, which `rustWalkModules` asks for a path's
-  head, 11771, also reads the modules any glob's module makes public), a
-  `crate::` with no single root (in a 2015 crate, the root a bare `use`
+  outside crate's glob may bring in, two modules of one name that two globs
+  bring in, a `crate::` with no single root (in a 2015 crate, the root a bare `use`
   path starts from too), a `super::` above one, and a walk deeper than eight
   steps. A file under no manifest knows no outside crate, so there a path
   from one (`use mio::Registry;` in a copy of tokio's `src/` alone) names
   nothing too, and its name stays unresolved rather than matched to the
   project's own `Registry` (`rust_modules.rs`).
+- **A Rust module a glob brings in (#3334).** As colby's
+  `rustGlobbedSubmodule` (name-matcher.ts at `1ddbe699`) does for a path's
+  head, a step looks a module up through the globs of the module it is
+  looked up in, after that module's own `mod`s and named `use`s: a glob of
+  a module it is written inside (`use super::*;`) sees every module that
+  one declares or passes on, a glob of any other only the modules it
+  declares `pub` (of any reach) and those its `pub` `use`s and globs pass
+  on, in turn; from outside, a private `mod` is none and a file is a module
+  only where the module declares it `pub`. colby reads globs for a path's
+  head alone; here a step past the head reads a `pub` glob of its module
+  too, and a private one for a path written inside that module, as Rust's
+  privacy does (`crate::net::gzip::write()` through net's `pub use
+  crate::store::*;`). colby walks a glob's own path without globs; here
+  that walk reads them as any step does, and the steps under way end a
+  cycle. A glob that reaches an outside crate, or that can't be followed,
+  leaves the step unfollowed here, where colby skips it, and two globs that
+  bring in two modules of one name leave it unfollowed, where colby takes
+  the first (`rust_modules.rs`).
+- **A Rust walk through a `#[path]` module that a glob elsewhere reaches
+  (known gap, unreleased).** A walk that reaches a module whose file a
+  `#[path]` attribute or a `cfg_attr` path sets can't be followed and falls
+  back to name matching. When such an attribute comes or goes, a sync
+  re-resolves every Rust file. When the edit is elsewhere (a `use`, a glob
+  or a cut `use` in another module whose walk reaches such a module, so one
+  state's answer is the fallback and the other's the walk's), a sync
+  re-resolves only what the names it touches reach, and can keep the other
+  state's answer. The three `sync_convergence` cases that pin it are
+  ignored for B-RS2. This gap is only on the unreleased integration
+  branch: B-RS2 closes it before B's release by porting #3064 and #3184,
+  which read the file such a module names (`rust_modules.rs`,
+  `codegraph-watch` `rust_modules.rs`).
 - **Where a Rust `use` path starts, by its crate's edition (#3014).** colby
   reads no manifest's `edition` (name-matcher.ts at `461a5d87` reads none):
   `rustUsePathItems` walks a `use`'s path from the module the `use` is
