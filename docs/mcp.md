@@ -419,6 +419,13 @@ fits. A cut answer ends with `... (output truncated)` after an empty line, and
 a staleness or sync notice can still be put in front of it, so its full text is
 slightly longer than 50,000 bytes.
 
+**`codegraph_search`** reads the query syntax of CLI `search`
+([Search query syntax](cli.md#search-query-syntax)): its `kind:`, `lang:`,
+`path:` and `name:` filters narrow the results before `limit` applies, so
+`authenticate path:product/` at `limit` 1 answers with the best match under
+`product/`, and `(`, `)`, `^`, `"`, `'`, `*` and `:` separate words, so a
+pasted call such as `render(props)` finds `render`.
+
 **`codegraph_explore`** is the primary entry point for agent queries. One call
 returns the symbols relevant to a query, their verbatim source grouped by file,
 plus the call/impact graph around them. Prefer it over individual `callers`/
@@ -513,12 +520,17 @@ keeps exactly the section it was given.
 **What explore gathers.** The entry points are the search's eight best matches
 among functions, methods, classes and the other declaration kinds, variables
 and constants included; imports, exports, files, properties and parameters
-are not entry points. From them explore walks the graph the way upstream's
-`findRelevantContext` does: the supertypes of a type entry point, then three
-hops in both directions from each entry point, which shares a 200-node budget
-evenly with the others, keeping at most 40 nodes from one file and 30 from
-test and other non-production files unless the query mentions tests or specs,
-and then the edges among what was kept. The entry
+are not entry points. A long query, such as a pasted log the prompt hook
+hands over, is searched by at most 64 symbol names and 128 terms: its
+distinct words, camelCase, snake_case and qualified or dotted ones first, then
+the others in the order they come, so its identifiers and its opening words
+are searched and a plain word deep in it is not. A query within both bounds
+is searched whole. From the entry points explore walks the graph the way
+upstream's `findRelevantContext` does: the supertypes of a type entry point,
+then three hops in both directions from each entry point, which shares a
+200-node budget evenly with the others, keeping at most 40 nodes from one file
+and 30 from test and other non-production files unless the query mentions
+tests or specs, and then the edges among what was kept. The entry
 points' callers and callees in the files already gathered join, and so does
 every definition a query token names: a camelCase, PascalCase, snake_case or
 qualified token always, a bare lowercase word only where another query token

@@ -197,6 +197,11 @@ confined to `codegraph_explore` and `codegraph_status`.
     high-value kinds; colby's multi-channel search in `findRelevantContext`
     (its camelCase and compound-term channels, the low-confidence note) is not
     ported.
+  - A long query is cut to 64 symbol names and 128 terms, code-shaped words
+    first, as colby cuts it (#2804), but for the one Rust search: the terms
+    are the query's distinct words, where colby's are the parts, compounds and
+    stems `extractSearchTerms` gives, and the words either list keeps are
+    searched together, once each, in the order they come.
   - colby's CG-12 score-proportional allocation is not ported: a file's budget
     is the per-file ceiling (`1.5 × maxCharsPerFile`), the skeleton view's
     allowance is that ceiling, and a spine file the ceiling clipped renders

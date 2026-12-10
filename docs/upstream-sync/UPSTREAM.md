@@ -374,6 +374,36 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-10 — `f67eafcb` (#3069) and `57dc7ae4` (#3018) PORTED, `89cd08fa` (#2804) PARTIAL: a pasted call finds its names, `path:` and `name:` find their match at any limit, and a long explore query searches a bounded number of words
+
+The v1.6.4 audit recorded `f67eafcb` (row 128) and `57dc7ae4` (row 96) as
+`PORT` and `89cd08fa` (row 4) as `PARTIAL`, in
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This change ports
+the first two and the half of the third that changes output; the audit rows
+stay as recorded. It is on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `f67eafcb` FTS syntax characters | **PORT** | `searchNodesFTS` (`src/db/queries.ts` @ `f67eafcb`): `( ) ^ " ' * :` become a space, as `::` does; `__tests__/search-special-characters.test.ts` | `fts_query` (`crates/codegraph-store/src/queries.rs`), which `search`, `codegraph_search`, explore and `codegraph context` go through | a query with such a character between two words finds both words; other queries build the same MATCH expression; no graph or schema change; MCP goldens unchanged ([`cli.md`](../cli.md#search-query-syntax)) | `search_fts_syntax_characters_separate_the_words_around_them`, `search_a_pasted_call_finds_the_function_it_names`, `search_a_pasted_call_reads_as_its_words_alone` and the guard `search_queries_without_a_character_between_words_are_unchanged` (`crates/codegraph-graph/tests/search.rs`); `pr3069_explore_answers_a_pasted_call_with_the_function_it_names` (probes) |
+| `57dc7ae4` filters before each source's limit | **PORT** | `fieldFiltersOf`, `fieldFilterSql`, `readFilteredPage` and the candidate sources of `searchNodes` (`src/db/queries.ts` @ `57dc7ae4`); `__tests__/search-field-filters.test.ts` | `FieldFilters` and `filtered_page` (`crates/codegraph-store/src/queries.rs`) in `search_nodes_fts_filtered`, `search_nodes_like`, `search_all_by_filters`, `nodes_by_exact_name_nocase`, `nodes_by_exact_name_filtered` and `node_names_passing`; `search_nodes` (`crates/codegraph-graph/src/query/mod.rs`) hands them to every source, the explore seed names and infix seeds included, and keeps the final filter as a safety net before the cut | filtered `search` and `codegraph_search` results; a filter-only search honours its offset; every other unfiltered statement unchanged; no graph or schema change ([`cli.md`](../cli.md#search-query-syntax), [`mcp.md`](../mcp.md#tool-usage-notes)) | `search_filters_find_their_match_at_any_limit_whichever_source_finds_it`, `search_filters_page_with_an_offset_through_what_they_let_through`, `search_filters_fold_non_ascii_case_and_take_percent_and_underscore_literally`, `search_filters_or_within_a_filter_and_across_path_and_name` and the guard `search_filters_that_nothing_passes_find_nothing_and_unfiltered_search_is_unchanged` (`search.rs`); `search_path_filter_finds_its_match_at_limit_one` (`golden_mcp.rs`) |
+| `57dc7ae4` empty answer when no name or path can pass | **N/A** | `fieldFiltersCanMatch` checks the filters against the memoized name list and a memoized list of file paths | the port keeps no such lists across requests (each opens its own Store), and testing the filters against every node's path per request costs about what the sources' own reads do (0.45 s on typescript-large), so every source runs and finds nothing, as an unfiltered miss does | none: the answer is the same empty list | the `path:absent/` and `name:nosuchhandler` cases of the guard above |
+| `89cd08fa` word bounds | **PORT** | `MAX_QUERY_SYMBOLS`, `MAX_QUERY_TERMS` and their `slice`s in `findRelevantContext` (`src/context/index.ts` @ `89cd08fa`); the "a long query searches a bounded number of words" cases of `__tests__/explore-long-query.test.ts` | `bounded_search_query` (`crates/codegraph-mcp/src/engine.rs`) at the top of `explore_seed_search`, which explore and `codegraph context` share | a query that would drop a word is searched by at most 64 symbol names and 128 terms, code-shaped words first; a query within both, a 16-symbol bag included, is searched byte for byte as before; no graph or schema change; MCP goldens unchanged ([`mcp.md`](../mcp.md#tool-usage-notes)) | `pr2804_a_plain_word_past_the_bound_of_a_long_query_is_not_searched` and the guards `pr2804_a_long_query_keeps_its_identifiers_wherever_they_are`, `pr2804_a_query_within_the_bound_searches_every_word` and `pr2804_search_answers_typos_misses_and_inner_words_as_before` (probes); `a_query_within_the_word_bounds_is_searched_byte_for_byte`, `a_long_query_keeps_its_first_terms_and_its_code_shaped_words`, `a_long_query_of_other_tokens_still_keeps_its_first_symbol_names` and `code_shaped_words_have_a_hump_an_underscore_or_a_qualifier` (`engine.rs`) |
+| `89cd08fa` per-word reads | **PARTIAL** | the name-substring index (`src/db/name-substring-index.ts`), the LIKE-miss check, the fuzzy name list and the path relevance cache, memoized per database change stamp; FTS joined on rowid | a read-only open keeps its infix scans and distinct names for the request (the 2026-12-06 entry below); the name-substring index, the LIKE-miss check, a fuzzy name list kept across requests, the rowid join and the path relevance cache are not ported | none | — |
+
+The bounds apply to the one Rust search where colby cuts the lists of its
+multi-channel search, so the terms are the query's distinct words rather than
+the parts, compounds and stems `extractSearchTerms` gives, and the words either
+list keeps are searched together, once each, in the order they come
+([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)). A symbol name is a word whose core, its
+surrounding punctuation trimmed, is shaped like an identifier, optionally
+qualified with `::` or `.`; a word is code-shaped when it has a camel hump, an
+underscore, a `::` or a `.` between two letters or digits. The filters' SQL
+narrows rows with `instr(lower(column), value)` for a printable ASCII value and
+lets any row with another character through, and Rust decides each row with the
+same lowercase substring test the final filter used before; `EXPLAIN QUERY
+PLAN` on typescript-large shows every filtered statement on the index its
+unfiltered form uses.
+
 ### 2026-12-09 — `5da4a41d` (#2557), `98d722a4` (#3265) and `d5f883cb` (#3343) PORTED: explore counts the tests and examples the engine knows, Rust `#[cfg(test)]` callers included
 
 The 2026-10-22 audit recorded `5da4a41d` (row 14) as `PARTIAL`, in
