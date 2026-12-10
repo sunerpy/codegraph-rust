@@ -1417,13 +1417,22 @@ pub(crate) enum Stopped {
     /// behind it.
     Nowhere,
     /// A step can't be followed: a module a `#[path]` puts elsewhere, a
-    /// name a `use` takes from outside the project or binds through a
-    /// module that can't be followed, a glob that may bring it in from an
-    /// outside crate or through a step that can't be followed, two globs
-    /// that bring in two modules of the name, a head that names a project
-    /// crate the file's manifest does not depend on, no single crate root,
-    /// nothing above a root, or too deep a walk.
+    /// name a `use` binds through a module that can't be followed, a glob
+    /// that may bring it in through a step that can't be followed, two
+    /// globs that bring in two modules of the name, a project glob's module
+    /// beside a glob that may bring the name in from outside the project, a
+    /// head that names a project crate the file's manifest does not depend
+    /// on, no single crate root, nothing above a root, or too deep a walk.
     Unfollowed,
+    /// A step names a module only the standard library or an outside crate
+    /// may hold: the module it is looked up in binds the name by a `use`
+    /// from outside the project (the standard library's too), or by none,
+    /// and nothing of the project brings it in, but a glob that reaches an
+    /// outside crate, or walks through such a step, may. It can't be
+    /// followed, as [`Stopped::Unfollowed`] can't, except that a lookup
+    /// through a module from outside it ([`Modules::module_items`]) finds
+    /// no item of the project behind it.
+    Outside,
 }
 
 /// The steps of a walk under way, as module and name, against `use`s and
@@ -1800,15 +1809,17 @@ impl Modules<'_> {
     }
 
     /// The items a `use` path written in `written_in` names
-    /// ([`Self::use_path_items`] from its [`Self::use_origin`]).
+    /// ([`Self::use_path_items`] from its [`Self::use_origin`]); `through`
+    /// as there.
     fn use_items_from(
         &self,
         segs: &[String],
         written_in: &RustModule,
         seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+        through: bool,
     ) -> Lookup<Vec<Arc<Node>>> {
         match self.use_origin(segs, written_in) {
-            Ok(from) => self.use_path_items(segs, &from, written_in, seen),
+            Ok(from) => self.use_path_items(segs, &from, written_in, seen, through),
             Err(_) => Lookup::Unfollowed,
         }
     }
@@ -1949,11 +1960,14 @@ impl Modules<'_> {
     /// of any other only those it makes public, through its `pub` `use`s
     /// and globs in turn. `view` tells which of `m`'s `use`s and globs count
     /// ([`View`]). [`Stopped::Nowhere`] when no such `use` reaches a module
-    /// and no glob brings one in. [`Stopped::Unfollowed`] when a `use` takes
-    /// the name from outside the project (the standard library's too) or
-    /// through a step that can't be followed, when two globs bring in two
-    /// modules of the name, and when a glob reaches an outside crate or
-    /// can't be followed: which modules such a glob brings in is not read.
+    /// and no glob brings one in. [`Stopped::Outside`] when a `use` takes
+    /// the name from outside the project (the standard library's too), or
+    /// none binds it and only globs that reach an outside crate may bring
+    /// it in: which modules such a glob brings in is not read.
+    /// [`Stopped::Unfollowed`] when a `use` takes it through a step that
+    /// can't be followed, when two globs bring in two modules of the name, a
+    /// glob brings one in beside a glob that may bring it in from outside,
+    /// and when a glob can't be followed.
     fn passed_on(
         &self,
         m: &RustModule,
@@ -1979,17 +1993,26 @@ impl Modules<'_> {
                 .and_then(|from| self.walk_open(&path.segs, &from, m, depth + 1, open));
             match walked {
                 Ok(Walked::Module(passed)) => return Ok(passed),
-                Ok(Walked::Outside) | Err(Stopped::Unfollowed) => stopped = Stopped::Unfollowed,
+                Err(Stopped::Unfollowed) => stopped = Stopped::Unfollowed,
+                Ok(Walked::Outside) | Err(Stopped::Outside) => {
+                    if stopped == Stopped::Nowhere {
+                        stopped = Stopped::Outside;
+                    }
+                }
                 Err(Stopped::Nowhere) => {}
             }
         }
         // A name the standard library's `use` binds leaves the project too.
-        if stopped == Stopped::Unfollowed || layout.std_named(name).any(seen) {
-            return Err(Stopped::Unfollowed);
+        if stopped == Stopped::Nowhere && layout.std_named(name).any(seen) {
+            stopped = Stopped::Outside;
+        }
+        if stopped != Stopped::Nowhere {
+            return Err(stopped);
         }
         // `use sync::*;` walks through this very step, which is open, and
         // brings in nothing.
         let mut brought: Option<RustModule> = None;
+        let mut outside = false;
         for glob in layout
             .globs()
             .filter(|path| seen(path) && (path.is_pub() || view.private_globs))
@@ -2006,13 +2029,20 @@ impl Modules<'_> {
                             brought = Some(module);
                         }
                         Err(Stopped::Nowhere) => {}
+                        Err(Stopped::Outside) => outside = true,
                         Ok(_) | Err(Stopped::Unfollowed) => return Err(Stopped::Unfollowed),
                     }
                 }
-                Ok(Walked::Outside) | Err(Stopped::Unfollowed) => return Err(Stopped::Unfollowed),
+                Ok(Walked::Outside) | Err(Stopped::Outside) => outside = true,
+                Err(Stopped::Unfollowed) => return Err(Stopped::Unfollowed),
             }
         }
-        brought.ok_or(Stopped::Nowhere)
+        match brought {
+            Some(_) if outside => Err(Stopped::Unfollowed),
+            Some(module) => Ok(module),
+            None if outside => Err(Stopped::Outside),
+            None => Err(Stopped::Nowhere),
+        }
     }
 
     /// The module `m` is declared in — what `super::` names — or `None`
@@ -2053,12 +2083,14 @@ impl Modules<'_> {
     /// reads them; a module `from` declares (2018 paths start from the
     /// current module); a project crate by the name its manifest gives the
     /// file's crate, or by its own. [`Walked::Outside`] for the standard
-    /// library and every other crate; [`Stopped::Nowhere`] when a step names
-    /// a module the project does not hold, [`Stopped::Unfollowed`] when one
-    /// can't be followed. `writer` is the module the path is written in
-    /// (`from` but for a 2015 crate's bare `use` path, which starts from the
-    /// root): a step past the head reads a private glob of a module only
-    /// when `writer` is inside it.
+    /// library and every other crate, and for a step past the head, in a
+    /// module `writer` is outside, that only they may fill there
+    /// ([`Stopped::Outside`]); [`Stopped::Nowhere`] when a step names a
+    /// module the project does not hold, [`Stopped::Unfollowed`] or
+    /// [`Stopped::Outside`] when one can't be followed. `writer` is the
+    /// module the path is written in (`from` but for a 2015 crate's bare
+    /// `use` path, which starts from the root): a step past the head reads a
+    /// private glob of a module only when `writer` is inside it.
     fn walk(
         &self,
         segs: &[String],
@@ -2119,8 +2151,15 @@ impl Modules<'_> {
                 "self" => Ok(module),
                 "super" => self.super_module(&module).ok_or(Stopped::Unfollowed),
                 name => {
-                    let view = View::past_head(self.module_within(writer, &module));
-                    self.submodule(&module, name, depth, open, &view)
+                    let inside = self.module_within(writer, &module);
+                    match self.submodule(&module, name, depth, open, &View::past_head(inside)) {
+                        // Seen from outside the module, a name only the
+                        // standard library or an outside crate may hold
+                        // there is no module of the project: the path
+                        // leaves it, as one through an outside crate does.
+                        Err(Stopped::Outside) if !inside => return Ok(Walked::Outside),
+                        step => step,
+                    }
                 }
             };
         }
@@ -2179,13 +2218,21 @@ impl Modules<'_> {
     /// reaches can't be and none finds an item or can't be followed;
     /// [`Lookup::Unfollowed`] when one of them can't be followed.
     /// `outside` is the module of a glob from outside `m`, which sees only
-    /// what reaches it.
+    /// what reaches it. `through` is a lookup through `m` from outside it (a
+    /// path or a glob written outside `m`, or one that a lookup under way
+    /// from outside another module goes through): there a `use` or a glob of
+    /// `m` whose path leaves
+    /// the project by a step only the standard library or an outside crate
+    /// may bind ([`Stopped::Outside`]) brings in no item of the project, as
+    /// one that names an outside crate brings in none, so a name nothing
+    /// else of `m` brings in is none, not one left to name matching.
     fn module_items(
         &self,
         m: &RustModule,
         name: &str,
         seen: &mut HashSet<(String, Option<usize>, String, bool)>,
         outside: Option<&RustModule>,
+        through: bool,
     ) -> Lookup<Vec<Arc<Node>>> {
         let key = (m.file.clone(), m.block, name.to_string(), outside.is_some());
         if seen.contains(&key) {
@@ -2214,7 +2261,7 @@ impl Modules<'_> {
             let mut found = Vec::new();
             let mut untold = false;
             for path in layout.named(name).filter(|path| here(path)) {
-                match self.use_items_from(&path.segs, m, seen) {
+                match self.use_items_from(&path.segs, m, seen, through) {
                     Lookup::Found(items) => found.extend(items),
                     Lookup::Unfollowed => return Lookup::Unfollowed,
                     Lookup::Untold => untold = true,
@@ -2228,7 +2275,7 @@ impl Modules<'_> {
                 return Lookup::Untold;
             }
             let globs: Vec<UsePath> = layout.globs().filter(|path| here(path)).cloned().collect();
-            self.globbed_items(&globs, &|_| m.clone(), name, seen)
+            self.globbed_items(&globs, &|_| m.clone(), name, seen, through)
         })();
         seen.remove(&key);
         result
@@ -2239,12 +2286,15 @@ impl Modules<'_> {
     /// part from anywhere else. When none brings the name in,
     /// [`Lookup::Unfollowed`] if one can't be followed, else
     /// [`Lookup::Untold`] if one reaches a module that can't be told.
+    /// `through` as [`Self::module_items`] gives: a glob whose path leaves
+    /// the project ([`Stopped::Outside`]) brings in nothing.
     fn globbed_items(
         &self,
         globs: &[UsePath],
         from_of: &dyn Fn(&UsePath) -> RustModule,
         name: &str,
         seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+        through: bool,
     ) -> Lookup<Vec<Arc<Node>>> {
         let mut found = Vec::new();
         let mut unfollowed = false;
@@ -2258,10 +2308,17 @@ impl Modules<'_> {
                 // A glob of a module the project does not hold brings in
                 // nothing.
                 Ok(Walked::Outside) | Err(Stopped::Nowhere) => {}
-                Err(Stopped::Unfollowed) => unfollowed = true,
+                Err(Stopped::Outside) if through => {}
+                Err(Stopped::Unfollowed | Stopped::Outside) => unfollowed = true,
                 Ok(Walked::Module(module)) => {
                     let outside = (!self.module_within(&from, &module)).then_some(&from);
-                    match self.module_items(&module, name, seen, outside) {
+                    match self.module_items(
+                        &module,
+                        name,
+                        seen,
+                        outside,
+                        through || outside.is_some(),
+                    ) {
                         Lookup::Found(items) => found.extend(items),
                         Lookup::Unfollowed => unfollowed = true,
                         Lookup::Untold => untold = true,
@@ -2307,12 +2364,19 @@ impl Modules<'_> {
     /// The items a `use` path written in `writer` names from `from`: its
     /// last segment's, in the module the rest walks to — or, when that
     /// segment's parent is an enum the module holds, the enum's variant.
+    /// The module's lookup is through it ([`Self::module_items`]) when
+    /// `writer` is outside it or `through` is set: the path is a `use` of a
+    /// module looked up through from outside, where a path that leaves the
+    /// project by a step only the standard library or an outside crate may
+    /// bind names nothing, as one that names an outside crate does.
+    /// Elsewhere such a path can't be followed.
     fn use_path_items(
         &self,
         segs: &[String],
         from: &RustModule,
         writer: &RustModule,
         seen: &mut HashSet<(String, Option<usize>, String, bool)>,
+        through: bool,
     ) -> Lookup<Vec<Arc<Node>>> {
         if segs.len() < 2 {
             return Lookup::Unfollowed;
@@ -2320,12 +2384,17 @@ impl Modules<'_> {
         let Some((last, prefix)) = segs.split_last() else {
             return Lookup::Unfollowed;
         };
+        let through_of = |module: &RustModule| through || !self.module_within(writer, module);
         // Through a module the project does not hold, nothing.
         let nothing = match self.walk(prefix, from, writer, 0) {
             Ok(Walked::Outside) => return Lookup::Found(Vec::new()),
-            Ok(Walked::Module(module)) => return self.module_items(&module, last, seen, None),
+            Ok(Walked::Module(module)) => {
+                let through = through_of(&module);
+                return self.module_items(&module, last, seen, None, through);
+            }
             Err(Stopped::Nowhere) => Lookup::Found(Vec::new()),
-            Err(Stopped::Unfollowed) => Lookup::Unfollowed,
+            Err(Stopped::Outside) if through => Lookup::Found(Vec::new()),
+            Err(Stopped::Unfollowed | Stopped::Outside) => Lookup::Unfollowed,
         };
         let owner = if segs.len() > 2 {
             match self.walk(&segs[..segs.len() - 2], from, writer, 0) {
@@ -2340,7 +2409,13 @@ impl Modules<'_> {
         // An owner that can't be told holds no enum here, as one that holds
         // none: the path names no module either way.
         let enums: Vec<Arc<Node>> = self
-            .module_items(&owner, &segs[segs.len() - 2], seen, None)
+            .module_items(
+                &owner,
+                &segs[segs.len() - 2],
+                seen,
+                None,
+                through_of(&owner),
+            )
             .found()
             .unwrap_or_default()
             .into_iter()
@@ -2380,7 +2455,7 @@ impl Modules<'_> {
         let mut ids: Vec<String> = Vec::new();
         for path in paths {
             let from = self.module_at(file, path.at);
-            let items = match self.use_items_from(&path.segs, &from, &mut HashSet::new()) {
+            let items = match self.use_items_from(&path.segs, &from, &mut HashSet::new(), false) {
                 Lookup::Found(items) => items,
                 Lookup::Untold => Vec::new(),
                 Lookup::Unfollowed => return None,
@@ -2528,6 +2603,7 @@ impl Modules<'_> {
                 &|glob: &UsePath| self.module_at(file, glob.at),
                 name,
                 &mut HashSet::new(),
+                false,
             ) {
                 Lookup::Found(items) => items,
                 Lookup::Unfollowed => return Lookup::Unfollowed,
@@ -2812,7 +2888,7 @@ pub(crate) fn path_target(
                 walked.extend(segs[1..].iter().cloned());
                 let from = modules.module_at(&reference.file_path, path.at);
                 match modules
-                    .use_items_from(&walked, &from, &mut HashSet::new())
+                    .use_items_from(&walked, &from, &mut HashSet::new(), false)
                     .found()
                 {
                     Some(items) => found.extend(items),
@@ -2824,10 +2900,10 @@ pub(crate) fn path_target(
         // A `use` path from where Rust reads it (a 2015 crate's root);
         // any other path from the module it is written in.
         None if variants => modules
-            .use_items_from(&segs, &from, &mut HashSet::new())
+            .use_items_from(&segs, &from, &mut HashSet::new(), false)
             .found(),
         None => modules
-            .use_path_items(&segs, &from, &from, &mut HashSet::new())
+            .use_path_items(&segs, &from, &from, &mut HashSet::new(), false)
             .found(),
     };
     let target = items.and_then(|items| {

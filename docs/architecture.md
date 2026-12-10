@@ -1353,7 +1353,10 @@ project, or whose head the module binds by such a `use`; no module the lane know
 segment; a module whose braces don't close or a `use` of which doesn't read, or that declares a
 `#[path]` module; a `use` it passes on that binds a module from outside the project), a path through
 it may fall back to name matching for any name, and the files below the glob's module re-resolve
-whole instead; a `pub` glob passes those
+whole instead (a path or a glob written outside that module finds no item of the project that only a
+glob or `use` of it leaving the project may bring in, nor a module past its head that only such a
+one may hold, so those files need no touch for a glob of `std` or an outside crate, or one through a
+step only they may fill); a `pub` glob passes those
 modules on to a path through its module from anywhere, so the names a path finds in them (the
 items of their inline modules and what every Rust file below them passes on, through the `pub`
 `use`s and globs of the modules it names, in turn) are touched too; when a module declared `pub`

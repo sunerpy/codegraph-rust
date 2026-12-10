@@ -39,7 +39,11 @@
 //!   no module the lane knows by the path's last segment; a module whose
 //!   braces don't close or a `use` of which doesn't read, or that declares a
 //!   `#[path]` module; a `use` it passes on that binds a module from outside
-//!   the project. A `pub` glob also passes those modules on to a path
+//!   the project. A path or a glob written outside the glob's module finds
+//!   no item of the project there that only such a glob of the standard
+//!   library or an outside crate may bring in, nor a module past its head
+//!   ([`codegraph_resolve::rust_modules`]), so the files outside need no
+//!   touch for one. A `pub` glob also passes those modules on to a path
 //!   through its module from elsewhere: what a path finds in them;
 //! - a `#[path]` attribute or a `cfg_attr` path that came or went (on a
 //!   `mod` line, or with a `mod` line or a file that holds one): a walk
