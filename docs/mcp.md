@@ -529,11 +529,21 @@ splits words, at whitespace and at `(`, `)`, `^`, `"`, `'`, `*`, `:` and
 snake_case and qualified or dotted ones first, then the others in the order
 they come, so its identifiers and its opening words are searched and a plain
 word deep in it is not; the word that would pass a bound, such as a pasted
-JSON blob, is searched by the terms that fit, in the order it holds them. A
-piece of one letter or digit those characters cut from a word, the `s` of
-`what's`, the `t` of `doesn't` or the `1,` of `"retry":1,`, is not searched;
-a one-letter word such as `a` is. A query within both bounds is searched
-whole, those pieces aside. From the entry points explore walks the graph
+JSON blob, is searched by the terms that fit, in the order it holds them.
+The index reads a term as a phrase of its runs of letters and digits, the
+last of them a prefix, so a term that ends in a run of one letter or digit
+would match nearly every symbol: the `s` of `what's`, the `t` of `doesn't`,
+the `1` of `"retry":1,` or the `0` of `10.0,`. Explore cuts such a term back
+to its last longer run (`10.0,` is searched as `10`, `v1.2.3` as `v1`) or
+leaves it out (`what'`); a word of one run, such as `a` or `(x)`, is searched
+as typed. A query that holds nothing but such runs (`f(x)`, `1.5, 2.5`) is
+searched as typed too, so it can still give the search up to 128
+one-character prefixes. The filter words of the
+[search query syntax](cli.md#search-query-syntax), `kind:`, `lang:`,
+`language:`, `path:` and `name:`, are kept as typed: they hold none of the
+128 or 64 terms, are never cut, and filter the search wherever they stand,
+after a long paste too. A query within both bounds is searched whole, those
+runs aside. From the entry points explore walks the graph
 the way upstream's `findRelevantContext` does: the supertypes of a type entry
 point, then three hops in both directions from each entry point, which shares a
 200-node budget evenly with the others, keeping at most 40 nodes from one file
