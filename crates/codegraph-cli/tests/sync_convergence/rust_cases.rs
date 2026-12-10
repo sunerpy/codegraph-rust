@@ -3110,6 +3110,30 @@ pub fn rust_use_below_the_root_converges_as_the_root_globs_a_std_bound_name() ->
         .no_edge_after("function go", "calls", "function run")
 }
 
+/// The same root gains `use io::*;` beside `use std::io;`: a bare `x()` in
+/// `src/a.rs`, under its `use super::*;`, which the root's modules brought
+/// nothing in for, now meets a glob the walk can't follow and falls to name
+/// matching, which links `src/b.rs`'s `x`. No name the glob brings in tells
+/// that; the files below the root re-resolve whole.
+pub fn rust_bare_name_below_the_root_converges_as_the_root_globs_a_std_bound_name() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod b;\npub mod net;\n\nuse std::io;\n",
+        )
+        .file("src/net/mod.rs", "pub mod io;\n")
+        .file("src/net/io.rs", "pub fn read() {}\n")
+        .file("src/a.rs", "use super::*;\n\npub fn go() {\n    x();\n}\n")
+        .file("src/b.rs", "pub fn x() {}\n")
+        .write(
+            "src/lib.rs",
+            "pub mod a;\npub mod b;\npub mod net;\n\nuse std::io;\nuse io::*;\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+        .edge_after("function go", "calls", "function x @src/b.rs")
+}
+
 /// `src/outer/child/mod.rs` gains `use super::*;`, a glob of the module
 /// around it, which sees `outer`'s every module, the file `hidden.rs` it
 /// declares no `mod` line for included: `hidden::secret()` in

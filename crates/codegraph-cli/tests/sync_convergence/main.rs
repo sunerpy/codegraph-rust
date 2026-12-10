@@ -2870,6 +2870,7 @@ matrix! {
     rust_path_below_the_root_converges_as_a_second_glob_brings_a_namesake,
     rust_use_below_the_root_converges_as_the_root_gains_an_outside_glob,
     rust_use_below_the_root_converges_as_the_root_globs_a_std_bound_name,
+    rust_bare_name_below_the_root_converges_as_the_root_globs_a_std_bound_name,
     rust_path_below_a_module_converges_as_it_globs_its_parent_with_an_undeclared_file,
     rust_use_through_a_module_converges_as_it_gains_an_outside_glob_beside_a_relative_one,
     rust_use_through_a_module_converges_as_it_loses_an_outside_glob_beside_a_relative_one,
