@@ -3413,6 +3413,29 @@ pub fn rust_path_through_two_globs_converges_as_an_inline_module_comes_beside_a_
         .no_edge_after("function go", "calls", "function x")
 }
 
+/// The same with `e`'s `q` the module `src/k.rs` that `src/e.rs` passes on
+/// renamed, by `pub use crate::k as q;`: a module a `use` renames to the
+/// name is a namesake too.
+pub fn rust_path_through_two_globs_converges_as_an_inline_module_comes_beside_a_renamed_namesake()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "pub mod c;\npub mod e;\npub mod k;\npub mod n;\n",
+        )
+        .file("src/c.rs", RUST_C_WITHOUT_Q)
+        .file("src/e.rs", "pub use crate::k as q;\n")
+        .file("src/k.rs", "pub fn x() {}\n")
+        .file(
+            "src/n.rs",
+            "use crate::c::*;\nuse crate::e::*;\n\npub fn go() {\n    q::x();\n}\n",
+        )
+        .write("src/c.rs", RUST_C_WITH_INLINE_Q)
+        .edge_before("function go", "calls", "function x @src/k.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
+
 /// `src/c/sub.rs` globs `crate::e` and, by `use super::*;`, `c`;
 /// `src/c/sub/w.rs` calls `q::x()` under its `use super::*;`.
 fn rust_glob_of_the_parent_beside_a_namesake(c: &'static str) -> Case {
