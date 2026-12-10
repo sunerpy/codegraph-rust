@@ -521,13 +521,21 @@ keeps exactly the section it was given.
 among functions, methods, classes and the other declaration kinds, variables
 and constants included; imports, exports, files, properties and parameters
 are not entry points. A long query, such as a pasted log the prompt hook
-hands over, is searched by at most 64 symbol names and 128 terms: its
-distinct words, camelCase, snake_case and qualified or dotted ones first, then
-the others in the order they come, so its identifiers and its opening words
-are searched and a plain word deep in it is not. A query within both bounds
-is searched whole. From the entry points explore walks the graph the way
-upstream's `findRelevantContext` does: the supertypes of a type entry point,
-then three hops in both directions from each entry point, which shares a
+hands over, is searched by at most 128 terms, and at most 64 more from its
+words shaped like a symbol name. Terms are counted as the full-text search
+splits words, at whitespace and at `(`, `)`, `^`, `"`, `'`, `*`, `:` and
+`::`, so a compact JSON paste without spaces is thousands of terms and
+`Engine::ServeHTTP` is two. The query's distinct words come camelCase,
+snake_case and qualified or dotted ones first, then the others in the order
+they come, so its identifiers and its opening words are searched and a plain
+word deep in it is not; the word that would pass a bound, such as a pasted
+JSON blob, is searched by the terms that fit, in the order it holds them. A
+piece of one letter or digit those characters cut from a word, the `s` of
+`what's`, the `t` of `doesn't` or the `1,` of `"retry":1,`, is not searched;
+a one-letter word such as `a` is. A query within both bounds is searched
+whole, those pieces aside. From the entry points explore walks the graph
+the way upstream's `findRelevantContext` does: the supertypes of a type entry
+point, then three hops in both directions from each entry point, which shares a
 200-node budget evenly with the others, keeping at most 40 nodes from one file
 and 30 from test and other non-production files unless the query mentions
 tests or specs, and then the edges among what was kept. The entry
