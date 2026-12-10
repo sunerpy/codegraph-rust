@@ -31,7 +31,7 @@ use codegraph_graph::segment_match::get_segment_matches;
 use codegraph_graph::segments::extract_segment_search_words;
 use codegraph_graph::symbol_lookup::{
     GoPackages, go_source_head, is_qualified_symbol, last_qualifier_part, matches_symbol,
-    matches_symbol_in, qualified_symbol_matches,
+    matches_symbol_in, nix_option_nodes, qualified_symbol_matches,
 };
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
 use codegraph_graph::testcode::TestCode;
@@ -3862,6 +3862,16 @@ impl CodeGraphEngine {
 
     /// [`Self::find_all_symbols`] without the memo.
     fn look_up_all_symbols(&self, symbol: &str) -> anyhow::Result<AllSymbols> {
+        // A Nix option path (`launchd.user.agents`) names the option's
+        // declaration and write sites, which no qualified-name match reaches;
+        // a graph without Nix nodes falls through.
+        let nix = nix_option_nodes(&self.store, symbol)?;
+        if !nix.is_empty() {
+            return Ok(AllSymbols {
+                nodes: nix,
+                note: String::new(),
+            });
+        }
         let exact: Vec<Node> = if is_qualified_symbol(symbol) {
             let go_packages = self.go_packages();
             qualified_symbol_matches(

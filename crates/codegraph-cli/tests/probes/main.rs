@@ -45241,11 +45241,19 @@ mod nix_modules {
             .index()
     }
 
-    /// The `- name (kind) - path…` rows of a callers, callees or impact text.
+    /// The files a callers or impact text lists: the `path:line` of each
+    /// `- name (kind) - path:line` row, and each `**path:**` heading.
     fn listed_paths(text: &str) -> Vec<String> {
         text.lines()
-            .filter(|line| line.starts_with("- "))
-            .filter_map(|line| line.rsplit_once(" - ").map(|(_, at)| at.to_string()))
+            .filter_map(|line| {
+                if line.starts_with("- ") {
+                    line.rsplit_once(" - ").map(|(_, at)| at.to_string())
+                } else {
+                    line.strip_prefix("**")
+                        .and_then(|rest| rest.strip_suffix(":**"))
+                        .map(str::to_string)
+                }
+            })
             .collect()
     }
 

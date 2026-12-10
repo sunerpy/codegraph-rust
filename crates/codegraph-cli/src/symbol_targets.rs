@@ -1,11 +1,12 @@
 //! Which definitions a symbol name names for `callers`, `callees` and
 //! `impact` (upstream `lookupSymbolNodes`, `src/graph/symbol-lookup.ts`).
 //!
-//! A bare name keeps the search's exact matches, as before. A qualified name
-//! goes through the lookup the MCP tools share
-//! (`codegraph_graph::symbol_lookup`): the qualified-name matcher over the
-//! full-text search's hits and then over the exact-name index of the last
-//! part, so `Format.Price` names `Format::Price` and not
+//! A bare name keeps the search's exact matches, as before. A Nix option path
+//! (`launchd.user.agents`) names the option's declaration and write sites,
+//! when Nix nodes answer it. A qualified name goes through the lookup the MCP
+//! tools share (`codegraph_graph::symbol_lookup`): the qualified-name matcher
+//! over the full-text search's hits and then over the exact-name index of the
+//! last part, so `Format.Price` names `Format::Price` and not
 //! `LegacyFormat::Price`, and a Go name may lead with its package. When that
 //! names nothing, the exact matches of the search are tried as for a bare
 //! name, which keeps a Godot resource path and a GDScript `Class.member`
@@ -27,7 +28,8 @@ use codegraph_core::freshness::stat_matches;
 use codegraph_core::project_path::join_within_root;
 use codegraph_core::types::Node;
 use codegraph_graph::symbol_lookup::{
-    GO_PACKAGE_HEAD_BYTES, GoPackages, is_qualified_symbol, qualified_symbol_matches,
+    GO_PACKAGE_HEAD_BYTES, GoPackages, is_qualified_symbol, nix_option_nodes,
+    qualified_symbol_matches,
 };
 use codegraph_store::Store;
 
@@ -45,6 +47,13 @@ pub(crate) fn lookup_symbol_targets(
     symbol: &str,
 ) -> Result<SymbolTargets> {
     if is_qualified_symbol(symbol) {
+        let nix = nix_option_nodes(store, symbol)?;
+        if !nix.is_empty() {
+            return Ok(SymbolTargets {
+                nodes: nix,
+                searched_nothing: false,
+            });
+        }
         let go_packages = go_packages(store, project);
         let nodes = qualified_symbol_matches(
             store,
