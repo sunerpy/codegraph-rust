@@ -3064,9 +3064,9 @@ pub fn rust_path_below_the_root_converges_as_a_second_glob_brings_a_namesake() -
 
 /// The root gains a glob of an outside crate, whose modules a walk can't
 /// follow: `use helper::run;` in `src/a.rs`, under its `use super::*;`,
-/// can't be followed either, and `run()` falls to name matching, which no
-/// name of what the glob brings in tells; the files below the root
-/// re-resolve whole.
+/// names a module only that crate may fill, which is no module of the
+/// project, so `run()` links nothing, as before the glob; the files below
+/// the root re-resolve whole.
 pub fn rust_use_below_the_root_converges_as_the_root_gains_an_outside_glob() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file(
@@ -3082,12 +3082,12 @@ pub fn rust_use_below_the_root_converges_as_the_root_gains_an_outside_glob() -> 
         .file("src/b.rs", "pub fn run() {}\n")
         .write("src/lib.rs", "pub mod a;\npub mod b;\n\nuse futures::*;\n")
         .no_edge_before("function go", "calls", "function run")
-        .edge_after("function go", "calls", "function run @src/b.rs")
+        .no_edge_after("function go", "calls", "function run")
 }
 
 /// The root, which binds `io` by `use std::io;`, gains `use io::*;`, a
 /// glob the walk can't follow, though the project holds a module `io`
-/// elsewhere: `run()` in `src/a.rs` falls to name matching, as above.
+/// elsewhere: `run()` in `src/a.rs` links nothing, as above.
 pub fn rust_use_below_the_root_converges_as_the_root_globs_a_std_bound_name() -> Case {
     Case::new(Change::ReexportEdit, &[Language::Rust])
         .file("Cargo.toml", RUST_APP_2021_MANIFEST)
@@ -3107,6 +3107,7 @@ pub fn rust_use_below_the_root_converges_as_the_root_globs_a_std_bound_name() ->
             "pub mod a;\npub mod b;\npub mod net;\n\nuse std::io;\nuse io::*;\n",
         )
         .no_edge_before("function go", "calls", "function run")
+        .no_edge_after("function go", "calls", "function run")
 }
 
 /// `src/outer/child/mod.rs` gains `use super::*;`, a glob of the module
