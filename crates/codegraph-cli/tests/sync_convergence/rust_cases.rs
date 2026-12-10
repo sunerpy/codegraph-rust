@@ -2338,3 +2338,75 @@ pub fn rust_use_through_a_module_converges_as_it_loses_its_glob_of_a_sibling() -
     .write("src/util/mod.rs", "pub(crate) use sync::Guard;\n")
     .no_edge_after("function go", "instantiates", "struct Guard")
 }
+
+// A walk that reaches a module whose file a `#[path]` attribute or a
+// `cfg_attr` path sets through a `use`, a glob or a cut `use` written
+// elsewhere: the walk can't follow such a module, so a fresh index falls
+// back to matching the name in one state and gives the walk's answer in the
+// other. The edit changes no file's `#[path]` set, so a sync re-resolves
+// only what the names it touches reach, not the names looked up through
+// the module. Known gaps until B-RS2 ports upstream #3064 and #3184 and the
+// walk reads such a module's file; the assertions pin only the state the
+// walk follows.
+
+/// `use self::inner::take;` in a block of the root, whose `take` the name
+/// matches; `inner` globs its `#[path]` module `prelude`, and the glob goes.
+pub fn rust_block_use_converges_as_a_glob_through_a_path_module_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod inner;\n\npub fn take() {}\n\npub fn go() {\n    use self::inner::take;\n    take();\n}\n",
+        )
+        .file(
+            "src/inner.rs",
+            "#[path = \"imp/prelude.rs\"]\nmod prelude;\npub use self::prelude::*;\n",
+        )
+        .file("src/imp/prelude.rs", "pub fn other() {}\n")
+        .write("src/inner.rs", "#[path = \"imp/prelude.rs\"]\nmod prelude;\n")
+        .no_edge_after("function go", "calls", "function take")
+}
+
+/// `use inner::spawn;` in `src/util.rs` of a 2015 crate, whose root holds a
+/// `spawn` and globs through `inner`'s `cfg_attr`-path `io`; `inner` gains
+/// a glob of the root's `sync`, which the root does not declare.
+pub fn rust_use_converges_as_a_glob_comes_beside_a_cfg_attr_path_module() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "mod inner;\nmod util;\n\npub use crate::inner::io::inner::*;\n\npub fn spawn() {}\n",
+        )
+        .file(
+            "src/inner.rs",
+            "#[cfg_attr(windows, path = \"io_win.rs\")]\npub mod io;\n",
+        )
+        .file("src/inner/io.rs", "pub fn other() {}\n")
+        .file(
+            "src/util.rs",
+            "use inner::spawn;\n\npub fn go() {\n    spawn();\n}\n",
+        )
+        .write(
+            "src/inner.rs",
+            "#[cfg_attr(windows, path = \"io_win.rs\")]\npub mod io;\npub use super::sync::*;\n",
+        )
+        .no_edge_before("function go", "calls", "function spawn")
+}
+
+/// `use log::take;` at the root of a 2015 crate; `log` globs the root's
+/// `cfg_attr`-path `sync`, and a second `use` of `log` is cut short, so
+/// its contents can't be told. A `take` elsewhere matches the name.
+pub fn rust_use_converges_as_a_use_is_cut_short_beside_a_glob_of_a_cfg_attr_path_module() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "#[cfg_attr(windows, path = \"sync_win.rs\")]\npub mod sync;\nmod log;\nmod imp;\n\n\
+             use log::take;\n\npub fn go() {\n    take();\n}\n",
+        )
+        .file("src/sync.rs", "pub fn other() {}\n")
+        .file("src/imp/mod.rs", "pub fn take() {}\n")
+        .file("src/log/mod.rs", "use sync::*;\n")
+        .write("src/log/mod.rs", "use sync::*;\nuse log::*")
+        .no_edge_after("function go", "calls", "function take")
+}
