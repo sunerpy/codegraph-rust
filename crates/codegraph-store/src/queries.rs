@@ -178,22 +178,32 @@ impl FieldFilters {
         path_column: &str,
         name_column: &str,
     ) {
-        for (column, values) in [(path_column, &self.paths), (name_column, &self.names)] {
-            if values.is_empty() {
-                continue;
-            }
-            let mut terms: Vec<String> = Vec::new();
-            for value in values {
-                if !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
-                    continue;
-                }
-                terms.push(format!("instr(lower({column}), ?) > 0"));
-                params.push(Box::new(value.clone()));
-            }
-            terms.push(format!("{column} GLOB '*[^ -~]*'"));
-            sql.push_str(&format!(" AND ({})", terms.join(" OR ")));
-        }
+        append_family_sql(sql, params, path_column, &self.paths);
+        append_family_sql(sql, params, name_column, &self.names);
     }
+}
+
+/// The WHERE term of one filter family (see [`FieldFilters::append_sql`]);
+/// nothing when the family has no values.
+fn append_family_sql(
+    sql: &mut String,
+    params: &mut Vec<Box<dyn ToSql>>,
+    column: &str,
+    values: &[String],
+) {
+    if values.is_empty() {
+        return;
+    }
+    let mut terms: Vec<String> = Vec::new();
+    for value in values {
+        if !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+            continue;
+        }
+        terms.push(format!("instr(lower({column}), ?) > 0"));
+        params.push(Box::new(value.clone()));
+    }
+    terms.push(format!("{column} GLOB '*[^ -~]*'"));
+    sql.push_str(&format!(" AND ({})", terms.join(" OR ")));
 }
 
 /// One page of the rows `stmt` returns that pass `filters`: up to `limit` of
@@ -1482,13 +1492,16 @@ impl Store {
     }
 
     /// The fuzzy fallback's name list under `path:`/`name:` filters (upstream
-    /// #3018): the distinct names, in name order, of the nodes the filters'
-    /// SQL keeps, less those `name:` rules out. A name kept here may still
-    /// have no node in a passing file; the per-name lookup decides that.
+    /// #3018): the distinct names, in name order, that `name:` lets through.
+    /// `path:` is left to the per-name lookup
+    /// ([`Store::nodes_by_exact_name_filtered`]): testing it here would read
+    /// every row behind the name index (0.64 s against 0.012 s on a
+    /// 358,640-node index), where `name:` alone keeps the scan on the covering
+    /// index.
     pub fn node_names_passing(&self, filters: &FieldFilters) -> rusqlite::Result<Vec<String>> {
         let mut sql = String::from("SELECT DISTINCT name FROM nodes WHERE 1=1");
         let mut params: Vec<Box<dyn ToSql>> = Vec::new();
-        filters.append_sql(&mut sql, &mut params, "file_path", "name");
+        append_family_sql(&mut sql, &mut params, "name", &filters.names);
         sql.push_str(" ORDER BY name");
         let mut stmt = self.conn.prepare(&sql)?;
         let param_refs: Vec<&dyn ToSql> = params.iter().map(AsRef::as_ref).collect();
