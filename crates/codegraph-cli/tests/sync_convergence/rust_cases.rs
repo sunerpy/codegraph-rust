@@ -3249,3 +3249,24 @@ pub fn rust_use_past_a_step_converges_as_its_module_binds_it_from_std() -> Case 
         .write("src/m.rs", "use std::q;\npub fn other() {}\n")
         .no_edge_before("function go", "calls", "function x")
 }
+
+/// `src/m.rs` brings `q` in by `pub use crate::c::*;` (`src/c.rs`'s `q`
+/// holds no `x`) and gains `pub(crate) use futures::*;`, which may bring
+/// another `q` in.
+pub fn rust_use_past_a_step_converges_as_its_module_gains_an_outside_glob_beside_a_project_one()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_DEP_MANIFEST_2018)
+        .file(
+            "src/lib.rs",
+            "pub mod m;\npub mod d;\npub mod c;\npub fn x() {}\n",
+        )
+        .file("src/d.rs", RUST_D_USES_THROUGH_M_Q)
+        .file("src/c.rs", "pub mod q {\n    pub fn y() {}\n}\n")
+        .file("src/m.rs", "pub use crate::c::*;\n")
+        .write(
+            "src/m.rs",
+            "pub use crate::c::*;\npub(crate) use futures::*;\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+}
