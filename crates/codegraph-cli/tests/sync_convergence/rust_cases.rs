@@ -3201,3 +3201,15 @@ pub fn rust_use_through_a_module_converges_as_it_gains_a_private_outside_glob_be
         )
         .no_edge_before("function go", "calls", "function x")
 }
+
+/// `b::b` binds `x` by `pub use b::x;`, whose head is none of `b::b`'s
+/// own, and gains `pub(crate) use futures::*;`, which may bring `b` in.
+pub fn rust_use_through_a_module_converges_as_it_gains_an_outside_glob_beside_a_relative_use()
+-> Case {
+    rust_use_through_a_module_with_a_relative_glob("pub mod b {\n    pub use b::x;\n}\n")
+        .write(
+            "src/b.rs",
+            "pub mod b {\n    pub use b::x;\n    pub(crate) use futures::*;\n}\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+}
