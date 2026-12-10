@@ -9328,13 +9328,29 @@ mod tests {
             assert_read_as_typed(query);
         }
         // A word without pieces stays as typed, though it holds no letter or
-        // digit.
+        // digit, beside a leftover that goes too, within the bounds and past
+        // them.
         for query in [
             "createSourceFile ->",
             "- Range ?",
             "createSourceFile 12 : 5",
         ] {
             assert_read_as_typed(query);
+        }
+        for (query, read) in [
+            ("createSourceFile -> 12:5", "createSourceFile ->"),
+            ("- x:1 Range ?", "- Range ?"),
+        ] {
+            let (words, parsed) = explore_reads(query);
+            assert_eq!((&*words, parsed.text.as_str()), (read, read), "{query}");
+        }
+        let query = format!("-> 12:5 {} x:1", filler_words(200).join(" "));
+        let (words, parsed) = explore_reads(&query);
+        for text in [&*words, parsed.text.as_str()] {
+            assert!(
+                text.starts_with(&format!("-> {} ", filler_words(1)[0])),
+                "{text}"
+            );
         }
     }
 
