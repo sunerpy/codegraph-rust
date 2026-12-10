@@ -94,6 +94,42 @@ const GO_FILES: &[(&str, &str)] = &[
     ),
 ];
 
+const GODOT_PROJECT: (&str, &str) = (
+    "project.godot",
+    "config_version=5\n\n[application]\n\nconfig/name=\"Qualified Lookup\"\n",
+);
+
+/// A GDScript `class_name Goblin` in a folder named for it, beside a helper
+/// script that defines an `attack` of its own.
+const GOBLIN_FILES: &[(&str, &str)] = &[
+    GODOT_PROJECT,
+    (
+        "enemies/Goblin/goblin.gd",
+        "extends Node\nclass_name Goblin\n\nfunc attack() -> void:\n\tpass\n",
+    ),
+    (
+        "enemies/Goblin/goblin_ai.gd",
+        "extends Node\n\nfunc attack() -> void:\n\tpass\n\nfunc think() -> void:\n\tattack()\n",
+    ),
+    (
+        "player/player.gd",
+        "extends Node\n\nfunc hit() -> void:\n\tGoblin.attack()\n",
+    ),
+];
+
+/// A GDScript `class_name DamageCalculator` in a file named for it.
+const DAMAGE_CALCULATOR_FILES: &[(&str, &str)] = &[
+    GODOT_PROJECT,
+    (
+        "DamageCalculator.gd",
+        "class_name DamageCalculator\n\nfunc calc_skill_damage(base: int) -> int:\n\treturn base * 2\n",
+    ),
+    (
+        "combat.gd",
+        "extends Node\n\nfunc process_skill_hit(amount: int) -> int:\n\treturn DamageCalculator.calc_skill_damage(amount)\n",
+    ),
+];
+
 /// An indexed project in a scratch directory of its own.
 struct Fixture {
     base: PathBuf,
@@ -307,6 +343,40 @@ fn a_go_name_written_with_its_package_resolves_on_the_cli_and_the_mcp_tools() {
         let text = fixture.mcp("codegraph_callers", json!({ "symbol": symbol }));
         assert!(!text.contains("not found"), "{symbol}: {text}");
     }
+}
+
+/// A GDScript `Class.member` whose `Class` is a `class_name` names the member
+/// in that class's file alone, written `Class.member`, even where the shared
+/// matcher also reads the folder `Goblin` as a path qualifier and takes the
+/// helper script's `attack` with it.
+#[test]
+fn a_gdscript_class_member_names_the_member_of_its_class_name_file() {
+    let fixture = Fixture::new(GOBLIN_FILES);
+    for verb in ["callers", "impact"] {
+        let answer = fixture.json(verb, "Goblin.attack");
+        assert_eq!(
+            targets(&answer),
+            ["Goblin.attack@enemies/Goblin/goblin.gd:4"],
+            "{verb}: {answer}"
+        );
+        assert_eq!(answer["ambiguous"], false, "{verb}: {answer}");
+    }
+    assert_eq!(
+        caller_names(&fixture.json("callers", "Goblin.attack")),
+        ["hit"]
+    );
+
+    // A file named for its class: the shared matcher reads the file name as
+    // the qualifier and finds the same function, which keeps its
+    // `Class.member` name.
+    let fixture = Fixture::new(DAMAGE_CALCULATOR_FILES);
+    let answer = fixture.json("callers", "DamageCalculator.calc_skill_damage");
+    assert_eq!(
+        targets(&answer),
+        ["DamageCalculator.calc_skill_damage@DamageCalculator.gd:3"],
+        "{answer}"
+    );
+    assert_eq!(caller_names(&answer), ["process_skill_hit"], "{answer}");
 }
 
 /// A Go file that changed on disk after it was indexed, or that can no longer
