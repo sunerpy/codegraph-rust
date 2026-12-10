@@ -8276,6 +8276,26 @@ mod tests {
     }
 
     #[test]
+    fn the_word_bounds_are_upstreams_64_names_and_128_terms() {
+        // 128 plain words are searched whole; a 129th is dropped.
+        let words = filler_words(129);
+        let whole = words[..128].join(" ");
+        assert!(matches!(
+            bounded_search_query(&whole),
+            std::borrow::Cow::Borrowed(q) if q == whole
+        ));
+        assert_eq!(bounded_search_query(&words.join(" ")), whole);
+        // Past 128 words that name nothing, 64 names are still kept.
+        let numbers: Vec<String> = (0..128).map(|i| format!("{i}")).collect();
+        let names = filler_words(65);
+        let query = format!("{} {}", numbers.join(" "), names.join(" "));
+        assert_eq!(
+            bounded_search_query(&query),
+            format!("{} {}", numbers.join(" "), names[..64].join(" "))
+        );
+    }
+
+    #[test]
     fn a_long_query_keeps_its_first_terms_and_its_code_shaped_words() {
         let fillers = filler_words(300);
         let query = format!(
@@ -8329,6 +8349,7 @@ mod tests {
             "app.isPackaged,",
             "v2Api",
             "(_private)",
+            "os.path",
         ] {
             assert!(is_code_shaped_word(word), "{word}");
         }
