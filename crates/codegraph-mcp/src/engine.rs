@@ -14464,6 +14464,34 @@ mod tests {
         assert!(text.contains("not found"), "got: {text}");
     }
 
+    /// Explore's Flow reads a Go package qualifier as its named symbols do
+    /// (upstream `symbol-lookup-go-packages.test.ts`, "feeds explore its named
+    /// symbols"): the root package `gin` is only in `context.go`'s clause,
+    /// and `refresh` is the folder its method sits in.
+    #[test]
+    fn explore_flow_names_a_root_package_symbol_by_its_package_clause() {
+        let mut engine = gin_engine("context.go");
+        let refresh = node_lang(
+            "refresh",
+            "Discovery::refresh",
+            "discovery/refresh/refresh.go",
+            7,
+            9,
+            NodeKind::Method,
+            Language::Go,
+        );
+        put_nodes(&mut engine, std::slice::from_ref(&refresh));
+        let next = engine
+            .store
+            .nodes_by_name("Next")
+            .unwrap()
+            .pop()
+            .expect("the Context::Next node");
+        let flow = engine.build_flow_section("refresh.Discovery.refresh gin.Context.Next");
+        let named: HashSet<String> = [refresh.id, next.id].into_iter().collect();
+        assert_eq!(flow.named_node_ids, named);
+    }
+
     /// The clause is read only from a file the index still holds: one that
     /// changed on disk since, or that can no longer be read, is judged by its
     /// path, which names no `gin`.
