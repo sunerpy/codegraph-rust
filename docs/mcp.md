@@ -708,17 +708,26 @@ to widen `limit` (up to 100).
 **Which definitions a written name selects.** `codegraph_node`,
 `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, explore's named
 symbols, exact targets and Flow, and the CLI's `callers`, `callees` and
-`impact` read a name through one matcher. A bare name selects the definitions
-of that name. A qualified name (`Format.Price`, `Format::Price`,
-`stage_apply::run`, `Billing\Format::price`, an Erlang `my_server:start/0`)
-must end a definition's qualified name on a scope boundary, with `::`, `.`, `/`
-and `\` read as one separator and an Erlang arity compared on its own:
-`Format.Price` selects `Format::Price` and never `LegacyFormat::Price`. In
-Rust, Python and Go, whose modules live in paths, the leading qualifiers may
-name the definition's folders or file instead (`format.price`,
-`app.models.Model.save`), and a function outside any type is named by its file
-or folder in every language (`utils.formatDate`); elsewhere a file named for
-one type does not stand for another type it holds. A Go name may lead with its
+`impact` read a qualified name through one matcher. A bare name is matched by
+its name alone, from one of two candidate lists: `codegraph_node` and
+explore's named symbols and Flow take every definition of that name
+(`codegraph_node` falls back to the search's top hit when no definition has
+it), while `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and
+the CLI take the search's top 50 hits and keep those of that name (the CLI
+also keeps a few name endings, see
+[Symbol lookup failures](cli.md#symbol-lookup-failures-and---strict)), so a
+name defined more than 50 times is answered from the definitions the search
+ranks first. A qualified name (`Format.Price`, `Format::Price`, `stage_apply::run`,
+`Billing\Format::price`, an Erlang `my_server:start/0`) must end a
+definition's qualified name on a scope boundary, with `::`, `.`, `/` and `\`
+read as one separator and an Erlang arity compared on its own: `Format.Price`
+selects `Format::Price` and never `LegacyFormat::Price`. In Rust, Python, Go
+and Lua, whose modules live in paths, the leading qualifiers may name the
+definition's folders or file instead (`format.price`, `app.models.Model.save`,
+or `kong.request.get_raw_path` for the module-table function
+`_M::get_raw_path` in `kong/pdk/request.lua`), and a function outside any type
+is named by its file or folder in every language (`utils.formatDate`);
+elsewhere a file named for one type does not stand for another type it holds. A Go name may lead with its
 package: `uyuni.Discovery.refresh` is method `refresh` of type `Discovery` in
 package `uyuni`, and a module's root package, which has no folder of its own,
 is the one its files' `package` clause declares (`gin.Context.Next`). The

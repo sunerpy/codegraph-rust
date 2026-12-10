@@ -391,17 +391,46 @@ differences:
   by a checkout (for the CLI), unreadable or linked out of the project
   declares no package, so `gin.Context.Next` for a root package resolves only
   after `codegraph sync`, and a package qualifier is judged by the path.
+- **A Lua member is named by its module's file and folders** (KEEP-RUST).
+  colby's matcher lets a path qualifier name a type member only in Rust,
+  Python and Go, or when the qualifier is the member's own type. A Lua module
+  is a file returning a table under a local name, so Kong's
+  `function _M.get_raw_path()` in `kong/pdk/request.lua` is the method
+  `_M::get_raw_path`, and colby's matcher names nothing for
+  `kong.request.get_raw_path`, `request.get_raw_path` or
+  `http.validate_http_token`. The port reads Lua as it reads those three, so
+  these names resolve as they did before the port, when the path named a
+  member in every language.
 - **An Erlang `module:function` reads its colon as a scope** on an Erlang
-  definition (`my_server:start/0`, `my_server:start`), and the last part of a
-  name written with an arity splits at a single colon (KEEP-RUST: the MCP
-  engine's own matcher read it so before the port). colby's matcher reads a
-  single colon as part of the name. An Objective-C selector keeps its colons.
-- **The search's exact rules are still tried after the matcher on the CLI.**
-  When the matcher names nothing for a qualified name, `callers`, `callees`
-  and `impact` keep the search's hits named exactly so, whose qualified name
-  is the query, or whose name ends with `.<query>` or `::<query>`, and read a
-  Godot resource path and a GDScript `Class.member` as before
-  (`symbol_matches` and `exact_or_top_matches`).
+  definition, and the last part of a name written with an arity splits at a
+  single colon (KEEP-RUST: the MCP engine's own matcher read it so before the
+  port). colby's matcher reads a single colon as part of the name. An
+  Objective-C selector keeps its colons. A tool finds the definition only
+  when the name reaches the matcher: `codegraph_node`, `codegraph_callers`,
+  `codegraph_callees` and `codegraph_impact` find `my_server:start/0` and
+  `my_server:start`, which the full-text search reads as its two words; the
+  CLI's `callers`, `callees` and `impact` find `my_server:start/0`, but read
+  `my_server:start`, which holds no `::`, `.` or `/`, as a bare name that no
+  definition has, and answer "not found".
+- **The CLI keeps two rules of its own around the matcher**, which colby's
+  CLI lookup (`lookupSymbolNodes`) has neither of. A GDScript `Class.member`
+  whose `Class` is a `class_name` names the member in that class's file
+  alone, written `Class.member`, before the matcher runs, unless a node is
+  named the whole query: the matcher reads a folder named for the class
+  (`enemies/Goblin/`) as a path qualifier and would also take a helper
+  script's member of the same name beside it. When the matcher names nothing
+  for a qualified name, `callers`, `callees` and `impact` keep the search's
+  hits named exactly so, whose qualified name is the query, or whose name
+  ends with `.<query>` or `::<query>`, and read a Godot resource path as
+  before (`symbol_matches` and `exact_or_top_matches`).
+- **A bare name in callers, callees, impact and the CLI comes from the
+  search's top 50 hits.** colby's `findAllSymbols` and `lookupSymbolNodes`
+  take every definition of a bare name from the exact-name index. The port's
+  `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and the CLI's
+  `callers`, `callees` and `impact` keep the hits named so among the search's
+  top 50, as before the matcher was ported, so a name with more definitions
+  than that is answered from the 50 the search ranks first. `codegraph_node`
+  and explore's named symbols and Flow take every definition, as colby's do.
 - **The viewer's flow search reads no `package` clause.** `/api/flow` resolves
   a Go name by its path alone; explore's Flow reads the clause through the
   MCP engine's source probe.
