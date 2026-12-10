@@ -375,9 +375,9 @@ struct Rows {
     /// Every module name a `#[path]` or a `cfg_attr` path places, in any
     /// row.
     path_named: Option<BTreeSet<String>>,
-    /// Every module-level glob, before or after this sync: its file, its
-    /// inline module and its path.
-    globs: Option<Vec<(String, String, Vec<String>)>>,
+    /// Every module-level glob, before or after this sync: its module and
+    /// its path.
+    globs: Option<Vec<(Target, Vec<String>)>>,
 }
 
 impl Rows {
@@ -643,62 +643,71 @@ impl Rows {
 
     /// The modules that reach the module `name` of the module `target`
     /// other than through `target`'s own globs, each with the name it
-    /// knows that module by there: a module whose `use` binds `name`, or a
-    /// `use` path that ends in it (by the `use`'s own name), wherever it is,
-    /// and every module whose glob may name `target`, or in turn one of
-    /// these, which passes it on. A module of that name that comes or goes
-    /// in `target` shadows, or no longer shadows, there the module of the
-    /// name that their other globs bring in.
+    /// knows that module by there: a module whose `use` path ends in it
+    /// (`use crate::c::q;`, `use super::q;`, by the `use`'s own name), and
+    /// every module whose glob may name `target`, or in turn one of these,
+    /// which passes it on. A module of that name that comes or goes in
+    /// `target` shadows, or no longer shadows, there the module of the
+    /// name that their other globs bring in. With no other module of the
+    /// name in the project (a file named so elsewhere, an inline module
+    /// named so, or one a `use` renames to it), no glob brings in a
+    /// namesake: none.
     fn reachers(
         &mut self,
         target: &Target,
         name: &str,
         project_root: &Path,
     ) -> Vec<(Target, String)> {
-        let mut out: Vec<(Target, String)> = Vec::new();
-        let mut at: Vec<(Target, String)> = vec![(target.clone(), name.to_string())];
+        let own_dir = join(&target.tree_dir(), name);
+        let own_block = if target.block.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{name}", target.block)
+        };
+        let namesake = self
+            .files
+            .iter()
+            .any(|file| module_name(file) == Some(name) && module_dir(file) != own_dir)
+            || self
+                .inline_named(name)
+                .iter()
+                .any(|inline| inline.file != target.file || inline.block != own_block)
+            || self.module_names(name).len() > 1;
+        if !namesake {
+            return Vec::new();
+        }
+        let mut uses = Vec::new();
         for path in &self.files {
             for row in self.of(path) {
                 for (_, block, segs, local) in row.use_entries() {
-                    let Some(local) = local else {
-                        continue;
-                    };
-                    if local == name || segs.last() == Some(&name) {
-                        let reacher = (
+                    if let Some(local) = local
+                        && segs.len() >= 2
+                        && segs.last() == Some(&name)
+                    {
+                        uses.push((
                             Target {
                                 file: path.clone(),
                                 block: block.to_string(),
                             },
+                            segs[..segs.len() - 1]
+                                .iter()
+                                .map(|seg| (*seg).to_string())
+                                .collect::<Vec<_>>(),
                             local.to_string(),
-                        );
-                        if !out.contains(&reacher) {
-                            out.push(reacher.clone());
-                            at.push(reacher);
-                        }
+                        ));
                     }
                 }
             }
         }
-        // With no other module of the name in the project (a file, an
-        // inline module, or a name a `use` binds), no glob brings in a
-        // namesake for it to shadow.
-        if out.is_empty() {
-            let own_dir = join(&target.tree_dir(), name);
-            let own_block = if target.block.is_empty() {
-                name.to_string()
-            } else {
-                format!("{}/{name}", target.block)
-            };
-            let namesake = self
-                .files
-                .iter()
-                .any(|file| module_name(file) == Some(name) && module_dir(file) != own_dir)
-                || self
-                    .inline_named(name)
-                    .iter()
-                    .any(|inline| inline.file != target.file || inline.block != own_block);
-            if !namesake {
-                return out;
+        let mut out: Vec<(Target, String)> = Vec::new();
+        let mut at: Vec<(Target, String)> = vec![(target.clone(), name.to_string())];
+        for (module, prefix, local) in uses {
+            if self.may_name(&module, &prefix, target, project_root) {
+                let reacher = (module, local);
+                if !out.contains(&reacher) {
+                    out.push(reacher.clone());
+                    at.push(reacher);
+                }
             }
         }
         for _ in 0..=MAX_GLOB_DEPTH {
@@ -720,11 +729,38 @@ impl Rows {
         out
     }
 
+    /// Whether the path `segs` written in `module` may name the module
+    /// `target` ([`Self::glob_targets`]). Only a path that may end at it is
+    /// walked: one of `self`s and `super`s alone, one whose last segment is
+    /// the module's name or a name a `use` renames to it, and for a crate's
+    /// root any path.
+    fn may_name(
+        &mut self,
+        module: &Target,
+        segs: &[String],
+        target: &Target,
+        project_root: &Path,
+    ) -> bool {
+        let Some(last) = segs.last() else {
+            return false;
+        };
+        let known = if target.block.is_empty() {
+            module_name(&target.file).map(str::to_string)
+        } else {
+            target.block.rsplit('/').next().map(str::to_string)
+        };
+        let may = segs.iter().all(|seg| seg == "self" || seg == "super")
+            || match &known {
+                Some(name) => self.module_names(last).contains(name),
+                None => true,
+            };
+        may && self
+            .glob_targets(&module.file, &module.block, segs, project_root)
+            .contains(target)
+    }
+
     /// The modules whose module-level globs may name `module`, before or
-    /// after this sync ([`Self::glob_targets`]). Only a glob whose path
-    /// may end at it is read: one of `self`s and `super`s alone, one whose
-    /// last segment is the module's name or a name a `use` renames to it,
-    /// and for a crate's root, one that ends in `crate` or a crate's name.
+    /// after this sync ([`Self::may_name`]).
     fn globbers_of(&mut self, module: &Target, project_root: &Path) -> Vec<Target> {
         if self.globs.is_none() {
             let mut globs = Vec::new();
@@ -733,8 +769,10 @@ impl Rows {
                     for (_, block, segs, local) in row.use_entries() {
                         if local.is_none() {
                             globs.push((
-                                path.clone(),
-                                block.to_string(),
+                                Target {
+                                    file: path.clone(),
+                                    block: block.to_string(),
+                                },
                                 segs.iter()
                                     .map(|seg| (*seg).to_string())
                                     .collect::<Vec<_>>(),
@@ -745,32 +783,12 @@ impl Rows {
             }
             self.globs = Some(globs);
         }
-        let known = if module.block.is_empty() {
-            module_name(&module.file).map(str::to_string)
-        } else {
-            module.block.rsplit('/').next().map(str::to_string)
-        };
         let count = self.globs.as_ref().map_or(0, Vec::len);
         let mut out = Vec::new();
         for at in 0..count {
-            let (path, block, segs) = self.globs.as_ref().expect("the globs are read")[at].clone();
-            let Some(last) = segs.last() else {
-                continue;
-            };
-            let may_name = segs.iter().all(|seg| seg == "self" || seg == "super")
-                || match &known {
-                    Some(name) => self.module_names(last).contains(name),
-                    None => true,
-                };
-            if may_name
-                && self
-                    .glob_targets(&path, &block, &segs, project_root)
-                    .contains(module)
-            {
-                let globber = Target { file: path, block };
-                if !out.contains(&globber) {
-                    out.push(globber);
-                }
+            let (globber, segs) = self.globs.as_ref().expect("the globs are read")[at].clone();
+            if !out.contains(&globber) && self.may_name(&globber, &segs, module, project_root) {
+                out.push(globber);
             }
         }
         out
