@@ -530,25 +530,33 @@ snake_case and qualified or dotted ones first, then the others in the order
 they come, so its identifiers and its opening words are searched and a plain
 word deep in it is not; the word that would pass a bound, such as a pasted
 JSON blob, is searched by the terms that fit, in the order it holds them.
-The index reads every term as a prefix, so a term of one letter or digit
-costs the search a read of every indexed word that starts with it. Explore
-leaves out such a term where a syntax character cut it off a longer word:
-the `s` of `what's`, the `t` of `doesn't`, the `1,` of `retry:1,`. Every
-other term is searched whole, so `Point.x`, `i18n.t`, `a.b.c` and `10.0,`
-keep their parts of one letter or digit, and a word that is one term, such
-as `a` or `(x)`, is searched as typed. A query that holds nothing but such
-terms (`f(x)`) is searched as typed too, so it can still give the search up
-to 128 prefixes of one letter or digit. A query within both bounds is searched as typed
-but for those terms, a word holding a `"` included; past a bound the text is
-the words kept, each without them. The query is parsed
-once, as typed: the filter words of the
+The index reads every term as a prefix, so a term of one letter or digit costs
+the search a read of every indexed word that starts with it, and a number such
+as `10.0,`, read as the phrase `10 0*`, costs as much. Explore leaves out
+three kinds of term where a syntax character cut it off a longer word: a term
+of one letter or digit (the `s` of `what's`, the `t` of `doesn't`, the `x` of
+`{"x":1}`), a term of digits alone (the `10.0,` and `3}` of
+`{"x":10.0,"retry":3}`, so a pasted list of points is searched by the question
+around it), and the end of a contraction right after a `'` (`s`, `t`, `d`,
+`m`, `ve`, `re` or `ll` in any case, such as the `ve` of `should've` and the
+`ll` of `we'll`). Every other term is searched whole, so `Point.x`, `i18n.t`,
+`a.b.c` and `x86_64` keep their parts, and a word that is one term, such as
+`a`, `(x)`, `42` or `10.0,`, is searched as typed. A query that holds nothing
+but such terms (`f(x)`, or a pasted list of points alone) is searched as typed
+too, so it can still give the search up to 128 such prefixes. A query within
+both bounds is searched as typed but for those terms, a word holding a `"`
+included; past a bound the text is the words kept, each without them. The
+query is parsed once, as typed: the filter words of the
 [search query syntax](cli.md#search-query-syntax), `kind:`, `lang:`,
 `language:`, `path:` and `name:`, hold none of the 128 or 64 terms and are
-never cut, and no word of the text is read as a filter, past the bounds
-either (a `path:` inside a quoted log message stays text). `lang:`, `path:`
-and `name:` narrow the entry points wherever they stand, after a long paste
-too. A `kind:` filter does not narrow them, unlike in search: it adds its
-kind to the kinds explore and `codegraph context` take entry points from.
+never cut, and no word of the text is read as a filter, past the bounds either
+(a `path:` inside a quoted log message stays text). `lang:`, `path:` and
+`name:` narrow the entry points wherever they stand, after a long paste too. A
+`kind:` or `lang:` value that names no kind or language is text, as in search:
+`lang:ts` is searched as the words `lang` and `ts`, and `lang:x` as `lang`, so
+it adds the symbols those words match to the entry points instead of narrowing
+them. A `kind:` filter does not narrow them either, unlike in search: it adds
+its kind to the kinds explore and `codegraph context` take entry points from.
 From the entry points explore walks the graph
 the way upstream's `findRelevantContext` does: the supertypes of a type entry
 point, then three hops in both directions from each entry point, which shares a

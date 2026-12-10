@@ -204,22 +204,41 @@ confined to `codegraph_explore` and `codegraph_status`.
     ones as one word), where colby's are the parts, compounds and stems
     `extractSearchTerms` gives, and the words either list keeps are searched
     together, once each, in the order they come.
-  - Explore's search leaves out a full-text term of one letter or digit that
-    a syntax character cut off a longer word (the `s` of `what's`, the `t`
-    of `doesn't`, the `1,` of `retry:1,`): the index reads every term as a
-    prefix, and such a term costs a read of every indexed word that starts
-    with it. colby's explore never searches such terms (`extractSearchTerms`
-    drops words under three characters). Every other term is searched whole
-    (`Point.x`, `i18n.t`, `10.0,`), a word that is one term (`a`, `(x)`)
-    keeps it, a word holding a `"` loses such terms as any other does, and
-    a query that holds nothing but such terms is searched as typed, so it can
-    still give the search up to 128 prefixes of one letter or digit. Search
-    and `codegraph_search` keep them, as colby's `searchNodes` does. The
-    query is parsed once, as typed: the `kind:`, `lang:`, `path:` and `name:`
-    filter words are outside this rule and the 128 and 64 bounds, and no word
-    of the bounded text is read as a filter. A `kind:` filter does not narrow
-    explore's or `codegraph context`'s entry points, which keep their
-    high-value kinds and gain the kind it names; search narrows by it.
+  - Explore's search leaves out three kinds of full-text term a syntax
+    character cut off a longer word: a term of one letter or digit (the `s` of
+    `what's`, the `1,` of `retry:1,`), a term of digits alone (the `10.0,` and
+    `3}` of `{"x":10.0,"retry":3}`) and the end of a contraction right after a
+    `'` (`s`, `t`, `d`, `m`, `ve`, `re` or `ll` in any case: the `ve` of
+    `should've`). The index reads every term as a prefix, and a number such as
+    `10.0,` as the phrase `10 0*`, so such a term costs a read of every
+    indexed word that starts with its last part, and a pasted list of points
+    is little else. colby's explore never searches terms under three
+    characters (`extractSearchTerms` drops them). Every other term is searched
+    whole (`Point.x`, `i18n.t`, `x86_64`), a word that is one term (`a`,
+    `(x)`, `42`, `10.0,`) keeps it, a word holding a `"` loses such terms as
+    any other does, and a query that holds nothing but such terms (a pasted
+    list of points alone) is searched as typed, so it can still give the
+    search up to 128 such prefixes. Search and `codegraph_search` keep them,
+    as colby's `searchNodes` does, and pay for them now that `'` and `:`
+    separate words (#3069). On typescript-large at 7964e22f (fast-release
+    builds of 55b18e4f, before the port, and 1068027a; 5 interleaved runs
+    each, p50 [min-max], a shared 32-core Linux host, 2026-12-10) these
+    searches took, before and after:
+    `search "what's the parser's entry point and why doesn't it call createSourceFile?"`
+    0.89 s [0.89-0.98] and 1.20 s [1.20-1.24] (1.35x);
+    `search "we'll see why you're calling createSourceFile"` 0.65 s
+    [0.64-0.66] and 0.74 s [0.73-0.75] (1.14x);
+    `search "createSourceFile lang:x"` 0.53 s [0.52-0.56] and 0.60 s
+    [0.58-0.61] (1.13x) and `search "createSourceFile lang:ts"` 0.54 s
+    [0.53-0.57] and 0.61 s [0.59-0.69] (1.13x), whose `lang:` values name no
+    language and are searched as words. The same question without apostrophes
+    and `createSourceFile lang:typescript` took the same time before and after
+    (1.01x, 0.99x). The query is parsed once, as typed: the `kind:`, `lang:`,
+    `path:` and `name:` filter words are outside this rule and the 128 and 64
+    bounds, and no word of the bounded text is read as a filter. A `kind:`
+    filter does not narrow explore's or `codegraph context`'s entry points,
+    which keep their high-value kinds and gain the kind it names; search
+    narrows by it.
   - colby's CG-12 score-proportional allocation is not ported: a file's budget
     is the per-file ceiling (`1.5 × maxCharsPerFile`), the skeleton view's
     allowance is that ceiling, and a spine file the ceiling clipped renders
