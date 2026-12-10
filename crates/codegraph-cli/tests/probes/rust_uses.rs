@@ -3263,3 +3263,261 @@ fn a_2015_glob_of_the_module_around_brings_in_its_modules() {
         graph.report()
     );
 }
+
+// Upstream `rust-glob-module-paths` (#3334, `1ddbe699`): a path whose first
+// segment is a module that a glob `use` brings in walks to that module, as
+// Rust looks the name up: the module's own items, then its `use`s, then its
+// globs. A glob sees all of a module it is written inside (`use super::*`),
+// and only the `pub` part of any other. A `use` written in a function binds
+// the module there alone, ahead of the file's own.
+
+/// Upstream's fixture manifest, with `extra` after its `[package]`.
+fn repro_manifest(extra: &str) -> String {
+    format!("[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}")
+}
+
+const GZIP: &str = "pub fn read() -> u8 {\n    1\n}\n\npub fn write() {}\n";
+
+/// The issue repro (#3253): `gzip::write()` in an inline `mod tests` whose
+/// `use super::*;` brings the module in.
+#[test]
+fn pr3334_a_glob_of_the_parent_brings_its_module_in_for_an_inline_test_module() {
+    let manifest = repro_manifest("");
+    let project = index(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", "pub mod store;\n"),
+        (
+            "src/store/mod.rs",
+            "pub mod gzip;\n\npub fn load() -> u8 {\n    gzip::read()\n}\n\n#[cfg(test)]\nmod tests {\n    \
+             use super::*;\n\n    #[test]\n    fn writes() {\n        gzip::write();\n        let _ = \
+             load();\n    }\n}\n",
+        ),
+        ("src/store/gzip.rs", GZIP),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            calls(graph, "src/store/mod.rs", "load"),
+            calls(graph, "src/store/mod.rs", "writes"),
+        ),
+        (
+            strings(&["function read src/store/gzip.rs:1"]),
+            strings(&[
+                "function load src/store/mod.rs:3",
+                "function write src/store/gzip.rs:5",
+            ]),
+        ),
+        "{}",
+        graph.report()
+    );
+}
+
+/// From a test module in a file of its own, from a private module, and
+/// through an inline module.
+#[test]
+fn pr3334_a_glob_of_the_parent_brings_its_modules_in_for_a_file_test_module() {
+    let manifest = repro_manifest("");
+    let project = index(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", "pub mod store;\n"),
+        (
+            "src/store/mod.rs",
+            "mod gzip;\n\npub mod helper {\n    pub fn run() {}\n}\n\n#[cfg(test)]\nmod tests;\n",
+        ),
+        ("src/store/gzip.rs", GZIP),
+        (
+            "src/store/tests.rs",
+            "use super::*;\n\n#[test]\nfn writes_from_file() {\n    gzip::write();\n    helper::run();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        calls(graph, "src/store/tests.rs", "writes_from_file"),
+        strings(&[
+            "function run src/store/mod.rs:4",
+            "function write src/store/gzip.rs:5",
+        ]),
+        "{}",
+        graph.report()
+    );
+}
+
+/// Through a glob of another module, but only to what that module makes
+/// public: `hidden` is the dependency crate there, since `store`'s private
+/// module is not what `use crate::store::*;` passes on.
+#[test]
+fn pr3334_a_glob_of_another_module_brings_in_only_its_public_modules() {
+    let manifest = repro_manifest("\n[dependencies]\nhidden = \"1\"\n");
+    let project = index(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", "pub mod store;\npub mod other;\n"),
+        ("src/store/mod.rs", "pub mod gzip;\nmod hidden;\n"),
+        ("src/store/gzip.rs", GZIP),
+        ("src/store/hidden.rs", "pub fn reveal() {}\n"),
+        (
+            "src/other.rs",
+            "use crate::store::*;\n\npub fn outside() {\n    gzip::write();\n    hidden::reveal();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        calls(graph, "src/other.rs", "outside"),
+        strings(&["function write src/store/gzip.rs:5"]),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A module a `use` inside the function binds, ahead of the file's own
+/// `use` of that name.
+#[test]
+fn pr3334_a_function_use_binds_a_paths_head_ahead_of_the_files() {
+    let manifest = repro_manifest("");
+    let project = index(&[
+        ("Cargo.toml", &manifest),
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod b;\npub mod store;\npub mod c;\n",
+        ),
+        ("src/a.rs", "pub fn write() {}\n"),
+        ("src/b.rs", "pub fn write() {}\n"),
+        ("src/store/mod.rs", "pub mod gzip;\n"),
+        ("src/store/gzip.rs", GZIP),
+        (
+            "src/c.rs",
+            "use crate::a as m;\n\npub fn explicit() {\n    use crate::store::gzip;\n    gzip::write();\n}\n\n\
+             pub fn shadowed() {\n    use crate::b as m;\n    m::write();\n}\n\npub fn file_level() {\n    \
+             m::write();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            calls(graph, "src/c.rs", "explicit"),
+            calls(graph, "src/c.rs", "shadowed"),
+            calls(graph, "src/c.rs", "file_level"),
+        ),
+        (
+            strings(&["function write src/store/gzip.rs:5"]),
+            strings(&["function write src/b.rs:1"]),
+            strings(&["function write src/a.rs:1"]),
+        ),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A walk through modules that glob each other ends, and links nothing a
+/// glob does not bring in.
+#[test]
+fn pr3334_modules_that_glob_each_other_end_the_walk() {
+    let manifest = repro_manifest("");
+    let project = index(&[
+        ("Cargo.toml", &manifest),
+        ("src/lib.rs", "pub mod store;\n"),
+        (
+            "src/store/mod.rs",
+            "pub use self::inner::*;\n\npub mod inner {\n    pub use super::*;\n\n    pub fn run() {\n        \
+             missing::call();\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    \
+             fn nothing() {\n        absent::call();\n    }\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            calls(graph, "src/store/mod.rs", "run"),
+            calls(graph, "src/store/mod.rs", "nothing"),
+        ),
+        (Vec::<String>::new(), Vec::<String>::new()),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A glob brings in the modules of another module at a path's head and,
+/// for a `pub` glob, past it: `gzip::write()` under `use crate::net::*;`,
+/// whose `pub use crate::store::*;` passes on `store`'s `pub mod gzip;`,
+/// and `crate::net::gzip::write()`, are `store`'s `gzip`, though another
+/// module's `write` matches the name. A private glob of `web` passes
+/// nothing on past the head to a path written outside `web`
+/// (`crate::web::gzip::write()` links nothing), but does to one written
+/// inside it (`super::gzip::write()` in `web`'s `inner`).
+#[test]
+fn a_glob_of_another_module_brings_in_its_public_modules_at_and_past_the_head() {
+    let project = index(&[
+        ("Cargo.toml", APP_2021_MANIFEST),
+        (
+            "src/lib.rs",
+            "pub mod net;\npub mod web;\nmod other;\nmod run;\nmod store;\n",
+        ),
+        ("src/store/mod.rs", "pub mod gzip;\n"),
+        ("src/store/gzip.rs", "pub fn write() {}\n"),
+        ("src/other.rs", "pub fn write() {}\n"),
+        ("src/net/mod.rs", "pub use crate::store::*;\n"),
+        ("src/web/mod.rs", "use crate::store::*;\nmod inner;\n"),
+        (
+            "src/web/inner.rs",
+            "pub fn inside() {\n    super::gzip::write();\n}\n",
+        ),
+        (
+            "src/run.rs",
+            "use crate::net::*;\n\npub fn head() {\n    gzip::write();\n}\n\npub fn past() {\n    \
+             crate::net::gzip::write();\n}\n\npub fn private() {\n    crate::web::gzip::write();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    let gzip = strings(&["function write src/store/gzip.rs:1"]);
+    assert_eq!(
+        (
+            calls(graph, "src/run.rs", "head"),
+            calls(graph, "src/run.rs", "past"),
+            calls(graph, "src/run.rs", "private"),
+            calls(graph, "src/web/inner.rs", "inside"),
+        ),
+        (gzip.clone(), gzip.clone(), Vec::<String>::new(), gzip),
+        "{}",
+        graph.report()
+    );
+}
+
+/// From outside, a glob reads a module's `mod` declarations by their
+/// visibility: a `pub(crate) mod` file and a `pub mod` inline module come
+/// in, a private inline module and a file the module never declares do
+/// not, though each holds the only `write` of that path.
+#[test]
+fn a_glob_of_another_module_reads_the_visibility_of_its_mod_declarations() {
+    let project = index(&[
+        ("Cargo.toml", APP_2021_MANIFEST),
+        ("src/lib.rs", "mod run;\nmod store;\n"),
+        (
+            "src/store/mod.rs",
+            "pub(crate) mod gzip;\n\npub mod open {\n    pub fn write() {}\n}\n\nmod shut {\n    pub fn \
+             write() {}\n}\n",
+        ),
+        ("src/store/gzip.rs", "pub fn write() {}\n"),
+        ("src/store/loose.rs", "pub fn write() {}\n"),
+        (
+            "src/run.rs",
+            "use crate::store::*;\n\npub fn crate_wide() {\n    gzip::write();\n}\n\npub fn open_inline() \
+             {\n    open::write();\n}\n\npub fn shut_inline() {\n    shut::write();\n}\n\npub fn undeclared() \
+             {\n    loose::write();\n}\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_eq!(
+        (
+            calls(graph, "src/run.rs", "crate_wide"),
+            calls(graph, "src/run.rs", "open_inline"),
+            calls(graph, "src/run.rs", "shut_inline"),
+            calls(graph, "src/run.rs", "undeclared"),
+        ),
+        (
+            strings(&["function write src/store/gzip.rs:1"]),
+            strings(&["function write src/store/mod.rs:4"]),
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+        ),
+        "{}",
+        graph.report()
+    );
+}
