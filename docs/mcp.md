@@ -589,9 +589,11 @@ file name Rust can declare is a module, so `odd(name.rs` is none and
 that lies inside the project and matches the index, each file once per call,
 and parses it only when a test `cfg` in it could change the answer: a caller on
 a line up to the file's first such attribute is in no test module, and a parent
-that spells the module's name only before it declares it under none; a
-file edited since the last sync, one a link takes outside the project, or a
-larger one is judged by its path and qualified name alone. A file holding both
+that spells the module's name only before it declares it under none. The
+files the direct callers need parsed, and those of each further hop, are parsed
+side by side on up to four threads. A file edited since the last sync, one a
+link takes outside the project, or a larger one is judged by its path and
+qualified name alone. A file holding both
 production code and a `#[cfg(test)]` module can be listed among the callers
 and among the tests.
 

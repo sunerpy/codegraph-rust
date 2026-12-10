@@ -41,8 +41,9 @@
 //! holds. A file it does not hand back, or one above [`MAX_PARSE_BYTES`], is
 //! judged by its path and qualified name alone, never from other bytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use codegraph_core::types::{Language, Node};
 use codegraph_extract::lang::spec_for_language;
@@ -123,6 +124,62 @@ where
         self.declared_under_cfg_test(&file_path.replace('\\', "/"), 0)
     }
 
+    /// Readies the reading for `nodes`: reads their files, and parses side
+    /// by side, on up to [`MAX_PARSE_THREADS`] threads, each file that
+    /// [`Self::is_test_code`] would parse for one of them, the parents it
+    /// reads for a node outside every test module of its own file included.
+    /// The answers stay the same; judging the nodes afterwards parses only
+    /// what is left, the parents further up.
+    pub fn prepare<'a>(&mut self, nodes: impl IntoIterator<Item = &'a Node>)
+    where
+        S: Sync,
+    {
+        let mut wanted: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut want = |path: &str, wanted: &mut Vec<String>| {
+            if seen.insert(path.to_string()) {
+                wanted.push(path.to_string());
+            }
+        };
+        for node in nodes {
+            if self.verdicts.contains_key(&node.id) || !needs_source(node) {
+                continue;
+            }
+            let path = node.file_path.replace('\\', "/");
+            let Some(file) = self.file(&path) else {
+                continue;
+            };
+            match file.encloses_unparsed(node.start_line) {
+                None => want(&path, &mut wanted),
+                Some(true) => {}
+                Some(false) => {
+                    let Some((name, owners)) = module_owners(&path) else {
+                        continue;
+                    };
+                    for owner in owners {
+                        if self.file(&owner).is_some_and(|file| {
+                            matches!(file.declaration_unparsed(name), Declaration::NeedsParse)
+                        }) {
+                            want(&owner, &mut wanted);
+                        }
+                    }
+                }
+            }
+        }
+        let sources: Vec<&str> = wanted
+            .iter()
+            .filter_map(|path| self.files.get(path)?.as_ref())
+            .map(|file| file.source.as_ref())
+            .collect();
+        debug_assert_eq!(sources.len(), wanted.len());
+        let parsed = parse_side_by_side(&sources);
+        for (path, modules) in wanted.iter().zip(parsed) {
+            if let Some(Some(file)) = self.files.get_mut(path) {
+                file.modules = Some(modules);
+            }
+        }
+    }
+
     fn judge(&mut self, node: &Node) -> bool {
         if is_test_file(&node.file_path) {
             return true;
@@ -147,26 +204,10 @@ where
         if depth > MAX_MODULE_DEPTH {
             return false;
         }
-        let mut parts: Vec<&str> = file_path.split('/').collect();
-        let base = parts.pop().unwrap_or_default();
-        if !base.ends_with(".rs") || base == "lib.rs" || base == "main.rs" {
+        let Some((name, owners)) = module_owners(file_path) else {
             return false;
-        }
-        let name = if base == "mod.rs" {
-            parts.pop().unwrap_or_default()
-        } else {
-            &base[..base.len() - ".rs".len()]
         };
-        if !is_identifier(name) || parts.is_empty() {
-            return false;
-        }
-        let dir = parts.join("/");
-        for owner in [
-            format!("{dir}.rs"),
-            format!("{dir}/mod.rs"),
-            format!("{dir}/lib.rs"),
-            format!("{dir}/main.rs"),
-        ] {
+        for owner in owners {
             let declared = match self.file(&owner) {
                 Some(file) => file.declaration(name),
                 None => Declaration::Known(None),
@@ -178,7 +219,7 @@ where
                         return true;
                     }
                 }
-                Declaration::Known(None) => {}
+                Declaration::Known(None) | Declaration::NeedsParse => {}
                 // Plainly or not at all: either way it counts only when the
                 // owner is test code itself, so that is asked first, and the
                 // owner parsed only then.
@@ -207,6 +248,91 @@ where
     }
 }
 
+/// `node` is judged by its Rust source: neither its path nor its qualified
+/// name settles it.
+fn needs_source(node: &Node) -> bool {
+    node.language == Language::Rust
+        && !is_test_file(&node.file_path)
+        && (node.qualified_name.is_empty() || !is_test_scope(&node.qualified_name))
+}
+
+/// The module name a Rust file `file_path` (`/`-separated) is declared by,
+/// and the files that may declare it: `name.rs` or `name/mod.rs` in `dir`,
+/// by `dir.rs`, `dir/mod.rs`, `dir/lib.rs` or `dir/main.rs`. `None` for a
+/// crate root, a name Rust cannot declare, or a file at the top.
+fn module_owners(file_path: &str) -> Option<(&str, [String; 4])> {
+    let mut parts: Vec<&str> = file_path.split('/').collect();
+    let base = parts.pop().unwrap_or_default();
+    if !base.ends_with(".rs") || base == "lib.rs" || base == "main.rs" {
+        return None;
+    }
+    let name = if base == "mod.rs" {
+        parts.pop().unwrap_or_default()
+    } else {
+        &base[..base.len() - ".rs".len()]
+    };
+    if !is_identifier(name) || parts.is_empty() {
+        return None;
+    }
+    let dir = parts.join("/");
+    Some((
+        name,
+        [
+            format!("{dir}.rs"),
+            format!("{dir}/mod.rs"),
+            format!("{dir}/lib.rs"),
+            format!("{dir}/main.rs"),
+        ],
+    ))
+}
+
+/// How many threads [`TestCode::prepare`] parses on, the calling one
+/// included.
+const MAX_PARSE_THREADS: usize = 4;
+
+/// The modules of each source, parsed on up to [`MAX_PARSE_THREADS`]
+/// threads, the largest first; in order. A thread that cannot be started
+/// leaves its share to the others and the calling thread.
+fn parse_side_by_side(sources: &[&str]) -> Vec<Option<RustModules>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_PARSE_THREADS)
+        .min(sources.len());
+    if threads <= 1 {
+        return sources
+            .iter()
+            .map(|source| RustModules::of(source))
+            .collect();
+    }
+    let mut order: Vec<usize> = (0..sources.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sources[i].len()));
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+            done.push((i, RustModules::of(sources[i])));
+        }
+        done
+    };
+    let mut parsed: Vec<Option<RustModules>> = sources.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..threads)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut done = work();
+        for worker in workers {
+            match worker.join() {
+                Ok(part) => done.extend(part),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        for (i, modules) in done {
+            parsed[i] = modules;
+        }
+    });
+    parsed
+}
+
 /// One Rust file a reading has read: its source, where a test `cfg` may
 /// first start in it, and its modules once an answer needed the parse.
 struct RustFile<S> {
@@ -227,13 +353,14 @@ struct TestCfgStart {
     line: i64,
 }
 
-/// What a file says of a top-level `mod name;`, from its text when that
-/// settles it.
+/// What a file says of a top-level `mod name;`.
 #[derive(Debug, Clone, Copy)]
 enum Declaration {
     Known(Option<Declared>),
+    /// A test `cfg` may come before the name; only the parse tells.
+    NeedsParse,
     /// No test `cfg` can come before the name, so no declaration of it is
-    /// under one; a parse tells whether there is a plain one.
+    /// under one; the parse tells whether there is a plain one.
     PlainlyAtMost,
 }
 
@@ -251,29 +378,54 @@ impl<S: AsRef<str>> RustFile<S> {
         })
     }
 
-    /// `line` (1-based) is inside a module declared under a test `cfg`. Such
-    /// a line is below the module's `mod` line, and that line is not above
-    /// its `cfg`, so a line up to the first test `cfg` needs no parse.
+    /// `line` (1-based) is inside a module declared under a test `cfg`.
     fn encloses(&mut self, line: i64) -> bool {
-        self.test_cfg.is_some_and(|cfg| line > cfg.line)
-            && self.modules().is_some_and(|modules| modules.encloses(line))
+        match self.encloses_unparsed(line) {
+            Some(inside) => inside,
+            None => self.modules().is_some_and(|modules| modules.encloses(line)),
+        }
     }
 
-    /// How the file declares `name` at its top level. The declaration
+    /// [`Self::encloses`] when it needs no parse. A line inside a test
+    /// module is below the module's `mod` line, which is not above its
+    /// `cfg`, so a line up to the first test `cfg` is in none.
+    fn encloses_unparsed(&self, line: i64) -> Option<bool> {
+        if !self.test_cfg.is_some_and(|cfg| line > cfg.line) {
+            return Some(false);
+        }
+        let modules = self.modules.as_ref()?;
+        Some(
+            modules
+                .as_ref()
+                .is_some_and(|modules| modules.encloses(line)),
+        )
+    }
+
+    /// How the file declares `name` at its top level.
+    fn declaration(&mut self, name: &str) -> Declaration {
+        match self.declaration_unparsed(name) {
+            Declaration::NeedsParse => Declaration::Known(self.parsed_declaration(name)),
+            known => known,
+        }
+    }
+
+    /// [`Self::declaration`] as far as the text settles it. A declaration
     /// spells the name (`mod name;`, `mod r#name;`) after `mod`, and after
     /// its `cfg` when it has one.
-    fn declaration(&mut self, name: &str) -> Declaration {
-        if self.modules.is_some() {
-            return Declaration::Known(self.parsed_declaration(name));
+    fn declaration_unparsed(&self, name: &str) -> Declaration {
+        if let Some(modules) = &self.modules {
+            return Declaration::Known(
+                modules
+                    .as_ref()
+                    .and_then(|modules| modules.declared.get(name).copied()),
+            );
         }
         let text = self.source.as_ref();
         if !text.contains("mod") || !text.contains(name) {
             return Declaration::Known(None);
         }
         match self.test_cfg {
-            Some(cfg) if text[cfg.offset..].contains(name) => {
-                Declaration::Known(self.parsed_declaration(name))
-            }
+            Some(cfg) if text[cfg.offset..].contains(name) => Declaration::NeedsParse,
             _ => Declaration::PlainlyAtMost,
         }
     }
@@ -961,6 +1113,73 @@ mod tests {
             );
             assert_eq!(parsed(&tests, "src/store/checks.rs"), test, "{store:?}");
         }
+    }
+
+    #[test]
+    fn prepare_parses_what_the_judgments_need_and_changes_no_answer() {
+        let files = [
+            (
+                "src/a.rs",
+                "pub fn a() {}\n#[cfg(test)]\nmod tests {\n    fn b() {}\n}\n",
+            ),
+            (
+                "src/b.rs",
+                "pub fn c() {}\n#[cfg(test)]\nmod tests {\n    fn d() {}\n}\n",
+            ),
+            ("src/c.rs", "fn e() {}\n"),
+            (
+                "src/lib.rs",
+                "mod a;\nmod b;\n#[cfg(all(test, unix))]\nmod c;\n",
+            ),
+        ];
+        let nodes = [
+            rust_node("src/a.rs", 4),
+            rust_node("src/b.rs", 1),
+            rust_node("src/c.rs", 1),
+            rust_node("examples/x.rs", 1),
+        ];
+        let mut plain = TestCode::new(reader(&files));
+        let answers: Vec<bool> = nodes.iter().map(|n| plain.is_test_code(n)).collect();
+        assert_eq!(answers, [true, false, true, true]);
+        let reads = RefCell::new(0);
+        let mut prepared = TestCode::new(|path: &str| {
+            *reads.borrow_mut() += 1;
+            reader(&files)(path)
+        });
+        prepared.prepare(&nodes);
+        // `a.rs` for its line in a test module, and `lib.rs` for `c.rs`,
+        // whose name follows a test cfg there; `b.rs` and `c.rs` need no
+        // parse, and `lib.rs` none for `b.rs`.
+        assert!(parsed(&prepared, "src/a.rs"));
+        assert!(!parsed(&prepared, "src/b.rs"));
+        assert!(!parsed(&prepared, "src/c.rs"));
+        assert!(parsed(&prepared, "src/lib.rs"));
+        let read_by_prepare = *reads.borrow();
+        let again: Vec<bool> = nodes.iter().map(|n| prepared.is_test_code(n)).collect();
+        assert_eq!(answers, again);
+        assert_eq!(*reads.borrow(), read_by_prepare, "a file read twice");
+    }
+
+    #[test]
+    fn sources_parsed_side_by_side_come_back_in_their_order() {
+        let sources: Vec<String> = (0..9)
+            .map(|i| {
+                format!(
+                    "{}#[cfg(test)]\nmod t{i} {{\n    fn f() {{}}\n}}\n",
+                    "\n".repeat(i)
+                )
+            })
+            .collect();
+        let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+        for (i, modules) in parse_side_by_side(&sources).iter().enumerate() {
+            let first = i as i64 + 2;
+            assert_eq!(
+                modules.as_ref().map(|m| m.test_blocks.clone()),
+                Some(vec![(first, first + 2)]),
+                "source {i}"
+            );
+        }
+        assert!(parse_side_by_side(&[]).is_empty());
     }
 
     /// This module is production code, so the engine's test predicates must

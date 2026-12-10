@@ -3406,12 +3406,16 @@ impl CodeGraphEngine {
         }
         // Callers are told apart one by one, not by file (upstream #3265): a
         // Rust file holds its `#[cfg(test)] mod tests` next to the production
-        // code it tests.
+        // code it tests. The files the roots' callers need parsed are parsed
+        // side by side first.
+        let mut callers_of = Vec::with_capacity(roots.len());
+        for root in &roots {
+            callers_of.push(traverser.get_callers(&root.id, CALL_DEPTH)?);
+        }
         let mut tests = self.test_code_reading();
-        let mut is_test = |node: &Node| tests.is_test_code(node);
+        tests.prepare(callers_of.iter().flatten().map(|caller| &caller.node));
         let mut entries: Vec<String> = Vec::new();
-        for root in roots {
-            let callers = traverser.get_callers(&root.id, CALL_DEPTH)?;
+        for (root, callers) in roots.into_iter().zip(callers_of) {
             let mut seen = HashSet::new();
             let mut uniq: Vec<&Node> = Vec::new();
             for c in &callers {
@@ -3426,7 +3430,7 @@ impl CodeGraphEngine {
             let mut non_test: Vec<&String> = Vec::new();
             let (mut test_seen, mut non_test_seen) = (HashSet::new(), HashSet::new());
             for n in &uniq {
-                if is_test(n) {
+                if tests.is_test_code(n) {
                     if test_seen.insert(&n.file_path) {
                         test_files.push(&n.file_path);
                     }
@@ -3465,7 +3469,7 @@ impl CodeGraphEngine {
                 };
                 format!("; tests: {t}{tmore}")
             } else {
-                self.indirect_test_note(&uniq, &mut is_test)
+                self.indirect_test_note(&uniq, &mut tests)
             };
             entries.push(format!(
                 "- `{}` ({}:{}) — {} caller{}{where_clause}{tests}",
@@ -3490,12 +3494,12 @@ impl CodeGraphEngine {
 
     /// Search beyond direct callers before making a test-coverage claim. The
     /// lookup budget bounds high-fan-in symbols; the display cap never prunes the
-    /// traversal frontier. `is_test` tells a test caller, as the blast radius
-    /// does.
-    fn indirect_test_note(
+    /// traversal frontier. `tests` tells a test caller, as the blast radius
+    /// does; each hop's callers are prepared together.
+    fn indirect_test_note<R: FnMut(&str) -> Option<Arc<str>>>(
         &self,
         direct_callers: &[&Node],
-        is_test: &mut dyn FnMut(&Node) -> bool,
+        tests: &mut TestCode<R, Arc<str>>,
     ) -> String {
         const MAX_CALLER_HOPS: usize = 3;
         const CALLER_LOOKUP_BUDGET: usize = 64;
@@ -3517,9 +3521,9 @@ impl CodeGraphEngine {
             if frontier.is_empty() || budget == 0 {
                 break;
             }
-            let mut next = Vec::new();
-            let mut found = Vec::new();
-            let mut found_set = HashSet::new();
+            // The hop's callers first, so the files they need parsed are
+            // parsed side by side.
+            let mut hop = Vec::new();
             for node in &frontier {
                 if budget == 0 {
                     break;
@@ -3529,12 +3533,24 @@ impl CodeGraphEngine {
                     search_was_complete = false;
                     continue;
                 };
+                hop.push(callers);
+            }
+            tests.prepare(
+                hop.iter()
+                    .flatten()
+                    .map(|caller| &caller.node)
+                    .filter(|caller| !visited.contains(&caller.id)),
+            );
+            let mut next = Vec::new();
+            let mut found = Vec::new();
+            let mut found_set = HashSet::new();
+            for callers in hop {
                 for caller in callers {
                     let caller = caller.node;
                     if !visited.insert(caller.id.clone()) {
                         continue;
                     }
-                    if is_test(&caller) {
+                    if tests.is_test_code(&caller) {
                         if found_set.insert(caller.file_path.clone()) {
                             found.push(caller.file_path);
                         }
@@ -13127,9 +13143,7 @@ mod tests {
             .unwrap();
 
         let mut tests = engine.test_code_reading();
-        let note = engine.indirect_test_note(&[&direct_caller], &mut |node: &Node| {
-            tests.is_test_code(node)
-        });
+        let note = engine.indirect_test_note(&[&direct_caller], &mut tests);
         assert_eq!(
             note, "; no test calls this directly",
             "a failed caller lookup makes the indirect search incomplete"
