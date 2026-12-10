@@ -764,3 +764,339 @@ fn search_accepts_variable_and_constant_seed_names() {
         "multi-hump constant must be a seed candidate"
     );
 }
+
+/// A tree of `files` indexed through the real extractor (nodes only, all that
+/// search reads). The store closes before its directory goes.
+struct ExtractedTree {
+    store: Store,
+    _dir: tempfile::TempDir,
+}
+
+fn extracted_tree(files: &[(&str, &str)]) -> ExtractedTree {
+    let dir = tempfile::tempdir().expect("temp project");
+    for (relative, source) in files {
+        let path = dir.path().join(relative);
+        std::fs::create_dir_all(path.parent().expect("a file has a parent")).expect("mkdir");
+        std::fs::write(&path, source).expect("write fixture");
+    }
+    let mut store = Store::open(&dir.path().join("index.db")).expect("open temp store");
+    for (relative, _) in files {
+        let result =
+            codegraph_extract::engine::extract_file(dir.path(), relative).expect("extract fixture");
+        store.upsert_nodes(&result.nodes).expect("insert nodes");
+    }
+    ExtractedTree { store, _dir: dir }
+}
+
+fn searched_names(
+    store: &Store,
+    query: &str,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Vec<String> {
+    search_nodes(
+        store,
+        query,
+        &SearchOptions {
+            limit,
+            offset,
+            ..SearchOptions::default()
+        },
+        &HashSet::new(),
+    )
+    .unwrap_or_else(|e| panic!("search {query:?} failed: {e}"))
+    .into_iter()
+    .map(|result| result.node.name)
+    .collect()
+}
+
+/// The distinct names a default search finds, sorted (upstream's `names`).
+fn distinct_names(store: &Store, query: &str) -> Vec<String> {
+    let mut names = searched_names(store, query, None, None);
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Upstream `search-special-characters.test.ts` (f67eafcb, #3069).
+fn special_characters_tree() -> ExtractedTree {
+    extracted_tree(&[(
+        "src/a.ts",
+        "export function entry() { mid1(); mid2(); }\nexport function leaf() { return 1; }\nfunction mid1() { return leaf(); }\nfunction mid2() { return 2; }\nexport function render(props: { title: string }) { return props.title; }\n",
+    )])
+}
+
+/// Upstream #3069: a character full-text search can't take literally
+/// separates the words on either side of it, as the index separates them.
+#[test]
+fn search_fts_syntax_characters_separate_the_words_around_them() {
+    let tree = special_characters_tree();
+    let mut glued = Vec::new();
+    for query in [
+        "leaf(entry)",
+        "leaf^entry",
+        "leaf\"entry",
+        "leaf'entry",
+        "leaf*entry",
+        "leaf:entry",
+    ] {
+        let names = distinct_names(&tree.store, query);
+        if !(names.iter().any(|n| n == "entry") && names.iter().any(|n| n == "leaf")) {
+            glued.push(format!("{query} -> {names:?}"));
+        }
+    }
+    assert!(
+        glued.is_empty(),
+        "queries that did not find both words: {glued:?}"
+    );
+}
+
+/// Upstream #3069: a pasted call finds the function it names.
+#[test]
+fn search_a_pasted_call_finds_the_function_it_names() {
+    let tree = special_characters_tree();
+    let names = distinct_names(&tree.store, "render(props)");
+    assert!(
+        names.iter().any(|n| n == "render"),
+        "render(props) -> {names:?}"
+    );
+    let names = distinct_names(&tree.store, "mid1()");
+    assert!(names.iter().any(|n| n == "mid1"), "mid1() -> {names:?}");
+}
+
+/// Upstream #3069: a call reads as its words alone, and a query of nothing
+/// but the characters finds nothing.
+#[test]
+fn search_a_pasted_call_reads_as_its_words_alone() {
+    let tree = special_characters_tree();
+    assert_eq!(
+        distinct_names(&tree.store, "leaf(entry)"),
+        distinct_names(&tree.store, "leaf entry")
+    );
+    assert_eq!(
+        distinct_names(&tree.store, "leaf()"),
+        distinct_names(&tree.store, "leaf")
+    );
+    assert!(distinct_names(&tree.store, "()").is_empty());
+}
+
+/// Guard for #3069: queries with no such character between two words find
+/// what they found before, in the same order.
+#[test]
+fn search_queries_without_a_character_between_words_are_unchanged() {
+    let tree = special_characters_tree();
+    for (query, want) in [
+        ("mid1()", vec!["mid1"]),
+        ("leaf()", vec!["leaf"]),
+        ("()", vec![]),
+        ("leaf entry", vec!["entry", "leaf"]),
+        ("leaf", vec!["leaf"]),
+    ] {
+        assert_eq!(
+            searched_names(&tree.store, query, None, None),
+            want,
+            "{query}"
+        );
+    }
+}
+
+/// Upstream `search-field-filters.test.ts` (57dc7ae4, #3018): more symbols
+/// outside `product/` than any limit below, each ranked ahead of
+/// `product/`'s by the source that finds it.
+fn field_filters_tree() -> ExtractedTree {
+    let mut noise: Vec<String> = Vec::new();
+    noise.extend(
+        (0..120).map(|i| format!("export function authenticate{i}(): number {{ return {i}; }}")),
+    );
+    noise.push("export function authenticate(): void {}".to_string());
+    noise.extend(
+        (0..120).map(|i| format!("export function aaaNeedle{i}(): number {{ return {i}; }}")),
+    );
+    // 64 spellings of `getUser`, each as far from `getUsar` as `getUser` is,
+    // which the typo fallback meets before `getUser` itself.
+    noise.extend((0..64u32).map(|mask| {
+        let tail: String = "etUser"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if mask & (1 << i) != 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        format!("export function G{tail}(): void {{}}")
+    }));
+    // Non-ASCII names reach the Rust check whatever the filter says; ordered
+    // by name, they come ahead of the Kelvin sign below.
+    noise.extend((0..6).map(|i| format!("export function \u{c4}rger{i}(): void {{}}")));
+    let noise = noise.join("\n") + "\n";
+    extracted_tree(&[
+        ("aaa/noise.ts", noise.as_str()),
+        (
+            "product/handler.ts",
+            "export function authenticateUserHandler(): void {}\nexport function zzNeedleHandler(): void {}\nexport function zzzRareHandler(): void {}\nexport function getUser(): void {}\n",
+        ),
+        // Non-ASCII case, which SQLite's lower() does not fold. The Kelvin
+        // sign (U+212A) lowercases to an ASCII `k`.
+        (
+            "\u{dc}nicode/stra\u{df}e.ts",
+            "export function \u{d6}ffnen(): void {}\n",
+        ),
+        (
+            "\u{dc}nicode/kelvin.ts",
+            "export function \u{212a}elvin(): void {}\n",
+        ),
+        // `%` and `_` are literal in a filter: LIKE would let these decoys in.
+        (
+            "percent%/under_score/literal.ts",
+            "export function percent_name(): void {}\n",
+        ),
+        (
+            "percentX/underXscore/decoy.ts",
+            "export function percentXname(): void {}\n",
+        ),
+    ])
+}
+
+/// Upstream #3018: `path:` and `name:` narrow the set before each source
+/// cuts it to the limit, whichever source finds the match.
+#[test]
+fn search_filters_find_their_match_at_any_limit_whichever_source_finds_it() {
+    let tree = field_filters_tree();
+    let mut wrong = Vec::new();
+    for limit in [1, 2, 10] {
+        for (query, want) in [
+            // Full-text search.
+            ("authenticate path:product/", "authenticateUserHandler"),
+            ("authenticate name:userhandler", "authenticateUserHandler"),
+            // Substring search, when the full-text search finds nothing.
+            ("needle path:product/", "zzNeedleHandler"),
+            // The typo fallback.
+            ("getUsar path:product/", "getUser"),
+            // Filters alone, with no words to search for.
+            ("kind:function name:zzzRareHandler", "zzzRareHandler"),
+        ] {
+            let got = searched_names(&tree.store, query, Some(limit), None);
+            if got != [want] {
+                wrong.push(format!("{query} limit={limit} -> {got:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of 15 queries wrong: {wrong:#?}",
+        wrong.len()
+    );
+}
+
+/// Upstream #3018: an offset pages through what the filters let through,
+/// and a search by kind alone pages too.
+#[test]
+fn search_filters_page_with_an_offset_through_what_they_let_through() {
+    let tree = field_filters_tree();
+    let query = "kind:function path:product/";
+    let mut all = searched_names(&tree.store, query, Some(10), None);
+    all.sort();
+    assert_eq!(
+        all,
+        [
+            "authenticateUserHandler",
+            "getUser",
+            "zzNeedleHandler",
+            "zzzRareHandler"
+        ]
+    );
+    let pages: Vec<Vec<String>> = (0..4)
+        .map(|offset| searched_names(&tree.store, query, Some(1), Some(offset)))
+        .collect();
+    assert!(pages.iter().all(|page| page.len() == 1), "{pages:?}");
+    let mut paged: Vec<String> = pages.concat();
+    paged.sort();
+    assert_eq!(paged, all);
+    assert!(searched_names(&tree.store, query, Some(1), Some(4)).is_empty());
+    assert_ne!(
+        searched_names(&tree.store, "kind:function", Some(1), Some(1)),
+        searched_names(&tree.store, "kind:function", Some(1), Some(0)),
+        "a search by kind alone gave the first page at every offset"
+    );
+}
+
+/// Upstream #3018: filters fold non-ASCII case as Rust's `to_lowercase`
+/// does and take `%` and `_` literally.
+#[test]
+fn search_filters_fold_non_ascii_case_and_take_percent_and_underscore_literally() {
+    let tree = field_filters_tree();
+    let mut wrong = Vec::new();
+    for (query, limit, want) in [
+        (
+            "kind:function path:\u{fc}nicode/ name:\u{f6}ffnen",
+            10,
+            "\u{d6}ffnen",
+        ),
+        ("kind:function name:kelvin", 1, "\u{212a}elvin"),
+        ("kind:function path:percent%/", 10, "percent_name"),
+        ("kind:function path:under_score/", 10, "percent_name"),
+        ("kind:function name:percent_", 10, "percent_name"),
+    ] {
+        let got = searched_names(&tree.store, query, Some(limit), None);
+        if got != [want] {
+            wrong.push(format!("{query} limit={limit} -> {got:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of 5 queries wrong: {wrong:#?}",
+        wrong.len()
+    );
+}
+
+/// Upstream #3018: the values of one filter are OR'd, `path:` and `name:`
+/// are AND'd.
+#[test]
+fn search_filters_or_within_a_filter_and_across_path_and_name() {
+    let tree = field_filters_tree();
+    let mut got = searched_names(
+        &tree.store,
+        "kind:function path:product/ path:\u{fc}nicode/ name:zzzrare name:\u{f6}ffnen",
+        Some(10),
+        None,
+    );
+    got.sort();
+    assert_eq!(got, ["zzzRareHandler", "\u{d6}ffnen"]);
+    assert!(
+        searched_names(
+            &tree.store,
+            "kind:function path:product/ name:\u{f6}ffnen",
+            Some(10),
+            None
+        )
+        .is_empty()
+    );
+}
+
+/// Guard for #3018: nothing comes back when nothing passes the filters, and
+/// a search without these filters is as it was.
+#[test]
+fn search_filters_that_nothing_passes_find_nothing_and_unfiltered_search_is_unchanged() {
+    let tree = field_filters_tree();
+    for query in [
+        "authenticate path:absent/",
+        "authenticate name:nosuchhandler",
+        "kind:function path:absent/",
+        "authenticate path:\u{fc}nicode/",
+        "authenticate name:\u{f6}ffnen",
+        "needle path:percent%/",
+        "getUsar path:percent%/",
+    ] {
+        assert!(
+            searched_names(&tree.store, query, Some(100), None).is_empty(),
+            "{query}"
+        );
+    }
+    assert_eq!(
+        searched_names(&tree.store, "authenticate", Some(3), None),
+        ["authenticate", "authenticate0", "authenticate1"]
+    );
+}

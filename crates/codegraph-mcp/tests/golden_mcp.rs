@@ -992,6 +992,49 @@ fn explore_surfaces_dynamic_boundary_section() {
     );
 }
 
+/// Upstream #3018: `codegraph_search` shows a `path:` match at limit 1
+/// instead of "No results found" when more than one symbol outside the filter
+/// ranks ahead of it, and still answers "No results found" when nothing
+/// passes the filter.
+#[test]
+fn search_path_filter_finds_its_match_at_limit_one() {
+    let mut noise: Vec<String> = (0..120)
+        .map(|i| format!("export function authenticate{i}(): number {{ return {i}; }}"))
+        .collect();
+    noise.push("export function authenticate(): void {}".to_string());
+    let noise = noise.join("\n") + "\n";
+    let project = index_fixture(&[
+        ("aaa/noise.ts", noise.as_str()),
+        (
+            "product/handler.ts",
+            "export function authenticateUserHandler(): void {}\nexport function zzNeedleHandler(): void {}\n",
+        ),
+    ]);
+    let search = |query: &str| {
+        let resp = roundtrip(
+            project.path(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "codegraph_search",
+                    "arguments": { "query": query, "limit": 1, "projectPath": "/placeholder" }
+                }
+            }),
+        );
+        assert_ne!(resp["result"]["isError"], json!(true), "{resp}");
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let found = search("authenticate path:product/");
+    assert!(found.contains("authenticateUserHandler"), "{found}");
+    let absent = search("authenticate path:absent/");
+    assert!(absent.contains("No results found"), "{absent}");
+}
+
 /// Write `files` under a fresh temp project and return its root.
 fn write_fixture_tree(files: &[(&str, &str)]) -> PathBuf {
     let nanos = std::time::SystemTime::now()

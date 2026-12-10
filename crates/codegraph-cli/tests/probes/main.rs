@@ -46298,6 +46298,114 @@ mod explore_ranking {
             "{files:?}"
         );
     }
+
+    /// Upstream #3069: full-text search reads `(` and `)` as word separators,
+    /// so explore answers a pasted call with the function it names.
+    #[test]
+    fn pr3069_explore_answers_a_pasted_call_with_the_function_it_names() {
+        let project = Project::new()
+            .file(
+                "src/a.ts",
+                "export function entry() { mid1(); mid2(); }\nexport function leaf() { return 1; }\nfunction mid1() { return leaf(); }\nfunction mid2() { return 2; }\nexport function render(props: { title: string }) { return props.title; }\n",
+            )
+            .index();
+        let text = explore(project.root(), "render(props)");
+        assert!(!text.contains("No relevant code found"), "{text}");
+        assert!(text.contains("function render("), "{text}");
+    }
+
+    /// Upstream `explore-long-query.test.ts` (89cd08fa, #2804).
+    const LONG_QUERY_TS: &str = "export class OrderStateMachine {\n  submitOrder(): boolean { return this.transition(\"submitted\"); }\n  transition(state: string): boolean { return state.length > 0; }\n}\nexport function reconcileLedger(): void {}\nexport function zebrafinchquota(): void {}\n";
+
+    /// `n` distinct lowercase filler words that name nothing in the project
+    /// (upstream's `filler`).
+    fn filler(n: usize) -> String {
+        (0..n)
+            .map(|i| {
+                let first = char::from(b'a' + (i % 26) as u8);
+                let second = char::from(b'a' + ((i / 26) % 26) as u8);
+                format!("word{first}{second}x")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// What explore printed beyond echoing `query` back.
+    fn explore_answer(root: &std::path::Path, query: &str) -> String {
+        explore(root, query).replace(query, "<query>")
+    }
+
+    /// Upstream #2804: a long query searches at most 64 names and 128 terms,
+    /// so a plain word after 300 others is not searched.
+    #[test]
+    fn pr2804_a_plain_word_past_the_bound_of_a_long_query_is_not_searched() {
+        let project = Project::new().file("orders.ts", LONG_QUERY_TS).index();
+        let text = explore_answer(project.root(), &format!("{} zebrafinchquota", filler(300)));
+        assert!(!text.contains("zebrafinchquota"), "{text}");
+    }
+
+    /// Upstream #2804: code-shaped words come first, so a long paste keeps
+    /// its identifiers wherever they are in it.
+    #[test]
+    fn pr2804_a_long_query_keeps_its_identifiers_wherever_they_are() {
+        let project = Project::new().file("orders.ts", LONG_QUERY_TS).index();
+        let text = explore_answer(
+            project.root(),
+            &format!("{} where does OrderStateMachine run?", filler(300)),
+        );
+        assert!(text.contains("class OrderStateMachine"), "{text}");
+    }
+
+    /// Upstream #2804: a query within the bound is searched whole.
+    #[test]
+    fn pr2804_a_query_within_the_bound_searches_every_word() {
+        let project = Project::new().file("orders.ts", LONG_QUERY_TS).index();
+        let text = explore_answer(project.root(), &format!("{} zebrafinchquota", filler(20)));
+        assert!(text.contains("function zebrafinchquota("), "{text}");
+    }
+
+    /// Upstream #2804 (guards): a typo still finds its symbol, a word nothing
+    /// holds finds nothing, and a word inside a folder name or a symbol name
+    /// still matches.
+    #[test]
+    fn pr2804_search_answers_typos_misses_and_inner_words_as_before() {
+        let project = Project::new()
+            .file(
+                "src/zorbtown/orders.ts",
+                "export class OrderStateMachine {\n  submitOrder(): boolean { return this.transition(\"submitted\"); }\n  transition(state: string): boolean { return state.length > 0; }\n}\nexport function linkSessions(ids: string[]): string[] { return ids; }\n",
+            )
+            .index();
+        let search = |query: &str| -> Vec<(String, String)> {
+            let output = codegraph(project.root(), ["search", query, "-p", ".", "--json"]);
+            assert!(output.status.success(), "search {query}: {output:?}");
+            let results: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("search --json output");
+            results
+                .as_array()
+                .expect("an array of results")
+                .iter()
+                .map(|r| {
+                    (
+                        r["node"]["name"].as_str().unwrap_or_default().to_string(),
+                        r["node"]["filePath"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    )
+                })
+                .collect()
+        };
+        let has_name = |hits: &[(String, String)], name: &str| hits.iter().any(|(n, _)| n == name);
+        assert!(has_name(&search("transitoin"), "transition"));
+        assert!(has_name(&search("linksesions"), "linkSessions"));
+        assert!(search("qwzxv").is_empty());
+        assert!(
+            search("rbtow")
+                .iter()
+                .any(|(_, path)| path == "src/zorbtown/orders.ts")
+        );
+        assert!(has_name(&search("tatemach"), "OrderStateMachine"));
+    }
 }
 
 mod explore_spine {
