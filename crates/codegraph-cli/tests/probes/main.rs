@@ -45290,7 +45290,7 @@ mod nix_modules {
             super::support::codegraph(project.root(), ["callers", "launchd.user.agents", "--json"]);
         let answer: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("callers --json");
-        let targets: Vec<String> = answer["targets"]
+        let mut targets: Vec<String> = answer["targets"]
             .as_array()
             .expect("a targets array")
             .iter()
@@ -45302,8 +45302,15 @@ mod nix_modules {
                 )
             })
             .collect();
-        assert!(
-            targets.contains(&"options.launchd.user.agents@modules/launchd.nix".to_string()),
+        targets.sort();
+        // The same nodes the MCP tools answer with: the declaration and the
+        // write site that extends the path.
+        assert_eq!(
+            targets,
+            [
+                "launchd.user.agents.yabai@modules/yabai.nix",
+                "options.launchd.user.agents@modules/launchd.nix",
+            ],
             "{answer}"
         );
     }
