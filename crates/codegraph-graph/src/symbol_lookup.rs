@@ -635,6 +635,58 @@ mod tests {
         assert!(matches_symbol(&format_date, "utils.formatDate"));
     }
 
+    /// A Lua module is its file: `function _M.get_raw_path()` in
+    /// `kong/pdk/request.lua` is the method `_M::get_raw_path` of a module
+    /// table whose local name is never the file's, and Kong's own docs write
+    /// it `kong.request.get_raw_path`. Lua joins Rust, Python and Go here
+    /// (KEEP-RUST: colby's path gate holds only those three).
+    #[test]
+    fn a_lua_module_table_function_is_named_by_its_file_and_folders() {
+        let get_raw_path = in_language(
+            NodeKind::Method,
+            "get_raw_path",
+            "_M::get_raw_path",
+            "kong/pdk/request.lua",
+            Language::Lua,
+        );
+        for query in [
+            "kong.request.get_raw_path",
+            "request.get_raw_path",
+            "kong.pdk.request.get_raw_path",
+            "request::get_raw_path",
+            "_M.get_raw_path",
+        ] {
+            assert!(matches_symbol(&get_raw_path, query), "{query}");
+        }
+        assert!(!matches_symbol(&get_raw_path, "response.get_raw_path"));
+        // Elsewhere a file still names no object it holds.
+        let javascript = in_language(
+            NodeKind::Method,
+            "get_raw_path",
+            "_M::get_raw_path",
+            "kong/pdk/request.js",
+            Language::JavaScript,
+        );
+        assert!(!matches_symbol(&javascript, "request.get_raw_path"));
+
+        // Explore's named symbols find it so too.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("codegraph.db")).unwrap();
+        let mut file = in_language(
+            NodeKind::File,
+            "request.lua",
+            "kong/pdk/request.lua",
+            "kong/pdk/request.lua",
+            Language::Lua,
+        );
+        file.id = "file:kong/pdk/request.lua".to_string();
+        store.upsert_nodes(&[file, get_raw_path]).unwrap();
+        assert_eq!(
+            located(&find_all_symbol_nodes(&store, "kong.request.get_raw_path").unwrap()),
+            ["_M::get_raw_path@kong/pdk/request.lua"]
+        );
+    }
+
     #[test]
     fn a_php_namespace_written_with_backslashes_reads_as_scopes() {
         let price = in_language(

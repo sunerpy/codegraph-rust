@@ -130,6 +130,23 @@ const DAMAGE_CALCULATOR_FILES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Kong's shape: each module is a file holding a module table `_M`, written
+/// `kong.request.get_raw_path` by its users.
+const KONG_FILES: &[(&str, &str)] = &[
+    (
+        "kong/pdk/request.lua",
+        "local _M = {}\n\nfunction _M.get_raw_path()\n  return ngx.var.request_uri\nend\n\nreturn _M\n",
+    ),
+    (
+        "kong/tools/http.lua",
+        "local _M = {}\n\nfunction _M.validate_http_token(token)\n  return token ~= nil\nend\n\nreturn _M\n",
+    ),
+    (
+        "kong/router.lua",
+        "local request = require(\"kong.pdk.request\")\nlocal http = require(\"kong.tools.http\")\n\nlocal function check(token)\n  return http.validate_http_token(token)\nend\n\nlocal function route(token)\n  if check(token) then\n    return request.get_raw_path()\n  end\nend\n\nreturn { route = route }\n",
+    ),
+];
+
 /// An indexed project in a scratch directory of its own.
 struct Fixture {
     base: PathBuf,
@@ -377,6 +394,57 @@ fn a_gdscript_class_member_names_the_member_of_its_class_name_file() {
         "{answer}"
     );
     assert_eq!(caller_names(&answer), ["process_skill_hit"], "{answer}");
+}
+
+/// A Lua module-table function is named by its module's file and folders on
+/// the MCP tools, explore and the CLI, as a Rust, Python or Go member is.
+#[test]
+fn a_lua_module_function_is_named_by_its_module_path_on_every_surface() {
+    let fixture = Fixture::new(KONG_FILES);
+    for (symbol, location) in [
+        ("kong.request.get_raw_path", "kong/pdk/request.lua:3"),
+        ("request.get_raw_path", "kong/pdk/request.lua:3"),
+        ("http.validate_http_token", "kong/tools/http.lua:3"),
+        (
+            "kong.tools.http.validate_http_token",
+            "kong/tools/http.lua:3",
+        ),
+    ] {
+        let text = fixture.mcp("codegraph_node", json!({ "symbol": symbol }));
+        assert!(text.contains(location), "{symbol}: {text}");
+        for tool in ["codegraph_callers", "codegraph_impact"] {
+            let text = fixture.mcp(tool, json!({ "symbol": symbol }));
+            assert!(!text.contains("not found"), "{tool} {symbol}: {text}");
+        }
+    }
+    let text = fixture.mcp(
+        "codegraph_callers",
+        json!({ "symbol": "http.validate_http_token" }),
+    );
+    assert!(text.contains("check (function)"), "{text}");
+    let text = fixture.mcp(
+        "codegraph_node",
+        json!({ "symbol": "response.get_raw_path" }),
+    );
+    assert!(text.contains("not found"), "{text}");
+
+    // Explore's Flow runs from `route` to the function the token names.
+    let text = fixture.mcp(
+        "codegraph_explore",
+        json!({ "query": "how does route reach http.validate_http_token" }),
+    );
+    assert!(
+        text.contains("**Flow (call path among the symbols you queried)**"),
+        "{text}"
+    );
+
+    let answer = fixture.json("callers", "http.validate_http_token");
+    assert_eq!(
+        targets(&answer),
+        ["_M::validate_http_token@kong/tools/http.lua:3"],
+        "{answer}"
+    );
+    assert_eq!(caller_names(&answer), ["check"], "{answer}");
 }
 
 /// A Go file that changed on disk after it was indexed, or that can no longer
