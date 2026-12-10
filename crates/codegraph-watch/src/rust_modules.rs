@@ -4,39 +4,66 @@
 //!
 //! A `use` and a module path walk the crate's modules: another file's
 //! `mod` declarations (and their `#[path]` attributes), its inline modules,
-//! its module-level `use`s and globs decide what a name in an unchanged file
-//! means, though no node of that name changes. Every full index and
-//! migration writes a row per Rust file ([`ModuleRow`]: its module-level
-//! `use`s, the names its `use`s rename, its `mod` declarations, its inline
-//! modules, its module-level items, whether its braces close and its `use`s
-//! read). A sync
+//! its module-level `use`s and globs, and how far each `pub` reaches decide
+//! what a name in an unchanged file means, though no node of that name
+//! changes. Every full index and migration writes a row per Rust file
+//! ([`ModuleRow`]: its module-level `use`s with their reach, the names its
+//! `use`s rename, its `mod` declarations and those that reach outside their
+//! module, its inline modules, its module-level items and those whose `pub`
+//! is restricted, whether its braces close and its `use`s read). A sync
 //! compares a changed file's row before and after the change and touches
-//! the names whose reach moved, never a whole language but for a
-//! `#[path]` set that moved:
+//! the names whose reach moved. It re-resolves whole the files below a
+//! module where a glob's modules can't be read and below a Rust file that
+//! came or went, and every Rust file for a `#[path]` set that moved (as for
+//! a manifest edit):
 //!
 //! - a module-level `use` that came or went: the name it binds and the item
-//!   its path ends in; for a glob, and for a `use` that binds a module
-//!   (`pub use crate::a as m;`), whose paths end in the module's items, the
-//!   items (and what they pass on) of the modules named like the path's
-//!   last segment or like a name a `use` renames to it, a file's own or an
-//!   inline module of any file (whose file's items all count), transitively
-//!   through their own globs (`pub` ones, and private ones too for a glob
-//!   from a module inside, as `use super::*;` sees what its parent's
-//!   private `use`s bind); for a glob of a module around the one it is
-//!   written in, through which a path's head below it finds that module's
-//!   modules, the files below the module it is written in re-resolve whole;
+//!   its path ends in; for one that binds a module (`pub use crate::a as
+//!   m;`), whose paths end in the module's items, what the modules it may
+//!   name pass on: the modules named like the path's last segment or like a
+//!   name a `use` renames to it, a file's own or an inline module of any
+//!   file (whose file's items all count);
+//! - a glob that came or went, `pub` or not, at any level: what it brings in
+//!   (the items and the names the `use`s and globs of the modules it may
+//!   name give it, all of a module it is written inside, the part that
+//!   reaches it of any other, in turn), and what a path finds through the
+//!   modules it brings in: what each module it may name holds below it, in
+//!   turn through the modules its `use`s bind and its own globs bring in, the
+//!   names of those modules, and the namesakes the module's other globs bring
+//!   in, which two of one name leave to name matching. Where the lane can't
+//!   read a module the glob may name, a path through it may fall back to
+//!   name matching for any name, so the files below the glob's module
+//!   re-resolve whole instead: a glob path from the standard library or an
+//!   outside crate, through a `#[path]` module, through a step that names no
+//!   module of the project, or whose head the module binds by such a `use`;
+//!   no module the lane knows by the path's last segment; a module whose
+//!   braces don't close or a `use` of which doesn't read, or that declares a
+//!   `#[path]` module; a `use` it passes on that binds a module from outside
+//!   the project. A `pub` glob also passes those modules on to a path
+//!   through its module from elsewhere: what a path finds in them;
 //! - a `#[path]` attribute or a `cfg_attr` path that came or went (on a
 //!   `mod` line, or with a `mod` line or a file that holds one): a walk
 //!   through such a module can't be followed, so what any Rust name reaches
-//!   through it may move; every Rust file re-resolves whole, as for a
-//!   manifest edit;
+//!   through it may move; every Rust file re-resolves whole;
+//! - a module declared `pub` that came or went, or whose reach changed (a
+//!   `mod` line turning `pub`, `pub(…)` or private, or its inline module):
+//!   what its file passes on and what it and the files below it hold;
+//! - a module that came or went in a module with a glob (an inline module, a
+//!   Rust file, a `pub` declaration, or a `mod` line in a file with a glob):
+//!   it shadows, or no longer shadows, the module of its name the glob
+//!   brings in, so what a path finds in that one;
+//! - a `mod` line that came or went in the root of a binary, a test, an
+//!   example, a bench or a build script (`src/main.rs` too), whose modules
+//!   the resolver reads by those lines alone: the file it names becomes a
+//!   module of it, or stops being one, as if it came or went (below);
+//! - an item whose restricted `pub` changed reach (`pub(super)` to `pub`):
+//!   its name, which a glob from outside its module sees in other places;
 //! - an inline module that came or went, or braces that stopped closing or a
-//!   `use` that stopped reading:
-//!   the file's own items, and those of the file the module shadows; for
-//!   the braces or the `use`, the names its `use`s bind, the items they
-//!   rename and what its globs' modules pass on, which a path through it,
-//!   or through a module that globs it, reaches only while the walk follows
-//!   it;
+//!   `use` that stopped reading: the file's own items, and those of the file
+//!   the module shadows; for the braces or the `use`, the names its `use`s
+//!   bind, the items they rename and what its globs' modules pass on, which
+//!   a path through it, or through a module that globs it, reaches only
+//!   while the walk follows it;
 //! - a Rust file that came or went, which a module path walks through or
 //!   no longer can (`crate::a::b::take` and `src/a.rs`): what each Rust
 //!   file below its module's directory passes on; those files re-resolve
@@ -1136,8 +1163,9 @@ fn seeds(
     // An inline module that came or went shadows, or no longer shadows, the
     // file of its name: the items of that file. (A `#[path]` that came or
     // went re-resolves every Rust file before this runs; a plain `mod
-    // name;` is recorded for the `#[path]` placement rules, but no rule here
-    // reads it.)
+    // name;` moves no module of a library, which reads its modules by
+    // their files: the rules below read it in a module with a glob and in
+    // a root of another target.)
     let blocks_moved: BTreeSet<&String> = old.blocks.symmetric_difference(&new.blocks).collect();
     let shadowed: BTreeSet<String> = blocks_moved
         .iter()

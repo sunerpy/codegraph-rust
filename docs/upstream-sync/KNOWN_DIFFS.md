@@ -1359,11 +1359,18 @@ to match.
   name matching picks the name; `rustGlobbedItems` counts a glob of such a
   module as unknown (11895), so `rustGlobScope` goes to `rustGlobCovers`
   (12068); and `rustPathTarget` reads the path again as a 2015 path from the
-  crate's root (12516). Here a step names nothing when its module declares no
-  module of that name (inline, as `name.rs` or `name/mod.rs`), binds none by
-  a `use` of its own level, and no glob of its own level brings one in, and
-  no crate has the name; a lookup through it finds nothing, as through an
-  empty module. A glob of the step's module brings in the modules it may see
+  crate's root (12516). Here a step names nothing when its module holds no
+  module of that name (inline, or a file `name.rs` or `name/mod.rs`; in the
+  root of a binary, a test, an example, a bench, a build script or
+  `src/main.rs`, only a file the root declares by a `mod` line), binds none
+  by a `use` of its own level, and no glob of its own level brings one in,
+  and no crate has the name; a lookup through it finds nothing, as through
+  an empty module. colby's `rustSubmodule` reads every module by its file
+  alone (11684), so `use app::enc::compress;` in `src/bin/other.rs` walks
+  into `src/bin/app.rs`, another binary's root, and finds no `enc`; here
+  such a root's undeclared neighbour is no module of it, and the head falls
+  through to the crate names, where the package's own name is its library.
+  A library's modules are read by their files, as colby reads them. A glob of the step's module brings in the modules it may see
   there (next entry). `use crate::sync::LIMIT;` with no `src/sync.rs`
   shadows the file's own `LIMIT` and links nothing, a glob of a `sync` the
   project does not hold brings nothing in, and `util::take()` under `use

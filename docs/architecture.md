@@ -1314,9 +1314,10 @@ through it, since a CamelCase path receiver is an outside type unless the projec
 type of its name, and the `rust_receivers_version` marker is withdrawn and restored with the
 others; a bare Rust name's scope, and a Rust `use` or module path, read other files' module
 structure (upstream #3014): each Rust file's `rust_module:<path>` row records its module-level
-`use`s, the names its `use`s rename, its `mod` declarations (and which are `pub`) and `#[path]` attributes, its inline
-modules, its module-level items and whether its braces close and its `use`s read, and a sync compares a changed
-file's row before and after the change and touches only the names whose reach moved — the name
+`use`s and how far each `pub` reaches, the names its `use`s rename, its `mod` declarations (and which reach outside
+their module) and `#[path]` attributes, its inline modules, its module-level items (and which have a restricted `pub`)
+and whether its braces close and its `use`s read, and a sync compares a changed
+file's row before and after the change and touches the names whose reach moved — the name
 and item of a module-level `use` that came or went; for a glob, and for a `use` that binds a
 module (`pub use crate::a as m;`, whose paths end in the module's items), the items (and what
 they pass on, through their own globs) of the modules named like the path's last segment,
@@ -1333,18 +1334,32 @@ globs it, reaches only while the walk follows it; for a Rust file that came or w
 a module path walks through or no longer can whatever the file declares, what each Rust file below
 its module's directory passes on, and those files re-resolve whole, since a walk up out of them
 (`super::super`) climbs through it; for an item that moved into or out of an inline module, its
-name — never a whole language but for a `#[path]` set that moved; a name a module neither holds nor passes on needs no touch when
+name; for an item whose restricted `pub` changed reach (`pub(super)` to `pub`), its name; for a
+`mod` line that came or went in the root of a binary, a test, an example, a bench or a build script
+(`src/main.rs` too), whose modules the resolver reads by those lines alone, what the file it names and
+the files below it pass on, and those files re-resolve whole, as for a file that came or went; a name a module neither holds nor passes on needs no touch when
 the module's file comes or goes or its braces flip, since a walk through a module the project
 does not hold finds nothing, as through an empty one or one that can't be told; a glob of any
-module brings in the modules it may see there (all of a module it is written inside, those another
-declares `pub` or passes on by its `pub` `use`s and globs), and when a glob comes or goes the files
-below the module it is written in re-resolve whole, since a path's head there, and a step through
-that module written inside it, may find another module through it; a `pub` glob passes those
+module brings in the modules it may see there (all of a module it is written inside, the part of
+another that reaches the glob's module: `pub`, `pub(crate)` within its crate, `pub(super)` and `pub(in
+path)` within the module they name), and when a glob comes or goes, `pub` or not, a path's head in
+its module and below it, and a step through that module written inside it, may find another module
+through it: what a path finds through the modules it brings in (what each module the glob may name
+holds below it, in turn through the modules its `use`s bind and its own globs bring in), the names of
+those modules and the namesakes the module's other globs bring in, which two of one name leave to
+name matching, are touched; where the lane can't read a module the glob may name (a glob path from
+`std` or an outside crate, through a `#[path]` module, through a step that names no module of the
+project, or whose head the module binds by such a `use`; no module the lane knows by the path's last
+segment; a module whose braces don't close or a `use` of which doesn't read, or that declares a
+`#[path]` module; a `use` it passes on that binds a module from outside the project), a path through
+it may fall back to name matching for any name, and the files below the glob's module re-resolve
+whole instead; a `pub` glob passes those
 modules on to a path through its module from anywhere, so the names a path finds in them (the
 items of their inline modules and what every Rust file below them passes on, through the `pub`
 `use`s and globs of the modules it names, in turn) are touched too; when a module declared `pub`
 comes or goes (a `mod` line turning `pub` or private, or its inline module), what its file
-passes on and what the module and the files below it hold are touched; a module that comes or goes in a
+passes on and what the module and the files below it hold are touched, as when its declaration's reach
+changes; a module that comes or goes in a
 module with a glob (an inline module, a Rust file, a `pub` declaration, or a `mod` line in a
 file with a glob) shadows, or no longer shadows, the module of its name the glob brings in,
 so what a path finds in that one (the module each glob's module declares under the name, and
