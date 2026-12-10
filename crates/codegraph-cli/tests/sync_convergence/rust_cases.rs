@@ -3394,3 +3394,43 @@ pub fn rust_glob_of_the_parent_converges_as_it_binds_a_name_from_an_outside_crat
     .write("src/m.rs", "pub mod sub;\nuse futures::q;\n")
     .no_edge_before("function go", "calls", "function x")
 }
+
+// A `use` that binds a module name from the standard library, coming
+// beside a glob that brings in the project's module of that name, which it
+// shadows: `src/m.rs` globs `crate::c::*` (`src/c.rs`'s `q` holds `x`) and
+// gains `use std::q;`. The state the glob's module is walked in is pinned:
+// the call links `c::q`'s `x`.
+
+const RUST_C_Q_HOLDS_X: &str = "pub mod q {\n    pub fn x() {}\n}\n";
+
+/// `src/d.rs` writes `use crate::m::q::x;`; `src/m.rs` gains `pub use
+/// std::q;`.
+pub fn rust_use_past_a_step_converges_as_a_std_use_shadows_a_globbed_module() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_DEP_MANIFEST_2018)
+        .file(
+            "src/lib.rs",
+            "pub mod m;\npub mod d;\npub mod c;\npub fn x() {}\n",
+        )
+        .file("src/d.rs", RUST_D_USES_THROUGH_M_Q)
+        .file("src/c.rs", RUST_C_Q_HOLDS_X)
+        .file("src/m.rs", "pub use crate::c::*;\n")
+        .write("src/m.rs", "pub use std::q;\npub use crate::c::*;\n")
+        .edge_before("function go", "calls", "function x @src/c.rs")
+}
+
+/// `src/m/sub.rs` writes `use super::q::x;`; `src/m.rs`, which globs
+/// `crate::c::*` privately, gains `use std::q;`.
+pub fn rust_use_through_the_parent_converges_as_a_std_use_shadows_a_globbed_module() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_DEP_MANIFEST_2018)
+        .file("src/lib.rs", "pub mod m;\npub mod c;\npub fn x() {}\n")
+        .file(
+            "src/m/sub.rs",
+            "pub fn go() {\n    use super::q::x;\n    x();\n}\n",
+        )
+        .file("src/c.rs", RUST_C_Q_HOLDS_X)
+        .file("src/m.rs", "pub mod sub;\nuse crate::c::*;\n")
+        .write("src/m.rs", "pub mod sub;\nuse std::q;\nuse crate::c::*;\n")
+        .edge_before("function go", "calls", "function x @src/c.rs")
+}
