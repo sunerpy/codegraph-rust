@@ -296,4 +296,316 @@ mod tests {
         assert!(!is_nix_option_path("plain"));
         assert!(!is_nix_option_path("a..b"));
     }
+
+    /// A node of `kind` in `language`, for the boundary and package cases
+    /// below (upstream `qualified-lookup-boundary.test.ts` and
+    /// `symbol-lookup-go-packages.test.ts`).
+    fn in_language(
+        kind: NodeKind,
+        name: &str,
+        qualified: &str,
+        file: &str,
+        language: Language,
+    ) -> Node {
+        let mut n = node(name, qualified, file, kind);
+        n.id = format!("{}:{file}:{qualified}", kind.as_str());
+        n.language = language;
+        n
+    }
+
+    fn csharp_price(qualified: &str, file: &str) -> Node {
+        in_language(NodeKind::Method, "Price", qualified, file, Language::CSharp)
+    }
+
+    #[test]
+    fn a_qualifier_names_a_whole_scope_not_the_end_of_a_longer_name() {
+        let format = csharp_price("Format::Price", "Pricing.cs");
+        let legacy = csharp_price("LegacyFormat::Price", "Pricing.cs");
+        for query in ["Format.Price", "Format::Price"] {
+            assert!(matches_symbol(&format, query), "{query}");
+            assert!(!matches_symbol(&legacy, query), "{query}");
+        }
+        assert!(matches_symbol(&legacy, "LegacyFormat.Price"));
+        // Nor one that holds it in the middle of an outer scope's name.
+        assert!(!matches_symbol(
+            &csharp_price("OldFormat::Inner::Price", "Pricing.cs"),
+            "Format::Inner::Price"
+        ));
+        assert!(matches_symbol(
+            &csharp_price("Outer::Format::Price", "Pricing.cs"),
+            "Format.Price"
+        ));
+    }
+
+    #[test]
+    fn a_file_named_for_one_type_does_not_stand_for_another_type_it_holds() {
+        assert!(!matches_symbol(
+            &csharp_price("LegacyFormat::Price", "src/Format.cs"),
+            "Format.Price"
+        ));
+        assert!(!matches_symbol(
+            &csharp_price("Helpers::Price", "src/Format.cs"),
+            "Format.Price"
+        ));
+        // The file named for the type itself still reads as that type.
+        assert!(matches_symbol(
+            &csharp_price("Format::Price", "src/Format.cs"),
+            "Format.Price"
+        ));
+    }
+
+    #[test]
+    fn a_path_names_the_module_where_the_language_keeps_it_there() {
+        // Rust, Python and Go put a type's module in its path, never its name.
+        let reformat = |file: &str, language: Language| {
+            in_language(NodeKind::Method, "price", "Reformat::price", file, language)
+        };
+        assert!(matches_symbol(
+            &reformat("format/pricing.go", Language::Go),
+            "format.price"
+        ));
+        assert!(matches_symbol(
+            &reformat("src/format.py", Language::Python),
+            "format.price"
+        ));
+        assert!(matches_symbol(
+            &reformat("src/format.rs", Language::Rust),
+            "format::price"
+        ));
+        // A function outside any type is the module's in every language.
+        let format_date = in_language(
+            NodeKind::Function,
+            "formatDate",
+            "formatDate",
+            "src/utils.ts",
+            Language::TypeScript,
+        );
+        assert!(matches_symbol(&format_date, "utils.formatDate"));
+    }
+
+    #[test]
+    fn a_php_namespace_written_with_backslashes_reads_as_scopes() {
+        let price = in_language(
+            NodeKind::Method,
+            "price",
+            r"App\Models\Billing::Format::price",
+            "q.php",
+            Language::Php,
+        );
+        for query in [
+            "Format::price",
+            "Format.price",
+            r"Billing\Format::price",
+            r"App\Models\Billing\Format::price",
+        ] {
+            assert!(matches_symbol(&price, query), "{query}");
+        }
+        assert!(!matches_symbol(&price, r"illing\Format::price"));
+        let legacy_price = in_language(
+            NodeKind::Method,
+            "price",
+            r"App\Models\Billing::LegacyFormat::price",
+            "q.php",
+            Language::Php,
+        );
+        assert!(!matches_symbol(&legacy_price, "Format::price"));
+    }
+
+    #[test]
+    fn an_erlang_name_reads_past_its_arity() {
+        let start = in_language(
+            NodeKind::Function,
+            "start",
+            "my_server::start/0",
+            "src/my_server.erl",
+            Language::Erlang,
+        );
+        assert!(matches_symbol(&start, "my_server::start"));
+        assert!(matches_symbol(&start, "my_server::start/0"));
+        assert!(!matches_symbol(&start, "my_server::start/1"));
+        let old = in_language(
+            NodeKind::Function,
+            "start",
+            "old_my_server::start/0",
+            "src/old_my_server.erl",
+            Language::Erlang,
+        );
+        assert!(!matches_symbol(&old, "my_server::start"));
+    }
+
+    fn go_refresh(file: &str) -> Node {
+        in_language(
+            NodeKind::Method,
+            "refresh",
+            "Discovery::refresh",
+            file,
+            Language::Go,
+        )
+    }
+
+    #[test]
+    fn a_package_then_the_scope_inside_it() {
+        let refresh = go_refresh("discovery/refresh/refresh.go");
+        let uyuni = go_refresh("discovery/uyuni/uyuni.go");
+        assert!(matches_symbol(&refresh, "refresh.Discovery.refresh"));
+        assert!(matches_symbol(&uyuni, "uyuni.Discovery.refresh"));
+        // Every leading qualifier names the package: `discovery/refresh`.
+        assert!(matches_symbol(
+            &refresh,
+            "discovery.refresh.Discovery.refresh"
+        ));
+        // A Python `pkg.mod.Class.method` reads the same way.
+        let save = in_language(
+            NodeKind::Method,
+            "save",
+            "Model::save",
+            "app/models.py",
+            Language::Python,
+        );
+        assert!(matches_symbol(&save, "app.models.Model.save"));
+        assert!(!matches_symbol(&save, "other.models.Model.save"));
+    }
+
+    #[test]
+    fn the_package_and_the_type_both_stay_part_of_the_name() {
+        let refresh = go_refresh("discovery/refresh/refresh.go");
+        let uyuni = go_refresh("discovery/uyuni/uyuni.go");
+        // The same type in another package is not it.
+        assert!(!matches_symbol(&uyuni, "refresh.Discovery.refresh"));
+        assert!(!matches_symbol(&refresh, "uyuni.Discovery.refresh"));
+        assert!(!matches_symbol(&refresh, "nope.Discovery.refresh"));
+        // The scope must end with what the query writes, and a package
+        // cannot stand in for the type.
+        assert!(!matches_symbol(&refresh, "refresh.Other.refresh"));
+        assert!(!matches_symbol(&refresh, "Discovery.refresh.refresh"));
+    }
+
+    /// A store holding upstream's Go fixture as the extractor stores it.
+    fn go_package_store(dir: &std::path::Path) -> Store {
+        let mut store = Store::open(&dir.join("codegraph.db")).expect("open a store");
+        let file = |path: &str| {
+            let name = path.rsplit('/').next().unwrap();
+            let mut n = in_language(NodeKind::File, name, path, path, Language::Go);
+            n.id = format!("file:{path}");
+            n
+        };
+        let mut binding_default = in_language(
+            NodeKind::Function,
+            "Default",
+            "Default",
+            "binding/binding.go",
+            Language::Go,
+        );
+        binding_default.signature = Some("func Default(method string) Binding".to_string());
+        store
+            .upsert_nodes(&[
+                file("context.go"),
+                in_language(
+                    NodeKind::Method,
+                    "Next",
+                    "Context::Next",
+                    "context.go",
+                    Language::Go,
+                ),
+                file("binding/binding.go"),
+                in_language(
+                    NodeKind::Interface,
+                    "Binding",
+                    "Binding",
+                    "binding/binding.go",
+                    Language::Go,
+                ),
+                binding_default,
+                // Gives the full-text search `binding` + `default` hits that
+                // are not the function.
+                file("binding/default_validator.go"),
+                in_language(
+                    NodeKind::Struct,
+                    "defaultValidator",
+                    "defaultValidator",
+                    "binding/default_validator.go",
+                    Language::Go,
+                ),
+                in_language(
+                    NodeKind::Method,
+                    "ValidateStruct",
+                    "defaultValidator::ValidateStruct",
+                    "binding/default_validator.go",
+                    Language::Go,
+                ),
+                file("discovery/refresh/refresh.go"),
+                go_refresh("discovery/refresh/refresh.go"),
+                file("discovery/uyuni/uyuni.go"),
+                go_refresh("discovery/uyuni/uyuni.go"),
+            ])
+            .expect("insert the fixture");
+        store
+    }
+
+    fn located(nodes: &[Node]) -> Vec<String> {
+        let mut out: Vec<String> = nodes
+            .iter()
+            .map(|n| format!("{}@{}", n.qualified_name, n.file_path))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_package_qualified_name_finds_each_package_own_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = go_package_store(dir.path());
+        let find = |symbol: &str| located(&find_all_symbol_nodes(&store, symbol).unwrap());
+        assert_eq!(
+            find("refresh.Discovery.refresh"),
+            ["Discovery::refresh@discovery/refresh/refresh.go"]
+        );
+        assert_eq!(
+            find("uyuni.Discovery.refresh"),
+            ["Discovery::refresh@discovery/uyuni/uyuni.go"]
+        );
+        assert!(find("nope.Discovery.refresh").is_empty());
+    }
+
+    /// Only a lower-case dotted path reads as a Nix option, and only when
+    /// Nix nodes answer it: `Foo.bar` is a member of `Foo`.
+    #[test]
+    fn only_a_lower_case_dotted_path_reads_as_a_nix_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("codegraph.db")).unwrap();
+        store
+            .upsert_nodes(&[
+                in_language(
+                    NodeKind::Variable,
+                    "options.foo.bar",
+                    "options.foo.bar",
+                    "modules/foo.nix",
+                    Language::Nix,
+                ),
+                in_language(
+                    NodeKind::Method,
+                    "bar",
+                    "Foo::bar",
+                    "src/foo.ts",
+                    Language::TypeScript,
+                ),
+            ])
+            .unwrap();
+        let find = |symbol: &str| located(&find_all_symbol_nodes(&store, symbol).unwrap());
+        assert_eq!(find("Foo.bar"), ["Foo::bar@src/foo.ts"]);
+        assert_eq!(find("foo.bar"), ["options.foo.bar@modules/foo.nix"]);
+    }
+
+    /// The full-text search ranks and truncates: for `binding.Default` its
+    /// hits are the validator's file and not the function, and the
+    /// exact-name index is complete.
+    #[test]
+    fn a_definition_the_search_leaves_out_is_found_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = go_package_store(dir.path());
+        assert_eq!(
+            located(&find_all_symbol_nodes(&store, "binding.Default").unwrap()),
+            ["Default@binding/binding.go"]
+        );
+    }
 }

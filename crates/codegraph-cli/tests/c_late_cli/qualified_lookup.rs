@@ -1,0 +1,386 @@
+//! A qualified symbol name selects the definition it writes, on the CLI's
+//! `callers`, `callees` and `impact` and on the MCP tools, through one
+//! matcher (upstream `qualified-lookup-boundary.test.ts` and
+//! `symbol-lookup-go-packages.test.ts`):
+//!
+//! - the written scope ends the definition's qualified name on a scope
+//!   boundary, so `Format.Price` is not `LegacyFormat::Price`;
+//! - a Go name may lead with its package, `uyuni.Discovery.refresh`, and a
+//!   module's root package, which has no directory, is the one its files'
+//!   `package` clause declares (`gin.Context.Next`);
+//! - a definition the full-text search ranks below its cut is still found by
+//!   its name (`binding.Default`).
+//!
+//! The `package` clause is read only from a file inside the project that is
+//! unchanged since it was indexed; any other is judged by its path.
+//!
+//! Every `codegraph` here runs with a private `HOME`, registries of its own,
+//! no daemon and no watcher.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+static NEXT_FIXTURE: AtomicU32 = AtomicU32::new(0);
+
+/// Upstream's #2908 repro: `Format::Price` is declared on line 3,
+/// `LegacyFormat::Price` on line 8.
+const PRICING_CS: &str = "public static class Format
+{
+    public static string Price(decimal value) => value.ToString(\"0.00\");
+}
+
+public static class LegacyFormat
+{
+    public static string Price(decimal value) => value.ToString();
+}
+
+public class Invoice
+{
+    public string Total(decimal value) => Format.Price(value);
+
+    public string OldTotal(decimal value) => LegacyFormat.Price(value);
+}
+";
+
+/// The same shape in TypeScript: a class whose name ends with the other's.
+const LOGGER_TS: &str = "export class Logger {
+  static log(message: string): void {
+    console.info(message);
+  }
+}
+
+export class AuditLogger {
+  static log(message: string): void {
+    console.warn(message);
+  }
+}
+
+export function report(): void {
+  Logger.log(\"done\");
+}
+
+export function audit(): void {
+  AuditLogger.log(\"checked\");
+}
+";
+
+/// Upstream's Go fixture: a module whose root package is `gin`.
+const GO_FILES: &[(&str, &str)] = &[
+    ("go.mod", "module example.com/gin\n\ngo 1.22\n"),
+    (
+        "context.go",
+        "// Package gin is the root.\npackage gin\n\ntype Context struct{}\n\nfunc (c *Context) Next() {}\n",
+    ),
+    (
+        "binding/binding.go",
+        "package binding\n\ntype Binding interface {\n\tBind(req string) error\n}\n\nfunc Default(method string) Binding {\n\treturn nil\n}\n",
+    ),
+    (
+        "binding/default_validator.go",
+        "package binding\n\ntype defaultValidator struct{}\n\nfunc (v *defaultValidator) ValidateStruct(obj any) error {\n\treturn nil\n}\n",
+    ),
+    (
+        "discovery/refresh/refresh.go",
+        "package refresh\n\ntype Discovery struct {\n\trefreshf func() error\n}\n\nfunc (d *Discovery) refresh() error {\n\treturn d.refreshf()\n}\n",
+    ),
+    (
+        "discovery/uyuni/uyuni.go",
+        "package uyuni\n\ntype Discovery struct{}\n\nfunc (d *Discovery) refresh() error {\n\treturn nil\n}\n",
+    ),
+];
+
+/// An indexed project in a scratch directory of its own.
+struct Fixture {
+    base: PathBuf,
+    project: PathBuf,
+}
+
+impl Fixture {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "cg-qualified-lookup-{}-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = base.join("project");
+        let fixture = Self { base, project };
+        fs::create_dir_all(fixture.base.join("home")).unwrap();
+        for (relative, contents) in files {
+            let path = fixture.project.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+        }
+        let init = fixture.run(&["init", fixture.path()]);
+        assert!(init.status.success(), "init: {}", describe(&init));
+        fixture
+    }
+
+    fn go() -> Self {
+        Self::new(GO_FILES)
+    }
+
+    fn path(&self) -> &str {
+        self.project.to_str().expect("a UTF-8 temp path")
+    }
+
+    /// `codegraph <args>` with the private home, registries of its own, no
+    /// daemon and no watcher.
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_codegraph"))
+            .args(args)
+            .current_dir(&self.base)
+            .env("HOME", self.base.join("home"))
+            .env("USERPROFILE", self.base.join("home"))
+            .env("XDG_CONFIG_HOME", self.base.join("xdg"))
+            .env("HERMES_HOME", self.base.join("hermes"))
+            .env("CODEGRAPH_MCP_REGISTRY_DIR", self.base.join("mcp-registry"))
+            .env(
+                "CODEGRAPH_HTTP_REGISTRY_DIR",
+                self.base.join("http-registry"),
+            )
+            .env("CODEGRAPH_NO_DAEMON", "1")
+            .env("CODEGRAPH_NO_WATCH", "1")
+            .env("NO_COLOR", "1")
+            .env_remove("CODEGRAPH_DIR")
+            .env_remove("CODEGRAPH_DEBUG")
+            .env_remove("CODEGRAPH_MCP_TOOLS")
+            .env_remove("APP_CONFIG")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the codegraph binary")
+    }
+
+    /// `codegraph <verb> --json -p <project> -- <symbol>`, which must succeed.
+    #[track_caller]
+    fn json(&self, verb: &str, symbol: &str) -> Value {
+        let output = self.run(&[verb, "--json", "-p", self.path(), "--", symbol]);
+        assert!(
+            output.status.success(),
+            "{verb} {symbol}: {}",
+            describe(&output)
+        );
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{verb} {symbol}: {error}: {}", describe(&output)))
+    }
+
+    /// Whether `codegraph <verb> <symbol>` reports the symbol not found.
+    fn not_found(&self, verb: &str, symbol: &str) -> bool {
+        let output = self.run(&[verb, "--json", "-p", self.path(), "--", symbol]);
+        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("not found")
+    }
+
+    /// The MCP engine's answer to `tool` with `args`, in process.
+    fn mcp(&self, tool: &str, args: Value) -> String {
+        let engine = codegraph_mcp::CodeGraphEngine::open(&self.project).expect("open the engine");
+        let result = engine.execute(tool, &args);
+        result
+            .content
+            .iter()
+            .map(|content| content.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn write(&self, relative: &str, contents: &str) {
+        fs::write(self.project.join(relative), contents).unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn describe(output: &Output) -> String {
+    format!(
+        "status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// `qualifiedName@filePath:startLine` of every target, sorted.
+fn targets(answer: &Value) -> Vec<String> {
+    let mut out: Vec<String> = answer["targets"]
+        .as_array()
+        .expect("a targets array")
+        .iter()
+        .map(|target| {
+            format!(
+                "{}@{}:{}",
+                target["qualifiedName"].as_str().unwrap_or_default(),
+                target["filePath"].as_str().unwrap_or_default(),
+                target["startLine"]
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The names of the callers, sorted.
+fn caller_names(answer: &Value) -> Vec<String> {
+    let mut out: Vec<String> = answer["callers"]
+        .as_array()
+        .expect("a callers array")
+        .iter()
+        .map(|caller| caller["name"].as_str().unwrap_or_default().to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn callers_of_a_dotted_member_name_one_definition_and_its_callers() {
+    let fixture = Fixture::new(&[("Pricing.cs", PRICING_CS), ("logger.ts", LOGGER_TS)]);
+    for symbol in ["Format.Price", "Format::Price"] {
+        let answer = fixture.json("callers", symbol);
+        assert_eq!(targets(&answer), ["Format::Price@Pricing.cs:3"], "{answer}");
+        assert_eq!(caller_names(&answer), ["Total"], "{answer}");
+    }
+    let answer = fixture.json("callers", "Logger.log");
+    assert_eq!(targets(&answer), ["Logger::log@logger.ts:2"], "{answer}");
+    assert_eq!(caller_names(&answer), ["report"], "{answer}");
+    let answer = fixture.json("impact", "Format.Price");
+    assert_eq!(targets(&answer), ["Format::Price@Pricing.cs:3"], "{answer}");
+}
+
+#[test]
+fn codegraph_node_on_a_qualified_member_returns_that_member_alone() {
+    let fixture = Fixture::new(&[("Pricing.cs", PRICING_CS)]);
+    for symbol in ["Format.Price", "Format::Price"] {
+        let text = fixture.mcp("codegraph_node", json!({ "symbol": symbol }));
+        assert!(text.contains("Pricing.cs:3"), "{symbol}: {text}");
+        assert!(!text.contains("Pricing.cs:8"), "{symbol}: {text}");
+        assert!(!text.contains("OldTotal"), "{symbol}: {text}");
+    }
+}
+
+#[test]
+fn a_go_name_written_with_its_package_resolves_on_the_cli_and_the_mcp_tools() {
+    let fixture = Fixture::go();
+    assert_eq!(
+        targets(&fixture.json("callers", "refresh.Discovery.refresh")),
+        ["Discovery::refresh@discovery/refresh/refresh.go:7"]
+    );
+    assert_eq!(
+        targets(&fixture.json("callers", "uyuni.Discovery.refresh")),
+        ["Discovery::refresh@discovery/uyuni/uyuni.go:5"]
+    );
+    assert!(fixture.not_found("callers", "nope.Discovery.refresh"));
+    // The root package's name is only in the files' `package` clause.
+    assert_eq!(
+        targets(&fixture.json("impact", "gin.Context.Next")),
+        ["Context::Next@context.go:6"]
+    );
+    assert!(fixture.not_found("impact", "echo.Context.Next"));
+    // The search's top hits for `binding.Default` are not the function.
+    assert_eq!(
+        targets(&fixture.json("callees", "binding.Default")),
+        ["Default@binding/binding.go:7"]
+    );
+
+    let text = fixture.mcp(
+        "codegraph_node",
+        json!({ "symbol": "uyuni.Discovery.refresh" }),
+    );
+    assert!(text.contains("discovery/uyuni/uyuni.go"), "{text}");
+    assert!(!text.contains("discovery/refresh/refresh.go"), "{text}");
+    for (symbol, location) in [
+        ("gin.Context.Next", "context.go:6"),
+        ("binding.Default", "binding/binding.go:7"),
+    ] {
+        let text = fixture.mcp("codegraph_node", json!({ "symbol": symbol }));
+        assert!(text.contains(location), "{symbol}: {text}");
+        let text = fixture.mcp("codegraph_callers", json!({ "symbol": symbol }));
+        assert!(!text.contains("not found"), "{symbol}: {text}");
+    }
+}
+
+/// A Go file that changed on disk after it was indexed, or that can no longer
+/// be read, is judged by its path, which names no `gin`.
+#[test]
+fn the_cli_reads_a_package_clause_only_from_the_file_the_index_holds() {
+    let drifted = Fixture::go();
+    drifted.write(
+        "context.go",
+        &format!("// Edited since it was indexed.\n{}", GO_FILES[1].1),
+    );
+    assert!(drifted.not_found("callers", "gin.Context.Next"));
+
+    let unreadable = Fixture::go();
+    let path = unreadable.project.join("context.go");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(unreadable.not_found("callers", "gin.Context.Next"));
+}
+
+/// A Go file that leads out of the project through a link is never read,
+/// even when its size and mtime are the ones the index holds.
+#[cfg(unix)]
+#[test]
+fn the_cli_does_not_read_a_package_clause_behind_a_link_out_of_the_project() {
+    let fixture = Fixture::go();
+    let inside = fixture.project.join("context.go");
+    let outside = fixture.base.join("outside.go");
+    fs::copy(&inside, &outside).unwrap();
+    let modified = fs::metadata(&inside).unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&outside)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::remove_file(&inside).unwrap();
+    std::os::unix::fs::symlink(&outside, &inside).unwrap();
+    assert!(fixture.not_found("callers", "gin.Context.Next"));
+}
+
+/// [`the_cli_does_not_read_a_package_clause_behind_a_link_out_of_the_project`]
+/// through a directory junction, which Windows follows without a
+/// symbolic-link privilege.
+#[cfg(windows)]
+#[test]
+fn the_cli_does_not_read_a_package_clause_behind_a_junction_out_of_the_project() {
+    let fixture = Fixture::new(&[("go.mod", GO_FILES[0].1), ("lib/context.go", GO_FILES[1].1)]);
+    assert_eq!(
+        targets(&fixture.json("callers", "gin.Context.Next")),
+        ["Context::Next@lib/context.go:6"]
+    );
+    let lib = fixture.project.join("lib");
+    let outside = fixture.base.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let inside = lib.join("context.go");
+    fs::copy(&inside, outside.join("context.go")).unwrap();
+    let modified = fs::metadata(&inside).unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(outside.join("context.go"))
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::remove_dir_all(&lib).unwrap();
+    let mklink = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&lib)
+        .arg(&outside)
+        .output()
+        .expect("run mklink");
+    assert!(mklink.status.success(), "mklink /J: {}", describe(&mklink));
+    assert!(fixture.not_found("callers", "gin.Context.Next"));
+    // The junction goes first: removing the project through it would empty
+    // the outside directory before the fixture's own cleanup.
+    fs::remove_dir(&lib).unwrap();
+}

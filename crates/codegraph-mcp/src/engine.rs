@@ -14483,6 +14483,150 @@ mod tests {
         assert!(!glob_match("a.b.rs", "axb.rs"));
     }
 
+    /// A module's root package has no directory of its own: gin's
+    /// `context.go` declares `package gin` at the top of the repository.
+    const GIN_CONTEXT: &str = "// Package gin is the root.\npackage gin\n\ntype Context struct{}\n\nfunc (c *Context) Next() {}\n";
+
+    /// An engine whose index holds `Context::Next` in `file`, indexed from
+    /// [`GIN_CONTEXT`] as it is on disk now.
+    fn gin_engine(file: &str) -> TestEngine {
+        let mut engine = test_engine();
+        put_indexed_source(&engine, file, GIN_CONTEXT, Language::Go, 2);
+        put_nodes(
+            &mut engine,
+            &[node_lang(
+                "Next",
+                "Context::Next",
+                file,
+                6,
+                6,
+                NodeKind::Method,
+                Language::Go,
+            )],
+        );
+        engine
+    }
+
+    fn node_text(engine: &CodeGraphEngine, symbol: &str) -> String {
+        text_of(&engine.execute("codegraph_node", &serde_json::json!({ "symbol": symbol })))
+    }
+
+    #[test]
+    fn a_go_root_package_is_named_by_its_package_clause() {
+        let engine = gin_engine("context.go");
+        let text = node_text(&engine, "gin.Context.Next");
+        assert!(text.contains("context.go:6"), "got: {text}");
+        let callers = engine.execute(
+            "codegraph_callers",
+            &serde_json::json!({ "symbol": "gin.Context.Next" }),
+        );
+        assert_ne!(callers.is_error, Some(true), "got: {}", text_of(&callers));
+        // Another package name is not it.
+        let text = node_text(&engine, "echo.Context.Next");
+        assert!(text.contains("not found"), "got: {text}");
+    }
+
+    /// The clause is read only from a file the index still holds: one that
+    /// changed on disk since, or that can no longer be read, is judged by its
+    /// path, which names no `gin`.
+    #[test]
+    fn a_package_clause_is_read_only_from_the_file_the_index_holds() {
+        let drifted = gin_engine("context.go");
+        write_src(
+            &drifted,
+            "context.go",
+            &format!("// Edited since it was indexed.\n{GIN_CONTEXT}"),
+        );
+        let text = node_text(&drifted, "gin.Context.Next");
+        assert!(text.contains("not found"), "a drifted file: {text}");
+
+        let unreadable = gin_engine("context.go");
+        let path = unreadable.project_root.join("context.go");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let text = node_text(&unreadable, "gin.Context.Next");
+        assert!(text.contains("not found"), "an unreadable file: {text}");
+    }
+
+    /// Removes a directory outside a test engine's root when dropped.
+    struct OutsideDir(PathBuf);
+
+    impl Drop for OutsideDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A Go file that leads out of the project through a link is never read,
+    /// even when its size, mtime and bytes are the ones the index holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_clause_behind_a_link_out_of_the_project_is_not_read() {
+        let engine = gin_engine("context.go");
+        let outside = OutsideDir(PathBuf::from(format!(
+            "{}-outside",
+            engine.project_root.display()
+        )));
+        std::fs::create_dir_all(&outside.0).unwrap();
+        let target = outside.0.join("context.go");
+        std::fs::write(&target, GIN_CONTEXT).unwrap();
+        let link = engine.project_root.join("context.go");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // The record matches what the link leads to.
+        let metadata = std::fs::metadata(&link).unwrap();
+        let mut file = file_rec("context.go", Language::Go, 2);
+        file.content_hash = codegraph_core::node_id::hash_content(GIN_CONTEXT);
+        file.size = metadata.len() as i64;
+        file.modified_at = codegraph_core::freshness::modified_millis(&metadata).unwrap();
+        put_file(&engine, &file);
+        let text = node_text(&engine, "gin.Context.Next");
+        assert!(text.contains("not found"), "got: {text}");
+    }
+
+    /// [`a_package_clause_behind_a_link_out_of_the_project_is_not_read`]
+    /// through a directory junction, which Windows follows without a
+    /// symbolic-link privilege.
+    #[cfg(windows)]
+    #[test]
+    fn a_package_clause_behind_a_junction_out_of_the_project_is_not_read() {
+        let inside = gin_engine("lib/context.go");
+        let text = node_text(&inside, "gin.Context.Next");
+        assert!(
+            text.contains("lib/context.go:6"),
+            "a real directory: {text}"
+        );
+
+        let engine = gin_engine("lib/context.go");
+        let outside = OutsideDir(PathBuf::from(format!(
+            "{}-outside",
+            engine.project_root.display()
+        )));
+        std::fs::create_dir_all(&outside.0).unwrap();
+        let target = outside.0.join("context.go");
+        std::fs::write(&target, GIN_CONTEXT).unwrap();
+        let lib = engine.project_root.join("lib");
+        std::fs::remove_dir_all(&lib).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&lib)
+            .arg(&outside.0)
+            .output()
+            .expect("run mklink");
+        assert!(status.status.success(), "mklink /J: {status:?}");
+        let metadata = std::fs::metadata(lib.join("context.go")).unwrap();
+        let mut file = file_rec("lib/context.go", Language::Go, 2);
+        file.content_hash = codegraph_core::node_id::hash_content(GIN_CONTEXT);
+        file.size = metadata.len() as i64;
+        file.modified_at = codegraph_core::freshness::modified_millis(&metadata).unwrap();
+        put_file(&engine, &file);
+        let text = node_text(&engine, "gin.Context.Next");
+        assert!(text.contains("not found"), "got: {text}");
+        // The junction goes first: removing the directory through it would
+        // empty the outside one.
+        std::fs::remove_dir(&lib).unwrap();
+    }
+
     #[test]
     fn ext_search_kind_filter_excludes_other_kinds() {
         let mut engine = test_engine();

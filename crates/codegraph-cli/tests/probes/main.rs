@@ -45226,6 +45226,80 @@ mod nix_modules {
         );
     }
 
+    /// `7f325134`'s first fixture: the declaration `options.launchd.user.agents`
+    /// and a write site that extends the option path.
+    fn launchd_option_project() -> super::support::Indexed {
+        Project::new()
+            .file(
+                "modules/launchd.nix",
+                "{ config, lib, ... }:\n{\n  options.launchd.user.agents = lib.mkOption {\n    type = lib.types.attrsOf (lib.types.submodule {});\n    default = {};\n    description = \"launchd agents\";\n  };\n}\n",
+            )
+            .file(
+                "modules/yabai.nix",
+                "{ config, lib, ... }:\n{\n  config = lib.mkIf config.services.yabai.enable {\n    launchd.user.agents.yabai = {\n      command = \"yabai\";\n      keepAlive = true;\n    };\n  };\n}\n",
+            )
+            .index()
+    }
+
+    /// The `- name (kind) - path…` rows of a callers, callees or impact text.
+    fn listed_paths(text: &str) -> Vec<String> {
+        text.lines()
+            .filter(|line| line.starts_with("- "))
+            .filter_map(|line| line.rsplit_once(" - ").map(|(_, at)| at.to_string()))
+            .collect()
+    }
+
+    /// A Nix option path names the option's declaration and write sites in
+    /// the MCP `codegraph_callers` and `codegraph_impact` (upstream
+    /// `findAllSymbols`' Nix branch), and nothing but Nix nodes; the CLI's
+    /// `callers` names the declaration among its targets.
+    #[test]
+    fn x14_an_option_path_names_its_nix_nodes_in_callers_and_impact() {
+        let project = launchd_option_project();
+        let engine = codegraph_mcp::CodeGraphEngine::open(project.root()).expect("open the engine");
+        for tool in ["codegraph_callers", "codegraph_impact"] {
+            let result = engine.execute(
+                tool,
+                &serde_json::json!({ "symbol": "launchd.user.agents" }),
+            );
+            let text = result
+                .content
+                .iter()
+                .map(|content| content.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_ne!(result.is_error, Some(true), "{tool}: {text}");
+            assert!(!text.contains("not found"), "{tool}: {text}");
+            assert!(text.contains("modules/yabai.nix"), "{tool}: {text}");
+            let paths = listed_paths(&text);
+            assert!(!paths.is_empty(), "{tool}: {text}");
+            assert!(
+                paths.iter().all(|at| at.contains(".nix")),
+                "{tool} lists only Nix nodes: {text}"
+            );
+        }
+        let output =
+            super::support::codegraph(project.root(), ["callers", "launchd.user.agents", "--json"]);
+        let answer: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("callers --json");
+        let targets: Vec<String> = answer["targets"]
+            .as_array()
+            .expect("a targets array")
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}@{}",
+                    t["name"].as_str().unwrap_or_default(),
+                    t["filePath"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        assert!(
+            targets.contains(&"options.launchd.user.agents@modules/launchd.nix".to_string()),
+            "{answer}"
+        );
+    }
+
     /// Upstream `nix-option-synthesizer.test.ts:77-117`: nested spellings
     /// compose, and the longest declared prefix wins.
     #[test]
