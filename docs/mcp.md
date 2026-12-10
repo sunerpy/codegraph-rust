@@ -452,7 +452,7 @@ lists the links of a query that names one callable, or only non-callable
 endpoints such as RTK thunks. Two same-name ends are each named by their owner
 (`Owner.member` for a method). An edge with both ends on the Flow is left out,
 and so is a line that reads like a Flow hop or a line already listed. At most
-six lines are listed. Links into test, spec, icon and translation files
+six lines are listed. Links into test, example, icon and translation files
 through an end the query did not name go last; before them, links whose ends
 the query names more precisely come first: a symbol a token picks out (at most
 three definitions) before a candidate of an ambiguous name. Links of one rank
@@ -529,8 +529,17 @@ not seed its namesake.
 the subgraph (named by the query, an entry point, one edge from one, or
 around them), weighted by kind: a function or class outweighs a field, and a
 variable or constant nothing uses counts as a name collision. Generated files,
-declaration-only shims and test, spec, icon and translation files are damped,
-and test files leave the ranking unless the query is about tests. A floor
+declaration-only shims and test, example, icon and translation files are
+damped, and the test, example, icon and translation files leave the ranking
+unless the query is about tests. Tests and examples are the engine's wide
+reading of a path, the one the gather caps them by: any ecosystem's test file
+names and folders (`FooTest.cpp`, `foo_unittest.cc`, `e2e/`, `__mocks__/`, a
+Gradle `foo-test/` module, a Kotlin `jvmTest/` source set) and the
+`examples/`, `samples/`, `fixtures/`, `benchmarks/`, `demos/` and
+`integration/` folders above a path's first `src/`; explore's ranking also
+treats a singular `__test__/` folder as a test folder. Icon and translation
+files have `icon`, `icons` or `i18n` as a whole word in their path, so
+`lexicon.ts` is none. A floor
 relative to the best file's score drops the weak files, and backfills to three
 when it leaves fewer. Graph relevance is a random walk with restart from the
 entry points over the subgraph's call, reference, type and import edges; a
@@ -594,6 +603,31 @@ traversal frontier itself is uncapped, so the display cap never hides a hop.
 Neither not-found form carries a warning glyph any more: the note states what was
 searched instead of implying the symbol is untested, which for anything reached
 through a helper it usually was not.
+
+Both the direct callers and the note's further callers are told apart one by
+one, not by file. A caller is a test when its path is a test or example by the
+engine's wide reading (above; a `__test__/` folder, which only explore's
+ranking adds, does not count), when its qualified name has a test
+scope (`tests`, `spec`, `testing`), or, in Rust, when it sits in a module
+declared under `#[cfg(test)]`, or `#[cfg(all(…))]` with `test` among its
+conditions. Such a module is either inline (`#[cfg(test)] mod tests { … }`) or
+a module file, such as a `src/store/tests.rs` or `src/store/tests/mod.rs`, that
+its parent (`src/store.rs`, `src/store/mod.rs` or a crate root in `src/store/`)
+declares at its top level under that `cfg`; a file such a module declares
+plainly is a test too, at most four parents up. `not(test)` is no test, a
+`#[path]` declaration or one inside an inline block is not followed, and only a
+file name Rust can declare is a module, so `odd(name.rs` is none and
+`mod r#type;` loads `type.rs`. The Rust reading reads a file of at most 256 KiB
+that lies inside the project and matches the index, each file once per call,
+and parses it only when a test `cfg` in it could change the answer: a caller on
+a line up to the file's first such attribute is in no test module, and a parent
+that spells the module's name only before it declares it under none. The
+files the direct callers need parsed, and those of each further hop, are parsed
+side by side on up to four threads. A file edited since the last sync, one a
+link takes outside the project, or a larger one is judged by its path and
+qualified name alone. A file holding both
+production code and a `#[cfg(test)]` module can be listed among the callers
+and among the tests.
 
 **`codegraph_node`** accepts a symbol name, qualified name, exact node ID (for
 example, `node.id` from CLI `codegraph search --json`), or a file path. `file`

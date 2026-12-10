@@ -28,6 +28,7 @@ use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::segment_match::get_segment_matches;
 use codegraph_graph::segments::extract_segment_search_words;
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
+use codegraph_graph::testcode::TestCode;
 use codegraph_store::Store;
 use serde_json::Value;
 
@@ -263,6 +264,26 @@ impl CodeGraphEngine {
             .borrow_mut()
             .insert(file_path.to_string(), probe.clone());
         probe
+    }
+
+    /// `file_path`'s source when a reading may judge by it: inside the
+    /// project and proven the same as the index holds
+    /// ([`Self::project_source`]). Anything else is `None`, and the file is
+    /// judged by its path.
+    fn fresh_source(&self, file_path: &str) -> Option<Arc<str>> {
+        let probe = self.project_source(file_path);
+        if probe.freshness == SourceFreshness::ProvenFresh {
+            probe.content
+        } else {
+            None
+        }
+    }
+
+    /// Which symbols are test code, over [`Self::fresh_source`]: while the
+    /// reading is kept, each file is read at most once, and parsed at most
+    /// once and only when the parse could change an answer.
+    fn test_code_reading(&self) -> TestCode<impl FnMut(&str) -> Option<Arc<str>> + '_, Arc<str>> {
+        TestCode::new(|file_path: &str| self.fresh_source(file_path))
     }
 
     /// Where `file_path` leads from the project root, memoized for the
@@ -1925,7 +1946,7 @@ impl CodeGraphEngine {
     ///
     /// At most [`MAX_SYNTH_LINKS`] lines, so the order decides what is left
     /// out. Links into a low-value file ([`is_low_value_file`]: tests,
-    /// specs, icons, translations) through an end the query did not name go
+    /// examples, icons, translations) through an end the query did not name go
     /// last: they are the files explore's hard filter drops. Before that,
     /// links go by how pointedly the query named their ends: a symbol a
     /// token picks out (at most three definitions) or a named non-callable
@@ -3383,9 +3404,18 @@ impl CodeGraphEngine {
         if roots.is_empty() {
             return Ok(None);
         }
+        // Callers are told apart one by one, not by file (upstream #3265): a
+        // Rust file holds its `#[cfg(test)] mod tests` next to the production
+        // code it tests. The files the roots' callers need parsed are parsed
+        // side by side first.
+        let mut callers_of = Vec::with_capacity(roots.len());
+        for root in &roots {
+            callers_of.push(traverser.get_callers(&root.id, CALL_DEPTH)?);
+        }
+        let mut tests = self.test_code_reading();
+        tests.prepare(callers_of.iter().flatten().map(|caller| &caller.node));
         let mut entries: Vec<String> = Vec::new();
-        for root in roots {
-            let callers = traverser.get_callers(&root.id, CALL_DEPTH)?;
+        for (root, callers) in roots.into_iter().zip(callers_of) {
             let mut seen = HashSet::new();
             let mut uniq: Vec<&Node> = Vec::new();
             for c in &callers {
@@ -3396,16 +3426,18 @@ impl CodeGraphEngine {
             if uniq.is_empty() {
                 continue;
             }
-            let mut caller_files: Vec<String> = Vec::new();
-            let mut fseen = HashSet::new();
+            let mut test_files: Vec<&String> = Vec::new();
+            let mut non_test: Vec<&String> = Vec::new();
+            let (mut test_seen, mut non_test_seen) = (HashSet::new(), HashSet::new());
             for n in &uniq {
-                if fseen.insert(n.file_path.clone()) {
-                    caller_files.push(n.file_path.clone());
+                if tests.is_test_code(n) {
+                    if test_seen.insert(&n.file_path) {
+                        test_files.push(&n.file_path);
+                    }
+                } else if non_test_seen.insert(&n.file_path) {
+                    non_test.push(&n.file_path);
                 }
             }
-            let test_files: Vec<&String> =
-                caller_files.iter().filter(|f| is_test_file(f)).collect();
-            let non_test: Vec<&String> = caller_files.iter().filter(|f| !is_test_file(f)).collect();
 
             let shown = non_test
                 .iter()
@@ -3437,7 +3469,7 @@ impl CodeGraphEngine {
                 };
                 format!("; tests: {t}{tmore}")
             } else {
-                self.indirect_test_note(&uniq)
+                self.indirect_test_note(&uniq, &mut tests)
             };
             entries.push(format!(
                 "- `{}` ({}:{}) — {} caller{}{where_clause}{tests}",
@@ -3462,8 +3494,13 @@ impl CodeGraphEngine {
 
     /// Search beyond direct callers before making a test-coverage claim. The
     /// lookup budget bounds high-fan-in symbols; the display cap never prunes the
-    /// traversal frontier.
-    fn indirect_test_note(&self, direct_callers: &[&Node]) -> String {
+    /// traversal frontier. `tests` tells a test caller, as the blast radius
+    /// does; each hop's callers are prepared together.
+    fn indirect_test_note<R: FnMut(&str) -> Option<Arc<str>>>(
+        &self,
+        direct_callers: &[&Node],
+        tests: &mut TestCode<R, Arc<str>>,
+    ) -> String {
         const MAX_CALLER_HOPS: usize = 3;
         const CALLER_LOOKUP_BUDGET: usize = 64;
         const TEST_FILE_DISPLAY_CAP: usize = 2;
@@ -3484,9 +3521,9 @@ impl CodeGraphEngine {
             if frontier.is_empty() || budget == 0 {
                 break;
             }
-            let mut next = Vec::new();
-            let mut found = Vec::new();
-            let mut found_set = HashSet::new();
+            // The hop's callers first, so the files they need parsed are
+            // parsed side by side.
+            let mut hop = Vec::new();
             for node in &frontier {
                 if budget == 0 {
                     break;
@@ -3496,12 +3533,24 @@ impl CodeGraphEngine {
                     search_was_complete = false;
                     continue;
                 };
+                hop.push(callers);
+            }
+            tests.prepare(
+                hop.iter()
+                    .flatten()
+                    .map(|caller| &caller.node)
+                    .filter(|caller| !visited.contains(&caller.id)),
+            );
+            let mut next = Vec::new();
+            let mut found = Vec::new();
+            let mut found_set = HashSet::new();
+            for callers in hop {
                 for caller in callers {
                     let caller = caller.node;
                     if !visited.insert(caller.id.clone()) {
                         continue;
                     }
-                    if is_test_file(&caller.file_path) {
+                    if tests.is_test_code(&caller) {
                         if found_set.insert(caller.file_path.clone()) {
                             found.push(caller.file_path);
                         }
@@ -6915,33 +6964,26 @@ fn explore_file_header(
     )
 }
 
-/// Test/spec/icon/i18n detector for explore's ranking (the hard filter and
-/// the rank penalty, on every budget tier) and the order of its
-/// dynamic-dispatch links: upstream `isLowValue` as
-/// `b635dd46` wrote it (`tools.ts:4782-4797`), on the lowercased path.
+/// Test/example/icon/i18n detector for explore's ranking (the hard filter
+/// and the rank penalty, on every budget tier) and the order of its
+/// dynamic-dispatch links: upstream `isLowValue` since #2557. Tests are the
+/// engine's own wide reading ([`codegraph_graph::query::scoring::is_test_file`],
+/// the one explore's gather already damps them by): every ecosystem's test
+/// names and folders, and the examples, samples, fixtures and benchmarks of
+/// a project's layout. A singular `__test__/` directory, and `icon`, `icons`
+/// and `i18n` as whole words, are low value too, on the lowercased path.
 /// JavaScript's `\b` is an ASCII word boundary, so `lexicon.ts` is no icon
-/// file. Not [`is_test_file`], which the blast radius and the indirect-test
-/// note keep: that one also reads `e2e/` and `_unittest.` as tests. Upstream
-/// later moved explore onto its engine-wide test predicate (#2557); that is
-/// not ported yet.
+/// file.
 pub(crate) fn is_low_value_file(path: &str) -> bool {
-    LOW_VALUE_FILE.is_match(&path.to_lowercase())
+    codegraph_graph::query::scoring::is_test_file(path)
+        || LOW_VALUE_FILE.is_match(&path.to_lowercase())
 }
 
-/// [`is_low_value_file`]'s patterns, in upstream's order.
+/// [`is_low_value_file`]'s patterns beside the test predicate, in upstream's
+/// order.
 static LOW_VALUE_FILE: LazyLock<regex::RegexSet> = LazyLock::new(|| {
     regex::RegexSet::new([
-        r"(?:^|/)(tests?|__tests?__|specs?)/",
-        r"_test\.go$",
-        r"(?:^|/)test_[^/]+\.py$",
-        r"_test\.py$",
-        r"_spec\.rb$",
-        r"_test\.rb$",
-        r"\.(test|spec)\.[jt]sx?$",
-        r"(test|spec|tests)\.(java|kt|scala)$",
-        r"(tests?|spec)\.cs$",
-        r"tests?\.swift$",
-        r"_test\.dart$",
+        r"(?:^|/)__test__/",
         r"(?-u:\b)icons?(?-u:\b)",
         r"(?-u:\b)i18n(?-u:\b)",
     ])
@@ -10963,17 +11005,48 @@ mod tests {
         assert!(!is_low_value_file("src/lib.rs"));
     }
 
-    /// Explore's low-value files are upstream `b635dd46`'s `isLowValue`
-    /// (OD-B23): each pattern on the lowercased path, `icon` and `i18n` as
-    /// whole ASCII words.
+    /// Explore's low-value files are upstream #2557's `isLowValue`: the
+    /// engine's wide test predicate (`scoring::is_test_file`: tests, and the
+    /// examples, samples, fixtures and benchmarks of a project's layout), a
+    /// singular `__test__/` directory, and `icon`/`icons`/`i18n` as whole ASCII
+    /// words, on the lowercased path.
     #[test]
-    fn ext_is_low_value_file_is_b635dd46s_is_low_value() {
+    fn ext_is_low_value_file_is_the_engine_test_predicate_with_icons_and_i18n() {
         for (path, low) in [
+            // The conventions upstream's #2557 names: C++ and Google test
+            // files, test-support folders, examples, and the singular
+            // `__test__/` the old list matched.
+            ("FooTest.cpp", true),
+            ("foo_unittest.cc", true),
+            ("pkg/testing/x.go", true),
+            ("__mocks__/x.ts", true),
+            ("examples/a/src/x.ts", true),
+            ("__test__/x.ts", true),
+            ("lib/__Test__/x.ts", true),
+            ("e2e/checkout.ts", true),
+            ("a_test.c", true),
+            ("core/data-test/src/x.kt", true),
+            ("src/jvmTest/kotlin/X.kt", true),
+            ("samples/x.ts", true),
+            ("fixtures/x.ts", true),
+            ("benchmarks/x.ts", true),
+            // Upstream's false positives of the old list are gone.
+            ("Latest.java", false),
+            ("contest.cs", false),
+            ("lexicon.ts", false),
+            // A sample by name below `src/` is production code by layout.
+            ("src/main/kotlin/com/google/samples/apps/x.kt", false),
+            // Upstream's `isTestPath` reads `unittests/` as a test tree; the
+            // Rust predicate does not yet, so this one stays.
+            ("unittests/x.cc", false),
+            // Neither predicate reads a repo-root `testing/` or `__tests__/`
+            // as a test directory; one under another segment is.
+            ("testing/x.go", false),
+            ("__tests__/a.ts", false),
+            ("src/__tests__/a.ts", true),
             // A test directory, at the root or under another segment.
             ("test/a.ts", true),
             ("src/tests/a.ts", true),
-            ("__tests__/a.ts", true),
-            ("__test__/a.ts", true),
             ("specs/a.ts", true),
             ("spec/a.rb", true),
             ("contest/a.ts", false),
@@ -10987,34 +11060,33 @@ mod tests {
             ("foo_test.py", true),
             ("foo_testing.py", false),
             ("user_spec.rb", true),
-            ("user_specs.rb", false),
+            ("user_specs.rb", true),
             ("user_test.rb", true),
-            ("user_tests.rb", false),
+            ("user_tests.rb", true),
             ("baz_test.dart", true),
-            ("baz_tests.dart", false),
-            // JavaScript and TypeScript.
+            ("baz_tests.dart", true),
+            // JavaScript and TypeScript, any extension.
             ("src/a.test.ts", true),
             ("src/a.spec.jsx", true),
-            ("src/a.test.mjs", false),
-            ("foo.test.go", false),
-            // JVM, .NET and Swift class names.
+            ("src/a.test.mjs", true),
+            ("foo.test.go", true),
+            // JVM, .NET and Swift class names, capital-led.
             ("FooTest.java", true),
             ("BarSpec.scala", true),
             ("BazTests.kt", true),
-            // Upstream's own false positive, kept as it was (#2557 is next).
-            ("Latest.java", true),
-            ("FooTester.java", false),
+            ("FooTester.java", true),
             ("FooTests.cs", true),
             ("FooSpec.cs", true),
-            ("FooSpecs.cs", false),
+            ("FooSpecs.cs", true),
             ("BarTests.swift", true),
-            ("BarSpec.swift", false),
+            ("BarSpec.swift", true),
+            ("FOOTEST.JAVA", false),
+            ("Specs/A.ts", true),
             // Icons and translations, as whole ASCII words.
             ("icons/x.svg", true),
             ("assets/icon.svg", true),
             ("src/icon-button.ts", true),
             ("éicon.svg", true),
-            ("lexicon.ts", false),
             ("silicon.ts", false),
             ("iconic.ts", false),
             ("i18n/en.json", true),
@@ -11022,15 +11094,7 @@ mod tests {
             ("éi18n.json", true),
             ("i18next.ts", false),
             ("xi18n.ts", false),
-            // Lowercased first.
-            ("Specs/A.ts", true),
-            ("FOOTEST.JAVA", true),
             ("SRC/ICONS/X.SVG", true),
-            // The engine's test predicate reads these as tests; upstream's
-            // explore here did not.
-            ("e2e/checkout.ts", false),
-            ("foo_unittest.cc", false),
-            ("a_test.c", false),
             ("src/lib.rs", false),
         ] {
             assert_eq!(is_low_value_file(path), low, "{path}");
@@ -11053,11 +11117,9 @@ mod tests {
             is_test_file("apps/web/e2e/login.ts"),
             "a nested e2e/ tree is a test tree"
         );
-        // Explore's low-value files are upstream `b635dd46`'s own patterns
-        // (OD-B23), which have no `e2e/`: an e2e tree is a test tree for the
-        // blast radius and the indirect-test note, not a file explore's hard
-        // filter drops.
-        assert!(!is_low_value_file("e2e/checkout.ts"));
+        // Explore's low-value files read the engine's test predicate
+        // (upstream #2557), so its hard filter drops an e2e tree too.
+        assert!(is_low_value_file("e2e/checkout.ts"));
         // Negative: `e2e` must be a whole path SEGMENT, never a substring.
         assert!(
             !is_test_file("src/route2e2e.ts"),
@@ -13080,7 +13142,8 @@ mod tests {
             .execute_batch("DROP TABLE edges")
             .unwrap();
 
-        let note = engine.indirect_test_note(&[&direct_caller]);
+        let mut tests = engine.test_code_reading();
+        let note = engine.indirect_test_note(&[&direct_caller], &mut tests);
         assert_eq!(
             note, "; no test calls this directly",
             "a failed caller lookup makes the indirect search incomplete"

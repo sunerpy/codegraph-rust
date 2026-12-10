@@ -374,6 +374,40 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-09 — `5da4a41d` (#2557), `98d722a4` (#3265) and `d5f883cb` (#3343) PORTED: explore counts the tests and examples the engine knows, Rust `#[cfg(test)]` callers included
+
+The 2026-10-22 audit recorded `5da4a41d` (row 14) as `PARTIAL`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md); the v1.6.4
+audit recorded `98d722a4` (row 269) as `PORT` and `d5f883cb` (row 270) as
+`PARTIAL`, in [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md). This
+change ports all three; the audit rows stay as recorded. It is on the branch
+and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `5da4a41d` explore's low-value check | **PORT** | `isLowValue` in `handleExplore` (`src/mcp/tools.ts`): `isTestFile`, `(?:^\|/)__test__/`, `\bicons?\b` and `\bi18n\b` on the lowercased path; `__tests__/explore-low-value-tests.test.ts` | `is_low_value_file` (`crates/codegraph-mcp/src/engine.rs`): `codegraph_graph::query::scoring::is_test_file`, then the three patterns; explore's hard filter, rank penalty (`explore_rank.rs`) and dynamic-dispatch link order read it | explore's file choice and order ([`mcp.md`](../mcp.md)); no graph or schema change; `codegraph_explore.json` unchanged | `ext_is_low_value_file_is_the_engine_test_predicate_with_icons_and_i18n` and `ext_is_test_file_recognizes_an_e2e_directory` (`engine.rs`) |
+| `5da4a41d` routing manifest filter | **PORT** | `isLowValueFile` (`src/db/queries.ts`): the generated set, `isTestFile`, `__test__/` (case-insensitive) and `isGeneratedFile` | `is_low_value_file` (`crates/codegraph-ui/src/api/routes.rs`), the viewer's `/api/routes` | which routes `/api/routes` lists ([`ui.md`](../ui.md)) | `test_suites_and_generated_handlers_are_low_value` (`routes.rs`) |
+| `5da4a41d` dominant-file and `getTopRouteFile` filters | **N/A** | the same `isLowValueFile` | the port has no dominant-file detector in the store, and nothing in explore reads a top route file (KNOWN_DIFFS, explore) | — | — |
+| `98d722a4` test callers in the blast radius | **PORT** | `isTestCode`, `inCfgTestModule`, `inCfgTestFile` (`src/graph/test-code.ts`); `testCodeReading` and the blast radius's per-caller split (`src/mcp/tools.ts`); the `implementations` command's `test` mark (`src/bin/codegraph.ts`); `__tests__/explore-blast-radius.test.ts`, `__tests__/rust-cfg-test-file.test.ts` | `codegraph_graph::testcode` (`TestCode`, `is_test_code`, `in_cfg_test_module`, `in_cfg_test_file`; `crates/codegraph-graph/src/testcode.rs`), over tree-sitter-rust's `mod_item` and the `attribute_item`s before it; `build_blast_radius` and `indirect_test_note` judge each caller with it, through `fresh_source` (`engine.rs`). The port has no `implementations` command yet; its `[test]` mark comes with that command's port (row 151, `08b187aa`, of the v1.6.4 audit), on the same module | the `tests:` and `tested via callers` text of explore's blast radius ([`mcp.md`](../mcp.md)); no graph or schema change | `explore_blast_radius_counts_a_cfg_test_module_file_as_a_test`, `explore_blast_radius_counts_an_inline_cfg_test_caller_as_a_test`, `explore_blast_radius_keeps_production_and_cfg_not_test_callers_out_of_the_tests`, `explore_indirect_test_note_counts_a_cfg_test_caller_two_hops_up`, `explore_blast_radius_counts_an_example_caller_as_a_test`, `explore_blast_radius_reads_a_root_tests_folder_and_a_two_extension_test_name_as_production` and the guards `explore_blast_radius_judges_a_drifted_caller_file_by_its_path` and, on Unix, `explore_blast_radius_does_not_read_a_parent_module_outside_the_project` (`golden_mcp.rs`); `testcode::tests` (codegraph-graph) |
+| `d5f883cb` module file names | **PORT** | the identifier check and `(?:r#)?` in `inCfgTestFile` and `rustModDeclaration`; `__tests__/rust-test-file-names.test.ts` | `is_identifier` before any parent is read, and `r#` stripped from a declared name (`testcode.rs`) | as above | `a_file_named_like_no_identifier_is_no_module`, `reads_a_raw_identifier_declaration` (`testcode::tests`); `explore_blast_radius_reads_past_a_rust_file_named_like_no_identifier` (`golden_mcp.rs`) |
+
+Differences remain, listed under explore in
+[`KNOWN_DIFFS.md`](KNOWN_DIFFS.md). The port hands the Rust reading a file
+only when it is inside the project, matches the index and is at most 256 KiB.
+colby too reads no file a link takes outside the project, but it reads the
+current disk at any size, so a file edited since the last sync, or a larger
+one, is judged by the port by its path and qualified name alone where colby
+may read a `#[cfg(test)]` in it. The port's narrow test predicate has no
+rule for unit-test folders (`unittests/`, `<name>_unittest/`,
+`<name>-unittests/` and the like), which colby's `isTestPath` has, so a
+harness there with no test-like name stays in explore's answer; a repo-root
+`testing/` or `__tests__/` folder, or a `.test.` name with two extensions
+(`foo.test.d.ts`), is no test to either predicate. The port reads a module and
+its `cfg` from the syntax tree, so it also finds a module written on its
+attribute's line, reads a `cfg` with spaces inside, skips a `#[path]`
+declaration and does not read a module inside a function body; a module whose
+braces do not close is no test module to either.
+
 ### 2026-12-10 — `0b238452` and the MCP half of `c4ecf345` (#3403) PORTED: explore's `maxFiles` states the real default, and an OpenCode client reads the tool names the way OpenCode lists them
 
 The v1.6.4 audit recorded `0b238452` (row 57) and `c4ecf345` (row 311) as

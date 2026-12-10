@@ -748,7 +748,9 @@ caller's current source with the extractor's grammars, the conditions a call
 site runs under (`branch_guards`) and, for the viewer's Steps and Screens, the
 call as written, its arguments, what fires it, the loops around it, and a
 definition's returns, decorators and member types (`call_sites`); nothing of
-that is stored in the index.
+that is stored in the index. Whether a symbol is test code (`testcode`) is
+read the same way: by its path, its qualified name and, in Rust, the
+`#[cfg(test)]` modules of the source its caller hands over.
 
 The CLI and MCP share the same query engine for `search`, `explore`, and `node`,
 so source selection, staleness handling, and relationship rendering do not drift
