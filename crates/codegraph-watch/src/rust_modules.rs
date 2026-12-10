@@ -578,6 +578,110 @@ impl Rows {
         }
     }
 
+    /// The names a path finds in the modules named `name` that the globs
+    /// of the module at `block` of the file `path` bring in, which a module
+    /// of that name declared there shadows, or no longer does
+    /// ([`Self::named_through`]).
+    fn shadowed_names(
+        &mut self,
+        path: &str,
+        block: &str,
+        name: &str,
+        project_root: &Path,
+        out: &mut BTreeSet<String>,
+    ) {
+        let mut globs = Vec::new();
+        for row in self.of(path) {
+            for (_, at, segs, local) in row.use_entries() {
+                if at == block && local.is_none() {
+                    globs.push(
+                        segs.iter()
+                            .map(|seg| (*seg).to_string())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for segs in globs {
+            self.named_through(path, block, &segs, name, project_root, 0, &mut seen, out);
+        }
+    }
+
+    /// The names a path finds in the module `name` that a glob over `segs`
+    /// written in `path` (at `block`) may bring in: in each module the glob
+    /// may name, the module of that name it declares (inline or as a file)
+    /// and what it and the files below it hold, and in turn the modules of
+    /// that name its own globs and its `use`s of that name bring in.
+    #[allow(clippy::too_many_arguments)]
+    fn named_through(
+        &mut self,
+        path: &str,
+        block: &str,
+        segs: &[String],
+        name: &str,
+        project_root: &Path,
+        depth: usize,
+        seen: &mut BTreeSet<(String, String)>,
+        out: &mut BTreeSet<String>,
+    ) {
+        if depth > MAX_GLOB_DEPTH {
+            return;
+        }
+        for target in self.glob_targets(path, block, segs, project_root) {
+            if !seen.insert((target.file.clone(), target.block.clone())) {
+                continue;
+            }
+            let at = join(&target.tree_dir(), name);
+            for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
+                if self.files.binary_search(&file).is_ok() {
+                    self.passed_on(&file, project_root, 0, &mut BTreeSet::new(), out);
+                }
+            }
+            let inline = Target {
+                file: target.file.clone(),
+                block: if target.block.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{}/{name}", target.block)
+                },
+            };
+            self.tree_names(&inline, project_root, out);
+            let mut next = Vec::new();
+            for row in self.of(&target.file) {
+                for (_, at, segs, local) in row.use_entries() {
+                    if at == target.block && local.is_none_or(|local| local == name) {
+                        next.push((
+                            segs.iter()
+                                .map(|seg| (*seg).to_string())
+                                .collect::<Vec<_>>(),
+                            local.is_none(),
+                        ));
+                    }
+                }
+            }
+            for (segs, glob) in next {
+                if glob {
+                    self.named_through(
+                        &target.file,
+                        &target.block,
+                        &segs,
+                        name,
+                        project_root,
+                        depth + 1,
+                        seen,
+                        out,
+                    );
+                    continue;
+                }
+                for bound in self.glob_targets(&target.file, &target.block, &segs, project_root) {
+                    self.passed_on(&bound.file, project_root, 0, &mut BTreeSet::new(), out);
+                    self.tree_names(&bound, project_root, out);
+                }
+            }
+        }
+    }
+
     /// The modules a `use` path `segs` written in `path` (in its inline
     /// module `block`, or at its top level) may name, so a glob over it may
     /// bring names in from: for a path of `self`s and `super`s alone, the
@@ -806,6 +910,35 @@ fn seeds(
         .filter_map(|block| block.split('/').next())
         .map(str::to_string)
         .collect();
+    // A module that came or went in a module with a glob shadows, or no
+    // longer shadows, the module of its name the glob brings in, which a
+    // path whose head finds it through the glob walks: what a path finds
+    // there. (A `#[path]` that came or went re-resolves every Rust file
+    // before this runs.)
+    let declared_moved: BTreeSet<(String, String)> = blocks_moved
+        .iter()
+        .map(|block| match block.rsplit_once('/') {
+            Some((outer, name)) => (outer.to_string(), name.to_string()),
+            None => (String::new(), (*block).clone()),
+        })
+        .chain(
+            old.pub_mods
+                .symmetric_difference(&new.pub_mods)
+                .filter_map(|entry| entry.split_once('|'))
+                .map(|(block, name)| (block.to_string(), name.to_string())),
+        )
+        .chain(old.mods.symmetric_difference(&new.mods).flat_map(|name| {
+            [old, new]
+                .into_iter()
+                .flat_map(|row| row.use_entries())
+                .filter(|(_, _, _, local)| local.is_none())
+                .map(|(_, block, _, _)| (block.to_string(), name.clone()))
+                .collect::<Vec<_>>()
+        }))
+        .collect();
+    for (block, name) in &declared_moved {
+        rows.shadowed_names(path, block, name, project_root, names);
+    }
     for name in shadowed {
         for file in [
             format!("{}.rs", join(&dir, &name)),
@@ -866,14 +999,15 @@ fn has_glob(row: &ModuleRow) -> bool {
 
 /// Whether what one changed file's rows move takes the other rows to tell:
 /// a module-level `use`, a `#[path]`, an inline module or a module declared
-/// `pub` that came or went, or braces that stopped or started closing in a
-/// file with a glob.
+/// `pub` that came or went, or, in a file with a glob, braces that stopped
+/// or started closing or a `mod` line that came or went.
 fn walks_other_rows(old: &ModuleRow, new: &ModuleRow) -> bool {
     old.uses != new.uses
         || old.path_mods != new.path_mods
         || old.blocks != new.blocks
         || old.pub_mods != new.pub_mods
-        || (old.balanced != new.balanced && (has_glob(old) || has_glob(new)))
+        || ((old.balanced != new.balanced || old.mods != new.mods)
+            && (has_glob(old) || has_glob(new)))
 }
 
 /// The names one changed file's rows move by themselves: for an inline
@@ -1016,6 +1150,19 @@ pub(crate) fn rust_module_refresh(
     // whole.
     if let Some(rows) = rows.as_mut() {
         for file in came_or_went {
+            // It shadows, or no longer shadows, the module of its name that
+            // its parent module's globs bring in.
+            if let Some(name) = module_name(file) {
+                for parent in rows.parent(&Target::file(file.clone())) {
+                    rows.shadowed_names(
+                        &parent.file,
+                        &parent.block,
+                        name,
+                        project_root,
+                        &mut names,
+                    );
+                }
+            }
             for below in rows.below(&module_dir(file)) {
                 if below != *file {
                     rows.passed_on(&below, project_root, 0, &mut BTreeSet::new(), &mut names);
