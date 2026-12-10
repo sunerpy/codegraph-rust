@@ -6811,7 +6811,7 @@ fn bounded_search_query(query: &str) -> std::borrow::Cow<'_, str> {
             words.push(word);
         }
     }
-    fn code_first<'a>(list: Vec<&'a str>) -> Vec<&'a str> {
+    fn code_first(list: Vec<&str>) -> Vec<&str> {
         let (code, plain): (Vec<&str>, Vec<&str>) =
             list.into_iter().partition(|word| is_code_shaped_word(word));
         code.into_iter().chain(plain).collect()
