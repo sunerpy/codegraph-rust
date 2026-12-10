@@ -3334,6 +3334,177 @@ pub fn rust_use_below_a_module_converges_as_it_globs_a_grandparent_whose_undecla
         .no_edge_after("file:src/c/mid/sub/w.rs", "imports", "function x")
 }
 
+// A module `q` comes or goes in `c` (an inline module, a `pub mod` line, a
+// file a glob from inside sees), and another module reaches `c`'s `q` by a
+// glob of `c` (directly or through a module that globs `c` and passes it on)
+// or by a `use` of it, beside its glob of `crate::e`, which brings in `e`'s
+// inline `q` and its `x`. With `c`'s `q`, two modules `q` stand, or the
+// `use` binds `c`'s, so `q::x()` there, which reached `e`'s `q`, links
+// nothing; without it, `q::x()` links `e`'s `x`.
+
+const RUST_C_WITHOUT_Q: &str = "pub fn cfn() {}\n";
+const RUST_C_WITH_INLINE_Q: &str = "pub fn cfn() {}\npub mod q {\n    pub fn y() {}\n}\n";
+const RUST_Q_FILE: &str = "pub fn y() {}\n";
+const RUST_N_USES_C_Q_BESIDE_A_GLOB_OF_E: &str =
+    "use crate::c::q;\nuse crate::e::*;\n\npub fn go() {\n    q::x();\n}\n";
+
+/// `src/n.rs` (`n`) beside `src/c.rs` (`c`) and `src/e.rs`.
+fn rust_namesake_beside_a_module_of_c(c: &'static str, n: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod c;\npub mod e;\npub mod n;\n")
+        .file("src/c.rs", c)
+        .file("src/e.rs", RUST_NAMESAKE_Q_HOLDS_X)
+        .file("src/n.rs", n)
+}
+
+/// `src/n.rs` globs `crate::c` and `crate::e`.
+fn rust_two_globs_where_one_may_bring_a_namesake(c: &'static str) -> Case {
+    rust_namesake_beside_a_module_of_c(
+        c,
+        "use crate::c::*;\nuse crate::e::*;\n\npub fn go() {\n    q::x();\n}\n",
+    )
+}
+
+/// `src/c.rs` gains `pub mod q { … }`: `q::x()` in `src/n.rs` stops linking
+/// `e`'s `x`.
+pub fn rust_path_through_two_globs_converges_as_an_inline_module_comes_to_one_of_them() -> Case {
+    rust_two_globs_where_one_may_bring_a_namesake(RUST_C_WITHOUT_Q)
+        .write("src/c.rs", RUST_C_WITH_INLINE_Q)
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// And loses it.
+pub fn rust_path_through_two_globs_converges_as_an_inline_module_leaves_one_of_them() -> Case {
+    rust_two_globs_where_one_may_bring_a_namesake(RUST_C_WITH_INLINE_Q)
+        .write("src/c.rs", RUST_C_WITHOUT_Q)
+        .no_edge_before("function go", "calls", "function x")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// `src/c.rs` gains `pub mod q;` beside its file `src/c/q.rs`, which a glob
+/// from outside `c` sees only so declared.
+pub fn rust_path_through_two_globs_converges_as_a_pub_mod_line_comes_to_one_of_them() -> Case {
+    rust_two_globs_where_one_may_bring_a_namesake(RUST_C_WITHOUT_Q)
+        .file("src/c/q.rs", RUST_Q_FILE)
+        .write("src/c.rs", "pub fn cfn() {}\npub mod q;\n")
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// `src/c/sub.rs` globs `crate::e` and, by `use super::*;`, `c`;
+/// `src/c/sub/w.rs` calls `q::x()` under its `use super::*;`.
+fn rust_glob_of_the_parent_beside_a_namesake(c: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", RUST_UNDECLARED_BESIDE_NAMESAKE_LIB)
+        .file("src/c.rs", c)
+        .file("src/c/sub.rs", RUST_UNDECLARED_SUB_WITH_PARENT_GLOB)
+        .file("src/c/sub/w.rs", RUST_CALLS_Q_X_UNDER_A_PARENT_GLOB)
+        .file("src/e.rs", RUST_NAMESAKE_Q_HOLDS_X)
+}
+
+/// The file `src/c/q.rs` comes, which `src/c.rs` declares no `mod` line
+/// for: the glob of `c` brings it in beside `e`'s `q`.
+pub fn rust_path_below_a_glob_of_the_parent_converges_as_an_undeclared_file_comes_beside_a_namesake()
+-> Case {
+    rust_glob_of_the_parent_beside_a_namesake("pub mod sub;\n")
+        .write("src/c/q.rs", RUST_Q_FILE)
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// And goes.
+pub fn rust_path_below_a_glob_of_the_parent_converges_as_an_undeclared_file_goes_beside_a_namesake()
+-> Case {
+    rust_glob_of_the_parent_beside_a_namesake("pub mod sub;\n")
+        .file("src/c/q.rs", RUST_Q_FILE)
+        .remove("src/c/q.rs")
+        .no_edge_before("function go", "calls", "function x")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// `src/c.rs` gains a private inline `mod q { … }`, which the glob of `c`
+/// from inside it sees.
+pub fn rust_path_below_a_glob_of_the_parent_converges_as_a_private_inline_module_comes_beside_a_namesake()
+-> Case {
+    rust_glob_of_the_parent_beside_a_namesake("pub mod sub;\n")
+        .write("src/c.rs", "pub mod sub;\nmod q {\n    pub fn y() {}\n}\n")
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// `src/c/sub2.rs` passes on all of `c` by `pub use super::*;`, and
+/// `src/c/sub.rs` globs `crate::c::sub2` beside `crate::e`: the file
+/// `src/c/q.rs` that comes reaches `sub` through `sub2`.
+pub fn rust_path_through_a_glob_of_a_glob_converges_as_an_undeclared_file_comes_beside_a_namesake()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", RUST_UNDECLARED_BESIDE_NAMESAKE_LIB)
+        .file("src/c.rs", "pub mod sub;\npub mod sub2;\n")
+        .file("src/c/sub2.rs", "pub use super::*;\n")
+        .file(
+            "src/c/sub.rs",
+            "pub mod w;\nuse crate::e::*;\nuse crate::c::sub2::*;\n",
+        )
+        .file("src/c/sub/w.rs", RUST_CALLS_Q_X_UNDER_A_PARENT_GLOB)
+        .file("src/e.rs", RUST_NAMESAKE_Q_HOLDS_X)
+        .write("src/c/q.rs", RUST_Q_FILE)
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// Two levels below the globs: `src/c/sub/w/g.rs` calls `q::x()` under its
+/// `use super::*;`, as `w` globs `sub`; the file `src/c/q.rs` goes.
+pub fn rust_path_two_below_a_glob_of_the_parent_converges_as_an_undeclared_file_goes_beside_a_namesake()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", RUST_UNDECLARED_BESIDE_NAMESAKE_LIB)
+        .file("src/c.rs", "pub mod sub;\n")
+        .file("src/c/q.rs", RUST_Q_FILE)
+        .file("src/c/sub.rs", RUST_UNDECLARED_SUB_WITH_PARENT_GLOB)
+        .file("src/c/sub/w.rs", "pub mod g;\nuse super::*;\n")
+        .file("src/c/sub/w/g.rs", RUST_CALLS_Q_X_UNDER_A_PARENT_GLOB)
+        .file("src/e.rs", RUST_NAMESAKE_Q_HOLDS_X)
+        .remove("src/c/q.rs")
+        .no_edge_before("function go", "calls", "function x")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}
+
+/// `src/n.rs` binds `q` by `use crate::c::q;` beside its glob of
+/// `crate::e`; `src/c.rs` gains `pub mod q { … }`, which the `use` now
+/// binds ahead of the glob's `q`.
+pub fn rust_path_beside_a_use_of_a_module_converges_as_the_module_comes_beside_a_globbed_namesake()
+-> Case {
+    rust_namesake_beside_a_module_of_c(RUST_C_WITHOUT_Q, RUST_N_USES_C_Q_BESIDE_A_GLOB_OF_E)
+        .write("src/c.rs", RUST_C_WITH_INLINE_Q)
+        .edge_before("function go", "calls", "function x @src/e.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// `src/c/sub.rs` binds `q` by `use super::q;` beside its glob of
+/// `crate::e`; the file `src/c/q.rs` goes, so the `use` binds nothing and
+/// the glob's `q` counts.
+pub fn rust_path_beside_a_use_of_the_parents_module_converges_as_its_file_goes_beside_a_globbed_namesake()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", RUST_UNDECLARED_BESIDE_NAMESAKE_LIB)
+        .file("src/c.rs", "pub mod sub;\n")
+        .file("src/c/q.rs", RUST_Q_FILE)
+        .file(
+            "src/c/sub.rs",
+            "use super::q;\nuse crate::e::*;\n\npub fn go() {\n    q::x();\n}\n",
+        )
+        .file("src/e.rs", RUST_NAMESAKE_Q_HOLDS_X)
+        .remove("src/c/q.rs")
+        .no_edge_before("function go", "calls", "function x")
+        .edge_after("function go", "calls", "function x @src/e.rs")
+}
+
 // A glob the walk can't follow comes or goes in a module with a glob whose
 // path starts from the module's own names (`pub use b::*;` in the inline
 // `b::b`): looking up that path's head there meets the new glob, so the
