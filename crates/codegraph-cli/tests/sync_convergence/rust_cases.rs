@@ -3213,3 +3213,39 @@ pub fn rust_use_through_a_module_converges_as_it_gains_an_outside_glob_beside_a_
         )
         .no_edge_before("function go", "calls", "function x")
 }
+
+// A step past a path's head that names nothing of the project in its
+// module, which the module may hold only from outside the project once it
+// gains a glob of an outside crate or a standard library `use` of the
+// name: `use crate::m::q::x;` in `src/d.rs`, with no `q` in `src/m.rs`
+// and a namesake `pub fn x()` at the root. The state the walk follows is
+// pinned: no edge to the root's `x`.
+
+const RUST_LIB_DECLARES_M_AND_D: &str = "pub mod m;\npub mod d;\npub fn x() {}\n";
+const RUST_D_USES_THROUGH_M_Q: &str = "pub fn go() {\n    use crate::m::q::x;\n    x();\n}\n";
+
+fn rust_use_past_a_step_the_module_lacks(m: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_DEP_MANIFEST_2018)
+        .file("src/lib.rs", RUST_LIB_DECLARES_M_AND_D)
+        .file("src/d.rs", RUST_D_USES_THROUGH_M_Q)
+        .file("src/m.rs", m)
+}
+
+/// `src/m.rs` gains `pub(crate) use futures::*;`, which may bring `q` in.
+pub fn rust_use_past_a_step_converges_as_its_module_gains_an_outside_glob() -> Case {
+    rust_use_past_a_step_the_module_lacks("pub fn other() {}\n")
+        .write(
+            "src/m.rs",
+            "pub fn other() {}\npub(crate) use futures::*;\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+}
+
+/// `src/m.rs` gains `use std::q;`, which binds the step's name from the
+/// standard library.
+pub fn rust_use_past_a_step_converges_as_its_module_binds_it_from_std() -> Case {
+    rust_use_past_a_step_the_module_lacks("pub fn other() {}\n")
+        .write("src/m.rs", "use std::q;\npub fn other() {}\n")
+        .no_edge_before("function go", "calls", "function x")
+}
