@@ -9,7 +9,7 @@ use codegraph_core::types::{Language, Node, NodeKind};
 use codegraph_store::Store;
 use codegraph_store::queries::{FieldFilters, SearchResult};
 
-pub use parser::{ParsedQuery, bounded_edit_distance, parse_query};
+pub use parser::{ParsedQuery, bounded_edit_distance, filter_word_spans, parse_query};
 
 /// #1319 infix-seeding bounds: how many callable candidates the store returns
 /// per token, and how many survive the segment-boundary filter into the result
