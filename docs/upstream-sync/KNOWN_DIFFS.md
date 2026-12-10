@@ -225,10 +225,11 @@ confined to `codegraph_explore` and `codegraph_status`.
     `createSourceFile`, not as `createSourceFile` and a word `:`. Search and
     `codegraph_search` keep every term, as colby's `searchNodes` does, and pay
     for them now that `(`, `)`, `'`, `"` and `:` separate words (#3069). The
-    full-text index also holds each node's `{kind}:{hex}` id, so a
-    one-character prefix matches ids too: on typescript-large `"f"*` matches
-    the ids of 114,134 of its 358,640 nodes (every `function:` id) and `"1"*`
-    20,274. Measured on typescript-large at 7964e22f, fast-release builds of
+    full-text index also holds each node's id (`{kind}:{hex}`, or
+    `file:{path}` for a file), so a one-character prefix matches ids too: on
+    typescript-large `"f"*` matches the ids of 114,134 of its 358,640 nodes
+    (every `function:` and `file:` id, and every id whose hex starts with `f`)
+    and `"1"*` 20,274. Measured on typescript-large at 7964e22f, fast-release builds of
     55b18e4f (before the port) and fdaf3e82's code (the search path is
     unchanged since), 5 interleaved runs each, p50 [min-max], a shared 32-core
     Linux host, 2026-12-10 (load 3-6): searches holding contractions took
