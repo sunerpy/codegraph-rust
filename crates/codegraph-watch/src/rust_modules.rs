@@ -18,11 +18,14 @@
 //! a manifest edit):
 //!
 //! - a module-level `use` that came or went: the name it binds and the item
-//!   its path ends in; for one that binds a module (`pub use crate::a as
-//!   m;`), whose paths end in the module's items, what the modules it may
-//!   name pass on: the modules named like the path's last segment or like a
-//!   name a `use` renames to it, a file's own or an inline module of any
-//!   file (whose file's items all count);
+//!   its path ends in, and what a path finds in the module of that name the
+//!   module's globs bring in, which the `use` shadows or no longer does
+//!   (`use std::q;` beside `pub use crate::c::*;`); for one that binds a
+//!   module (`pub use crate::a as m;`), whose paths end in the module's
+//!   items, what the modules it may name pass on: the modules named like
+//!   the path's last segment or like a name a `use` renames to it, a
+//!   file's own or an inline module of any file (whose file's items all
+//!   count);
 //! - a glob that came or went, `pub` or not, at any level: what it brings in
 //!   (the items and the names the `use`s and globs of the modules it may
 //!   name give it, all of a module it is written inside, the part that
@@ -1157,6 +1160,10 @@ fn seeds(
             if let Some(last) = segs.last() {
                 names.insert(last.clone());
             }
+            // It shadows, or no longer shadows, the module of its name the
+            // module's globs bring in (`use std::q;` beside `pub use
+            // crate::c::*;`): what a path finds in that one.
+            rows.shadowed_names(path, block, local, project_root, names);
             // A `use` that binds a module (`pub use crate::a as m;`): a
             // path written through it ends in what the module passes on.
             for target in rows.glob_targets(path, block, &segs, project_root) {

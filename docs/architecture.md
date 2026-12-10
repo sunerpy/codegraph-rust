@@ -1318,7 +1318,9 @@ structure (upstream #3014): each Rust file's `rust_module:<path>` row records it
 their module) and `#[path]` attributes, its inline modules, its module-level items (and which have a restricted `pub`)
 and whether its braces close and its `use`s read, and a sync compares a changed
 file's row before and after the change and touches the names whose reach moved — the name
-and item of a module-level `use` that came or went; for a glob, and for a `use` that binds a
+and item of a module-level `use` that came or went, and what a path finds in the module of
+its name the module's globs bring in, which the `use` shadows or no longer does (`use std::q;`
+beside `pub use crate::c::*;`); for a glob, and for a `use` that binds a
 module (`pub use crate::a as m;`, whose paths end in the module's items), the items (and what
 they pass on, through their own globs) of the modules named like the path's last segment,
 or like a name a `use` renames to it, a file's own or one declared inline in any file (all of
