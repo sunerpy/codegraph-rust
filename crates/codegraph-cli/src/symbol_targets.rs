@@ -7,10 +7,11 @@
 //! tools share (`codegraph_graph::symbol_lookup`): the qualified-name matcher
 //! over the full-text search's hits and then over the exact-name index of the
 //! last part, so `Format.Price` names `Format::Price` and not
-//! `LegacyFormat::Price`, and a Go name may lead with its package. When that
-//! names nothing, the exact matches of the search are tried as for a bare
-//! name, which keeps a Godot resource path and a GDScript `Class.member`
-//! resolving.
+//! `LegacyFormat::Price`, and a Go name may lead with its package. A GDScript
+//! `Class.member` whose `Class` is a `class_name` goes before that matcher and
+//! names the member in that class's file alone, written `Class.member`. When
+//! the matcher names nothing, the exact matches of the search are tried as for
+//! a bare name, which keeps a Godot resource path resolving.
 //!
 //! A Go `package` clause is read only from a file that stays inside the
 //! project through its links and keeps the size and mtime it was indexed with
@@ -51,6 +52,18 @@ pub(crate) fn lookup_symbol_targets(
         if !nix.is_empty() {
             return Ok(SymbolTargets {
                 nodes: nix,
+                searched_nothing: false,
+            });
+        }
+        // A GDScript `Class.member` whose `Class` is a `class_name` names the
+        // member in that class's file. The shared matcher would also read a
+        // folder named for the class as a path qualifier and take a helper
+        // script's member of the same name beside it.
+        if let Some(nodes) = crate::gdscript_class_member_targets(store, symbol)?
+            && store.nodes_by_name(symbol)?.is_empty()
+        {
+            return Ok(SymbolTargets {
+                nodes,
                 searched_nothing: false,
             });
         }

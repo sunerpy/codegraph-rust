@@ -9952,24 +9952,31 @@ fn symbol_matches(store: &Store, project: &Path, symbol: &str) -> Result<Vec<Nod
     )?;
     let nodes: Vec<Node> = results.into_iter().map(|r| r.node).collect();
     // GDScript `ClassName.member` qualified-name fallback: when the normal
-    // search found no node whose exact `name` equals the queried `symbol` and
-    // `symbol` is shaped `<Recv>.<member>`, try to resolve the dotted form to
-    // the same `Function` node the short name resolves to. GDScript
-    // `class_name X` globals are NOT pushed on the extractor's node stack, so
-    // a class method stores `name == qualified_name == <member>` and no dotted
-    // node exists — this mirrors the committed T2 resolver
-    // (`godot::resolve_class_member`). Returns the resolved nodes directly so
-    // callers/impact/query all resolve the dotted form to the exact target.
+    // search found no node whose exact `name` equals the queried `symbol`,
+    // resolve the dotted form through the class's file.
     if nodes.iter().all(|n| n.name != symbol)
-        && let Some(mut resolved) = resolve_gdscript_class_member(store, symbol)?
-        && !resolved.is_empty()
+        && let Some(resolved) = gdscript_class_member_targets(store, symbol)?
     {
-        for node in &mut resolved {
-            node.qualified_name = symbol.to_string();
-        }
         return Ok(resolved);
     }
     Ok(nodes)
+}
+
+/// The `Function` nodes a GDScript `<Recv>.<member>` names, each written as
+/// `symbol`, or `None` when `<Recv>` is no GDScript `class_name` with such a
+/// member ([`resolve_gdscript_class_member`]). GDScript `class_name X` globals
+/// are NOT pushed on the extractor's node stack, so a class method stores
+/// `name == qualified_name == <member>` and no dotted node exists — this
+/// mirrors the committed T2 resolver (`godot::resolve_class_member`), so
+/// callers/impact/query all resolve the dotted form to the exact target.
+fn gdscript_class_member_targets(store: &Store, symbol: &str) -> Result<Option<Vec<Node>>> {
+    let Some(mut resolved) = resolve_gdscript_class_member(store, symbol)? else {
+        return Ok(None);
+    };
+    for node in &mut resolved {
+        node.qualified_name = symbol.to_string();
+    }
+    Ok(Some(resolved))
 }
 
 /// Resolve a GDScript `<Recv>.<member>` symbol to the `Function` node(s) named
