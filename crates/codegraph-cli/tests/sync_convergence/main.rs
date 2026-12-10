@@ -2858,6 +2858,8 @@ matrix! {
     rust_use_converges_as_a_glob_comes_beside_a_cfg_attr_path_module,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_use_converges_as_a_use_is_cut_short_beside_a_glob_of_a_cfg_attr_path_module,
+    #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
+    rust_block_use_converges_as_a_module_file_goes_beside_a_glob_of_a_cfg_attr_path_module,
     go_router_gains_a_route_line,
     go_router_loses_a_route_line,
     go_route_path_loses_its_leading_slash,

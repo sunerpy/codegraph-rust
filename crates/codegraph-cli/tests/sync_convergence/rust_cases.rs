@@ -2393,6 +2393,28 @@ pub fn rust_use_converges_as_a_glob_comes_beside_a_cfg_attr_path_module() -> Cas
         .no_edge_before("function go", "calls", "function spawn")
 }
 
+/// `use super::super::a::take;` in a block of an inline `mod a` of
+/// `src/log_win.rs`, walking to the root's `a`: the file `src/a.rs`, which
+/// holds no `take`, until it goes; then the step falls to the root's `use
+/// self::log::a::*;`, which walks through the `cfg_attr`-path `log`.
+pub fn rust_block_use_converges_as_a_module_file_goes_beside_a_glob_of_a_cfg_attr_path_module()
+-> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "#[cfg_attr(windows, path = \"log_win.rs\")]\npub(crate) mod log;\nuse self::log::a::*;\n",
+        )
+        .file(
+            "src/log_win.rs",
+            "mod a {\n    pub(crate) fn take() {}\n\n    pub fn go() {\n        use super::super::a::take;\n        \
+             take();\n    }\n}\n",
+        )
+        .file("src/a.rs", "pub fn other() {}\n")
+        .remove("src/a.rs")
+        .no_edge_before("function go", "calls", "function take")
+}
+
 /// `use log::take;` at the root of a 2015 crate; `log` globs the root's
 /// `cfg_attr`-path `sync`, and a second `use` of `log` is cut short, so
 /// its contents can't be told. A `take` elsewhere matches the name.
