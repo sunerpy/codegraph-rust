@@ -998,6 +998,22 @@ fuzzy search instead of silently substituting the highest-ranked result.
 `--strict` retains its separate contract: after an exact match, an empty result
 also exits non-zero.
 
+An exact match is decided as the MCP tools decide it
+([Tool Usage Notes](mcp.md#tool-usage-notes)). A qualified name must end a
+definition's qualified name on a scope boundary, so `callers Format.Price`
+selects `Format::Price` and never `LegacyFormat::Price`; a Go name may lead
+with its package (`uyuni.Discovery.refresh`, or `gin.Context.Next` for a
+module's root package); a definition the search ranks below its top 50 hits is
+still found by its name; and a lower-case dotted name that Nix nodes answer
+(`launchd.user.agents`) names the option's declaration and write sites. When
+the matcher names nothing, a qualified name is tried as before: a GDScript
+`Class.member` and a Godot resource path (`scenes/main.tscn`) still resolve. A
+bare name selects the search's top hits named exactly so, or whose name ends
+with `.<name>` or `::<name>`. The CLI reads a Go file's `package` clause only
+from a file inside the project, through its links, whose size and modification
+time are the ones it was indexed with; after editing or checking out a Go file,
+run `codegraph sync` before naming a symbol by its root package.
+
 | Case                           | Default                              | `--strict` |
 | ------------------------------ | ------------------------------------ | ---------- |
 | No exact match (symbol absent) | Fails                                | Fails      |
@@ -1027,8 +1043,9 @@ user never named. Stdout stays machine-readable and unchanged.
 When two files define the same symbol, `callers` / `callees` / `impact` render
 one section or blast radius per distinct `(filePath, qualifiedName)` definition;
 same-definition overloads stay together. The backward-compatible top-level JSON
-arrays remain an explicitly labelled union. `--file <FILE>` keeps only the
-definition declared in that file:
+arrays remain an explicitly labelled union. A qualified name narrows first
+(`callers Format.Price` selects `Format::Price` alone). `--file <FILE>` keeps
+only the definition declared in that file:
 
 ```bash
 codegraph callers target --file src/alpha.ts      # only alpha.ts's callers

@@ -342,7 +342,7 @@ These are Tier-2 text-formatting differences (identical input schemas; equal
 output structure), not Tier-3 allowlist rules: they do not change a value the
 oracle compares on the SQLite golden surfaces.
 
-## Nix option paths in symbol lookups (deferred, OD-B47)
+## Nix option paths in symbol lookups
 
 colby's `findAllSymbols` (`src/graph/named-symbol-flow.ts` at `e8ddc4e2`, added
 with the Nix support of `7f325134`, #1190) reads a dotted lower-case token such
@@ -354,29 +354,57 @@ distinct Nix nodes among them, and falls through to its ordinary lookup when
 there is none. colby's callers, callees and impact tools and explore's exact
 targets for a dotted token use it (`tools.ts` at `e8ddc4e2`).
 
-The port reads the convention only for `codegraph_explore`'s named symbols
-(`find_all_symbol_nodes` in `crates/codegraph-graph/src/symbol_lookup.rs`, over
-`Store::nodes_by_name_prefix`). `codegraph_callers`, `codegraph_callees`,
-`codegraph_impact` and explore's exact targets look a token up through the MCP
-engine's `find_all_symbols` (`crates/codegraph-mcp/src/engine.rs`), and the
-CLI's `callers`, `callees` and `impact` commands through `symbol_matches` and
-`exact_or_top_matches` (`crates/codegraph-cli/src/main.rs`). Neither takes
-colby's Nix branch: a write site whose path extends the token (`<token>.<name>`)
-is never among the matches, the matches are not kept to Nix nodes, and the
-`options.<token>` declaration is found only where the qualified-name match
-accepts it (the CLI's `.<token>` suffix match can, the engine's `matches_symbol`
-cannot).
-
-On `7f325134`'s first fixture (`options.launchd.user.agents` declared in
-`modules/launchd.nix`, written as `launchd.user.agents.yabai` in
-`modules/yabai.nix`), the v0.56.0 binary answers MCP `codegraph_callers` and
-`codegraph_impact` for `launchd.user.agents` with "not found"; the CLI's
-`callers` and `impact` find the declaration through the suffix match and list
-the write site only as its caller; `codegraph explore` finds all three symbols.
+The port reads the convention in the same places, through one function
+(`nix_option_nodes` in `crates/codegraph-graph/src/symbol_lookup.rs`, over
+`Store::nodes_by_name_prefix`): explore's named symbols and Flow, and
+`codegraph_callers`, `codegraph_callees`, `codegraph_impact` and explore's exact
+targets (the MCP engine's `find_all_symbols`). The CLI's `callers`, `callees`
+and `impact` take it too (`crates/codegraph-cli/src/symbol_targets.rs`), where
+colby's CLI lookup (`lookupSymbolNodes`) has no Nix branch, so the CLI names
+the same nodes as the MCP tools. `codegraph_node` reads the token as a
+qualified name, as colby's does. On `7f325134`'s first fixture
+(`options.launchd.user.agents` declared in `modules/launchd.nix`, written as
+`launchd.user.agents.yabai` in `modules/yabai.nix`), MCP `codegraph_callers`
+and `codegraph_impact` for `launchd.user.agents`, which answered "not found" up
+to v0.57.1, name the declaration and the write site, and so do the CLI's
+targets (`x14_an_option_path_names_its_nix_nodes_in_callers_and_impact`,
+`crates/codegraph-cli/tests/probes/main.rs`).
 
 The mini golden holds no Nix file, so the Task 22 tools stay byte-identical on
-it. OD-B47 leaves the lookup to the next round (`UPSTREAM.md`, "Left for the
-next round").
+it.
+
+## Qualified symbol lookups
+
+colby's matcher (`matchesSymbol`, `qualifiedSymbolMatches` and
+`goPackageReader` in `src/graph/symbol-lookup.ts` and `src/graph/go-package.ts`
+at `461a5d87`) is ported in `crates/codegraph-graph/src/symbol_lookup.rs`, and
+the MCP tools, explore and the CLI read a written name through it. The
+differences:
+
+- **A Go `package` clause is read only from a file the index still holds.**
+  colby reads the head of the file on disk now, refusing only a path that
+  leads outside the project. The port reads it only from a file inside the
+  project through its links and proven the same as the index holds: the MCP
+  engine through the source probe its views use (the same size and
+  millisecond mtime, or the same content hash), the CLI when the size and
+  mtime are the indexed ones. A Go file edited since the last sync, rewritten
+  by a checkout (for the CLI), unreadable or linked out of the project
+  declares no package, so `gin.Context.Next` for a root package resolves only
+  after `codegraph sync`, and a package qualifier is judged by the path.
+- **An Erlang `module:function` reads its colon as a scope** on an Erlang
+  definition (`my_server:start/0`, `my_server:start`), and the last part of a
+  name written with an arity splits at a single colon (KEEP-RUST: the MCP
+  engine's own matcher read it so before the port). colby's matcher reads a
+  single colon as part of the name. An Objective-C selector keeps its colons.
+- **The search's exact rules are still tried after the matcher on the CLI.**
+  When the matcher names nothing for a qualified name, `callers`, `callees`
+  and `impact` keep the search's hits named exactly so, whose qualified name
+  is the query, or whose name ends with `.<query>` or `::<query>`, and read a
+  Godot resource path and a GDScript `Class.member` as before
+  (`symbol_matches` and `exact_or_top_matches`).
+- **The viewer's flow search reads no `package` clause.** `/api/flow` resolves
+  a Go name by its path alone; explore's Flow reads the clause through the
+  MCP engine's source probe.
 
 ## `codegraph context` (Tier-2 content differences)
 
@@ -1044,7 +1072,9 @@ to match.
   of the reference's own language family. W7-21's dotted qualified names
   (`<file>::<Module>.<member>`) are new endings of that kind; no reference in
   the W7-21 review corpora reaches the matcher with one. Left to the next
-  round (OD-B29, `name_matcher.rs`).
+  round (OD-B29, `name_matcher.rs`). This is the resolver's match only: the
+  symbol lookups of the MCP tools, explore and the CLI end a qualified query
+  on a scope boundary ([qualified symbol lookups](#qualified-symbol-lookups)).
 - **Dart named constructors (#2380).** A named constructor, indexed as a
   method, is reached only by a call written through its class (`Foo.value(2)`).
   A call through a value of that type (a typed parameter or local, a chain's
