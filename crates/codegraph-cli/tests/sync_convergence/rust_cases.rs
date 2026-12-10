@@ -2674,3 +2674,30 @@ pub fn rust_use_through_two_globs_converges_as_an_inline_module_comes_to_shadow_
         )
         .no_edge_after("file:src/io/b/mod.rs", "imports", "struct Widget")
 }
+
+/// The same two globs away, for a call: `task::io::make()` in
+/// `src/io/b/mod.rs`, whose import resolution no sync re-reads.
+pub fn rust_call_through_two_globs_converges_as_an_inline_module_comes_to_shadow_it() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/lib.rs",
+            "pub mod deep;\npub mod io;\npub mod outer;\npub mod util;\n",
+        )
+        .file("src/deep/mod.rs", "pub mod task;\n")
+        .file("src/deep/task/mod.rs", "pub mod io;\n")
+        .file("src/deep/task/io.rs", "pub fn make() {}\n")
+        .file("src/outer.rs", "pub use crate::deep::*;\n")
+        .file("src/util/mod.rs", "pub use crate::outer::*;\n")
+        .file("src/io/mod.rs", "pub mod b;\n")
+        .file(
+            "src/io/b/mod.rs",
+            "pub use crate::util::*;\n\npub fn go() {\n    task::io::make();\n}\n",
+        )
+        .write(
+            "src/util/mod.rs",
+            "pub use crate::outer::*;\n\npub mod task {\n    pub const LIMIT: u8 = 1;\n}\n",
+        )
+        .edge_before("function go", "calls", "function make @src/deep/task/io.rs")
+        .no_edge_after("function go", "calls", "function make")
+}
