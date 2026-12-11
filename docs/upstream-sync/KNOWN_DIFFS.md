@@ -308,9 +308,10 @@ confined to `codegraph_explore` and `codegraph_status`.
     site, which skips such an edge when colby opens a source window at an
     edge's line (6909-6913), is N/A: the port clusters a file's source by its
     symbols' line ranges and opens no window at an edge's line. Such edges
-    come today from a Go alias or defined type and from a TypeScript type
-    alias to the types it names; the C-family edges come with the extractor
-    change that adds them.
+    come today from a Go alias or defined type, a TypeScript or Swift type
+    alias, a Swift class or struct to its properties' types and a Dart class
+    to its fields' types; the C-family edges come with the extractor change
+    that adds them.
   - Left for the next round: #2789, and the dominant file's directory boost
     (#2575, #2785). `getTopRouteFile` is N/A: nothing in explore reads it.
   - **N/A: naming `codegraph_node` only when it is served (#2783's fourth
