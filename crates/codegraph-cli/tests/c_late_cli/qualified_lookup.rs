@@ -10,7 +10,10 @@
 //!   `package` clause declares (`gin.Context.Next`);
 //! - a definition the full-text search ranks below its cut is still found by
 //!   its name (`binding.Default`);
-//! - a Lua or Luau method written `Class:method` reads its colon as a scope;
+//! - a name holding a single colon is matched as written first (an
+//!   Objective-C selector, Kong's admin routes), and when that names
+//!   nothing its single colons read as `::` in every language
+//!   (`Account:deposit`, `pkg.mod:main`, `my_server:start/0`);
 //! - a Lua or Luau module's file and folders name its functions.
 //!
 //! The `package` clause is read only from a file inside the project that is
@@ -177,6 +180,89 @@ const LUAU_HTTP_FILES: &[(&str, &str)] = &[
     (
         "src/app.luau",
         "local http = require(\"./net/http\")\n\nlocal function main()\n  return http.fetch(\"x\")\nend\n\nreturn main\n",
+    ),
+];
+
+/// An Objective-C `View` whose selector `initWithFrame:style:` (line 4)
+/// holds colons of its own, and whose `layout` is on line 9.
+const OBJC_VIEW_FILES: &[(&str, &str)] = &[
+    (
+        "View.h",
+        "#import <Foundation/Foundation.h>\n\n@interface View : NSObject\n- (instancetype)initWithFrame:(int)frame style:(int)style;\n- (void)layout;\n@end\n",
+    ),
+    (
+        "View.m",
+        "#import \"View.h\"\n\n@implementation View\n- (instancetype)initWithFrame:(int)frame style:(int)style {\n  [self layout];\n  return self;\n}\n\n- (void)layout {\n}\n@end\n",
+    ),
+    (
+        "Panel.m",
+        "#import \"View.h\"\n\n@implementation Panel\n- (void)build {\n  View *v = [[View alloc] initWithFrame:1 style:2];\n}\n@end\n",
+    ),
+];
+
+/// Names other languages write with a single colon: a Python entry point
+/// `pkg.mod:main` (line 1) or `http.client:HTTPResponse` (line 1), a C++
+/// `Account:deposit` (line 4) beside `OldAccount:deposit` (line 10), a
+/// TypeScript `utils:formatDate` (line 1).
+const COLON_FILES: &[(&str, &str)] = &[
+    (
+        "pkg/mod.py",
+        "def main():\n    return App().run()\n\n\nclass App:\n    def run(self):\n        return 1\n",
+    ),
+    (
+        "http/client.py",
+        "class HTTPResponse:\n    def read(self):\n        return b\"\"\n",
+    ),
+    (
+        "src/account.cpp",
+        "namespace bank {\nclass Account {\npublic:\n  void deposit(int v) { total += v; }\n  int total = 0;\n};\n\nclass OldAccount {\npublic:\n  void deposit(int v) { total += v; }\n  int total = 0;\n};\n\nvoid pay(Account &a) { a.deposit(1); }\n}\n",
+    ),
+    (
+        "src/utils.ts",
+        "export function formatDate(d: Date): string {\n  return d.toISOString();\n}\n",
+    ),
+    (
+        "src/app.ts",
+        "import { formatDate } from \"./utils\";\n\nexport function show(): string {\n  return formatDate(new Date());\n}\n",
+    ),
+];
+
+/// Kong's admin routes are methods of a table keyed by a path that holds
+/// colons: `api_routes./upstreams/:upstreams/targets/:targets/healthy::PUT`
+/// on line 4. A TypeScript event key `'user:created'` (line 2 of
+/// `src/events.ts`) beside a function `created` in `src/user.ts`.
+const COLON_NAME_FILES: &[(&str, &str)] = &[
+    (
+        "kong/api/routes/upstreams.lua",
+        "local api_routes = {}\n\napi_routes[\"/upstreams/:upstreams/targets/:targets/healthy\"] = {\n  PUT = function(self, db)\n    return true\n  end,\n}\n\nreturn api_routes\n",
+    ),
+    (
+        "src/events.ts",
+        "export const handlers = {\n  'user:created': (id: string) => id,\n};\n",
+    ),
+    (
+        "src/user.ts",
+        "export function created(id: string): string {\n  return id;\n}\n",
+    ),
+];
+
+/// The admin route's own qualified name.
+const KONG_ROUTE: &str = "api_routes./upstreams/:upstreams/targets/:targets/healthy::PUT";
+
+/// Erlang modules `my_server` and `old_my_server`, each with `start/0` on
+/// line 4, and `client:run/0`, which calls `my_server:start()`.
+const ERLANG_FILES: &[(&str, &str)] = &[
+    (
+        "src/my_server.erl",
+        "-module(my_server).\n-export([start/0]).\n\nstart() ->\n    ok.\n",
+    ),
+    (
+        "src/old_my_server.erl",
+        "-module(old_my_server).\n-export([start/0]).\n\nstart() ->\n    ok.\n",
+    ),
+    (
+        "src/client.erl",
+        "-module(client).\n-export([run/0]).\n\nrun() ->\n    my_server:start().\n",
     ),
 ];
 
@@ -574,6 +660,175 @@ fn a_luau_module_function_is_named_by_its_module_path_on_every_surface() {
             "{verb} {symbol}"
         );
     }
+}
+
+/// `symbol` names the definition at `location` and not the one at `other`
+/// on `codegraph_node`, `codegraph_callers`, `codegraph_callees` and
+/// `codegraph_impact`, and the CLI's `callers`, `callees` and `impact` take
+/// `target` alone.
+#[track_caller]
+fn names_on_every_surface(
+    fixture: &Fixture,
+    symbol: &str,
+    location: &str,
+    other: Option<&str>,
+    target: &str,
+) {
+    let text = fixture.mcp("codegraph_node", json!({ "symbol": symbol }));
+    assert!(text.contains(location), "codegraph_node {symbol}: {text}");
+    for tool in ["codegraph_callers", "codegraph_callees", "codegraph_impact"] {
+        let text = fixture.mcp(tool, json!({ "symbol": symbol }));
+        assert!(!text.contains("not found"), "{tool} {symbol}: {text}");
+    }
+    if let Some(other) = other {
+        for tool in [
+            "codegraph_node",
+            "codegraph_callers",
+            "codegraph_callees",
+            "codegraph_impact",
+        ] {
+            let text = fixture.mcp(tool, json!({ "symbol": symbol }));
+            assert!(!text.contains(other), "{tool} {symbol}: {text}");
+        }
+    }
+    for verb in ["callers", "callees", "impact"] {
+        assert_eq!(
+            targets(&fixture.json(verb, symbol)),
+            [target],
+            "{verb} {symbol}"
+        );
+    }
+}
+
+/// A single colon written where the name holds none reads as `::` in every
+/// language, on the MCP tools and the CLI alike: a Python entry point, a
+/// `Type:method` in C#, C++ or Objective-C, a TypeScript `utils:formatDate`.
+/// The name still ends on a scope boundary.
+#[test]
+fn a_single_colon_reads_as_a_scope_in_every_language_on_the_mcp_tools_and_the_cli() {
+    let mut files: Vec<(&str, &str)> = COLON_FILES.to_vec();
+    files.push(("Pricing.cs", PRICING_CS));
+    files.extend_from_slice(OBJC_VIEW_FILES);
+    let fixture = Fixture::new(&files);
+    for (symbol, location, other, target) in [
+        ("pkg.mod:main", "pkg/mod.py:1", None, "main@pkg/mod.py:1"),
+        (
+            "http.client:HTTPResponse",
+            "http/client.py:1",
+            None,
+            "HTTPResponse@http/client.py:1",
+        ),
+        (
+            "pkg.mod:App.run",
+            "pkg/mod.py:6",
+            None,
+            "App::run@pkg/mod.py:6",
+        ),
+        (
+            "Format:Price",
+            "Pricing.cs:3",
+            Some("Pricing.cs:8"),
+            "Format::Price@Pricing.cs:3",
+        ),
+        (
+            "utils:formatDate",
+            "src/utils.ts:1",
+            None,
+            "formatDate@src/utils.ts:1",
+        ),
+        (
+            "Account:deposit",
+            "src/account.cpp:4",
+            Some("src/account.cpp:10"),
+            "bank::Account::deposit@src/account.cpp:4",
+        ),
+        (
+            "OldAccount:deposit",
+            "src/account.cpp:10",
+            Some("src/account.cpp:4"),
+            "bank::OldAccount::deposit@src/account.cpp:10",
+        ),
+        ("View:layout", "View.m:9", None, "View::layout@View.m:9"),
+    ] {
+        names_on_every_surface(&fixture, symbol, location, other, target);
+    }
+    // The end of a longer type name is not that type.
+    let text = fixture.mcp("codegraph_node", json!({ "symbol": "ccount:deposit" }));
+    assert!(text.contains("not found"), "{text}");
+    assert!(fixture.not_found("callers", "ccount:deposit"));
+}
+
+/// A name or qualified name that holds a colon of its own is matched as
+/// written before its colons read as `::`, on the MCP tools and the CLI
+/// alike: Kong's admin route by its qualified name, an Objective-C selector,
+/// and a TypeScript event key `user:created`, which then names the key alone
+/// and not also the function `created` of `src/user.ts`.
+#[test]
+fn a_name_holding_a_colon_is_matched_as_written_first_on_the_mcp_tools_and_the_cli() {
+    let mut files: Vec<(&str, &str)> = COLON_NAME_FILES.to_vec();
+    files.extend_from_slice(OBJC_VIEW_FILES);
+    let fixture = Fixture::new(&files);
+    names_on_every_surface(
+        &fixture,
+        KONG_ROUTE,
+        "kong/api/routes/upstreams.lua:4",
+        None,
+        &format!("{KONG_ROUTE}@kong/api/routes/upstreams.lua:4"),
+    );
+    for symbol in ["initWithFrame:style:", "View.initWithFrame:style:"] {
+        names_on_every_surface(
+            &fixture,
+            symbol,
+            "View.m:4",
+            None,
+            "View::initWithFrame:style:@View.m:4",
+        );
+    }
+    names_on_every_surface(
+        &fixture,
+        "user:created",
+        "src/events.ts:2",
+        Some("src/user.ts"),
+        "handlers::user:created@src/events.ts:2",
+    );
+}
+
+/// An Erlang remote call keeps its answers: `my_server:start/0` and
+/// `my_server:start` name `my_server`'s `start/0` alone, and `start/0` both
+/// modules'.
+#[test]
+fn an_erlang_remote_call_names_its_module_function_on_the_mcp_tools_and_the_cli() {
+    let fixture = Fixture::new(ERLANG_FILES);
+    for symbol in ["my_server:start/0", "my_server:start", "my_server::start"] {
+        names_on_every_surface(
+            &fixture,
+            symbol,
+            "src/my_server.erl:4",
+            Some("old_my_server"),
+            "my_server::start/0@src/my_server.erl:4",
+        );
+        assert_eq!(
+            caller_names(&fixture.json("callers", symbol)),
+            ["run"],
+            "{symbol}"
+        );
+    }
+    names_on_every_surface(
+        &fixture,
+        "old_my_server:start/0",
+        "src/old_my_server.erl:4",
+        Some("src/my_server.erl"),
+        "old_my_server::start/0@src/old_my_server.erl:4",
+    );
+    let answer = fixture.json("callers", "start/0");
+    assert_eq!(
+        targets(&answer),
+        [
+            "my_server::start/0@src/my_server.erl:4",
+            "old_my_server::start/0@src/old_my_server.erl:4"
+        ],
+        "{answer}"
+    );
 }
 
 /// A Go file that changed on disk after it was indexed, or that can no longer

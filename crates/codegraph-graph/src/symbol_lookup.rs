@@ -993,7 +993,7 @@ mod tests {
         );
         assert!(matches_symbol(&close, "M:close"));
         assert!(!matches_symbol(&close, "N:close"));
-        // Elsewhere a lone colon stays part of the name.
+        // A lone colon reads so in every language.
         let javascript = in_language(
             NodeKind::Method,
             "deposit",
@@ -1001,7 +1001,176 @@ mod tests {
             "lib/account.js",
             Language::JavaScript,
         );
-        assert!(!matches_symbol(&javascript, "Account:deposit"));
+        assert!(matches_symbol(&javascript, "Account:deposit"));
+    }
+
+    /// A lone colon written where the name holds none reads as `::` in every
+    /// language: a Python entry point `pkg.mod:attr`, a `Type:method` in C#,
+    /// Java, C++ or Objective-C, a TypeScript `utils:formatDate`. The name
+    /// still ends on a scope boundary.
+    #[test]
+    fn a_lone_colon_reads_as_a_scope_in_every_language() {
+        let python = |kind: NodeKind, name: &str, qualified: &str, file: &str| {
+            in_language(kind, name, qualified, file, Language::Python)
+        };
+        let response = python(
+            NodeKind::Class,
+            "HTTPResponse",
+            "HTTPResponse",
+            "http/client.py",
+        );
+        assert!(matches_symbol(&response, "http.client:HTTPResponse"));
+        assert!(!matches_symbol(&response, "http.server:HTTPResponse"));
+        let main = python(NodeKind::Function, "main", "main", "pkg/mod.py");
+        assert!(matches_symbol(&main, "pkg.mod:main"));
+        let run = python(NodeKind::Method, "run", "App::run", "pkg/mod.py");
+        assert!(matches_symbol(&run, "pkg.mod:App.run"));
+
+        let format = csharp_price("Format::Price", "Pricing.cs");
+        let legacy = csharp_price("LegacyFormat::Price", "Pricing.cs");
+        assert!(matches_symbol(&format, "Format:Price"));
+        assert!(!matches_symbol(&legacy, "Format:Price"));
+        let to_json = in_language(
+            NodeKind::Method,
+            "toJson",
+            "Gson::toJson",
+            "gson/src/main/java/com/google/gson/Gson.java",
+            Language::Java,
+        );
+        assert!(matches_symbol(&to_json, "Gson:toJson"));
+
+        let deposit = |qualified: &str| {
+            in_language(
+                NodeKind::Method,
+                "deposit",
+                qualified,
+                "src/account.cpp",
+                Language::Cpp,
+            )
+        };
+        let account = deposit("bank::Account::deposit");
+        let old_account = deposit("bank::OldAccount::deposit");
+        for query in [
+            "Account:deposit",
+            "bank::Account:deposit",
+            "bank:Account:deposit",
+        ] {
+            assert!(matches_symbol(&account, query), "{query}");
+            assert!(!matches_symbol(&old_account, query), "{query}");
+        }
+        assert!(matches_symbol(&old_account, "OldAccount:deposit"));
+        assert!(!matches_symbol(&account, "OldAccount:deposit"));
+        assert!(!matches_symbol(&account, "ccount:deposit"));
+
+        let layout = in_language(
+            NodeKind::Method,
+            "layout",
+            "View::layout",
+            "View.m",
+            Language::ObjC,
+        );
+        assert!(matches_symbol(&layout, "View:layout"));
+        let format_date = in_language(
+            NodeKind::Function,
+            "formatDate",
+            "formatDate",
+            "src/utils.ts",
+            Language::TypeScript,
+        );
+        assert!(matches_symbol(&format_date, "utils:formatDate"));
+        assert!(!matches_symbol(&format_date, "dates:formatDate"));
+    }
+
+    /// A name or qualified name that holds a lone colon of its own is matched
+    /// as written before its colons read as `::`: Kong's admin route
+    /// `api_routes["/upstreams/:upstreams/targets/:targets/healthy"].PUT`, an
+    /// Objective-C selector, a TypeScript event key `'user:created'`. Over a
+    /// list of definitions the colon reading is tried only when the written
+    /// name selects none, so `user:created` names the key alone and not also
+    /// the function `created` of `src/user.ts`.
+    #[test]
+    fn a_name_holding_a_colon_is_matched_as_written_first() {
+        let route_name = "api_routes./upstreams/:upstreams/targets/:targets/healthy::PUT";
+        let route = in_language(
+            NodeKind::Method,
+            "PUT",
+            route_name,
+            "kong/api/routes/upstreams.lua",
+            Language::Lua,
+        );
+        assert!(matches_symbol(&route, route_name));
+        let selector = in_language(
+            NodeKind::Method,
+            "initWithFrame:style:",
+            "View::initWithFrame:style:",
+            "View.m",
+            Language::ObjC,
+        );
+        for query in [
+            "initWithFrame:style:",
+            "View.initWithFrame:style:",
+            "View::initWithFrame:style:",
+        ] {
+            assert!(matches_symbol(&selector, query), "{query}");
+        }
+        let key = in_language(
+            NodeKind::Function,
+            "user:created",
+            "handlers::user:created",
+            "src/events.ts",
+            Language::TypeScript,
+        );
+        let created = in_language(
+            NodeKind::Function,
+            "created",
+            "created",
+            "src/user.ts",
+            Language::TypeScript,
+        );
+        // Each alone: the key as written, the function through its colon.
+        assert!(matches_symbol(&key, "user:created"));
+        assert!(matches_symbol(&created, "user:created"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("codegraph.db")).unwrap();
+        let file = |path: &str, language: Language| {
+            let name = path.rsplit('/').next().unwrap();
+            let mut n = in_language(NodeKind::File, name, path, path, language);
+            n.id = format!("file:{path}");
+            n
+        };
+        store
+            .upsert_nodes(&[
+                file("kong/api/routes/upstreams.lua", Language::Lua),
+                route,
+                file("View.m", Language::ObjC),
+                selector,
+                file("src/events.ts", Language::TypeScript),
+                key,
+                file("src/user.ts", Language::TypeScript),
+                created,
+            ])
+            .unwrap();
+        let find = |symbol: &str| {
+            located(&qualified_symbol_matches(&store, symbol, &HashSet::new(), None).unwrap())
+        };
+        assert_eq!(
+            find(route_name),
+            [format!("{route_name}@kong/api/routes/upstreams.lua")]
+        );
+        assert_eq!(
+            find("initWithFrame:style:"),
+            ["View::initWithFrame:style:@View.m"]
+        );
+        assert_eq!(
+            find("user:created"),
+            ["handlers::user:created@src/events.ts"]
+        );
+        assert_eq!(find("user::created"), ["created@src/user.ts"]);
+        assert_eq!(
+            located(&find_all_symbol_nodes(&store, "user:created").unwrap()),
+            ["handlers::user:created@src/events.ts"]
+        );
     }
 
     /// A store holding upstream's Go fixture as the extractor stores it.
