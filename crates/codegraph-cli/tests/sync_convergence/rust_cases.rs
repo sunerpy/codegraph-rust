@@ -10106,3 +10106,47 @@ pub fn rust_path_through_a_brought_ancestors_private_module_use_converges_as_a_g
         .edge_before("function go_t", "calls", "function w @src/zz.rs")
         .no_edge_after("function go_t", "calls", "function w @src/zz.rs")
 }
+
+// A `use` with no `pub` that a `use` with a `pub`, written in a module
+// inside its own, reads and passes on: a path from anywhere reads it
+// through that one.
+
+/// `src/p/m.rs` gains `use super::q;`, which `src/p/m/c.rs`'s `pub use
+/// super::q;` passes on; `q` holds `use crate::zz;`, and `src/p/q/inq.rs`,
+/// inside `q` though not `m`, calls `crate::p::m::c::q::zz::w()`.
+pub fn rust_path_through_a_pub_use_of_a_private_module_use_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file("src/p.rs", "")
+        .file("src/p/m.rs", "")
+        .file("src/p/m/c.rs", "pub use super::q;\n")
+        .file("src/p/q.rs", "use crate::zz;\n")
+        .file(
+            "src/p/q/inq.rs",
+            "pub fn go_inq() {\n    crate::p::m::c::q::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "use super::q;\n")
+        .no_edge_before("function go_inq", "calls", "function w @src/zz.rs")
+        .edge_after("function go_inq", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_through_a_pub_use_of_a_private_module_use_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file("src/p.rs", "")
+        .file("src/p/m.rs", "use super::q;\n")
+        .file("src/p/m/c.rs", "pub use super::q;\n")
+        .file("src/p/q.rs", "use crate::zz;\n")
+        .file(
+            "src/p/q/inq.rs",
+            "pub fn go_inq() {\n    crate::p::m::c::q::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "")
+        .edge_before("function go_inq", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_inq", "calls", "function w @src/zz.rs")
+}
