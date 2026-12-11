@@ -714,6 +714,34 @@ mod tests {
         );
     }
 
+    /// A Luau module is a file returning a table too: `function M.fetch()`
+    /// in `src/net/http.luau` is the method `M::fetch`, named by that file
+    /// and its folders as a Lua module's function is.
+    #[test]
+    fn a_luau_module_table_function_is_named_by_its_file_and_folders() {
+        let luau = |name: &str| {
+            in_language(
+                NodeKind::Method,
+                name,
+                &format!("M::{name}"),
+                "src/net/http.luau",
+                Language::Luau,
+            )
+        };
+        let fetch = luau("fetch");
+        for query in [
+            "net.http.fetch",
+            "http.fetch",
+            "net.fetch",
+            "http::fetch",
+            "M.fetch",
+        ] {
+            assert!(matches_symbol(&fetch, query), "{query}");
+        }
+        assert!(!matches_symbol(&fetch, "tcp.fetch"));
+        assert!(matches_symbol(&luau("close"), "http.close"));
+    }
+
     #[test]
     fn a_php_namespace_written_with_backslashes_reads_as_scopes() {
         let price = in_language(

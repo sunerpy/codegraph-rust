@@ -10,7 +10,8 @@
 //!   `package` clause declares (`gin.Context.Next`);
 //! - a definition the full-text search ranks below its cut is still found by
 //!   its name (`binding.Default`);
-//! - a Lua or Luau method written `Class:method` reads its colon as a scope.
+//! - a Lua or Luau method written `Class:method` reads its colon as a scope;
+//! - a Lua or Luau module's file and folders name its functions.
 //!
 //! The `package` clause is read only from a file inside the project that is
 //! unchanged since it was indexed; any other is judged by its path.
@@ -543,6 +544,36 @@ fn a_lua_method_written_with_its_colon_resolves_on_the_mcp_tools_and_the_cli() {
         targets(&fixture.json("impact", "M:close")),
         ["M::close@src/net/http.luau:7"]
     );
+}
+
+/// A Luau module-table function is named by its module's file and folders,
+/// as a Lua one is.
+#[test]
+fn a_luau_module_function_is_named_by_its_module_path_on_every_surface() {
+    let fixture = Fixture::new(LUAU_HTTP_FILES);
+    for (symbol, location) in [
+        ("net.http.fetch", "src/net/http.luau:3"),
+        ("http.fetch", "src/net/http.luau:3"),
+        ("net.fetch", "src/net/http.luau:3"),
+        ("http.close", "src/net/http.luau:7"),
+    ] {
+        let text = fixture.mcp("codegraph_node", json!({ "symbol": symbol }));
+        assert!(text.contains(location), "{symbol}: {text}");
+        for tool in ["codegraph_callers", "codegraph_callees", "codegraph_impact"] {
+            let text = fixture.mcp(tool, json!({ "symbol": symbol }));
+            assert!(!text.contains("not found"), "{tool} {symbol}: {text}");
+        }
+    }
+    let text = fixture.mcp("codegraph_node", json!({ "symbol": "tcp.fetch" }));
+    assert!(text.contains("not found"), "{text}");
+
+    for (verb, symbol) in [("callers", "http.fetch"), ("impact", "net.http.fetch")] {
+        assert_eq!(
+            targets(&fixture.json(verb, symbol)),
+            ["M::fetch@src/net/http.luau:3"],
+            "{verb} {symbol}"
+        );
+    }
 }
 
 /// A Go file that changed on disk after it was indexed, or that can no longer
