@@ -639,3 +639,60 @@ fn a_synced_index_answers_as_a_fresh_one() {
         assert!(a.stdout.contains("subtract"), "{}", a.stdout);
     }
 }
+
+/// Upstream #2833 (43a4f5b9): the hierarchy step brings a queried type's
+/// subtypes and implementors, the ones past the walk's one hop included:
+/// `Leaf extends Middle extends Base`, `Tile extends Square implements
+/// Shape`, each in its own file, with `codegraph context`'s one-hop walk.
+#[test]
+fn the_hierarchy_step_brings_a_type_s_subtypes() {
+    let dir = TestDir::new("hierarchy");
+    let project = dir.path().join("shapes");
+    write(
+        &project,
+        "base.ts",
+        "export class Base {\n  run(): void {}\n}\n",
+    );
+    write(
+        &project,
+        "middle.ts",
+        "import { Base } from './base';\nexport class Middle extends Base {}\n",
+    );
+    write(
+        &project,
+        "leaf.ts",
+        "import { Middle } from './middle';\nexport class Leaf extends Middle {}\n",
+    );
+    write(
+        &project,
+        "shape.ts",
+        "export interface Shape {\n  area(): number;\n}\n",
+    );
+    write(
+        &project,
+        "square.ts",
+        "import { Shape } from './shape';\nexport class Square implements Shape {\n  area(): number { return 1; }\n}\n",
+    );
+    write(
+        &project,
+        "tile.ts",
+        "import { Square } from './square';\nexport class Tile extends Square {}\n",
+    );
+    init(&project);
+    let type_names = |task: &str| -> Vec<String> {
+        let json = context(&project, &["--format", "json"], &[task]).json();
+        let mut names: Vec<String> = json["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .filter(|n| matches!(n["kind"].as_str(), Some("class" | "interface")))
+            .map(|n| n["name"].as_str().expect("name").to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        [type_names("Base"), type_names("Shape")],
+        [["Base", "Leaf", "Middle"], ["Shape", "Square", "Tile"]]
+    );
+}

@@ -662,3 +662,207 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// An empty index in its own directory, removed on drop: the ranking
+    /// reads the store only for interface members, isolated weak kinds and
+    /// the named tier's signature types, and these inputs need none of them.
+    struct TempStore {
+        store: Option<Store>,
+        dir: PathBuf,
+    }
+
+    impl TempStore {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "cg-mcp-explore-rank-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = Store::open(&dir.join("codegraph.db")).expect("open store");
+            Self {
+                store: Some(store),
+                dir,
+            }
+        }
+
+        fn store(&self) -> &Store {
+            self.store.as_ref().expect("the store lives until drop")
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            // Close the index first: Windows cannot remove an open database.
+            drop(self.store.take());
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn node(name: &str, kind: NodeKind, file: &str, language: Language) -> Node {
+        Node {
+            id: format!("{}:{name}", kind.as_str()),
+            kind,
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            file_path: file.to_string(),
+            language,
+            start_line: 1,
+            end_line: 5,
+            start_column: 0,
+            end_column: 1,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: true,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        }
+    }
+
+    fn edge(source: &Node, target: &Node, kind: EdgeKind) -> Edge {
+        Edge {
+            id: None,
+            source: source.id.clone(),
+            target: target.id.clone(),
+            kind,
+            metadata: None,
+            line: Some(1),
+            col: Some(0),
+            provenance: None,
+        }
+    }
+
+    /// Ranks `nodes` and `edges` for `query`, with `entry` the one entry
+    /// point and named seed.
+    fn rank(store: &Store, nodes: &[Node], edges: &[Edge], entry: &Node, query: &str) -> Ranked {
+        let roots = vec![entry.id.clone()];
+        let empty_set = HashSet::new();
+        rank_files(
+            store,
+            &RankInput {
+                nodes,
+                edges,
+                roots: &roots,
+                named_seed_ids: &roots,
+                tier_seed_ids: &[],
+                exact_files: &empty_set,
+                pinned_files: &[],
+                generated_files: &empty_set,
+                ambient_files: &empty_set,
+                deprioritized_files: &empty_set,
+                query,
+                multiterm_off: false,
+            },
+        )
+        .expect("rank")
+    }
+
+    /// Upstream #2655 (`tools.ts` v1.6.4 4995-5009): a `references` edge
+    /// whose two ends are type declarations (a Go alias naming its struct, a
+    /// struct naming a field's type) is structure, not a hop of the question's
+    /// flow, so neither end becomes connected to the entry through it, in
+    /// either direction. Any other kind between two types, and a reference
+    /// from code, still connects.
+    #[test]
+    fn a_references_edge_between_two_types_connects_neither_end() {
+        let temp = TempStore::new("connected");
+        let entry = node("Ledger", NodeKind::Struct, "ledger.go", Language::Go);
+        let named = node("LedgerView", NodeKind::TypeAlias, "view.go", Language::Go);
+        let holder = node("Journal", NodeKind::Struct, "journal.go", Language::Go);
+        let child = node("Audited", NodeKind::Struct, "audited.go", Language::Go);
+        let user = node("openLedger", NodeKind::Function, "open.go", Language::Go);
+        let nodes = vec![
+            entry.clone(),
+            named.clone(),
+            holder.clone(),
+            child.clone(),
+            user.clone(),
+        ];
+        let edges = vec![
+            edge(&named, &entry, EdgeKind::References),
+            edge(&entry, &holder, EdgeKind::References),
+            edge(&child, &entry, EdgeKind::Extends),
+            edge(&user, &entry, EdgeKind::References),
+        ];
+        let ranked = rank(temp.store(), &nodes, &edges, &entry, "Ledger");
+        assert!(
+            !ranked.connected.contains(&named.id),
+            "an alias naming the entry is not connected: {:?}",
+            ranked.connected
+        );
+        assert!(
+            !ranked.connected.contains(&holder.id),
+            "a type the entry names is not connected: {:?}",
+            ranked.connected
+        );
+        assert!(
+            ranked.connected.contains(&child.id),
+            "{:?}",
+            ranked.connected
+        );
+        assert!(
+            ranked.connected.contains(&user.id),
+            "{:?}",
+            ranked.connected
+        );
+    }
+
+    /// Upstream `tools.ts` v1.6.4 5292-5296: the graph relevance walk leaves
+    /// out a C, C++ or Objective-C type declaration's `references` edges (a
+    /// member's type), so a file reached only through one carries no graph
+    /// mass and the relevance gate drops it. The same edge from a TypeScript
+    /// class still carries mass.
+    #[test]
+    fn a_c_family_type_s_member_type_edge_carries_no_graph_mass() {
+        let mut answers = Vec::new();
+        for language in [
+            Language::C,
+            Language::Cpp,
+            Language::ObjC,
+            Language::TypeScript,
+        ] {
+            let temp = TempStore::new("rwr");
+            let entry = node("Engine", NodeKind::Class, "engine.h", language);
+            let member = node("Config", NodeKind::Struct, "config.h", language);
+            let builder = node("boot", NodeKind::Function, "boot.c", language);
+            let nodes = vec![entry.clone(), member.clone(), builder.clone()];
+            let edges = vec![
+                edge(&entry, &member, EdgeKind::References),
+                edge(&builder, &entry, EdgeKind::Instantiates),
+            ];
+            let ranked = rank(temp.store(), &nodes, &edges, &entry, "Engine");
+            answers.push((language, ranked.file_order));
+        }
+        let kept = |file: &str| -> Vec<(Language, bool)> {
+            answers
+                .iter()
+                .map(|(language, files)| (*language, files.iter().any(|f| f == file)))
+                .collect()
+        };
+        assert_eq!(
+            kept("config.h"),
+            [
+                (Language::C, false),
+                (Language::Cpp, false),
+                (Language::ObjC, false),
+                (Language::TypeScript, true)
+            ],
+            "{answers:?}"
+        );
+        assert!(kept("boot.c").iter().all(|(_, kept)| *kept), "{answers:?}");
+    }
+}

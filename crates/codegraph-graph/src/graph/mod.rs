@@ -1618,6 +1618,71 @@ mod tests {
         assert!(got.contains("interface:iface"));
     }
 
+    /// Upstream `graph.test.ts` (43a4f5b9, #2833): the hierarchy of a type
+    /// holds its subtypes and implementors, each with the edge that reaches
+    /// it, and a subtype's hierarchy still holds its ancestors.
+    #[test]
+    fn type_hierarchy_returns_a_type_s_subtypes_and_implementors() {
+        let store = hierarchy_store("hierarchy-subtypes");
+        let traverser = GraphTraverser::new(&store);
+        let has_edge = |graph: &Subgraph, source: &str, target: &str, kind: EdgeKind| {
+            graph
+                .edges
+                .iter()
+                .any(|e| e.source == source && e.target == target && e.kind == kind)
+        };
+
+        let from_base = traverser
+            .get_type_hierarchy("class:base")
+            .expect("hierarchy");
+        assert_eq!(
+            id_set(from_base.nodes.keys().cloned()),
+            id_set(["class:base", "class:middle", "class:leaf"].map(str::to_string))
+        );
+        assert!(has_edge(
+            &from_base,
+            "class:middle",
+            "class:base",
+            EdgeKind::Extends
+        ));
+        assert!(has_edge(
+            &from_base,
+            "class:leaf",
+            "class:middle",
+            EdgeKind::Extends
+        ));
+
+        let from_iface = traverser
+            .get_type_hierarchy("interface:iface")
+            .expect("hierarchy");
+        assert_eq!(
+            id_set(from_iface.nodes.keys().cloned()),
+            id_set(["interface:iface", "class:middle", "class:leaf"].map(str::to_string))
+        );
+        assert!(has_edge(
+            &from_iface,
+            "class:middle",
+            "interface:iface",
+            EdgeKind::Implements
+        ));
+
+        let from_middle = traverser
+            .get_type_hierarchy("class:middle")
+            .expect("hierarchy");
+        assert_eq!(
+            id_set(from_middle.nodes.keys().cloned()),
+            id_set(
+                [
+                    "class:middle",
+                    "class:base",
+                    "interface:iface",
+                    "class:leaf"
+                ]
+                .map(str::to_string)
+            )
+        );
+    }
+
     #[test]
     fn type_hierarchy_missing_node_is_empty() {
         let store = hierarchy_store("hierarchy-missing");
