@@ -3120,6 +3120,14 @@ matrix! {
     rust_use_linked_to_a_mod_rs_module_file_converges_as_a_use_of_its_name_goes,
     rust_bare_call_linked_to_a_workspace_crate_root_converges_as_a_function_of_its_name_comes,
     rust_bare_call_linked_to_a_workspace_crate_root_converges_as_a_function_of_its_name_goes,
+    rust_path_reading_a_file_modules_private_use_converges_as_an_inline_module_shadows_it_comes,
+    rust_path_reading_a_file_modules_private_use_converges_as_an_inline_module_shadows_it_goes,
+    rust_path_below_reading_a_brought_modules_private_use_converges_as_a_module_shadows_it_comes,
+    rust_path_below_reading_a_brought_modules_private_use_converges_as_a_module_shadows_it_goes,
+    rust_path_in_a_binary_reading_a_modules_private_use_converges_as_its_mod_line_comes,
+    rust_path_in_a_binary_reading_a_modules_private_use_converges_as_its_mod_line_goes,
+    rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_pub,
+    rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_private,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
