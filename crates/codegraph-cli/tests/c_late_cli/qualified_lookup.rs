@@ -249,6 +249,24 @@ const COLON_NAME_FILES: &[(&str, &str)] = &[
 /// The admin route's own qualified name.
 const KONG_ROUTE: &str = "api_routes./upstreams/:upstreams/targets/:targets/healthy::PUT";
 
+/// Kong's `Schema:validate` (line 4 of `kong/db/schema/init.lua`) beside 64
+/// plugin schemas whose own `validate` the search ranks above it.
+fn kong_schema_files() -> Vec<(String, String)> {
+    let mut files = vec![(
+        "kong/db/schema/init.lua".to_string(),
+        "local Schema = {}\nSchema.__index = Schema\n\nfunction Schema:validate(input)\n  return input ~= nil\nend\n\nreturn Schema\n"
+            .to_string(),
+    )];
+    for i in 0..64 {
+        files.push((
+            format!("kong/plugins/p{i:02}/schema.lua"),
+            "local schema = {}\n\nfunction schema.validate(conf)\n  return conf ~= nil\nend\n\nreturn schema\n"
+                .to_string(),
+        ));
+    }
+    files
+}
+
 /// Erlang modules `my_server` and `old_my_server`, each with `start/0` on
 /// line 4, and `client:run/0`, which calls `my_server:start()`.
 const ERLANG_FILES: &[(&str, &str)] = &[
@@ -791,6 +809,33 @@ fn a_name_holding_a_colon_is_matched_as_written_first_on_the_mcp_tools_and_the_c
         Some("src/user.ts"),
         "handlers::user:created@src/events.ts:2",
     );
+}
+
+/// A name whose last part holds a single colon and no arity is found by the
+/// name after its last colon when the search ranks its definition below the
+/// top 50: Kong's `Schema:validate` behind 64 plugin schemas' `validate`.
+#[test]
+fn a_colon_spelling_the_search_leaves_out_is_found_by_the_name_after_its_colon() {
+    let owned = kong_schema_files();
+    let files: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let fixture = Fixture::new(&files);
+    for symbol in [
+        "Schema:validate",
+        "schema.Schema:validate",
+        "db.schema.Schema:validate",
+        "Schema.validate",
+    ] {
+        names_on_every_surface(
+            &fixture,
+            symbol,
+            "kong/db/schema/init.lua:4",
+            Some("kong/plugins/"),
+            "Schema::validate@kong/db/schema/init.lua:4",
+        );
+    }
 }
 
 /// An Erlang remote call keeps its answers: `my_server:start/0` and

@@ -1206,6 +1206,72 @@ mod tests {
         );
     }
 
+    /// The exact-name fallback of a name whose last part holds a lone colon
+    /// and no arity keys on the part after its last colon: Kong's
+    /// `Schema:validate`, which the search ranks below its cut behind the
+    /// plugins' own `validate`s, is found by the name `validate`.
+    #[test]
+    fn a_colon_spelling_the_search_leaves_out_is_found_by_the_name_after_its_colon() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("codegraph.db")).unwrap();
+        let lua = |kind: NodeKind, name: &str, qualified: &str, file: &str| {
+            let mut n = in_language(kind, name, qualified, file, Language::Lua);
+            if kind == NodeKind::File {
+                n.id = format!("file:{file}");
+            }
+            n
+        };
+        let mut nodes = vec![
+            lua(
+                NodeKind::File,
+                "init.lua",
+                "kong/db/schema/init.lua",
+                "kong/db/schema/init.lua",
+            ),
+            lua(
+                NodeKind::Method,
+                "validate",
+                "Schema::validate",
+                "kong/db/schema/init.lua",
+            ),
+        ];
+        for i in 0..64 {
+            let path = format!("kong/plugins/p{i:02}/schema.lua");
+            nodes.push(lua(NodeKind::File, "schema.lua", &path, &path));
+            nodes.push(lua(NodeKind::Method, "validate", "schema::validate", &path));
+        }
+        store.upsert_nodes(&nodes).unwrap();
+        let options = SearchOptions {
+            limit: Some(50),
+            ..SearchOptions::default()
+        };
+        for query in ["Schema:validate", "Schema::validate"] {
+            let hits = search_nodes(&store, query, &options, &HashSet::new()).unwrap();
+            assert!(
+                hits.iter()
+                    .all(|hit| hit.node.qualified_name != "Schema::validate"),
+                "the search's top 50 for {query} hold the method"
+            );
+        }
+        for query in [
+            "Schema:validate",
+            "schema.Schema:validate",
+            "db.schema.Schema:validate",
+            "Schema::validate",
+        ] {
+            assert_eq!(
+                located(&find_all_symbol_nodes(&store, query).unwrap()),
+                ["Schema::validate@kong/db/schema/init.lua"],
+                "{query}"
+            );
+            assert_eq!(
+                located(&qualified_symbol_matches(&store, query, &HashSet::new(), None).unwrap()),
+                ["Schema::validate@kong/db/schema/init.lua"],
+                "{query}"
+            );
+        }
+    }
+
     /// A store holding upstream's Go fixture as the extractor stores it.
     fn go_package_store(dir: &std::path::Path) -> Store {
         let mut store = Store::open(&dir.join("codegraph.db")).expect("open a store");
