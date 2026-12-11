@@ -49,7 +49,8 @@ use crate::outside_root::{
 };
 use crate::protocol::ToolResult;
 use crate::query_paths::{
-    QueryLineAnchor, extract_query_paths_with_probes, query_might_contain_paths,
+    PathTable, QueryLineAnchor, extract_query_paths_with_probes, query_might_contain_paths,
+    query_reads_back,
 };
 
 /// Default caller/callee recursion depth for callers/callees tools. The upstream
@@ -191,6 +192,11 @@ pub struct CodeGraphEngine {
     /// seeds look up the same qualified tokens, and on a large index each
     /// lookup can scan every node. `execute` clears it before every tool call.
     symbol_memo: RefCell<HashMap<String, AllSymbols>>,
+    /// The file table an explore call reads a cut note's follow-up against
+    /// ([`Self::cut_note_reads_back`]): the one its own query's paths were
+    /// read against, or else the store's, read when the first note is about
+    /// to be written. `handle_explore` clears it before it starts.
+    note_paths: RefCell<Option<PathTable>>,
 }
 
 impl CodeGraphEngine {
@@ -237,6 +243,7 @@ impl CodeGraphEngine {
             source_citations: RefCell::new(HashSet::new()),
             answer_files: RefCell::new(BTreeSet::new()),
             symbol_memo: RefCell::new(HashMap::new()),
+            note_paths: RefCell::new(None),
         })
     }
 
@@ -1396,6 +1403,7 @@ impl CodeGraphEngine {
     /// sibling renders symbol by symbol ([`Self::render_per_symbol`]). The
     /// differences of mechanism are in KNOWN_DIFFS.md.
     fn handle_explore(&self, args: &Value) -> anyhow::Result<ToolResult> {
+        *self.note_paths.borrow_mut() = None;
         let query = match require_string(args, "query") {
             Ok(q) => q,
             Err(msg) => return Ok(ToolResult::error(msg)),
@@ -1419,23 +1427,27 @@ impl CodeGraphEngine {
             .clamp(1, 20);
 
         let path_extraction = if query_might_contain_paths(&query) {
-            let indexed_paths = self
-                .store
-                .all_files()?
-                .into_iter()
-                .map(|file| file.path)
-                .collect::<Vec<_>>();
-            extract_query_paths_with_probes(
+            let table = PathTable::new(
+                self.store
+                    .all_files()?
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect(),
+            );
+            let extraction = extract_query_paths_with_probes(
                 &query,
-                &indexed_paths,
+                &table,
                 max_files.min(8),
                 Some(&|relative| project_regular_file_exists(&self.project_root, relative)),
                 Some(&|symbol| self.files_defining_symbol(symbol)),
-            )
+            );
+            // A cut note's follow-up is read against the same table.
+            *self.note_paths.borrow_mut() = Some(table);
+            extraction
         } else {
             extract_query_paths_with_probes(
                 &query,
-                &[],
+                &PathTable::default(),
                 max_files.min(8),
                 Some(&|relative| project_regular_file_exists(&self.project_root, relative)),
                 None,
@@ -2278,6 +2290,34 @@ impl CodeGraphEngine {
         diagnostics
     }
 
+    /// Whether explore reads the follow-up a note on lines `from..=to` of
+    /// `file_path` names back as exactly that file and those lines
+    /// ([`query_reads_back`]), against this call's file table. A path explore
+    /// cannot read back that way (one a later case-only twin answers, a root
+    /// path under four characters, one whose opening quote or bracket a query
+    /// strips when what is left also names another file, or one holding
+    /// whitespace text output writes as it is) gets no note; its hole keeps the bare gap marker. A
+    /// table the store cannot list is empty, so no note is written.
+    fn cut_note_reads_back(
+        &self,
+        file_path: &str,
+        from: usize,
+        to: usize,
+        budget: &ExploreOutputBudget,
+    ) -> bool {
+        let mut cell = self.note_paths.borrow_mut();
+        let table =
+            cell.get_or_insert_with(|| PathTable::new(self.store.file_paths().unwrap_or_default()));
+        query_reads_back(
+            &cut_note_query(file_path, from, to),
+            table,
+            follow_up_max_pins(budget),
+            file_path,
+            from,
+            to,
+        )
+    }
+
     /// Upstream's per-symbol view (`tools.ts` b635dd46 6039-6288), for a file
     /// that is one of many interchangeable implementations or that the spine
     /// runs through among off-path named methods: the methods the question is
@@ -2519,13 +2559,11 @@ impl CodeGraphEngine {
                     let hole_end = windows.get(k + 1).map_or(end + 1, |next| next.0 + 1) - 1;
                     let mut text = number_source_lines_at(&file_lines[lo..hi], lo + 1);
                     if hole_end > hi {
-                        text.push_str(&format!(
-                            "\n… lines {}-{hole_end} of `{}` elided — codegraph_explore `{}:{}-{hole_end}` returns them",
-                            hi + 1,
-                            n.name,
-                            escape_name(file_path),
-                            hi + 1
-                        ));
+                        if self.cut_note_reads_back(file_path, hi + 1, hole_end, ctx.budget) {
+                            text.push_str(&elided_body_note(file_path, &n.name, hi + 1, hole_end));
+                        } else {
+                            text.push_str("\n\n... (gap) ...");
+                        }
                     }
                     parts.push((lo + 1, hi, text));
                 }
@@ -2864,6 +2902,15 @@ impl CodeGraphEngine {
                         .filter(|&&line| line > 0)
                         .map(|&line| line as usize),
                     continuation: false,
+                    named: subgraph.named_seed_ids.contains(&n.id)
+                        || ctx.flow.named_node_ids.contains(&n.id),
+                    // A whole-file envelope the filter above keeps (a file,
+                    // module, namespace or component over half the file) is
+                    // no body a cut note names: upstream keeps none among a
+                    // cluster's members (`ENVELOPE_KINDS`).
+                    definition: (!(is_whole_file_envelope(n.kind)
+                        && (n.end_line - n.start_line + 1) as usize > total_lines / 2))
+                        .then_some((start, end)),
                 }
             })
             // Drop ranges whose start is past EOF (a fully-stale node).
@@ -2892,6 +2939,8 @@ impl CodeGraphEngine {
                 spine: false,
                 spine_call_line: None,
                 continuation: false,
+                named: false,
+                definition: None,
             });
         }
         ranges.sort_by_key(|r| r.start);
@@ -3044,7 +3093,24 @@ impl CodeGraphEngine {
         // Flow's spine — rather than incidental context that merely sits within
         // `gap_threshold` of one (#2062; upstream `isProtectedMember`, b635dd46
         // 6731).
-        let is_protected = |s: &(usize, usize, u32, bool)| s.2 >= NAMED_IMPORTANCE || s.3;
+        let is_protected = |s: &MemberSpan| s.importance >= NAMED_IMPORTANCE || s.spine;
+        // The order a cluster's members are kept in (upstream `byImportance`,
+        // v1.6.4 `tools.ts` 7207-7213): protected first, then an exact target,
+        // then the spine, importance, a definition the query named ahead of one
+        // its search only matched, and only then the shorter span and the
+        // earlier start. Among members of one importance the shorter span used
+        // to win, so a one-line search hit took the room beside an exact target
+        // and priced out the function the query named (#2486).
+        let member_order = |a: &MemberSpan, b: &MemberSpan| {
+            is_protected(b)
+                .cmp(&is_protected(a))
+                .then((b.importance >= EXACT_IMPORTANCE).cmp(&(a.importance >= EXACT_IMPORTANCE)))
+                .then(b.spine.cmp(&a.spine))
+                .then(b.importance.cmp(&a.importance))
+                .then(b.named.cmp(&a.named))
+                .then((a.end - a.start).cmp(&(b.end - b.start)))
+                .then(a.start.cmp(&b.start))
+        };
         // Member ranges re-merged in source order and padded into windows, so
         // adjacent survivors read as one block.
         let member_windows = |spans: &[(usize, usize)]| -> Vec<(usize, usize)> {
@@ -3080,7 +3146,7 @@ impl CodeGraphEngine {
                 .spans
                 .iter()
                 .filter(|s| is_protected(s))
-                .map(|s| (s.0, s.1))
+                .map(|s| (s.start, s.end))
                 .collect::<Vec<_>>();
             if core.is_empty() {
                 0
@@ -3089,26 +3155,20 @@ impl CodeGraphEngine {
             }
         };
         // The cluster's protected members always, then its incidental members
-        // (most important, smallest, earliest first) while the windows still fit
-        // `cap`. `None` when every member fits, or when the protected core alone
-        // overruns `room` and the ordinary windowing has to cut it.
+        // (in `member_order`) while the windows still fit `cap`. `None` when
+        // every member fits, or when the protected core alone overruns `room`
+        // and the ordinary windowing has to cut it.
         let shrink_to_members =
             |c: &Cluster, room: usize, cap: usize| -> Option<Vec<(usize, usize)>> {
                 if c.spans.len() < 2 {
                     return None;
                 }
                 let mut order = c.spans.clone();
-                order.sort_by(|a, b| {
-                    is_protected(b)
-                        .cmp(&is_protected(a))
-                        .then(b.2.cmp(&a.2))
-                        .then((a.1 - a.0).cmp(&(b.1 - b.0)))
-                        .then(a.0.cmp(&b.0))
-                });
+                order.sort_by(member_order);
                 let mut kept: Vec<(usize, usize)> = Vec::new();
                 for span in &order {
                     let mut candidate = kept.clone();
-                    candidate.push((span.0, span.1));
+                    candidate.push((span.start, span.end));
                     let cost = bare_len(&member_windows(&candidate));
                     if kept.is_empty() || is_protected(span) {
                         if cost > room {
@@ -3132,7 +3192,7 @@ impl CodeGraphEngine {
         // Per-cluster render state lives in a Vec indexed parallel to `clusters`,
         // never in a HashSet that is then iterated: emission order must come from
         // the index, not from hash order, or the output stops being byte-stable.
-        let mut rendered_clusters: Vec<Option<Vec<(usize, usize)>>> = vec![None; clusters.len()];
+        let mut rendered_clusters: Vec<Option<ClusterWindows>> = vec![None; clusters.len()];
         let mut projected = 0usize;
         let mut chosen_count = 0usize;
         let mut any_cluster_windowed = false;
@@ -3140,8 +3200,8 @@ impl CodeGraphEngine {
         let exact_spans = |c: &Cluster| -> Vec<(usize, usize)> {
             c.spans
                 .iter()
-                .filter(|s| s.2 >= EXACT_IMPORTANCE)
-                .map(|s| (s.0, s.1))
+                .filter(|s| s.importance >= EXACT_IMPORTANCE)
+                .map(|s| (s.start, s.end))
                 .collect()
         };
         let exact_core_cost = |c: &Cluster| -> usize {
@@ -3187,33 +3247,30 @@ impl CodeGraphEngine {
         // the whole room goes to that head unless it would leave a focus line
         // uncovered, and then 60% of it. Focus lines still uncovered get a
         // window each from an even share of what is left, carried forward, and
-        // only when one of `MIN_WINDOW_LINES` fits its share.
-        let exact_render = |c: &Cluster, room: usize, cap: usize| -> (Vec<(usize, usize)>, bool) {
+        // only when one of `MIN_WINDOW_LINES` fits its share. Only that last
+        // shape is a ceiling cut of the cluster, whose bodies say where they
+        // were cut; the members kept whole are not.
+        let exact_render = |c: &Cluster, room: usize, cap: usize| -> ClusterWindows {
             let (start_idx, end_idx) = span_of(c);
             if range_cost(start_idx, end_idx) <= cap.min(room) {
-                return (vec![(start_idx, end_idx)], false);
+                return ClusterWindows::whole(start_idx, end_idx);
             }
             let exact = exact_spans(c);
             let core = member_windows(&exact);
             let focuses = exact_focuses_in(c);
-            let mut windows = if bare_len(&core) <= room {
-                let mut order: Vec<(usize, usize, u32, bool)> = c
+            let cut_by_ceiling = bare_len(&core) > room;
+            let mut windows = if !cut_by_ceiling {
+                let mut order: Vec<MemberSpan> = c
                     .spans
                     .iter()
-                    .filter(|s| s.2 < EXACT_IMPORTANCE)
+                    .filter(|s| s.importance < EXACT_IMPORTANCE)
                     .copied()
                     .collect();
-                order.sort_by(|a, b| {
-                    is_protected(b)
-                        .cmp(&is_protected(a))
-                        .then(b.2.cmp(&a.2))
-                        .then((a.1 - a.0).cmp(&(b.1 - b.0)))
-                        .then(a.0.cmp(&b.0))
-                });
+                order.sort_by(member_order);
                 let mut kept = exact;
                 for span in order {
                     let mut candidate = kept.clone();
-                    candidate.push((span.0, span.1));
+                    candidate.push((span.start, span.end));
                     let limit = if is_protected(&span) {
                         room
                     } else {
@@ -3266,7 +3323,11 @@ impl CodeGraphEngine {
                 }
             }
             let whole = merged.len() == 1 && merged[0] == (start_idx, end_idx);
-            (merged, !whole)
+            ClusterWindows {
+                windows: merged,
+                windowed: !whole,
+                ceiling_focus: cut_by_ceiling.then_some(focuses),
+            }
         };
         // A cluster's incidental members may only use what is left once every
         // lower-ranked cluster's protected members are paid for, and in a
@@ -3274,28 +3335,37 @@ impl CodeGraphEngine {
         // so a window from the head no longer cuts a named body's tail. Its own
         // protected members are never held back (#2062).
         // An exact cluster renders by `exact_render`, with the same hold-back.
-        let guarded_render =
-            |c: &Cluster, room: usize, owed_below: usize| -> (Vec<(usize, usize)>, bool) {
-                if c.max_importance >= EXACT_IMPORTANCE {
-                    let cap = room.saturating_sub(owed_below);
-                    return exact_render(c, room, cap);
-                }
-                let has_protected = c.spans.iter().any(is_protected);
-                let cap = match (owed_below > 0, has_protected) {
-                    (true, _) => Some(room.saturating_sub(owed_below)),
-                    (false, true) => Some(room),
-                    (false, false) => None,
-                };
-                if let Some(cap) = cap {
-                    let (start_idx, end_idx) = span_of(c);
-                    if range_cost(start_idx, end_idx) > cap.min(room)
-                        && let Some(windows) = shrink_to_members(c, room, cap)
-                    {
-                        return (windows, true);
-                    }
-                }
-                window_cluster(c, room, &focuses_in(c))
+        let guarded_render = |c: &Cluster, room: usize, owed_below: usize| -> ClusterWindows {
+            if c.max_importance >= EXACT_IMPORTANCE {
+                let cap = room.saturating_sub(owed_below);
+                return exact_render(c, room, cap);
+            }
+            let has_protected = c.spans.iter().any(is_protected);
+            let cap = match (owed_below > 0, has_protected) {
+                (true, _) => Some(room.saturating_sub(owed_below)),
+                (false, true) => Some(room),
+                (false, false) => None,
             };
+            if let Some(cap) = cap {
+                let (start_idx, end_idx) = span_of(c);
+                if range_cost(start_idx, end_idx) > cap.min(room)
+                    && let Some(windows) = shrink_to_members(c, room, cap)
+                {
+                    return ClusterWindows {
+                        windows,
+                        windowed: true,
+                        ceiling_focus: None,
+                    };
+                }
+            }
+            let focuses = focuses_in(c);
+            let (windows, windowed) = window_cluster(c, room, &focuses);
+            ClusterWindows {
+                windows,
+                windowed,
+                ceiling_focus: Some(focuses),
+            }
+        };
         // What the exact members of every exact cluster ranked below position
         // `p` cost. Several exact targets can land in different clusters of one
         // big file, and the one ranked first would spend the whole room on its
@@ -3318,10 +3388,10 @@ impl CodeGraphEngine {
             let owed_below = owed_from[rank + 1];
             if chosen_count == 0 {
                 let room = hold_back(&clusters[idx], rank, ceiling);
-                let (windows, windowed) = guarded_render(&clusters[idx], room, owed_below);
-                projected += bare_len(&windows);
-                any_cluster_windowed |= windowed;
-                rendered_clusters[idx] = Some(windows);
+                let rendered = guarded_render(&clusters[idx], room, owed_below);
+                projected += bare_len(&rendered.windows);
+                any_cluster_windowed |= rendered.windowed;
+                rendered_clusters[idx] = Some(rendered);
                 chosen_count += 1;
                 continue;
             }
@@ -3346,26 +3416,53 @@ impl CodeGraphEngine {
             if room < range_cost(start_idx, floor_end) {
                 continue;
             }
-            let (windows, windowed) = guarded_render(&clusters[idx], room, owed_below);
-            any_cluster_windowed |= windowed;
-            projected += bare_len(&windows) + GAP_MARKER.len();
-            rendered_clusters[idx] = Some(windows);
+            let rendered = guarded_render(&clusters[idx], room, owed_below);
+            any_cluster_windowed |= rendered.windowed;
+            projected += bare_len(&rendered.windows) + GAP_MARKER.len();
+            rendered_clusters[idx] = Some(rendered);
             chosen_count += 1;
         }
 
         // Emit chosen clusters in source order, each window a part named by its
-        // 1-based line span.
+        // 1-based line span. A body a ceiling window cut ends with the note the
+        // per-symbol view writes, paid for by the window's own last lines
+        // ([`note_cut_windows`], #2486).
         let mut parts: Vec<(usize, usize, String)> = Vec::new();
         let mut symbols: Vec<String> = Vec::new();
         for (i, cluster) in clusters.iter().enumerate() {
-            let Some(windows) = rendered_clusters[i].as_ref() else {
+            let Some(rendered) = rendered_clusters[i].as_ref() else {
                 continue;
             };
-            parts.extend(
-                windows
-                    .iter()
-                    .map(|&(lo, hi)| (lo + 1, hi, render_range(lo, hi))),
-            );
+            match &rendered.ceiling_focus {
+                Some(focus) => {
+                    let (_, source_end) = span_of(cluster);
+                    let cut = CeilingCut {
+                        source_end,
+                        definitions: &cluster.definitions,
+                        focus,
+                    };
+                    let reads_back = |from: usize, to: usize| {
+                        self.cut_note_reads_back(file_path, from, to, ctx.budget)
+                    };
+                    parts.extend(
+                        note_cut_windows(
+                            file_lines,
+                            file_path,
+                            &rendered.windows,
+                            &cut,
+                            &reads_back,
+                        )
+                        .into_iter()
+                        .map(|(lo, hi, note)| (lo + 1, hi, render_range(lo, hi) + &note)),
+                    );
+                }
+                None => parts.extend(
+                    rendered
+                        .windows
+                        .iter()
+                        .map(|&(lo, hi)| (lo + 1, hi, render_range(lo, hi))),
+                ),
+            }
             symbols.extend(cluster.symbols.iter().cloned());
         }
         // Gap names (#1711) are paid from what selection left of this file's
@@ -5542,6 +5639,49 @@ struct ClusterRange {
     /// The window of an oversize spine method after its head: it renders, but
     /// names nothing the head does not already name.
     continuation: bool,
+    /// A definition the query named, or one of the Flow's named nodes
+    /// (upstream `named`, #2486).
+    named: bool,
+    /// The symbol's own lines, kept whole when an oversize spine method is
+    /// cut to its windows; `None` for an anchored line span.
+    definition: Option<(usize, usize)>,
+}
+
+/// One member's 1-based source range in a [`Cluster`], with what orders it
+/// when the cluster has to shrink.
+#[derive(Clone, Copy)]
+struct MemberSpan {
+    start: usize,
+    end: usize,
+    importance: u32,
+    /// On the Flow's spine.
+    spine: bool,
+    /// A definition the query named, or one of the Flow's named nodes.
+    named: bool,
+}
+
+/// What a cluster renders as: windows of its padded span, 0-based with an
+/// exclusive end.
+#[derive(Clone)]
+struct ClusterWindows {
+    windows: Vec<(usize, usize)>,
+    /// The windows leave some of the cluster's lines out.
+    windowed: bool,
+    /// The focus lines the windows were grown around, when they are a
+    /// ceiling cut of the cluster's whole span; a body such a window cuts says
+    /// where (#2486). `None` for a cluster sent whole and for members kept
+    /// whole.
+    ceiling_focus: Option<Vec<usize>>,
+}
+
+impl ClusterWindows {
+    fn whole(start_idx: usize, end_idx: usize) -> Self {
+        Self {
+            windows: vec![(start_idx, end_idx)],
+            windowed: false,
+            ceiling_focus: None,
+        }
+    }
 }
 
 /// A merged run of adjacent ranges (`tools.ts:2744-2771`).
@@ -5552,10 +5692,12 @@ struct Cluster {
     /// Every member's name, kind and definition line, so the header can name
     /// the ones a trim cut (#1711).
     members: Vec<ElidedSymbol>,
-    /// Every member's `(start, end, importance, on the spine)` source range,
-    /// 1-based, so a cluster can render its protected members without its
-    /// incidental ones (#2062).
-    spans: Vec<(usize, usize, u32, bool)>,
+    /// Every member's source range, so a cluster can render its protected
+    /// members without its incidental ones (#2062).
+    spans: Vec<MemberSpan>,
+    /// Every member definition's `(start, end, name)`, 1-based: what a cut
+    /// note names (#2486).
+    definitions: Vec<(usize, usize, String)>,
     score: u32,
     max_importance: u32,
     /// Holds a spine node (upstream `hasSpine`).
@@ -5572,6 +5714,7 @@ impl Cluster {
             symbols: Vec::new(),
             members: Vec::new(),
             spans: Vec::new(),
+            definitions: Vec::new(),
             score: 0,
             max_importance: 0,
             has_spine: false,
@@ -5588,7 +5731,21 @@ impl Cluster {
             self.symbols.push(r.label.clone());
             self.members.push(r.member.clone());
         }
-        self.spans.push((r.start, r.end, r.importance, r.spine));
+        self.spans.push(MemberSpan {
+            start: r.start,
+            end: r.end,
+            importance: r.importance,
+            spine: r.spine,
+            named: r.named,
+        });
+        if let Some((start, end)) = r.definition
+            && !self
+                .definitions
+                .iter()
+                .any(|d| d.0 == start && d.1 == end && d.2 == r.member.name)
+        {
+            self.definitions.push((start, end, r.member.name.clone()));
+        }
         self.score += r.importance;
         self.max_importance = self.max_importance.max(r.importance);
         self.has_spine |= r.spine;
@@ -5725,6 +5882,118 @@ fn window_to_ceiling(
     }
     let covers_all = merged.len() == 1 && merged[0] == (start_idx, end_idx);
     (merged, !covers_all)
+}
+
+/// The note a body cut short carries where it is cut: which of its lines
+/// were left out, and the explore query that returns them. A line range is a
+/// query explore renders as exactly that span, so the rest is one call away;
+/// asking for the symbol by name again would return the same window
+/// (upstream `elidedBodyNote`, #2486).
+fn elided_body_note(file_path: &str, name: &str, from: usize, to: usize) -> String {
+    format!(
+        "\n… lines {from}-{to} of `{name}` elided — codegraph_explore `{}` returns them",
+        cut_note_query(file_path, from, to)
+    )
+}
+
+/// The follow-up [`elided_body_note`] names: the path as text output writes
+/// it, then the line range.
+fn cut_note_query(file_path: &str, from: usize, to: usize) -> String {
+    format!("{}:{from}-{to}", escape_name(file_path))
+}
+
+/// What a follow-up explore call pins at most: its `maxFiles` default, as
+/// `handle_explore` caps it for path pins.
+fn follow_up_max_pins(budget: &ExploreOutputBudget) -> usize {
+    budget.default_max_files.clamp(1, 20).min(8)
+}
+
+/// What [`note_cut_windows`] needs of the cluster a ceiling window cut.
+struct CeilingCut<'a> {
+    /// The cluster's padded span end, 0-based exclusive. No note runs past it,
+    /// so a window that reaches it, which was not cut, gets none; nor does an
+    /// oversize spine method's definition, which can run on past its cluster,
+    /// claim lines another cluster may show.
+    source_end: usize,
+    /// The cluster's member definitions, `(start, end, name)`, 1-based.
+    definitions: &'a [(usize, usize, String)],
+    /// The 1-based focus lines the windows were grown around.
+    focus: &'a [usize],
+}
+
+/// Each of `windows` (a ceiling cut of a cluster's span, 0-based with an
+/// exclusive end, sorted) as `(lo, hi, note)`: where a window ends inside a
+/// member definition's body, the note names the lines it left out, up to the
+/// member's end or the next window. The innermost member wins, so a method
+/// cut inside a class names the method (upstream `noteCutBodies`, #2486).
+///
+/// Each note is paid for by the window it ends, which gives up lines from its
+/// end until it costs no more than it did. Never its member's first line, a
+/// focus line, a line of the window's first [`MIN_WINDOW_LINES`], or a line
+/// of a member the window shows whole. So a note costs a line or two of the
+/// body it is cut from and nothing anywhere else; a window that cannot pay
+/// goes out as it was, without a note. So does one whose note's follow-up
+/// `reads_back(from, to)` says explore would not read back as this file and
+/// those lines ([`CodeGraphEngine::cut_note_reads_back`]).
+fn note_cut_windows(
+    file_lines: &[&str],
+    file_path: &str,
+    windows: &[(usize, usize)],
+    cut: &CeilingCut<'_>,
+    reads_back: &dyn Fn(usize, usize) -> bool,
+) -> Vec<(usize, usize, String)> {
+    windows
+        .iter()
+        .enumerate()
+        .map(|(i, &(lo, hi))| {
+            let unchanged = (lo, hi, String::new());
+            let Some(host) = cut
+                .definitions
+                .iter()
+                .filter(|d| d.0 <= hi && d.1 > hi)
+                .min_by_key(|d| d.1 - d.0)
+            else {
+                return unchanged;
+            };
+            let hole_end = host
+                .1
+                .min(windows.get(i + 1).map_or(usize::MAX, |next| next.0))
+                .min(cut.source_end);
+            let mut lowest = (lo + MIN_WINDOW_LINES).max(host.0);
+            for &line in cut.focus {
+                if line > lo && line <= hi {
+                    lowest = lowest.max(line);
+                }
+            }
+            for d in cut.definitions {
+                if d.0 > lo && d.1 <= hi {
+                    lowest = lowest.max(d.1);
+                }
+            }
+            let original = rendered_range_cost(file_lines, lo, hi);
+            let mut cost = original;
+            let mut end = hi;
+            while end >= lowest {
+                let note = if hole_end > end {
+                    elided_body_note(file_path, &host.2, end + 1, hole_end)
+                } else {
+                    String::new()
+                };
+                if cost + note.len() <= original {
+                    // Whether the follow-up reads back turns on the path, not
+                    // on where the window ends, so asking once is enough.
+                    if !note.is_empty() && !reads_back(end + 1, hole_end) {
+                        return unchanged;
+                    }
+                    return (lo, end, note);
+                }
+                // Give up line `end`: its number, tab, text and separator.
+                cost -= decimal_width(end) + 1 + file_lines[end - 1].len() + 1;
+                end -= 1;
+            }
+            unchanged
+        })
+        .collect()
 }
 
 /// Cuts each oversize spine method among `ranges` (sorted by start) to its
@@ -7108,6 +7377,16 @@ fn is_container(kind: NodeKind) -> bool {
     )
 }
 
+/// Upstream's `ENVELOPE_KINDS` (v1.6.4 `tools.ts` 6853) beyond
+/// [`is_container`]: kinds whose node can wrap a whole file.
+fn is_whole_file_envelope(kind: NodeKind) -> bool {
+    is_container(kind)
+        || matches!(
+            kind,
+            NodeKind::File | NodeKind::Module | NodeKind::Namespace | NodeKind::Component
+        )
+}
+
 fn is_meaningful_kind(kind: NodeKind) -> bool {
     matches!(
         kind,
@@ -7942,6 +8221,7 @@ mod tests {
                 source_citations: RefCell::new(HashSet::new()),
                 answer_files: RefCell::new(BTreeSet::new()),
                 symbol_memo: RefCell::new(HashMap::new()),
+                note_paths: RefCell::new(None),
             }),
             root: base,
         }
@@ -17970,6 +18250,483 @@ mod tests {
         assert!(
             (300..=360).all(|line| w725c_rendered(&section, line)),
             "{section}"
+        );
+    }
+
+    /// An exact cluster in a 300-line file: `first` over lines 1-60, the
+    /// exact one-liner method `title` at 63-64, and `second` over 67-106, all
+    /// one cluster. The room holds the exact method beside one of the two
+    /// long members but not beside both.
+    fn member_order_fixture() -> (Vec<String>, Node, Node, Node) {
+        let file = "src/report.ts";
+        let lines = w725c_lines(300, 55);
+        let first = node("buildReport", file, 1, 60, NodeKind::Function);
+        let title = node("title", file, 63, 64, NodeKind::Method);
+        let second = node("path", file, 67, 106, NodeKind::Function);
+        (lines, first, title, second)
+    }
+
+    /// #2486 rule 1: among members of one importance, the definition the
+    /// query named goes ahead of a search hit it only matched, before the
+    /// shorter span wins (upstream `byImportance`, v1.6.4 `tools.ts`
+    /// 7207-7213). Both are entry points here; the shorter `path` used to take
+    /// the room beside the exact method and price out `buildReport`.
+    #[test]
+    fn an_exact_cluster_keeps_a_named_member_before_a_shorter_search_hit() {
+        let engine = test_engine();
+        let (owned, named, title, hit) = member_order_fixture();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut sg = subgraph_with(
+            vec![named.clone(), title.clone(), hit.clone()],
+            vec![hit.id.clone(), named.id.clone()],
+        );
+        sg.exact_ids.push(title.id.clone());
+        sg.named_seed_ids.push(named.id.clone());
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let section = engine
+            .render_explore_file(
+                &sg,
+                "src/report.ts",
+                &file_lines,
+                "typescript",
+                &render_ctx(&budget, &[]),
+            )
+            .section;
+        assert!(w725c_rendered(&section, 63), "{section}");
+        assert!(
+            (1..=60).all(|line| w725c_rendered(&section, line)),
+            "the named member renders whole\n{section}"
+        );
+    }
+
+    /// The order's spine key (upstream `byImportance`): a member on the
+    /// Flow's spine goes ahead of a more important one off it, so the exact
+    /// cluster's room beside its target goes to the call path.
+    #[test]
+    fn an_exact_cluster_keeps_a_spine_member_before_a_more_important_one() {
+        let engine = test_engine();
+        let (owned, spine, title, hit) = member_order_fixture();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut sg = subgraph_with(
+            vec![spine.clone(), title.clone(), hit.clone()],
+            vec![hit.id.clone()],
+        );
+        sg.exact_ids.push(title.id.clone());
+        let flow = FlowSection {
+            path_node_ids: [spine.id.clone()].into_iter().collect(),
+            path_files: ["src/report.ts".to_string()].into_iter().collect(),
+            ..FlowSection::default()
+        };
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let ctx = RenderCtx {
+            flow: &flow,
+            ..render_ctx(&budget, &[])
+        };
+        let section = engine
+            .render_explore_file(&sg, "src/report.ts", &file_lines, "typescript", &ctx)
+            .section;
+        assert!(w725c_rendered(&section, 63), "{section}");
+        assert!(
+            (1..=60).all(|line| w725c_rendered(&section, line)),
+            "the spine member renders whole\n{section}"
+        );
+    }
+
+    // === #2486: a body a ceiling window cuts says where =====================
+
+    /// 200 lines of 60 characters each.
+    fn cut_lines() -> Vec<String> {
+        w725c_lines(200, 60)
+    }
+
+    fn cut_of<'a>(
+        source_end: usize,
+        definitions: &'a [(usize, usize, String)],
+        focus: &'a [usize],
+    ) -> CeilingCut<'a> {
+        CeilingCut {
+            source_end,
+            definitions,
+            focus,
+        }
+    }
+
+    /// [`note_cut_windows`] for `path` in a project whose indexed files are
+    /// `paths`, the follow-up read back as `handle_explore` reads it.
+    fn notes_among(
+        paths: &[&str],
+        file_lines: &[&str],
+        path: &str,
+        windows: &[(usize, usize)],
+        cut: &CeilingCut<'_>,
+    ) -> Vec<(usize, usize, String)> {
+        let table = PathTable::new(paths.iter().map(|p| (*p).to_string()).collect());
+        let reads_back = |from: usize, to: usize| {
+            query_reads_back(&cut_note_query(path, from, to), &table, 8, path, from, to)
+        };
+        note_cut_windows(file_lines, path, windows, cut, &reads_back)
+    }
+
+    #[test]
+    fn a_cut_note_names_the_lines_left_out_and_is_paid_by_the_window() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(190, &defs, &[]),
+        );
+        let (lo, hi, note) = &out[0];
+        assert_eq!(*lo, 0);
+        assert!(*hi < 100, "the note is paid by the window's own last lines");
+        assert_eq!(
+            note,
+            &elided_body_note("src/a.ts", "build", hi + 1, 180),
+            "the note runs to the member's end"
+        );
+        let original = rendered_range_cost(&file_lines, 0, 100);
+        assert!(rendered_range_cost(&file_lines, 0, *hi) + note.len() <= original);
+        // The fewest lines that pay: one more line would overrun.
+        let longer = elided_body_note("src/a.ts", "build", hi + 2, 180);
+        assert!(rendered_range_cost(&file_lines, 0, hi + 1) + longer.len() > original);
+    }
+
+    #[test]
+    fn a_cut_note_stops_at_the_next_window_and_a_window_that_was_not_cut_has_none() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 190, "build".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100), (150, 193)],
+            &cut_of(193, &defs, &[]),
+        );
+        assert!(out[0].2.ends_with("-150` returns them"), "{}", out[0].2);
+        assert_eq!(out[1], (150, 193, String::new()));
+    }
+
+    #[test]
+    fn a_window_that_reaches_its_source_end_is_not_noted() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        // A spine method's definition can run past the cluster it sits in.
+        let defs = vec![(5, 199, "build".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(100, &defs, &[]),
+        );
+        assert_eq!(out, vec![(0, 100, String::new())]);
+    }
+
+    #[test]
+    fn a_cut_note_names_the_innermost_member() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![
+            (1, 190, "Report".to_string()),
+            (20, 150, "build".to_string()),
+        ];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(193, &defs, &[]),
+        );
+        assert!(out[0].2.contains("of `build` elided"), "{}", out[0].2);
+        assert!(out[0].2.ends_with("-150` returns them"), "{}", out[0].2);
+    }
+
+    #[test]
+    fn a_cut_note_never_gives_up_a_focus_line() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(190, &defs, &[99]),
+        );
+        assert_eq!(out, vec![(0, 100, String::new())], "line 99 must stay");
+    }
+
+    #[test]
+    fn a_cut_note_never_cuts_a_member_the_window_shows_whole() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string()), (60, 99, "step".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(190, &defs, &[]),
+        );
+        assert_eq!(out, vec![(0, 100, String::new())], "`step` stays whole");
+    }
+
+    #[test]
+    fn a_cut_note_never_gives_up_its_members_first_line() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(99, 180, "build".to_string())];
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, 100)],
+            &cut_of(190, &defs, &[]),
+        );
+        assert_eq!(out, vec![(0, 100, String::new())], "line 99 starts `build`");
+    }
+
+    #[test]
+    fn a_window_shorter_than_the_minimum_goes_out_without_a_note() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(1, 180, "build".to_string())];
+        let short = MIN_WINDOW_LINES - 1;
+        let out = notes_among(
+            &["src/a.ts"],
+            &file_lines,
+            "src/a.ts",
+            &[(0, short)],
+            &cut_of(190, &defs, &[]),
+        );
+        assert_eq!(out, vec![(0, short, String::new())]);
+    }
+
+    /// An exact body too long for the room is windowed from its first line,
+    /// and the window says which of its lines it left out.
+    #[test]
+    fn an_exact_body_cut_by_the_ceiling_says_where() {
+        let engine = test_engine();
+        let file = "src/run.ts";
+        put_file(&engine, &file_rec(file, Language::TypeScript, 1));
+        let owned = w725c_lines(400, 55);
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let run = node("runAll", file, 10, 300, NodeKind::Method);
+        let mut sg = subgraph_with(vec![run.clone()], vec![run.id.clone()]);
+        sg.exact_ids.push(run.id.clone());
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let section = engine
+            .render_explore_file(
+                &sg,
+                file,
+                &file_lines,
+                "typescript",
+                &render_ctx(&budget, &[]),
+            )
+            .section;
+        assert!(w725c_rendered(&section, 10), "{section}");
+        assert!(
+            section.contains("-300 of `runAll` elided — codegraph_explore `src/run.ts:"),
+            "{section}"
+        );
+    }
+
+    /// A file node the cluster holds spans the whole file, so a window cut
+    /// past every symbol ends inside it; that is no body to name, as upstream
+    /// keeps no whole-file envelope among a cluster's members.
+    #[test]
+    fn a_cut_note_never_names_the_file_itself() {
+        let engine = test_engine();
+        let file = "src/run.ts";
+        let owned = w725c_lines(400, 55);
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        // The file node merges the two entry points, a hundred lines apart,
+        // into one cluster too long for the room, so the head window ends
+        // between them, inside nothing but the file.
+        let whole = node("run.ts", file, 1, 400, NodeKind::File);
+        let start = node("runAll", file, 1, 50, NodeKind::Function);
+        let finish = node("finishAll", file, 151, 250, NodeKind::Function);
+        let sg = subgraph_with(
+            vec![whole, start.clone(), finish.clone()],
+            vec![start.id.clone(), finish.id.clone()],
+        );
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let rendered = engine.render_explore_file(
+            &sg,
+            file,
+            &file_lines,
+            "typescript",
+            &render_ctx(&budget, &[]),
+        );
+        assert!(rendered.clipped, "{}", rendered.section);
+        assert!(
+            w725c_rendered(&rendered.section, 60),
+            "{}",
+            rendered.section
+        );
+        assert!(
+            !w725c_rendered(&rendered.section, 150),
+            "{}",
+            rendered.section
+        );
+        assert!(
+            !rendered.section.contains("of `run.ts` elided"),
+            "{}",
+            rendered.section
+        );
+    }
+
+    /// explore splits a query on whitespace, so a note naming a path that
+    /// text output writes with whitespace would send the reader to words
+    /// that are not that file: such a window goes out as it was, as one that
+    /// cannot pay for its note does. A tab or a line separator is written as
+    /// an escape, which reads back, so its window keeps the note.
+    #[test]
+    fn a_window_of_a_path_holding_whitespace_goes_out_without_a_note() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string())];
+        for path in [
+            "my dir/a.ts",
+            "src/a b.ts",
+            "src/a\u{00A0}b.ts",
+            "src/a\u{3000}b.ts",
+        ] {
+            let out = notes_among(
+                &[path],
+                &file_lines,
+                path,
+                &[(0, 100)],
+                &cut_of(190, &defs, &[]),
+            );
+            assert_eq!(out, vec![(0, 100, String::new())], "{path:?}");
+        }
+        for (path, printed) in [
+            ("src/a\tb.ts", "src/a\\u{0009}b.ts"),
+            ("src/a\u{2028}b.ts", "src/a\\u{2028}b.ts"),
+        ] {
+            let out = notes_among(
+                &[path],
+                &file_lines,
+                path,
+                &[(0, 100)],
+                &cut_of(190, &defs, &[]),
+            );
+            let (_, hi, note) = &out[0];
+            assert!(*hi < 100, "{path:?}");
+            assert!(
+                note.ends_with(&format!(
+                    "codegraph_explore `{printed}:{}-180` returns them",
+                    hi + 1
+                )),
+                "{note}"
+            );
+        }
+    }
+
+    /// A note is written only where explore reads its follow-up back as this
+    /// file and these lines; a path some other file answers, or one no query
+    /// word can name, keeps its window as it was.
+    #[test]
+    fn a_window_whose_follow_up_explore_reads_as_another_file_goes_out_without_a_note() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string())];
+        let noted = |paths: &[&str], path: &str| {
+            let out = notes_among(
+                paths,
+                &file_lines,
+                path,
+                &[(0, 100)],
+                &cut_of(190, &defs, &[]),
+            );
+            out[0] != (0, 100, String::new())
+        };
+        // Spelled alike but for case: the later path answers both spellings.
+        assert!(!noted(&["src/A.ts", "src/a.ts"], "src/A.ts"));
+        assert!(noted(&["src/A.ts", "src/a.ts"], "src/a.ts"));
+        // A root path under four characters is no query word explore reads.
+        assert!(!noted(&["a.c"], "a.c"));
+        assert!(noted(&["ab.c"], "ab.c"));
+        // An opening quote is stripped, so the rest of the path is matched
+        // as a suffix: alone it reads back, beside a namesake it pins both.
+        assert!(noted(&["'q/a.ts"], "'q/a.ts"));
+        assert!(!noted(&["'q/a.ts", "src/a.ts"], "'q/a.ts"));
+        // The last word of a path holding a space can name the file alone,
+        // but the words before it are left over, and the follow-up searches
+        // them too.
+        assert!(!noted(&["my dir/a.ts"], "my dir/a.ts"));
+    }
+
+    /// `runAll` (lines 10-300, an exact target on the Flow's spine) beside a
+    /// uniquely named `helper` in `file`: a god file, rendered symbol by
+    /// symbol, its `runAll` body windowed.
+    fn per_symbol_section(engine: &CodeGraphEngine, file: &str) -> String {
+        let owned = w725c_lines(400, 55);
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let run = node("runAll", file, 10, 300, NodeKind::Function);
+        let helper = node("helper", file, 320, 325, NodeKind::Function);
+        let mut sg = subgraph_with(vec![run.clone(), helper.clone()], vec![run.id.clone()]);
+        sg.exact_ids.push(run.id.clone());
+        let flow = FlowSection {
+            path_node_ids: [run.id.clone()].into_iter().collect(),
+            unique_named_node_ids: [helper.id].into_iter().collect(),
+            ..FlowSection::default()
+        };
+        let ctx = RenderCtx {
+            flow: &flow,
+            ..render_ctx(&budget, &[])
+        };
+        engine
+            .render_explore_file(&sg, file, &file_lines, "typescript", &ctx)
+            .section
+    }
+
+    /// The per-symbol view windows a body too long for its file and names
+    /// each hole with the query that returns it; in a file whose path holds
+    /// whitespace the hole keeps a bare gap marker instead.
+    #[test]
+    fn a_per_symbol_window_names_no_query_for_a_path_holding_whitespace() {
+        let engine = test_engine();
+        for file in ["src/run.ts", "my dir/run all.ts"] {
+            put_file(&engine, &file_rec(file, Language::TypeScript, 2));
+        }
+        let plain = per_symbol_section(&engine, "src/run.ts");
+        assert!(plain.contains("· focused"), "{plain}");
+        assert!(
+            plain.contains("-300 of `runAll` elided — codegraph_explore `src/run.ts:"),
+            "{plain}"
+        );
+        let spaced = per_symbol_section(&engine, "my dir/run all.ts");
+        assert!(spaced.contains("· focused"), "{spaced}");
+        assert!(w725c_rendered(&spaced, 10), "{spaced}");
+        assert!(!spaced.contains("elided — codegraph_explore"), "{spaced}");
+        assert!(spaced.contains("\n... (gap) ..."), "{spaced}");
+    }
+
+    /// The per-symbol view reads a note's follow-up back as the cluster
+    /// windows do: of two paths spelled alike but for case, the earlier one's
+    /// follow-up returns the other file, so its hole keeps a bare gap marker.
+    #[test]
+    fn a_per_symbol_window_names_no_query_explore_reads_as_another_file() {
+        let engine = test_engine();
+        for file in ["src/Run.ts", "src/run.ts"] {
+            put_file(&engine, &file_rec(file, Language::TypeScript, 2));
+        }
+        let earlier = per_symbol_section(&engine, "src/Run.ts");
+        assert!(earlier.contains("· focused"), "{earlier}");
+        assert!(w725c_rendered(&earlier, 10), "{earlier}");
+        assert!(!earlier.contains("elided — codegraph_explore"), "{earlier}");
+        assert!(earlier.contains("\n... (gap) ..."), "{earlier}");
+        let later = per_symbol_section(&engine, "src/run.ts");
+        assert!(
+            later.contains("-300 of `runAll` elided — codegraph_explore `src/run.ts:"),
+            "{later}"
         );
     }
 

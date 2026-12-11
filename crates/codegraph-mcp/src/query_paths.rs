@@ -4,6 +4,7 @@
 //! removed from the normal text query so bracketed routes and common basenames
 //! cannot dissolve into noisy symbol seeds.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -96,6 +97,39 @@ pub(crate) struct QueryLineAnchor {
     pub end: usize,
 }
 
+/// The indexed file table a query's paths resolve against, in the order the
+/// store lists it. Built once, so each query read against it pays only for
+/// its own words: a cut note's follow-up is read against the same table the
+/// query's own paths were ([`query_reads_back`]).
+#[derive(Default)]
+pub(crate) struct PathTable {
+    paths: Vec<String>,
+    /// Each path by its lower-case spelling; of two spelled alike, the later
+    /// one holds the key.
+    lower_to_original: BTreeMap<String, String>,
+    /// The extensionless kebab basenames, built the first time a query word
+    /// needs them.
+    stems: OnceCell<BTreeMap<String, Vec<String>>>,
+}
+
+impl PathTable {
+    pub(crate) fn new(paths: Vec<String>) -> Self {
+        let lower_to_original = paths
+            .iter()
+            .map(|path| (path.to_lowercase(), path.clone()))
+            .collect();
+        Self {
+            paths,
+            lower_to_original,
+            stems: OnceCell::new(),
+        }
+    }
+
+    fn stems(&self) -> &BTreeMap<String, Vec<String>> {
+        self.stems.get_or_init(|| build_basename_stems(&self.paths))
+    }
+}
+
 pub(crate) fn query_might_contain_paths(query: &str) -> bool {
     query.split_whitespace().any(|token| {
         let (stripped, _) = strip_wrapping(token);
@@ -111,7 +145,8 @@ pub(crate) fn extract_query_paths(
     indexed_paths: &[String],
     max_pins: usize,
 ) -> QueryPathExtraction {
-    extract_query_paths_with_probes(query, indexed_paths, max_pins, None, None)
+    let table = PathTable::new(indexed_paths.to_vec());
+    extract_query_paths_with_probes(query, &table, max_pins, None, None)
 }
 
 #[cfg(test)]
@@ -121,11 +156,13 @@ pub(crate) fn extract_query_paths_with_file_probe(
     max_pins: usize,
     exists_on_disk: &dyn Fn(&str) -> bool,
 ) -> QueryPathExtraction {
-    extract_query_paths_with_probes(query, indexed_paths, max_pins, Some(exists_on_disk), None)
+    let table = PathTable::new(indexed_paths.to_vec());
+    extract_query_paths_with_probes(query, &table, max_pins, Some(exists_on_disk), None)
 }
 
-/// Resolve the query's paths. Both probes are injected so this module stays
-/// free of the filesystem and the index, and neither may fail:
+/// Resolve the query's paths against `table`. Both probes are injected so
+/// this module stays free of the filesystem and the index, and neither may
+/// fail:
 ///
 /// - `exists_on_disk` tells a dotless path the index does not hold
 ///   (`scripts/deploy`) from slashed prose (`and/or`).
@@ -135,7 +172,7 @@ pub(crate) fn extract_query_paths_with_file_probe(
 ///   names are pinned and the rest set aside (upstream #2071).
 pub(crate) fn extract_query_paths_with_probes(
     query: &str,
-    indexed_paths: &[String],
+    table: &PathTable,
     max_pins: usize,
     exists_on_disk: Option<&dyn Fn(&str) -> bool>,
     symbol_files: Option<SymbolFiles<'_>>,
@@ -147,6 +184,7 @@ pub(crate) fn extract_query_paths_with_probes(
         line_anchors: Vec::new(),
         set_aside_matches: Vec::new(),
     };
+    let indexed_paths = table.paths.as_slice();
     if query.trim().is_empty() || (indexed_paths.is_empty() && exists_on_disk.is_none()) {
         return passthrough();
     }
@@ -166,10 +204,7 @@ pub(crate) fn extract_query_paths_with_probes(
     } else {
         MAX_MATCHES_PER_SPAN
     };
-    let lower_to_original = indexed_paths
-        .iter()
-        .map(|path| (path.to_lowercase(), path.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let lower_to_original = &table.lower_to_original;
     let tokens = query
         .split_whitespace()
         .map(str::to_string)
@@ -207,7 +242,7 @@ pub(crate) fn extract_query_paths_with_probes(
             continue;
         };
         candidates_examined += 1;
-        let resolved = resolve_readings(&readings, &lower_to_original, collect_limit);
+        let resolved = resolve_readings(&readings, lower_to_original, collect_limit);
         let collected = !resolved.matches.is_empty();
         let pinnable = if collected {
             narrowing.pinnable(&normalized, resolved.matches, &mut set_aside)
@@ -248,7 +283,6 @@ pub(crate) fn extract_query_paths_with_probes(
 
     // Extensionless kebab basenames run after explicit paths, which therefore
     // own the shared pin budget.
-    let stems = build_basename_stems(indexed_paths);
     for (index, token) in tokens.iter().enumerate() {
         if pinned.len() >= max_pins || candidates_examined >= MAX_CANDIDATE_SPANS {
             break;
@@ -261,7 +295,8 @@ pub(crate) fn extract_query_paths_with_probes(
             continue;
         }
         candidates_examined += 1;
-        let Some(matches) = stems
+        let Some(matches) = table
+            .stems()
             .get(&stripped.to_lowercase())
             .and_then(|matches| narrowing.pinnable(&stripped, matches.clone(), &mut set_aside))
         else {
@@ -376,6 +411,40 @@ pub(crate) fn extract_query_paths_with_probes(
             .filter(|entry| !entry.files.is_empty())
             .collect(),
     }
+}
+
+/// Whether explore, sent `query` on its own, reads it as `file` at lines
+/// `start..=end` and nothing else: it pins `file` alone, anchors exactly that
+/// span to it, and leaves no word over, no unresolved span and nothing set
+/// aside. A cut note names its follow-up only when this holds, so the
+/// follow-up returns the lines the note says it does.
+///
+/// `max_pins` is what the follow-up call pins at most, the default its
+/// `maxFiles` gives. Neither probe is consulted: a disk probe only names a
+/// span that pins nothing, and a symbol lookup only narrows a span that
+/// matches several files, so a query that reads back without them reads
+/// back the same with them, and one that would need them is not used.
+pub(crate) fn query_reads_back(
+    query: &str,
+    table: &PathTable,
+    max_pins: usize,
+    file: &str,
+    start: usize,
+    end: usize,
+) -> bool {
+    query_might_contain_paths(query)
+        && extract_query_paths_with_probes(query, table, max_pins, None, None)
+            == QueryPathExtraction {
+                stripped_query: String::new(),
+                pinned_files: vec![file.to_string()],
+                unresolved_path_spans: Vec::new(),
+                line_anchors: vec![QueryLineAnchor {
+                    file: file.to_string(),
+                    start,
+                    end,
+                }],
+                set_aside_matches: Vec::new(),
+            }
 }
 
 /// Narrowing a span's matches by the symbols the query names (upstream #2071).
@@ -1008,7 +1077,13 @@ mod tests {
                 .map(|(_, files)| files.iter().map(|f| f.to_string()).collect())
                 .unwrap_or_default()
         };
-        let out = extract_query_paths_with_probes(query, &shared_index(), 8, None, Some(&lookup));
+        let out = extract_query_paths_with_probes(
+            query,
+            &PathTable::new(shared_index()),
+            8,
+            None,
+            Some(&lookup),
+        );
         (out, asked.into_inner())
     }
 
@@ -1243,5 +1318,54 @@ mod tests {
         let within = extract_query_paths(printed, &index, 8);
         let expected = ["p/a\nb.ts", "w/a/u{000A}b.ts", "x/a/u{000A}b.ts"];
         assert_eq!(within.pinned_files, expected);
+    }
+
+    /// Whether the follow-up a cut note on lines `start..=end` of `path`
+    /// names, the path as text output writes it, reads back against
+    /// `indexed`.
+    fn reads_back(indexed: &[&str], path: &str, start: usize, end: usize) -> bool {
+        let query = format!(
+            "{}:{start}-{end}",
+            codegraph_core::display::escape_name(path)
+        );
+        query_reads_back(&query, &PathTable::new(paths(indexed)), 8, path, start, end)
+    }
+
+    #[test]
+    fn a_follow_up_reads_back_only_as_its_one_file_and_span() {
+        assert!(reads_back(&["src/a.ts"], "src/a.ts", 5, 9));
+        assert!(reads_back(&["src/a.ts", "lib/a.ts"], "src/a.ts", 5, 9));
+        // Spelled alike but for case: the later path answers both spellings.
+        assert!(!reads_back(&["src/A.ts", "src/a.ts"], "src/A.ts", 5, 9));
+        assert!(reads_back(&["src/A.ts", "src/a.ts"], "src/a.ts", 5, 9));
+        // No query word under four characters is read as a path.
+        assert!(!reads_back(&["a.c"], "a.c", 5, 9));
+        assert!(reads_back(&["ab.c"], "ab.c", 5, 9));
+        // An opening quote is stripped and the rest matched as a suffix.
+        assert!(reads_back(&["'q/a.ts"], "'q/a.ts", 5, 9));
+        assert!(!reads_back(&["'q/a.ts", "src/a.ts"], "'q/a.ts", 5, 9));
+        // Whitespace text output escapes reads back; the rest splits the
+        // query, and a word left over is searched too.
+        assert!(reads_back(&["src/a\tb.ts"], "src/a\tb.ts", 5, 9));
+        assert!(reads_back(
+            &["src/a\u{2028}b.ts"],
+            "src/a\u{2028}b.ts",
+            5,
+            9
+        ));
+        for path in [
+            "src/a b.ts",
+            "src/a\u{00A0}b.ts",
+            "src/a\u{3000}b.ts",
+            "my dir/a.ts",
+        ] {
+            assert!(!reads_back(&[path], path, 5, 9), "{path:?}");
+        }
+        // A line number past any file's is no line reference.
+        assert!(!reads_back(&["src/a.ts"], "src/a.ts", 5, 1_000_001));
+        // A root file with neither a dot nor a kebab name is no path; a
+        // kebab one reads back through its stem.
+        assert!(!reads_back(&["Makefile"], "Makefile", 5, 9));
+        assert!(reads_back(&["pre-commit"], "pre-commit", 5, 9));
     }
 }

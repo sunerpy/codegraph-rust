@@ -301,9 +301,38 @@ confined to `codegraph_explore` and `codegraph_status`.
     neither follows the path to `other.rs`. It reads only item lists, the
     file's and each inline module's, so a `#[cfg(test)] mod` inside a
     function body is not read, where colby's line scan finds it.
-  - Left for the next round: #2655, #2783, #2750 and #2789, and the
-    dominant file's directory boost (#2575, #2785). `getTopRouteFile` is N/A:
-    nothing in explore reads it.
+  - Left for the next round: #2655 and #2789, and the dominant file's
+    directory boost (#2575, #2785). `getTopRouteFile` is N/A: nothing in
+    explore reads it.
+  - **N/A: naming `codegraph_node` only when it is served (#2783's fourth
+    rule).** colby's trim footer and dynamic-dispatch note name
+    `codegraph_node` only when `tools/list` shows it, because its default
+    surface leaves it out. The port's default surface lists it (explore, node,
+    search and callers), so the two agree by default; under a
+    `CODEGRAPH_MCP_TOOLS` allowlist without `node` the port still names it.
+  - **ALREADY-HAVE: a fragment does not spend the oversize guarantee (#2783's
+    second rule).** colby's `shrinkCluster` keeps its first-ranked member
+    however big and drops the members after it that overrun the cap, so a
+    one-line search hit could take that guarantee and price out the function
+    the query named, or, in a file asked for by path, every definition; the
+    rule keeps the dropped member, windowed, when what was kept renders under
+    700 characters. The port's `shrink_to_members` drops no member the query
+    asked for (every named member, entry point and chain step is protected):
+    when those overrun the room it gives up the shrink and windows the
+    cluster from its head (CG-30), which starts at the first definition. So
+    the named function and the file asked for by path render, as colby's
+    tests for the rule expect, without it. The rule becomes reachable with the
+    `shrinkCluster` member rule below and is left for that round.
+  - **A cut note is written only where its follow-up reads back (#2783's third
+    rule).** colby's note names the file's path whatever it holds, in its
+    per-symbol view too. The port writes it only when its own explore, sent the
+    follow-up, would read it back as that file and exactly that line range, with
+    no other word left over; elsewhere the hole keeps a bare `... (gap) ...`
+    marker. That leaves out every path but the last in path order among paths
+    that differ only in case, a root path under four characters, a path opening with a quote
+    or bracket explore strips when what is left also names another file, and a
+    path holding whitespace that text output writes as it is, since the port's
+    explore splits a query there.
   - Within a `#### <file> — <symbols>` source header, the symbol list ordering
     can differ (the port sorts by start line; colby uses subgraph insertion
     order). Same symbols, same set.
@@ -319,7 +348,17 @@ confined to `codegraph_explore` and `codegraph_status`.
     `explore-factory-closure` fixture) the port therefore renders fewer of the
     inner closures. Porting the rule alone breaks the
     `explore_named_definition_line_always_renders` golden test and still loses
-    `refreshMetrics`.
+    `refreshMetrics`. Measured on 2026-12-11 (`01e9c23d`): the port renders 4
+    of the fixture's 13 closures (lines 24, 39, 100 and 152); with the skip
+    alone it renders 7 (24, 152, 160, 269, 334, 342 and 354) but drops
+    `refreshMetrics`: adding `refreshMetrics` (line 100, 47 lines) to the five
+    members already kept brings them to 5,636 rendered characters, over the
+    5,463 room. colby keeps it because `shrinkCluster` prices members on their
+    raw source and keeps more of them, and its ceiling window then cuts the kept
+    set down around `focusLinesOf`, the first lines of the most important
+    members. The port prices members on their rendered windows (#2062) and has
+    no window after the shrink, so porting the rule needs that mechanism too,
+    and the fragment rule above with it.
 - **`codegraph_status` Database size MB can differ by rounding.** colby reports
   `fs.statSync(dbPath).size` (`reference/colby/src/db/index.ts:177-180`); the
   port reports the same on-disk file size. The byte count drifts only because

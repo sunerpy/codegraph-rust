@@ -507,8 +507,11 @@ definitions, are **exact targets**: they lead the blast radius, their files rank
 ahead of incidental files, and their clusters render first. An exact body is
 returned whole when it fits the file's budget, and otherwise from its own head
 plus windows on the anchored line and on its calls into the other symbols the
-query names. A named neighbour that no longer fits beside it is listed in the
-file header instead.
+query names. The symbols around it join while they fit: the ones the query asked
+for (named, entry points, the Flow's chain) before the rest, the chain's own
+first, then by importance, a definition the query named ahead of a search match
+of the same importance, then the shorter and the earlier. A named neighbour
+that no longer fits beside it is listed in the file header instead.
 
 Each file's source is held to a per-file ceiling of 1.5 × the tier's per-file
 budget. A file the query names (by path, by an exact target, or by a symbol it
@@ -516,6 +519,35 @@ defines), or one holding a node of the Flow's chain, that this ceiling clipped
 is rendered again into whatever budget the rest of the response left unspent,
 so a question about one file can use the whole response while every other file
 keeps exactly the section it was given.
+
+**Windows that cut a body.** When a cluster is too long for the ceiling and
+cannot be cut down to whole members, or an exact body is longer than its room,
+it is sent as whole-line windows: from its head, and around its focus lines
+when the head would miss them. A window that ends inside a definition says so
+on the line after the last one it shows:
+
+```text
+… lines 156-210 of `build_report` elided — codegraph_explore `report_gen.py:156-210` returns them
+```
+
+The range runs from the first line left out to the end of the innermost
+definition the window cut, or to the line before the next window. A line range
+is a query explore renders as exactly that span, so the rest is one call away;
+asking for the symbol by name again returns the same window. The note is paid
+for by the window's own last lines, never its definition's first line, a focus
+line, one of the window's first 12 lines or a line of a definition the window
+shows whole, so the note never makes its window longer; the bytes it frees go to
+gap names and to the files rendered after it, within the same per-file ceiling.
+A window that cannot pay goes out without one; the `... (gap) ...` marker after
+it still says lines were left out. Nor is a note written unless explore, sent
+its follow-up, would read it back as this file and exactly this line range, with
+no other word left over; such a window goes out as it was, with the bare marker.
+That leaves out every path but the last in path order among paths that differ
+only in case (the last answers them all), a root path under four characters (no shorter query
+word is read as a path), a path opening with a quote or bracket explore strips
+when what is left also names another file, and a path holding whitespace that
+text output writes as it is, since explore splits a query there. A tab or a line
+separator is written as an escape, which reads back.
 
 **What explore gathers.** The entry points are the search's eight best matches
 among functions, methods, classes and the other declaration kinds, variables
@@ -631,9 +663,10 @@ header ends with `· skeleton (signatures only — codegraph_explore a name for
 its full body; do NOT Read)` when no body is kept, else with `· focused (the
 methods you named in full, the rest as signatures — codegraph_explore a
 signature by name for its body; do NOT Read)`. A windowed body names each hole
-with the `codegraph_explore` query that returns it, and signatures past a cap
-end in `… +N more (signatures elided)`. `CODEGRAPH_ADAPTIVE_EXPLORE=0` (or
-`false`) turns the view off.
+with the same ``… lines X-Y of `name` elided`` note, or with a bare
+`... (gap) ...` where that note's follow-up would not read back, and signatures
+past a cap end in `… +N more (signatures elided)`. `CODEGRAPH_ADAPTIVE_EXPLORE=0`
+(or `false`) turns the view off.
 
 Explore also resolves prose and camelCase query segments against indexed symbol
 names, then merges the resulting callable, Variable, and Constant names as
