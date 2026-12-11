@@ -3877,7 +3877,7 @@ fn import_privacy_calls(imports: &str) -> (Vec<String>, Vec<String>) {
 #[test]
 fn a_path_from_outside_a_module_reads_none_of_its_private_imports() {
     let x = "function x src/a.rs:1";
-    let w = "function zz::w src/a.rs:3";
+    let w = "function w src/a.rs:3";
     for (imports, inside) in [
         ("use crate::a::x;\n", vec![x]),
         ("use crate::a::x as y;\n", vec![x]),
@@ -3902,7 +3902,7 @@ fn a_pub_self_glob_brings_a_module_in_for_a_step_from_outside() {
     let (_, outside) = import_privacy_calls("pub(self) use crate::a::*;\n");
     assert_eq!(
         outside,
-        strings(&["function x src/a.rs:1", "function zz::w src/a.rs:3"]),
+        strings(&["function w src/a.rs:3", "function x src/a.rs:1"]),
         "{}",
         import_privacy_project("pub(self) use crate::a::*;\n")
             .graph()
