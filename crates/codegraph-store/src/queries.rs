@@ -2185,6 +2185,37 @@ impl Store {
         Ok(out)
     }
 
+    /// The unresolved references made from any of `node_ids`
+    /// (`from_node_id IN (...)`, backed by `idx_unresolved_from_node`), in
+    /// chunks under SQLite's parameter limit. The ids are deduplicated first;
+    /// rows come in SQLite scan order per chunk.
+    pub fn unresolved_refs_from_nodes(
+        &self,
+        node_ids: &[String],
+    ) -> rusqlite::Result<Vec<UnresolvedRef>> {
+        let mut out = Vec::new();
+        if node_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut unique = node_ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        for chunk in unique.chunks(SQLITE_PARAM_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql =
+                format!("SELECT * FROM unresolved_refs WHERE from_node_id IN ({placeholders})");
+            let params = chunk.iter().map(|p| p as &dyn ToSql).collect::<Vec<_>>();
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params.as_slice(), row_to_unresolved_ref)?;
+            for reference in rows {
+                out.push(reference?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Read every persisted unresolved row in the selected source-site groups.
     /// Sites are sorted and deduplicated first; rows within each group are ordered
     /// by physical row id so sibling multiplicity is preserved deterministically.
@@ -8474,6 +8505,60 @@ mod tests {
         let mut store = store("unresolved-empty");
         store.insert_unresolved_refs(&[]).unwrap();
         assert_eq!(store.unresolved_refs_count().unwrap(), 0);
+    }
+
+    /// The rows made from the listed nodes, every one of them, past a chunk
+    /// boundary and with an id listed twice, and none made from another node.
+    #[test]
+    fn unresolved_refs_from_nodes_reads_only_the_listed_nodes_rows() {
+        let mut store = store("unresolved-from-nodes");
+        let ids: Vec<String> = (0..SQLITE_PARAM_CHUNK_SIZE + 2)
+            .map(|i| format!("function:f{i}"))
+            .collect();
+        let mut nodes: Vec<Node> = ids.iter().map(|id| node(id, id, "a.rs")).collect();
+        nodes.push(node("function:other", "other", "a.rs"));
+        store.upsert_nodes(&nodes).unwrap();
+        let mk = |from: &str, name: &str| UnresolvedRef {
+            id: None,
+            from_node_id: from.to_string(),
+            reference_name: name.to_string(),
+            reference_kind: EdgeKind::Calls,
+            line: 1,
+            col: 0,
+            candidates: None,
+            file_path: "a.rs".to_string(),
+            language: Language::Rust,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        let last = &ids[SQLITE_PARAM_CHUNK_SIZE + 1];
+        store
+            .insert_unresolved_refs(&[
+                mk(&ids[0], "first"),
+                mk(&ids[0], "second"),
+                mk(last, "past_the_chunk"),
+                mk("function:other", "not_listed"),
+            ])
+            .unwrap();
+
+        assert!(store.unresolved_refs_from_nodes(&[]).unwrap().is_empty());
+        let mut listed = ids.clone();
+        listed.push(ids[0].clone());
+        let mut read: Vec<(String, String)> = store
+            .unresolved_refs_from_nodes(&listed)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.from_node_id, r.reference_name))
+            .collect();
+        read.sort();
+        assert_eq!(
+            read,
+            [
+                (ids[0].clone(), "first".to_string()),
+                (ids[0].clone(), "second".to_string()),
+                (last.clone(), "past_the_chunk".to_string()),
+            ]
+        );
     }
 
     /// Two sibling call sites — SAME `from_node_id`, SAME `reference_name`, SAME

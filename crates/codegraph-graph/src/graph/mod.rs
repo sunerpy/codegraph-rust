@@ -462,50 +462,69 @@ impl<'store> GraphTraverser<'store> {
     /// The result is empty for any symbol with no such Godot link — so the
     /// caller/dead-code surfaces stay byte-unchanged for non-Godot projects.
     pub fn godot_dynamic_reachability(&self, node: &Node) -> rusqlite::Result<GodotDynamicReach> {
-        let mut reached_by = Vec::new();
-
-        let name_links = self
-            .store
-            .unresolved_refs_by_names(std::slice::from_ref(&node.name))?;
-        if name_links
-            .iter()
-            .any(|r| r.language.is_godot_non_script_file())
-        {
-            reached_by.push(GodotReach::SceneOrResourceLink);
-        }
-
-        if self.file_is_autoload_bound(&node.file_path)? {
-            reached_by.push(GodotReach::Autoload);
-        }
-
-        let mut dynamic_unresolved: Vec<String> = self
-            .store
-            .all_unresolved_refs()?
-            .into_iter()
-            .filter(|r| {
-                r.from_node_id == node.id && r.reference_name.starts_with(GODOT_DYNAMIC_PREFIX)
-            })
-            .map(|r| r.reference_name)
-            .collect();
-        dynamic_unresolved.sort();
-        dynamic_unresolved.dedup();
-
-        Ok(GodotDynamicReach {
-            reached_by,
-            dynamic_unresolved,
-        })
+        Ok(self
+            .godot_dynamic_reachability_of(std::slice::from_ref(node))?
+            .pop()
+            .unwrap_or_default())
     }
 
-    fn file_is_autoload_bound(&self, file_path: &str) -> rusqlite::Result<bool> {
-        let binding = format!("autoload -> {file_path}");
-        Ok(self
+    /// [`Self::godot_dynamic_reachability`] of each of `nodes`, in order. Each
+    /// signal is read once for all of them: the unresolved references named
+    /// like any of the nodes, the autoload bindings, and the unresolved
+    /// references made from the nodes themselves, so a name with hundreds of
+    /// definitions costs three reads, not three per definition.
+    pub fn godot_dynamic_reachability_of(
+        &self,
+        nodes: &[Node],
+    ) -> rusqlite::Result<Vec<GodotDynamicReach>> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        let scene_linked: HashSet<String> = self
+            .store
+            .unresolved_refs_by_names(&names)?
+            .into_iter()
+            .filter(|r| r.language.is_godot_non_script_file())
+            .map(|r| r.reference_name)
+            .collect();
+        let autoload_bindings: HashSet<String> = self
             .store
             .nodes_by_kind(NodeKind::Constant)?
             .into_iter()
-            .any(|n| {
-                n.language == Language::GodotProject
-                    && n.signature.as_deref() == Some(binding.as_str())
-            }))
+            .filter(|n| n.language == Language::GodotProject)
+            .filter_map(|n| n.signature)
+            .collect();
+        let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let mut dynamic: HashMap<String, Vec<String>> = HashMap::new();
+        for reference in self.store.unresolved_refs_from_nodes(&ids)? {
+            if reference.reference_name.starts_with(GODOT_DYNAMIC_PREFIX) {
+                dynamic
+                    .entry(reference.from_node_id)
+                    .or_default()
+                    .push(reference.reference_name);
+            }
+        }
+
+        Ok(nodes
+            .iter()
+            .map(|node| {
+                let mut reached_by = Vec::new();
+                if scene_linked.contains(&node.name) {
+                    reached_by.push(GodotReach::SceneOrResourceLink);
+                }
+                if autoload_bindings.contains(&format!("autoload -> {}", node.file_path)) {
+                    reached_by.push(GodotReach::Autoload);
+                }
+                let mut dynamic_unresolved = dynamic.get(&node.id).cloned().unwrap_or_default();
+                dynamic_unresolved.sort();
+                dynamic_unresolved.dedup();
+                GodotDynamicReach {
+                    reached_by,
+                    dynamic_unresolved,
+                }
+            })
+            .collect())
     }
 
     /// Ports `getCallees` from `upstream graph/traversal.ts:275-310`.
@@ -1998,6 +2017,159 @@ mod tests {
 
         assert!(reach.reached_by.contains(&GodotReach::Autoload));
         assert!(reach.dynamic_unresolved.is_empty());
+    }
+
+    /// Many definitions at once answer, in order, what each answers alone: a
+    /// scene link by name, an autoload binding by file, the sentinels each
+    /// node makes itself (sorted, deduplicated), and nothing for a plain one,
+    /// with a node listed twice answered twice.
+    #[test]
+    fn godot_reachability_of_many_nodes_equals_each_alone() {
+        let mut store = Store::open(&temp_db_path("godot-reach-many")).expect("open store");
+        let mut autoload = godot_node(
+            "constant:autoload",
+            NodeKind::Constant,
+            "Game",
+            "project.godot",
+            Language::GodotProject,
+        );
+        autoload.signature = Some("autoload -> src/game.gd".to_string());
+        store
+            .upsert_nodes(&[
+                godot_node(
+                    "method:on_hit",
+                    NodeKind::Method,
+                    "_on_hit",
+                    "src/player.gd",
+                    Language::Gdscript,
+                ),
+                godot_node(
+                    "method:on_hit_enemy",
+                    NodeKind::Method,
+                    "_on_hit",
+                    "src/enemy.gd",
+                    Language::Gdscript,
+                ),
+                godot_node(
+                    "function:tick",
+                    NodeKind::Function,
+                    "tick",
+                    "src/game.gd",
+                    Language::Gdscript,
+                ),
+                godot_node(
+                    "function:plain",
+                    NodeKind::Function,
+                    "plain",
+                    "src/x.gd",
+                    Language::Gdscript,
+                ),
+                godot_node(
+                    "file:scene",
+                    NodeKind::File,
+                    "main.tscn",
+                    "scenes/main.tscn",
+                    Language::GodotScene,
+                ),
+                autoload,
+            ])
+            .expect("insert nodes");
+        store
+            .insert_unresolved_refs(&[
+                unresolved(
+                    "file:scene",
+                    "_on_hit",
+                    "scenes/main.tscn",
+                    Language::GodotScene,
+                ),
+                unresolved(
+                    "method:on_hit",
+                    "godot:dynamic:emit",
+                    "src/player.gd",
+                    Language::Gdscript,
+                ),
+                unresolved(
+                    "method:on_hit",
+                    "godot:dynamic:call_deferred",
+                    "src/player.gd",
+                    Language::Gdscript,
+                ),
+                unresolved(
+                    "method:on_hit",
+                    "godot:dynamic:emit",
+                    "src/player.gd",
+                    Language::Gdscript,
+                ),
+                unresolved(
+                    "method:on_hit",
+                    "helper",
+                    "src/player.gd",
+                    Language::Gdscript,
+                ),
+                unresolved(
+                    "function:tick",
+                    "godot:dynamic:get_node",
+                    "src/game.gd",
+                    Language::Gdscript,
+                ),
+                unresolved("function:plain", "tick", "src/x.gd", Language::Gdscript),
+            ])
+            .expect("insert refs");
+
+        let traverser = GraphTraverser::new(&store);
+        let ids = [
+            "method:on_hit",
+            "method:on_hit_enemy",
+            "function:tick",
+            "function:plain",
+            "method:on_hit",
+        ];
+        let nodes: Vec<Node> = ids
+            .iter()
+            .map(|id| store.node_by_id(id).unwrap().unwrap())
+            .collect();
+        let alone: Vec<GodotDynamicReach> = nodes
+            .iter()
+            .map(|n| traverser.godot_dynamic_reachability(n).expect("reach"))
+            .collect();
+        let many = traverser
+            .godot_dynamic_reachability_of(&nodes)
+            .expect("reach");
+        assert_eq!(many, alone);
+        assert_eq!(
+            many,
+            [
+                GodotDynamicReach {
+                    reached_by: vec![GodotReach::SceneOrResourceLink],
+                    dynamic_unresolved: vec![
+                        "godot:dynamic:call_deferred".to_string(),
+                        "godot:dynamic:emit".to_string(),
+                    ],
+                },
+                GodotDynamicReach {
+                    reached_by: vec![GodotReach::SceneOrResourceLink],
+                    dynamic_unresolved: Vec::new(),
+                },
+                GodotDynamicReach {
+                    reached_by: vec![GodotReach::Autoload],
+                    dynamic_unresolved: vec!["godot:dynamic:get_node".to_string()],
+                },
+                GodotDynamicReach::default(),
+                GodotDynamicReach {
+                    reached_by: vec![GodotReach::SceneOrResourceLink],
+                    dynamic_unresolved: vec![
+                        "godot:dynamic:call_deferred".to_string(),
+                        "godot:dynamic:emit".to_string(),
+                    ],
+                },
+            ]
+        );
+        assert!(
+            traverser
+                .godot_dynamic_reachability_of(&[])
+                .expect("reach")
+                .is_empty()
+        );
     }
 
     #[test]

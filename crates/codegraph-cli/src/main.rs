@@ -9922,8 +9922,7 @@ fn godot_honesty_for_symbol(
     }
     let traverser = GraphTraverser::new(store);
     let mut seen = HashSet::new();
-    for node in &targets {
-        let reach = traverser.godot_dynamic_reachability(node)?;
+    for reach in traverser.godot_dynamic_reachability_of(&targets)? {
         for r in &reach.reached_by {
             match r {
                 GodotReach::SceneOrResourceLink => summary.reached_via_scene = true,

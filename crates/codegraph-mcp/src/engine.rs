@@ -3927,8 +3927,7 @@ impl CodeGraphEngine {
         let traverser = GraphTraverser::new(&self.store);
         let mut summary = GodotHonesty::default();
         let mut seen = HashSet::new();
-        for node in nodes {
-            let reach = traverser.godot_dynamic_reachability(node)?;
+        for reach in traverser.godot_dynamic_reachability_of(nodes)? {
             for r in &reach.reached_by {
                 match r {
                     GodotReach::SceneOrResourceLink => summary.reached_via_scene = true,
