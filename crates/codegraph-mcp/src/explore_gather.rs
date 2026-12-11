@@ -405,49 +405,35 @@ fn type_hierarchy(store: &Store, id: &str) -> anyhow::Result<(Vec<Node>, Vec<Edg
     let mut nodes = Gathered::default();
     let mut edges = Vec::new();
     nodes.insert(focal);
-    type_relatives(store, id, true, &mut nodes, &mut edges, &mut HashSet::new())?;
-    type_relatives(
-        store,
-        id,
-        false,
-        &mut nodes,
-        &mut edges,
-        &mut HashSet::new(),
-    )?;
+    type_relatives(store, id, true, &mut nodes, &mut edges)?;
+    type_relatives(store, id, false, &mut nodes, &mut edges)?;
     Ok((nodes.nodes, edges))
 }
 
+/// One level of a type hierarchy walk: the hierarchy edges still to visit
+/// from a type, in edge order, and the rows of the types at their other ends.
+type TypeRelatives = (std::vec::IntoIter<Edge>, HashMap<String, Node>);
+
+/// One direction of [`type_hierarchy`], depth first in edge order: a node
+/// is kept, with the edge that reaches it, before its own relatives are
+/// read. The walk keeps a stack of the edges still to visit at each level
+/// rather than recursing, so a chain thousands of types deep runs on a small
+/// thread stack (a tokio worker's) in the order upstream's recursion visits.
 fn type_relatives(
     store: &Store,
     id: &str,
     ancestors: bool,
     nodes: &mut Gathered,
     edges: &mut Vec<Edge>,
-    visited: &mut HashSet<String>,
 ) -> anyhow::Result<()> {
-    if !visited.insert(id.to_string()) {
-        return Ok(());
-    }
-    let related = if ancestors {
-        outgoing_in_order(store, id, &HIERARCHY_EDGES)?
-    } else {
-        incoming_in_order(store, id, &HIERARCHY_EDGES)?
-    };
-    if related.is_empty() {
-        return Ok(());
-    }
-    let ends: Vec<String> = related
-        .iter()
-        .map(|e| {
-            if ancestors {
-                e.target.clone()
-            } else {
-                e.source.clone()
-            }
-        })
-        .collect();
-    let found = store.nodes_by_ids(&ends)?;
-    for edge in related {
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    stack.extend(relatives_of(store, id, ancestors, &mut visited)?);
+    while let Some((related, found)) = stack.last_mut() {
+        let Some(edge) = related.next() else {
+            stack.pop();
+            continue;
+        };
         let end = if ancestors {
             &edge.target
         } else {
@@ -460,9 +446,43 @@ fn type_relatives(
         let next = node.id.clone();
         nodes.insert(node.clone());
         edges.push(edge);
-        type_relatives(store, &next, ancestors, nodes, edges, visited)?;
+        stack.extend(relatives_of(store, &next, ancestors, &mut visited)?);
     }
     Ok(())
+}
+
+/// The hierarchy edges of `id` in one direction, in edge order, with the
+/// rows of the types at their other ends; `None` for a node already visited
+/// or with no such edge.
+fn relatives_of(
+    store: &Store,
+    id: &str,
+    ancestors: bool,
+    visited: &mut HashSet<String>,
+) -> anyhow::Result<Option<TypeRelatives>> {
+    if !visited.insert(id.to_string()) {
+        return Ok(None);
+    }
+    let related = if ancestors {
+        outgoing_in_order(store, id, &HIERARCHY_EDGES)?
+    } else {
+        incoming_in_order(store, id, &HIERARCHY_EDGES)?
+    };
+    if related.is_empty() {
+        return Ok(None);
+    }
+    let ends: Vec<String> = related
+        .iter()
+        .map(|e| {
+            if ancestors {
+                e.target.clone()
+            } else {
+                e.source.clone()
+            }
+        })
+        .collect();
+    let found = store.nodes_by_ids(&ends)?;
+    Ok(Some((related.into_iter(), found)))
 }
 
 /// Upstream `traverseBFS` from `start` (`graph/traversal.ts` 48-145) in both

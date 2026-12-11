@@ -206,6 +206,10 @@ pub struct AffectedRef {
     pub edge_subkind: Option<String>,
 }
 
+/// One level of a type hierarchy walk: the hierarchy edges still to visit
+/// from a type, in edge order, and the rows of the types at their other ends.
+type TypeRelatives = (std::vec::IntoIter<Edge>, HashMap<String, Node>);
+
 pub struct GraphTraverser<'store> {
     store: &'store Store,
 }
@@ -635,85 +639,86 @@ impl<'store> GraphTraverser<'store> {
         let mut graph = Subgraph::empty();
         graph.set_node(focal);
 
-        self.type_ancestors(node_id, &mut graph, &mut HashSet::new())?;
-        self.type_descendants(node_id, &mut graph, &mut HashSet::new())?;
+        self.type_relatives(node_id, true, &mut graph)?;
+        self.type_relatives(node_id, false, &mut graph)?;
 
         graph.roots = vec![node_id.to_string()];
         Ok(graph)
     }
 
-    fn type_ancestors(
+    /// One direction of [`Self::get_type_hierarchy`] (`getTypeAncestors` or
+    /// `getTypeDescendants`), depth first in edge order: a type is kept, with
+    /// the edge that reaches it, before its own relatives are read. The walk
+    /// keeps a stack of the edges still to visit at each level rather than
+    /// recursing, so a chain thousands of types deep runs on a small thread
+    /// stack in the order upstream's recursion visits.
+    fn type_relatives(
         &self,
         node_id: &str,
+        ancestors: bool,
         graph: &mut Subgraph,
-        visited: &mut HashSet<String>,
     ) -> rusqlite::Result<()> {
-        if visited.contains(node_id) {
-            return Ok(());
-        }
-        visited.insert(node_id.to_string());
-
-        let outgoing =
-            self.outgoing_edges_kinds(node_id, &[EdgeKind::Extends, EdgeKind::Implements])?;
-        if outgoing.is_empty() {
-            return Ok(());
-        }
-        let parents = self.store.nodes_by_ids(
-            &outgoing
-                .iter()
-                .map(|e| e.target.clone())
-                .collect::<Vec<_>>(),
-        )?;
-
-        for edge in outgoing {
-            if let Some(parent) = parents.get(&edge.target)
-                && !graph.nodes.contains_key(&parent.id)
-            {
-                let parent = parent.clone();
-                let parent_id = parent.id.clone();
-                graph.set_node(parent);
-                graph.edges.push(edge);
-                self.type_ancestors(&parent_id, graph, visited)?;
+        let mut visited = HashSet::new();
+        let mut stack = Vec::new();
+        stack.extend(self.type_relatives_of(node_id, ancestors, &mut visited)?);
+        while let Some((related, found)) = stack.last_mut() {
+            let Some(edge) = related.next() else {
+                stack.pop();
+                continue;
+            };
+            let end = if ancestors {
+                &edge.target
+            } else {
+                &edge.source
+            };
+            let Some(relative) = found.get(end) else {
+                continue;
+            };
+            if graph.nodes.contains_key(&relative.id) {
+                continue;
             }
+            let relative = relative.clone();
+            let next = relative.id.clone();
+            graph.set_node(relative);
+            graph.edges.push(edge);
+            stack.extend(self.type_relatives_of(&next, ancestors, &mut visited)?);
         }
         Ok(())
     }
 
-    fn type_descendants(
+    /// The `extends` and `implements` edges of `node_id` in one direction,
+    /// with the rows of the types at their other ends; `None` for a type
+    /// already visited or with no such edge.
+    fn type_relatives_of(
         &self,
         node_id: &str,
-        graph: &mut Subgraph,
+        ancestors: bool,
         visited: &mut HashSet<String>,
-    ) -> rusqlite::Result<()> {
-        if visited.contains(node_id) {
-            return Ok(());
+    ) -> rusqlite::Result<Option<TypeRelatives>> {
+        if !visited.insert(node_id.to_string()) {
+            return Ok(None);
         }
-        visited.insert(node_id.to_string());
-
-        let incoming =
-            self.incoming_edges_kinds(node_id, &[EdgeKind::Extends, EdgeKind::Implements])?;
-        if incoming.is_empty() {
-            return Ok(());
+        let kinds = [EdgeKind::Extends, EdgeKind::Implements];
+        let related = if ancestors {
+            self.outgoing_edges_kinds(node_id, &kinds)?
+        } else {
+            self.incoming_edges_kinds(node_id, &kinds)?
+        };
+        if related.is_empty() {
+            return Ok(None);
         }
-        let children = self.store.nodes_by_ids(
-            &incoming
-                .iter()
-                .map(|e| e.source.clone())
-                .collect::<Vec<_>>(),
-        )?;
-
-        for edge in incoming {
-            if let Some(child) = children.get(&edge.source)
-                && !graph.nodes.contains_key(&child.id)
-            {
-                let child = child.clone();
-                let child_id = child.id.clone();
-                graph.set_node(child);
-                graph.edges.push(edge);
-                self.type_descendants(&child_id, graph, visited)?;
-            }
-        }
-        Ok(())
+        let ends: Vec<String> = related
+            .iter()
+            .map(|e| {
+                if ancestors {
+                    e.target.clone()
+                } else {
+                    e.source.clone()
+                }
+            })
+            .collect();
+        let found = self.store.nodes_by_ids(&ends)?;
+        Ok(Some((related.into_iter(), found)))
     }
 
     /// Ports `findUsages` from `upstream graph/traversal.ts:440-455`.
@@ -1696,11 +1701,15 @@ mod tests {
     /// What the child prints once both ends of each chain answered.
     const DEEP_CHAIN_DONE: &str = "deep type chain child: both ends answered";
 
+    /// A hierarchy's nodes in order and its edges as `(source, target)`, each
+    /// as a chain distance from the queried class.
+    type ChainHierarchy = (Vec<usize>, Vec<(usize, usize)>);
+
     /// The hierarchy of each end of an `extends` chain of `levels` classes,
     /// `class:c0` the root and each next class extending the one before:
     /// its nodes in order and its edges, as `(source, target)`, in chain
     /// distances from the queried class. The root first.
-    fn deep_chain_hierarchies(levels: usize) -> Vec<(Vec<usize>, Vec<(usize, usize)>)> {
+    fn deep_chain_hierarchies(levels: usize) -> Vec<ChainHierarchy> {
         let path = temp_db_path(&format!("hierarchy-deep-{levels}"));
         let mut store = Store::open(&path).expect("open store");
         let nodes: Vec<Node> = (0..levels)
@@ -2374,8 +2383,8 @@ mod tests {
 
     #[test]
     fn type_hierarchy_from_pure_ancestor_returns_its_descendants() {
-        // `type_ancestors(base)` finds no parents; `type_descendants(base)`
-        // walks with its own visited set (43a4f5b9), so a pure ancestor's
+        // The ancestor walk from base finds no parents; the descendant walk
+        // has its own visited set (43a4f5b9), so a pure ancestor's
         // hierarchy is itself and every type below it.
         let store = hierarchy_store("descendants");
         let traverser = GraphTraverser::new(&store);
