@@ -2908,6 +2908,12 @@ matrix! {
     rust_glob_of_the_parent_converges_as_it_binds_a_name_from_an_outside_crate,
     rust_use_past_a_step_converges_as_a_std_use_shadows_a_globbed_module,
     rust_use_through_the_parent_converges_as_a_std_use_shadows_a_globbed_module,
+    rust_path_below_a_module_converges_as_its_glob_brings_a_namesake_of_a_readers_glob,
+    rust_path_below_a_module_converges_as_its_glob_of_a_readers_namesake_goes,
+    rust_path_below_a_module_converges_as_its_crate_glob_brings_a_namesake_of_a_readers_glob,
+    rust_path_two_below_a_module_converges_as_its_glob_brings_a_namesake_of_a_readers_glob,
+    rust_path_outside_a_module_converges_as_its_pub_glob_brings_a_namesake_of_a_readers_glob,
+    rust_path_below_the_root_converges_as_its_glob_brings_a_namesake_of_a_readers_glob,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]

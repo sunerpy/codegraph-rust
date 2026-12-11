@@ -3849,3 +3849,111 @@ pub fn rust_use_through_the_parent_converges_as_a_std_use_shadows_a_globbed_modu
         .write("src/m.rs", "pub mod sub;\nuse std::q;\nuse crate::c::*;\n")
         .edge_before("function go", "calls", "function x @src/c.rs")
 }
+
+// A glob that comes or goes in a module brings in a module `q`, which a
+// module that globs it gets beside its own glob of `crate::e`, whose
+// inline `q` holds `y`: with the first glob, two modules `q` stand there
+// and `q::y()` links nothing; without it, `e`'s `y`.
+
+const RUST_E_Q_HOLDS_Y: &str = "pub mod q {\n    pub fn y() {}\n}\n";
+
+fn rust_glob_beside_a_readers_namesake() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod e;\npub mod o;\npub mod p;\n")
+        .file("src/e.rs", RUST_E_Q_HOLDS_Y)
+        .file("src/p/mod.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/q.rs", "pub fn x() {}\n")
+}
+
+/// `src/p/m/mod.rs` gains `use super::*;`, which brings in `p`'s `q`;
+/// `src/p/m/c.rs` globs it by `use super::*;`.
+pub fn rust_path_below_a_module_converges_as_its_glob_brings_a_namesake_of_a_readers_glob() -> Case
+{
+    rust_glob_beside_a_readers_namesake()
+        .file("src/p/m/mod.rs", "pub mod c;\n")
+        .file(
+            "src/p/m/c.rs",
+            "use super::*;\nuse crate::e::*;\n\npub fn go() {\n    q::y();\n}\n",
+        )
+        .write("src/p/m/mod.rs", "pub mod c;\nuse super::*;\n")
+        .edge_before("function go", "calls", "function y @src/e.rs")
+}
+
+/// And loses it.
+pub fn rust_path_below_a_module_converges_as_its_glob_of_a_readers_namesake_goes() -> Case {
+    rust_glob_beside_a_readers_namesake()
+        .file("src/p/m/mod.rs", "pub mod c;\nuse super::*;\n")
+        .file(
+            "src/p/m/c.rs",
+            "use super::*;\nuse crate::e::*;\n\npub fn go() {\n    q::y();\n}\n",
+        )
+        .write("src/p/m/mod.rs", "pub mod c;\n")
+        .no_edge_before("function go", "calls", "function y")
+        .edge_after("function go", "calls", "function y @src/e.rs")
+}
+
+/// `src/p/m/mod.rs` gains `use crate::p::*;`; `src/p/m/c.rs` globs it by
+/// `use crate::p::m::*;`.
+pub fn rust_path_below_a_module_converges_as_its_crate_glob_brings_a_namesake_of_a_readers_glob()
+-> Case {
+    rust_glob_beside_a_readers_namesake()
+        .file("src/p/m/mod.rs", "pub mod c;\n")
+        .file(
+            "src/p/m/c.rs",
+            "use crate::p::m::*;\nuse crate::e::*;\n\npub fn go() {\n    q::y();\n}\n",
+        )
+        .write("src/p/m/mod.rs", "pub mod c;\nuse crate::p::*;\n")
+        .edge_before("function go", "calls", "function y @src/e.rs")
+}
+
+/// `src/p/m/c/g.rs` globs `src/p/m/c.rs`, which globs the module that
+/// gains `use super::*;`.
+pub fn rust_path_two_below_a_module_converges_as_its_glob_brings_a_namesake_of_a_readers_glob()
+-> Case {
+    rust_glob_beside_a_readers_namesake()
+        .file("src/p/m/mod.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub mod g;\nuse super::*;\n")
+        .file(
+            "src/p/m/c/g.rs",
+            "use super::*;\nuse crate::e::*;\n\npub fn go() {\n    q::y();\n}\n",
+        )
+        .write("src/p/m/mod.rs", "pub mod c;\nuse super::*;\n")
+        .edge_before("function go", "calls", "function y @src/e.rs")
+}
+
+/// `src/p/m/mod.rs` gains `pub use super::*;`; `src/o.rs`, outside it,
+/// globs it.
+pub fn rust_path_outside_a_module_converges_as_its_pub_glob_brings_a_namesake_of_a_readers_glob()
+-> Case {
+    rust_glob_beside_a_readers_namesake()
+        .file("src/p/m/mod.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub fn idle() {}\n")
+        .file(
+            "src/o.rs",
+            "use crate::p::m::*;\nuse crate::e::*;\n\npub fn go() {\n    q::y();\n}\n",
+        )
+        .write("src/p/m/mod.rs", "pub mod c;\npub use super::*;\n")
+        .edge_before("function go", "calls", "function y @src/e.rs")
+}
+
+/// The crate root gains `use crate::util::*;`, which brings in util's
+/// `q`; `src/a.rs` globs the root by `use super::*;`.
+pub fn rust_path_below_the_root_converges_as_its_glob_brings_a_namesake_of_a_readers_glob() -> Case
+{
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod a;\npub mod e;\npub mod util;\n")
+        .file("src/e.rs", RUST_E_Q_HOLDS_Y)
+        .file("src/util/mod.rs", "pub mod q;\n")
+        .file("src/util/q.rs", "pub fn x() {}\n")
+        .file(
+            "src/a.rs",
+            "use super::*;\nuse crate::e::*;\n\npub fn go() {\n    q::y();\n}\n",
+        )
+        .write(
+            "src/lib.rs",
+            "pub mod a;\npub mod e;\npub mod util;\n\nuse crate::util::*;\n",
+        )
+        .edge_before("function go", "calls", "function y @src/e.rs")
+}
