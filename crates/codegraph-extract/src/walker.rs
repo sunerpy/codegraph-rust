@@ -5606,28 +5606,32 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
 
     /// #897 — a Kotlin property is a node by where it is declared: at the top
     /// level or in an `object` / companion object a shared value (`val` a
-    /// constant, `var` a variable), in a class a field. A local is none and
-    /// stays the default path's. The property's subtree is not walked, as
-    /// before; its declared type is a reference from it (W2-03d, KEEP-RUST:
-    /// upstream reads no property type).
+    /// constant, `var` a variable), in a class a field. Its declared type is
+    /// a reference from it (W2-03d, KEEP-RUST: upstream reads no property
+    /// type), and its initializer, `by` delegate and accessors are code it
+    /// runs, walked with it on the stack (upstream #1802). A local (one in
+    /// an `init` block) and a destructuring declaration mint no node, but
+    /// their initializers are still code: the enclosing scope's.
     fn visit_kotlin_node(&mut self, node: SyntaxNode<'tree>) -> bool {
         if node.kind() != "property_declaration" {
             return false;
         }
-        let Some(declaration) = node
+        let declared = node
             .named_children(&mut node.walk())
             .find(|child| child.kind() == "variable_declaration")
+            .and_then(|declaration| {
+                declaration
+                    .named_children(&mut declaration.walk())
+                    .find(|child| child.kind() == "identifier")
+                    .map(|name_node| (declaration, name_node))
+            });
+        let (Some((declaration, name_node)), Some(scope)) =
+            (declared, kotlin_property_scope(node))
         else {
-            return false;
-        };
-        let Some(name_node) = declaration
-            .named_children(&mut declaration.walk())
-            .find(|child| child.kind() == "identifier")
-        else {
-            return false;
-        };
-        let Some(scope) = kotlin_property_scope(node) else {
-            return false;
+            for initializer in kotlin_property_initializers(node) {
+                self.visit_function_body(initializer);
+            }
+            return true;
         };
         let is_val = node
             .children(&mut node.walk())
@@ -5650,6 +5654,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             // The type is written inside the declaration; an extension
             // property's receiver comes before it and is not its type.
             self.kotlin_types_among_children(declaration, &property.id);
+            self.node_stack.push(property.id);
+            for initializer in kotlin_property_initializers(node) {
+                self.visit_function_body(initializer);
+            }
+            self.node_stack.pop();
         }
         true
     }
@@ -9951,6 +9960,30 @@ fn swift_stored_property(node: SyntaxNode<'_>, source: &str) -> Option<(String, 
         .find(|child| child.kind() == "value_binding_pattern")
         .is_some_and(|binding| node_text(binding, source).trim_start().starts_with("let"));
     Some((node_text(name, source), is_let))
+}
+
+/// A Kotlin property's code (upstream `kotlinPropertyInitializers`): the
+/// expression after its `=`, its `by` delegate and its accessors, which
+/// kotlin-ng nests under the declaration on either line. The declaration
+/// itself (modifiers, `val` / `var`, the name and type, an extension
+/// receiver) is not code. A comment after the `=` is skipped.
+fn kotlin_property_initializers(node: SyntaxNode<'_>) -> Vec<SyntaxNode<'_>> {
+    let mut initializers = Vec::new();
+    let mut after_eq = false;
+    for child in node.children(&mut node.walk()) {
+        if child.is_extra() {
+            continue;
+        }
+        if !child.is_named() {
+            after_eq |= child.kind() == "=";
+            continue;
+        }
+        if after_eq || matches!(child.kind(), "property_delegate" | "getter" | "setter") {
+            initializers.push(child);
+        }
+        after_eq = false;
+    }
+    initializers
 }
 
 #[derive(Clone, Copy)]
