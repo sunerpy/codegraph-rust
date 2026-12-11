@@ -24,11 +24,19 @@ impl LanguageSpec for JavaSpec {
     fn function_types(&self) -> &'static [&'static str] {
         &[]
     }
+    /// A `record_declaration` (Java 16+) is a class: its body holds
+    /// methods, constructors, static fields and nested types (upstream
+    /// `3a93f57a`).
     fn class_types(&self) -> &'static [&'static str] {
-        &["class_declaration"]
+        &["class_declaration", "record_declaration"]
     }
+    /// `compact_constructor_declaration` is a record's `Point { … }`.
     fn method_types(&self) -> &'static [&'static str] {
-        &["method_declaration", "constructor_declaration"]
+        &[
+            "method_declaration",
+            "constructor_declaration",
+            "compact_constructor_declaration",
+        ]
     }
     fn interface_types(&self) -> &'static [&'static str] {
         &["interface_declaration", "annotation_type_declaration"]
@@ -130,6 +138,15 @@ impl LanguageSpec for JavaSpec {
         })
     }
 }
+
+/// The docstring of a Java record's implicit component accessor (upstream
+/// `IMPLICIT_RECORD_ACCESSOR_DOC`, `3a93f57a`).
+pub const IMPLICIT_RECORD_ACCESSOR_DOC: &str = "Implicit record component accessor";
+
+/// The decorator that marks a Java record's implicit component accessor, as
+/// `lombok` marks a member Lombok generates: name-only resolution never
+/// settles on one.
+pub const RECORD_ACCESSOR_DECORATOR: &str = "record";
 
 /// A Java type's class name as a receiver type (upstream
 /// `normalizeJavaType`): `List` of `java.util.List<Foo>`; none for a

@@ -74,7 +74,7 @@ pub(crate) use erlang::{
 };
 pub use gdscript::GDSCRIPT_SPEC;
 pub use go::GO_SPEC;
-pub use java::JAVA_SPEC;
+pub use java::{IMPLICIT_RECORD_ACCESSOR_DOC, JAVA_SPEC, RECORD_ACCESSOR_DECORATOR};
 pub(crate) use java::{
     LOMBOK_LOG_ANNOTATIONS, has_word, lombok_annotation_names, lombok_getter_name,
     lombok_setter_name, modifier_text, normalize_java_type,

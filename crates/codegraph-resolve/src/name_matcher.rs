@@ -7041,12 +7041,15 @@ pub fn match_method_call(
                         callable_on_a_value(method, reference, context)
                     })
                 {
-                    return Some(ResolvedRef::new(
-                        reference.clone(),
-                        method_node.id,
-                        0.8,
-                        ResolvedBy::InstanceMethod,
-                    ));
+                    return Some(
+                        ResolvedRef::new(
+                            reference.clone(),
+                            method_node.id,
+                            0.8,
+                            ResolvedBy::InstanceMethod,
+                        )
+                        .guessed_by_name(),
+                    );
                 }
             }
         }
@@ -7196,12 +7199,15 @@ pub fn match_method_call(
         ) {
             return None;
         }
-        return Some(ResolvedRef::new(
-            reference.clone(),
-            target_methods[0].id.clone(),
-            0.7,
-            ResolvedBy::InstanceMethod,
-        ));
+        return Some(
+            ResolvedRef::new(
+                reference.clone(),
+                target_methods[0].id.clone(),
+                0.7,
+                ResolvedBy::InstanceMethod,
+            )
+            .guessed_by_name(),
+        );
     }
 
     if target_methods.len() > 1 {
@@ -7257,12 +7263,15 @@ pub fn match_method_call(
         // (upstream #2221).
         if let Some(best) = best_match {
             if best_score >= 2 && best.id != reference.from_node_id {
-                return Some(ResolvedRef::new(
-                    reference.clone(),
-                    best.id.clone(),
-                    0.65,
-                    ResolvedBy::InstanceMethod,
-                ));
+                return Some(
+                    ResolvedRef::new(
+                        reference.clone(),
+                        best.id.clone(),
+                        0.65,
+                        ResolvedBy::InstanceMethod,
+                    )
+                    .guessed_by_name(),
+                );
             }
         }
     }

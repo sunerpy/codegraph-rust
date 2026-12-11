@@ -4018,11 +4018,91 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         let body = self.resolve_body(node).unwrap_or(node);
         self.visit_named_children(body);
         // After the body, so a hand-written member wins, and while the class
-        // is on the stack, so containment and qualified names attach.
+        // is on the stack, so containment and qualified names attach. A
+        // record's components come first, as upstream synthesizes them.
         if self.spec.language() == Language::Java {
+            if node.kind() == "record_declaration" {
+                self.synthesize_record_components(node, &class_node);
+            }
             self.synthesize_lombok_members(node, &class_node);
         }
         self.node_stack.pop();
+    }
+
+    /// A record header's components (upstream `synthesizeRecordComponents`,
+    /// `3a93f57a`): per component a private field `<Type> <name>` and a
+    /// public accessor `name()` returning the component's type, each
+    /// anchored on the component's name token, unless the record's body
+    /// declares a member of that kind and name. The accessor is marked as
+    /// the record's, with a `record` decorator and upstream's docstring;
+    /// resolution reaches it only through what types its receiver. The
+    /// canonical constructor is not synthesized (`new Point(…)` instantiates
+    /// the record), and a varargs component is skipped.
+    fn synthesize_record_components(&mut self, record: SyntaxNode<'tree>, record_node: &Node) {
+        let Some(parameters) = child_by_field(record, "parameters") else {
+            return;
+        };
+        let mut taken_methods: HashSet<String> = HashSet::new();
+        let mut taken_fields: HashSet<String> = HashSet::new();
+        for node in &self.nodes {
+            if node.file_path != self.file_path
+                || node.qualified_name != format!("{}::{}", record_node.qualified_name, node.name)
+            {
+                continue;
+            }
+            match node.kind {
+                NodeKind::Method | NodeKind::Function => {
+                    taken_methods.insert(node.name.clone());
+                }
+                NodeKind::Field | NodeKind::Variable | NodeKind::Constant | NodeKind::Property => {
+                    taken_fields.insert(node.name.clone());
+                }
+                _ => {}
+            }
+        }
+        for parameter in parameters.named_children(&mut parameters.walk()) {
+            if parameter.kind() != "formal_parameter" {
+                continue;
+            }
+            let (Some(name_node), Some(type_node)) = (
+                child_by_field(parameter, "name"),
+                child_by_field(parameter, "type"),
+            ) else {
+                continue;
+            };
+            let name = node_text(name_node, self.source).trim().to_string();
+            let type_text = node_text(type_node, self.source).trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            if taken_fields.insert(name.clone()) {
+                self.create_node(
+                    NodeKind::Field,
+                    &name,
+                    name_node,
+                    NodeExtra {
+                        visibility: Some("private".to_string()),
+                        signature: Some(format!("{type_text} {name}")),
+                        ..NodeExtra::default()
+                    },
+                );
+            }
+            if taken_methods.insert(name.clone()) {
+                self.create_node(
+                    NodeKind::Method,
+                    &name,
+                    name_node,
+                    NodeExtra {
+                        visibility: Some("public".to_string()),
+                        signature: Some(format!("{type_text} {name}()")),
+                        docstring: Some(crate::lang::IMPLICIT_RECORD_ACCESSOR_DOC.to_string()),
+                        decorators: vec![crate::lang::RECORD_ACCESSOR_DECORATOR.to_string()],
+                        return_type: crate::lang::normalize_java_type(type_node, self.source),
+                        ..NodeExtra::default()
+                    },
+                );
+            }
+        }
     }
 
     /// The members Lombok generates at compile time, which no source declares

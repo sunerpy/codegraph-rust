@@ -223,6 +223,9 @@ pub struct ResolvedRef {
     /// What a framework resolver adds to the edges this resolution draws;
     /// `None` for a plain edge of the reference's own kind.
     pub edge: Option<Box<EdgeShape>>,
+    /// Picked by a name-only strategy, the receiver's word rather than its
+    /// type (upstream `byName`, `3a93f57a`). Not persisted.
+    pub by_name: bool,
 }
 
 impl ResolvedRef {
@@ -240,7 +243,16 @@ impl ResolvedRef {
             confidence,
             resolved_by,
             edge: None,
+            by_name: false,
         }
+    }
+
+    /// This resolution as a name-only strategy picked it: a guess from the
+    /// receiver's word, not from its type.
+    #[must_use]
+    pub fn guessed_by_name(mut self) -> Self {
+        self.by_name = true;
+        self
     }
 
     /// This resolution drawing the edges `edge` describes.

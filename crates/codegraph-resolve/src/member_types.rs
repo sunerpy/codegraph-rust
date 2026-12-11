@@ -48,7 +48,7 @@ pub fn is_member_class_kind(kind: NodeKind) -> bool {
 
 /// Words that can stand where a declaration's type does without being one
 /// (upstream `MEMBER_TYPE_NON_TYPES`).
-const MEMBER_TYPE_NON_TYPES: [&str; 46] = [
+const MEMBER_TYPE_NON_TYPES: [&str; 48] = [
     "return",
     "new",
     "case",
@@ -95,6 +95,10 @@ const MEMBER_TYPE_NON_TYPES: [&str; 46] = [
     "virtual",
     "delegate",
     "event",
+    // Java's `sealed interface Shape permits Circle, Square` and `void run()
+    // throws Failure {` (upstream `3a93f57a`).
+    "permits",
+    "throws",
 ];
 
 /// A Java / C# type's optional type arguments (one level of nesting) and

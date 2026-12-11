@@ -2286,6 +2286,9 @@ impl ReferenceResolver {
         }
         let (resolved, deferred) = self.resolve_one_pure_inner(reference, context);
         let resolved = self.gate_target_kind(resolved, reference, context);
+        // A Java record's implicit accessor is no name-only answer from
+        // outside the record (upstream `3a93f57a`).
+        let resolved = crate::java_records::gate_record_accessor(resolved, reference, context);
         // A Swift type reference never lands on an `extension X {}` node, nor
         // on a nested type it cannot name bare (upstream #2107).
         let resolved =
