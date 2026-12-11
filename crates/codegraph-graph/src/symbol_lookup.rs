@@ -10,15 +10,18 @@
 //! name on a scope boundary; for languages whose hierarchy lives in the path
 //! (Rust, Lua and Luau modules, Python and Go packages) the path may name the
 //! module; and last, a package may lead the scope inside it
-//! (`gin.Context.Next`). On an Erlang, Lua or Luau definition a lone colon is
-//! a scope separator too (`my_server:start/0`, `Account:deposit`). A Go
-//! package qualifier also matches the package the file's `package` clause
-//! declares ([`GoPackages`]), which the caller reads only from a file it has
-//! proven inside the project and unchanged since it was indexed.
+//! (`gin.Context.Next`). A name holding a lone colon is matched as written
+//! first (an Objective-C selector `initWithFrame:style:`); when that names
+//! nothing, each lone colon reads as `::` in every language
+//! (`my_server:start/0`, `Account:deposit`, `pkg.mod:main`). A Go package
+//! qualifier also matches the package the file's `package` clause declares
+//! ([`GoPackages`]), which the caller reads only from a file it has proven
+//! inside the project and unchanged since it was indexed.
 //!
 //! The MCP tools, the CLI's `callers`, `callees` and `impact`, explore and the
 //! viewer's flow search all resolve a written name through this module.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -62,25 +65,16 @@ fn scope_parts(symbol: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Languages that write a scope with one colon: an Erlang remote call
-/// `module:function` (`my_server:start/0`) and a Lua or Luau method
-/// `Class:method` (`function Account:deposit(v)`, extracted as
-/// `Account::deposit`). Elsewhere a lone colon is part of the name, as in an
-/// Objective-C selector (`initWithFrame:style:`).
-fn reads_colon_as_scope(language: Language) -> bool {
-    matches!(language, Language::Erlang | Language::Lua | Language::Luau)
-}
-
-/// Does `symbol` hold a colon that is not half of a `::`? Such a name can be
-/// an Erlang `module:function` or a Lua `Class:method`, which the matcher
-/// reads as qualified on a node of those languages.
+/// Does `symbol` hold a colon that is not half of a `::`? Such a name is
+/// looked up as written and then with its lone colons read as `::`
+/// ([`spellings`]): an Erlang `module:function`, a Lua `Class:method`, a
+/// Python entry point `pkg.mod:attr`.
 pub fn has_lone_colon(symbol: &str) -> bool {
     colon_scope(symbol).is_some()
 }
 
 /// `symbol` with every colon that is not half of a `::` rewritten to `::`,
-/// the extractor's separator, for a language that writes a scope with one
-/// colon ([`reads_colon_as_scope`]). `None` when there is none.
+/// the extractor's separator. `None` when there is none.
 fn colon_scope(symbol: &str) -> Option<String> {
     let chars: Vec<char> = symbol.chars().collect();
     let mut out = String::with_capacity(symbol.len() + 2);
@@ -97,6 +91,16 @@ fn colon_scope(symbol: &str) -> Option<String> {
         }
     }
     changed.then_some(out)
+}
+
+/// The spellings a written name is looked up under, in order: as written,
+/// so a name that holds a colon of its own (an Objective-C selector, Kong's
+/// admin route `api_routes./upstreams/:upstreams/targets/:targets::PATCH`)
+/// names itself; then, when it holds a lone colon, with each lone colon read
+/// as `::`, the extractor's separator, in every language: an Erlang
+/// `my_server:start/0`, a Lua `Account:deposit`, a Python `pkg.mod:main`.
+fn spellings(symbol: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    std::iter::once(Cow::Borrowed(symbol)).chain(colon_scope(symbol).map(Cow::Owned))
 }
 
 /// The bare identifier at the end of a qualified query (arity spelling
@@ -139,9 +143,10 @@ fn is_type_member(kind: NodeKind) -> bool {
 /// qualified name, so a path qualifier can stand for the module a method's
 /// type sits in: `stage_apply::run`, `views.get`, a Go `format.price`. Lua
 /// and Luau join colby's three (KEEP-RUST): a module is a file returning a
-/// table (`local _M = {}`) whose local name the file never shares, so Kong's
-/// `function _M.get_raw_path()` in `kong/pdk/request.lua` is
-/// `kong.request.get_raw_path` only through its path.
+/// table (`local _REQUEST = {}`) whose local name the file never shares, so
+/// Kong's `function _REQUEST.get_raw_path()` in `kong/pdk/request.lua`, the
+/// method `_REQUEST::get_raw_path`, is `kong.request.get_raw_path` only
+/// through its path.
 fn keeps_modules_in_paths(language: Language) -> bool {
     matches!(
         language,
@@ -233,21 +238,22 @@ pub fn matches_symbol(node: &Node, symbol: &str) -> bool {
 }
 
 /// [`matches_symbol`], reading a Go package qualifier also against the
-/// package the node's file declares, when `go_packages` is given.
-///
-/// Bare queries match the name. On an Erlang, Lua or Luau node a lone colon
-/// reads as `::` first, so `my_server:start/0` and `Account:deposit` are
-/// qualified there. Qualified queries are checked against the qualified name
-/// under one canonical separator, then — for languages whose hierarchy lives
-/// in the file path rather than the name — against the path, and last as a
-/// package followed by the scope inside it.
+/// package the node's file declares, when `go_packages` is given: `node`
+/// matches one of the [`spellings`] of `symbol`. A lookup over many
+/// definitions takes the colon reading only when the name as written selects
+/// none of them ([`qualified_symbol_matches`]).
 pub fn matches_symbol_in(node: &Node, symbol: &str, go_packages: Option<&GoPackages<'_>>) -> bool {
-    let colon = if reads_colon_as_scope(node.language) {
-        colon_scope(symbol)
-    } else {
-        None
-    };
-    let mut symbol = colon.as_deref().unwrap_or(symbol);
+    spellings(symbol).any(|spelling| matches_as_written(node, &spelling, go_packages))
+}
+
+/// Does `node` satisfy `symbol` read as written?
+///
+/// Bare queries match the name. Qualified queries are checked against the
+/// qualified name under one canonical separator, then — for languages whose
+/// hierarchy lives in the file path rather than the name — against the path,
+/// and last as a package followed by the scope inside it.
+fn matches_as_written(node: &Node, symbol: &str, go_packages: Option<&GoPackages<'_>>) -> bool {
+    let mut symbol = symbol;
     // Erlang arity spelling: when the node's qualified name carries an arity
     // (#1610) the written arity must match, and the rest runs arity-less.
     if let Some((base, arity)) = split_arity(symbol)
@@ -426,7 +432,9 @@ pub fn nix_option_nodes(store: &Store, symbol: &str) -> rusqlite::Result<Vec<Nod
 /// the matcher, else every exact-name definition of the last part that does.
 /// The search ranks and truncates, so a definition can sit below its cut: for
 /// gin's `binding.Default` it returned the `binding/default_validator*.go`
-/// files and not the function. The exact-name index is complete.
+/// files and not the function. The exact-name index is complete. A name
+/// holding a lone colon is looked up as written, and when that selects
+/// nothing, with its lone colons read as `::` ([`spellings`]).
 pub fn qualified_symbol_matches(
     store: &Store,
     symbol: &str,
@@ -434,6 +442,24 @@ pub fn qualified_symbol_matches(
     go_packages: Option<&GoPackages<'_>>,
 ) -> rusqlite::Result<Vec<Node>> {
     let tail = last_qualifier_part(symbol);
+    for spelling in spellings(symbol) {
+        let found = spelling_matches(store, &spelling, tail, project_name_tokens, go_packages)?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// [`qualified_symbol_matches`] for one spelling, read as written, whose
+/// exact-name fallback keys on `tail`.
+fn spelling_matches(
+    store: &Store,
+    symbol: &str,
+    tail: &str,
+    project_name_tokens: &HashSet<String>,
+    go_packages: Option<&GoPackages<'_>>,
+) -> rusqlite::Result<Vec<Node>> {
     let options = SearchOptions {
         limit: Some(50),
         ..SearchOptions::default()
@@ -447,7 +473,7 @@ pub fn qualified_symbol_matches(
     let ranked: Vec<Node> = hits
         .into_iter()
         .map(|r| r.node)
-        .filter(|n| matches_symbol_in(n, symbol, go_packages))
+        .filter(|n| matches_as_written(n, symbol, go_packages))
         .collect();
     if !ranked.is_empty() || tail.is_empty() {
         return Ok(ranked);
@@ -456,7 +482,7 @@ pub fn qualified_symbol_matches(
     by_position(&mut named);
     Ok(named
         .into_iter()
-        .filter(|n| matches_symbol_in(n, symbol, go_packages))
+        .filter(|n| matches_as_written(n, symbol, go_packages))
         .collect())
 }
 
@@ -468,7 +494,10 @@ pub fn find_all_symbol_nodes(store: &Store, symbol: &str) -> rusqlite::Result<Ve
 /// [`find_all_symbol_nodes`] reading Go `package` clauses through
 /// `go_packages`: the Nix nodes of an option path, exact names for a bare
 /// name, [`qualified_symbol_matches`] for a qualified one, and with several
-/// matches the hand-written ones before generated scaffolds.
+/// matches the hand-written ones before generated scaffolds. A name holding
+/// a lone colon and no other separator is a bare name as written (an
+/// Objective-C selector); when no definition has it, its colons read as
+/// scopes.
 pub fn find_all_symbol_nodes_in(
     store: &Store,
     symbol: &str,
@@ -481,7 +510,11 @@ pub fn find_all_symbol_nodes_in(
     let exact: Vec<Node> = if !is_qualified_symbol(symbol) {
         let mut nodes = store.nodes_by_name(symbol)?;
         by_position(&mut nodes);
-        nodes
+        if nodes.is_empty() && has_lone_colon(symbol) {
+            qualified_symbol_matches(store, symbol, &HashSet::new(), go_packages)?
+        } else {
+            nodes
+        }
     } else {
         qualified_symbol_matches(store, symbol, &HashSet::new(), go_packages)?
     };

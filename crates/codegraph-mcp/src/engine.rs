@@ -30,8 +30,8 @@ use codegraph_graph::query::{
 use codegraph_graph::segment_match::get_segment_matches;
 use codegraph_graph::segments::extract_segment_search_words;
 use codegraph_graph::symbol_lookup::{
-    GoPackages, go_source_head, is_qualified_symbol, last_qualifier_part, matches_symbol,
-    matches_symbol_in, nix_option_nodes, qualified_symbol_matches,
+    GoPackages, go_source_head, has_lone_colon, is_qualified_symbol, last_qualifier_part,
+    matches_symbol, matches_symbol_in, nix_option_nodes, qualified_symbol_matches,
 };
 use codegraph_graph::synthesized_hop::describe_synthesized_hop;
 use codegraph_graph::testcode::TestCode;
@@ -3872,7 +3872,10 @@ impl CodeGraphEngine {
                 note: String::new(),
             });
         }
-        let exact: Vec<Node> = if is_qualified_symbol(symbol) {
+        // A name holding a lone colon (`Account:deposit`, `pkg.mod:main`) goes
+        // to the shared lookup too: as written, then with its colons read as
+        // scopes, through the exact-name index when the search's cut misses it.
+        let exact: Vec<Node> = if is_qualified_symbol(symbol) || has_lone_colon(symbol) {
             let go_packages = self.go_packages();
             qualified_symbol_matches(
                 &self.store,

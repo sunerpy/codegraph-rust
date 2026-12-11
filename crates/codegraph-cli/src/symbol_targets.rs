@@ -4,10 +4,11 @@
 //! A bare name keeps the search's exact matches, as before. A Nix option path
 //! (`launchd.user.agents`) names the option's declaration and write sites,
 //! when Nix nodes answer it. A qualified name, or one holding a lone colon
-//! (`my_server:start`, `Account:deposit`), goes through the lookup the MCP
-//! tools share (`codegraph_graph::symbol_lookup`): the qualified-name matcher
-//! over the full-text search's hits and then over the exact-name index of the
-//! last part, so `Format.Price` names `Format::Price` and not
+//! (`my_server:start`, `Account:deposit`, `pkg.mod:main`), goes through the
+//! lookup the MCP tools share (`codegraph_graph::symbol_lookup`): the
+//! qualified-name matcher over the full-text search's hits and then over the
+//! exact-name index of the last part, as written and then with the lone
+//! colons read as `::`, so `Format.Price` names `Format::Price` and not
 //! `LegacyFormat::Price`, and a Go name may lead with its package. A GDScript
 //! `Class.member` whose `Class` is a `class_name` goes before that matcher and
 //! names the member in that class's file alone, written `Class.member`. When
@@ -48,9 +49,9 @@ pub(crate) fn lookup_symbol_targets(
     project: &Path,
     symbol: &str,
 ) -> Result<SymbolTargets> {
-    // A lone colon may write a scope: an Erlang `module:function` or a Lua
-    // or Luau `Class:method`, which the matcher reads so on those languages'
-    // definitions.
+    // A lone colon may write a scope (an Erlang `module:function`, a Lua
+    // `Class:method`, a Python `pkg.mod:attr`): the shared lookup reads the
+    // name as written, then with its lone colons read as `::`.
     if is_qualified_symbol(symbol) || has_lone_colon(symbol) {
         let nix = nix_option_nodes(store, symbol)?;
         if !nix.is_empty() {
