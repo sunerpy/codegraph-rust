@@ -2937,6 +2937,11 @@ matrix! {
     rust_path_two_below_beside_a_use_through_a_module_converges_as_its_glob_brings_the_module,
     rust_path_outside_beside_a_use_through_a_module_converges_as_its_crate_glob_goes,
     rust_path_outside_beside_a_use_a_child_passes_on_converges_as_its_glob_brings_the_module,
+    rust_path_outside_beside_a_use_through_a_module_converges_as_its_crate_glob_of_a_std_user_goes,
+    rust_path_outside_beside_a_use_a_child_passes_on_converges_as_its_glob_of_a_std_user_comes,
+    rust_path_outside_a_module_converges_as_its_pub_glob_of_a_std_user_brings_a_namesake,
+    rust_path_outside_a_module_converges_as_a_glob_of_a_std_user_brings_a_namesake_a_child_passes_on,
+    rust_path_outside_a_module_converges_as_a_glob_of_a_std_user_brings_a_renamed_module,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
