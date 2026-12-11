@@ -1352,8 +1352,11 @@ through it: what a path finds through the modules it brings in (what each module
 holds below it, in turn through the modules its `use`s bind and its own globs bring in), the names of
 those modules (from inside a library's module, every module it holds by its file alone, `mod` line or
 not, as the resolver reads it; a root of another target holds only those its `mod` lines declare) and
-the namesakes of those names the module's other globs bring in, which two of one name leave to
-name matching, are touched; where the lane can't read a module the glob may name (a glob path from
+the namesakes of those names the module's other globs bring in, and those the other globs of a
+module that sees what the glob brings in through a glob of its own bring in there (one whose glob
+may name the module, from inside it, or from anywhere where what it sees passes on by `pub`, in
+turn), which two of one name leave to name matching, are touched; where the lane can't read a
+module the glob may name (a glob path from
 `std` or an outside crate, through a `#[path]` module, through a step that names no module of the
 project, or whose head the module binds by such a `use`; no module the lane knows by the path's last
 segment; a module whose braces don't close or a `use` of which doesn't read, or that declares a

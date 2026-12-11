@@ -39,8 +39,12 @@
 //!   names of those modules (from inside a library's module, every module it
 //!   holds by its file alone, `mod` line or not, as the resolver reads it; a
 //!   root of another target holds only those its `mod` lines declare), and
-//!   the namesakes of those names the module's other globs bring in, which
-//!   two of one name leave to name matching. Where the lane can't
+//!   the namesakes of those names the module's other globs bring in, and
+//!   those the other globs of a module that sees what the glob brings in
+//!   through a glob of its own bring in there (one whose glob may name the
+//!   module, from inside it, or from anywhere where what it sees passes on
+//!   by `pub`, in turn), which two of one name leave to name matching.
+//!   Where the lane can't
 //!   read a module the glob may name, a path through it may fall back to
 //!   name matching for any name, so the files below the glob's module
 //!   re-resolve whole instead: a glob path from the standard library or an
@@ -347,6 +351,17 @@ fn module_block_dir(path: &str, block: &str) -> String {
     }
 }
 
+/// Whether the module `inner` is `outer` or one declared inside it, inline
+/// or in a file below its directory.
+fn within(inner: &Target, outer: &Target) -> bool {
+    if inner.file == outer.file {
+        return outer.block.is_empty()
+            || inner.block == outer.block
+            || inner.block.starts_with(&format!("{}/", outer.block));
+    }
+    outer.holds(&inner.file)
+}
+
 /// Whether `name` is a reference written through a module path
 /// (`crate::util::take`, `util::take`): one the resolver's module walk
 /// parks, never a type's member (`Widget::new`).
@@ -376,9 +391,9 @@ struct Rows {
     /// Every module name a `#[path]` or a `cfg_attr` path places, in any
     /// row.
     path_named: Option<BTreeSet<String>>,
-    /// Every module-level glob, before or after this sync: its module and
-    /// its path.
-    globs: Option<Vec<(Target, Vec<String>)>>,
+    /// Every module-level glob, before or after this sync: its module, its
+    /// path and whether it is `pub` (of any reach).
+    globs: Option<Vec<(Target, Vec<String>, bool)>>,
 }
 
 impl Rows {
@@ -760,14 +775,13 @@ impl Rows {
             .contains(target)
     }
 
-    /// The modules whose module-level globs may name `module`, before or
-    /// after this sync ([`Self::may_name`]).
-    fn globbers_of(&mut self, module: &Target, project_root: &Path) -> Vec<Target> {
+    /// Every module-level glob, before or after this sync, read once.
+    fn load_globs(&mut self) -> usize {
         if self.globs.is_none() {
             let mut globs = Vec::new();
             for path in &self.files {
                 for row in self.of(path) {
-                    for (_, block, segs, local) in row.use_entries() {
+                    for (is_pub, block, segs, local) in row.use_entries() {
                         if local.is_none() {
                             globs.push((
                                 Target {
@@ -777,6 +791,7 @@ impl Rows {
                                 segs.iter()
                                     .map(|seg| (*seg).to_string())
                                     .collect::<Vec<_>>(),
+                                is_pub,
                             ));
                         }
                     }
@@ -784,13 +799,63 @@ impl Rows {
             }
             self.globs = Some(globs);
         }
-        let count = self.globs.as_ref().map_or(0, Vec::len);
+        self.globs.as_ref().map_or(0, Vec::len)
+    }
+
+    /// The modules whose module-level globs may name `module`, before or
+    /// after this sync ([`Self::may_name`]).
+    fn globbers_of(&mut self, module: &Target, project_root: &Path) -> Vec<Target> {
+        let count = self.load_globs();
         let mut out = Vec::new();
         for at in 0..count {
-            let (globber, segs) = self.globs.as_ref().expect("the globs are read")[at].clone();
+            let (globber, segs, _) = self.globs.as_ref().expect("the globs are read")[at].clone();
             if !out.contains(&globber) && self.may_name(&globber, &segs, module, project_root) {
                 out.push(globber);
             }
+        }
+        out
+    }
+
+    /// The modules that see what a glob written in `module` brings in
+    /// through globs of their own, in turn: one whose glob may name a module
+    /// that sees it ([`Self::may_name`]) from inside that module, or from
+    /// anywhere where it passes on by `pub` there (`public` for the glob in
+    /// `module`; for the others, the glob that brought it in), as the
+    /// resolver's glob view reads a module from inside and from outside.
+    /// Each with whether it passes what it sees on by `pub`.
+    fn glob_viewers(
+        &mut self,
+        module: &Target,
+        public: bool,
+        project_root: &Path,
+    ) -> Vec<(Target, bool)> {
+        let count = self.load_globs();
+        let mut out: Vec<(Target, bool)> = Vec::new();
+        let mut at: Vec<(Target, bool)> = vec![(module.clone(), public)];
+        for _ in 0..=MAX_GLOB_DEPTH {
+            let mut next = Vec::new();
+            for (seen, public) in &at {
+                for index in 0..count {
+                    let (globber, segs, is_pub) =
+                        self.globs.as_ref().expect("the globs are read")[index].clone();
+                    if globber == *module
+                        || out
+                            .iter()
+                            .any(|(known, passes)| *known == globber && (*passes || !is_pub))
+                        || !(*public || within(&globber, seen))
+                        || !self.may_name(&globber, &segs, seen, project_root)
+                    {
+                        continue;
+                    }
+                    out.retain(|(known, _)| *known != globber);
+                    out.push((globber.clone(), is_pub));
+                    next.push((globber, is_pub));
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            at = next;
         }
         out
     }
@@ -1335,8 +1400,26 @@ fn seeds(
                 names,
                 &mut brought,
             ) {
+                // A module that sees what the glob brings in through a glob
+                // of its own (`use super::*;` below it) has the namesakes
+                // its other globs bring in beside those: what a path finds
+                // in them there.
+                let module = Target {
+                    file: path.to_string(),
+                    block: block.to_string(),
+                };
+                let viewers = rows.glob_viewers(&module, is_pub != "0", project_root);
                 for name in brought {
                     rows.shadowed_names(path, block, &name, project_root, names);
+                    for (viewer, _) in &viewers {
+                        rows.shadowed_names(
+                            &viewer.file,
+                            &viewer.block,
+                            &name,
+                            project_root,
+                            names,
+                        );
+                    }
                     names.insert(name);
                 }
             } else {
