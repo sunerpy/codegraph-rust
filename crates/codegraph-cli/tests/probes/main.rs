@@ -48062,6 +48062,26 @@ mod explore_spine {
         assert!(text.contains(&rendered_at(3, "MAX_SECTIONS = 5")), "{text}");
         assert!(!text.contains("unrelated statement number 100"), "{text}");
     }
+
+    /// explore splits a query on whitespace, so a path holding a space is
+    /// never one token of it: the window that cuts such a file's body names
+    /// no query, and its bare gap marker still says lines were left out.
+    #[test]
+    fn oversize_queried_a_path_holding_a_space_names_no_query_that_cannot_reach_it() {
+        let project = Project::new()
+            .file("my dir/report gen.py", &report_source())
+            .index();
+        let text = explore(project.root(), "build_report");
+        let tail = &text[text.len().saturating_sub(1500)..];
+        assert!(text.contains(&rendered_at(5, BUILD_REPORT_DEF)), "{text}");
+        assert!(text.contains("section 0 of the report'"), "{text}");
+        assert_eq!(cut_note(&text, "build_report"), None, "{tail}");
+        assert!(!text.contains("codegraph_explore `my dir/"), "{tail}");
+        assert!(text.contains("\n... (gap) ..."), "{tail}");
+        // Why: the line range such a note would name returns none of them.
+        let rest = explore(project.root(), "my dir/report gen.py:156-210");
+        assert!(!rest.contains("section 191 of the report'"), "{rest}");
+    }
 }
 
 mod explore_skeleton {

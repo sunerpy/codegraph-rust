@@ -18481,6 +18481,67 @@ mod tests {
         );
     }
 
+    /// explore splits a query on whitespace, so a note naming a path that
+    /// holds any would send the reader to a query that returns nothing: such
+    /// a window goes out as it was, as one that cannot pay for its note does.
+    #[test]
+    fn a_window_of_a_path_holding_whitespace_goes_out_without_a_note() {
+        let owned = cut_lines();
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let defs = vec![(5, 180, "build".to_string())];
+        for path in [
+            "my dir/a.ts",
+            "src/a b.ts",
+            "src/a\tb.ts",
+            "src/a\u{3000}b.ts",
+        ] {
+            let out = note_cut_windows(&file_lines, path, &[(0, 100)], &cut_of(190, &defs, &[]));
+            assert_eq!(out, vec![(0, 100, String::new())], "{path:?}");
+        }
+    }
+
+    /// The per-symbol view windows a body too long for its file and names
+    /// each hole with the query that returns it; in a file whose path holds
+    /// whitespace the hole keeps a bare gap marker instead.
+    #[test]
+    fn a_per_symbol_window_names_no_query_for_a_path_holding_whitespace() {
+        let engine = test_engine();
+        let owned = w725c_lines(400, 55);
+        let file_lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let budget = crate::explore_budget::get_explore_output_budget(3);
+        let render = |file: &str| {
+            let run = node("runAll", file, 10, 300, NodeKind::Function);
+            let helper = node("helper", file, 320, 325, NodeKind::Function);
+            let mut sg = subgraph_with(vec![run.clone(), helper.clone()], vec![run.id.clone()]);
+            sg.exact_ids.push(run.id.clone());
+            // On the Flow's spine, beside a uniquely named callable: a god
+            // file, rendered symbol by symbol.
+            let flow = FlowSection {
+                path_node_ids: [run.id.clone()].into_iter().collect(),
+                unique_named_node_ids: [helper.id].into_iter().collect(),
+                ..FlowSection::default()
+            };
+            let ctx = RenderCtx {
+                flow: &flow,
+                ..render_ctx(&budget, &[])
+            };
+            engine
+                .render_explore_file(&sg, file, &file_lines, "typescript", &ctx)
+                .section
+        };
+        let plain = render("src/run.ts");
+        assert!(plain.contains("· focused"), "{plain}");
+        assert!(
+            plain.contains("-300 of `runAll` elided — codegraph_explore `src/run.ts:"),
+            "{plain}"
+        );
+        let spaced = render("my dir/run all.ts");
+        assert!(spaced.contains("· focused"), "{spaced}");
+        assert!(w725c_rendered(&spaced, 10), "{spaced}");
+        assert!(!spaced.contains("elided — codegraph_explore"), "{spaced}");
+        assert!(spaced.contains("\n... (gap) ..."), "{spaced}");
+    }
+
     // === W7-25d: the per-symbol view =========================================
 
     /// `class {class} implements Interceptor` in `file` with `methods`
