@@ -117,12 +117,17 @@
     call not owned by the name it assigns;
   - skipping `addons` only in Godot projects (OD-B17);
   - explore's engine-wide test predicate, #2557 (OD-B23), the dominant file's
-    boost, #2575 and #2785 (OD-B55), and #2655, #2783 and #2789, which W7-25
-    names (OD-A1);
+    boost, #2575 and #2785 (OD-B55), and #2655 and #2789, which W7-25 names
+    (OD-A1);
   - the single-candidate shortcut counted before the scope filters (#211), with
     the Expo exception of `has_bridge_evidence` and the boundary of a partial
     qualified-name match (OD-B29);
-  - upstream's `shrinkCluster` member rule, CG-27 (OD-B60);
+  - upstream's `shrinkCluster` member rule, CG-27 (OD-B60): ported alone, it
+    renders 7 of the factory-closure fixture's 13 closures but drops
+    `refreshMetrics`, which the port renders today; colby keeps it by pricing
+    members on raw source and windowing the kept set on `focusLinesOf`
+    afterwards, a step the port does not have, so the rule waits for that
+    mechanism, with #2783's fragment rule (OD-C119);
   - React's Pattern 1 taking a same-directory namesake before the file's own
     declaration, in `.tsx`, `.jsx` and `.js` alike (OD-B67);
   - value references in `.jsx` files (`has_value_refs` lacks JSX, OD-B68);
@@ -372,6 +377,28 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-11 — `1890b10c` (#2783) PORTED: a window that cuts a body says which lines it left out, and an exact target's neighbours keep colby's order
+
+The 2026-10-22 audit recorded `1890b10c` (row 97) as `PARTIAL`, in
+[`POST_V1_6_2_MAIN_2026-10-22.md`](POST_V1_6_2_MAIN_2026-10-22.md). This
+change ports the commit's first and third rules; its second is already met by
+the port and its fourth does not apply. The audit row stays as recorded. It is
+on the branch and unreleased.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `1890b10c` a named definition before a search match | **PORT** | `byImportance` in `shrinkCluster` (`src/mcp/tools.ts` @ `1890b10c`; v1.6.4 7207-7213): protected, exact, spine, importance, named, shorter span, earlier start; `__tests__/explore-queried-oversize-symbol.test.ts` | `member_order` in `render_explore_file` (`crates/codegraph-mcp/src/engine.rs`), the order `shrink_to_members` and an exact cluster keep members in; a member is named when it is a named seed or one of the Flow's named nodes | which members an exact cluster keeps beside its target: a chain step before a more important neighbour, a named definition before a shorter search match of its importance. `shrink_to_members` keeps every protected member or windows the cluster, so the order changes nothing there. No graph or schema change; MCP goldens unchanged | `an_exact_cluster_keeps_a_named_member_before_a_shorter_search_hit` and `an_exact_cluster_keeps_a_spine_member_before_a_more_important_one` (`engine.rs`); `oversize_queried_a_named_name_outranks_a_search_hit_of_the_same_importance` (probes) |
+| `1890b10c` a fragment does not spend the oversize guarantee | **ALREADY-HAVE** | the `droppedAskedFor` branch of `shrinkCluster` | the port's `shrink_to_members` never prices out a member the query asked for: when those overrun the room it windows the cluster from its head (CG-30), which starts at the first definition ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)) | none | `oversize_queried_a_file_asked_for_by_path_renders_from_its_first_definition` (its first two assertions) and `oversize_queried_a_query_naming_the_one_liner_too_still_renders_the_function` (probes), green before this change |
+| `1890b10c` the cut note | **PORT** | `elidedBodyNote`, `noteCutBodies` and `cutNoteOf` (`src/mcp/tools.ts` @ `1890b10c`) | `elided_body_note`, which the per-symbol view now shares, and `note_cut_windows` (`engine.rs`), on the windows `window_to_ceiling` gives a cluster and the head windows of an exact body | a window that ends inside a definition ends with ``… lines X-Y of `name` elided — codegraph_explore `path:X-Y` returns them``, paid for by its own last lines, so no section grows ([`mcp.md`](../mcp.md#tool-usage-notes)); no graph or schema change; MCP goldens unchanged | `oversize_queried_says_where_the_body_was_cut_and_how_to_get_the_rest`, `oversize_queried_a_file_asked_for_by_path_renders_from_its_first_definition` and `oversize_queried_a_named_name_outranks_a_search_hit_of_the_same_importance` (probes); `a_cut_note_names_the_lines_left_out_and_is_paid_by_the_window`, `a_cut_note_stops_at_the_next_window_and_a_window_that_was_not_cut_has_none`, `a_window_that_reaches_its_source_end_is_not_noted`, `a_cut_note_names_the_innermost_member`, `a_cut_note_never_gives_up_a_focus_line`, `a_cut_note_never_cuts_a_member_the_window_shows_whole`, `a_cut_note_never_gives_up_its_members_first_line`, `a_window_shorter_than_the_minimum_goes_out_without_a_note` and `an_exact_body_cut_by_the_ceiling_says_where` (`engine.rs`) |
+| `1890b10c` `renoteCutBodies` | **N/A** | a note written again after the session history drops the part behind it | the port's explore keeps no session history and drops no part after rendering it | — | — |
+| `1890b10c` `isToolServed` | **N/A** | the trim footer and the dynamic-dispatch note name `codegraph_node` only when `tools/list` shows it | the port's default surface lists `codegraph_node` ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)) | none | `oversize_queried_names_no_follow_up_tool_the_default_surface_does_not_list` and `oversize_queried_still_names_codegraph_node_when_the_tool_is_served` (probes) |
+
+Of colby's nine cases, the port failed three before this change, all for the
+missing note: the function asked for by name, its file asked for by path and
+the function beside a docstring match. colby's `shrinkCluster` member rule
+(CG-27), which would make the fragment rule reachable, stays left for the
+next round ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)).
 
 ### 2026-12-11 — `f5dfa21f` (#2750) and `38dc3741` (#3024) PORTED, and the Nix option-path lookup of `7f325134` completed: a symbol written with its package resolves, and a qualified name ends on a scope boundary
 
