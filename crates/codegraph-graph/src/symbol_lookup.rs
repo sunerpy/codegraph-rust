@@ -10,10 +10,13 @@
 //! name on a scope boundary; for languages whose hierarchy lives in the path
 //! (Rust, Lua and Luau modules, Python and Go packages) the path may name the
 //! module; and last, a package may lead the scope inside it
-//! (`gin.Context.Next`). A name holding a lone colon is matched as written
-//! first (an Objective-C selector `initWithFrame:style:`); when that names
-//! nothing, each lone colon reads as `::` in every language
-//! (`my_server:start/0`, `Account:deposit`, `pkg.mod:main`). A Go package
+//! (`gin.Context.Next`). As written, a node whose qualified name is the
+//! whole query is named too, though its name is not the query's last part
+//! (a route `examples/auth/index.js::GET:/login`). A name holding a lone
+//! colon is matched as written first (an Objective-C selector
+//! `initWithFrame:style:`); when that names nothing, each lone colon reads
+//! as `::` in every language (`my_server:start/0`, `Account:deposit`,
+//! `pkg.mod:main`). A Go package
 //! qualifier also matches the package the file's `package` clause declares
 //! ([`GoPackages`]), which the caller reads only from a file it has proven
 //! inside the project and unchanged since it was indexed.
@@ -436,16 +439,30 @@ pub fn nix_option_nodes(store: &Store, symbol: &str) -> rusqlite::Result<Vec<Nod
 /// holding a lone colon is looked up as written, and when that selects
 /// nothing, with its lone colons read as `::` ([`spellings`]), whose last
 /// part is the one after the last colon: Kong's `Schema:validate` is found by
-/// the name `validate` where the search ranks it below its cut.
+/// the name `validate` where the search ranks it below its cut. As written,
+/// a node whose qualified name is the whole query joins the matcher's
+/// selection, though its name is not the query's last part: an Express route
+/// `GET /login` stored as `examples/auth/index.js::GET:/login`, a Go route
+/// `ANY /flags` as `http/triv.go::route:/flags`.
 pub fn qualified_symbol_matches(
     store: &Store,
     symbol: &str,
     project_name_tokens: &HashSet<String>,
     go_packages: Option<&GoPackages<'_>>,
 ) -> rusqlite::Result<Vec<Node>> {
-    for spelling in spellings(symbol) {
+    for (index, spelling) in spellings(symbol).enumerate() {
         let tail = last_qualifier_part(&spelling);
-        let found = spelling_matches(store, &spelling, tail, project_name_tokens, go_packages)?;
+        let mut found =
+            spelling_matches(store, &spelling, tail, project_name_tokens, go_packages)?;
+        if index == 0 {
+            let mut named = store.nodes_by_qualified_name(symbol)?;
+            by_position(&mut named);
+            for node in named {
+                if !found.iter().any(|f| f.id == node.id) {
+                    found.push(node);
+                }
+            }
+        }
         if !found.is_empty() {
             return Ok(found);
         }
