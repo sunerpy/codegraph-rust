@@ -1119,10 +1119,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         } else if has_type(self.spec.field_types(), node_type) && self.is_inside_class_like_node() {
             let walked = self.extract_field(node);
             // Scan the declaration for function-as-value candidates (#756):
-            // Java `List<IntConsumer> table = List.of(Main::cb)`. A C#
-            // declarator `extract_field` walked captured its own (`List<
-            // Action<int>> table = new() { TargetCb }` is the field's), so
-            // the scan skips it.
+            // Java `Runnable r = Main::cb`. A C# declarator or a Java
+            // initializer `extract_field` walked captured its own (`List<
+            // Action<int>> table = new() { TargetCb }` and `List.of(Main::cb)`
+            // are the field's), so the scan skips it.
             self.scan_fn_ref_subtree(node, 0, &walked);
             skip_children = true;
         } else if is_rust_impl_item(self.spec.language(), node_type) {
@@ -6256,7 +6256,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     }
 
     /// A node per declarator of a class field declaration. Returns the C#
-    /// declarators it walked, for the function-as-value scan to skip.
+    /// declarators and the Java initializers it walked, for the
+    /// function-as-value scan to skip.
     fn extract_field(&mut self, node: SyntaxNode<'tree>) -> Vec<usize> {
         let mut walked = Vec::new();
         let declarators = field_declarators(node).collect::<Vec<_>>();
@@ -6374,6 +6375,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     self.extract_target_typed_new(initializer, declared_type);
                     walked.push(declarator.id());
                     self.visit_function_body(declarator);
+                    self.node_stack.pop();
+                } else if self.spec.language() == Language::Java
+                    && let Some(value) = child_by_field(declarator, "value")
+                {
+                    // A Java declarator's `value` is walked the same way
+                    // (upstream #1802): a lambda, an anonymous class (named
+                    // under the field) or an eager call in the initializer is
+                    // code the field runs. The declarator itself stays to the
+                    // function-value scan, as upstream's dispatcher reads it.
+                    self.node_stack.push(field_node.id);
+                    walked.push(value.id());
+                    self.visit_function_body(value);
                     self.node_stack.pop();
                 }
             }
