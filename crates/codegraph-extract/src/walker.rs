@@ -3452,6 +3452,14 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     if let Some(type_node) = child_by_field(node, "type") {
                         self.extract_type_refs_from_subtree(type_node, &created.id);
                     }
+                    // The value is code the declared symbol runs (upstream
+                    // #1802): `val cb = () => target()`, a plain `val x =
+                    // compute()` and a `lazy val` call from it.
+                    if let Some(value) = child_by_field(node, "value") {
+                        self.node_stack.push(created.id);
+                        self.visit_function_body(value);
+                        self.node_stack.pop();
+                    }
                 }
                 true
             }
