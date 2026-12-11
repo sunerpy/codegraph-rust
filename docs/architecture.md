@@ -1364,7 +1364,7 @@ project, or whose head the module binds by such a `use`; no module the lane know
 segment; a module whose braces don't close or a `use` of which doesn't read, or that declares a
 `#[path]` module; a `use` it passes on that binds a module from outside the project), a path through
 it may fall back to name matching for any name, and the files below the glob's module re-resolve
-whole instead (a path or a glob written outside that module finds no item of the project that only a
+whole as well, beside what the rest of the walk, read on past that module, tells (a path or a glob written outside that module finds no item of the project that only a
 glob or `use` of it leaving the project may bring in, and no path, wherever it is written, finds a
 module past its head, or through another module's glob, that only such a one may hold, so those
 files need no touch for a glob of `std` or an outside crate, or one through a step only they may

@@ -50,9 +50,11 @@
 //!   Where the lane can't
 //!   read a module the glob may name, a path through it may fall back to
 //!   name matching for any name, so the files below the glob's module
-//!   re-resolve whole instead: a glob path from the standard library or an
-//!   outside crate, through a `#[path]` module, through a step that names no
-//!   module of the project, or whose head the module binds by such a `use`;
+//!   re-resolve whole as well, beside what the rest of the walk tells,
+//!   which reads on past that module: a glob path from the standard
+//!   library or an outside crate, through a `#[path]` module, through a
+//!   step that names no module of the project, or whose head the module
+//!   binds by such a `use`;
 //!   no module the lane knows by the path's last segment; a module whose
 //!   braces don't close or a `use` of which doesn't read, or that declares a
 //!   `#[path]` module; a `use` it passes on that binds a module from outside
@@ -554,7 +556,9 @@ impl Rows {
     /// close or a `use` of which doesn't read, or that declares a `#[path]`
     /// module, a `use` it passes on that binds a module from outside the
     /// project, or too deep a chain. A path through such a module may fall
-    /// back to name matching for any name, which no name set tells.
+    /// back to name matching for any name, which no name set tells. It
+    /// reads on past such a module, so the names are all that the rest of
+    /// the walk tells either way.
     #[allow(clippy::too_many_arguments)]
     fn glob_reach_names(
         &mut self,
@@ -575,6 +579,7 @@ impl Rows {
         if targets.is_empty() {
             return false;
         }
+        let mut readable = true;
         for target in targets {
             if !seen.insert((target.file.clone(), target.block.clone())) {
                 continue;
@@ -582,11 +587,16 @@ impl Rows {
             // From inside the module the glob sees all of it, from outside
             // what it makes `pub` (of any reach).
             let inside = target.holds(path);
+            let rows = self.of(&target.file);
+            if rows
+                .iter()
+                .any(|row| !row.balanced || !row.path_mods.is_empty())
+            {
+                readable = false;
+                continue;
+            }
             let mut next: Vec<(Vec<String>, Option<String>, bool)> = Vec::new();
-            for row in self.of(&target.file) {
-                if !row.balanced || !row.path_mods.is_empty() {
-                    return false;
-                }
+            for row in rows {
                 for inline in &row.blocks {
                     let (outer, name) = inline.rsplit_once('/').unwrap_or(("", inline));
                     if outer == target.block {
@@ -633,7 +643,7 @@ impl Rows {
                             out,
                             brought,
                         ) {
-                            return false;
+                            readable = false;
                         }
                     }
                     Some(local) => {
@@ -643,7 +653,7 @@ impl Rows {
                             .is_some_and(|first| !first.is_ascii_uppercase());
                         if visible && module_like {
                             if !self.follows(&target.file, &target.block, &segs, project_root) {
-                                return false;
+                                readable = false;
                             }
                             brought.insert(local.clone());
                         }
@@ -658,7 +668,7 @@ impl Rows {
                 }
             }
         }
-        true
+        readable
     }
 
     /// The modules that reach the module `name` of the module `target`
@@ -1401,9 +1411,9 @@ fn seeds(
             // namesakes the module's other globs bring in, which two of a
             // name leave to name matching. When the lane can't read a module
             // the glob may name, the files below this module re-resolve
-            // whole instead.
+            // whole as well, and the rest of the walk is read past it.
             let mut brought = BTreeSet::new();
-            if rows.glob_reach_names(
+            let readable = rows.glob_reach_names(
                 path,
                 block,
                 &segs,
@@ -1412,41 +1422,34 @@ fn seeds(
                 &mut BTreeSet::new(),
                 names,
                 &mut brought,
-            ) {
-                // A module that sees what the glob brings in through a glob
-                // of its own (`use super::*;` below it) has the namesakes
-                // its other globs bring in beside those: what a path finds
-                // in them there.
-                let module = Target {
-                    file: path.to_string(),
-                    block: block.to_string(),
-                };
-                let viewers = rows.glob_viewers(&module, is_pub != "0", project_root);
-                for name in brought {
-                    rows.shadowed_names(path, block, &name, project_root, names);
-                    for (viewer, _) in &viewers {
-                        rows.shadowed_names(
-                            &viewer.file,
-                            &viewer.block,
-                            &name,
-                            project_root,
-                            names,
-                        );
-                    }
-                    // And so does a module that binds one of those modules by
-                    // a `use` through the glob's module, beside its own globs.
-                    for (reacher, known_as) in rows.reachers(&module, &name, project_root) {
-                        rows.shadowed_names(
-                            &reacher.file,
-                            &reacher.block,
-                            &known_as,
-                            project_root,
-                            names,
-                        );
-                    }
-                    names.insert(name);
+            );
+            // A module that sees what the glob brings in through a glob of
+            // its own (`use super::*;` below it) has the namesakes its other
+            // globs bring in beside those: what a path finds in them there.
+            let module = Target {
+                file: path.to_string(),
+                block: block.to_string(),
+            };
+            let viewers = rows.glob_viewers(&module, is_pub != "0", project_root);
+            for name in brought {
+                rows.shadowed_names(path, block, &name, project_root, names);
+                for (viewer, _) in &viewers {
+                    rows.shadowed_names(&viewer.file, &viewer.block, &name, project_root, names);
                 }
-            } else {
+                // And so does a module that binds one of those modules by a
+                // `use` through the glob's module, beside its own globs.
+                for (reacher, known_as) in rows.reachers(&module, &name, project_root) {
+                    rows.shadowed_names(
+                        &reacher.file,
+                        &reacher.block,
+                        &known_as,
+                        project_root,
+                        names,
+                    );
+                }
+                names.insert(name);
+            }
+            if !readable {
                 whole.insert(module_block_dir(path, block));
             }
             // A `pub` glob (of any reach) passes those modules on to a path
