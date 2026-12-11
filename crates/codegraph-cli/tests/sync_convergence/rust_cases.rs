@@ -6474,3 +6474,1271 @@ pub fn rust_path_below_through_a_pub_use_below_a_brought_module_converges_as_the
         .edge_before("function go_k", "calls", "function w @src/z.rs")
         .no_edge_after("function go_k", "calls", "function w @src/z.rs")
 }
+
+// A name no walk finds may link to the file of a module of its name, by
+// the Rust framework resolver's module convention (`z()` to `src/z.rs`).
+// As a `use`, a glob or a function makes the walk find `z`, or no longer,
+// the edge moves between that file and the item.
+
+/// `src/p/m.rs` gains `pub use super::*;`; `use crate::p::m::z; z();` in
+/// `src/o.rs`.
+pub fn rust_use_linked_to_a_module_file_converges_as_a_pub_glob_of_its_name_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\npub mod z;\n")
+        .file(
+            "src/o.rs",
+            "use crate::p::m::z;\n\npub fn go() {\n    z();\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub use q::*;\n")
+        .file("src/p/q.rs", "pub fn z() {}\n")
+        .file("src/z.rs", "pub fn zf() {}\n")
+        .write("src/p/m.rs", "pub use q::*;\npub use super::*;\n")
+        .edge_before("function go", "calls", "file:src/z.rs")
+        .no_edge_after("function go", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go", "calls", "function z @src/p/q.rs")
+        .edge_after("function go", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `pub use super::q::z;`; `src/o.rs` reads `use
+/// crate::p::m::z; z();`.
+pub fn rust_use_linked_to_a_module_file_converges_as_a_use_of_its_name_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\npub mod z;\n")
+        .file(
+            "src/o.rs",
+            "use crate::p::m::z;\n\npub fn go() {\n    z();\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub fn mf() {}\n")
+        .file("src/p/q.rs", "pub fn z() {}\n")
+        .file("src/z.rs", "pub fn zf() {}\n")
+        .write("src/p/m.rs", "pub fn mf() {}\npub use super::q::z;\n")
+        .edge_before("function go", "calls", "file:src/z.rs")
+        .no_edge_after("function go", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/p/m.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/p/m.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go", "calls", "function z @src/p/q.rs")
+        .edge_after("function go", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`; `use crate::p::m::z; z();` in
+/// `src/o.rs`.
+pub fn rust_use_linked_to_a_module_file_converges_as_a_glob_of_its_name_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\npub mod z;\n")
+        .file(
+            "src/o.rs",
+            "use crate::p::m::z;\n\npub fn go() {\n    z();\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub use q::*;\n")
+        .file("src/p/q.rs", "pub fn z() {}\n")
+        .file("src/z.rs", "pub fn zf() {}\n")
+        .write("src/p/m.rs", "pub use q::*;\nuse super::*;\n")
+        .edge_before("function go", "calls", "file:src/z.rs")
+        .no_edge_after("function go", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go", "calls", "function z @src/p/q.rs")
+        .edge_after("function go", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p.rs` loses `pub fn z() {}`; `src/o.rs` calls `z()`, which the crate
+/// root's `src/z.rs` is named like.
+pub fn rust_bare_call_linked_to_a_module_file_converges_as_a_function_of_its_name_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\npub mod z;\n")
+        .file("src/o.rs", "pub fn go() {\n    z();\n}\n")
+        .file("src/p.rs", "pub fn pf() {}\npub fn z() {}\n")
+        .file("src/z.rs", "pub fn zf() {}\n")
+        .write("src/p.rs", "pub fn pf() {}\n")
+        .edge_before("function go", "calls", "file:src/z.rs")
+        .no_edge_after("function go", "calls", "file:src/z.rs")
+}
+
+/// `src/p/m.rs` gains `use super::q;`. `{ use crate::p::m::c::ci::z; z(); }` in
+/// `src/o.rs` reads `z` through `c`'s inline module `ci`'s glob `pub(crate) use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_block_through_an_inline_childs_crate_glob_converges_as_a_use_of_q_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_b() {\n    { use crate::p::m::c::ci::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file(
+            "src/p/m/c.rs",
+            "pub mod ci {\n    pub(crate) use super::super::q::*;\n}\npub fn cf() {}\n",
+        )
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse super::q;\n")
+        .edge_before("function go_b", "calls", "file:src/z.rs")
+        .no_edge_after("function go_b", "calls", "file:src/z.rs")
+        .no_edge_before("function go_b", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_b", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `use crate::p::m::c::ci::*; z();` in
+/// `src/p/s.rs` reads `z` through `c`'s inline module `ci`'s glob `pub(crate)
+/// use super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_glob_from_a_sibling_of_its_parent_through_an_inline_childs_crate_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file(
+            "src/p/m/c.rs",
+            "pub mod ci {\n    pub(crate) use super::super::q::*;\n}\npub fn cf() {}\n",
+        )
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file(
+            "src/p/s.rs",
+            "use crate::p::m::c::ci::*;\npub fn go_s() {\n    z();\n}\n",
+        )
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse super::*;\n")
+        .edge_before("function go_s", "calls", "file:src/z.rs")
+        .no_edge_after("function go_s", "calls", "file:src/z.rs")
+        .no_edge_before("function go_s", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_s", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::q;`. `{ use crate::p::m::c::ci::z; z(); }` in
+/// `src/z/y/w.rs` reads `z` through `c`'s inline module `ci`'s glob `pub use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_deep_module_through_an_inline_childs_pub_glob_converges_as_a_use_of_q_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse crate::e::*;\n")
+        .file(
+            "src/p/m/c.rs",
+            "pub mod ci {\n    pub use super::super::q::*;\n}\npub fn cf() {}\n",
+        )
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file(
+            "src/z/y/w.rs",
+            "pub fn go_w() {\n    { use crate::p::m::c::ci::z; z(); }\n}\n",
+        )
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\nuse crate::e::*;\nuse super::q;\n",
+        )
+        .edge_before("function go_w", "calls", "file:src/z.rs")
+        .no_edge_after("function go_w", "calls", "file:src/z.rs")
+        .no_edge_before("function go_w", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_w", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::q;`. `use crate::p::m::c::ci::*; z();` in
+/// `src/p/s.rs` reads `z` through `c`'s inline module `ci`'s glob `pub use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_glob_from_a_sibling_of_its_parent_through_an_inline_childs_pub_glob_converges_as_a_use_of_q_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file(
+            "src/p/m/c.rs",
+            "pub mod ci {\n    pub use super::super::q::*;\n}\npub fn cf() {}\n",
+        )
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file(
+            "src/p/s.rs",
+            "use crate::p::m::c::ci::*;\npub fn go_s() {\n    z();\n}\n",
+        )
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse super::q;\n")
+        .edge_before("function go_s", "calls", "file:src/z.rs")
+        .no_edge_after("function go_s", "calls", "file:src/z.rs")
+        .no_edge_before("function go_s", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_s", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `use crate::p::m::c::ci::z; z();` in
+/// `src/p/s.rs` reads `z` through `c`'s inline module `ci`'s glob `pub use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_a_sibling_of_its_parent_through_an_inline_childs_pub_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file(
+            "src/p/m/c.rs",
+            "pub mod ci {\n    pub use super::super::q::*;\n}\npub fn cf() {}\n",
+        )
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file(
+            "src/p/s.rs",
+            "use crate::p::m::c::ci::z;\npub fn go_s() {\n    z();\n}\n",
+        )
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse super::*;\n")
+        .edge_before("function go_s", "calls", "file:src/z.rs")
+        .no_edge_after("function go_s", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/p/s.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/p/s.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go_s", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_s", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use crate::p::*;`. `use crate::p::m::c::z; z();` in
+/// `src/o.rs` reads `z` through `m`'s child `c`'s glob `pub use super::q::*;`
+/// of `q`, which holds a `z`, beside the crate root's module `src/z.rs`. Where
+/// that walk finds nothing, the call links to the file `src/z.rs` by the Rust
+/// module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_an_inline_module_through_a_childs_pub_glob_converges_as_a_glob_of_its_parent_by_path_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/e.rs", "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file("src/lib.rs", "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n")
+        .file("src/o.rs", "pub mod inner {\n    use crate::p::m::c::z;\n    pub fn go_i() {\n        z();\n    }\n}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub use super::q::*;\npub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse crate::p::*;\n")
+        .edge_before("function go_i", "calls", "file:src/z.rs")
+        .no_edge_after("function go_i", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go_i", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_i", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `{ use crate::p::m::c::z; z(); }` in
+/// `src/p/s.rs` reads `z` through `m`'s child `c`'s glob `pub use super::q::*;`
+/// of `q`, which holds a `z`, beside the crate root's module `src/z.rs`. Where
+/// that walk finds nothing, the call links to the file `src/z.rs` by the Rust
+/// module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_sibling_of_its_parent_through_a_childs_pub_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse crate::e::*;\n")
+        .file("src/p/m/c.rs", "pub use super::q::*;\npub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file(
+            "src/p/s.rs",
+            "pub fn go_s() {\n    { use crate::p::m::c::z; z(); }\n}\n",
+        )
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\nuse crate::e::*;\nuse super::*;\n",
+        )
+        .edge_before("function go_s", "calls", "file:src/z.rs")
+        .no_edge_after("function go_s", "calls", "file:src/z.rs")
+        .no_edge_before("function go_s", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_s", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `{ use crate::p::m::c::z; z(); }` in
+/// `src/o.rs` reads `z` through `m`'s child `c`'s glob `use super::q::*;` of
+/// `q`, which holds a `z`, beside the crate root's module `src/z.rs`. Where
+/// that walk finds nothing, the call links to the file `src/z.rs` by the Rust
+/// module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_block_through_a_childs_private_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_b() {\n    { use crate::p::m::c::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse crate::e::*;\n")
+        .file("src/p/m/c.rs", "use super::q::*;\npub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\nuse crate::e::*;\nuse super::*;\n",
+        )
+        .edge_before("function go_b", "calls", "file:src/z.rs")
+        .no_edge_after("function go_b", "calls", "file:src/z.rs")
+        .no_edge_before("function go_b", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_b", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use crate::p::*;`. `{ use crate::p::m::c::z; z(); }` in
+/// `src/z/y/w.rs` reads `z` through `m`'s child `c`'s glob `use super::q::*;`
+/// of `q`, which holds a `z`, beside the crate root's module `src/z.rs`. Where
+/// that walk finds nothing, the call links to the file `src/z.rs` by the Rust
+/// module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_deep_module_through_a_childs_private_glob_converges_as_a_glob_of_its_parent_by_path_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "use super::q::*;\npub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file(
+            "src/z/y/w.rs",
+            "pub fn go_w() {\n    { use crate::p::m::c::z; z(); }\n}\n",
+        )
+        .write("src/p/m.rs", "pub mod c;\nuse crate::p::*;\n")
+        .edge_before("function go_w", "calls", "file:src/z.rs")
+        .no_edge_after("function go_w", "calls", "file:src/z.rs")
+        .no_edge_before("function go_w", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_w", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::q;`. `use crate::p::m::c::z; z();` in
+/// `src/z/y/w.rs` reads `z` through `m`'s child `c`'s glob `use super::q::*;`
+/// of `q`, which holds a `z`, beside the crate root's module `src/z.rs`. Where
+/// that walk finds nothing, the call links to the file `src/z.rs` by the Rust
+/// module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_a_deep_module_through_a_childs_private_glob_converges_as_a_use_of_q_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse crate::e::*;\n")
+        .file("src/p/m/c.rs", "use super::q::*;\npub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file(
+            "src/z/y/w.rs",
+            "use crate::p::m::c::z;\npub fn go_w() {\n    z();\n}\n",
+        )
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\nuse crate::e::*;\nuse super::q;\n",
+        )
+        .edge_before("function go_w", "calls", "file:src/z.rs")
+        .no_edge_after("function go_w", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/z/y/w.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/z/y/w.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go_w", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_w", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `use crate::p::m::c::z; z();` in
+/// `src/o.rs` reads `z` through `m`'s child `c`'s glob `use super::q::*;` of
+/// `q`, which holds a `z`, beside the crate root's module `src/z.rs`. Where
+/// that walk finds nothing, the call links to the file `src/z.rs` by the Rust
+/// module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_an_inline_module_through_a_childs_private_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/e.rs", "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n")
+        .file("src/lib.rs", "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n")
+        .file("src/o.rs", "pub mod inner {\n    use crate::p::m::c::z;\n    pub fn go_i() {\n        z();\n    }\n}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "use super::q::*;\npub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse super::*;\n")
+        .edge_before("function go_i", "calls", "file:src/z.rs")
+        .no_edge_after("function go_i", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go_i", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_i", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `{ use crate::p::m::c::g::z; z(); }` in
+/// `src/o.rs` reads `z` through `c`'s child `g`'s glob `pub(crate) use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_block_through_a_grandchilds_crate_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_b() {\n    { use crate::p::m::c::g::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub mod g;\npub fn cf() {}\n")
+        .file("src/p/m/c/g.rs", "pub(crate) use super::super::q::*;\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse super::*;\n")
+        .edge_before("function go_b", "calls", "file:src/z.rs")
+        .no_edge_after("function go_b", "calls", "file:src/z.rs")
+        .no_edge_before("function go_b", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_b", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use crate::p::*;`. `{ use crate::p::m::c::g::z; z(); }`
+/// in `src/o.rs` reads `z` through `c`'s child `g`'s glob `pub(crate) use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_sibling_through_a_grandchilds_crate_glob_converges_as_a_glob_of_its_parent_by_path_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_o() {\n    { use crate::p::m::c::g::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub mod g;\npub fn cf() {}\n")
+        .file("src/p/m/c/g.rs", "pub(crate) use super::super::q::*;\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse crate::p::*;\n")
+        .edge_before("function go_o", "calls", "file:src/z.rs")
+        .no_edge_after("function go_o", "calls", "file:src/z.rs")
+        .no_edge_before("function go_o", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_o", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::q;`. `use crate::p::m::c::g::z; z();` in
+/// `src/o.rs` reads `z` through `c`'s child `g`'s glob `pub(crate) use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_a_sibling_through_a_grandchilds_crate_glob_converges_as_a_use_of_q_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file(
+            "src/o.rs",
+            "use crate::p::m::c::g::z;\npub fn go_o() {\n    z();\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse crate::e::*;\n")
+        .file("src/p/m/c.rs", "pub mod g;\npub fn cf() {}\n")
+        .file("src/p/m/c/g.rs", "pub(crate) use super::super::q::*;\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\nuse crate::e::*;\nuse super::q;\n",
+        )
+        .edge_before("function go_o", "calls", "file:src/z.rs")
+        .no_edge_after("function go_o", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go_o", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_o", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `use crate::p::m::c::g::z; z();` in
+/// `src/p/s.rs` reads `z` through `c`'s child `g`'s glob `pub(crate) use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_a_sibling_of_its_parent_through_a_grandchilds_crate_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub mod g;\npub fn cf() {}\n")
+        .file("src/p/m/c/g.rs", "pub(crate) use super::super::q::*;\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file(
+            "src/p/s.rs",
+            "use crate::p::m::c::g::z;\npub fn go_s() {\n    z();\n}\n",
+        )
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse super::*;\n")
+        .edge_before("function go_s", "calls", "file:src/z.rs")
+        .no_edge_after("function go_s", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/p/s.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/p/s.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go_s", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_s", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `{ use crate::p::m::c::g::z; z(); }` in
+/// `src/o.rs` reads `z` through `c`'s child `g`'s glob `pub use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_block_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_b() {\n    { use crate::p::m::c::g::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub mod g;\npub fn cf() {}\n")
+        .file("src/p/m/c/g.rs", "pub use super::super::q::*;\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse super::*;\n")
+        .edge_before("function go_b", "calls", "file:src/z.rs")
+        .no_edge_after("function go_b", "calls", "file:src/z.rs")
+        .no_edge_before("function go_b", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_b", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `{ use crate::p::m::c::g::z; z(); }` in
+/// `src/z/y/w.rs` reads `z` through `c`'s child `g`'s glob `pub use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_deep_module_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse crate::e::*;\n")
+        .file("src/p/m/c.rs", "pub mod g;\npub fn cf() {}\n")
+        .file("src/p/m/c/g.rs", "pub use super::super::q::*;\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file(
+            "src/z/y/w.rs",
+            "pub fn go_w() {\n    { use crate::p::m::c::g::z; z(); }\n}\n",
+        )
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\nuse crate::e::*;\nuse super::*;\n",
+        )
+        .edge_before("function go_w", "calls", "file:src/z.rs")
+        .no_edge_after("function go_w", "calls", "file:src/z.rs")
+        .no_edge_before("function go_w", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_w", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use crate::p::*;`. `use crate::p::m::c::g::z; z();` in
+/// `src/o.rs` reads `z` through `c`'s child `g`'s glob `pub use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_an_inline_module_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_by_path_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n")
+        .file("src/e.rs", "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n")
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file("src/lib.rs", "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n")
+        .file("src/o.rs", "pub mod inner {\n    use crate::p::m::c::g::z;\n    pub fn go_i() {\n        z();\n    }\n}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub mod g;\npub fn cf() {}\n")
+        .file("src/p/m/c/g.rs", "pub use super::super::q::*;\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse crate::p::*;\n")
+        .edge_before("function go_i", "calls", "file:src/z.rs")
+        .no_edge_after("function go_i", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go_i", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_i", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `use crate::p::m::c::g::z; z();` in
+/// `src/o.rs` reads `z` through `c`'s child `g`'s glob `pub use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_a_sibling_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file(
+            "src/o.rs",
+            "use crate::p::m::c::g::z;\npub fn go_o() {\n    z();\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse crate::e::*;\n")
+        .file("src/p/m/c.rs", "pub mod g;\npub fn cf() {}\n")
+        .file("src/p/m/c/g.rs", "pub use super::super::q::*;\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\nuse crate::e::*;\nuse super::*;\n",
+        )
+        .edge_before("function go_o", "calls", "file:src/z.rs")
+        .no_edge_after("function go_o", "calls", "file:src/z.rs")
+        .no_edge_before("function go_o", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_o", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use crate::p::*;`. `use crate::p::m::c::g::z; z();` in
+/// `src/z/y/w.rs` reads `z` through `c`'s child `g`'s glob `use
+/// super::super::q::*;` of `q`, which holds a `z`, beside the crate root's
+/// module `src/z.rs`. Where that walk finds nothing, the call links to the file
+/// `src/z.rs` by the Rust module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_a_deep_module_through_a_grandchilds_private_glob_converges_as_a_glob_of_its_parent_by_path_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "pub mod g;\npub fn cf() {}\n")
+        .file("src/p/m/c/g.rs", "use super::super::q::*;\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file(
+            "src/z/y/w.rs",
+            "use crate::p::m::c::g::z;\npub fn go_w() {\n    z();\n}\n",
+        )
+        .write("src/p/m.rs", "pub mod c;\nuse crate::p::*;\n")
+        .edge_before("function go_w", "calls", "file:src/z.rs")
+        .no_edge_after("function go_w", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/z/y/w.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/z/y/w.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go_w", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_w", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `{ use crate::p::m::z; z(); }` in
+/// `src/o.rs` reads `z` through `m`'s glob `pub(crate) use self::q::*;` of `q`,
+/// which holds a `z`, beside the crate root's module `src/z.rs`. Where that
+/// walk finds nothing, the call links to the file `src/z.rs` by the Rust module
+/// fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_sibling_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_o() {\n    { use crate::p::m::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\npub(crate) use self::q::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\npub(crate) use self::q::*;\nuse super::*;\n",
+        )
+        .edge_before("function go_o", "calls", "file:src/z.rs")
+        .no_edge_after("function go_o", "calls", "file:src/z.rs")
+        .no_edge_before("function go_o", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_o", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `{ use crate::p::m::z; z(); }` in
+/// `src/o.rs` reads `z` through `m`'s glob `pub(crate) use self::q::*;` of `q`,
+/// which holds a `z`, beside the crate root's module `src/z.rs`. Where that
+/// walk finds nothing, the call links to the file `src/z.rs` by the Rust module
+/// fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_sibling_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_comes_2()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_o() {\n    { use crate::p::m::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\npub(crate) use self::q::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\npub(crate) use self::q::*;\nuse super::*;\n",
+        )
+        .edge_before("function go_o", "calls", "file:src/z.rs")
+        .no_edge_after("function go_o", "calls", "file:src/z.rs")
+        .no_edge_before("function go_o", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_o", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `use crate::p::m::z; z();` in `src/o.rs`
+/// reads `z` through `m`'s glob `pub(crate) use self::q::*;` of `q`, which
+/// holds a `z`, beside the crate root's module `src/z.rs`. Where that walk
+/// finds nothing, the call links to the file `src/z.rs` by the Rust module
+/// fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_a_sibling_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file(
+            "src/o.rs",
+            "use crate::p::m::z;\npub fn go_o() {\n    z();\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\npub(crate) use self::q::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\npub(crate) use self::q::*;\nuse super::*;\n",
+        )
+        .edge_before("function go_o", "calls", "file:src/z.rs")
+        .no_edge_after("function go_o", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go_o", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_o", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `pub mod z; use crate::p::m::z; z();` in
+/// `src/lib.rs` reads `z` through `m`'s glob `pub(crate) use self::q::*;` of
+/// `q`, which holds a `z`, beside the crate root's module `src/z.rs`. Where
+/// that walk finds nothing, the call links to the file `src/z.rs` by the Rust
+/// module fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_use_from_the_crate_root_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/e.rs", "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n")
+        .file("src/lib.rs", "pub mod e;\npub mod o;\npub mod p;\npub mod z;\nuse crate::p::m::z;\npub fn go_root() {\n    z();\n}\n")
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\npub(crate) use self::q::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\npub(crate) use self::q::*;\nuse super::*;\n")
+        .edge_before("function go_root", "calls", "file:src/z.rs")
+        .no_edge_after("function go_root", "calls", "file:src/z.rs")
+        .no_edge_before("file:src/lib.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/lib.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go_root", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_root", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use crate::p::*;`. `{ use crate::p::m::z; z(); }` in
+/// `src/o.rs` reads `z` through `m`'s glob `pub use q::*;` of `q`, which holds
+/// a `z`, beside the crate root's module `src/z.rs`. Where that walk finds
+/// nothing, the call links to the file `src/z.rs` by the Rust module fallback,
+/// else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_block_through_a_modules_pub_glob_converges_as_a_glob_of_its_parent_by_path_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_b() {\n    { use crate::p::m::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\npub use q::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\npub use q::*;\nuse crate::p::*;\n",
+        )
+        .edge_before("function go_b", "calls", "file:src/z.rs")
+        .no_edge_after("function go_b", "calls", "file:src/z.rs")
+        .no_edge_before("function go_b", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_b", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `use crate::p::m::*; z();` in
+/// `src/z/y/w.rs` reads `z` through `m`'s glob `pub use q::*;` of `q`, which
+/// holds a `z`, beside the crate root's module `src/z.rs`. Where that walk
+/// finds nothing, the call links to the file `src/z.rs` by the Rust module
+/// fallback, else to `q`'s `z`.
+pub fn rust_module_fallback_glob_from_a_deep_module_through_a_modules_pub_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file("src/o.rs", "pub fn of() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\npub use q::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file(
+            "src/z/y/w.rs",
+            "use crate::p::m::*;\npub fn go_w() {\n    z();\n}\n",
+        )
+        .write("src/p/m.rs", "pub mod c;\npub use q::*;\nuse super::*;\n")
+        .edge_before("function go_w", "calls", "file:src/z.rs")
+        .no_edge_after("function go_w", "calls", "file:src/z.rs")
+        .no_edge_before("function go_w", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_w", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use crate::p::*;`. `{ use crate::p::m::z; z(); }` in
+/// `src/o.rs` reads `z` through `m`'s glob `pub use q::*;` of `q`, which holds
+/// a `z`, beside the crate root's module `src/z.rs`. Where that walk finds
+/// nothing, the call links to the file `src/z.rs` by the Rust module fallback,
+/// else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_sibling_through_a_modules_pub_glob_converges_as_a_glob_of_its_parent_by_path_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_o() {\n    { use crate::p::m::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\npub use q::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write(
+            "src/p/m.rs",
+            "pub mod c;\npub use q::*;\nuse crate::p::*;\n",
+        )
+        .edge_before("function go_o", "calls", "file:src/z.rs")
+        .no_edge_after("function go_o", "calls", "file:src/z.rs")
+        .no_edge_before("function go_o", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_o", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::q;`. `{ use crate::p::m::z; z(); }` in
+/// `src/o.rs` reads `z` through `m`'s glob `pub use q::*;` of `q`, which holds
+/// a `z`, beside the crate root's module `src/z.rs`. Where that walk finds
+/// nothing, the call links to the file `src/z.rs` by the Rust module fallback,
+/// else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_sibling_through_a_modules_pub_glob_converges_as_a_use_of_q_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_o() {\n    { use crate::p::m::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\npub use q::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\npub use q::*;\nuse super::q;\n")
+        .edge_before("function go_o", "calls", "file:src/z.rs")
+        .no_edge_after("function go_o", "calls", "file:src/z.rs")
+        .no_edge_before("function go_o", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_o", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`. `{ use crate::p::m::z; z(); }` in
+/// `src/o.rs` reads `z` through `m`'s glob `use q::*;` of `q`, which holds a
+/// `z`, beside the crate root's module `src/z.rs`. Where that walk finds
+/// nothing, the call links to the file `src/z.rs` by the Rust module fallback,
+/// else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_block_through_a_modules_private_glob_converges_as_a_glob_of_its_parent_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_b() {\n    { use crate::p::m::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse q::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse q::*;\nuse super::*;\n")
+        .edge_before("function go_b", "calls", "file:src/z.rs")
+        .no_edge_after("function go_b", "calls", "file:src/z.rs")
+        .no_edge_before("function go_b", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_b", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` gains `use super::q;`. `{ use crate::p::m::z; z(); }` in
+/// `src/o.rs` reads `z` through `m`'s glob `use q::*;` of `q`, which holds a
+/// `z`, beside the crate root's module `src/z.rs`. Where that walk finds
+/// nothing, the call links to the file `src/z.rs` by the Rust module fallback,
+/// else to `q`'s `z`.
+pub fn rust_module_fallback_block_use_from_a_block_through_a_modules_private_glob_converges_as_a_use_of_q_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+        )
+        .file(
+            "src/e.rs",
+            "pub mod q {\n    pub fn x() {}\n    pub fn y() {}\n}\npub fn x() {}\n",
+        )
+        .file("src/f.rs", "pub fn x() {}\npub fn y() {}\npub fn w() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod e;\npub mod o;\npub mod p;\npub mod z;\npub mod f;\n",
+        )
+        .file(
+            "src/o.rs",
+            "pub fn go_b() {\n    { use crate::p::m::z; z(); }\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\npub mod s;\n")
+        .file("src/p/m.rs", "pub mod c;\nuse q::*;\n")
+        .file("src/p/m/c.rs", "pub fn cf() {}\n")
+        .file("src/p/q.rs", "pub fn x() {}\npub fn z() {}\n")
+        .file("src/p/s.rs", "pub fn sf() {}\n")
+        .file("src/z.rs", "pub mod y;\n")
+        .file("src/z/y.rs", "pub mod w;\n")
+        .file("src/z/y/w.rs", "pub fn wf() {}\n")
+        .write("src/p/m.rs", "pub mod c;\nuse q::*;\nuse super::q;\n")
+        .edge_before("function go_b", "calls", "file:src/z.rs")
+        .no_edge_after("function go_b", "calls", "file:src/z.rs")
+        .no_edge_before("function go_b", "calls", "function z @src/p/q.rs")
+        .edge_after("function go_b", "calls", "function z @src/p/q.rs")
+}
