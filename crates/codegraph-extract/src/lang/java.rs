@@ -62,8 +62,10 @@ impl LanguageSpec for JavaSpec {
     fn variable_types(&self) -> &'static [&'static str] {
         &["local_variable_declaration"]
     }
+    /// An interface's constants (`Helper HELPER = new Helper();`) are
+    /// fields too (upstream `bc9291af`).
     fn field_types(&self) -> &'static [&'static str] {
-        &["field_declaration"]
+        &["field_declaration", "constant_declaration"]
     }
     fn package_types(&self) -> &'static [&'static str] {
         &["package_declaration"]
@@ -109,15 +111,19 @@ impl LanguageSpec for JavaSpec {
         })
     }
 
+    /// An interface constant is implicitly `public static final`.
     fn is_static(&self, node: Node<'_>, _source: &str) -> bool {
-        modifier_kinds(node).is_some_and(|kinds| kinds.iter().any(|kind| *kind == "static"))
+        node.kind() == "constant_declaration"
+            || modifier_kinds(node).is_some_and(|kinds| kinds.iter().any(|kind| *kind == "static"))
     }
 
-    /// A `static final` field is a constant (upstream #897); an instance or
-    /// `final`-only field stays a field.
+    /// A `static final` field is a constant (upstream #897), and so is an
+    /// interface's constant; an instance or `final`-only field stays a
+    /// field.
     fn is_const(&self, node: Node<'_>) -> bool {
-        modifier_kinds(node)
-            .is_some_and(|kinds| kinds.contains(&"static") && kinds.contains(&"final"))
+        node.kind() == "constant_declaration"
+            || modifier_kinds(node)
+                .is_some_and(|kinds| kinds.contains(&"static") && kinds.contains(&"final"))
     }
 
     fn extract_package(&self, node: Node<'_>, source: &str) -> Option<String> {
