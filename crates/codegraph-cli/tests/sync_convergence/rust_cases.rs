@@ -3957,3 +3957,19 @@ pub fn rust_path_below_the_root_converges_as_its_glob_brings_a_namesake_of_a_rea
         )
         .edge_before("function go", "calls", "function y @src/e.rs")
 }
+
+/// `src/p/m/c.rs` globs its parent by `use super::*;` and passes it on by
+/// `pub use crate::p::m::*;`; `src/o.rs`, outside it, globs `c`, and
+/// `src/p/m/mod.rs` gains `use super::*;`.
+pub fn rust_path_outside_a_module_converges_as_a_glob_brings_a_namesake_a_child_passes_on() -> Case
+{
+    rust_glob_beside_a_readers_namesake()
+        .file("src/p/m/mod.rs", "pub mod c;\n")
+        .file("src/p/m/c.rs", "use super::*;\npub use crate::p::m::*;\n")
+        .file(
+            "src/o.rs",
+            "use crate::p::m::c::*;\nuse crate::e::*;\n\npub fn go() {\n    q::y();\n}\n",
+        )
+        .write("src/p/m/mod.rs", "pub mod c;\nuse super::*;\n")
+        .edge_before("function go", "calls", "function y @src/e.rs")
+}
