@@ -1001,22 +1001,26 @@ also exits non-zero.
 A qualified name (one holding `::`, `.`, `/` or a single colon) is matched as
 the MCP tools match it ([Tool Usage Notes](mcp.md#tool-usage-notes)). It must
 end a definition's qualified name on a scope boundary, so `callers Format.Price`
-selects `Format::Price` and never `LegacyFormat::Price`; a single colon is a
-separator on an Erlang, Lua or Luau definition, so `callers Account:deposit`
-selects the Lua method `Account::deposit` and never `OldAccount::deposit`, and
-`callers my_server:start` the Erlang `my_server::start/0`, while an Objective-C
-selector keeps its colons; in Rust, Python, Go, Lua and Luau the leading
-qualifiers may name the definition's folders or file
-(`callers kong.request.get_raw_path`, `callers net.http.fetch`); a Go name may
-lead with its package (`uyuni.Discovery.refresh`, or `gin.Context.Next` for a
-module's root package); a definition the search ranks below its top 50 hits is
-still found by its name; and a lower-case dotted name that Nix nodes answer
-(`launchd.user.agents`) names the option's declaration and write sites. Before
-that matcher, a GDScript `Class.member` whose `Class` is a `class_name` names
-the member in that class's file alone, written `Class.member`, unless a node is
-named the whole query. When that file defines no such member, or the name is
-written `Class::member`, the name goes to the matcher, which reads a folder
-named for the class as a path qualifier, as the MCP tools do: with
+selects `Format::Price` and never `LegacyFormat::Price`; a name holding a single
+colon is matched as written first, so an Objective-C selector
+(`callers initWithFrame:style:`) or a Kong admin route named by its qualified
+name selects itself, and when that selects nothing each single colon reads as
+`::` in every language, so `callers Account:deposit` selects `Account::deposit`
+and never `OldAccount::deposit`, `callers pkg.mod:main` the Python function
+`main` of `pkg/mod.py`, and `callers my_server:start` the Erlang
+`my_server::start/0`; in Rust, Python, Go, Lua and Luau the leading qualifiers
+may name the definition's folders or file (`callers kong.request.get_raw_path`,
+`callers net.http.fetch`); a Go name may lead with its package
+(`uyuni.Discovery.refresh`, or `gin.Context.Next` for a module's root package);
+a definition the search ranks below its top 50 hits is still found by its name,
+which for a single colon read as `::` is the part after the last colon
+(`callers Schema:validate` in Kong); and a lower-case dotted name that Nix nodes
+answer (`launchd.user.agents`) names the option's declaration and write sites.
+Before that matcher, a GDScript `Class.member` whose `Class` is a `class_name`
+names the member in that class's file alone, written `Class.member`, unless a
+node is named the whole query. When that file defines no such member, or the
+name is written `Class::member`, the name goes to the matcher, which reads a
+folder named for the class as a path qualifier, as the MCP tools do: with
 `class_name Goblin` in `enemies/Goblin/goblin.gd`, `callers Goblin.think`
 selects the `think` of the helper script `enemies/Goblin/goblin_ai.gd`, and
 `callers Goblin::attack` both files' `attack`. When the matcher names nothing, a

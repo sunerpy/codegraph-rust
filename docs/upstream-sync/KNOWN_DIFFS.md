@@ -396,8 +396,9 @@ differences:
   in Rust, Python and Go (`PATH_MODULE_LANGUAGES`,
   `src/graph/symbol-lookup.ts:64` and `:137` at `461a5d87`), or when the
   qualifier is the member's own type. A Lua or Luau module is a file
-  returning a table under a local name, so Kong's `function _M.get_raw_path()`
-  in `kong/pdk/request.lua` is the method `_M::get_raw_path`, and
+  returning a table under a local name, so Kong's
+  `function _REQUEST.get_raw_path()` in `kong/pdk/request.lua` (line 437) is the
+  method `_REQUEST::get_raw_path`, and
   `function M.fetch()` in `src/net/http.luau` is `M::fetch`; colby's matcher
   names nothing for `kong.request.get_raw_path`, `request.get_raw_path`,
   `http.validate_http_token`, `net.http.fetch` or `http.fetch`, since the
@@ -406,29 +407,38 @@ differences:
   and folders their users import them by, as they were by the MCP engine's
   own matcher before this port, which let a path name a member in every
   language.
-- **A single colon reads as a scope on an Erlang, Lua or Luau definition**
-  (KEEP-RUST). colby reads a single colon as part of the name: a name holding
-  no `::`, `.` or `/` is not qualified (`isQualifiedSymbol`,
-  `src/graph/symbol-lookup.ts:34-35`), and the matcher splits on `::`, `.` and
-  `/` only (`:98`). Erlang writes a remote call `my_server:start/0`, and Lua
-  and Luau define and call a method `Account:deposit`, which the extractor
-  stores as `my_server::start/0` and `Account::deposit`; the MCP engine's own
-  matcher before this port split every colon, with a substring test that also
-  took `OldAccount::deposit` for `Account:deposit`. The port rewrites a single
-  colon to `::` on an Erlang, Lua or Luau definition and then applies the
-  scope-boundary rule, so `Account:deposit` names `Account::deposit` and never
-  `OldAccount::deposit`; behind a written arity the last part of a name splits
-  at a single colon. `codegraph_node`, `codegraph_callers`,
+- **A single colon reads as a scope in every language, after the name as
+  written** (KEEP-RUST). colby v1.6.4 reads a single colon as part of the name
+  in every language, Erlang included: a name holding no `::`, `.` or `/` is
+  not qualified (`isQualifiedSymbol`, `src/graph/symbol-lookup.ts:34-35` at
+  `461a5d87`, and the same test in `findSymbolMatches`, `src/mcp/tools.ts:9106`,
+  and `findAllSymbols`, `src/graph/named-symbol-flow.ts:75`), and the matcher
+  and `lastQualifierPart` split on `::`, `.` and `/` only (`:41`, `:98`), so
+  the `mod:fn/3` that its arity comment names (`:80`) keeps the colon in the
+  name and matches no `mod::fn/3`. The port matches a name as written first,
+  so a name holding a colon of its own selects its definition as colby's
+  does: an Objective-C selector (`View.initWithFrame:style:`), a TypeScript
+  event key (`user:created`, not also a `created` in `src/user.ts`), or a
+  Kong admin route by its qualified name
+  (`api_routes./upstreams/:upstreams/targets/:targets::PATCH`). When the name
+  as written selects nothing, the port reads each single colon as `::` in
+  every language and applies the same scope boundary, path rules and package
+  stage, so `Account:deposit` names `Account::deposit` and never
+  `OldAccount::deposit`, and the exact-name fallback keys on the part after
+  the last colon, so Kong's `Schema:validate`, which the search ranks below
+  its top 50, is found. These are native spellings: an Erlang remote call
+  `my_server:start/0`, a Lua or Luau method `Account:deposit`, a Python entry
+  point `pkg.mod:attr` (`http.client:HTTPResponse`). The MCP engine's own
+  matcher before this port split every colon in every language, with a
+  substring test that also took `OldAccount::deposit` for `Account:deposit`,
+  and v0.56.0 finds `pkg.cli:main`; reading the colon as colby does would lose
+  names those versions find. `codegraph_node`, `codegraph_callers`,
   `codegraph_callees`, `codegraph_impact` and the CLI's `callers`, `callees`
-  and `impact` take a name holding a single colon to the matcher, so they find
-  `my_server:start/0`, `my_server:start`, `Account:deposit` and a Luau
-  `M:close` (the CLI read `my_server:start` and `Account:deposit` as bare
-  names before this port, and answered "not found"). Such a name is looked up
-  among the full-text search's top 50 hits only: the exact-name fallback
-  keys on the whole written name, so Kong's `Schema:validate`, which the
-  search ranks below that cut, is not found where `Schema.validate` is. On
-  every other language's definition the colon stays part of the name, as in
-  an Objective-C selector (`View.initWithFrame:style:`).
+  and `impact` read a name holding a single colon so (the CLI read
+  `my_server:start` and `Account:deposit` as bare names before this port, and
+  answered "not found"). Explore's named symbols and Flow take a query's
+  words only when they are identifiers joined by `.` or `::`, as colby's do,
+  so a word holding a single colon names no symbol there.
 - **The CLI keeps two rules of its own around the matcher**, which colby's CLI
   lookup (`lookupSymbolNodes`) has neither of. A GDScript `Class.member` whose
   `Class` is a `class_name` names the member in that class's file alone,

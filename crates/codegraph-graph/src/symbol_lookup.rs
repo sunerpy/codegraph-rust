@@ -697,11 +697,12 @@ mod tests {
         assert!(matches_symbol(&format_date, "utils.formatDate"));
     }
 
-    /// A Lua module is its file: `function _M.get_raw_path()` in
-    /// `kong/pdk/request.lua` is the method `_M::get_raw_path` of a module
-    /// table whose local name is never the file's, and Kong's own docs write
-    /// it `kong.request.get_raw_path`. Lua joins Rust, Python and Go here
-    /// (KEEP-RUST: colby's path gate holds only those three).
+    /// A Lua module is its file: a module table's `function _M.get_raw_path()`
+    /// in `kong/pdk/request.lua` is the method `_M::get_raw_path` of a table
+    /// whose local name is never the file's (Kong's own names it `_REQUEST`),
+    /// and Kong's docs write it `kong.request.get_raw_path`. Lua joins Rust,
+    /// Python and Go here (KEEP-RUST: colby's path gate holds only those
+    /// three).
     #[test]
     fn a_lua_module_table_function_is_named_by_its_file_and_folders() {
         let get_raw_path = in_language(
@@ -971,8 +972,8 @@ mod tests {
         assert_eq!(reads.get(), 1);
     }
 
-    /// Erlang's `module:function` colon reads as a scope on an Erlang node
-    /// only: an Objective-C selector keeps its colons.
+    /// Erlang's `module:function` colon reads as a scope, and an
+    /// Objective-C selector, which matches as written, keeps its colons.
     #[test]
     fn an_erlang_remote_call_spelling_reads_its_colon_as_a_scope() {
         let start = in_language(
@@ -1003,8 +1004,7 @@ mod tests {
 
     /// Lua and Luau define and call a method `Class:method`
     /// (`function Account:deposit(v)`, the method `Account::deposit`): the
-    /// colon reads as a scope on a Lua or Luau node, and the name still ends
-    /// on a scope boundary.
+    /// colon reads as a scope, and the name still ends on a scope boundary.
     #[test]
     fn a_lua_method_written_with_its_colon_reads_it_as_a_scope() {
         let deposit = |qualified: &str, file: &str| {
