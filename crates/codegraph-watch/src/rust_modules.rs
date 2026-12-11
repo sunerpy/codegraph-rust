@@ -26,7 +26,9 @@
 //!   glob or `use`, so the files that reach it so need no touch; for one
 //!   that binds a
 //!   module (`pub use crate::a as m;`), whose paths end in the module's
-//!   items, what the modules it may name pass on: the modules named like
+//!   items or walk on into the modules it holds (`m::r::take` for
+//!   `src/a/r.rs`), what the modules it may name pass on and what each
+//!   holds below it: the modules named like
 //!   the path's last segment or like a name a `use` renames to it, a
 //!   file's own or an inline module of any file (whose file's items all
 //!   count);
@@ -1680,9 +1682,12 @@ fn seeds(
             // crate::c::*;`): what a path finds in that one.
             rows.shadowed_names(path, block, local, project_root, names);
             // A `use` that binds a module (`pub use crate::a as m;`): a
-            // path written through it ends in what the module passes on.
+            // path written through it ends in what the module passes on, or
+            // walks on into the modules it holds (`m::r::take` for
+            // `src/a/r.rs`): what they hold too.
             for target in rows.glob_targets(path, block, &segs, project_root) {
                 rows.passed_on(&target.file, project_root, 0, &mut BTreeSet::new(), names);
+                rows.tree_names(&target, project_root, names);
             }
         }
     }

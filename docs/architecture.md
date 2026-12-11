@@ -1323,8 +1323,9 @@ its name the module's globs bring in, which the `use` shadows or no longer does 
 beside `pub use crate::c::*;`; a module name such a `use` binds from `std` or an outside crate is
 no module of the project to a step past a path's head or to another module's glob or `use`, so the
 files that reach it so need no touch); for a glob, and for a `use` that binds a
-module (`pub use crate::a as m;`, whose paths end in the module's items), the items (and what
-they pass on, through their own globs) of the modules named like the path's last segment,
+module (`pub use crate::a as m;`, whose paths end in the module's items or walk on into the
+modules it holds, `m::r::take` for `src/a/r.rs`), the items (and what they pass on, through
+their own globs, and for the `use` what each holds below it) of the modules named like the path's last segment,
 or like a name a `use` renames to it, a file's own or one declared inline in any file (all of
 that file's items count), and of a crate of that name (none for a path from `std`,
 `core`, `alloc` or `proc_macro`), a glob's read as the resolver's lookup reads them: at each
