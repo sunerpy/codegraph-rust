@@ -1459,8 +1459,16 @@ to match.
   reached by name only from inside the declaration's own lines
   (`name_matcher.rs`); colby's `lexicalScopeOf` scopes a declaration only by
   a function or method around it, so a bare name elsewhere in the file or in
-  another package reaches these. Building the Kotlin class is left for a
-  later round.
+  another package reaches these. As for a type a method declares, a static
+  member of a Java local class, record or enum written through the type's
+  name (`Helper.make()`, `Rec.of()`, `FEnum.first()`) is still reached from
+  anywhere: neither the partial match of a qualified name
+  (`match_by_qualified_name`, any node whose qualified name ends with the
+  written one, as colby's `matchByQualifiedName`) nor the receiver-word guess
+  (the one method of the name, its owner sharing a word with the receiver)
+  reads a scope. A chained call or one through a typed receiver still
+  reaches the local type's members. Building the Kotlin class and scoping
+  the partial qualified-name match are left for a later round.
 - **C/C++ alias signatures (W4-CPP-04, owner 2026-10-12, OD-8).** A
   `type_alias` node's `signature` is its declaration as written; colby records
   no aliased type (`walker.rs`).
