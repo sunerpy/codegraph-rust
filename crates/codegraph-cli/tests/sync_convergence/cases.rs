@@ -1102,29 +1102,34 @@ pub fn java_record_component_added_and_removed() -> Case {
         .named_after("method", "x")
 }
 
-/// Upstream `bc9291af`: an interface's constant is renamed; the constant
-/// reading it in the same interface follows, and an unchanged file reads it
-/// through the interface.
+/// Upstream `bc9291af`: an interface's constant is renamed; the new constant
+/// is a node, its initializer instantiates from it, and an unchanged file
+/// reads it through the interface.
 pub fn java_interface_constant_renamed() -> Case {
     Case::new(Change::RenameSymbol, &[Language::Java])
         .file(
+            "src/app/Helper.java",
+            "package app;\n\npublic class Helper {\n}\n",
+        )
+        .file(
             "src/app/Use.java",
-            "package app;\n\npublic class Use {\n    int read() {\n        return Consts.MAX;\n    }\n}\n",
+            "package app;\n\npublic class Use {\n    Object read() {\n        return Consts.SHARED;\n    }\n}\n",
         )
         .file(
             "src/app/Consts.java",
-            "package app;\n\npublic interface Consts {\n    int OLD = 10;\n    int TWICE = OLD * 2;\n}\n",
+            "package app;\n\npublic interface Consts {\n    Helper OLD = new Helper();\n}\n",
         )
         .write(
             "src/app/Consts.java",
-            "package app;\n\npublic interface Consts {\n    int MAX = 10;\n    int TWICE = MAX * 2;\n}\n",
+            "package app;\n\npublic interface Consts {\n    Helper SHARED = new Helper();\n}\n",
         )
-        .named_after("constant", "MAX")
+        .named_after("constant", "SHARED")
         .edge_after(
-            "constant app::Consts::TWICE",
-            "references",
-            "constant app::Consts::MAX",
+            "constant app::Consts::SHARED",
+            "instantiates",
+            "class app::Helper",
         )
+        .edge_throughout("method app::Use::read", "references", "interface app::Consts")
 }
 
 /// Upstream #2415: in a React app, a Python call never reaches a React hook
