@@ -8509,11 +8509,13 @@ mod tests {
 
     /// The rows made from the listed nodes, every one of them, past a chunk
     /// boundary and with an id listed twice, and none made from another node.
+    /// The ids sort in the order they are made, so the last one falls in the
+    /// second chunk.
     #[test]
     fn unresolved_refs_from_nodes_reads_only_the_listed_nodes_rows() {
         let mut store = store("unresolved-from-nodes");
         let ids: Vec<String> = (0..SQLITE_PARAM_CHUNK_SIZE + 2)
-            .map(|i| format!("function:f{i}"))
+            .map(|i| format!("function:f{i:04}"))
             .collect();
         let mut nodes: Vec<Node> = ids.iter().map(|id| node(id, id, "a.rs")).collect();
         nodes.push(node("function:other", "other", "a.rs"));
