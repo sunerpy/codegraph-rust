@@ -490,10 +490,9 @@ fn candidate_scope(candidate: &Node, context: &dyn ResolutionContext) -> Option<
     if matches!(candidate.language, Language::C | Language::Cpp) {
         return None;
     }
-    // What a Kotlin property's code declares is filed under the property,
+    // What a JVM field's or property's code declares is filed under it,
     // which no function encloses: its lines are the scope.
-    lexical_scope_of(candidate, context)
-        .or_else(|| crate::kotlin_scope::property_lines_of(candidate, context))
+    lexical_scope_of(candidate, context).or_else(|| property_scope_of(candidate, context))
 }
 
 /// The lines a variable declaration is in scope for when it is local
@@ -611,6 +610,58 @@ fn lexical_scope_of(candidate: &Node, context: &dyn ResolutionContext) -> Option
         return Some(container);
     }
     None
+}
+
+/// The lines of the innermost JVM property a declaration is filed under,
+/// walking out through its qualified name as [`lexical_scope_of`] does
+/// (`Holders::built` for `Holders::built::Local::Deep`): a Java field or
+/// constant, or a Kotlin or Scala field, constant or variable, of the
+/// candidate's own file whose lines hold it. The property's initializer (and
+/// a Kotlin property's delegate and accessors) is walked from it, so what
+/// that code declares is filed under it: a member of a Kotlin object
+/// expression (no anonymous class is built for one), a function an accessor
+/// declares, a class or record a lambda or block declares, an anonymous
+/// class, and what those nest. Each is in scope in the property's lines
+/// alone, never a bare name's guess from elsewhere.
+fn property_scope_of(candidate: &Node, context: &dyn ResolutionContext) -> Option<(i64, i64)> {
+    if !matches!(
+        candidate.language,
+        Language::Java | Language::Kotlin | Language::Scala
+    ) {
+        return None;
+    }
+    let mut qualified = candidate.qualified_name.as_str();
+    while let Some((up, _)) = qualified.rsplit_once("::") {
+        qualified = up;
+        let around = context
+            .get_nodes_by_qualified_name_shared(qualified)
+            .iter()
+            .find(|property| {
+                property.file_path == candidate.file_path
+                    && is_jvm_property(property)
+                    && property.start_line <= candidate.start_line
+                    && property.end_line >= candidate.end_line
+            })
+            .map(|property| (property.start_line, property.end_line));
+        if around.is_some() {
+            return around;
+        }
+    }
+    None
+}
+
+/// Whether a node is a JVM declaration whose initializer the extractor walks
+/// with it on the stack: a Java field or constant, a Kotlin or Scala field,
+/// constant or variable.
+fn is_jvm_property(node: &Node) -> bool {
+    match node.language {
+        Language::Java => matches!(node.kind, NodeKind::Field | NodeKind::Constant),
+        Language::Kotlin | Language::Scala => matches!(
+            node.kind,
+            NodeKind::Field | NodeKind::Constant | NodeKind::Variable
+        ),
+        _ => false,
+    }
 }
 
 /// The lines of the first function or method of `file_path` named
