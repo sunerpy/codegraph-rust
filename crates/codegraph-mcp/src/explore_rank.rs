@@ -12,8 +12,10 @@
 //! random walk with restart from the entry points
 //! ([`codegraph_graph::relevance::graph_relevance`]).
 //!
-//! `#2557`'s wide test predicate, `#2655`'s type-to-type exception and the
-//! other range rows that touch this stage are the next round's (KNOWN_DIFFS).
+//! A `references` edge between two type declarations connects neither end to
+//! an entry point (`#2655`), and the walk leaves out a C-family type's
+//! `references` edges (`tools.ts` v1.6.4 4995-5009, 5292-5296). The other
+//! range rows that touch this stage are the next round's (KNOWN_DIFFS).
 
 use std::collections::{HashMap, HashSet};
 
@@ -225,8 +227,26 @@ pub(crate) fn rank_files(store: &Store, input: &RankInput<'_>) -> anyhow::Result
         .map(|(at, p)| (p.as_str(), at))
         .collect();
 
+    // The subgraph's type declarations, by id, with their language.
+    let declared_types: HashMap<&str, Language> = input
+        .nodes
+        .iter()
+        .filter(|n| is_type_kind(n.kind))
+        .map(|n| (n.id.as_str(), n.language))
+        .collect();
+
+    // A type that names another type in its declaration (a Go alias naming
+    // its struct, a struct naming a field's type) is structure, not one hop
+    // of the question's flow: such a `references` edge makes neither end
+    // connected (upstream #2655, `tools.ts` v1.6.4 4995-5009).
     let mut connected: HashSet<String> = HashSet::new();
     for edge in input.edges {
+        if edge.kind == EdgeKind::References
+            && declared_types.contains_key(edge.source.as_str())
+            && declared_types.contains_key(edge.target.as_str())
+        {
+            continue;
+        }
         if entry_set.contains(edge.source.as_str()) {
             connected.insert(edge.target.clone());
         }
@@ -434,7 +454,30 @@ pub(crate) fn rank_files(store: &Store, input: &RankInput<'_>) -> anyhow::Result
     if seeds.is_empty() {
         seeds = entry.iter().cloned().collect();
     }
-    let mass = graph_relevance(&node_ids, input.edges, &seeds);
+    // A C, C++ or Objective-C type's `references` edge (to a member's type,
+    // or an alias's to what it names) says who holds what, not where the code
+    // goes, so the walk leaves it out (`tools.ts` v1.6.4 5292-5296).
+    let is_c_member_type_edge = |edge: &Edge| {
+        edge.kind == EdgeKind::References
+            && declared_types
+                .get(edge.source.as_str())
+                .is_some_and(|language| {
+                    matches!(language, Language::C | Language::Cpp | Language::ObjC)
+                })
+    };
+    let walked: Vec<Edge>;
+    let rank_edges = if input.edges.iter().any(is_c_member_type_edge) {
+        walked = input
+            .edges
+            .iter()
+            .filter(|edge| !is_c_member_type_edge(edge))
+            .cloned()
+            .collect();
+        walked.as_slice()
+    } else {
+        input.edges
+    };
+    let mass = graph_relevance(&node_ids, rank_edges, &seeds);
     let mut graph: Vec<(String, f64)> = Vec::new();
     let mut graph_at: HashMap<String, usize> = HashMap::new();
     for (at, node) in nodes.iter().enumerate() {
@@ -775,8 +818,8 @@ mod tests {
     /// whose two ends are type declarations (a Go alias naming its struct, a
     /// struct naming a field's type) is structure, not a hop of the question's
     /// flow, so neither end becomes connected to the entry through it, in
-    /// either direction. Any other kind between two types, and a reference
-    /// from code, still connects.
+    /// either direction. Any other kind between two types, a reference from
+    /// code and a type's reference to a value still connect.
     #[test]
     fn a_references_edge_between_two_types_connects_neither_end() {
         let temp = TempStore::new("connected");
@@ -785,18 +828,21 @@ mod tests {
         let holder = node("Journal", NodeKind::Struct, "journal.go", Language::Go);
         let child = node("Audited", NodeKind::Struct, "audited.go", Language::Go);
         let user = node("openLedger", NodeKind::Function, "open.go", Language::Go);
+        let limit = node("ledgerLimit", NodeKind::Constant, "limits.go", Language::Go);
         let nodes = vec![
             entry.clone(),
             named.clone(),
             holder.clone(),
             child.clone(),
             user.clone(),
+            limit.clone(),
         ];
         let edges = vec![
             edge(&named, &entry, EdgeKind::References),
             edge(&entry, &holder, EdgeKind::References),
             edge(&child, &entry, EdgeKind::Extends),
             edge(&user, &entry, EdgeKind::References),
+            edge(&entry, &limit, EdgeKind::References),
         ];
         let ranked = rank(temp.store(), &nodes, &edges, &entry, "Ledger");
         assert!(
@@ -817,6 +863,11 @@ mod tests {
         assert!(
             ranked.connected.contains(&user.id),
             "{:?}",
+            ranked.connected
+        );
+        assert!(
+            ranked.connected.contains(&limit.id),
+            "a type's reference to a value still connects: {:?}",
             ranked.connected
         );
     }
