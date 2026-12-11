@@ -1444,6 +1444,13 @@ to match.
 - **Kotlin property initializers (#1802).** A comment between a property's
   `=` and its initializer is skipped, so the initializer is walked; colby
   takes the comment for the initializer and walks nothing (`walker.rs`).
+  colby builds a class for an object expression (`object_literal`), whose
+  members are its methods. The port builds none yet: the members of an object
+  expression a property holds, a function an accessor declares and a class a
+  lambda in the initializer declares are nodes under the property
+  (`Tasks::job::run`), reached by name only from inside the property's own
+  declaration (`kotlin_scope.rs`). Building the class is left for a later
+  round.
 - **C/C++ alias signatures (W4-CPP-04, owner 2026-10-12, OD-8).** A
   `type_alias` node's `signature` is its declaration as written; colby records
   no aliased type (`walker.rs`).
