@@ -3144,6 +3144,10 @@ matrix! {
     rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_super_glob_goes,
     rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_crate_glob_comes,
     rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_crate_glob_goes,
+    rust_path_from_outside_a_module_converges_as_its_use_turns_pub_self,
+    rust_path_from_outside_a_module_converges_as_its_pub_self_use_turns_private,
+    rust_step_from_outside_a_module_converges_as_its_glob_turns_pub_self,
+    rust_step_from_outside_a_module_converges_as_its_pub_self_glob_turns_private,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]

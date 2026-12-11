@@ -9780,3 +9780,62 @@ pub fn rust_path_from_a_child_through_a_siblings_private_module_use_links_nothin
         .no_edge_before("function go_k", "calls", "function w @src/zz.rs")
         .no_edge_after("function go_k", "calls", "function w @src/zz.rs")
 }
+
+// A `use` or a glob that turns `pub(self)` or back: a path from outside
+// the module reads it only while it is written `pub(self)`, as it reads
+// any `pub`.
+
+/// `src/m.rs`'s `use crate::a::x;` turns `pub(self) use crate::a::x;`;
+/// `src/o.rs` calls `crate::m::x()`.
+pub fn rust_path_from_outside_a_module_converges_as_its_use_turns_pub_self() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub fn x() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod m;\npub mod o;\n")
+        .file("src/m.rs", "use crate::a::x;\npub fn keep() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::x();\n}\n")
+        .write("src/m.rs", "pub(self) use crate::a::x;\npub fn keep() {}\n")
+        .no_edge_before("function go", "calls", "function x @src/a.rs")
+        .edge_after("function go", "calls", "function x @src/a.rs")
+}
+
+/// And as it turns private again.
+pub fn rust_path_from_outside_a_module_converges_as_its_pub_self_use_turns_private() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub fn x() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod m;\npub mod o;\n")
+        .file("src/m.rs", "pub(self) use crate::a::x;\npub fn keep() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::x();\n}\n")
+        .write("src/m.rs", "use crate::a::x;\npub fn keep() {}\n")
+        .edge_before("function go", "calls", "function x @src/a.rs")
+        .no_edge_after("function go", "calls", "function x @src/a.rs")
+}
+
+/// `src/m.rs`'s `use crate::a::*;` turns `pub(self) use crate::a::*;`;
+/// `src/o.rs` calls `crate::m::zz::w()`, a step through the module `zz`
+/// the glob brings in.
+pub fn rust_step_from_outside_a_module_converges_as_its_glob_turns_pub_self() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod zz {\n    pub fn w() {}\n}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod m;\npub mod o;\n")
+        .file("src/m.rs", "use crate::a::*;\npub fn keep() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::zz::w();\n}\n")
+        .write("src/m.rs", "pub(self) use crate::a::*;\npub fn keep() {}\n")
+        .no_edge_before("function go", "calls", "function w @src/a.rs")
+        .edge_after("function go", "calls", "function w @src/a.rs")
+}
+
+/// And as it turns private again.
+pub fn rust_step_from_outside_a_module_converges_as_its_pub_self_glob_turns_private() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod zz {\n    pub fn w() {}\n}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod m;\npub mod o;\n")
+        .file("src/m.rs", "pub(self) use crate::a::*;\npub fn keep() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::zz::w();\n}\n")
+        .write("src/m.rs", "use crate::a::*;\npub fn keep() {}\n")
+        .edge_before("function go", "calls", "function w @src/a.rs")
+        .no_edge_after("function go", "calls", "function w @src/a.rs")
+}
