@@ -2,6 +2,7 @@
 //! binary is linked on its own, so the batch's test files are modules of one
 //! target instead of one binary each.
 
+mod call_sites;
 #[cfg(unix)]
 mod db_open_errors;
 mod deprioritize_rules;
