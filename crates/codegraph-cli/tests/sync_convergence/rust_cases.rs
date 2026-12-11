@@ -10150,3 +10150,94 @@ pub fn rust_path_through_a_pub_use_of_a_private_module_use_converges_as_the_use_
         .edge_before("function go_inq", "calls", "function w @src/zz.rs")
         .no_edge_after("function go_inq", "calls", "function w @src/zz.rs")
 }
+
+// The same through a `use` with a `pub` that reads the module a glob
+// brings in, as a module that shadows it comes or goes, or through a `use`
+// with none that a `use` with a `pub` passes on.
+
+/// `src/p/m.rs`, which globs `super`, gains `mod q {}`, which shadows the
+/// `q` the glob brings in and `src/p/m/c.rs`'s `pub use super::q;` passes
+/// on; `src/p/q.rs` holds `use crate::zz;`, and `src/p/q/inq.rs`, inside
+/// it though not `m`, calls `crate::p::m::c::q::zz::w()`.
+pub fn rust_path_through_a_pub_use_of_a_glob_brought_module_converges_as_a_module_shadows_it_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file("src/p.rs", "")
+        .file("src/p/m.rs", "use super::*;\n")
+        .file("src/p/m/c.rs", "pub use super::q;\n")
+        .file("src/p/q.rs", "use crate::zz;\n")
+        .file(
+            "src/p/q/inq.rs",
+            "pub fn go_inq() {\n    crate::p::m::c::q::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "use super::*;\nmod q {}\n")
+        .edge_before("function go_inq", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_inq", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_through_a_pub_use_of_a_glob_brought_module_converges_as_a_module_shadows_it_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file("src/p.rs", "")
+        .file("src/p/m.rs", "use super::*;\nmod q {}\n")
+        .file("src/p/m/c.rs", "pub use super::q;\n")
+        .file("src/p/q.rs", "use crate::zz;\n")
+        .file(
+            "src/p/q/inq.rs",
+            "pub fn go_inq() {\n    crate::p::m::c::q::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "use super::*;\n")
+        .no_edge_before("function go_inq", "calls", "function w @src/zz.rs")
+        .edge_after("function go_inq", "calls", "function w @src/zz.rs")
+}
+
+/// `src/p/m.rs` gains `use super::*;`, which brings `q` in; `src/p/m/c.rs`
+/// binds it by `use super::q;`, which `src/p/m/c/d.rs`'s `pub use
+/// super::q;` passes on; `q` holds `use crate::zz;`, and `src/p/q/inq.rs`,
+/// inside `q` though not `m`, calls `crate::p::m::c::d::q::zz::w()`.
+pub fn rust_path_through_a_pub_use_of_a_private_use_of_a_glob_converges_as_the_glob_comes() -> Case
+{
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file("src/p.rs", "")
+        .file("src/p/m.rs", "")
+        .file("src/p/m/c.rs", "use super::q;\n")
+        .file("src/p/m/c/d.rs", "pub use super::q;\n")
+        .file("src/p/q.rs", "use crate::zz;\n")
+        .file(
+            "src/p/q/inq.rs",
+            "pub fn go_inq() {\n    crate::p::m::c::d::q::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "use super::*;\n")
+        .no_edge_before("function go_inq", "calls", "function w @src/zz.rs")
+        .edge_after("function go_inq", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_through_a_pub_use_of_a_private_use_of_a_glob_converges_as_the_glob_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_MANIFEST)
+        .file("src/lib.rs", "")
+        .file("src/p.rs", "")
+        .file("src/p/m.rs", "use super::*;\n")
+        .file("src/p/m/c.rs", "use super::q;\n")
+        .file("src/p/m/c/d.rs", "pub use super::q;\n")
+        .file("src/p/q.rs", "use crate::zz;\n")
+        .file(
+            "src/p/q/inq.rs",
+            "pub fn go_inq() {\n    crate::p::m::c::d::q::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "")
+        .edge_before("function go_inq", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_inq", "calls", "function w @src/zz.rs")
+}
