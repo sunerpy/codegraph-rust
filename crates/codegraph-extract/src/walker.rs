@@ -3685,6 +3685,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 self.spec.language(),
                 kind,
                 name,
+                &new_node.qualified_name,
                 &id,
                 node,
                 self.node_stack
