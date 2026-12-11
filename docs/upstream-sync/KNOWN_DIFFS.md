@@ -463,9 +463,10 @@ differences:
   `examples/auth/index.js::GET:/login` (named `GET /login`), a Go route
   `http/triv.go::route:/flags` (named `ANY /flags`), a file by its path, a
   Java import by its stored qualified name. `codegraph_node`,
-  `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and the CLI
-  find them so; the CLI's fallback below found them before, and the MCP tools
-  answered "not found".
+  `codegraph_callers`, `codegraph_callees`, `codegraph_impact`, the named
+  symbols of `codegraph_explore` and the CLI find them so. Before, the MCP
+  tools answered "not found", and the CLI's fallback below found such a node
+  only when the search's top 50 hits held it.
 - **The CLI keeps two rules of its own around the matcher**, which colby's CLI
   lookup (`lookupSymbolNodes`) has neither of. A GDScript `Class.member` whose
   `Class` is a `class_name` names the member in that class's file alone,
