@@ -1343,7 +1343,10 @@ name; for an item whose restricted `pub` changed reach (`pub(super)` to `pub`), 
 (`src/main.rs` too), whose modules the resolver reads by those lines alone, what the file it names and
 the files below it pass on, and those files re-resolve whole, as for a file that came or went; a name a module neither holds nor passes on needs no touch when
 the module's file comes or goes or its braces flip, since a walk through a module the project
-does not hold finds nothing, as through an empty one or one that can't be told; a glob of any
+does not hold finds nothing, as through an empty one or one that can't be told; what a module
+passes on, wherever these rules read it, is its items, the names its `pub use`s bind, what its
+`pub` globs bring in, in turn, and for a `pub use` that binds a module (`pub use crate::z;`), which
+a path through it walks on into, what that module and the files below it pass on, in turn; a glob of any
 module brings in the modules it may see there (all of a module it is written inside, the part of
 another that reaches the glob's module: `pub`, `pub(crate)` within its crate, `pub(super)` and `pub(in
 path)` within the module they name), and when a glob comes or goes, `pub` or not, a path's head in

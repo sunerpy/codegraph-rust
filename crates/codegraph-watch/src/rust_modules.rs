@@ -120,6 +120,12 @@
 //!   file below its module's directory passes on; those files re-resolve
 //!   whole, since a walk up out of them (`super::super`) climbs through it.
 //!
+//! What a module passes on, wherever a rule above reads it, is its items,
+//! the names its `pub use`s bind, what its `pub` globs bring in, in turn,
+//! and for a `pub use` that binds a module (`pub use crate::z;`, `pub use
+//! crate::z as zz;`), which a path through it walks on into, what that
+//! module passes on and the files below it pass on, in turn.
+//!
 //! A name a `use` renames (`use crate::util::take as consume`), or a local
 //! that holds an item by its path (`let f = crate::util::take;`), waits on
 //! its path's item: when that item's name is touched, by this lane or by a
@@ -1070,8 +1076,11 @@ impl Rows {
     }
 
     /// The names a module of the file `path` passes on: its items, the
-    /// names its module-level `pub use`s bind, and through its `pub`
-    /// globs, transitively, the names of the modules they name.
+    /// names its module-level `pub use`s bind, through its `pub` globs,
+    /// transitively, the names of the modules they name, and through a
+    /// `pub use` that binds a module (`pub use crate::z;`, `pub use
+    /// crate::z as zz;`), which a path through this one walks on into, what
+    /// each module it may name passes on and holds below it, in turn.
     fn passed_on(
         &mut self,
         path: &str,
@@ -1084,19 +1093,30 @@ impl Rows {
             return;
         }
         let mut globs = Vec::new();
+        let mut modules = Vec::new();
         for row in self.of(path) {
             out.extend(row.items.iter().cloned());
             for (is_pub, block, segs, local) in row.use_entries() {
-                match local {
-                    Some(local) if is_pub => {
-                        out.insert(local.to_string());
-                    }
-                    None if is_pub => globs.push((
+                let segs = || {
+                    (
                         block.to_string(),
                         segs.iter()
                             .map(|seg| (*seg).to_string())
                             .collect::<Vec<_>>(),
-                    )),
+                    )
+                };
+                match local {
+                    Some(local) if is_pub => {
+                        out.insert(local.to_string());
+                        if local
+                            .chars()
+                            .next()
+                            .is_some_and(|first| !first.is_ascii_uppercase())
+                        {
+                            modules.push(segs());
+                        }
+                    }
+                    None if is_pub => globs.push(segs()),
                     _ => {}
                 }
             }
@@ -1104,6 +1124,17 @@ impl Rows {
         for (block, segs) in globs {
             for target in self.glob_targets(path, &block, &segs, project_root) {
                 self.passed_on(&target.file, project_root, depth + 1, seen, out);
+            }
+        }
+        for (block, segs) in modules {
+            for target in self.glob_targets(path, &block, &segs, project_root) {
+                // Its file's items count those of its inline modules too.
+                self.passed_on(&target.file, project_root, depth + 1, seen, out);
+                for below in self.below(&target.tree_dir()) {
+                    if below != target.file {
+                        self.passed_on(&below, project_root, depth + 1, seen, out);
+                    }
+                }
             }
         }
     }
