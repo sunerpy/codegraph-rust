@@ -177,7 +177,10 @@ impl<'tree> ValueRefs<'tree> {
     /// `PARSER`. This file's is read bare, through `this`, or through the
     /// name of the type declaring it (its last dotted segment).
     fn is_foreign_java_field(&self, node: SyntaxNode<'tree>, target: &str, source: &str) -> bool {
-        let Some(access) = node.parent().filter(|parent| parent.kind() == "field_access") else {
+        let Some(access) = node
+            .parent()
+            .filter(|parent| parent.kind() == "field_access")
+        else {
             return false;
         };
         let (Some(object), Some(field)) = (

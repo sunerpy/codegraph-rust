@@ -5634,8 +5634,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     .find(|child| child.kind() == "identifier")
                     .map(|name_node| (declaration, name_node))
             });
-        let (Some((declaration, name_node)), Some(scope)) =
-            (declared, kotlin_property_scope(node))
+        let (Some((declaration, name_node)), Some(scope)) = (declared, kotlin_property_scope(node))
         else {
             for initializer in kotlin_property_initializers(node) {
                 self.visit_function_body(initializer);
