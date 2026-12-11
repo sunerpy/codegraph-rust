@@ -150,7 +150,9 @@
 //! or brings in the files the module holds re-resolve whole, which holds
 //! every path that reads it (`crate::p::m::q::zz::w()` in `src/p/q/r.rs`
 //! through `q`'s `use crate::zz;`, as `src/p/m.rs` gains `pub use
-//! super::*;`).
+//! super::*;`), unless the walk reads every file it would go on to past
+//! the import for those paths anyway (a test module's `use super::*;`):
+//! what they find there is among the names already.
 //!
 //! A name a `use` renames (`use crate::util::take as consume`), or a local
 //! that holds an item by its path (`let f = crate::util::take;`), waits on
@@ -1326,7 +1328,10 @@ impl Rows {
     /// for the readers inside its module ([`Readers::of`]): for none
     /// elsewhere; where only some readers are inside it, its names count and
     /// the module's files re-resolve whole in place of a walk through what
-    /// it binds or brings in ([`Self::whole_modules`]).
+    /// it binds or brings in ([`Self::whole_modules`]), unless the walk
+    /// reads every file it would go on to there for the same readers anyway
+    /// (`use super::*;` in a file's test module): then what a path finds
+    /// through it is among the names already, as for an import they all see.
     fn path_names(
         &mut self,
         files: Vec<String>,
@@ -1339,6 +1344,9 @@ impl Rows {
             .into_iter()
             .map(|file| (file, readers.clone()))
             .collect();
+        // Each import read as `Seen::Inside`: its module, and the files the
+        // walk would go on to past it for the readers it was reached for.
+        let mut inside: Vec<(String, String, Vec<String>, Readers)> = Vec::new();
         while let Some((file, readers)) = at.pop() {
             if !seen.insert((file.clone(), readers.clone())) {
                 continue;
@@ -1382,7 +1390,12 @@ impl Rows {
                             at.push((target.file, seen_by.clone()));
                         }
                     }
-                    None if !targets.is_empty() => self.read_whole(&file, &block),
+                    None if !targets.is_empty() => inside.push((
+                        file.clone(),
+                        block,
+                        targets.into_iter().map(|target| target.file).collect(),
+                        readers.clone(),
+                    )),
                     None => {}
                 }
             }
@@ -1398,9 +1411,29 @@ impl Rows {
                             }
                         }
                     }
-                    None if !targets.is_empty() => self.read_whole(&file, &block),
+                    None if !targets.is_empty() => {
+                        let mut next = Vec::new();
+                        for target in targets {
+                            next.extend(self.below(&target.tree_dir()));
+                            next.push(target.file);
+                        }
+                        inside.push((file.clone(), block, next, readers.clone()));
+                    }
                     None => {}
                 }
+            }
+        }
+        // Past an import only some readers see, the walk goes on for them
+        // all where it reads each of those files for them anyway: what a path
+        // finds there is among the names. Else the module's files re-resolve
+        // whole. (The walk's files are read once it ends, so the order it
+        // takes them in tells nothing.)
+        for (file, block, next, readers) in inside {
+            if !next
+                .into_iter()
+                .all(|next| seen.contains(&(next, readers.clone())))
+            {
+                self.read_whole(&file, &block);
             }
         }
     }

@@ -1361,7 +1361,8 @@ and where only some of a rule's paths are written inside the module (those of a 
 be written anywhere, or inside a module around it), the names the `use` or glob binds count and, in
 place of a walk through what it binds or brings in, the files the module holds re-resolve whole
 (`crate::p::m::q::zz::w()` in `src/p/q/r.rs` through `q`'s `use crate::zz;`, as `src/p/m.rs` gains
-`pub use super::*;`); a glob of any
+`pub use super::*;`), unless the walk reads every file it would go on to past the import for those
+paths anyway (a test module's `use super::*;`), whose names it already gives; a glob of any
 module brings in the modules it may see there (all of a module it is written inside, the part of
 another that reaches the glob's module: `pub`, `pub(crate)` within its crate, `pub(super)` and `pub(in
 path)` within the module they name), and when a glob comes or goes, `pub` or not, a path's head in
