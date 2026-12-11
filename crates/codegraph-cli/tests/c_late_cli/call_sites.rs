@@ -10,7 +10,9 @@
 //!   callees keep the callee's own line, where a call leads;
 //! - `codegraph impact` and `codegraph_impact` stop at a safety budget of
 //!   10,000 symbols and say the answer was cut; an answer under the budget
-//!   carries no mark.
+//!   carries no mark; `codegraph_impact` holds the merged walks of same-file
+//!   overloads to the same budget, and the CLI merges them with no further
+//!   cap.
 //!
 //! Every `codegraph` here runs with a private `HOME`, registries of its own,
 //! no daemon and no watcher.
@@ -483,27 +485,54 @@ fn plain_edge(source: &str, target: &str, kind: EdgeKind, line: Option<i64>) -> 
 /// line 1 and `caller<i>` on line `i + 2`, each calling `hub` once. The file
 /// on disk matches what the index holds.
 fn hub_fixture() -> Fixture {
-    let fixture = Fixture::empty();
-    let relative = "hub.ts";
-    let mut lines = vec!["export function hub() {}".to_string()];
-    lines.extend((0..HUB_CALLERS).map(|i| format!("export function caller{i}() {{ hub(); }}")));
-    let source = lines.join("\n");
-    let path = fixture.project.join(relative);
-    fs::write(&path, &source).unwrap();
-    write_hub_index(&fixture.project, relative, &source, &path);
-    fixture
+    hubs_fixture("hub.ts", &["export function hub() {}"], HUB_CALLERS)
 }
 
-fn write_hub_index(project: &Path, relative: &str, source: &str, path: &Path) {
-    let line_count = (HUB_CALLERS + 1) as i64;
-    let file = file_node_id(relative);
-    let mut file_node = plain_node(NodeKind::File, relative, relative, 1, line_count);
-    file_node.id = file.clone();
-    let hub = plain_node(NodeKind::Function, "hub", relative, 1, 1);
-    let mut nodes = vec![file_node, hub.clone()];
-    let mut edges = vec![plain_edge(&file, &hub.id, EdgeKind::Contains, None)];
-    for i in 0..HUB_CALLERS {
-        let line = i as i64 + 2;
+/// Callers of each `hub` in the overload fixture.
+const OVERLOAD_CALLERS: usize = 6_000;
+
+/// Two declarations of `hub` in one file, which every surface treats as one
+/// definition with two roots: `overloads.ts` (a name no lookup of `hub`
+/// matches) declares them on lines 1 and 2 and
+/// `caller<i>` on line `i + 3`, the first 6,000 calling the first `hub` and
+/// the rest the second. Each walk holds 6,001 symbols, under the budget; the
+/// two together hold 12,002.
+fn overload_hub_fixture() -> Fixture {
+    hubs_fixture(OVERLOAD_FILE, &OVERLOAD_HEADS, OVERLOAD_CALLERS)
+}
+
+/// The file of the overload fixtures.
+const OVERLOAD_FILE: &str = "overloads.ts";
+
+/// The two `hub` declarations of the overload fixtures.
+const OVERLOAD_HEADS: [&str; 2] = [
+    "export function hub(): void;",
+    "export function hub(a?: number): void {}",
+];
+
+/// `relative` with a `hub` declared on each line of `heads` and, after them,
+/// `callers_each` functions `caller<i>` per `hub`, one a line, each calling
+/// its `hub` once.
+fn hubs_fixture(relative: &str, heads: &[&str], callers_each: usize) -> Fixture {
+    let fixture = Fixture::empty();
+    let callers = heads.len() * callers_each;
+    let mut lines = heads
+        .iter()
+        .map(|head| head.to_string())
+        .collect::<Vec<_>>();
+    lines.extend((0..callers).map(|i| format!("export function caller{i}() {{ hub(); }}")));
+    let file = file_node(relative, lines.len());
+    let hubs = (1..=heads.len() as i64)
+        .map(|line| plain_node(NodeKind::Function, "hub", relative, line, line))
+        .collect::<Vec<_>>();
+    let mut nodes = vec![file.clone()];
+    nodes.extend(hubs.iter().cloned());
+    let mut edges = hubs
+        .iter()
+        .map(|hub| plain_edge(&file.id, &hub.id, EdgeKind::Contains, None))
+        .collect::<Vec<_>>();
+    for i in 0..callers {
+        let line = (heads.len() + 1 + i) as i64;
         let caller = plain_node(
             NodeKind::Function,
             &format!("caller{i}"),
@@ -511,13 +540,119 @@ fn write_hub_index(project: &Path, relative: &str, source: &str, path: &Path) {
             line,
             line,
         );
-        edges.push(plain_edge(&file, &caller.id, EdgeKind::Contains, None));
+        let hub = &hubs[i / callers_each];
+        edges.push(plain_edge(&file.id, &caller.id, EdgeKind::Contains, None));
         edges.push(plain_edge(&caller.id, &hub.id, EdgeKind::Calls, Some(line)));
         nodes.push(caller);
     }
+    write_fixture_index(
+        &fixture.project,
+        relative,
+        &lines.join("\n"),
+        &nodes,
+        &edges,
+    );
+    fixture
+}
+
+/// `mid` functions calling each `hub` in the dense overload fixture.
+const DENSE_MIDS: usize = 150;
+
+/// `top` functions in the dense overload fixture, each calling every `mid`.
+const DENSE_TOPS: usize = 200;
+
+/// The two `hub` declarations again, each called by 150 `mid` functions of
+/// its own, and 200 `top` functions that call all 300 `mid`s. Each walk at
+/// depth 2 holds 351 symbols and 30,150 edges, under both budgets; the two
+/// together hold 502 symbols and 60,300 distinct edges, past the
+/// 50,000-edge budget.
+fn dense_overload_fixture() -> Fixture {
+    let fixture = Fixture::empty();
+    let relative = OVERLOAD_FILE;
+    let mids = 2 * DENSE_MIDS;
+    let mut lines = OVERLOAD_HEADS.map(str::to_string).to_vec();
+    lines.extend((0..mids).map(|j| format!("export function mid{j}() {{ hub(); }}")));
+    let calls = (0..mids).map(|j| format!(" mid{j}();")).collect::<String>();
+    lines.extend((0..DENSE_TOPS).map(|k| format!("export function top{k}() {{{calls} }}")));
+    let function = |name: String, line: usize| {
+        plain_node(
+            NodeKind::Function,
+            &name,
+            relative,
+            line as i64,
+            line as i64,
+        )
+    };
+    let hubs = [
+        function("hub".to_string(), 1),
+        function("hub".to_string(), 2),
+    ];
+    let mid_nodes = (0..mids)
+        .map(|j| function(format!("mid{j}"), 3 + j))
+        .collect::<Vec<_>>();
+    let top_nodes = (0..DENSE_TOPS)
+        .map(|k| function(format!("top{k}"), 3 + mids + k))
+        .collect::<Vec<_>>();
+    let mut edges = Vec::new();
+    for (j, mid) in mid_nodes.iter().enumerate() {
+        let hub = &hubs[j / DENSE_MIDS];
+        edges.push(plain_edge(
+            &mid.id,
+            &hub.id,
+            EdgeKind::Calls,
+            Some(mid.start_line),
+        ));
+    }
+    for top in &top_nodes {
+        for mid in &mid_nodes {
+            edges.push(plain_edge(
+                &top.id,
+                &mid.id,
+                EdgeKind::Calls,
+                Some(top.start_line),
+            ));
+        }
+    }
+    let file = file_node(relative, lines.len());
+    edges.extend(
+        hubs.iter()
+            .chain(&mid_nodes)
+            .chain(&top_nodes)
+            .map(|node| plain_edge(&file.id, &node.id, EdgeKind::Contains, None)),
+    );
+    let mut nodes = vec![file];
+    nodes.extend(hubs.into_iter().chain(mid_nodes).chain(top_nodes));
+    write_fixture_index(
+        &fixture.project,
+        relative,
+        &lines.join("\n"),
+        &nodes,
+        &edges,
+    );
+    fixture
+}
+
+/// The file node of `relative`, `lines` long.
+fn file_node(relative: &str, lines: usize) -> Node {
+    let mut node = plain_node(NodeKind::File, relative, relative, 1, lines as i64);
+    node.id = file_node_id(relative);
+    node
+}
+
+/// Writes `source` to `relative` and `nodes` and `edges` straight into the
+/// project's store, so the file on disk matches what the index holds.
+fn write_fixture_index(
+    project: &Path,
+    relative: &str,
+    source: &str,
+    nodes: &[Node],
+    edges: &[Edge],
+) {
+    let path = project.join(relative);
+    fs::write(&path, source).unwrap();
     fs::create_dir_all(project.join(".codegraph")).unwrap();
     let mut store = Store::open(&project.join(".codegraph").join("codegraph.db")).unwrap();
-    let metadata = fs::metadata(path).unwrap();
+    let metadata = fs::metadata(&path).unwrap();
     store
         .upsert_file(&FileRecord {
             path: relative.to_string(),
@@ -536,8 +671,8 @@ fn write_hub_index(project: &Path, relative: &str, source: &str, path: &Path) {
             generated: false,
         })
         .unwrap();
-    store.upsert_nodes(&nodes).unwrap();
-    store.insert_edges(&edges).unwrap();
+    store.upsert_nodes(nodes).unwrap();
+    store.insert_edges(edges).unwrap();
     drop(store);
     let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
     codegraph_store::test_support::finalize_current_test_fixture(&paths).unwrap();
@@ -599,4 +734,65 @@ fn an_impact_answer_under_the_budget_carries_no_truncation_mark() {
     );
     let mcp = fixture.mcp("codegraph_impact", json!({ "symbol": "Logger.log" }));
     assert!(!mcp.contains("truncated"), "{mcp}");
+}
+
+/// The first line of an answer, which says how many symbols it affects and
+/// whether it was cut.
+fn header(answer: &str) -> &str {
+    answer.lines().next().unwrap_or_default()
+}
+
+/// Same-file overloads are one definition whose walks merge into one
+/// answer; `codegraph_impact` holds the merged answer to the symbol budget
+/// too, though each walk alone stays under it (upstream `handleImpact`).
+#[test]
+fn codegraph_impact_holds_merged_same_file_overloads_to_the_symbol_budget() {
+    let fixture = overload_hub_fixture();
+    let mcp = fixture.mcp("codegraph_impact", json!({ "symbol": "hub" }));
+    assert!(
+        header(&mcp).contains(&format!("affects {IMPACT_MAX_NODES} symbols")),
+        "{}",
+        header(&mcp)
+    );
+    assert!(
+        header(&mcp).contains("(truncated at safety limit)"),
+        "{}",
+        header(&mcp)
+    );
+}
+
+/// The merged answer is held to the edge budget the same way: 502 symbols
+/// fit, the 60,300 edges between them do not.
+#[test]
+fn codegraph_impact_holds_merged_same_file_overloads_to_the_edge_budget() {
+    let fixture = dense_overload_fixture();
+    let mcp = fixture.mcp("codegraph_impact", json!({ "symbol": "hub" }));
+    let symbols = 2 + 2 * DENSE_MIDS + DENSE_TOPS;
+    assert!(
+        header(&mcp).contains(&format!("affects {symbols} symbols")),
+        "{}",
+        header(&mcp)
+    );
+    assert!(
+        header(&mcp).contains("(truncated at safety limit)"),
+        "{}",
+        header(&mcp)
+    );
+}
+
+/// The CLI merges the overloads' walks with no further cap, as colby's CLI
+/// does: each walk stays under the budget, so nothing is marked cut.
+#[test]
+fn cli_impact_merges_same_file_overloads_without_a_further_cap() {
+    let fixture = overload_hub_fixture();
+    let answer = fixture.json("impact", "hub");
+    let symbols = json!(2 * OVERLOAD_CALLERS as u64 + 2);
+    assert_eq!(answer["definitions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(answer["nodeCount"], symbols, "nodeCount");
+    assert_eq!(answer["definitions"][0]["nodeCount"], symbols);
+    assert!(answer.get("truncated").is_none(), "overall truncated");
+    assert!(
+        answer["definitions"][0].get("truncated").is_none(),
+        "definition truncated"
+    );
 }
