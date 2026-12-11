@@ -301,7 +301,7 @@ confined to `codegraph_explore` and `codegraph_status`.
     neither follows the path to `other.rs`. It reads only item lists, the
     file's and each inline module's, so a `#[cfg(test)] mod` inside a
     function body is not read, where colby's line scan finds it.
-  - Left for the next round: #2655, #2750 and #2789, and the dominant file's
+  - Left for the next round: #2655 and #2789, and the dominant file's
     directory boost (#2575, #2785). `getTopRouteFile` is N/A: nothing in
     explore reads it.
   - **N/A: naming `codegraph_node` only when it is served (#2783's fourth

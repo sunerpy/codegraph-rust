@@ -399,6 +399,9 @@ missing note: the function asked for by name, its file asked for by path and
 the function beside a docstring match. colby's `shrinkCluster` member rule
 (CG-27), which would make the fragment rule reachable, stays left for the
 next round ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md)).
+The same change drops #2750 from KNOWN_DIFFS' explore list of commits left for
+the next round: `f5dfa21f` ported it (the entry below), and this ledger's own
+list no longer names it.
 
 ### 2026-12-11 — `f5dfa21f` (#2750) and `38dc3741` (#3024) PORTED, and the Nix option-path lookup of `7f325134` completed: a symbol written with its package resolves, and a qualified name ends on a scope boundary
 
