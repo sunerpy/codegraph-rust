@@ -5016,3 +5016,434 @@ pub fn rust_path_converges_as_a_use_binds_a_module_passing_a_module_on() -> Case
     .no_edge_before("function go", "calls", "function w")
     .edge_after("function go", "calls", "function w @src/z.rs")
 }
+
+// A `use` binds a module (`pub use crate::a as aa;`) and a path walks on
+// through it into that module's file modules (`crate::m::aa::r::fr()`,
+// `src/a/r.rs`): as the `use` comes or goes, what the path finds there does
+// too.
+
+/// `src/m.rs` gains `pub use crate::a as aa;`; `src/o.rs` calls
+/// `crate::m::aa::r::fr()`, through `a` into its file module `r`
+/// (`src/a/r.rs`), beside a namesake `fr` in `src/f.rs`.
+pub fn rust_path_into_a_bound_modules_file_module_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::aa::r::fr();\n}\n")
+        .write("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .no_edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/m.rs` loses `pub use crate::a as aa;`; `src/o.rs` calls
+/// `crate::m::aa::r::fr()`, through `a` into its file module `r`
+/// (`src/a/r.rs`), beside a namesake `fr` in `src/f.rs`.
+pub fn rust_path_into_a_bound_modules_file_module_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::aa::r::fr();\n}\n")
+        .write("src/m.rs", "pub fn keep() {}\n")
+        .edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .no_edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// The same with no other `fr` in the project, as `src/m.rs` gains the `use`.
+pub fn rust_path_into_a_bound_modules_file_module_converges_without_a_namesake_as_the_use_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod m;\npub mod o;\n")
+        .file("src/m.rs", "pub fn keep() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::aa::r::fr();\n}\n")
+        .write("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .no_edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// The same with no other `fr` in the project, as `src/m.rs` loses the `use`.
+pub fn rust_path_into_a_bound_modules_file_module_converges_without_a_namesake_as_the_use_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/lib.rs", "pub mod a;\npub mod m;\npub mod o;\n")
+        .file("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::aa::r::fr();\n}\n")
+        .write("src/m.rs", "pub fn keep() {}\n")
+        .edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .no_edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/m.rs` gains a private `use crate::a as aa;`; its child `src/m/k.rs`
+/// calls `super::aa::r::fr()` and `src/o.rs` calls `crate::m::aa::r::fr()`.
+pub fn rust_path_into_a_privately_bound_modules_file_module_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub mod k;\npub fn keep() {}\n")
+        .file("src/m/k.rs", "pub fn gk() {\n    super::aa::r::fr();\n}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::aa::r::fr();\n}\n")
+        .write(
+            "src/m.rs",
+            "pub mod k;\nuse crate::a as aa;\npub fn keep() {}\n",
+        )
+        .no_edge_before("function gk", "calls", "function fr @src/a/r.rs")
+        .edge_after("function gk", "calls", "function fr @src/a/r.rs")
+        .no_edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/m.rs` loses a private `use crate::a as aa;`; its child `src/m/k.rs`
+/// calls `super::aa::r::fr()` and `src/o.rs` calls `crate::m::aa::r::fr()`.
+pub fn rust_path_into_a_privately_bound_modules_file_module_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file(
+            "src/m.rs",
+            "pub mod k;\nuse crate::a as aa;\npub fn keep() {}\n",
+        )
+        .file("src/m/k.rs", "pub fn gk() {\n    super::aa::r::fr();\n}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::aa::r::fr();\n}\n")
+        .write("src/m.rs", "pub mod k;\npub fn keep() {}\n")
+        .edge_before("function gk", "calls", "function fr @src/a/r.rs")
+        .no_edge_after("function gk", "calls", "function fr @src/a/r.rs")
+        .edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .no_edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/m.rs` gains `pub use crate::a;`; `src/o.rs` calls
+/// `crate::m::a::r::fr()`.
+pub fn rust_path_into_a_module_a_use_binds_by_its_name_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::a::r::fr();\n}\n")
+        .write("src/m.rs", "pub fn keep() {}\npub use crate::a;\n")
+        .no_edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/m.rs` loses `pub use crate::a;`; `src/o.rs` calls
+/// `crate::m::a::r::fr()`.
+pub fn rust_path_into_a_module_a_use_binds_by_its_name_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\npub use crate::a;\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::a::r::fr();\n}\n")
+        .write("src/m.rs", "pub fn keep() {}\n")
+        .edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .no_edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// The crate root gains `pub use crate::a as aa;`; `src/o.rs` calls
+/// `crate::aa::r::fr()`.
+pub fn rust_path_into_a_module_the_crate_root_binds_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::aa::r::fr();\n}\n")
+        .write(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\npub use crate::a as aa;\n",
+        )
+        .no_edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// The crate root loses `pub use crate::a as aa;`; `src/o.rs` calls
+/// `crate::aa::r::fr()`.
+pub fn rust_path_into_a_module_the_crate_root_binds_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\npub use crate::a as aa;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::aa::r::fr();\n}\n")
+        .write(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .no_edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/m.rs` gains `pub use crate::a as aa;` over `src/a/mod.rs`; `src/o.rs`
+/// calls `crate::m::aa::r::fr()`.
+pub fn rust_path_into_a_bound_mod_rs_modules_file_module_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a/mod.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::aa::r::fr();\n}\n")
+        .write("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .no_edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/m.rs` loses `pub use crate::a as aa;` over `src/a/mod.rs`; `src/o.rs`
+/// calls `crate::m::aa::r::fr()`.
+pub fn rust_path_into_a_bound_mod_rs_modules_file_module_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a/mod.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .file("src/o.rs", "pub fn go() {\n    crate::m::aa::r::fr();\n}\n")
+        .write("src/m.rs", "pub fn keep() {}\n")
+        .edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .no_edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/m.rs` gains `pub use crate::a as aa;`; `src/o.rs` calls
+/// `crate::m::aa::r::s::fr()`, two file modules down (`src/a/r/s.rs`).
+pub fn rust_path_two_file_modules_into_a_bound_module_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub mod s;\n")
+        .file("src/a/r/s.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\n")
+        .file(
+            "src/o.rs",
+            "pub fn go() {\n    crate::m::aa::r::s::fr();\n}\n",
+        )
+        .write("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .no_edge_before("function go", "calls", "function fr @src/a/r/s.rs")
+        .edge_after("function go", "calls", "function fr @src/a/r/s.rs")
+}
+
+/// `src/m.rs` loses `pub use crate::a as aa;`; `src/o.rs` calls
+/// `crate::m::aa::r::s::fr()`, two file modules down (`src/a/r/s.rs`).
+pub fn rust_path_two_file_modules_into_a_bound_module_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub mod s;\n")
+        .file("src/a/r/s.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .file(
+            "src/o.rs",
+            "pub fn go() {\n    crate::m::aa::r::s::fr();\n}\n",
+        )
+        .write("src/m.rs", "pub fn keep() {}\n")
+        .edge_before("function go", "calls", "function fr @src/a/r/s.rs")
+        .no_edge_after("function go", "calls", "function fr @src/a/r/s.rs")
+}
+
+/// `src/m.rs` gains `pub use crate::a as aa;`; `src/o.rs` reads `use
+/// crate::m::aa::r::fr; fr();`.
+pub fn rust_use_into_a_bound_modules_file_module_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\n")
+        .file(
+            "src/o.rs",
+            "use crate::m::aa::r::fr;\n\npub fn go() {\n    fr();\n}\n",
+        )
+        .write("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .no_edge_before("file:src/o.rs", "imports", "function fr @src/a/r.rs")
+        .edge_after("file:src/o.rs", "imports", "function fr @src/a/r.rs")
+        .no_edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/m.rs` loses `pub use crate::a as aa;`; `src/o.rs` reads `use
+/// crate::m::aa::r::fr; fr();`.
+pub fn rust_use_into_a_bound_modules_file_module_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod m;\npub mod o;\npub mod f;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .file(
+            "src/o.rs",
+            "use crate::m::aa::r::fr;\n\npub fn go() {\n    fr();\n}\n",
+        )
+        .write("src/m.rs", "pub fn keep() {}\n")
+        .edge_before("file:src/o.rs", "imports", "function fr @src/a/r.rs")
+        .no_edge_after("file:src/o.rs", "imports", "function fr @src/a/r.rs")
+        .edge_before("function go", "calls", "function fr @src/a/r.rs")
+        .no_edge_after("function go", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/os.rs` gains `#[cfg(unix)] pub use self::unix as sys;`; `src/o.rs`
+/// calls `crate::os::sys::fd::fr()` (`src/os/unix/fd.rs`).
+pub fn rust_path_into_a_platform_alias_modules_file_module_converges_as_the_use_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file("src/lib.rs", "pub mod os;\npub mod o;\npub mod f;\n")
+        .file(
+            "src/o.rs",
+            "pub fn go() {\n    crate::os::sys::fd::fr();\n}\n",
+        )
+        .file("src/os.rs", "pub mod unix;\n")
+        .file("src/os/unix.rs", "pub mod fd;\n")
+        .file("src/os/unix/fd.rs", "pub fn fr() {}\n")
+        .write(
+            "src/os.rs",
+            "pub mod unix;\n#[cfg(unix)]\npub use self::unix as sys;\n",
+        )
+        .no_edge_before("function go", "calls", "function fr @src/os/unix/fd.rs")
+        .edge_after("function go", "calls", "function fr @src/os/unix/fd.rs")
+}
+
+/// `src/os.rs` loses `#[cfg(unix)] pub use self::unix as sys;`; `src/o.rs`
+/// calls `crate::os::sys::fd::fr()` (`src/os/unix/fd.rs`).
+pub fn rust_path_into_a_platform_alias_modules_file_module_converges_as_the_use_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn fr() {}\n")
+        .file("src/lib.rs", "pub mod os;\npub mod o;\npub mod f;\n")
+        .file(
+            "src/o.rs",
+            "pub fn go() {\n    crate::os::sys::fd::fr();\n}\n",
+        )
+        .file(
+            "src/os.rs",
+            "pub mod unix;\n#[cfg(unix)]\npub use self::unix as sys;\n",
+        )
+        .file("src/os/unix.rs", "pub mod fd;\n")
+        .file("src/os/unix/fd.rs", "pub fn fr() {}\n")
+        .write("src/os.rs", "pub mod unix;\n")
+        .edge_before("function go", "calls", "function fr @src/os/unix/fd.rs")
+        .no_edge_after("function go", "calls", "function fr @src/os/unix/fd.rs")
+}
+
+/// `src/m.rs` gains `pub use crate::a as aa;` beside the modules `f` and `zz`;
+/// `src/o.rs` calls `crate::m::aa::r::fr()`.
+pub fn rust_path_into_a_bound_modules_file_module_converges_beside_other_modules_as_the_use_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\npub fn keep() {}\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn w() {}\npub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod f;\npub mod m;\npub mod o;\npub mod zz;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\n")
+        .file(
+            "src/o.rs",
+            "pub fn go2() {\n    crate::m::aa::r::fr();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .no_edge_before("function go2", "calls", "function fr @src/a/r.rs")
+        .edge_after("function go2", "calls", "function fr @src/a/r.rs")
+}
+
+/// `src/m.rs` loses `pub use crate::a as aa;` beside the modules `f` and `zz`;
+/// `src/o.rs` calls `crate::m::aa::r::fr()`.
+pub fn rust_path_into_a_bound_modules_file_module_converges_beside_other_modules_as_the_use_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/a.rs", "pub mod r;\npub fn keep() {}\n")
+        .file("src/a/r.rs", "pub fn fr() {}\n")
+        .file("src/f.rs", "pub fn w() {}\npub fn fr() {}\n")
+        .file(
+            "src/lib.rs",
+            "pub mod a;\npub mod f;\npub mod m;\npub mod o;\npub mod zz;\n",
+        )
+        .file("src/m.rs", "pub fn keep() {}\npub use crate::a as aa;\n")
+        .file(
+            "src/o.rs",
+            "pub fn go2() {\n    crate::m::aa::r::fr();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/m.rs", "pub fn keep() {}\n")
+        .edge_before("function go2", "calls", "function fr @src/a/r.rs")
+        .no_edge_after("function go2", "calls", "function fr @src/a/r.rs")
+}
