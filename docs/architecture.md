@@ -1346,16 +1346,20 @@ the files below it pass on, and those files re-resolve whole, as for a file that
 the module's file comes or goes or its braces flip, since a walk through a module the project
 does not hold finds nothing, as through an empty one or one that can't be told; wherever these rules read what a
 module passes on, or what it and the files below it hold, they read what a path through the module
-finds there from anywhere, as the resolver reads it: a lookup of a path's last segment reads the
-module's own level, private `use`s and globs too, and a step past it its private named `use`s; that is
-the module's items, the names all its module-level `use`s bind, what each of its globs brings in from
-where it is written, and in turn the same of the modules a `pub` glob may name, of a module a `pub use`
-binds (`pub use crate::z;`, which a path through it walks on into) and of the files below them: what
-the module passes on (its items, the names its `pub use`s bind, what its `pub` globs bring in) and
-more; for a `use` that came or went and one a private glob's walk reads, a step through a private
-`use` that binds a module (`use crate::zz;`, `aa::zz::w`) is followed too, in turn, and for the other
-rules it is not, so a path that steps on through a private module `use` of a module only such a rule
-reads (`super::q::zz::w` below a glob that brings `q` in) keeps the other state's edge; a glob of any
+finds there, as the resolver reads it for the paths the rule moves (written in the module of a `use`
+or glob with no `pub` that came or went, anywhere for one with a `pub` of any form and for the other
+rules): the module's items, the names its module-level `use`s bind, what each of its globs brings in
+from where it is written, and in turn the same of the modules such a glob may name, of a module such a
+`use` binds (`pub use crate::z as zz;`, `use crate::zz;`, which a path through it walks on into) and of
+the files below them; a `use` or glob with no `pub` gives them only to paths written inside its
+module, as Rust keeps a private import there, so a `use` coming in `src/sync/mutex.rs` that binds
+`crate::runtime::task` reads `task`'s `pub` imports alone and a path from outside a module never steps
+on through its private module `use` (`super::q::zz::w` below a glob that brings `q` in names nothing),
+and where only some of a rule's paths are written inside the module (those of a rule whose paths may
+be written anywhere, or inside a module around it), the names the `use` or glob binds count and, in
+place of a walk through what it binds or brings in, the files the module holds re-resolve whole
+(`crate::p::m::q::zz::w()` in `src/p/q/r.rs` through `q`'s `use crate::zz;`, as `src/p/m.rs` gains
+`pub use super::*;`); a glob of any
 module brings in the modules it may see there (all of a module it is written inside, the part of
 another that reaches the glob's module: `pub`, `pub(crate)` within its crate, `pub(super)` and `pub(in
 path)` within the module they name), and when a glob comes or goes, `pub` or not, a path's head in
@@ -1379,8 +1383,8 @@ while the names the glob brings in, those of its modules, and what a `use` or an
 in the module or below it gives whose walk reads them (its head one of them in a module that sees
 them, or a step to one past a part that may name such a module; for a glob such as `pub use q::*;`
 or a child's `use super::q::*;`, what each module it may name passes on and holds) are touched
-everywhere, as a lookup of a path's last segment or of a `use`'s name reads a module's globs,
-private ones too, from anywhere; for any other glob
+everywhere, a superset of the files that module holds, where alone a lookup of a path's last segment
+or of a `use`'s name reads its private glob; for any other glob
 where the lane can't read a
 module the glob may name (a glob path from
 `std` or an outside crate, through a `#[path]` module, through a step that names no module of the

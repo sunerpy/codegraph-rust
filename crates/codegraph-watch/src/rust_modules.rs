@@ -56,14 +56,14 @@
 //!   re-resolves at its sites in those files alone (the edges to those
 //!   names, the unresolved references by their tails, the names a rename or
 //!   a `let` written there takes from them), and those files re-resolve
-//!   whole where the lane can't read a module the glob may name. A lookup of
-//!   a path's last segment, or of a `use`'s name, reads a module's globs,
-//!   private ones too, from anywhere, so these are touched everywhere: the
-//!   names the glob brings in, those of its modules, and what a `use` or
-//!   another glob written in the module or below it gives whose walk reads
-//!   them (its head one of them in a module that sees them, or a step to
-//!   one past a part that may name such a module): a `use`'s name, its last
-//!   segment and, for one that binds a module, what that module passes on
+//!   whole where the lane can't read a module the glob may name. These are
+//!   touched everywhere, a superset of the files the module holds, where
+//!   alone a path reads its private glob: the names the glob brings in,
+//!   those of its modules, and what a `use` or another glob written in the
+//!   module or below it gives whose walk reads them (its head one of them in
+//!   a module that sees them, or a step to one past a part that may name
+//!   such a module): a `use`'s name, its last segment and, for one that
+//!   binds a module, what that module passes on
 //!   and holds; for a glob (`pub use q::*;`, a child's `use super::q::*;`),
 //!   what each module it may name passes on and holds.
 //!   For any other glob, where the lane can't read a module the glob may
@@ -124,22 +124,29 @@
 //!
 //! Wherever a rule above reads what a module passes on, or what it and the
 //! files below it hold, it reads what a path through the module finds
-//! there, from anywhere, as the resolver reads it: a lookup of a path's
-//! last segment reads the module's own level, private `use`s and globs
-//! too, and a step past it its private named `use`s. That is the module's
-//! items, the names all its module-level `use`s bind, what each of its
-//! globs brings in from where it is written (all of a module it is inside,
-//! the `pub` part of any other), and in turn the same of the modules a
-//! `pub` glob may name and of a module a `pub use` binds (`pub use
-//! crate::z;`, `pub use crate::z as zz;`), which a path through it walks on
-//! into, and of the files below it: what the module passes on (its items,
-//! the names its `pub use`s bind, what its `pub` globs bring in) and more.
-//! For a `use` that came or went and for one a private glob's walk reads, a
-//! step through a private `use` that binds a module (`use crate::zz;`,
-//! `aa::zz::w`) is followed too, in turn; for the other rules it is not, so
-//! a path that steps on through a private module `use` of a module only
-//! such a rule reads (`super::q::zz::w` below a glob that brings `q` in)
-//! keeps the other state's edge.
+//! there, as the resolver reads it for the paths the rule moves: for a
+//! `use` or a glob that came or went with no `pub`, the paths written in
+//! its module (or a module inside it), which alone see it; for one with a
+//! `pub` of any form and for the other rules, a path written anywhere. That
+//! is the module's items, the names its module-level `use`s bind, what each
+//! of its globs brings in from where it is written (all of a module it is
+//! inside, the `pub` part of any other), and in turn the same of the
+//! modules such a glob may name, of a module such a `use` binds (`pub use
+//! crate::z as zz;`, `use crate::zz;`), which a path through it walks on
+//! into, and of the files below it. A `use` or a glob with no `pub` gives
+//! them only to the paths written inside its module, as Rust keeps a
+//! private import there ([`Readers`]): nothing for the others, so a
+//! `use` coming in `src/sync/mutex.rs` that binds `crate::runtime::task`
+//! reads `task`'s `pub` imports alone, and a path from outside a module
+//! never steps on through its private module `use` (`super::q::zz::w`
+//! below a glob that brings `q` in names nothing). Where only some of a
+//! rule's paths are written inside the module (those of a rule whose paths
+//! may be written anywhere, or inside a module around it), the names the
+//! `use` or glob binds count, and in place of a walk through what it binds
+//! or brings in the files the module holds re-resolve whole, which holds
+//! every path that reads it (`crate::p::m::q::zz::w()` in `src/p/q/r.rs`
+//! through `q`'s `use crate::zz;`, as `src/p/m.rs` gains `pub use
+//! super::*;`).
 //!
 //! A name a `use` renames (`use crate::util::take as consume`), or a local
 //! that holds an item by its path (`let f = crate::util::take;`), waits on
@@ -357,10 +364,60 @@ fn is_within(inner: &str, outer: &str) -> bool {
 /// A module a `use` path may name: a file's own (`block` empty), or an
 /// inline module of the file, by its path of names from the file's top
 /// level (`outer/inner`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Target {
     file: String,
     block: String,
+}
+
+/// Where the paths a lane rule reads for may be written, as the resolver
+/// reads an import's privacy ([`codegraph_resolve::rust_modules`]): a `use`
+/// or a glob with no `pub` only from inside its module, one with a `pub` of
+/// any form from anywhere. `module` is the module those paths are written
+/// in (`None`: anywhere).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Readers {
+    module: Option<Target>,
+}
+
+/// Which of a rule's readers see a `use` or a glob of a module
+/// ([`Readers::of`]).
+enum Seen {
+    /// All of them, or those inside a module around theirs: the readers
+    /// given.
+    By(Readers),
+    /// Only those inside the module, which some of them are not: the files
+    /// it holds re-resolve whole ([`Rows::whole_modules`]).
+    Inside,
+    /// None of them.
+    Hidden,
+}
+
+impl Readers {
+    /// Paths written anywhere.
+    const ANYWHERE: Self = Self { module: None };
+
+    /// Paths written in `module` or a module inside it.
+    fn inside(module: &Target) -> Self {
+        Self {
+            module: Some(module.clone()),
+        }
+    }
+
+    /// Which of these see a `use` or a glob of `module`: all for one with a
+    /// `pub` (`public`) or where they are all inside `module`, those inside
+    /// it alone where some are elsewhere (written anywhere, or inside a
+    /// module around `module`), none where none is inside it.
+    fn of(&self, module: &Target, public: bool) -> Seen {
+        if public {
+            return Seen::By(self.clone());
+        }
+        match &self.module {
+            Some(at) if within(at, module) => Seen::By(self.clone()),
+            Some(at) if !within(module, at) => Seen::Hidden,
+            _ => Seen::Inside,
+        }
+    }
 }
 
 impl Target {
@@ -445,6 +502,10 @@ struct Rows {
     /// Every module-level glob, before or after this sync: its module, its
     /// path and whether it is `pub` (of any reach).
     globs: Option<Vec<(Target, Vec<String>, bool)>>,
+    /// The modules a path written inside reads through a `use` or a glob
+    /// with no `pub` that a rule's other readers don't see: the files each
+    /// holds re-resolve whole ([`Seen::Inside`]).
+    whole_modules: BTreeSet<Target>,
 }
 
 impl Rows {
@@ -494,6 +555,7 @@ impl Rows {
             outside: None,
             path_named: None,
             globs: None,
+            whole_modules: BTreeSet::new(),
         })
     }
 
@@ -611,6 +673,7 @@ impl Rows {
         path: &str,
         block: &str,
         segs: &[String],
+        readers: &Readers,
         project_root: &Path,
         depth: usize,
         seen: &mut BTreeSet<(String, String)>,
@@ -673,7 +736,7 @@ impl Rows {
             if inside && !self.graph(project_root).is_other_root(&target.file) {
                 brought.extend(self.file_modules(&target.tree_dir()));
             }
-            self.tree_names(&target, project_root, out);
+            self.tree_names(&target, readers, project_root, out);
             for (segs, local, visible) in next {
                 match local {
                     // A glob the walk doesn't read here brings nothing in.
@@ -683,6 +746,7 @@ impl Rows {
                             &target.file,
                             &target.block,
                             &segs,
+                            readers,
                             project_root,
                             depth + 1,
                             seen,
@@ -704,10 +768,14 @@ impl Rows {
                             brought.insert(local.clone());
                         }
                         out.insert(local);
-                        for bound in
-                            self.glob_targets(&target.file, &target.block, &segs, project_root)
-                        {
-                            self.path_tree(&bound, false, project_root, out);
+                        // A path walks on into the module that `use` binds
+                        // only where the glob brings the name in.
+                        if visible {
+                            for bound in
+                                self.glob_targets(&target.file, &target.block, &segs, project_root)
+                            {
+                                self.path_tree(&bound, readers, project_root, out);
+                            }
                         }
                     }
                 }
@@ -947,11 +1015,12 @@ impl Rows {
     /// `module`, and those that glob it from inside,
     /// [`Self::glob_viewers`]), or whose path steps to one of them past a
     /// part that may name one of those ([`Self::may_name`]). A lookup of the
-    /// `use`'s name, or of a path's last segment through the glob, from
-    /// anywhere walks its path where it is written: the `use`'s name, its
-    /// path's last segment and, for one that binds a module, what that
-    /// module passes on and holds below it; for a glob, what each module it
-    /// may name passes on and holds below it.
+    /// `use`'s name, or of a path's last segment through the glob, walks its
+    /// path where it is written: the `use`'s name, its path's last segment
+    /// and, for one that binds a module, what that module passes on and holds
+    /// below it for the paths that see the `use` (written anywhere for one
+    /// with a `pub`, else inside the module it is written in); for a glob,
+    /// what each module it may name passes on and holds below it.
     fn uses_through(
         &mut self,
         module: &Target,
@@ -963,7 +1032,7 @@ impl Rows {
         let mut found = Vec::new();
         for file in self.held_files(module) {
             for row in self.of(&file) {
-                for (_, block, segs, local) in row.use_entries() {
+                for (is_pub, block, segs, local) in row.use_entries() {
                     let writer = Target {
                         file: file.clone(),
                         block: block.to_string(),
@@ -975,12 +1044,13 @@ impl Rows {
                                 .map(|seg| (*seg).to_string())
                                 .collect::<Vec<_>>(),
                             local.map(str::to_string),
+                            is_pub,
                         ));
                     }
                 }
             }
         }
-        for (writer, segs, local) in found {
+        for (writer, segs, local, is_pub) in found {
             let mut reads = segs.first().is_some_and(|head| brought.contains(head))
                 && seeing.contains(&writer)
                 && !self.shadows_globs(&writer, &segs[0], project_root);
@@ -1005,7 +1075,7 @@ impl Rows {
             // A glob (`pub use q::*;`, `use super::q::*;`) gives what it
             // brings in from where it is written, and what a path finds in
             // the modules it may name and below them, to a lookup of a
-            // path's last segment from anywhere.
+            // path's last segment that sees it.
             let binds_module = match &local {
                 None => {
                     self.glob_names(&writer.file, &writer.block, &segs, project_root, out);
@@ -1022,9 +1092,17 @@ impl Rows {
                         .is_some_and(|first| !first.is_ascii_uppercase())
                 }
             };
+            // What a path through the module it binds finds, for the paths
+            // that see it: written anywhere for a `pub` one, else inside the
+            // module it is written in.
             if binds_module {
+                let readers = if is_pub {
+                    Readers::ANYWHERE
+                } else {
+                    Readers::inside(&writer)
+                };
                 for bound in self.glob_targets(&writer.file, &writer.block, &segs, project_root) {
-                    self.path_tree(&bound, true, project_root, out);
+                    self.path_tree(&bound, &readers, project_root, out);
                 }
             }
         }
@@ -1097,75 +1175,104 @@ impl Rows {
         }
     }
 
-    /// The names a path finds in the modules of `files` from anywhere, and
-    /// in turn through them, as the resolver reads a module for a path: a
-    /// lookup of a path's last segment reads the module's own level, `pub`
-    /// or not, and a step past a module its named `use`s, private ones too.
-    /// Each file's items, the names its module-level `use`s bind, what each
-    /// of its globs brings in from where it is written ([`Self::glob_names`]:
-    /// all of a module it is inside, the `pub` part of any other), and in
-    /// turn what the files give so of each module a `pub` glob may name, and
-    /// of each module a `pub` `use` may bind and every Rust file below its
-    /// directory: what those modules pass on (their items, the names their
-    /// `pub use`s bind, what their `pub` globs bring in, in turn) and more.
-    /// With `follow`, through a private `use` that may bind a module too.
+    /// The names a path written where `readers` say finds in the modules of
+    /// `files`, and in turn through them, as the resolver reads a module for
+    /// a path: each file's items, the names its module-level `use`s bind and
+    /// what each of its globs brings in from where it is written
+    /// ([`Self::glob_names`]: all of a module it is inside, the `pub` part of
+    /// any other), and in turn what the files give so of each module such a
+    /// glob may name, and of each module such a `use` may bind and every Rust
+    /// file below its directory. A `use` or a glob with no `pub` counts only
+    /// for the readers inside its module ([`Readers::of`]): for none
+    /// elsewhere; where only some readers are inside it, its names count and
+    /// the module's files re-resolve whole in place of a walk through what
+    /// it binds or brings in ([`Self::whole_modules`]).
     fn path_names(
         &mut self,
         files: Vec<String>,
-        follow: bool,
+        readers: &Readers,
         project_root: &Path,
         out: &mut BTreeSet<String>,
     ) {
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut at = files;
-        while let Some(file) = at.pop() {
-            if !seen.insert(file.clone()) {
+        let mut seen: BTreeSet<(String, Readers)> = BTreeSet::new();
+        let mut at: Vec<(String, Readers)> = files
+            .into_iter()
+            .map(|file| (file, readers.clone()))
+            .collect();
+        while let Some((file, readers)) = at.pop() {
+            if !seen.insert((file.clone(), readers.clone())) {
                 continue;
             }
-            let mut globs: Vec<(String, Vec<String>, bool)> = Vec::new();
-            let mut modules: Vec<(String, Vec<String>)> = Vec::new();
+            let mut globs: Vec<(String, Vec<String>, Option<Readers>)> = Vec::new();
+            let mut modules: Vec<(String, Vec<String>, Option<Readers>)> = Vec::new();
             for row in self.of(&file) {
                 out.extend(row.items.iter().cloned());
                 for (is_pub, block, segs, local) in row.use_entries() {
+                    let module = Target {
+                        file: file.clone(),
+                        block: block.to_string(),
+                    };
+                    let seen_by = match readers.of(&module, is_pub) {
+                        Seen::By(seen_by) => Some(seen_by),
+                        Seen::Inside => None,
+                        Seen::Hidden => continue,
+                    };
                     let segs: Vec<String> = segs.iter().map(|seg| (*seg).to_string()).collect();
                     match local {
                         Some(local) => {
                             out.insert(local.to_string());
-                            if (is_pub || follow)
-                                && local
-                                    .chars()
-                                    .next()
-                                    .is_some_and(|first| !first.is_ascii_uppercase())
+                            if local
+                                .chars()
+                                .next()
+                                .is_some_and(|first| !first.is_ascii_uppercase())
                             {
-                                modules.push((block.to_string(), segs));
+                                modules.push((block.to_string(), segs, seen_by));
                             }
                         }
-                        None => globs.push((block.to_string(), segs, is_pub)),
+                        None => globs.push((block.to_string(), segs, seen_by)),
                     }
                 }
             }
-            for (block, segs, is_pub) in globs {
+            for (block, segs, seen_by) in globs {
                 self.glob_names(&file, &block, &segs, project_root, out);
-                if is_pub {
-                    for target in self.glob_targets(&file, &block, &segs, project_root) {
-                        if !seen.contains(&target.file) {
-                            at.push(target.file);
+                let targets = self.glob_targets(&file, &block, &segs, project_root);
+                match seen_by {
+                    Some(seen_by) => {
+                        for target in targets {
+                            at.push((target.file, seen_by.clone()));
                         }
                     }
+                    None if !targets.is_empty() => self.read_whole(&file, &block),
+                    None => {}
                 }
             }
-            for (block, segs) in modules {
-                for target in self.glob_targets(&file, &block, &segs, project_root) {
-                    for next in
-                        std::iter::once(target.file.clone()).chain(self.below(&target.tree_dir()))
-                    {
-                        if !seen.contains(&next) {
-                            at.push(next);
+            for (block, segs, seen_by) in modules {
+                let targets = self.glob_targets(&file, &block, &segs, project_root);
+                match seen_by {
+                    Some(seen_by) => {
+                        for target in targets {
+                            for next in std::iter::once(target.file.clone())
+                                .chain(self.below(&target.tree_dir()))
+                            {
+                                at.push((next, seen_by.clone()));
+                            }
                         }
                     }
+                    None if !targets.is_empty() => self.read_whole(&file, &block),
+                    None => {}
                 }
             }
         }
+    }
+
+    /// The module at `block` of the file `path` is read through a `use` or
+    /// a glob with no `pub` by the paths written inside it alone: its files
+    /// re-resolve whole.
+    fn read_whole(&mut self, path: &str, block: &str) {
+        self.whole_modules.insert(Target {
+            file: path.to_string(),
+            block: block.to_string(),
+        });
     }
 
     /// [`Self::path_names`] of the module `target` and every Rust file below
@@ -1173,13 +1280,13 @@ impl Rows {
     fn path_tree(
         &mut self,
         target: &Target,
-        follow: bool,
+        readers: &Readers,
         project_root: &Path,
         out: &mut BTreeSet<String>,
     ) {
         let mut files = vec![target.file.clone()];
         files.extend(self.below(&target.tree_dir()));
-        self.path_names(files, follow, project_root, out);
+        self.path_names(files, readers, project_root, out);
     }
 
     /// The names a glob written in the file `path` (in its inline module
@@ -1259,7 +1366,13 @@ impl Rows {
     /// The names a path finds through the module `target` and below it: the
     /// items written in its inline modules, and what a path finds in each
     /// Rust file below its directory, at any depth ([`Self::path_names`]).
-    fn tree_names(&mut self, target: &Target, project_root: &Path, out: &mut BTreeSet<String>) {
+    fn tree_names(
+        &mut self,
+        target: &Target,
+        readers: &Readers,
+        project_root: &Path,
+        out: &mut BTreeSet<String>,
+    ) {
         let prefix = if target.block.is_empty() {
             String::new()
         } else {
@@ -1279,7 +1392,7 @@ impl Rows {
             .into_iter()
             .filter(|below| *below != target.file)
             .collect();
-        self.path_names(below, false, project_root, out);
+        self.path_names(below, readers, project_root, out);
     }
 
     /// The names a path finds past a `pub` glob over `segs` written in
@@ -1305,7 +1418,7 @@ impl Rows {
             if !seen.insert((target.file.clone(), target.block.clone())) {
                 continue;
             }
-            self.tree_names(&target, project_root, out);
+            self.tree_names(&target, &Readers::ANYWHERE, project_root, out);
             let mut passed = Vec::new();
             for row in self.of(&target.file) {
                 for (is_pub, at, segs, _) in row.use_entries() {
@@ -1346,19 +1459,41 @@ impl Rows {
     ) {
         let mut globs = Vec::new();
         for row in self.of(path) {
-            for (_, at, segs, local) in row.use_entries() {
+            for (is_pub, at, segs, local) in row.use_entries() {
                 if at == block && local.is_none() {
-                    globs.push(
+                    globs.push((
                         segs.iter()
                             .map(|seg| (*seg).to_string())
                             .collect::<Vec<_>>(),
-                    );
+                        is_pub,
+                    ));
                 }
             }
         }
+        let module = Target {
+            file: path.to_string(),
+            block: block.to_string(),
+        };
         let mut seen = BTreeSet::new();
-        for segs in globs {
-            self.named_through(path, block, &segs, name, project_root, 0, &mut seen, out);
+        for (segs, is_pub) in globs {
+            // A path looks the name up through the glob written anywhere for
+            // a `pub` one, else inside its module.
+            let readers = if is_pub {
+                Readers::ANYWHERE
+            } else {
+                Readers::inside(&module)
+            };
+            self.named_through(
+                path,
+                block,
+                &segs,
+                name,
+                &readers,
+                project_root,
+                0,
+                &mut seen,
+                out,
+            );
         }
     }
 
@@ -1374,6 +1509,7 @@ impl Rows {
         block: &str,
         segs: &[String],
         name: &str,
+        readers: &Readers,
         project_root: &Path,
         depth: usize,
         seen: &mut BTreeSet<(String, String)>,
@@ -1389,7 +1525,7 @@ impl Rows {
             let at = join(&target.tree_dir(), name);
             for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
                 if self.files.binary_search(&file).is_ok() {
-                    self.path_names(vec![file], false, project_root, out);
+                    self.path_names(vec![file], readers, project_root, out);
                 }
             }
             let inline = Target {
@@ -1400,27 +1536,35 @@ impl Rows {
                     format!("{}/{name}", target.block)
                 },
             };
-            self.tree_names(&inline, project_root, out);
+            self.tree_names(&inline, readers, project_root, out);
             let mut next = Vec::new();
             for row in self.of(&target.file) {
-                for (_, at, segs, local) in row.use_entries() {
+                for (is_pub, at, segs, local) in row.use_entries() {
                     if at == target.block && local.is_none_or(|local| local == name) {
                         next.push((
                             segs.iter()
                                 .map(|seg| (*seg).to_string())
                                 .collect::<Vec<_>>(),
                             local.is_none(),
+                            is_pub,
                         ));
                     }
                 }
             }
-            for (segs, glob) in next {
+            // The glob sees the module's `use`s and globs with no `pub` only
+            // from inside it.
+            let inside = target.holds(path);
+            for (segs, glob, is_pub) in next {
+                if !(is_pub || inside) {
+                    continue;
+                }
                 if glob {
                     self.named_through(
                         &target.file,
                         &target.block,
                         &segs,
                         name,
+                        readers,
                         project_root,
                         depth + 1,
                         seen,
@@ -1429,7 +1573,7 @@ impl Rows {
                     continue;
                 }
                 for bound in self.glob_targets(&target.file, &target.block, &segs, project_root) {
-                    self.path_tree(&bound, false, project_root, out);
+                    self.path_tree(&bound, readers, project_root, out);
                 }
             }
         }
@@ -1669,10 +1813,22 @@ fn seeds(
             // whole as well, and the rest of the walk is read past it.
             let mut brought = BTreeSet::new();
             let mut reached = BTreeSet::new();
+            let module = Target {
+                file: path.to_string(),
+                block: block.to_string(),
+            };
+            // What the glob brings in is read by a path written inside its
+            // module, and anywhere for a `pub` one.
+            let readers = if is_pub == "0" {
+                Readers::inside(&module)
+            } else {
+                Readers::ANYWHERE
+            };
             let readable = rows.glob_reach_names(
                 path,
                 block,
                 &segs,
+                &readers,
                 project_root,
                 0,
                 &mut BTreeSet::new(),
@@ -1682,10 +1838,6 @@ fn seeds(
             // A module that sees what the glob brings in through a glob of
             // its own (`use super::*;` below it) has the namesakes its other
             // globs bring in beside those: what a path finds in them there.
-            let module = Target {
-                file: path.to_string(),
-                block: block.to_string(),
-            };
             let viewers = rows.glob_viewers(&module, is_pub != "0", project_root);
             for name in &brought {
                 rows.shadowed_names(path, block, name, project_root, &mut reached);
@@ -1715,10 +1867,11 @@ fn seeds(
             // head finds the modules it brings in only where it reads the
             // glob's module, in the files that module holds, so what a path
             // finds through them re-resolves there alone (all of them, where
-            // the lane can't read a module the glob may name). A lookup of a
-            // path's last segment, or of a `use`'s name, from anywhere reads
-            // it too: the names it brings in, those of its modules and what
-            // a `use` binds whose walk reads them are touched everywhere.
+            // the lane can't read a module the glob may name). The names it
+            // brings in, those of its modules and what a `use` binds whose
+            // walk reads them are touched everywhere, a superset of those
+            // files, where alone a lookup of a path's last segment or of a
+            // `use`'s name reads the glob.
             if is_pub == "0" && viewers.iter().all(|(_, passes)| !passes) {
                 let mut seeing = vec![module.clone()];
                 seeing.extend(viewers.into_iter().map(|(viewer, _)| viewer));
@@ -1760,8 +1913,17 @@ fn seeds(
             // path written through it ends in what the module passes on, or
             // walks on into the modules it holds (`m::r::take` for
             // `src/a/r.rs`): what they hold too.
+            let writer = Target {
+                file: path.to_string(),
+                block: block.to_string(),
+            };
+            let readers = if is_pub == "0" {
+                Readers::inside(&writer)
+            } else {
+                Readers::ANYWHERE
+            };
             for target in rows.glob_targets(path, block, &segs, project_root) {
-                rows.path_tree(&target, true, project_root, names);
+                rows.path_tree(&target, &readers, project_root, names);
             }
         }
     }
@@ -1851,7 +2013,7 @@ fn seeds(
             join(&join(&dir, &name), "mod.rs"),
         ] {
             if rows.files.binary_search(&file).is_ok() {
-                rows.path_names(vec![file], false, project_root, names);
+                rows.path_names(vec![file], &Readers::ANYWHERE, project_root, names);
             }
         }
     }
@@ -1887,7 +2049,7 @@ fn seeds(
                     .chain(files)
                     .filter(|file| rows.files.binary_search(file).is_ok())
                     .collect();
-                rows.path_names(held, false, project_root, names);
+                rows.path_names(held, &Readers::ANYWHERE, project_root, names);
                 whole.insert(at);
             }
         }
@@ -1908,14 +2070,14 @@ fn seeds(
         let at = join(&module_block_dir(path, block), name);
         for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
             if rows.files.binary_search(&file).is_ok() {
-                rows.path_names(vec![file], false, project_root, names);
+                rows.path_names(vec![file], &Readers::ANYWHERE, project_root, names);
             }
         }
         let target = Target {
             file: path.to_string(),
             block: inline,
         };
-        rows.tree_names(&target, project_root, names);
+        rows.tree_names(&target, &Readers::ANYWHERE, project_root, names);
     }
     // Braces that stopped or started closing, or a `use` that stopped or
     // started reading: the walk stops or starts following the globs of the
@@ -2177,7 +2339,18 @@ pub(crate) fn rust_module_refresh(
                     refresh.files.insert(file.clone());
                 }
             }
-            rows.path_names(below, false, project_root, &mut names);
+            rows.path_names(below, &Readers::ANYWHERE, project_root, &mut names);
+        }
+    }
+    // A module whose `use` or glob with no `pub` a rule read for the paths
+    // written inside it alone: the files it holds re-resolve whole.
+    if let Some(rows) = rows.as_mut() {
+        for module in std::mem::take(&mut rows.whole_modules) {
+            for file in rows.held_files(&module) {
+                if unchanged(&file) {
+                    refresh.files.insert(file);
+                }
+            }
         }
     }
     // What a private glob brings in that a path finds only where it reads
