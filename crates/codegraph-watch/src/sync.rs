@@ -4823,7 +4823,8 @@ impl ChangedNames {
 
     /// Record each name whose nodes differ between `before` and `after` as a ref
     /// outside the file sees them, comparing the two sides as multisets of
-    /// [`candidate_key`]s.
+    /// [`candidate_key`]s, and each name filed under a qualified name whose
+    /// nodes' kinds differ.
     fn note_candidates(&mut self, before: &[Node], after: &[Node]) {
         // No resolution reads a Dart import node (W4-DART-02; see
         // `reextract_into_store`): an edited directive touches nothing by its
@@ -4900,6 +4901,37 @@ impl ChangedNames {
                 self.candidates.insert(owner);
             }
         }
+        // What a node is filed under can keep it from a ref in another file,
+        // which no key of it records: a function's body, or a Kotlin
+        // property's or a Scala value's initializer, scopes the classes it
+        // declares, an `object` of the same name does not. A qualified name
+        // whose nodes' kinds changed (`val built = run {` → `object built {`)
+        // touches the names filed under it, whose keys held.
+        let mut kinds: HashMap<&str, [HashSet<NodeKind>; 2]> = HashMap::new();
+        for (side, nodes) in [before, after].into_iter().enumerate() {
+            for node in nodes.iter().filter(candidate) {
+                kinds.entry(node.qualified_name.as_str()).or_default()[side].insert(node.kind);
+            }
+        }
+        let rekinded: HashSet<&str> = kinds
+            .into_iter()
+            .filter(|(_, [old, new])| old != new)
+            .map(|(qualified, _)| qualified)
+            .collect();
+        if rekinded.is_empty() {
+            return;
+        }
+        for node in before.iter().chain(after).filter(candidate) {
+            let mut qualified = node.qualified_name.as_str();
+            while let Some((up, _)) = qualified.rsplit_once("::") {
+                qualified = up;
+                if rekinded.contains(qualified) {
+                    self.any.insert(node.name.clone());
+                    self.candidates.insert(node.name.clone());
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -4948,8 +4980,9 @@ fn positioned_candidate_keys(nodes: &[Node]) -> BTreeMap<&str, Vec<String>> {
 /// its id, its position and its timestamp. Two nodes with equal keys are
 /// interchangeable candidates for such a ref wherever they sit in their own
 /// file, since name matching reads a candidate's line only when the candidate
-/// shares the ref's file. A node that cannot be serialized keys by its id, so a
-/// move still counts as a change.
+/// shares the ref's file. What it is filed under can still scope it, which
+/// [`ChangedNames::note_candidates`] reads apart. A node that cannot be
+/// serialized keys by its id, so a move still counts as a change.
 pub(crate) fn candidate_key(node: &Node) -> String {
     let mut key = node.clone();
     key.id.clear();
