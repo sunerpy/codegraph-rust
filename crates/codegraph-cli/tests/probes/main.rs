@@ -13,6 +13,7 @@ mod grammar_upgrades;
 mod jest_manual_mocks;
 mod js_workspaces;
 mod jsx_components;
+mod jvm_initializers;
 mod scan_scope;
 mod self_loops;
 mod sfc_elements;

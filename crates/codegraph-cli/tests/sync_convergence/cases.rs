@@ -982,6 +982,99 @@ pub fn java_overload_delegation_body_edit() -> Case {
         )
 }
 
+/// The utility class a field initializer calls into.
+const JAVA_INIT_UTIL: &str = "package app;\n\npublic class Util {\n    public static int compute() { return 1; }\n    public static int other() { return 2; }\n}\n";
+const JAVA_INIT_COMPUTE: &str =
+    "package app;\n\npublic class Config {\n    private final int eager = Util.compute();\n}\n";
+const JAVA_INIT_OTHER: &str =
+    "package app;\n\npublic class Config {\n    private final int eager = Util.other();\n}\n";
+
+/// Upstream #1802: a Java field initializer's call is the field's, so when
+/// the initializer calls another method the field's edge moves with it.
+pub fn java_field_initializer_call_moves() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/app/Util.java", JAVA_INIT_UTIL)
+        .file("src/app/Config.java", JAVA_INIT_COMPUTE)
+        .write("src/app/Config.java", JAVA_INIT_OTHER)
+        .edge_before(
+            "field app::Config::eager",
+            "calls",
+            "method app::Util::compute",
+        )
+        .edge_after(
+            "field app::Config::eager",
+            "calls",
+            "method app::Util::other",
+        )
+        .no_edge_after(
+            "field app::Config::eager",
+            "calls",
+            "method app::Util::compute",
+        )
+}
+
+/// The same edit, synced, then undone and synced again.
+pub fn java_field_initializer_call_moves_and_back() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/app/Util.java", JAVA_INIT_UTIL)
+        .file("src/app/Config.java", JAVA_INIT_COMPUTE)
+        .write("src/app/Config.java", JAVA_INIT_OTHER)
+        .then()
+        .write("src/app/Config.java", JAVA_INIT_COMPUTE)
+        .edge_after(
+            "field app::Config::eager",
+            "calls",
+            "method app::Util::compute",
+        )
+        .no_edge_after(
+            "field app::Config::eager",
+            "calls",
+            "method app::Util::other",
+        )
+}
+
+/// Upstream #1802: a Kotlin `by lazy { … }` delegate's call is the
+/// property's, and moves with it.
+pub fn kotlin_lazy_delegate_call_moves() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file(
+            "src/app/Fns.kt",
+            "package app\n\nfun a(): Int = 1\n\nfun b(): Int = 2\n",
+        )
+        .file(
+            "src/app/Repo.kt",
+            "package app\n\nclass Repo {\n    val cache by lazy { a() }\n}\n",
+        )
+        .write(
+            "src/app/Repo.kt",
+            "package app\n\nclass Repo {\n    val cache by lazy { b() }\n}\n",
+        )
+        .edge_before("field app::Repo::cache", "calls", "function app::a")
+        .edge_after("field app::Repo::cache", "calls", "function app::b")
+        .no_edge_after("field app::Repo::cache", "calls", "function app::a")
+}
+
+/// Upstream #1802: a Scala `val`'s initializer call is the value's, and
+/// moves with it.
+pub fn scala_val_initializer_call_moves() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Scala])
+        .file(
+            "src/Util.scala",
+            "object Util {\n  def compute(): Int = 1\n  def other(): Int = 2\n}\n",
+        )
+        .file(
+            "src/Config.scala",
+            "class Config {\n  val eager = Util.compute()\n}\n",
+        )
+        .write(
+            "src/Config.scala",
+            "class Config {\n  val eager = Util.other()\n}\n",
+        )
+        .edge_before("field Config::eager", "calls", "method Util::compute")
+        .edge_after("field Config::eager", "calls", "method Util::other")
+        .no_edge_after("field Config::eager", "calls", "method Util::compute")
+}
+
 /// Upstream #2415: in a React app, a Python call never reaches a React hook
 /// by the React resolver's rules, before or after its body changes; the
 /// app's own call still does.

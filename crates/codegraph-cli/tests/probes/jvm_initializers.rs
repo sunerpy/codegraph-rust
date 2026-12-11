@@ -1,0 +1,583 @@
+//! A JVM declaration's initializer is code the declared symbol runs: a Java
+//! field's `= …`, a Kotlin property's initializer, `by` delegate and
+//! accessors, a Scala `val`'s, `var`'s or `lazy val`'s value (upstream
+//! `extraction.test.ts`, `9181dd1e` #1802, for Java, Kotlin and Scala). Its
+//! calls are the symbol's, so `target` no longer looks callerless when only
+//! a field's lambda or anonymous class calls it. And a Java read of a
+//! constant through a qualifier is this file's only through `this` or the
+//! class declaring it (`java-value-reads.test.ts`, `c3443661` #3189).
+//!
+//! Upstream reads the extractor's unresolved references; here each upstream
+//! snippet is a file of an indexed project, and the owners of a name are the
+//! sources of the call edges to a node of that name together with the nodes
+//! whose call of it stayed unresolved.
+
+use super::support::{Graph, Project};
+
+/// `<name>` (or `<kind>:<name>` with `with_kind`) of every node of `file`
+/// that calls something named `name`, through an edge or an unresolved
+/// reference, sorted (upstream `callersOf`).
+fn owners(graph: &Graph, file: &str, name: &str, with_kind: bool) -> Vec<String> {
+    let render = |id: &str| {
+        graph.node(id).map(|node| {
+            if with_kind {
+                format!("{}:{}", node.kind, node.name)
+            } else {
+                node.name.clone()
+            }
+        })
+    };
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "calls")
+        .filter(|edge| {
+            graph
+                .node(&edge.source)
+                .is_some_and(|source| source.file_path == file)
+                && graph
+                    .node(&edge.target)
+                    .is_some_and(|target| target.name == name)
+        })
+        .filter_map(|edge| render(&edge.source))
+        .chain(
+            graph
+                .unresolved
+                .iter()
+                .filter(|reference| {
+                    reference.file_path == file
+                        && reference.reference_kind == "calls"
+                        && reference.reference_name == name
+                })
+                .filter_map(|reference| render(&reference.from_node_id)),
+        )
+        .collect();
+    out.sort();
+    out
+}
+
+/// The qualified names of the constants the method `method` of `file` reads
+/// through a `references` edge, sorted (upstream `reads`).
+fn reads(graph: &Graph, file: &str, method: &str) -> Vec<String> {
+    let from: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.file_path == file && node.kind == "method" && node.name == method)
+        .collect();
+    assert_eq!(from.len(), 1, "{file} {method}\n{}", graph.report());
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.source == from[0].id && edge.kind == "references")
+        .filter_map(|edge| graph.node(&edge.target))
+        .filter(|target| target.kind == "constant")
+        .map(|target| target.qualified_name.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+const JAVA_FIELDS: &str = "
+package p;
+class T {
+    private final Runnable fieldLambda = () -> target();
+    private final Runnable anonClass = new Runnable() {
+        public void run() { target(); }
+    };
+    private final int eager = compute();
+    void directCall() { target(); }
+    private void target() {}
+    private static int compute() { return 1; }
+}
+";
+
+/// The field initializers of upstream's torture fixture (`Torture.java`,
+/// #1802): a lambda and an anonymous class reading a constant.
+const JAVA_TORTURE: &str = "package torture;
+public class TortureService {
+  static final int RETRY_LIMITS = 3;
+  /** Field initializers - walked scoped to the field (#693). */
+  private final Runnable fieldLambda = () -> helper(RETRY_LIMITS);
+  private final Runnable fieldAnonClass = new Runnable() {
+    @Override
+    public void run() {
+      helper(RETRY_LIMITS);
+    }
+  };
+  private final Runnable fieldMethodRef = TortureService::compute;
+  static void helper(int n) {}
+  static void compute() {}
+}
+";
+
+/// A method's local anonymous class, beside a field's.
+const JAVA_LOCAL_ANON: &str = "package local;
+class N {
+    private final Runnable held = new Runnable() {
+        public void run() { work(); }
+    };
+    void start() {
+        Runnable r = new Runnable() {
+            public void run() { work(); }
+        };
+        r.run();
+    }
+    void work() {}
+}
+";
+
+fn java_project() -> super::support::Indexed {
+    Project::new()
+        .file("T.java", JAVA_FIELDS)
+        .file("torture/TortureService.java", JAVA_TORTURE)
+        .file("local/N.java", JAVA_LOCAL_ANON)
+        .index()
+}
+
+/// Upstream `walks a field initializer scoped to the field (#693 for Java)`:
+/// a lambda, an anonymous class's override and an eager call in a field
+/// initializer each call from the field or the override, not from nothing.
+#[test]
+fn a_java_field_initializer_calls_from_the_field() {
+    let project = java_project();
+    let graph = project.graph();
+    // `run` is the anonymous class's override, itself extracted under the field.
+    assert_eq!(
+        owners(graph, "T.java", "target", false),
+        ["directCall", "fieldLambda", "run"],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        owners(graph, "T.java", "compute", false),
+        ["eager"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// The anonymous class a field initializer builds is the field's: it is
+/// qualified under the field (the shape of upstream's
+/// `Walker::VISITOR::<Visitor$anon@4>::a`), and so is its override.
+#[test]
+fn a_java_field_initializer_s_anonymous_class_is_the_field_s() {
+    let project = java_project();
+    let graph = project.graph();
+    assert_eq!(
+        graph
+            .nodes_matching("class p::T::anonClass::<Runnable$anon@5> @T.java:5")
+            .len(),
+        1,
+        "{}",
+        graph.report()
+    );
+    super::support::assert_edge!(
+        graph,
+        "method p::T::anonClass::<Runnable$anon@5>::run" => calls => "method p::T::target"
+    );
+}
+
+/// Upstream's torture fixture fields: the lambda and the anonymous class's
+/// override call `helper`. A method reference that is the whole initializer
+/// is the declarator's function value, captured for the class as before
+/// (upstream's dispatcher scan reads the declarator, and skips only the
+/// walked value), so it is no reference from the field.
+#[test]
+fn the_torture_fields_call_from_the_field_and_its_override() {
+    let project = java_project();
+    let graph = project.graph();
+    let file = "torture/TortureService.java";
+    assert_eq!(
+        owners(graph, file, "helper", false),
+        ["fieldLambda", "run"],
+        "{}",
+        graph.report()
+    );
+    super::support::assert_edge!(
+        graph,
+        "class torture::TortureService" => references => "method torture::TortureService::compute"
+    );
+    super::support::assert_no_edge!(
+        graph,
+        "field torture::TortureService::fieldMethodRef" => references
+            => "method torture::TortureService::compute"
+    );
+}
+
+/// A method's own anonymous class stays the method's; the field's is the
+/// field's.
+#[test]
+fn a_method_s_local_anonymous_class_stays_the_method_s() {
+    let project = java_project();
+    let graph = project.graph();
+    let file = "local/N.java";
+    let anonymous: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.file_path == file && node.kind == "class" && node.name.contains("$anon@")
+        })
+        .map(|node| node.qualified_name.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        anonymous,
+        [
+            "local::N::held::<Runnable$anon@3>",
+            "local::N::start::<Runnable$anon@7>"
+        ],
+        "{}",
+        graph.report()
+    );
+    super::support::assert_edge!(
+        graph,
+        "method local::N::start::<Runnable$anon@7>::run" => calls => "method local::N::work"
+    );
+    super::support::assert_edge!(
+        graph,
+        "method local::N::held::<Runnable$anon@3>::run" => calls => "method local::N::work"
+    );
+}
+
+const KOTLIN_REPRO: &str = "
+package repro
+
+class Repro {
+    private val fieldLambda: () -> Unit = { target() }
+    private val samField = Runnable { target() }
+    private val plain = target()
+    private val delegated by lazy { target() }
+    private val anonObject = object : Runnable { override fun run() { target() } }
+
+    fun directCall() { target() }
+    fun lambdaInMethod() { run { target() } }
+
+    private fun target() {}
+}
+
+object Holder {
+    val topLevelLambda: () -> Unit = { hit() }
+    private fun hit() {}
+}
+";
+
+const KOTLIN_ACCESSORS: &str = "
+package p
+
+class C {
+    val sameLine: Int get() = compute()
+    val nextLine: Int
+        get() = compute()
+    var written: Int = 0
+        set(v) { store(v) }
+    private fun compute(): Int = 1
+    private fun store(v: Int) {}
+}
+";
+
+const KOTLIN_INIT: &str = "
+package q
+
+class C {
+    init { val q = initCall() }
+    val (a, b) = makePair()
+}
+
+val (t1, t2) = topMakePair()
+";
+
+/// A property's declared type is a reference from the property, and only
+/// that (W2-03d): walking its initializer adds no call of the type.
+const KOTLIN_TYPED: &str = "package typed
+
+class Handler
+
+class Owner {
+    val handler: Handler = makeHandler()
+    private fun makeHandler(): Handler = Handler()
+}
+";
+
+fn kotlin_project() -> super::support::Indexed {
+    Project::new()
+        .file("Repro.kt", KOTLIN_REPRO)
+        .file("p/C.kt", KOTLIN_ACCESSORS)
+        .file("q/C.kt", KOTLIN_INIT)
+        .file("typed/Owner.kt", KOTLIN_TYPED)
+        .index()
+}
+
+/// Upstream `a lambda / SAM / plain / delegated / object initializer calls
+/// FROM the property` and `a property in an object singleton is a caller
+/// too`.
+#[test]
+fn a_kotlin_property_initializer_calls_from_the_property() {
+    let project = kotlin_project();
+    let graph = project.graph();
+    // `run` is the anonymous object's override, extracted as its own node
+    // under `anonObject`.
+    assert_eq!(
+        owners(graph, "Repro.kt", "target", false),
+        [
+            "delegated",
+            "directCall",
+            "fieldLambda",
+            "lambdaInMethod",
+            "plain",
+            "run",
+            "samField"
+        ],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        owners(graph, "Repro.kt", "hit", false),
+        ["topLevelLambda"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream `an accessor body belongs to its property, written on either
+/// line`.
+#[test]
+fn a_kotlin_accessor_body_calls_from_its_property() {
+    let project = kotlin_project();
+    let graph = project.graph();
+    assert_eq!(
+        owners(graph, "p/C.kt", "compute", true),
+        ["field:nextLine", "field:sameLine"],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        owners(graph, "p/C.kt", "store", true),
+        ["field:written"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream `an init block and a destructuring RHS no longer vanish`: they
+/// mint no symbol, so their calls are the enclosing scope's.
+#[test]
+fn a_kotlin_init_block_and_destructuring_call_from_the_enclosing_scope() {
+    let project = kotlin_project();
+    let graph = project.graph();
+    assert_eq!(
+        owners(graph, "q/C.kt", "initCall", true),
+        ["class:C"],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        owners(graph, "q/C.kt", "makePair", true),
+        ["class:C"],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        owners(graph, "q/C.kt", "topMakePair", true),
+        ["namespace:q"],
+        "{}",
+        graph.report()
+    );
+}
+
+/// The initializer's call is the property's; its declared type stays one
+/// reference from the property, with no call of the type and nothing from
+/// the class.
+#[test]
+fn a_kotlin_property_type_stays_a_reference_from_the_property() {
+    let project = kotlin_project();
+    let graph = project.graph();
+    let file = "typed/Owner.kt";
+    assert_eq!(
+        owners(graph, file, "makeHandler", true),
+        ["field:handler"],
+        "{}",
+        graph.report()
+    );
+    let handler_refs: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.kind != "contains"
+                && graph
+                    .node(&edge.target)
+                    .is_some_and(|target| target.name == "Handler")
+                && graph
+                    .node(&edge.source)
+                    .is_some_and(|source| source.file_path == file && source.name != "makeHandler")
+        })
+        .map(|edge| graph.describe_edge(edge))
+        .collect();
+    assert_eq!(
+        handler_refs.len(),
+        1,
+        "{handler_refs:#?}\n{}",
+        graph.report()
+    );
+    super::support::assert_edge!(
+        graph,
+        "field typed::Owner::handler" => references => "class typed::Handler"
+    );
+}
+
+const SCALA_VALS: &str = "
+class C {
+  val fieldLambda: () => Unit = () => target()
+  val direct = target()
+  lazy val lazily = target()
+  private def target(): Unit = {}
+}
+
+object O {
+  val topLambda = () => hit()
+  def hit(): Unit = {}
+}
+";
+
+/// Upstream `walks a val/var initializer scoped to the declared symbol (#693
+/// for Scala)`, plus a `var`.
+#[test]
+fn a_scala_val_initializer_calls_from_the_value() {
+    let project = Project::new()
+        .file("C.scala", SCALA_VALS)
+        .file(
+            "V.scala",
+            "class V {\n  var counter = start()\n  private def start(): Int = 0\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        owners(graph, "C.scala", "target", false),
+        ["direct", "fieldLambda", "lazily"],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        owners(graph, "C.scala", "hit", false),
+        ["topLambda"],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        owners(graph, "V.scala", "start", false),
+        ["counter"],
+        "{}",
+        graph.report()
+    );
+}
+
+const OTHER: &str = "package p;\n\npublic class Other {\n    public static final Object PARSER = new Object();\n}\n";
+
+const REQ: &str = "package p;
+
+public class Req {
+    public static final Object PARSER = new Object();
+    public static final Object FIELDS = new Object();
+
+    public static class Inner {
+        public static final Object DEEP_ONE = new Object();
+    }
+
+    Object foreign() {
+        return Other.PARSER;
+    }
+
+    Object foreignChain() {
+        return Other.PARSER.toString();
+    }
+
+    Object bare() {
+        return PARSER;
+    }
+
+    Object ownClass() {
+        return Req.PARSER;
+    }
+
+    Object viaThis() {
+        return this.PARSER;
+    }
+
+    Object bothForms() {
+        return Other.PARSER == null ? FIELDS : PARSER;
+    }
+
+    Object nested() {
+        return Inner.DEEP_ONE;
+    }
+}
+";
+
+/// A local that shadows a constant reads the local (the file's other readers
+/// of the name are dropped with it, so it has a file of its own).
+const SHADOW: &str = "package p;
+
+public class Shadow {
+    static final int LIMIT_VALUE = 1;
+
+    int local() {
+        int LIMIT_VALUE = 2;
+        return LIMIT_VALUE;
+    }
+}
+";
+
+fn value_reads_project() -> super::support::Indexed {
+    Project::new()
+        .file("src/p/Other.java", OTHER)
+        .file("src/p/Req.java", REQ)
+        .file("src/p/Shadow.java", SHADOW)
+        .index()
+}
+
+/// Upstream `keeps another class's constant from reading this file's`.
+#[test]
+fn a_java_read_of_another_class_s_constant_is_not_this_file_s() {
+    let project = value_reads_project();
+    let graph = project.graph();
+    let file = "src/p/Req.java";
+    assert!(
+        reads(graph, file, "foreign").is_empty(),
+        "{}",
+        graph.report()
+    );
+    assert!(
+        reads(graph, file, "foreignChain").is_empty(),
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream `keeps a read that is bare, through the class itself, or
+/// through this`.
+#[test]
+fn a_java_read_bare_through_its_class_or_this_is_this_file_s() {
+    let project = value_reads_project();
+    let graph = project.graph();
+    let file = "src/p/Req.java";
+    assert_eq!(reads(graph, file, "bare"), ["p::Req::PARSER"]);
+    assert_eq!(reads(graph, file, "ownClass"), ["p::Req::PARSER"]);
+    assert_eq!(reads(graph, file, "viaThis"), ["p::Req::PARSER"]);
+    assert_eq!(
+        reads(graph, file, "bothForms"),
+        ["p::Req::FIELDS", "p::Req::PARSER"]
+    );
+    assert_eq!(reads(graph, file, "nested"), ["p::Req::Inner::DEEP_ONE"]);
+}
+
+/// A local of the constant's name is what the method reads.
+#[test]
+fn a_java_local_shadowing_a_constant_is_no_read_of_it() {
+    let project = value_reads_project();
+    let graph = project.graph();
+    assert!(
+        reads(graph, "src/p/Shadow.java", "local").is_empty(),
+        "{}",
+        graph.report()
+    );
+}
