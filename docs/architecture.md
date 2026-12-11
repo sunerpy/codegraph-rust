@@ -1347,7 +1347,17 @@ the module's file comes or goes or its braces flip, since a walk through a modul
 does not hold finds nothing, as through an empty one or one that can't be told; what a module
 passes on, wherever these rules read it, is its items, the names its `pub use`s bind, what its
 `pub` globs bring in, in turn, and for a `pub use` that binds a module (`pub use crate::z;`), which
-a path through it walks on into, what that module and the files below it pass on, in turn; a glob of any
+a path through it walks on into, what that module and the files below it pass on, in turn; what a
+path through a module finds there, which the rules for a `use` that binds a module, for what a glob's
+modules hold below them and bind, and for the `use`s and globs a private glob's walk reads use, is
+more, since the resolver's lookup of a path's last segment reads a module's own level from anywhere,
+private `use`s and globs too, and a step past it its private named `use`s: the module's items, the
+names all its module-level `use`s bind, what each of its globs brings in from where it is written,
+and in turn the same of the modules a `pub` glob may name and of a module a `pub use` binds and the
+files below it, and for a `use` that came or went and one a private glob's walk reads, of a module a
+private `use` binds too (for what a glob's modules hold below them and bind it is not followed, so a
+path from below a glob's module that steps through a private module `use` of a module the glob
+brings in, `super::q::zz::w`, keeps the other state's edge); a glob of any
 module brings in the modules it may see there (all of a module it is written inside, the part of
 another that reaches the glob's module: `pub`, `pub(crate)` within its crate, `pub(super)` and `pub(in
 path)` within the module they name), and when a glob comes or goes, `pub` or not, a path's head in
