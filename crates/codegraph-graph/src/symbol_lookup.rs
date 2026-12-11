@@ -919,6 +919,44 @@ mod tests {
         );
     }
 
+    /// Lua and Luau define and call a method `Class:method`
+    /// (`function Account:deposit(v)`, the method `Account::deposit`): the
+    /// colon reads as a scope on a Lua or Luau node, and the name still ends
+    /// on a scope boundary.
+    #[test]
+    fn a_lua_method_written_with_its_colon_reads_it_as_a_scope() {
+        let deposit = |qualified: &str, file: &str| {
+            in_language(NodeKind::Method, "deposit", qualified, file, Language::Lua)
+        };
+        let account = deposit("Account::deposit", "lib/account.lua");
+        let old_account = deposit("OldAccount::deposit", "lib/old_account.lua");
+        assert!(matches_symbol(&account, "Account:deposit"));
+        assert!(!matches_symbol(&old_account, "Account:deposit"));
+        assert!(matches_symbol(&old_account, "OldAccount:deposit"));
+        assert!(!matches_symbol(&account, "OldAccount:deposit"));
+        // The module's file names it as it does in a dotted name.
+        assert!(matches_symbol(&account, "account:deposit"));
+        assert!(!matches_symbol(&old_account, "account:deposit"));
+        let close = in_language(
+            NodeKind::Method,
+            "close",
+            "M::close",
+            "src/net/http.luau",
+            Language::Luau,
+        );
+        assert!(matches_symbol(&close, "M:close"));
+        assert!(!matches_symbol(&close, "N:close"));
+        // Elsewhere a lone colon stays part of the name.
+        let javascript = in_language(
+            NodeKind::Method,
+            "deposit",
+            "Account::deposit",
+            "lib/account.js",
+            Language::JavaScript,
+        );
+        assert!(!matches_symbol(&javascript, "Account:deposit"));
+    }
+
     /// A store holding upstream's Go fixture as the extractor stores it.
     fn go_package_store(dir: &std::path::Path) -> Store {
         let mut store = Store::open(&dir.join("codegraph.db")).expect("open a store");

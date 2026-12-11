@@ -9,7 +9,8 @@
 //!   module's root package, which has no directory, is the one its files'
 //!   `package` clause declares (`gin.Context.Next`);
 //! - a definition the full-text search ranks below its cut is still found by
-//!   its name (`binding.Default`).
+//!   its name (`binding.Default`);
+//! - a Lua or Luau method written `Class:method` reads its colon as a scope.
 //!
 //! The `package` clause is read only from a file inside the project that is
 //! unchanged since it was indexed; any other is judged by its path.
@@ -144,6 +145,37 @@ const KONG_FILES: &[(&str, &str)] = &[
     (
         "kong/router.lua",
         "local request = require(\"kong.pdk.request\")\nlocal http = require(\"kong.tools.http\")\n\nlocal function check(token)\n  return http.validate_http_token(token)\nend\n\nlocal function route(token)\n  if check(token) then\n    return request.get_raw_path()\n  end\nend\n\nreturn { route = route }\n",
+    ),
+];
+
+/// Lua classes whose methods are written `Class:method`: `Account:new` on
+/// line 4 and `Account:deposit` on line 8, beside an `OldAccount:deposit`
+/// whose class name ends with `Account`; `pay` calls `Account:new`.
+const LUA_ACCOUNT_FILES: &[(&str, &str)] = &[
+    (
+        "lib/account.lua",
+        "local Account = {}\nAccount.__index = Account\n\nfunction Account:new(balance)\n  return setmetatable({ balance = balance }, Account)\nend\n\nfunction Account:deposit(v)\n  self.balance = self.balance + v\nend\n\nreturn Account\n",
+    ),
+    (
+        "lib/old_account.lua",
+        "local OldAccount = {}\n\nfunction OldAccount:deposit(v)\n  self.total = (self.total or 0) + v\nend\n\nreturn OldAccount\n",
+    ),
+    (
+        "lib/bank.lua",
+        "local Account = require(\"lib.account\")\n\nlocal function pay()\n  local a = Account:new(0)\n  a:deposit(1)\nend\n\nreturn { pay = pay }\n",
+    ),
+];
+
+/// A Luau module table `M` in `src/net/http.luau`: `M.fetch` on line 3 and
+/// `M:close` on line 7.
+const LUAU_HTTP_FILES: &[(&str, &str)] = &[
+    (
+        "src/net/http.luau",
+        "local M = {}\n\nfunction M.fetch(url: string): string\n  return url\nend\n\nfunction M:close()\nend\n\nreturn M\n",
+    ),
+    (
+        "src/app.luau",
+        "local http = require(\"./net/http\")\n\nlocal function main()\n  return http.fetch(\"x\")\nend\n\nreturn main\n",
     ),
 ];
 
@@ -445,6 +477,72 @@ fn a_lua_module_function_is_named_by_its_module_path_on_every_surface() {
         "{answer}"
     );
     assert_eq!(caller_names(&answer), ["check"], "{answer}");
+}
+
+/// Lua and Luau write a method `Class:method`, and the MCP tools and the CLI
+/// take that spelling: the colon reads as a scope, and the name still ends on
+/// a scope boundary, so `Account:deposit` is not `OldAccount:deposit`.
+#[test]
+fn a_lua_method_written_with_its_colon_resolves_on_the_mcp_tools_and_the_cli() {
+    let fixture = Fixture::new(LUA_ACCOUNT_FILES);
+    for (symbol, location, other) in [
+        (
+            "Account:deposit",
+            "lib/account.lua:8",
+            "lib/old_account.lua",
+        ),
+        (
+            "OldAccount:deposit",
+            "lib/old_account.lua:3",
+            "lib/account.lua",
+        ),
+        // The module's file names it, as in `account.deposit`.
+        (
+            "account:deposit",
+            "lib/account.lua:8",
+            "lib/old_account.lua",
+        ),
+        ("Account:new", "lib/account.lua:4", "lib/old_account.lua"),
+    ] {
+        let text = fixture.mcp("codegraph_node", json!({ "symbol": symbol }));
+        assert!(text.contains(location), "{symbol}: {text}");
+        assert!(!text.contains(other), "{symbol}: {text}");
+        for tool in ["codegraph_callers", "codegraph_callees", "codegraph_impact"] {
+            let text = fixture.mcp(tool, json!({ "symbol": symbol }));
+            assert!(!text.contains("not found"), "{tool} {symbol}: {text}");
+            assert!(!text.contains(other), "{tool} {symbol}: {text}");
+        }
+    }
+    let text = fixture.mcp("codegraph_callers", json!({ "symbol": "Account:new" }));
+    assert!(text.contains("pay (function)"), "{text}");
+
+    for verb in ["callers", "callees", "impact"] {
+        let answer = fixture.json(verb, "Account:deposit");
+        assert_eq!(
+            targets(&answer),
+            ["Account::deposit@lib/account.lua:8"],
+            "{verb}: {answer}"
+        );
+    }
+    let answer = fixture.json("callers", "Account:new");
+    assert_eq!(
+        targets(&answer),
+        ["Account::new@lib/account.lua:4"],
+        "{answer}"
+    );
+    assert_eq!(caller_names(&answer), ["pay"], "{answer}");
+
+    let fixture = Fixture::new(LUAU_HTTP_FILES);
+    let text = fixture.mcp("codegraph_node", json!({ "symbol": "M:close" }));
+    assert!(text.contains("src/net/http.luau:7"), "{text}");
+    for tool in ["codegraph_callers", "codegraph_callees", "codegraph_impact"] {
+        let text = fixture.mcp(tool, json!({ "symbol": "M:close" }));
+        assert!(!text.contains("not found"), "{tool}: {text}");
+    }
+    assert_eq!(
+        targets(&fixture.json("impact", "M:close")),
+        ["M::close@src/net/http.luau:7"]
+    );
 }
 
 /// A Go file that changed on disk after it was indexed, or that can no longer
