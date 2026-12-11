@@ -200,7 +200,10 @@ constant or variable of the same file that the symbol reads (upstream #895,
 `{"valueRef": true}` and no location. Only a constant or variable declared at
 file, class, module, struct or enum scope with a distinctive name (three or more
 characters, one of them an uppercase letter or `_`) is a target, and none whose
-name the file binds again in an inner scope. Generated files have none. The
+name the file binds again in an inner scope. In Java, a constant's name read
+through a qualifier (`Other.PARSER`) counts only when the qualifier is `this`
+or the name of the type that declares the constant (upstream #3189); a bare
+read counts as in every language. Generated files have none. The
 languages are TypeScript, JavaScript, TSX, ArkTS, Go, Python, PHP, Scala, Rust,
 Ruby, C, Pascal (whose targets are its `const`s only), Java, C#, Kotlin, Swift
 and Dart, and the scripts of Vue, Svelte and Astro components through the

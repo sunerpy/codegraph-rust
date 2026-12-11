@@ -1436,6 +1436,9 @@ to match.
   none. A Swift property's type annotation is a reference too (W2-03c), which in
   `extension Socket.Option { static let none: Option = … }` reaches
   `Socket::Option`, an edge colby's graph lacks.
+- **Kotlin property initializers (#1802).** A comment between a property's
+  `=` and its initializer is skipped, so the initializer is walked; colby
+  takes the comment for the initializer and walks nothing (`walker.rs`).
 - **C/C++ alias signatures (W4-CPP-04, owner 2026-10-12, OD-8).** A
   `type_alias` node's `signature` is its declaration as written; colby records
   no aliased type (`walker.rs`).
@@ -1624,7 +1627,9 @@ levels and three re-export hops.
   `v1.6.4` colby keeps an anonymous class's written supertype path
   (`25144678`) and walks an anonymous class's resolved supertypes from its body
   (`25776014`), so this description of colby is probably out of date; the
-  v1.6.4 audit (rows 112 and 81) did not confirm it on upstream.
+  v1.6.4 audit (rows 112 and 81) did not confirm it on upstream. An anonymous
+  class a field initializer builds is the field's (`T::anonClass::<Runnable$anon@5>`),
+  as colby's has been since #1802 (`walker.rs`).
 - **Solidity `is` clauses.** A `//` comment drops only the rest of its line;
   colby joins the lines first, so a comment in a head drops the bases below it
   (`solidity_scope.rs`).
