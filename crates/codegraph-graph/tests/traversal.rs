@@ -1593,3 +1593,174 @@ fn call_sites_list_neighbours_as_get_callers_and_get_callees_first_report_them()
         }
     }
 }
+
+// ---- impact safety budget (#3125, #3248) -------------------------------------
+
+fn budget(max_nodes: usize, max_edges: usize) -> codegraph_graph::graph::ImpactBudget {
+    codegraph_graph::graph::ImpactBudget {
+        max_nodes,
+        max_edges,
+    }
+}
+
+fn sorted_ids(subgraph: &codegraph_graph::graph::Subgraph) -> Vec<String> {
+    let mut ids: Vec<String> = subgraph.nodes.keys().cloned().collect();
+    ids.sort();
+    ids
+}
+
+/// Upstream's "stops at node/edge budgets and marks truncation".
+#[test]
+fn impact_stops_at_its_node_and_edge_budgets_and_says_so() {
+    let dependents = ["b", "c", "d", "e", "f"];
+    let calls: Vec<(&str, &str)> = dependents.iter().map(|d| (*d, "a")).collect();
+    let mut ids = vec!["a"];
+    ids.extend(dependents);
+    let store = depth_store("impact-budget", &ids, &calls);
+    let traverser = GraphTraverser::new(&store);
+    let sub = traverser
+        .get_impact_radius_within("function:a", 2, budget(3, 2))
+        .expect("impact");
+    assert_eq!(sub.nodes.len(), 3);
+    assert_eq!(sub.edges.len(), 2);
+    assert!(sub.truncated);
+    assert!(sub.edges.iter().all(|edge| {
+        sub.nodes.contains_key(&edge.source) && sub.nodes.contains_key(&edge.target)
+    }));
+    let whole = traverser
+        .get_impact_radius("function:a", 2)
+        .expect("impact");
+    assert_eq!(whole.nodes.len(), 6);
+    assert!(!whole.truncated);
+}
+
+/// Upstream #3248's cases: K is a class that contains A, B calls A, C calls B.
+/// The `contains` edge is dropped before the budget applies, so it neither
+/// takes A's one edge slot nor marks the answer truncated; a second
+/// dependent of A is over that budget, and says so.
+#[test]
+fn impact_budgets_after_dropping_contains_edges() {
+    let mut store = Store::open(&temp_db_path("impact-budget-contains")).expect("open store");
+    let at = |id: &str, kind: NodeKind, name: &str, line: i64| {
+        node(
+            id,
+            kind,
+            name,
+            name,
+            "src/k.ts",
+            Language::TypeScript,
+            line,
+            line,
+        )
+    };
+    store
+        .upsert_nodes(&[
+            at("function:A", NodeKind::Method, "A", 2),
+            at("function:B", NodeKind::Function, "B", 5),
+            at("function:C", NodeKind::Function, "C", 8),
+            at("class:K", NodeKind::Class, "K", 1),
+        ])
+        .expect("insert nodes");
+    store
+        .insert_edges(&[
+            edge("class:K", "function:A", EdgeKind::Contains, Some(1), None),
+            edge(
+                "function:B",
+                "function:A",
+                EdgeKind::Calls,
+                Some(6),
+                Some(2),
+            ),
+            edge(
+                "function:C",
+                "function:B",
+                EdgeKind::Calls,
+                Some(9),
+                Some(2),
+            ),
+        ])
+        .expect("insert edges");
+    let traverser = GraphTraverser::new(&store);
+
+    let whole = traverser
+        .get_impact_radius("function:A", 3)
+        .expect("impact");
+    assert_eq!(
+        sorted_ids(&whole),
+        ["function:A", "function:B", "function:C"]
+    );
+    assert!(whole.edges.iter().all(|e| e.kind != EdgeKind::Contains));
+    assert!(!whole.truncated);
+
+    let tight = traverser
+        .get_impact_radius_within("function:A", 1, budget(10_000, 1))
+        .expect("impact");
+    let edges: Vec<String> = tight
+        .edges
+        .iter()
+        .map(|e| format!("{}>{}", e.source, e.target))
+        .collect();
+    assert_eq!(edges, ["function:B>function:A"]);
+    assert!(!tight.truncated, "a dropped contains edge cut the answer");
+
+    store
+        .insert_edges(&[edge(
+            "function:C",
+            "function:A",
+            EdgeKind::Calls,
+            Some(10),
+            Some(2),
+        )])
+        .expect("insert edge");
+    let over = GraphTraverser::new(&store)
+        .get_impact_radius_within("function:A", 1, budget(10_000, 1))
+        .expect("impact");
+    assert_eq!(over.edges.len(), 1);
+    assert!(over.truncated);
+}
+
+/// Re-expanding a symbol from a nearer depth records nothing, so it spends
+/// nothing: `t ← a ← b ← c` with `b → t` reaches `b` at depth 2 first, then
+/// again at depth 1, and the whole answer (4 symbols, 4 edges) fits a budget
+/// of exactly that.
+#[test]
+fn re_expanding_from_a_nearer_depth_spends_no_budget() {
+    let store = depth_store(
+        "impact-budget-reexpand",
+        &["t", "a", "b", "c"],
+        &[("a", "t"), ("b", "a"), ("b", "t"), ("c", "b")],
+    );
+    let traverser = GraphTraverser::new(&store);
+    let whole = traverser
+        .get_impact_radius("function:t", 3)
+        .expect("impact");
+    assert_eq!(whole.nodes.len(), 4);
+    assert_eq!(whole.edges.len(), 4);
+    let exact = traverser
+        .get_impact_radius_within("function:t", 3, budget(4, 4))
+        .expect("impact");
+    assert_eq!(sorted_ids(&exact), sorted_ids(&whole));
+    assert_eq!(exact.edges.len(), 4);
+    assert!(!exact.truncated);
+}
+
+/// The cut depends on the graph, not on the order the store returns its
+/// edges in: the same dependents inserted in two orders keep the same ones.
+#[test]
+fn a_cut_impact_keeps_the_same_dependents_whatever_the_insertion_order() {
+    let ids = ["hub", "d1", "d2", "d3", "d4", "d5", "d6"];
+    let forward: Vec<(&str, &str)> = ids[1..].iter().map(|d| (*d, "hub")).collect();
+    let backward: Vec<(&str, &str)> = forward.iter().rev().copied().collect();
+    let cut = |name: &str, calls: &[(&str, &str)]| {
+        let store = depth_store(name, &ids, calls);
+        let sub = GraphTraverser::new(&store)
+            .get_impact_radius_within("function:hub", 2, budget(4, 50))
+            .expect("impact");
+        assert!(sub.truncated);
+        (sub.node_order.clone(), sorted_ids(&sub))
+    };
+    let (forward_order, forward_ids) = cut("impact-budget-forward", &forward);
+    let (backward_order, backward_ids) = cut("impact-budget-backward", &backward);
+    assert_eq!(forward_ids, backward_ids);
+    assert_eq!(forward_order, backward_order);
+}

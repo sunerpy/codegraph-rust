@@ -29,8 +29,8 @@ use codegraph_core::types::{Edge, ExtractionResult, FileRecord, Language, Node, 
 use codegraph_daemon::{InProcessWriter, READ_ONLY_SESSION_NOTICE, UNPROVEN_RENDEZVOUS_NOTICE};
 use codegraph_extract::{ExtractOptions, detect_language_of};
 use codegraph_graph::graph::{
-    CALL_SITES_SHOWN, CallSiteDirection, GodotReach, GraphTraverser, call_site_lines, edge_site,
-    format_call_site_lines, group_definitions,
+    CALL_SITES_SHOWN, CallSiteDirection, GodotReach, GraphTraverser, ImpactBudget, call_site_lines,
+    edge_site, format_call_site_lines, group_definitions,
 };
 use codegraph_graph::query::{SearchOptions, search_nodes};
 use codegraph_graph::{segment_match, segments};
@@ -7145,6 +7145,14 @@ fn cmd_impact(
         impact_report_files(&definitions, &affected),
     )?;
     changed.warn();
+    let truncated = definitions.iter().any(|definition| definition.truncated);
+    if truncated {
+        eprintln!(
+            "warning: Result truncated at the safety limit ({} symbols or {} edges per definition). Narrow it with --file or a smaller --depth.",
+            ImpactBudget::DEFAULT.max_nodes,
+            ImpactBudget::DEFAULT.max_edges
+        );
+    }
     let godot = godot_honesty_for_symbol(&store, &project, &symbol)?;
     if json_output {
         let targets = definitions
@@ -7169,6 +7177,11 @@ fn cmd_impact(
                     "resourceEdgeCount".to_string(),
                     json!(definition.resource_referrers.len()),
                 );
+                // Present only when the safety budget cut this definition's
+                // walk, so an uncut answer reads as before (#3125).
+                if definition.truncated {
+                    object.insert("truncated".to_string(), json!(true));
+                }
                 object.insert(
                     "affected".to_string(),
                     serde_json::Value::Array(
@@ -7204,7 +7217,7 @@ fn cmd_impact(
                     .marked(serde_json::to_value(node).expect("affected node summary serializes"))
             })
             .collect::<Vec<_>>();
-        print_json_pretty(&json!({
+        let mut answer = json!({
             "symbol": symbol,
             "depth": depth,
             "targets": targets,
@@ -7219,7 +7232,11 @@ fn cmd_impact(
             "resourceEdgeCount": resource_referrers.len(),
             "affected": affected_json,
             "godotDynamic": godot.as_json(),
-        }))?;
+        });
+        if truncated {
+            answer["truncated"] = json!(true);
+        }
+        print_json_pretty(&answer)?;
     } else {
         if let Some(note) = &note {
             println!("Note: {note}");
@@ -9547,6 +9564,8 @@ struct ImpactDefinitionReport {
     affected_ids: Vec<Option<String>>,
     edges: Vec<Edge>,
     resource_referrers: Vec<String>,
+    /// A root's walk stopped at the safety budget (#3125).
+    truncated: bool,
 }
 
 fn impact_definition_report(
@@ -9560,8 +9579,10 @@ fn impact_definition_report(
     let mut edges = Vec::new();
     let mut edge_seen = HashSet::new();
     let mut godot_files = Vec::new();
+    let mut truncated = false;
     for root in &roots {
         let impact = traverser.get_impact_radius(&root.id, depth)?;
+        truncated |= impact.truncated;
         for id in impact.node_order {
             if node_seen.insert(id.clone())
                 && let Some(node) = impact.nodes.get(&id)
@@ -9609,6 +9630,7 @@ fn impact_definition_report(
         affected_ids,
         edges,
         resource_referrers,
+        truncated,
     })
 }
 

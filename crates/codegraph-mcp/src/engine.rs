@@ -849,29 +849,34 @@ impl CodeGraphEngine {
             String::new()
         };
         let traverser = GraphTraverser::new(&self.store);
-        let impact_of = |roots: &[Node]| -> anyhow::Result<(Vec<String>, HashMap<String, Node>)> {
-            let mut order = Vec::new();
-            let mut nodes = HashMap::new();
-            for root in roots {
-                let sub = traverser.get_impact_radius(&root.id, depth)?;
-                for id in &sub.node_order {
-                    if let Some(node) = sub.nodes.get(id) {
-                        if !nodes.contains_key(id) {
-                            order.push(id.clone());
+        // Each definition's walk stops at the safety budget; the answer says
+        // when one did (#3125).
+        let impact_of =
+            |roots: &[Node]| -> anyhow::Result<(Vec<String>, HashMap<String, Node>, bool)> {
+                let mut order = Vec::new();
+                let mut nodes = HashMap::new();
+                let mut truncated = false;
+                for root in roots {
+                    let sub = traverser.get_impact_radius(&root.id, depth)?;
+                    truncated |= sub.truncated;
+                    for id in &sub.node_order {
+                        if let Some(node) = sub.nodes.get(id) {
+                            if !nodes.contains_key(id) {
+                                order.push(id.clone());
+                            }
+                            nodes.insert(id.clone(), node.clone());
                         }
-                        nodes.insert(id.clone(), node.clone());
                     }
                 }
-            }
-            self.mark_answer_files(nodes.values());
-            Ok((order, nodes))
-        };
+                self.mark_answer_files(nodes.values());
+                Ok((order, nodes, truncated))
+            };
         let selected = grouped.groups.iter().flatten().cloned().collect::<Vec<_>>();
         self.mark_answer_files(&selected);
         let godot = self.godot_honesty(&selected)?;
 
         if grouped.groups.len() == 1 {
-            let (order, nodes) = impact_of(&grouped.groups[0])?;
+            let (order, nodes, truncated) = impact_of(&grouped.groups[0])?;
             let ordered = order
                 .iter()
                 .filter_map(|id| nodes.get(id))
@@ -890,7 +895,7 @@ impl CodeGraphEngine {
             };
             let formatted = format!(
                 "{}{}{}{}",
-                format_impact(&symbol, &ordered),
+                format_impact(&symbol, &ordered, truncated),
                 note,
                 filter_note,
                 godot.annotation(no_static_dependents)
@@ -910,7 +915,7 @@ impl CodeGraphEngine {
             } else {
                 format!(":{}", head.start_line)
             };
-            let (order, nodes) = impact_of(group)?;
+            let (order, nodes, truncated) = impact_of(group)?;
             let ordered = order
                 .iter()
                 .filter_map(|id| nodes.get(id))
@@ -928,6 +933,7 @@ impl CodeGraphEngine {
                     escape_name(&head.file_path)
                 ),
                 &ordered,
+                truncated,
             ));
         }
         let formatted = format!(
@@ -6616,12 +6622,28 @@ fn describe_omitted_definitions<'a>(nodes: impl IntoIterator<Item = &'a Node>) -
     parts.join(", ")
 }
 
-/// `formatImpact` (`tools.ts:3352-3378`): group by file (insertion order).
-fn format_impact(symbol: &str, nodes: &[&Node]) -> String {
+/// `formatImpact` (`tools.ts:9238-9265` at v1.6.4): group by file (insertion
+/// order). A walk the safety budget stopped says so, and how to narrow it.
+fn format_impact(symbol: &str, nodes: &[&Node], truncated: bool) -> String {
     let mut lines = vec![
-        format!("## Impact: \"{symbol}\" affects {} symbols", nodes.len()),
+        format!(
+            "## Impact: \"{symbol}\" affects {} symbols{}",
+            nodes.len(),
+            if truncated {
+                " (truncated at safety limit)"
+            } else {
+                ""
+            }
+        ),
         String::new(),
     ];
+    if truncated {
+        lines.push(
+            "> Result truncated to protect the MCP process on a high-fanout graph. Narrow with `file` or reduce `depth`."
+                .to_string(),
+        );
+        lines.push(String::new());
+    }
     let mut order: Vec<String> = Vec::new();
     let mut by_file: HashMap<String, Vec<&Node>> = HashMap::new();
     for n in nodes {
@@ -13991,10 +14013,26 @@ mod tests {
         let n1 = node_lang("a", "a", "x.rs", 1, 2, NodeKind::Function, Language::Rust);
         let n2 = node_lang("b", "b", "y.rs", 3, 4, NodeKind::Function, Language::Rust);
         let refs = vec![&n1, &n2];
-        let out = format_impact("sym", &refs);
+        let out = format_impact("sym", &refs, false);
         assert!(out.contains("affects 2 symbols"));
         assert!(out.contains("**x.rs:**"));
         assert!(out.contains("**y.rs:**"));
+        assert!(!out.contains("truncated"), "{out}");
+    }
+
+    /// Upstream's "surfaces impact truncation explicitly in MCP output".
+    #[test]
+    fn format_impact_says_when_the_walk_stopped_at_its_safety_limit() {
+        let n1 = node_lang("a", "a", "x.rs", 1, 2, NodeKind::Function, Language::Rust);
+        let out = format_impact("a", &[&n1], true);
+        assert!(
+            out.starts_with("## Impact: \"a\" affects 1 symbols (truncated at safety limit)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Narrow with `file` or reduce `depth`."),
+            "{out}"
+        );
     }
 
     #[test]
