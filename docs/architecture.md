@@ -1359,14 +1359,16 @@ turn), or of a module that binds one of those modules by a `use` through the glo
 super::q;`, in turn through a module that passes it on), which two of one name leave to name
 matching and a `use` takes ahead of a glob, are touched; for a private glob that no module
 passes on by `pub` (none of those modules globs it by `pub`), a path's head or step finds the
-modules it brings in only where it reads the glob's module, so what a path finds through them
-re-resolves at its sites in the files that module holds alone (the edges to those names, the
-unresolved references by their tails, the names a rename or a `let` written there takes from them),
-and those files re-resolve whole where the lane can't read a module the glob may name, while the
-names the glob brings in, those of its modules, and what a `use` written in the module or below it
-binds whose walk reads them (its head one of them in a module that sees them, or a step to one
-past a part that may name such a module) are touched everywhere, as a lookup of a path's last
-segment or of a `use`'s name from anywhere reads the module's private globs; for any other glob
+modules it brings in only where it reads the glob's module, so what a path's head or step finds
+through them re-resolves at its sites in the files that module holds alone (the edges to those
+names, the unresolved references by their tails, the names a rename or a `let` written there takes
+from them), and those files re-resolve whole where the lane can't read a module the glob may name,
+while the names the glob brings in, those of its modules, and what a `use` or another glob written
+in the module or below it gives whose walk reads them (its head one of them in a module that sees
+them, or a step to one past a part that may name such a module; for a glob such as `pub use q::*;`
+or a child's `use super::q::*;`, what each module it may name passes on and holds) are touched
+everywhere, as a lookup of a path's last segment or of a `use`'s name reads a module's globs,
+private ones too, from anywhere; for any other glob
 where the lane can't read a
 module the glob may name (a glob path from
 `std` or an outside crate, through a `#[path]` module, through a step that names no module of the

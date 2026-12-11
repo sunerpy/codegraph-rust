@@ -50,18 +50,20 @@
 //!   For a private glob that no module passes on by `pub` (none of those
 //!   modules globs it by `pub`), a path's head or step finds the modules it
 //!   brings in only where it reads the glob's module, in the files that
-//!   module holds: what a path finds through them re-resolves at its sites
-//!   in those files alone (the edges to those names, the unresolved
-//!   references by their tails, the names a rename or a `let` written there
-//!   takes from them), and those files re-resolve whole where the lane
-//!   can't read a module the glob may name. A lookup of a path's last
-//!   segment, or of a `use`'s name, from anywhere reads the module's private
-//!   globs too: the names the glob brings in, those of its modules, and what
-//!   a `use` written in the module or below it binds whose walk reads them
-//!   (its head one of them in a module that sees them, or a step to one
-//!   past a part that may name such a module: its name, its last segment
-//!   and, for one that binds a module, what that module passes on and
-//!   holds) are touched everywhere.
+//!   module holds: what a path's head or step finds through them
+//!   re-resolves at its sites in those files alone (the edges to those
+//!   names, the unresolved references by their tails, the names a rename or
+//!   a `let` written there takes from them), and those files re-resolve
+//!   whole where the lane can't read a module the glob may name. A lookup of
+//!   a path's last segment, or of a `use`'s name, reads a module's globs,
+//!   private ones too, from anywhere, so these are touched everywhere: the
+//!   names the glob brings in, those of its modules, and what a `use` or
+//!   another glob written in the module or below it gives whose walk reads
+//!   them (its head one of them in a module that sees them, or a step to
+//!   one past a part that may name such a module): a `use`'s name, its last
+//!   segment and, for one that binds a module, what that module passes on
+//!   and holds; for a glob (`pub use q::*;`, a child's `use super::q::*;`),
+//!   what each module it may name passes on and holds.
 //!   For any other glob, where the lane can't read a module the glob may
 //!   name, a path through it may fall back to
 //!   name matching for any name, so the files below the glob's module
@@ -913,16 +915,18 @@ impl Rows {
         files
     }
 
-    /// The names a `use` binds whose walk reads what a glob written in
-    /// `module` brings in (`brought`, the names of its modules): a `use`
-    /// written in `module` or in a module inside it whose path's head is
+    /// The names a `use` or a glob binds whose walk reads what a glob
+    /// written in `module` brings in (`brought`, the names of its modules):
+    /// one written in `module` or in a module inside it whose path's head is
     /// one of them in one of the modules that see them (`seeing`:
     /// `module`, and those that glob it from inside,
     /// [`Self::glob_viewers`]), or whose path steps to one of them past a
     /// part that may name one of those ([`Self::may_name`]). A lookup of the
-    /// `use`'s name from anywhere walks its path where it is written: its
-    /// name, its path's last segment and, for one that binds a module,
-    /// what that module passes on and holds below it.
+    /// `use`'s name, or of a path's last segment through the glob, from
+    /// anywhere walks its path where it is written: the `use`'s name, its
+    /// path's last segment and, for one that binds a module, what that
+    /// module passes on and holds below it; for a glob, what each module it
+    /// may name passes on and holds below it.
     fn uses_through(
         &mut self,
         module: &Target,
@@ -935,9 +939,6 @@ impl Rows {
         for file in self.held_files(module) {
             for row in self.of(&file) {
                 for (_, block, segs, local) in row.use_entries() {
-                    let Some(local) = local else {
-                        continue;
-                    };
                     let writer = Target {
                         file: file.clone(),
                         block: block.to_string(),
@@ -948,7 +949,7 @@ impl Rows {
                             segs.iter()
                                 .map(|seg| (*seg).to_string())
                                 .collect::<Vec<_>>(),
-                            local.to_string(),
+                            local.map(str::to_string),
                         ));
                     }
                 }
@@ -976,15 +977,23 @@ impl Rows {
             if !reads {
                 continue;
             }
-            out.insert(local.clone());
-            if let Some(last) = segs.last() {
-                out.insert(last.clone());
-            }
-            if local
-                .chars()
-                .next()
-                .is_some_and(|first| !first.is_ascii_uppercase())
-            {
+            // A glob (`pub use q::*;`, `use super::q::*;`) gives what the
+            // modules it may name pass on and hold to a lookup of a path's
+            // last segment from anywhere.
+            let binds_module = match &local {
+                None => true,
+                Some(local) => {
+                    out.insert(local.clone());
+                    if let Some(last) = segs.last() {
+                        out.insert(last.clone());
+                    }
+                    local
+                        .chars()
+                        .next()
+                        .is_some_and(|first| !first.is_ascii_uppercase())
+                }
+            };
+            if binds_module {
                 for bound in self.glob_targets(&writer.file, &writer.block, &segs, project_root) {
                     self.passed_on(&bound.file, project_root, 0, &mut BTreeSet::new(), out);
                     self.tree_names(&bound, project_root, out);
