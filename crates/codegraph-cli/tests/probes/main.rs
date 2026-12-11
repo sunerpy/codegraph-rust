@@ -48082,6 +48082,221 @@ mod explore_spine {
         let rest = explore(project.root(), "my dir/report gen.py:156-210");
         assert!(!rest.contains("section 191 of the report'"), "{rest}");
     }
+
+    /// [`report_source`] with the function named `name` and each statement
+    /// naming `tag`.
+    fn report_source_named(name: &str, tag: &str) -> String {
+        report_source()
+            .replace("build_report", name)
+            .replace("of the report'", &format!("of the {tag}'"))
+    }
+
+    /// Line `n` of [`report_source_named`] for `tag`, a statement line.
+    fn report_statement_at(n: usize, tag: &str) -> String {
+        rendered_at(
+            n,
+            &format!(
+                "    story.append(Paragraph(f'section {} of the {tag}', styles['BodyText']))",
+                n - 9
+            ),
+        )
+    }
+
+    /// explore reads a path by its lower-case spelling, and of two paths
+    /// spelled the same but for case the later one answers it, so the
+    /// earlier one's line range returns the other file. Its cut window names
+    /// no query, only the gap; the later one's note returns its own lines.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oversize_queried_a_path_differing_only_in_case_names_no_query_that_returns_the_other_file() {
+        let project = Project::new()
+            .file(
+                "src/Report.py",
+                &report_source_named("build_report_upper", "upper report"),
+            )
+            .file(
+                "src/report.py",
+                &report_source_named("build_report_lower", "lower report"),
+            )
+            .index();
+        let upper = explore(project.root(), "build_report_upper");
+        let tail = &upper[upper.len().saturating_sub(1500)..];
+        assert!(upper.contains("section 0 of the upper report'"), "{upper}");
+        assert_eq!(cut_note(&upper, "build_report_upper"), None, "{tail}");
+        assert!(
+            !upper.contains("codegraph_explore `src/Report.py"),
+            "{tail}"
+        );
+        assert!(upper.contains("\n... (gap) ..."), "{tail}");
+        // Why: a line range of `src/Report.py` returns `src/report.py`'s.
+        let other = explore(project.root(), "src/Report.py:150-210");
+        assert!(
+            other.contains(&report_statement_at(150, "lower report")),
+            "{other}"
+        );
+        assert!(!other.contains("of the upper report'"), "{other}");
+
+        let lower = explore(project.root(), "build_report_lower");
+        let tail = &lower[lower.len().saturating_sub(1500)..];
+        let (from, to, follow_up) = cut_note(&lower, "build_report_lower")
+            .unwrap_or_else(|| panic!("no cut note in:\n{tail}"));
+        assert_eq!(follow_up, format!("src/report.py:{from}-{to}"), "{tail}");
+        let rest = explore(project.root(), &follow_up);
+        assert!(
+            rest.contains(&report_statement_at(from, "lower report")),
+            "{rest}"
+        );
+    }
+
+    /// A 300-statement function in `language`'s syntax, `build_report` at
+    /// line 1 or 3; each statement line is long, so the body overruns a
+    /// one-file project's share.
+    fn long_report_source(language: &str) -> String {
+        let statement =
+            "section {i} of the report, with enough words to make this line long enough";
+        let (head, line, close): (&[&str], fn(&str) -> String, &str) = match language {
+            "c" => (
+                &["#include <stdio.h>", "", "void build_report(FILE *out) {"],
+                |text| format!("    fprintf(out, \"{text}\");"),
+                "}",
+            ),
+            _ => (
+                &["build_report <- function(out) {"],
+                |text| format!("  cat(out, \"{text}\")"),
+                "}",
+            ),
+        };
+        let mut lines: Vec<String> = head.iter().map(|l| (*l).to_string()).collect();
+        lines.extend((0..300).map(|i| line(&statement.replace("{i}", &i.to_string()))));
+        lines.extend([close.to_string(), String::new()]);
+        lines.join("\n")
+    }
+
+    /// explore reads no word under four characters as a path, so a query
+    /// never names a three-character file at the project root: the window
+    /// cut into its body names no query, only the gap.
+    #[test]
+    fn oversize_queried_a_root_path_too_short_to_name_gets_only_the_gap_marker() {
+        for (file, language) in [("a.c", "c"), ("a.r", "r")] {
+            let project = Project::new()
+                .file(file, &long_report_source(language))
+                .index();
+            let text = explore(project.root(), "build_report");
+            let tail = &text[text.len().saturating_sub(1500)..];
+            assert!(text.contains("section 0 of the report,"), "{file}: {text}");
+            assert_eq!(cut_note(&text, "build_report"), None, "{file}: {tail}");
+            assert!(text.contains("\n... (gap) ..."), "{file}: {tail}");
+            // Why: such a line range finds nothing.
+            let rest = explore(project.root(), &format!("{file}:150-200"));
+            assert!(rest.starts_with("No relevant code found"), "{file}: {rest}");
+        }
+    }
+
+    /// [`report_source`]'s shape, shorter at the head: `name` at line 4.
+    fn quoted_report_source(name: &str, tag: &str) -> String {
+        let mut lines = vec![
+            "\"\"\"Generate the report.\"\"\"".to_string(),
+            String::new(),
+            String::new(),
+            format!("def {name}(output_path: str = 'reports/report.pdf'):"),
+            "    \"\"\"Build it.\"\"\"".to_string(),
+            "    story = []".to_string(),
+        ];
+        lines.extend((0..STATEMENTS).map(|i| {
+            format!("    story.append(Paragraph(f'section {i} of the {tag}', styles['BodyText']))")
+        }));
+        lines.extend(["    return output_path", ""].map(String::from));
+        lines.join("\n")
+    }
+
+    /// Line `n` of [`quoted_report_source`] for `quoted report`, a statement
+    /// line.
+    fn quoted_statement_at(n: usize) -> String {
+        rendered_at(
+            n,
+            &format!(
+                "    story.append(Paragraph(f'section {} of the quoted report', styles['BodyText']))",
+                n - 7
+            ),
+        )
+    }
+
+    /// explore strips a quote that opens a query word before it reads the
+    /// path, so `'quoted/report.py` reads as `report.py` and pins every file
+    /// of that name. With another `report.py` beside it, a line range of it
+    /// anchors no lines and its cut window names no query; on its own, the
+    /// note returns the lines.
+    #[test]
+    fn oversize_queried_a_path_whose_opening_quote_a_query_strips_names_a_query_only_when_it_reads_back()
+     {
+        let shared = Project::new()
+            .file(
+                "'quoted/report.py",
+                &quoted_report_source("build_report_q", "quoted report"),
+            )
+            .file(
+                "other/report.py",
+                &quoted_report_source("build_report_o", "other report"),
+            )
+            .index();
+        let text = explore(shared.root(), "build_report_q");
+        let tail = &text[text.len().saturating_sub(1500)..];
+        assert!(text.contains("section 0 of the quoted report'"), "{text}");
+        assert_eq!(cut_note(&text, "build_report_q"), None, "{tail}");
+        assert!(!text.contains("codegraph_explore `'quoted/"), "{tail}");
+        assert!(text.contains("\n... (gap) ..."), "{tail}");
+        // Why: the range pins both files and shows none of its lines.
+        let rest = explore(shared.root(), "'quoted/report.py:150-200");
+        assert!(rest.contains("#### other/report.py — "), "{rest}");
+        assert!(!rest.contains(&quoted_statement_at(150)), "{rest}");
+
+        let alone = Project::new()
+            .file(
+                "'quoted/report.py",
+                &quoted_report_source("build_report_q", "quoted report"),
+            )
+            .index();
+        let text = explore(alone.root(), "build_report_q");
+        let tail = &text[text.len().saturating_sub(1500)..];
+        let (from, to, follow_up) =
+            cut_note(&text, "build_report_q").unwrap_or_else(|| panic!("no cut note in:\n{tail}"));
+        assert_eq!(
+            follow_up,
+            format!("'quoted/report.py:{from}-{to}"),
+            "{tail}"
+        );
+        let rest = explore(alone.root(), &follow_up);
+        assert!(rest.contains(&quoted_statement_at(from)), "{rest}");
+    }
+
+    /// Text output writes a tab or a line separator in a path as an escape
+    /// (`\u{0009}`), which holds no whitespace and which explore reads back,
+    /// so the cut window keeps its note and the note returns the lines.
+    #[cfg(unix)]
+    #[test]
+    fn oversize_queried_a_path_holding_an_escaped_whitespace_keeps_a_note_that_returns_the_lines() {
+        for (file, printed) in [
+            ("src/re\tport.py", "src/re\\u{0009}port.py"),
+            ("src/re\u{2028}port.py", "src/re\\u{2028}port.py"),
+        ] {
+            let project = Project::new().file(file, &report_source()).index();
+            let text = explore(project.root(), "build_report");
+            let tail = &text[text.len().saturating_sub(1500)..];
+            let (from, to, follow_up) = cut_note(&text, "build_report")
+                .unwrap_or_else(|| panic!("{printed}: no cut note in:\n{tail}"));
+            assert_eq!(to, STATEMENTS + 10, "{printed}: {tail}");
+            assert_eq!(follow_up, format!("{printed}:{from}-{to}"), "{tail}");
+            let rest = explore(project.root(), &follow_up);
+            assert!(
+                rest.contains(&report_statement_at(from, "report")),
+                "{rest}"
+            );
+            assert!(
+                rest.contains(&rendered_at(STATEMENTS + 10, "    return output_path")),
+                "{rest}"
+            );
+        }
+    }
 }
 
 mod explore_skeleton {
