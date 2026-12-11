@@ -1690,6 +1690,115 @@ mod tests {
         );
     }
 
+    /// Set to `1` in the child's environment: run the deep chain case itself.
+    const DEEP_CHAIN_CHILD: &str = "CODEGRAPH_TEST_DEEP_TYPE_CHAIN_CHILD";
+
+    /// What the child prints once both ends of each chain answered.
+    const DEEP_CHAIN_DONE: &str = "deep type chain child: both ends answered";
+
+    /// The hierarchy of each end of an `extends` chain of `levels` classes,
+    /// `class:c0` the root and each next class extending the one before:
+    /// its nodes in order and its edges, as `(source, target)`, in chain
+    /// distances from the queried class. The root first.
+    fn deep_chain_hierarchies(levels: usize) -> Vec<(Vec<usize>, Vec<(usize, usize)>)> {
+        let path = temp_db_path(&format!("hierarchy-deep-{levels}"));
+        let mut store = Store::open(&path).expect("open store");
+        let nodes: Vec<Node> = (0..levels)
+            .map(|i| {
+                node(
+                    &format!("class:c{i}"),
+                    NodeKind::Class,
+                    &format!("C{i}"),
+                    "src/chain.ts",
+                )
+            })
+            .collect();
+        store.upsert_nodes(&nodes).expect("insert nodes");
+        let edges: Vec<Edge> = (1..levels)
+            .map(|i| {
+                edge(
+                    &format!("class:c{i}"),
+                    &format!("class:c{}", i - 1),
+                    EdgeKind::Extends,
+                )
+            })
+            .collect();
+        store.insert_edges(&edges).expect("insert edges");
+        let traverser = GraphTraverser::new(&store);
+        let hierarchies = [0, levels - 1]
+            .into_iter()
+            .map(|end| {
+                let distance = |id: &str| {
+                    let i: usize = id["class:c".len()..].parse().expect("a chain id");
+                    i.abs_diff(end)
+                };
+                let graph = traverser
+                    .get_type_hierarchy(&format!("class:c{end}"))
+                    .expect("hierarchy");
+                (
+                    graph.node_order.iter().map(|id| distance(id)).collect(),
+                    graph
+                        .edges
+                        .iter()
+                        .map(|e| (distance(&e.source), distance(&e.target)))
+                        .collect(),
+                )
+            })
+            .collect();
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        hierarchies
+    }
+
+    /// The hierarchy of either end of a 3,000-level `extends` chain comes
+    /// back on a 2 MiB thread, the stack of a spawned thread and of a tokio
+    /// worker, and holds the whole chain in the order a 12-level chain does:
+    /// from the root its subtypes, from the leaf its supertypes, nearest
+    /// first. A walk that recursed once per level ran out of stack, and an
+    /// overflow aborts the whole process, so the case runs in a child.
+    #[test]
+    fn type_hierarchy_of_either_end_of_a_deep_chain_returns_on_a_small_stack() {
+        if std::env::var(DEEP_CHAIN_CHILD).as_deref() == Ok("1") {
+            let answers = std::thread::Builder::new()
+                .name("deep-type-chain".to_string())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| [12, 3_000].map(deep_chain_hierarchies))
+                .expect("spawn a 2 MiB thread")
+                .join()
+                .expect("the deep chain hierarchies return");
+            for (levels, ends) in [12, 3_000].into_iter().zip(answers) {
+                let nodes: Vec<usize> = (0..levels).collect();
+                let root_edges: Vec<(usize, usize)> = (1..levels).map(|d| (d, d - 1)).collect();
+                let leaf_edges: Vec<(usize, usize)> = (1..levels).map(|d| (d - 1, d)).collect();
+                assert_eq!(ends[0], (nodes.clone(), root_edges), "root of {levels}");
+                assert_eq!(ends[1], (nodes, leaf_edges), "leaf of {levels}");
+            }
+            println!("{DEEP_CHAIN_DONE}");
+            return;
+        }
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("the path of this test binary"),
+        )
+        .args([
+            "graph::tests::type_hierarchy_of_either_end_of_a_deep_chain_returns_on_a_small_stack",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(DEEP_CHAIN_CHILD, "1")
+        .output()
+        .expect("run this test binary as a child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(DEEP_CHAIN_DONE),
+            "the child run failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+    }
+
     #[test]
     fn type_hierarchy_missing_node_is_empty() {
         let store = hierarchy_store("hierarchy-missing");

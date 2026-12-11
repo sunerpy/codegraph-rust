@@ -17747,6 +17747,109 @@ mod tests {
         );
     }
 
+    /// Set to `1` in the child's environment: run the deep chain case itself.
+    const DEEP_CHAIN_CHILD: &str = "CODEGRAPH_TEST_DEEP_TYPE_CHAIN_CHILD";
+
+    /// What the child prints once every query of the deep chain answered.
+    const DEEP_CHAIN_DONE: &str = "deep type chain child: explore and context answered";
+
+    /// What explore and `codegraph context` give for each end of an `extends`
+    /// chain of `levels` classes (`Origin`, `Rung1` … `Terminus`, each class
+    /// extending the one before, each in its own file), `Origin` first:
+    /// explore's subgraph and the context's nodes as chain distances from the
+    /// queried type, in the order they come, and whether the explore tool
+    /// answered without an error.
+    fn deep_chain_answers(levels: usize) -> Vec<(Vec<usize>, Vec<usize>, bool)> {
+        let mut engine = test_engine();
+        let name = |i: usize| match i {
+            0 => "Origin".to_string(),
+            i if i + 1 == levels => "Terminus".to_string(),
+            i => format!("Rung{i}"),
+        };
+        let chain: Vec<Node> = (0..levels)
+            .map(|i| w725_class(&name(i), &format!("src/rung{i}.ts")))
+            .collect();
+        put_nodes(&mut engine, &chain);
+        let edges: Vec<Edge> = chain
+            .windows(2)
+            .map(|pair| mk_edge(&pair[1].id, &pair[0].id, EdgeKind::Extends))
+            .collect();
+        put_edges(&mut engine, &edges);
+        let level: HashMap<String, usize> = chain
+            .iter()
+            .enumerate()
+            .map(|(i, node)| (node.name.clone(), i))
+            .collect();
+        let mut answers = Vec::new();
+        for (query, from_origin) in [("Origin", true), ("Terminus", false)] {
+            let distance = |name: &str| {
+                let i = level[name];
+                if from_origin { i } else { levels - 1 - i }
+            };
+            let sub = engine.find_relevant_context(query).unwrap();
+            let explore: Vec<usize> = sub.nodes.iter().map(|n| distance(&n.name)).collect();
+            let (json, _) = w901_json(&engine, query, ContextOptions::default());
+            let context: Vec<usize> = w901_names(&json["nodes"])
+                .into_iter()
+                .map(distance)
+                .collect();
+            let tool = engine.execute("codegraph_explore", &serde_json::json!({"query": query}));
+            answers.push((explore, context, tool.is_error != Some(true)));
+        }
+        answers
+    }
+
+    /// A type at either end of a 3,000-level `extends` chain: explore and
+    /// `codegraph context` answer on a 2 MiB thread, the stack of a tokio
+    /// worker that runs the MCP server's tools, with the types a 60-level
+    /// chain gives at the same distances. The hierarchy step walks the whole
+    /// tree before it keeps its budget's worth (`⌈200 / 4⌉` = 50 for explore,
+    /// `⌈20 / 4⌉` = 5 for context), so a walk that recursed once per level
+    /// ran out of stack, from the root's subtypes and from the leaf's
+    /// supertypes alike. An overflow aborts the whole process, so the case
+    /// runs in a child.
+    #[test]
+    fn a_type_at_either_end_of_a_deep_chain_answers_on_a_small_stack() {
+        if std::env::var(DEEP_CHAIN_CHILD).as_deref() == Ok("1") {
+            let [short, deep] = std::thread::Builder::new()
+                .name("deep-type-chain".to_string())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| [60, 3_000].map(deep_chain_answers))
+                .expect("spawn a 2 MiB thread")
+                .join()
+                .expect("the deep chain queries return");
+            let explore_budget: Vec<usize> = (0..=50).collect();
+            let context_budget: Vec<usize> = (0..=5).collect();
+            for (end, (explore, context, answered)) in ["Origin", "Terminus"].iter().zip(&short) {
+                assert_eq!(explore, &explore_budget, "explore from {end}");
+                assert_eq!(context, &context_budget, "context from {end}");
+                assert!(answered, "the explore tool from {end}");
+            }
+            assert_eq!(deep, short, "3,000 levels against 60");
+            println!("{DEEP_CHAIN_DONE}");
+            return;
+        }
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("the path of this test binary"),
+        )
+        .args([
+            "engine::tests::a_type_at_either_end_of_a_deep_chain_answers_on_a_small_stack",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(DEEP_CHAIN_CHILD, "1")
+        .output()
+        .expect("run this test binary as a child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(DEEP_CHAIN_DONE),
+            "the child run failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+    }
+
     /// W7-25a: past `maxNodes` (200) the subgraph is trimmed, the entry point
     /// and its neighbours first (`context/index.ts` 1197-1233). The type
     /// hierarchy brings at most `⌈200 / 4⌉` = 50 of the entry's 60 ancestors
