@@ -4379,6 +4379,8 @@ pub fn rust_path_outside_a_module_converges_as_a_glob_brings_a_renamed_module_pa
 const RUST_O_GO_CALLS_C_X: &str = "pub fn go() {\n    crate::p::m::c::x();\n}\n";
 const RUST_O_GO_USES_C_X: &str = "use crate::p::m::c::x;\n\npub fn go() {\n    x();\n}\n";
 const RUST_O_GO_CALLS_M_X: &str = "pub fn go() {\n    crate::p::m::x();\n}\n";
+const RUST_O_GO_CALLS_C_Y: &str = "pub fn go() {\n    crate::p::m::c::y();\n}\n";
+const RUST_O_GO_CALLS_C_R_W: &str = "pub fn go() {\n    crate::p::m::c::r::w();\n}\n";
 const RUST_M_MOD_BESIDE_E: &str = "pub mod c;\nuse crate::e::*;\n";
 const RUST_M_MOD_BESIDE_E_GLOBBED: &str = "pub mod c;\nuse crate::e::*;\nuse super::*;\n";
 const RUST_C_IDLE: &str = "pub fn cf() {}\n";
@@ -4447,6 +4449,65 @@ pub fn rust_use_outside_converges_as_a_mod_rs_module_loses_a_glob_a_childs_pub_g
         .write("src/p/m/mod.rs", RUST_M_MOD)
         .edge_before("file:src/o.rs", "imports", "function x @src/p/q.rs")
         .no_edge_after("file:src/o.rs", "imports", "function x")
+}
+
+/// `src/p/m/mod.rs` globs `crate::e` too, whose `q` holds `y`, which
+/// `src/o.rs` calls by `crate::p::m::c::y()`: without the glob `c`'s glob
+/// reads `e`'s `q`; with it two modules `q` stand and `y` links nothing.
+pub fn rust_path_outside_converges_as_a_mod_rs_module_gains_a_glob_a_childs_pub_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD_BESIDE_E)
+        .file("src/p/m/c.rs", "pub use super::q::*;\n")
+        .file("src/o.rs", RUST_O_GO_CALLS_C_Y)
+        .write("src/p/m/mod.rs", RUST_M_MOD_BESIDE_E_GLOBBED)
+        .edge_before("function go", "calls", "function y @src/e.rs")
+        .no_edge_after("function go", "calls", "function y")
+}
+
+/// And as the module loses the glob.
+pub fn rust_path_outside_converges_as_a_mod_rs_module_loses_a_glob_a_childs_pub_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD_BESIDE_E_GLOBBED)
+        .file("src/p/m/c.rs", "pub use super::q::*;\n")
+        .file("src/o.rs", RUST_O_GO_CALLS_C_Y)
+        .write("src/p/m/mod.rs", RUST_M_MOD_BESIDE_E)
+        .no_edge_before("function go", "calls", "function y")
+        .edge_after("function go", "calls", "function y @src/e.rs")
+}
+
+/// [`rust_inner_glob`]'s tree, where `p`'s `q` declares `r`
+/// (`src/p/q/r.rs`, holding `w`), which `src/o.rs` reaches by
+/// `crate::p::m::c::r::w()` through `src/p/m/c.rs`'s `pub use super::q::*;`.
+fn rust_glob_through_a_module_holding_r(m_mod: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod e;\npub mod o;\npub mod p;\n")
+        .file("src/e.rs", RUST_E_Q_HOLDS_Y)
+        .file("src/p/mod.rs", RUST_P_MOD)
+        .file("src/p/q.rs", "pub mod r;\npub fn x() {}\n")
+        .file("src/p/q/r.rs", "pub fn w() {}\n")
+        .file("src/p/m/mod.rs", m_mod)
+        .file("src/p/m/c.rs", "pub use super::q::*;\n")
+        .file("src/o.rs", RUST_O_GO_CALLS_C_R_W)
+}
+
+/// `src/o.rs` calls `crate::p::m::c::r::w()` as `src/p/m/mod.rs` gains the
+/// glob.
+pub fn rust_path_outside_converges_as_a_mod_rs_module_gains_a_glob_a_childs_pub_glob_reads_a_module_through()
+-> Case {
+    rust_glob_through_a_module_holding_r(RUST_M_MOD)
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .no_edge_before("function go", "calls", "function w")
+        .edge_after("function go", "calls", "function w @src/p/q/r.rs")
+}
+
+/// And as the module loses the glob.
+pub fn rust_path_outside_converges_as_a_mod_rs_module_loses_a_glob_a_childs_pub_glob_reads_a_module_through()
+-> Case {
+    rust_glob_through_a_module_holding_r(RUST_M_MOD_GLOBBED)
+        .write("src/p/m/mod.rs", RUST_M_MOD)
+        .edge_before("function go", "calls", "function w @src/p/q/r.rs")
+        .no_edge_after("function go", "calls", "function w")
 }
 
 /// `src/p/m/mod.rs` writes `pub use q::*;`, which reads `q` through the glob it
