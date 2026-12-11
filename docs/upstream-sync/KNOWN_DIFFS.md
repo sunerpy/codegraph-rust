@@ -346,13 +346,14 @@ confined to `codegraph_explore` and `codegraph_status`.
     `refreshMetrics`. Measured on 2026-12-11 (`01e9c23d`): the port renders 4
     of the fixture's 13 closures (lines 24, 39, 100 and 152); with the skip
     alone it renders 7 (24, 152, 160, 269, 334, 342 and 354) but drops
-    `refreshMetrics` (line 100, 47 lines whose 5,636 rendered characters
-    overrun the 5,463 left). colby keeps it because `shrinkCluster` prices
-    members on their raw source and keeps more of them, and its ceiling
-    window then cuts the kept set down around `focusLinesOf`, the first lines
-    of the most important members. The port prices members on their rendered
-    windows (#2062) and has no window after the shrink, so porting the rule
-    needs that mechanism too, and the fragment rule above with it.
+    `refreshMetrics`: adding `refreshMetrics` (line 100, 47 lines) to the five
+    members already kept brings them to 5,636 rendered characters, over the
+    5,463 room. colby keeps it because `shrinkCluster` prices members on their
+    raw source and keeps more of them, and its ceiling window then cuts the kept
+    set down around `focusLinesOf`, the first lines of the most important
+    members. The port prices members on their rendered windows (#2062) and has
+    no window after the shrink, so porting the rule needs that mechanism too,
+    and the fragment rule above with it.
 - **`codegraph_status` Database size MB can differ by rounding.** colby reports
   `fs.statSync(dbPath).size` (`reference/colby/src/db/index.ts:177-180`); the
   port reports the same on-disk file size. The byte count drifts only because
