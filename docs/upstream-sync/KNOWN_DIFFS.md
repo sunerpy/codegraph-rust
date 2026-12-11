@@ -428,7 +428,22 @@ differences:
   the last colon, so Kong's `Schema:validate`, which the search ranks below
   its top 50, is found. These are native spellings: an Erlang remote call
   `my_server:start/0`, a Lua or Luau method `Account:deposit`, a Python entry
-  point `pkg.mod:attr` (`http.client:HTTPResponse`). The MCP engine's own
+  point `pkg.mod:attr` (`http.client:HTTPResponse`). The name as written is
+  tried against the whole project, every language at once: when a node of
+  any language is named exactly so, such as a TypeScript event key
+  `'user:created'`, the colon reading does not run, so a Lua or Luau
+  `function user:created()` or an Erlang `user:created` written without its
+  arity is not found by that native spelling in the same project; write
+  `user::created` or `user.created` there. The path rules hold for a colon
+  spelling as for a dotted one: outside Rust, Python, Go, Lua and Luau a file
+  or folder names no type member, so gson's
+  `JsonPrimitive.java:getAsBigInteger` (and
+  `JsonPrimitive.java.getAsBigInteger`, in colby too) names nothing, where the
+  MCP engine's matcher before this port found `JsonPrimitive::getAsBigInteger`
+  only because the `java` folder of `src/main/java/` stood for the `.java`
+  qualifier; `JsonPrimitive:getAsBigInteger` or
+  `JsonPrimitive.getAsBigInteger` names the method, and a C# or Swift
+  `File.ext:member` is written the same way. The MCP engine's own
   matcher before this port split every colon in every language, with a
   substring test that also took `OldAccount::deposit` for `Account:deposit`,
   and v0.56.0 finds `pkg.cli:main`; reading the colon as colby does would lose
@@ -439,6 +454,18 @@ differences:
   answered "not found"). Explore's named symbols and Flow take a query's
   words only when they are identifiers joined by `.` or `::`, as colby's do,
   so a word holding a single colon names no symbol there.
+- **A node is named by its whole qualified name** (KEEP-RUST). colby's
+  matcher takes a qualified query only for a node whose name is the query's
+  last part (`src/graph/symbol-lookup.ts:101-102` at `461a5d87`), so a route
+  whose name is not that part is found by its name alone (`GET /login`). The
+  port's lookup also takes, as written, every node whose qualified name is the
+  query, beside the matcher's selection: an Express route
+  `examples/auth/index.js::GET:/login` (named `GET /login`), a Go route
+  `http/triv.go::route:/flags` (named `ANY /flags`), a file by its path, a
+  Java import by its stored qualified name. `codegraph_node`,
+  `codegraph_callers`, `codegraph_callees`, `codegraph_impact` and the CLI
+  find them so; the CLI's fallback below found them before, and the MCP tools
+  answered "not found".
 - **The CLI keeps two rules of its own around the matcher**, which colby's CLI
   lookup (`lookupSymbolNodes`) has neither of. A GDScript `Class.member` whose
   `Class` is a `class_name` names the member in that class's file alone,
