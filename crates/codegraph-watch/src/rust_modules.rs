@@ -510,7 +510,16 @@ struct Rows {
     /// with no `pub` that a rule's other readers don't see: the files each
     /// holds re-resolve whole ([`Seen::Inside`]).
     whole_modules: BTreeSet<Target>,
+    /// [`Self::exposed`]'s answers for a binding, and each module's own
+    /// imports and those of the modules inside it, read once.
+    exposed_memo: BTreeMap<(Target, String), bool>,
+    held_uses: BTreeMap<Target, std::rc::Rc<Vec<HeldUse>>>,
 }
+
+/// An import written in a module or one inside it: the module it is written
+/// in, its path, the name it binds (`None` for a glob) and whether it has a
+/// `pub` of any form.
+type HeldUse = (Target, Vec<String>, Option<String>, bool);
 
 impl Rows {
     fn load(store: &Store, changes: &RustModuleChanges) -> Result<Self> {
@@ -560,6 +569,8 @@ impl Rows {
             path_named: None,
             globs: None,
             whole_modules: BTreeSet::new(),
+            exposed_memo: BTreeMap::new(),
+            held_uses: BTreeMap::new(),
         })
     }
 
@@ -1135,18 +1146,62 @@ impl Rows {
         depth: usize,
         seen: &mut BTreeSet<(Target, String)>,
     ) -> bool {
+        let key = (module.clone(), name.to_string());
+        if let Some(known) = self.exposed_memo.get(&key) {
+            return *known;
+        }
         if depth > MAX_GLOB_DEPTH {
             return true;
         }
-        if !seen.insert((module.clone(), name.to_string())) {
+        if !seen.insert(key.clone()) {
             return false;
         }
         let viewers = self.glob_viewers(module, false, project_root);
-        if viewers.iter().any(|(_, passes)| *passes) {
-            return true;
-        }
+        let mut answer = viewers.iter().any(|(_, passes)| *passes);
         let mut seeing = vec![module.clone()];
         seeing.extend(viewers.into_iter().map(|(viewer, _)| viewer));
+        let found = self.held_uses(module);
+        for (writer, segs, local, is_pub) in found.iter() {
+            if answer {
+                break;
+            }
+            let mut reads =
+                segs.first().is_some_and(|head| head == name) && seeing.contains(writer);
+            for at in 1..segs.len() {
+                if reads {
+                    break;
+                }
+                if segs[at] == name {
+                    for seen_at in &seeing {
+                        if self.may_name(writer, &segs[..at], seen_at, project_root) {
+                            reads = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !reads {
+                continue;
+            }
+            answer = *is_pub
+                || match local {
+                    Some(local) => self.exposed(writer, local, project_root, depth + 1, seen),
+                    None => self.writes_pub_import(writer),
+                };
+        }
+        // An answer under way inside another's walk may stop at a binding
+        // that walk is reading; only a walk's own answer is kept.
+        if depth == 0 {
+            self.exposed_memo.insert(key, answer);
+        }
+        answer
+    }
+
+    /// The imports written in `module` or a module inside it, read once.
+    fn held_uses(&mut self, module: &Target) -> std::rc::Rc<Vec<HeldUse>> {
+        if let Some(known) = self.held_uses.get(module) {
+            return std::rc::Rc::clone(known);
+        }
         let mut found = Vec::new();
         for file in self.held_files(module) {
             for row in self.of(&file) {
@@ -1168,54 +1223,18 @@ impl Rows {
                 }
             }
         }
-        for (writer, segs, local, is_pub) in found {
-            let mut reads =
-                segs.first().is_some_and(|head| head == name) && seeing.contains(&writer);
-            for at in 1..segs.len() {
-                if reads {
-                    break;
-                }
-                if segs[at] == name {
-                    for seen_at in &seeing {
-                        if self.may_name(&writer, &segs[..at], seen_at, project_root) {
-                            reads = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !reads {
-                continue;
-            }
-            let passes = is_pub
-                || match &local {
-                    Some(local) => self.exposed(&writer, local, project_root, depth + 1, seen),
-                    None => self.writes_pub_import(&writer),
-                };
-            if passes {
-                return true;
-            }
-        }
-        false
+        let found = std::rc::Rc::new(found);
+        self.held_uses
+            .insert(module.clone(), std::rc::Rc::clone(&found));
+        found
     }
 
     /// Whether a `use` or a glob with a `pub` of any form is written in
     /// `module` or a module inside it.
-    fn writes_pub_import(&self, module: &Target) -> bool {
-        self.held_files(module).iter().any(|file| {
-            self.of(file).iter().any(|row| {
-                row.use_entries().any(|(is_pub, block, _, _)| {
-                    is_pub
-                        && within(
-                            &Target {
-                                file: file.clone(),
-                                block: block.to_string(),
-                            },
-                            module,
-                        )
-                })
-            })
-        })
+    fn writes_pub_import(&mut self, module: &Target) -> bool {
+        self.held_uses(module)
+            .iter()
+            .any(|(_, _, _, is_pub)| *is_pub)
     }
 
     /// Whether `module` holds a module `name` of its own, before and after
