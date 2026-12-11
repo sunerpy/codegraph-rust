@@ -122,28 +122,24 @@
 //!   file below its module's directory passes on; those files re-resolve
 //!   whole, since a walk up out of them (`super::super`) climbs through it.
 //!
-//! What a module passes on, wherever a rule above reads it, is its items,
-//! the names its `pub use`s bind, what its `pub` globs bring in, in turn,
-//! and for a `pub use` that binds a module (`pub use crate::z;`, `pub use
-//! crate::z as zz;`), which a path through it walks on into, what that
-//! module passes on and the files below it pass on, in turn.
-//!
-//! What a path through a module finds there is more, and the rules for a
-//! `use` that binds a module, for what a glob's modules hold below them and
-//! bind, and for the `use`s and globs a private glob's walk reads, read
-//! that: a lookup of a path's last segment reads the module's own level
-//! from anywhere, private `use`s and globs too, and a step past it its
-//! private named `use`s. So it is the module's items, the names all its
-//! module-level `use`s bind, what each of its globs brings in from where
-//! it is written (all of a module it is inside, the `pub` part of any
-//! other), and in turn the same of the modules a `pub` glob may name and
-//! of a module a `pub use` binds and the files below it. For a `use` that
-//! came or went and for one a private glob's walk reads, a step through a
-//! private `use` that binds a module (`use crate::zz;`, `aa::zz::w`) is
-//! followed too, in turn; for what a glob's modules hold below them and
-//! bind, it is not, so a path from below a glob's module that steps
-//! through a private module `use` of a module the glob brings in
-//! (`super::q::zz::w`) keeps the other state's edge.
+//! Wherever a rule above reads what a module passes on, or what it and the
+//! files below it hold, it reads what a path through the module finds
+//! there, from anywhere, as the resolver reads it: a lookup of a path's
+//! last segment reads the module's own level, private `use`s and globs
+//! too, and a step past it its private named `use`s. That is the module's
+//! items, the names all its module-level `use`s bind, what each of its
+//! globs brings in from where it is written (all of a module it is inside,
+//! the `pub` part of any other), and in turn the same of the modules a
+//! `pub` glob may name and of a module a `pub use` binds (`pub use
+//! crate::z;`, `pub use crate::z as zz;`), which a path through it walks on
+//! into, and of the files below it: what the module passes on (its items,
+//! the names its `pub use`s bind, what its `pub` globs bring in) and more.
+//! For a `use` that came or went and for one a private glob's walk reads, a
+//! step through a private `use` that binds a module (`use crate::zz;`,
+//! `aa::zz::w`) is followed too, in turn; for the other rules it is not, so
+//! a path that steps on through a private module `use` of a module only
+//! such a rule reads (`super::q::zz::w` below a glob that brings `q` in)
+//! keeps the other state's edge.
 //!
 //! A name a `use` renames (`use crate::util::take as consume`), or a local
 //! that holds an item by its path (`let f = crate::util::take;`), waits on
@@ -1101,70 +1097,6 @@ impl Rows {
         }
     }
 
-    /// The names a module of the file `path` passes on: its items, the
-    /// names its module-level `pub use`s bind, through its `pub` globs,
-    /// transitively, the names of the modules they name, and through a
-    /// `pub use` that binds a module (`pub use crate::z;`, `pub use
-    /// crate::z as zz;`), which a path through this one walks on into, what
-    /// each module it may name passes on and holds below it, in turn.
-    fn passed_on(
-        &mut self,
-        path: &str,
-        project_root: &Path,
-        depth: usize,
-        seen: &mut BTreeSet<String>,
-        out: &mut BTreeSet<String>,
-    ) {
-        if depth > MAX_GLOB_DEPTH || !seen.insert(path.to_string()) {
-            return;
-        }
-        let mut globs = Vec::new();
-        let mut modules = Vec::new();
-        for row in self.of(path) {
-            out.extend(row.items.iter().cloned());
-            for (is_pub, block, segs, local) in row.use_entries() {
-                let segs = || {
-                    (
-                        block.to_string(),
-                        segs.iter()
-                            .map(|seg| (*seg).to_string())
-                            .collect::<Vec<_>>(),
-                    )
-                };
-                match local {
-                    Some(local) if is_pub => {
-                        out.insert(local.to_string());
-                        if local
-                            .chars()
-                            .next()
-                            .is_some_and(|first| !first.is_ascii_uppercase())
-                        {
-                            modules.push(segs());
-                        }
-                    }
-                    None if is_pub => globs.push(segs()),
-                    _ => {}
-                }
-            }
-        }
-        for (block, segs) in globs {
-            for target in self.glob_targets(path, &block, &segs, project_root) {
-                self.passed_on(&target.file, project_root, depth + 1, seen, out);
-            }
-        }
-        for (block, segs) in modules {
-            for target in self.glob_targets(path, &block, &segs, project_root) {
-                // Its file's items count those of its inline modules too.
-                self.passed_on(&target.file, project_root, depth + 1, seen, out);
-                for below in self.below(&target.tree_dir()) {
-                    if below != target.file {
-                        self.passed_on(&below, project_root, depth + 1, seen, out);
-                    }
-                }
-            }
-        }
-    }
-
     /// The names a path finds in the modules of `files` from anywhere, and
     /// in turn through them, as the resolver reads a module for a path: a
     /// lookup of a path's last segment reads the module's own level, `pub`
@@ -1174,7 +1106,8 @@ impl Rows {
     /// all of a module it is inside, the `pub` part of any other), and in
     /// turn what the files give so of each module a `pub` glob may name, and
     /// of each module a `pub` `use` may bind and every Rust file below its
-    /// directory: what those modules pass on ([`Self::passed_on`]) and more.
+    /// directory: what those modules pass on (their items, the names their
+    /// `pub use`s bind, what their `pub` globs bring in, in turn) and more.
     /// With `follow`, through a private `use` that may bind a module too.
     fn path_names(
         &mut self,
@@ -1456,7 +1389,7 @@ impl Rows {
             let at = join(&target.tree_dir(), name);
             for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
                 if self.files.binary_search(&file).is_ok() {
-                    self.passed_on(&file, project_root, 0, &mut BTreeSet::new(), out);
+                    self.path_names(vec![file], false, project_root, out);
                 }
             }
             let inline = Target {
@@ -1496,8 +1429,7 @@ impl Rows {
                     continue;
                 }
                 for bound in self.glob_targets(&target.file, &target.block, &segs, project_root) {
-                    self.passed_on(&bound.file, project_root, 0, &mut BTreeSet::new(), out);
-                    self.tree_names(&bound, project_root, out);
+                    self.path_tree(&bound, false, project_root, out);
                 }
             }
         }
@@ -1919,7 +1851,7 @@ fn seeds(
             join(&join(&dir, &name), "mod.rs"),
         ] {
             if rows.files.binary_search(&file).is_ok() {
-                rows.passed_on(&file, project_root, 0, &mut BTreeSet::new(), names);
+                rows.path_names(vec![file], false, project_root, names);
             }
         }
     }
@@ -1949,11 +1881,13 @@ fn seeds(
                 {
                     continue;
                 }
-                for file in rows.below(&at).into_iter().chain(files) {
-                    if rows.files.binary_search(&file).is_ok() {
-                        rows.passed_on(&file, project_root, 0, &mut BTreeSet::new(), names);
-                    }
-                }
+                let held: Vec<String> = rows
+                    .below(&at)
+                    .into_iter()
+                    .chain(files)
+                    .filter(|file| rows.files.binary_search(file).is_ok())
+                    .collect();
+                rows.path_names(held, false, project_root, names);
                 whole.insert(at);
             }
         }
@@ -1974,7 +1908,7 @@ fn seeds(
         let at = join(&module_block_dir(path, block), name);
         for file in [format!("{at}.rs"), join(&at, "mod.rs")] {
             if rows.files.binary_search(&file).is_ok() {
-                rows.passed_on(&file, project_root, 0, &mut BTreeSet::new(), names);
+                rows.path_names(vec![file], false, project_root, names);
             }
         }
         let target = Target {
@@ -2233,14 +2167,17 @@ pub(crate) fn rust_module_refresh(
                     }
                 }
             }
-            for below in rows.below(&module_dir(file)) {
-                if below != *file {
-                    rows.passed_on(&below, project_root, 0, &mut BTreeSet::new(), &mut names);
-                    if unchanged(&below) {
-                        refresh.files.insert(below);
-                    }
+            let below: Vec<String> = rows
+                .below(&module_dir(file))
+                .into_iter()
+                .filter(|below| below != file)
+                .collect();
+            for file in &below {
+                if unchanged(file) {
+                    refresh.files.insert(file.clone());
                 }
             }
+            rows.path_names(below, false, project_root, &mut names);
         }
     }
     // What a private glob brings in that a path finds only where it reads
