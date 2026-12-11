@@ -4365,3 +4365,417 @@ pub fn rust_path_outside_a_module_converges_as_a_glob_brings_a_renamed_module_pa
     .no_edge_before("function go", "calls", "function y")
     .edge_after("function go", "calls", "function y @src/e.rs")
 }
+
+// A private glob that comes or goes in `p::m` brings in `p`'s module `q`,
+// and another glob in the module or below it reads `q` through it: the
+// module's own `use q::*;`, or a child's `use super::q::*;`. A lookup of a
+// path's last segment, or of a `use`'s name, reads a module's globs from
+// anywhere, so `src/o.rs`, outside the module, finds `q`'s `x` through both
+// globs by a path, by a `use`, or by a glob of the child, or no longer
+// does. Beside the module's glob of `crate::e`, whose `q` holds an `x` too,
+// two modules `q` stand with the glob and `x` links nothing; without it,
+// `e`'s `x`.
+
+const RUST_O_GO_CALLS_C_X: &str = "pub fn go() {\n    crate::p::m::c::x();\n}\n";
+const RUST_O_GO_USES_C_X: &str = "use crate::p::m::c::x;\n\npub fn go() {\n    x();\n}\n";
+const RUST_O_GO_CALLS_M_X: &str = "pub fn go() {\n    crate::p::m::x();\n}\n";
+const RUST_M_MOD_BESIDE_E: &str = "pub mod c;\nuse crate::e::*;\n";
+const RUST_M_MOD_BESIDE_E_GLOBBED: &str = "pub mod c;\nuse crate::e::*;\nuse super::*;\n";
+const RUST_C_IDLE: &str = "pub fn cf() {}\n";
+const RUST_O_CALLS_M_X: &str = "pub fn go_o() {\n    crate::p::m::x();\n}\n";
+const RUST_O_CALLS_C_X: &str = "pub fn go_o() {\n    crate::p::m::c::x();\n}\n";
+const RUST_O_USES_C_X: &str = "use crate::p::m::c::x;\n\npub fn go_o() {\n    x();\n}\n";
+const RUST_O_GLOBS_C: &str = "use crate::p::m::c::*;\n\npub fn go_o() {\n    x();\n}\n";
+
+/// `p` in `src/p.rs` holds `m` (`src/p/m.rs`, with its child `c`) and `q`,
+/// whose `x` `e`'s inline `q` holds a namesake of.
+fn rust_glob_through(m: &'static str, c: &'static str, o: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod e;\npub mod o;\npub mod p;\n")
+        .file("src/e.rs", "pub mod q {\n    pub fn x() {}\n}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/q.rs", "pub fn x() {}\n")
+        .file("src/p/m.rs", m)
+        .file("src/p/m/c.rs", c)
+        .file("src/o.rs", o)
+}
+
+/// `src/p/m/c.rs` writes `pub use super::q::*;`, which reads `q` through the
+/// glob `src/p/m/mod.rs` gains; `src/o.rs` calls `crate::p::m::c::x()`.
+pub fn rust_path_outside_converges_as_a_mod_rs_module_gains_a_glob_a_childs_pub_glob_reads_through()
+-> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file("src/p/m/c.rs", "pub use super::q::*;\n")
+        .file("src/o.rs", RUST_O_GO_CALLS_C_X)
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .no_edge_before("function go", "calls", "function x")
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// `src/p/m/c.rs` writes `pub use super::q::*;`, which reads `q` through the
+/// glob `src/p/m/mod.rs` loses; `src/o.rs` calls `crate::p::m::c::x()`.
+pub fn rust_path_outside_converges_as_a_mod_rs_module_loses_a_glob_a_childs_pub_glob_reads_through()
+-> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD_GLOBBED)
+        .file("src/p/m/c.rs", "pub use super::q::*;\n")
+        .file("src/o.rs", RUST_O_GO_CALLS_C_X)
+        .write("src/p/m/mod.rs", RUST_M_MOD)
+        .edge_before("function go", "calls", "function x @src/p/q.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// The same, read by `use crate::p::m::c::x; x();` in `src/o.rs`, as
+/// `src/p/m/mod.rs` gains the glob.
+pub fn rust_use_outside_converges_as_a_mod_rs_module_gains_a_glob_a_childs_pub_glob_reads_through()
+-> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD)
+        .file("src/p/m/c.rs", "pub use super::q::*;\n")
+        .file("src/o.rs", RUST_O_GO_USES_C_X)
+        .write("src/p/m/mod.rs", RUST_M_MOD_GLOBBED)
+        .no_edge_before("file:src/o.rs", "imports", "function x")
+        .edge_after("file:src/o.rs", "imports", "function x @src/p/q.rs")
+}
+
+/// The same, read by `use crate::p::m::c::x; x();` in `src/o.rs`, as
+/// `src/p/m/mod.rs` loses the glob.
+pub fn rust_use_outside_converges_as_a_mod_rs_module_loses_a_glob_a_childs_pub_glob_reads_through()
+-> Case {
+    rust_inner_glob(RUST_P_MOD, RUST_M_MOD_GLOBBED)
+        .file("src/p/m/c.rs", "pub use super::q::*;\n")
+        .file("src/o.rs", RUST_O_GO_USES_C_X)
+        .write("src/p/m/mod.rs", RUST_M_MOD)
+        .edge_before("file:src/o.rs", "imports", "function x @src/p/q.rs")
+        .no_edge_after("file:src/o.rs", "imports", "function x")
+}
+
+/// `src/p/m/mod.rs` writes `pub use q::*;`, which reads `q` through the glob it
+/// gains; `src/o.rs` calls `crate::p::m::x()`.
+pub fn rust_path_outside_converges_as_a_mod_rs_module_gains_a_glob_its_pub_glob_reads_through()
+-> Case {
+    rust_inner_glob(RUST_P_MOD, "pub mod c;\npub use q::*;\n")
+        .file("src/p/m/c.rs", "pub fn idle() {}\n")
+        .file("src/o.rs", RUST_O_GO_CALLS_M_X)
+        .write(
+            "src/p/m/mod.rs",
+            "pub mod c;\npub use q::*;\nuse super::*;\n",
+        )
+        .no_edge_before("function go", "calls", "function x")
+        .edge_after("function go", "calls", "function x @src/p/q.rs")
+}
+
+/// `src/p/m/mod.rs` writes `pub use q::*;`, which reads `q` through the glob it
+/// loses; `src/o.rs` calls `crate::p::m::x()`.
+pub fn rust_path_outside_converges_as_a_mod_rs_module_loses_a_glob_its_pub_glob_reads_through()
+-> Case {
+    rust_inner_glob(RUST_P_MOD, "pub mod c;\npub use q::*;\nuse super::*;\n")
+        .file("src/p/m/c.rs", "pub fn idle() {}\n")
+        .file("src/o.rs", RUST_O_GO_CALLS_M_X)
+        .write("src/p/m/mod.rs", "pub mod c;\npub use q::*;\n")
+        .edge_before("function go", "calls", "function x @src/p/q.rs")
+        .no_edge_after("function go", "calls", "function x")
+}
+
+/// `src/p/m.rs` writes `use q::*;` and gains `use super::*;`; `src/o.rs` calls
+/// `crate::p::m::x()`.
+pub fn rust_path_outside_converges_as_a_module_gains_a_glob_its_glob_reads_through() -> Case {
+    rust_glob_through("pub mod c;\nuse q::*;\n", RUST_C_IDLE, RUST_O_CALLS_M_X)
+        .write("src/p/m.rs", "pub mod c;\nuse q::*;\nuse super::*;\n")
+        .no_edge_before("function go_o", "calls", "function x")
+        .edge_after("function go_o", "calls", "function x @src/p/q.rs")
+}
+
+/// `src/p/m.rs` writes `use q::*;` beside `use crate::e::*;` and loses `use
+/// super::*;`; `src/o.rs` calls `crate::p::m::x()`.
+pub fn rust_path_outside_converges_as_a_module_loses_a_glob_its_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        "pub mod c;\nuse crate::e::*;\nuse q::*;\nuse super::*;\n",
+        RUST_C_IDLE,
+        RUST_O_CALLS_M_X,
+    )
+    .write("src/p/m.rs", "pub mod c;\nuse crate::e::*;\nuse q::*;\n")
+    .no_edge_before("function go_o", "calls", "function x")
+    .edge_after("function go_o", "calls", "function x @src/e.rs")
+}
+
+/// `src/p/m.rs` writes `use self::q::*;` and loses `use super::*;`; `src/o.rs`
+/// calls `crate::p::m::x()`.
+pub fn rust_path_outside_converges_as_a_module_loses_a_glob_its_self_glob_reads_through() -> Case {
+    rust_glob_through(
+        "pub mod c;\nuse self::q::*;\nuse super::*;\n",
+        RUST_C_IDLE,
+        RUST_O_CALLS_M_X,
+    )
+    .write("src/p/m.rs", "pub mod c;\nuse self::q::*;\n")
+    .edge_before("function go_o", "calls", "function x @src/p/q.rs")
+    .no_edge_after("function go_o", "calls", "function x")
+}
+
+/// `src/p/m.rs` writes `use self::q::*;` beside `use crate::e::*;` and gains
+/// `use super::*;`; `src/o.rs` calls `crate::p::m::x()`.
+pub fn rust_path_outside_converges_as_a_module_gains_a_glob_its_self_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        "pub mod c;\nuse crate::e::*;\nuse self::q::*;\n",
+        RUST_C_IDLE,
+        RUST_O_CALLS_M_X,
+    )
+    .write(
+        "src/p/m.rs",
+        "pub mod c;\nuse crate::e::*;\nuse self::q::*;\nuse super::*;\n",
+    )
+    .edge_before("function go_o", "calls", "function x @src/e.rs")
+    .no_edge_after("function go_o", "calls", "function x")
+}
+
+/// `src/p/m.rs` writes `pub use q::*;` and gains `use super::*;`; `src/o.rs`
+/// calls `crate::p::m::x()`.
+pub fn rust_path_outside_converges_as_a_module_gains_a_glob_its_pub_glob_reads_through() -> Case {
+    rust_glob_through("pub mod c;\npub use q::*;\n", RUST_C_IDLE, RUST_O_CALLS_M_X)
+        .write("src/p/m.rs", "pub mod c;\npub use q::*;\nuse super::*;\n")
+        .no_edge_before("function go_o", "calls", "function x")
+        .edge_after("function go_o", "calls", "function x @src/p/q.rs")
+}
+
+/// `src/p/m.rs` writes `pub use q::*;` beside `use crate::e::*;` and loses `use
+/// super::*;`; `src/o.rs` calls `crate::p::m::x()`.
+pub fn rust_path_outside_converges_as_a_module_loses_a_glob_its_pub_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        "pub mod c;\nuse crate::e::*;\npub use q::*;\nuse super::*;\n",
+        RUST_C_IDLE,
+        RUST_O_CALLS_M_X,
+    )
+    .write(
+        "src/p/m.rs",
+        "pub mod c;\nuse crate::e::*;\npub use q::*;\n",
+    )
+    .no_edge_before("function go_o", "calls", "function x")
+    .edge_after("function go_o", "calls", "function x @src/e.rs")
+}
+
+/// `src/p/m/c.rs` writes `use super::q::*;`; `src/p/m.rs` gains `use
+/// super::*;`; `src/o.rs` reads `crate::p::m::c::x()`.
+pub fn rust_path_outside_converges_as_a_module_gains_a_glob_a_childs_glob_reads_through() -> Case {
+    rust_glob_through(
+        RUST_M_MOD,
+        "use super::q::*;\npub fn cf() {}\n",
+        RUST_O_CALLS_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_GLOBBED)
+    .no_edge_before("function go_o", "calls", "function x")
+    .edge_after("function go_o", "calls", "function x @src/p/q.rs")
+}
+
+/// `src/p/m/c.rs` writes `use super::q::*;`; `src/p/m.rs` globs `crate::e` and
+/// loses `use super::*;`; `src/o.rs` reads `crate::p::m::c::x()`.
+pub fn rust_path_outside_converges_as_a_module_loses_a_glob_a_childs_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD_BESIDE_E_GLOBBED,
+        "use super::q::*;\npub fn cf() {}\n",
+        RUST_O_CALLS_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_BESIDE_E)
+    .no_edge_before("function go_o", "calls", "function x")
+    .edge_after("function go_o", "calls", "function x @src/e.rs")
+}
+
+/// `src/p/m/c.rs` writes `use super::q::*;`; `src/p/m.rs` loses `use
+/// super::*;`; `src/o.rs` reads `use crate::p::m::c::x; x();`.
+pub fn rust_use_outside_converges_as_a_module_loses_a_glob_a_childs_glob_reads_through() -> Case {
+    rust_glob_through(
+        RUST_M_MOD_GLOBBED,
+        "use super::q::*;\npub fn cf() {}\n",
+        RUST_O_USES_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD)
+    .edge_before("file:src/o.rs", "imports", "function x @src/p/q.rs")
+    .no_edge_after("file:src/o.rs", "imports", "function x")
+}
+
+/// `src/p/m/c.rs` writes `use super::q::*;`; `src/p/m.rs` globs `crate::e` and
+/// gains `use super::*;`; `src/o.rs` reads `use crate::p::m::c::x; x();`.
+pub fn rust_use_outside_converges_as_a_module_gains_a_glob_a_childs_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD_BESIDE_E,
+        "use super::q::*;\npub fn cf() {}\n",
+        RUST_O_USES_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_BESIDE_E_GLOBBED)
+    .edge_before("file:src/o.rs", "imports", "function x @src/e.rs")
+    .no_edge_after("file:src/o.rs", "imports", "function x")
+}
+
+/// `src/p/m/c.rs` writes `pub use super::q::*;`; `src/p/m.rs` loses `use
+/// super::*;`; `src/o.rs` reads `crate::p::m::c::x()`.
+pub fn rust_path_outside_converges_as_a_module_loses_a_glob_a_childs_pub_glob_reads_through() -> Case
+{
+    rust_glob_through(
+        RUST_M_MOD_GLOBBED,
+        "pub use super::q::*;\npub fn cf() {}\n",
+        RUST_O_CALLS_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD)
+    .edge_before("function go_o", "calls", "function x @src/p/q.rs")
+    .no_edge_after("function go_o", "calls", "function x")
+}
+
+/// `src/p/m/c.rs` writes `pub use super::q::*;`; `src/p/m.rs` globs `crate::e`
+/// and gains `use super::*;`; `src/o.rs` reads `crate::p::m::c::x()`.
+pub fn rust_path_outside_converges_as_a_module_gains_a_glob_a_childs_pub_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD_BESIDE_E,
+        "pub use super::q::*;\npub fn cf() {}\n",
+        RUST_O_CALLS_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_BESIDE_E_GLOBBED)
+    .edge_before("function go_o", "calls", "function x @src/e.rs")
+    .no_edge_after("function go_o", "calls", "function x")
+}
+
+/// `src/p/m/c.rs` writes `pub use super::q::*;`; `src/p/m.rs` gains `use
+/// super::*;`; `src/o.rs` reads `use crate::p::m::c::x; x();`.
+pub fn rust_use_outside_converges_as_a_module_gains_a_glob_a_childs_pub_glob_reads_through() -> Case
+{
+    rust_glob_through(
+        RUST_M_MOD,
+        "pub use super::q::*;\npub fn cf() {}\n",
+        RUST_O_USES_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_GLOBBED)
+    .no_edge_before("file:src/o.rs", "imports", "function x")
+    .edge_after("file:src/o.rs", "imports", "function x @src/p/q.rs")
+}
+
+/// `src/p/m/c.rs` writes `pub use super::q::*;`; `src/p/m.rs` globs `crate::e`
+/// and loses `use super::*;`; `src/o.rs` reads `use crate::p::m::c::x; x();`.
+pub fn rust_use_outside_converges_as_a_module_loses_a_glob_a_childs_pub_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD_BESIDE_E_GLOBBED,
+        "pub use super::q::*;\npub fn cf() {}\n",
+        RUST_O_USES_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_BESIDE_E)
+    .no_edge_before("file:src/o.rs", "imports", "function x")
+    .edge_after("file:src/o.rs", "imports", "function x @src/e.rs")
+}
+
+/// `src/p/m/c.rs` writes `pub use super::q::*;`; `src/p/m.rs` gains `use
+/// super::*;`; `src/o.rs` reads `use crate::p::m::c::*; x();`.
+pub fn rust_glob_outside_converges_as_a_module_gains_a_glob_a_childs_pub_glob_reads_through() -> Case
+{
+    rust_glob_through(
+        RUST_M_MOD,
+        "pub use super::q::*;\npub fn cf() {}\n",
+        RUST_O_GLOBS_C,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_GLOBBED)
+    .no_edge_before("function go_o", "calls", "function x")
+    .edge_after("function go_o", "calls", "function x @src/p/q.rs")
+}
+
+/// `src/p/m/c.rs` writes `pub use super::q::*;`; `src/p/m.rs` globs `crate::e`
+/// and loses `use super::*;`; `src/o.rs` reads `use crate::p::m::c::*; x();`.
+pub fn rust_glob_outside_converges_as_a_module_loses_a_glob_a_childs_pub_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD_BESIDE_E_GLOBBED,
+        "pub use super::q::*;\npub fn cf() {}\n",
+        RUST_O_GLOBS_C,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_BESIDE_E)
+    .no_edge_before("function go_o", "calls", "function x")
+    .edge_after("function go_o", "calls", "function x @src/e.rs")
+}
+
+/// `src/p/m/c.rs` writes `pub(crate) use super::q::*;`; `src/p/m.rs` gains `use
+/// super::*;`; `src/o.rs` reads `crate::p::m::c::x()`.
+pub fn rust_path_outside_converges_as_a_module_gains_a_glob_a_childs_crate_glob_reads_through()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD,
+        "pub(crate) use super::q::*;\npub fn cf() {}\n",
+        RUST_O_CALLS_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_GLOBBED)
+    .no_edge_before("function go_o", "calls", "function x")
+    .edge_after("function go_o", "calls", "function x @src/p/q.rs")
+}
+
+/// `src/p/m/c.rs` writes `pub(crate) use super::q::*;`; `src/p/m.rs` globs
+/// `crate::e` and loses `use super::*;`; `src/o.rs` reads
+/// `crate::p::m::c::x()`.
+pub fn rust_path_outside_converges_as_a_module_loses_a_glob_a_childs_crate_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD_BESIDE_E_GLOBBED,
+        "pub(crate) use super::q::*;\npub fn cf() {}\n",
+        RUST_O_CALLS_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_BESIDE_E)
+    .no_edge_before("function go_o", "calls", "function x")
+    .edge_after("function go_o", "calls", "function x @src/e.rs")
+}
+
+/// `src/p/m/c.rs` writes `pub(crate) use super::q::*;`; `src/p/m.rs` loses `use
+/// super::*;`; `src/o.rs` reads `use crate::p::m::c::x; x();`.
+pub fn rust_use_outside_converges_as_a_module_loses_a_glob_a_childs_crate_glob_reads_through()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD_GLOBBED,
+        "pub(crate) use super::q::*;\npub fn cf() {}\n",
+        RUST_O_USES_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD)
+    .edge_before("file:src/o.rs", "imports", "function x @src/p/q.rs")
+    .no_edge_after("file:src/o.rs", "imports", "function x")
+}
+
+/// `src/p/m/c.rs` writes `pub(crate) use super::q::*;`; `src/p/m.rs` globs
+/// `crate::e` and gains `use super::*;`; `src/o.rs` reads `use
+/// crate::p::m::c::x; x();`.
+pub fn rust_use_outside_converges_as_a_module_gains_a_glob_a_childs_crate_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD_BESIDE_E,
+        "pub(crate) use super::q::*;\npub fn cf() {}\n",
+        RUST_O_USES_C_X,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_BESIDE_E_GLOBBED)
+    .edge_before("file:src/o.rs", "imports", "function x @src/e.rs")
+    .no_edge_after("file:src/o.rs", "imports", "function x")
+}
+
+/// `src/p/m/c.rs` writes `pub(crate) use super::q::*;`; `src/p/m.rs` loses `use
+/// super::*;`; `src/o.rs` reads `use crate::p::m::c::*; x();`.
+pub fn rust_glob_outside_converges_as_a_module_loses_a_glob_a_childs_crate_glob_reads_through()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD_GLOBBED,
+        "pub(crate) use super::q::*;\npub fn cf() {}\n",
+        RUST_O_GLOBS_C,
+    )
+    .write("src/p/m.rs", RUST_M_MOD)
+    .edge_before("function go_o", "calls", "function x @src/p/q.rs")
+    .no_edge_after("function go_o", "calls", "function x")
+}
+
+/// `src/p/m/c.rs` writes `pub(crate) use super::q::*;`; `src/p/m.rs` globs
+/// `crate::e` and gains `use super::*;`; `src/o.rs` reads `use
+/// crate::p::m::c::*; x();`.
+pub fn rust_glob_outside_converges_as_a_module_gains_a_glob_a_childs_crate_glob_reads_through_beside_a_namesake()
+-> Case {
+    rust_glob_through(
+        RUST_M_MOD_BESIDE_E,
+        "pub(crate) use super::q::*;\npub fn cf() {}\n",
+        RUST_O_GLOBS_C,
+    )
+    .write("src/p/m.rs", RUST_M_MOD_BESIDE_E_GLOBBED)
+    .edge_before("function go_o", "calls", "function x @src/e.rs")
+    .no_edge_after("function go_o", "calls", "function x")
+}
