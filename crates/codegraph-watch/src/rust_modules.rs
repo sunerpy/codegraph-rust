@@ -150,7 +150,12 @@
 //! its path's item: when that item's name is touched, by this lane or by a
 //! node that came or went, so is the rename's or the local's. The unresolved module-path
 //! references (`crate::util::take`) whose tail is a touched name re-resolve
-//! at their sites, uncapped by the name lane's per-tail ceiling. The rows
+//! at their sites, uncapped by the name lane's per-tail ceiling. A bare
+//! name the Rust framework resolver's module convention links to the file
+//! of a module of its name (`z()` to `src/z.rs`, `src/z/mod.rs` or a
+//! project crate's root) waits on that name too: when it is touched, by
+//! this lane or by the sync, the edges into those files from the unchanged
+//! Rust files re-resolve at their sites. The rows
 //! are written last, with the other rows; an index without the marker at
 //! [`VERSION`] re-resolves every Rust file once and rebuilds the rows.
 
@@ -1654,6 +1659,40 @@ impl Rows {
         out
     }
 
+    /// The file nodes the Rust framework resolver's module convention may
+    /// link a bare name of `names` to (upstream `resolveModule`): the
+    /// root's `src/{name}.rs` and `src/{name}/mod.rs`, and the roots of a
+    /// project crate of that name (`src/lib.rs`, `src/main.rs`), for a name
+    /// of lowercase letters and `_` alone, as the convention reads one.
+    fn module_file_nodes<'n>(
+        &mut self,
+        names: impl IntoIterator<Item = &'n str>,
+        project_root: &Path,
+    ) -> Vec<String> {
+        let mut files = BTreeSet::new();
+        for name in names {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+                continue;
+            }
+            files.insert(format!("src/{name}.rs"));
+            files.insert(format!("src/{name}/mod.rs"));
+            for root in self.graph(project_root).lib_roots_named(name) {
+                for file in self.graph(project_root).crate_roots_of(&root) {
+                    if let Some(dir) = file.strip_suffix("main.rs") {
+                        files.insert(format!("{dir}lib.rs"));
+                    }
+                    files.insert(file);
+                }
+                files.insert(root);
+            }
+        }
+        files
+            .into_iter()
+            .filter(|file| self.files.binary_search(file).is_ok())
+            .map(|file| format!("file:{file}"))
+            .collect()
+    }
+
     fn graph(&mut self, project_root: &Path) -> &RustCrateGraph {
         let files = &self.files;
         self.graph
@@ -2269,7 +2308,7 @@ pub(crate) fn rust_module_refresh(
     // A rename waits on its path's item: touched with it. So does a local
     // that holds the item by its path (`let f = crate::a::take; f()`).
     if !names.is_empty() || !moved_items.is_empty() || !touched.is_empty() {
-        let rows = match rows {
+        let mut rows = match rows {
             Some(rows) => rows,
             None => Rows::load(store, changes)?,
         };
@@ -2293,6 +2332,28 @@ pub(crate) fn rust_module_refresh(
         if !names.is_empty() {
             let list: Vec<String> = names.iter().cloned().collect();
             for affected in store.reference_sites_of_same_file_edges_to_named_targets(&list)? {
+                if unchanged(&affected.file_path)
+                    && rows.files.binary_search(&affected.file_path).is_ok()
+                {
+                    refresh.sites.push(affected);
+                }
+            }
+        }
+        // A bare name no walk finds may link to the file of a module of its
+        // name, by the Rust framework resolver's module convention (`z()`
+        // to `src/z.rs`): that edge's target is the file, not a node of the
+        // name, which the name lane's lookup by a target's name reads. The
+        // edges into those files from the unchanged Rust files re-resolve
+        // at their sites with the name, touched here or by the sync.
+        let mut wanted: BTreeSet<&str> = names
+            .iter()
+            .chain(&moved_items)
+            .map(String::as_str)
+            .collect();
+        wanted.extend(touched.iter().map(String::as_str));
+        let module_files = rows.module_file_nodes(wanted, project_root);
+        if !module_files.is_empty() {
+            for affected in store.reference_sites_of_edges_to_targets(&module_files)? {
                 if unchanged(&affected.file_path)
                     && rows.files.binary_search(&affected.file_path).is_ok()
                 {

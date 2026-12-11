@@ -1418,7 +1418,10 @@ it; a name a `use` renames, or a local a `let` binds to an item's path, is touch
 path's item, by this lane or by a node that came or went; the edges inside one unchanged Rust
 file to a name this lane touches re-resolve at their sites, as the edges into other files do for
 every touched name; and the unresolved module-path references (`crate::util::take`) whose tail
-is a touched name re-resolve at their sites however many share the tail; the `rust_modules_version` marker is
+is a touched name re-resolve at their sites however many share the tail, and so do the edges a bare
+name's module convention links to the file of a module of that name (`z()` to `src/z.rs`,
+`src/z/mod.rs` or a project crate's root), from the unchanged Rust files, when the lane or the sync
+touches the name; the `rust_modules_version` marker is
 withdrawn and restored with the others, and a sync that finds it missing re-resolves every Rust
 file and rebuilds the rows; the `Cargo.toml` files at or above a Rust file are no source files
 (a `Cargo.toml` change is the control-input lane's, below);
