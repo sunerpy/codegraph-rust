@@ -17626,19 +17626,152 @@ mod tests {
         );
     }
 
+    /// Upstream `context.test.ts` (43a4f5b9, #2833): a widely implemented
+    /// interface's hierarchy step adds some of its implementors, and at most
+    /// `⌈maxNodes / 4⌉` of them: at 12 nodes and no traversal, 1 to 3 of 15.
+    #[test]
+    fn the_hierarchy_step_adds_an_interface_s_implementors_within_its_budget() {
+        let mut engine = test_engine();
+        let disposable = node_lang(
+            "IDisposable",
+            "IDisposable",
+            "src/lifecycle.ts",
+            1,
+            3,
+            NodeKind::Interface,
+            Language::TypeScript,
+        );
+        let implementors: Vec<Node> = (0..15)
+            .map(|i| w725_class(&format!("Impl{i}"), &format!("src/impl{i}.ts")))
+            .collect();
+        put_nodes(&mut engine, std::slice::from_ref(&disposable));
+        put_nodes(&mut engine, &implementors);
+        let edges: Vec<Edge> = implementors
+            .iter()
+            .map(|class| mk_edge(&class.id, &disposable.id, EdgeKind::Implements))
+            .collect();
+        put_edges(&mut engine, &edges);
+        let walk = explore_gather::walk(
+            &engine.store,
+            std::slice::from_ref(&disposable),
+            false,
+            explore_gather::WalkLimits {
+                max_nodes: 12,
+                depth: 0,
+            },
+        )
+        .unwrap();
+        let added = walk
+            .gathered
+            .nodes
+            .iter()
+            .filter(|n| n.name.starts_with("Impl"))
+            .count();
+        assert!(
+            (1..=3).contains(&added),
+            "{added} implementors: {:?}",
+            w901a_ids(&walk.gathered.nodes)
+        );
+        assert!(
+            walk.gathered
+                .edges
+                .iter()
+                .all(|e| walk.gathered.contains(&e.source) && walk.gathered.contains(&e.target)),
+            "{:?}",
+            walk.gathered.edges
+        );
+    }
+
+    /// 43a4f5b9: the hierarchy step keeps only the edges whose two ends it
+    /// kept. At 7 nodes it keeps two of `Rook`'s three ancestors; the walk
+    /// later reaches the third, `Tower`, three hops up, and the trim puts the
+    /// entry points' neighbours first. An edge to `Tower` kept from the
+    /// hierarchy step would have ranked it ahead of the functions one call
+    /// from the entry point `craneStep`, and cost one of them its place.
+    #[test]
+    fn the_hierarchy_step_keeps_no_edge_to_a_type_past_its_budget() {
+        let mut engine = test_engine();
+        let rook = w725_class("Rook", "src/rook.ts");
+        let ancestors: Vec<Node> = ["Keep", "Wall", "Tower"]
+            .iter()
+            .map(|name| w725_class(name, &format!("src/{}.ts", name.to_lowercase())))
+            .collect();
+        let crane = w725_fn("craneStep", "src/crane.ts", 1);
+        let lifts: Vec<Node> = ["liftOne", "liftTwo", "liftThree"]
+            .iter()
+            .map(|name| w725_fn(name, &format!("src/{name}.ts"), 1))
+            .collect();
+        put_nodes(&mut engine, &[rook.clone(), crane.clone()]);
+        put_nodes(&mut engine, &ancestors);
+        put_nodes(&mut engine, &lifts);
+        let mut edges = vec![mk_edge(&rook.id, &ancestors[0].id, EdgeKind::Extends)];
+        edges.extend(
+            ancestors
+                .windows(2)
+                .map(|pair| mk_edge(&pair[0].id, &pair[1].id, EdgeKind::Extends)),
+        );
+        edges.extend(
+            lifts
+                .iter()
+                .map(|lift| mk_edge(&crane.id, &lift.id, EdgeKind::Calls)),
+        );
+        put_edges(&mut engine, &edges);
+        let walk = explore_gather::walk(
+            &engine.store,
+            &[crane.clone(), rook.clone()],
+            false,
+            explore_gather::WalkLimits {
+                max_nodes: 7,
+                depth: 3,
+            },
+        )
+        .unwrap();
+        let mut kept: Vec<&str> = walk
+            .gathered
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(
+            kept,
+            [
+                "Keep",
+                "Rook",
+                "Wall",
+                "craneStep",
+                "liftOne",
+                "liftThree",
+                "liftTwo"
+            ]
+        );
+    }
+
     /// W7-25a: past `maxNodes` (200) the subgraph is trimmed, the entry point
-    /// and its neighbours first (`context/index.ts` 1197-1233).
+    /// and its neighbours first (`context/index.ts` 1197-1233). The type
+    /// hierarchy brings at most `⌈200 / 4⌉` = 50 of the entry's 60 ancestors
+    /// (43a4f5b9) and the walk up to 200 nodes, most of them the 220 functions
+    /// that build the entry, so together they hold more than 200.
     #[test]
     fn w725a_explore_trims_the_subgraph_to_two_hundred_nodes() {
         let mut engine = test_engine();
-        let chain: Vec<Node> = (0..250)
+        let chain: Vec<Node> = (0..61)
             .map(|i| w725_class(&format!("Tier{i}Kind"), &format!("src/t{i}.ts")))
             .collect();
+        let builders: Vec<Node> = (0..220)
+            .map(|i| w725_fn(&format!("assemble{i}Step"), &format!("src/b{i}.ts"), 1))
+            .collect();
         put_nodes(&mut engine, &chain);
-        let edges: Vec<Edge> = chain
+        put_nodes(&mut engine, &builders);
+        let mut edges: Vec<Edge> = chain
             .windows(2)
             .map(|pair| mk_edge(&pair[0].id, &pair[1].id, EdgeKind::Extends))
             .collect();
+        edges.extend(
+            builders
+                .iter()
+                .map(|builder| mk_edge(&builder.id, &chain[0].id, EdgeKind::Instantiates)),
+        );
         put_edges(&mut engine, &edges);
         let sub = engine.find_relevant_context("Tier0Kind").unwrap();
         assert_eq!(sub.nodes.len(), 200, "the subgraph holds at most 200 nodes");

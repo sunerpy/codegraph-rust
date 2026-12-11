@@ -324,8 +324,10 @@ pub(crate) fn walk(
 
 /// Each class-like entry's type hierarchy, then the hierarchy of every type
 /// the first pass found, up to `⌈maxNodes / 4⌉` added nodes
-/// (`context/index.ts` 1111-1165). Upstream checks the budget between
-/// hierarchies in the first pass and per node in the second, and so does this.
+/// (`context/index.ts` 1155-1213 @ `461a5d87`). Both passes check the budget
+/// at every node and add only the edges between kept nodes, as upstream does
+/// since `43a4f5b9`: a widely implemented interface would otherwise bring its
+/// whole descendant tree.
 fn expand_type_hierarchies(
     store: &Store,
     gathered: &mut Gathered,
@@ -351,12 +353,14 @@ fn expand_type_hierarchies(
         }
         let (nodes, edges) = type_hierarchy(store, root)?;
         for node in nodes {
-            if gathered.insert(node) {
+            if added < budget && gathered.insert(node) {
                 added += 1;
             }
         }
         for edge in edges {
-            gathered.add_edge(edge);
+            if gathered.contains(&edge.source) && gathered.contains(&edge.target) {
+                gathered.add_edge(edge);
+            }
         }
     }
     if added == 0 {
@@ -390,10 +394,10 @@ fn expand_type_hierarchies(
     Ok(())
 }
 
-/// Upstream `getTypeHierarchy` (`graph/traversal.ts` 430-500): the node and
-/// its ancestors depth first. Upstream then asks for the descendants with the
-/// SAME visited set, which already holds the node, so none are added; the
-/// Rust `GraphTraverser::get_type_hierarchy` does the same, and so does this.
+/// Upstream `getTypeHierarchy` (`graph/traversal.ts` 495-522 @ `461a5d87`):
+/// the node, its ancestors depth first, then its descendants depth first, each
+/// direction with its own visited set (`43a4f5b9`, #2833), as
+/// `GraphTraverser::get_type_hierarchy` walks them.
 fn type_hierarchy(store: &Store, id: &str) -> anyhow::Result<(Vec<Node>, Vec<Edge>)> {
     let Some(focal) = store.node_by_id(id)? else {
         return Ok((Vec::new(), Vec::new()));
@@ -401,9 +405,15 @@ fn type_hierarchy(store: &Store, id: &str) -> anyhow::Result<(Vec<Node>, Vec<Edg
     let mut nodes = Gathered::default();
     let mut edges = Vec::new();
     nodes.insert(focal);
-    let mut visited = HashSet::new();
-    type_relatives(store, id, true, &mut nodes, &mut edges, &mut visited)?;
-    type_relatives(store, id, false, &mut nodes, &mut edges, &mut visited)?;
+    type_relatives(store, id, true, &mut nodes, &mut edges, &mut HashSet::new())?;
+    type_relatives(
+        store,
+        id,
+        false,
+        &mut nodes,
+        &mut edges,
+        &mut HashSet::new(),
+    )?;
     Ok((nodes.nodes, edges))
 }
 

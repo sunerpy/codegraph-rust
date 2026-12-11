@@ -622,18 +622,21 @@ impl<'store> GraphTraverser<'store> {
         Ok(graph)
     }
 
-    /// Ports `getTypeHierarchy` from `upstream graph/traversal.ts:358-382`.
+    /// Ports `getTypeHierarchy` from `upstream graph/traversal.ts:495-522`
+    /// (`461a5d87`): the node, its ancestors, then its descendants, each
+    /// direction with its own visited set (`43a4f5b9`, #2833). One set for
+    /// both, as before, held the node once the ancestor walk began, so the
+    /// descendant walk returned before reading an edge.
     pub fn get_type_hierarchy(&self, node_id: &str) -> rusqlite::Result<Subgraph> {
         let Some(focal) = self.store.node_by_id(node_id)? else {
             return Ok(Subgraph::empty());
         };
 
         let mut graph = Subgraph::empty();
-        let mut visited = HashSet::new();
         graph.set_node(focal);
 
-        self.type_ancestors(node_id, &mut graph, &mut visited)?;
-        self.type_descendants(node_id, &mut graph, &mut visited)?;
+        self.type_ancestors(node_id, &mut graph, &mut HashSet::new())?;
+        self.type_descendants(node_id, &mut graph, &mut HashSet::new())?;
 
         graph.roots = vec![node_id.to_string()];
         Ok(graph)
@@ -1585,17 +1588,22 @@ mod tests {
         let store = hierarchy_store("hierarchy");
         let traverser = GraphTraverser::new(&store);
 
-        // Upstream getTypeHierarchy shares ONE visited set between the ancestor
-        // and descendant walks, marking the focal node visited during the
-        // ancestor pass — so the descendant pass on the focal returns early and
-        // its own children are NOT re-discovered. This mirrors that contract:
-        // from Middle we get its ancestors (Base via extends, Iface via
-        // implements) plus the focal, but Leaf (a descendant of Middle) is not.
+        // Each direction keeps its own visited set (43a4f5b9): from Middle we
+        // get its ancestors (Base via extends, Iface via implements), the
+        // focal, and Leaf, its descendant.
         let graph = traverser
             .get_type_hierarchy("class:middle")
             .expect("hierarchy");
         let got = id_set(graph.nodes.keys().cloned());
-        let want = id_set(["class:middle", "class:base", "interface:iface"].map(str::to_string));
+        let want = id_set(
+            [
+                "class:middle",
+                "class:base",
+                "interface:iface",
+                "class:leaf",
+            ]
+            .map(str::to_string),
+        );
         assert_eq!(got, want);
         assert_eq!(graph.roots, vec!["class:middle".to_string()]);
     }
@@ -1606,8 +1614,7 @@ mod tests {
         let traverser = GraphTraverser::new(&store);
 
         // Rooted at Leaf (a pure descendant), the ancestor walk climbs Middle ->
-        // Base and Middle's Iface; the descendant pass on Leaf then returns early
-        // (Leaf is already visited), which is the intended shared-visited contract.
+        // Base and Middle's Iface; the descendant walk finds nothing below Leaf.
         let graph = traverser
             .get_type_hierarchy("class:leaf")
             .expect("hierarchy");
@@ -2257,17 +2264,20 @@ mod tests {
     }
 
     #[test]
-    fn type_hierarchy_from_pure_ancestor_returns_only_focal() {
-        // Shared-visited contract: `type_ancestors(base)` marks base visited and
-        // finds no parents; `type_descendants(base)` then returns early because
-        // base is already visited. So a pure ancestor's hierarchy is just itself.
+    fn type_hierarchy_from_pure_ancestor_returns_its_descendants() {
+        // `type_ancestors(base)` finds no parents; `type_descendants(base)`
+        // walks with its own visited set (43a4f5b9), so a pure ancestor's
+        // hierarchy is itself and every type below it.
         let store = hierarchy_store("descendants");
         let traverser = GraphTraverser::new(&store);
         let graph = traverser
             .get_type_hierarchy("class:base")
             .expect("hierarchy");
         let got = id_set(graph.nodes.keys().cloned());
-        assert_eq!(got, id_set(["class:base"].map(str::to_string)));
+        assert_eq!(
+            got,
+            id_set(["class:base", "class:middle", "class:leaf"].map(str::to_string))
+        );
     }
 
     #[test]
