@@ -3116,6 +3116,10 @@ matrix! {
     rust_module_fallback_block_use_from_a_sibling_through_a_modules_pub_glob_converges_as_a_use_of_q_goes,
     rust_module_fallback_block_use_from_a_block_through_a_modules_private_glob_converges_as_a_glob_of_its_parent_goes,
     rust_module_fallback_block_use_from_a_block_through_a_modules_private_glob_converges_as_a_use_of_q_goes,
+    rust_use_linked_to_a_mod_rs_module_file_converges_as_a_use_of_its_name_comes,
+    rust_use_linked_to_a_mod_rs_module_file_converges_as_a_use_of_its_name_goes,
+    rust_bare_call_linked_to_a_workspace_crate_root_converges_as_a_function_of_its_name_comes,
+    rust_bare_call_linked_to_a_workspace_crate_root_converges_as_a_function_of_its_name_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]

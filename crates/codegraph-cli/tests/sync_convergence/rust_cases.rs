@@ -9008,3 +9008,88 @@ pub fn rust_module_fallback_block_use_from_a_block_through_a_modules_private_glo
         .no_edge_before("function go_b", "calls", "file:src/z.rs")
         .edge_after("function go_b", "calls", "file:src/z.rs")
 }
+
+// The module convention's file edge for a module's `mod.rs` and for a
+// workspace member crate's root.
+
+/// `src/p/m.rs` gains `pub use super::q::z;`; `src/o.rs` reads `use
+/// crate::p::m::z; z();`, which the crate root's `src/z/mod.rs` is named like.
+pub fn rust_use_linked_to_a_mod_rs_module_file_converges_as_a_use_of_its_name_comes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\npub mod z;\n")
+        .file(
+            "src/o.rs",
+            "use crate::p::m::z;\n\npub fn go() {\n    z();\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub fn mf() {}\n")
+        .file("src/p/q.rs", "pub fn z() {}\n")
+        .file("src/z/mod.rs", "pub fn zf() {}\n")
+        .write("src/p/m.rs", "pub fn mf() {}\npub use super::q::z;\n")
+        .edge_before("function go", "calls", "file:src/z/mod.rs")
+        .no_edge_after("function go", "calls", "file:src/z/mod.rs")
+        .no_edge_before("file:src/p/m.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/p/m.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .edge_after("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_before("function go", "calls", "function z @src/p/q.rs")
+        .edge_after("function go", "calls", "function z @src/p/q.rs")
+}
+
+/// `src/p/m.rs` loses `pub use super::q::z;`; `src/o.rs` reads `use
+/// crate::p::m::z; z();`, which the crate root's `src/z/mod.rs` is named like.
+pub fn rust_use_linked_to_a_mod_rs_module_file_converges_as_a_use_of_its_name_goes() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\npub mod z;\n")
+        .file(
+            "src/o.rs",
+            "use crate::p::m::z;\n\npub fn go() {\n    z();\n}\n",
+        )
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub fn mf() {}\npub use super::q::z;\n")
+        .file("src/p/q.rs", "pub fn z() {}\n")
+        .file("src/z/mod.rs", "pub fn zf() {}\n")
+        .write("src/p/m.rs", "pub fn mf() {}\n")
+        .edge_before("file:src/p/m.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_after("file:src/p/m.rs", "imports", "function z @src/p/q.rs")
+        .edge_before("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .no_edge_after("file:src/o.rs", "imports", "function z @src/p/q.rs")
+        .edge_before("function go", "calls", "function z @src/p/q.rs")
+        .no_edge_after("function go", "calls", "function z @src/p/q.rs")
+        .no_edge_before("function go", "calls", "file:src/z/mod.rs")
+        .edge_after("function go", "calls", "file:src/z/mod.rs")
+}
+
+/// `src/p.rs` gains `pub fn z() {}`; `src/o.rs` calls `z()`, which the
+/// workspace member crate `z` (`z/src/lib.rs`) is named like.
+pub fn rust_bare_call_linked_to_a_workspace_crate_root_converges_as_a_function_of_its_name_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"z\"]\n")
+        .file("src/lib.rs", "pub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub fn go() {\n    z();\n}\n")
+        .file("src/p.rs", "pub fn pf() {}\n")
+        .file("z/Cargo.toml", "[package]\nname = \"z\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+        .file("z/src/lib.rs", "pub fn zf() {}\n")
+        .write("src/p.rs", "pub fn pf() {}\npub fn z() {}\n")
+        .no_edge_before("function go", "calls", "file:z/src/lib.rs")
+        .edge_after("function go", "calls", "file:z/src/lib.rs")
+}
+
+/// `src/p.rs` loses `pub fn z() {}`; `src/o.rs` calls `z()`, which the
+/// workspace member crate `z` (`z/src/lib.rs`) is named like.
+pub fn rust_bare_call_linked_to_a_workspace_crate_root_converges_as_a_function_of_its_name_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"z\"]\n")
+        .file("src/lib.rs", "pub mod o;\npub mod p;\n")
+        .file("src/o.rs", "pub fn go() {\n    z();\n}\n")
+        .file("src/p.rs", "pub fn pf() {}\npub fn z() {}\n")
+        .file("z/Cargo.toml", "[package]\nname = \"z\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+        .file("z/src/lib.rs", "pub fn zf() {}\n")
+        .write("src/p.rs", "pub fn pf() {}\n")
+        .edge_before("function go", "calls", "file:z/src/lib.rs")
+        .no_edge_after("function go", "calls", "file:z/src/lib.rs")
+}
