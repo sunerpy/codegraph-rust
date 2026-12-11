@@ -452,8 +452,7 @@ pub fn qualified_symbol_matches(
 ) -> rusqlite::Result<Vec<Node>> {
     for (index, spelling) in spellings(symbol).enumerate() {
         let tail = last_qualifier_part(&spelling);
-        let mut found =
-            spelling_matches(store, &spelling, tail, project_name_tokens, go_packages)?;
+        let mut found = spelling_matches(store, &spelling, tail, project_name_tokens, go_packages)?;
         if index == 0 {
             let mut named = store.nodes_by_qualified_name(symbol)?;
             by_position(&mut named);
