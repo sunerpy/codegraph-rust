@@ -368,6 +368,38 @@ pub(crate) fn is_kotlin_top_level_visible(
         || KOTLIN_DEFAULT_IMPORTS.contains(&package)
 }
 
+/// The lines of the Kotlin property a declaration is filed under: the node
+/// its qualified name continues (`Tasks::job` for `Tasks::job::run`), a
+/// field, constant or variable of its own file around it. A property's
+/// initializer, delegate and accessors are walked from it, so the members
+/// of an object expression it holds (no anonymous class is built for one),
+/// a function an accessor declares and a class a lambda in it declares are
+/// its children; each is in scope in the property's lines alone, never a
+/// bare name's guess from elsewhere.
+pub(crate) fn property_lines_of(
+    candidate: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<(i64, i64)> {
+    if candidate.language != Language::Kotlin {
+        return None;
+    }
+    let (parent, _) = candidate.qualified_name.rsplit_once("::")?;
+    context
+        .get_nodes_by_qualified_name_shared(parent)
+        .iter()
+        .find(|property| {
+            property.file_path == candidate.file_path
+                && property.language == Language::Kotlin
+                && matches!(
+                    property.kind,
+                    NodeKind::Field | NodeKind::Constant | NodeKind::Variable
+                )
+                && property.start_line <= candidate.start_line
+                && property.end_line >= candidate.end_line
+        })
+        .map(|property| (property.start_line, property.end_line))
+}
+
 /// Segment `line - 1` of the reference's file split at `\n` (a `\r` before
 /// it kept), as upstream reads a call's line.
 fn raw_line(reference: &RefView, context: &dyn ResolutionContext) -> Option<String> {

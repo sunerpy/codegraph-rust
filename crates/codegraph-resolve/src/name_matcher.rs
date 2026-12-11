@@ -490,7 +490,10 @@ fn candidate_scope(candidate: &Node, context: &dyn ResolutionContext) -> Option<
     if matches!(candidate.language, Language::C | Language::Cpp) {
         return None;
     }
+    // What a Kotlin property's code declares is filed under the property,
+    // which no function encloses: its lines are the scope.
     lexical_scope_of(candidate, context)
+        .or_else(|| crate::kotlin_scope::property_lines_of(candidate, context))
 }
 
 /// The lines a variable declaration is in scope for when it is local
