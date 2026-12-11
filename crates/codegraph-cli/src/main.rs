@@ -7148,7 +7148,7 @@ fn cmd_impact(
     let truncated = definitions.iter().any(|definition| definition.truncated);
     if truncated {
         eprintln!(
-            "warning: Result truncated at the safety limit ({} symbols or {} edges per definition). Narrow it with --file or a smaller --depth.",
+            "warning: Result truncated at the safety limit ({} symbols or {} edges for the walk from each declaration). Narrow it with --file or a smaller --depth.",
             ImpactBudget::DEFAULT.max_nodes,
             ImpactBudget::DEFAULT.max_edges
         );

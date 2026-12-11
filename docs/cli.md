@@ -1163,7 +1163,7 @@ so the same graph is always cut the same way, and `affected` lists dependents
 in that order. A cut walk prints one line on stderr, with or without `--json`:
 
 ```text
-warning: Result truncated at the safety limit (10000 symbols or 50000 edges per definition). Narrow it with --file or a smaller --depth.
+warning: Result truncated at the safety limit (10000 symbols or 50000 edges for the walk from each declaration). Narrow it with --file or a smaller --depth.
 ```
 
 and `--json` sets `truncated: true` on each cut definition and at the top
