@@ -3909,3 +3909,41 @@ fn a_pub_self_glob_brings_a_module_in_for_a_step_from_outside() {
             .report()
     );
 }
+
+/// A `use`, a rename, a module `use`, a glob or a group `use` with a `pub`
+/// of any form (`pub(crate)`, `pub(super)`, `pub(in crate::m)`, `pub(self)`)
+/// is read from outside its module as from inside it, however far Rust
+/// lets the restricted ones reach.
+#[test]
+fn a_pub_import_of_any_reach_is_read_from_outside_its_module() {
+    let x = "function x src/a.rs:1";
+    let w = "function w src/a.rs:3";
+    for vis in [
+        "pub",
+        "pub(crate)",
+        "pub(super)",
+        "pub(in crate::m)",
+        "pub(self)",
+    ] {
+        for (import, found) in [
+            ("use crate::a::x;", vec![x]),
+            ("use crate::a::x as y;", vec![x]),
+            ("use crate::a::zz;", vec![w]),
+            ("use crate::a::*;", vec![x, w]),
+            ("use crate::a::{x, zz};", vec![x, w]),
+        ] {
+            // A `pub(self)` glob: a_pub_self_glob_brings_a_module_in_for_a_step_from_outside.
+            if vis == "pub(self)" && import.ends_with("*;") {
+                continue;
+            }
+            let imports = format!("{vis} {import}\n");
+            let (inside, outside) = import_privacy_calls(&imports);
+            assert_eq!(
+                (inside, outside),
+                (strings(&found), strings(&found)),
+                "{imports}{}",
+                import_privacy_project(&imports).graph().report()
+            );
+        }
+    }
+}
