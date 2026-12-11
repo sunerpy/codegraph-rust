@@ -542,8 +542,8 @@ A window that cannot pay goes out without one; the `... (gap) ...` marker after
 it still says lines were left out. Nor is a note written unless explore, sent
 its follow-up, would read it back as this file and exactly this line range, with
 no other word left over; such a window goes out as it was, with the bare marker.
-That leaves out the first in path order of two paths that differ only in case
-(the second answers both), a root path under four characters (no shorter query
+That leaves out every path but the last in path order among paths that differ
+only in case (the last answers them all), a root path under four characters (no shorter query
 word is read as a path), a path opening with a quote or bracket explore strips
 when what is left also names another file, and a path holding whitespace that
 text output writes as it is, since explore splits a query there. A tab or a line

@@ -328,8 +328,8 @@ confined to `codegraph_explore` and `codegraph_status`.
     per-symbol view too. The port writes it only when its own explore, sent the
     follow-up, would read it back as that file and exactly that line range, with
     no other word left over; elsewhere the hole keeps a bare `... (gap) ...`
-    marker. That leaves out the first in path order of two paths that differ
-    only in case, a root path under four characters, a path opening with a quote
+    marker. That leaves out every path but the last in path order among paths
+    that differ only in case, a root path under four characters, a path opening with a quote
     or bracket explore strips when what is left also names another file, and a
     path holding whitespace that text output writes as it is, since the port's
     explore splits a query there.

@@ -2293,10 +2293,10 @@ impl CodeGraphEngine {
     /// Whether explore reads the follow-up a note on lines `from..=to` of
     /// `file_path` names back as exactly that file and those lines
     /// ([`query_reads_back`]), against this call's file table. A path explore
-    /// cannot read back that way (one a case-only twin answers, a root path
-    /// under four characters, one whose opening quote a query strips beside
-    /// another file of its basename, or one holding whitespace text output
-    /// writes as it is) gets no note; its hole keeps the bare gap marker. A
+    /// cannot read back that way (one a later case-only twin answers, a root
+    /// path under four characters, one whose opening quote or bracket a query
+    /// strips when what is left also names another file, or one holding
+    /// whitespace text output writes as it is) gets no note; its hole keeps the bare gap marker. A
     /// table the store cannot list is empty, so no note is written.
     fn cut_note_reads_back(
         &self,
