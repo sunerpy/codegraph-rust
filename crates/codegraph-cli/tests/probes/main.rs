@@ -48085,13 +48085,16 @@ mod explore_spine {
 
     /// [`report_source`] with the function named `name` and each statement
     /// naming `tag`.
+    #[cfg(target_os = "linux")]
     fn report_source_named(name: &str, tag: &str) -> String {
         report_source()
             .replace("build_report", name)
             .replace("of the report'", &format!("of the {tag}'"))
     }
 
-    /// Line `n` of [`report_source_named`] for `tag`, a statement line.
+    /// Line `n` of [`report_source`] with each statement naming `tag`, a
+    /// statement line.
+    #[cfg(unix)]
     fn report_statement_at(n: usize, tag: &str) -> String {
         rendered_at(
             n,
