@@ -9839,3 +9839,51 @@ pub fn rust_step_from_outside_a_module_converges_as_its_pub_self_glob_turns_priv
         .edge_before("function go", "calls", "function w @src/a.rs")
         .no_edge_after("function go", "calls", "function w @src/a.rs")
 }
+
+// A path written inside a module that walks on through the module's own
+// `use` with no `pub` of a module (`use crate::zz;` in `src/p/q.rs` read by
+// `src/p/q/r.rs`): only such a reader sees the `use`, and the sync follows
+// it for that reader where a glob or a `use` that reaches the module comes
+// or goes.
+
+/// `src/p/m.rs` gains `pub use super::*;`, which brings `q` in; `q` holds
+/// `use crate::zz;`, and `src/p/q/r.rs`, inside `q`, calls
+/// `crate::p::m::q::zz::w()`.
+pub fn rust_path_inside_a_brought_module_through_its_private_module_use_converges_as_a_pub_glob_comes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\npub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub fn keep() {}\n")
+        .file("src/p/q.rs", "use crate::zz;\npub mod r;\n")
+        .file(
+            "src/p/q/r.rs",
+            "pub fn go_r() {\n    crate::p::m::q::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub fn keep() {}\npub use super::*;\n")
+        .no_edge_before("function go_r", "calls", "function w @src/zz.rs")
+        .edge_after("function go_r", "calls", "function w @src/zz.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_inside_a_brought_module_through_its_private_module_use_converges_as_a_pub_glob_goes()
+-> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/f.rs", "pub fn w() {}\n")
+        .file("src/lib.rs", "pub mod f;\npub mod p;\npub mod zz;\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/m.rs", "pub fn keep() {}\npub use super::*;\n")
+        .file("src/p/q.rs", "use crate::zz;\npub mod r;\n")
+        .file(
+            "src/p/q/r.rs",
+            "pub fn go_r() {\n    crate::p::m::q::zz::w();\n}\n",
+        )
+        .file("src/zz.rs", "pub fn w() {}\n")
+        .write("src/p/m.rs", "pub fn keep() {}\n")
+        .edge_before("function go_r", "calls", "function w @src/zz.rs")
+        .no_edge_after("function go_r", "calls", "function w @src/zz.rs")
+}
