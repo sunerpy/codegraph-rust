@@ -40,9 +40,7 @@ pub(crate) fn gate_record_accessor(
     {
         return Some(result);
     }
-    let Some((record, _)) = target.qualified_name.rsplit_once("::") else {
-        return None;
-    };
+    let (record, _) = target.qualified_name.rsplit_once("::")?;
     let inside = reference.file_path == target.file_path
         && context
             .get_nodes_in_file_shared(&target.file_path)
