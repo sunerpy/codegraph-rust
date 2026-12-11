@@ -2860,7 +2860,13 @@ impl CodeGraphEngine {
                     continuation: false,
                     named: subgraph.named_seed_ids.contains(&n.id)
                         || ctx.flow.named_node_ids.contains(&n.id),
-                    definition: Some((start, end)),
+                    // A whole-file envelope the filter above keeps (a file,
+                    // module, namespace or component over half the file) is
+                    // no body a cut note names: upstream keeps none among a
+                    // cluster's members (`ENVELOPE_KINDS`).
+                    definition: (!(is_whole_file_envelope(n.kind)
+                        && (n.end_line - n.start_line + 1) as usize > total_lines / 2))
+                        .then_some((start, end)),
                 }
             })
             // Drop ranges whose start is past EOF (a fully-stale node).
@@ -7296,6 +7302,16 @@ fn is_container(kind: NodeKind) -> bool {
             | NodeKind::Protocol
             | NodeKind::Enum
     )
+}
+
+/// Upstream's `ENVELOPE_KINDS` (v1.6.4 `tools.ts` 6853) beyond
+/// [`is_container`]: kinds whose node can wrap a whole file.
+fn is_whole_file_envelope(kind: NodeKind) -> bool {
+    is_container(kind)
+        || matches!(
+            kind,
+            NodeKind::File | NodeKind::Module | NodeKind::Namespace | NodeKind::Component
+        )
 }
 
 fn is_meaningful_kind(kind: NodeKind) -> bool {
