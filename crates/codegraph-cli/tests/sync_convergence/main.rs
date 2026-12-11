@@ -3156,6 +3156,10 @@ matrix! {
     rust_path_through_a_use_binding_an_ancestor_converges_as_the_use_goes,
     rust_path_inside_a_module_a_pub_use_binds_converges_as_the_use_comes,
     rust_path_inside_a_module_a_pub_use_binds_converges_as_the_use_goes,
+    rust_step_inside_a_brought_module_through_its_private_glob_converges_as_a_pub_glob_comes,
+    rust_step_inside_a_brought_module_through_its_private_glob_converges_as_a_pub_glob_goes,
+    rust_path_through_a_brought_ancestors_private_module_use_converges_as_a_glob_comes,
+    rust_path_through_a_brought_ancestors_private_module_use_converges_as_a_glob_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
     rust_block_use_converges_as_a_glob_through_a_path_module_goes,
     #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
