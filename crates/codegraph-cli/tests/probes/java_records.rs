@@ -474,3 +474,68 @@ fn an_interface_constant_is_indexed() {
     assert_edge!(graph, "constant r::Consts::HELPER" => instantiates => "class r::Helper");
     assert_no_edge!(graph, "interface r::Consts" => instantiates => "class r::Helper");
 }
+
+/// The other two receiver-word guesses never settle on an implicit accessor
+/// either: a receiver sharing a word with the record's name and the one
+/// method of that name (`paidMoney.amount()`), and the best of several
+/// (`paidMoney.currency()`, where `Wallet` declares a `currency()` too). The
+/// best guess being an accessor is no answer at all: the call does not fall
+/// to the hand-written method instead.
+#[test]
+fn no_receiver_word_guess_settles_on_an_implicit_accessor() {
+    let project = Project::new()
+        .file(
+            "p/Money.java",
+            "package p;\npublic record Money(long amount, String currency) {}\n",
+        )
+        .file(
+            "p/Wallet.java",
+            "package p;\npublic class Wallet {\n    public String currency() { return \"EUR\"; }\n}\n",
+        )
+        .file(
+            "p/Till.java",
+            "package p;\nimport java.util.List;\npublic class Till {\n    void sum(List<Object> paid) { paid.forEach(paidMoney -> paidMoney.amount()); }\n    void code(List<Object> paid) { paid.forEach(paidMoney -> paidMoney.currency()); }\n    void kept(List<Object> wallets) { wallets.forEach(myWallet -> myWallet.currency()); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let report = graph.report();
+    assert!(
+        !has(graph, "calls", "p::Till::sum", "p::Money::amount"),
+        "{report}"
+    );
+    assert!(
+        !has(graph, "calls", "p::Till::code", "p::Money::currency"),
+        "{report}"
+    );
+    assert!(
+        !has(graph, "calls", "p::Till::code", "p::Wallet::currency"),
+        "{report}"
+    );
+    // A hand-written method keeps the guess.
+    assert!(
+        has(graph, "calls", "p::Till::kept", "p::Wallet::currency"),
+        "{report}"
+    );
+}
+
+/// A method's `throws` clause names no member: `Failure.raise()` in a record
+/// that throws `Failure` is the class's static method.
+#[test]
+fn a_throws_clause_names_no_member() {
+    let project = Project::new()
+        .file(
+            "p/Failure.java",
+            "package p;\npublic class Failure extends Exception {\n    static void raise() {}\n}\n",
+        )
+        .file(
+            "p/Task.java",
+            "package p;\npublic record Task(String name) {\n    void check() throws Failure {\n        Failure.raise();\n    }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let report = graph.report();
+    assert!(
+        has(graph, "calls", "p::Task::check", "p::Failure::raise"),
+        "{report}"
+    );
+}
