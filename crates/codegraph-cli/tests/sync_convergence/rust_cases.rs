@@ -4840,3 +4840,179 @@ pub fn rust_glob_outside_converges_as_a_module_gains_a_glob_a_childs_crate_glob_
     .edge_before("function go_o", "calls", "function x @src/e.rs")
     .no_edge_after("function go_o", "calls", "function x")
 }
+
+// `p`'s module `q` passes on `crate::z` by `pub use crate::z;`, so a path
+// through `q` walks on into `z` (`q::z::w()`, `q::z::s::v()` through `z`'s
+// file module `s`). A glob that comes or goes and brings `q` in, a `use`
+// that binds `q`, or the paths through them, find what `z` holds there, or
+// no longer do.
+
+const RUST_P_Q_PASSES_Z: &str = "pub use crate::z;\n";
+const RUST_M_PLAIN: &str = "pub mod c;\n";
+const RUST_M_GLOBBED: &str = "pub mod c;\nuse super::*;\n";
+
+/// `src/p.rs` holds `m` (with its child `c`) and `q`; `z` holds `w` and its
+/// file module `s`, which holds `v`.
+fn rust_path_through_a_passed_on_module(
+    q: &'static str,
+    m: &'static str,
+    c: &'static str,
+    o: &'static str,
+) -> Case {
+    rust_path_through_a_passed_on_module_of(q, m, c, o, "pub mod s;\npub fn w() {}\n")
+}
+
+/// The same, with `src/z.rs` as `z` gives.
+fn rust_path_through_a_passed_on_module_of(
+    q: &'static str,
+    m: &'static str,
+    c: &'static str,
+    o: &'static str,
+    z: &'static str,
+) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Rust])
+        .file("Cargo.toml", RUST_APP_2021_MANIFEST)
+        .file("src/lib.rs", "pub mod o;\npub mod p;\npub mod z;\n")
+        .file("src/z.rs", z)
+        .file("src/z/s.rs", "pub fn v() {}\n")
+        .file("src/p.rs", "pub mod m;\npub mod q;\n")
+        .file("src/p/q.rs", q)
+        .file("src/p/m.rs", m)
+        .file("src/p/m/c.rs", c)
+        .file("src/o.rs", o)
+}
+
+/// `super::q::z::w()` in `src/p/m/c.rs` as `src/p/m.rs` gains `use
+/// super::*;`.
+pub fn rust_path_below_a_module_converges_as_its_glob_brings_a_module_passing_a_module_on() -> Case
+{
+    rust_path_through_a_passed_on_module(
+        RUST_P_Q_PASSES_Z,
+        RUST_M_PLAIN,
+        "pub fn go() {\n    super::q::z::w();\n}\n",
+        "pub fn idle() {}\n",
+    )
+    .write("src/p/m.rs", RUST_M_GLOBBED)
+    .no_edge_before("function go", "calls", "function w")
+    .edge_after("function go", "calls", "function w @src/z.rs")
+}
+
+/// And as it loses it.
+pub fn rust_path_below_a_module_converges_as_its_glob_of_a_module_passing_a_module_on_goes() -> Case
+{
+    rust_path_through_a_passed_on_module(
+        RUST_P_Q_PASSES_Z,
+        RUST_M_GLOBBED,
+        "pub fn go() {\n    super::q::z::w();\n}\n",
+        "pub fn idle() {}\n",
+    )
+    .write("src/p/m.rs", RUST_M_PLAIN)
+    .edge_before("function go", "calls", "function w @src/z.rs")
+    .no_edge_after("function go", "calls", "function w")
+}
+
+/// `super::q::z::s::v()`, into the passed-on module's file module.
+pub fn rust_path_below_a_module_converges_as_its_glob_brings_a_module_passing_a_module_tree_on()
+-> Case {
+    rust_path_through_a_passed_on_module(
+        RUST_P_Q_PASSES_Z,
+        RUST_M_PLAIN,
+        "pub fn go() {\n    super::q::z::s::v();\n}\n",
+        "pub fn idle() {}\n",
+    )
+    .write("src/p/m.rs", RUST_M_GLOBBED)
+    .no_edge_before("function go", "calls", "function v")
+    .edge_after("function go", "calls", "function v @src/z/s.rs")
+}
+
+/// `q` passes `z` on as `zz`: `super::q::zz::w()`.
+pub fn rust_path_below_a_module_converges_as_its_glob_brings_a_module_passing_a_renamed_module_on()
+-> Case {
+    rust_path_through_a_passed_on_module(
+        "pub use crate::z as zz;\n",
+        RUST_M_PLAIN,
+        "pub fn go() {\n    super::q::zz::w();\n}\n",
+        "pub fn idle() {}\n",
+    )
+    .write("src/p/m.rs", RUST_M_GLOBBED)
+    .no_edge_before("function go", "calls", "function w")
+    .edge_after("function go", "calls", "function w @src/z.rs")
+}
+
+/// `z` passes its file module `s` on as `t`, which `q`'s `z` passes on in
+/// turn: `super::q::z::t::v()`, as the module loses the glob.
+pub fn rust_path_below_a_module_converges_as_its_glob_of_a_module_passing_a_chain_of_modules_on_goes()
+-> Case {
+    rust_path_through_a_passed_on_module_of(
+        RUST_P_Q_PASSES_Z,
+        RUST_M_GLOBBED,
+        "pub fn go() {\n    super::q::z::t::v();\n}\n",
+        "pub fn idle() {}\n",
+        "pub mod s;\npub use self::s as t;\npub fn w() {}\n",
+    )
+    .write("src/p/m.rs", RUST_M_PLAIN)
+    .edge_before("function go", "calls", "function v @src/z/s.rs")
+    .no_edge_after("function go", "calls", "function v")
+}
+
+/// `src/o.rs` calls `crate::p::m::q::z::w()` as `src/p/m.rs` gains `pub use
+/// super::*;`.
+pub fn rust_path_outside_a_module_converges_as_its_pub_glob_brings_a_module_passing_a_module_on()
+-> Case {
+    rust_path_through_a_passed_on_module(
+        RUST_P_Q_PASSES_Z,
+        RUST_M_PLAIN,
+        "pub fn idle() {}\n",
+        "pub fn go() {\n    crate::p::m::q::z::w();\n}\n",
+    )
+    .write("src/p/m.rs", "pub mod c;\npub use super::*;\n")
+    .no_edge_before("function go", "calls", "function w")
+    .edge_after("function go", "calls", "function w @src/z.rs")
+}
+
+/// `src/o.rs` calls `crate::p::m::c::q::z::w()` through `src/p/m/c.rs`'s
+/// `pub use super::q;`, as `src/p/m.rs` gains `use super::*;`.
+pub fn rust_path_outside_a_module_converges_as_a_glob_brings_a_childs_use_of_a_module_passing_a_module_on()
+-> Case {
+    rust_path_through_a_passed_on_module(
+        RUST_P_Q_PASSES_Z,
+        RUST_M_PLAIN,
+        "pub use super::q;\n",
+        "pub fn go() {\n    crate::p::m::c::q::z::w();\n}\n",
+    )
+    .write("src/p/m.rs", RUST_M_GLOBBED)
+    .no_edge_before("function go", "calls", "function w")
+    .edge_after("function go", "calls", "function w @src/z.rs")
+}
+
+/// `src/o.rs` calls `crate::p::m::c::z::w()` through `src/p/m/c.rs`'s `pub
+/// use super::q::*;`, as `src/p/m.rs` loses `use super::*;`.
+pub fn rust_path_outside_a_module_converges_as_a_glob_of_a_childs_glob_of_a_module_passing_a_module_on_goes()
+-> Case {
+    rust_path_through_a_passed_on_module(
+        RUST_P_Q_PASSES_Z,
+        RUST_M_GLOBBED,
+        "pub use super::q::*;\n",
+        "pub fn go() {\n    crate::p::m::c::z::w();\n}\n",
+    )
+    .write("src/p/m.rs", RUST_M_PLAIN)
+    .edge_before("function go", "calls", "function w @src/z.rs")
+    .no_edge_after("function go", "calls", "function w")
+}
+
+/// The crate root gains `pub use crate::p::q as pq;`; `src/o.rs` calls
+/// `crate::pq::z::w()`.
+pub fn rust_path_converges_as_a_use_binds_a_module_passing_a_module_on() -> Case {
+    rust_path_through_a_passed_on_module(
+        RUST_P_Q_PASSES_Z,
+        RUST_M_PLAIN,
+        "pub fn idle() {}\n",
+        "pub fn go() {\n    crate::pq::z::w();\n}\n",
+    )
+    .write(
+        "src/lib.rs",
+        "pub mod o;\npub mod p;\npub mod z;\npub use crate::p::q as pq;\n",
+    )
+    .no_edge_before("function go", "calls", "function w")
+    .edge_after("function go", "calls", "function w @src/z.rs")
+}
