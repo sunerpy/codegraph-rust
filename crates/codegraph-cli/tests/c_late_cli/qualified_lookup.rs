@@ -14,6 +14,8 @@
 //!   Objective-C selector, Kong's admin routes), and when that names
 //!   nothing its single colons read as `::` in every language
 //!   (`Account:deposit`, `pkg.mod:main`, `my_server:start/0`);
+//! - a node whose qualified name is the whole name is named by it, so an
+//!   Express or Go route is found by its own qualified name;
 //! - a Lua or Luau module's file and folders name its functions.
 //!
 //! The `package` clause is read only from a file inside the project that is
@@ -266,6 +268,31 @@ fn kong_schema_files() -> Vec<(String, String)> {
     }
     files
 }
+
+/// Routes whose names are not the last part of their qualified names: an
+/// Express `GET /login` (line 4 of `examples/auth/index.js`, stored as
+/// `examples/auth/index.js::GET:/login`) beside `POST /login` (line 8), an
+/// Express `GET /` (line 4 of `test/res.jsonp.js`), and a Go `ANY /flags`
+/// (line 10 of `http/triv.go`, stored as `http/triv.go::route:/flags`).
+const ROUTE_FILES: &[(&str, &str)] = &[
+    (
+        "package.json",
+        "{ \"name\": \"routes\", \"dependencies\": { \"express\": \"^4.0.0\" } }\n",
+    ),
+    (
+        "examples/auth/index.js",
+        "var express = require('express');\nvar app = express();\n\napp.get('/login', function (req, res) {\n  res.send('login');\n});\n\napp.post('/login', function (req, res) {\n  res.redirect('/');\n});\n\nmodule.exports = app;\n",
+    ),
+    (
+        "test/res.jsonp.js",
+        "var express = require('express');\nvar app = express();\n\napp.get('/', function (req, res) {\n  res.jsonp({ count: 1 });\n});\n",
+    ),
+    ("go.mod", "module example.com/triv\n\ngo 1.22\n"),
+    (
+        "http/triv.go",
+        "package main\n\nimport \"net/http\"\n\nfunc FlagServer(w http.ResponseWriter, req *http.Request) {\n\tw.Write([]byte(\"flags\"))\n}\n\nfunc main() {\n\thttp.HandleFunc(\"/flags\", FlagServer)\n\thttp.ListenAndServe(\":8080\", nil)\n}\n",
+    ),
+];
 
 /// Erlang modules `my_server` and `old_my_server`, each with `start/0` on
 /// line 4, and `client:run/0`, which calls `my_server:start()`.
@@ -809,6 +836,30 @@ fn a_name_holding_a_colon_is_matched_as_written_first_on_the_mcp_tools_and_the_c
         Some("src/user.ts"),
         "handlers::user:created@src/events.ts:2",
     );
+}
+
+/// A route is named by its own qualified name on the MCP tools and the CLI
+/// alike, though its name (`GET /login`) is not that name's last part.
+#[test]
+fn a_route_is_named_by_its_qualified_name_on_the_mcp_tools_and_the_cli() {
+    let fixture = Fixture::new(ROUTE_FILES);
+    for (symbol, location, other) in [
+        (
+            "examples/auth/index.js::GET:/login",
+            "examples/auth/index.js:4",
+            Some("examples/auth/index.js:8"),
+        ),
+        ("test/res.jsonp.js::GET:/", "test/res.jsonp.js:4", None),
+        ("http/triv.go::route:/flags", "http/triv.go:10", None),
+    ] {
+        names_on_every_surface(
+            &fixture,
+            symbol,
+            location,
+            other,
+            &format!("{symbol}@{location}"),
+        );
+    }
 }
 
 /// A name whose last part holds a single colon and no arity is found by the

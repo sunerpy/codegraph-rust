@@ -1390,6 +1390,81 @@ mod tests {
         assert_eq!(find("foo.bar"), ["options.foo.bar@modules/foo.nix"]);
     }
 
+    /// A node whose qualified name is the whole query is named as written,
+    /// though its name is not the query's last part: an Express route
+    /// `GET /login` stored as `examples/auth/index.js::GET:/login`, a Go route
+    /// `ANY /flags` as `http/triv.go::route:/flags`. It joins what the matcher
+    /// selects as written (a definition whose qualified name the query ends on
+    /// a scope boundary) instead of replacing it.
+    #[test]
+    fn a_node_whose_qualified_name_is_the_query_is_named_as_written() {
+        let express = "examples/auth/index.js::GET:/login";
+        let go = "http/triv.go::route:/flags";
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("codegraph.db")).unwrap();
+        let file = |path: &str, language: Language| {
+            let name = path.rsplit('/').next().unwrap();
+            let mut n = in_language(NodeKind::File, name, path, path, language);
+            n.id = format!("file:{path}");
+            n
+        };
+        let route = |name: &str, qualified: &str, path: &str, language: Language| {
+            in_language(NodeKind::Route, name, qualified, path, language)
+        };
+        store
+            .upsert_nodes(&[
+                file("examples/auth/index.js", Language::JavaScript),
+                route(
+                    "GET /login",
+                    express,
+                    "examples/auth/index.js",
+                    Language::JavaScript,
+                ),
+                route(
+                    "POST /login",
+                    "examples/auth/index.js::POST:/login",
+                    "examples/auth/index.js",
+                    Language::JavaScript,
+                ),
+                file("http/triv.go", Language::Go),
+                route("ANY /flags", go, "http/triv.go", Language::Go),
+                in_language(
+                    NodeKind::Function,
+                    "flags",
+                    "flags",
+                    "http/triv.go",
+                    Language::Go,
+                ),
+                file("src/app.js", Language::JavaScript),
+                in_language(
+                    NodeKind::Function,
+                    "login",
+                    &format!("app::{express}"),
+                    "src/app.js",
+                    Language::JavaScript,
+                ),
+            ])
+            .unwrap();
+        let find = |symbol: &str| {
+            located(&qualified_symbol_matches(&store, symbol, &HashSet::new(), None).unwrap())
+        };
+        assert_eq!(
+            find(express),
+            [
+                format!("app::{express}@src/app.js"),
+                format!("{express}@examples/auth/index.js"),
+            ]
+        );
+        assert_eq!(find(go), [format!("{go}@http/triv.go")]);
+        assert_eq!(
+            located(&find_all_symbol_nodes(&store, go).unwrap()),
+            [format!("{go}@http/triv.go")]
+        );
+        // The rule reads the name as written only: a query that is no node's
+        // whole qualified name still names nothing.
+        assert!(find("examples/auth/index.js::GET:/logout").is_empty());
+    }
+
     /// The full-text search ranks and truncates: for `binding.Default` its
     /// hits are the validator's file and not the function, and the
     /// exact-name index is complete.
